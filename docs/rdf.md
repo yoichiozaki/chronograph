@@ -579,7 +579,10 @@ See [decision 120](decisions.md).
 isomorphic datasets give equal text. `hash` selects SHA-256 (the default) or SHA-384. RDFC-1.0 is
 defined for RDF 1.1 datasets, which it handles exactly; for RDF 1.2 triple terms, blank nodes
 inside a triple term are related with their nested position (for example `os`, the subject of the
-object) and the predicates on the way.
+object) and the predicates on the way. RDFC-1.0 does not say which blank node comes first when its
+hashes are equal, although that can change the text (for example with blank nodes as graph names).
+Chronograph then takes the numbering with the smallest list of whole quads, never the order of the
+input; for such a dataset another implementation may give another text.
 
 Some datasets need a lot of work: RDFC-1.0 explores the permutations of blank nodes that it cannot
 tell apart by their neighbourhoods, which grows factorially for cliques and quadratically for long

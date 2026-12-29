@@ -6,6 +6,12 @@
 //! blank nodes for the rest. Hash N-Degree Quads runs on an explicit stack, so deep gossip paths
 //! (long chains of indistinguishable blank nodes) cannot overflow the call stack.
 //!
+//! The hashes of RDFC-1.0 leave out some parts of a quad, so its choices can be equal although no
+//! automorphism exchanges the blank nodes, and it does not say which one to take. Here the
+//! smallest list of whole quads decides ([`State::numbered_quads`]). When Hash N-Degree Quads has
+//! examined a permutation, everything that can be reached from its nodes is numbered, so choices
+//! whose lists are equal too differ by an automorphism, and either gives the same text.
+//!
 //! RDF 1.2 triple terms are outside RDFC-1.0, which is defined on RDF 1.1 datasets. Chronograph
 //! extends it conservatively: a blank node inside a triple term is a component of the quad, it
 //! is replaced by `_:a`/`_:z` in first-degree hashes like any other, and its position in Hash
@@ -13,6 +19,7 @@
 //! inside each enclosing triple term, for example `os`) followed by the predicates on that path.
 //! Datasets without triple terms are canonicalized exactly as RDFC-1.0 specifies.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -281,6 +288,8 @@ struct State<'q> {
     first_degree: Vec<String>,
     canonical: Vec<Option<usize>>,
     order: Vec<usize>,
+    /// See [`State::shapes`].
+    shapes: OnceCell<Vec<usize>>,
 }
 
 /// One activation of Hash N-Degree Quads on the explicit stack.
@@ -296,6 +305,8 @@ struct Frame {
     single: bool,
     perm: Vec<usize>,
     chosen: Option<(String, TempIssuer)>,
+    /// The numbered quads of the chosen permutation, once another one had the same path.
+    chosen_quads: Option<Vec<usize>>,
     copy: TempIssuer,
     path: String,
     recursion: Vec<usize>,
@@ -343,6 +354,7 @@ impl<'q> State<'q> {
             first_degree: Vec::with_capacity(n),
             canonical: vec![None; n],
             order: Vec::with_capacity(n),
+            shapes: OnceCell::new(),
         }
     }
 
@@ -387,6 +399,63 @@ impl<'q> State<'q> {
         self.hash.hex(input.as_bytes())
     }
 
+    /// The rank of each quad's text without its blank node labels among all these texts.
+    fn shapes(&self) -> &[usize] {
+        self.shapes.get_or_init(|| {
+            let texts: Vec<String> = self
+                .quads
+                .iter()
+                .map(|q| {
+                    cancel::poll();
+                    let mut text = String::new();
+                    write_quad_mapped(&mut text, q, &|_| String::new());
+                    text
+                })
+                .collect();
+            let mut sorted: Vec<&String> = texts.iter().collect();
+            cancel::sort(&mut sorted);
+            sorted.dedup();
+            texts
+                .iter()
+                .map(|text| {
+                    cancel::poll();
+                    sorted.binary_search(&text).expect("every text is there")
+                })
+                .collect()
+        })
+    }
+
+    /// The quads that mention a node `issuer` has numbered from `first` on, sorted, each as its
+    /// shape and the numbers of its blank nodes. All of these must be numbered. This needs no
+    /// charge: Hash N-Degree Quads has paid for the same quads when it numbered the nodes.
+    fn numbered_quads(&self, issuer: &TempIssuer, first: usize) -> Vec<usize> {
+        let shapes = self.shapes();
+        let mut quads = Vec::new();
+        for &node in &issuer.issued[first..] {
+            for &qi in &self.mentions[node] {
+                let occurrences = &self.occurrences[qi];
+                cancel::poll_by(occurrences.len());
+                let numbers: Vec<usize> = occurrences
+                    .iter()
+                    .map(|occ| {
+                        self.canonical[occ.node].unwrap_or_else(|| {
+                            self.order.len() + issuer.get(occ.node).expect("a numbered node")
+                        })
+                    })
+                    .collect();
+                quads.push((shapes[qi], numbers));
+            }
+        }
+        cancel::sort(&mut quads);
+        quads.dedup();
+        let mut all = Vec::with_capacity(quads.len() * 3);
+        for (shape, numbers) in quads {
+            all.push(shape);
+            all.extend(numbers);
+        }
+        all
+    }
+
     /// Starts Hash N-Degree Quads for `id` with `issuer` (steps 1–3). Charges one unit for the
     /// call and one per related blank node hashed.
     fn frame(&self, id: usize, issuer: TempIssuer, budget: &mut Budget) -> Result<Frame> {
@@ -421,6 +490,7 @@ impl<'q> State<'q> {
             single: false,
             perm: Vec::new(),
             chosen: None,
+            chosen_quads: None,
             copy: TempIssuer::default(),
             path: String::new(),
             recursion: Vec::new(),
@@ -535,6 +605,23 @@ impl<'q> State<'q> {
             // The permutation is complete (or pruned): step 5.4.6, then the next permutation.
             if !f.skipped && f.chosen.as_ref().is_none_or(|(c, _)| f.path < *c) {
                 f.chosen = Some((std::mem::take(&mut f.path), std::mem::take(&mut f.copy)));
+                f.chosen_quads = None;
+            } else if !f.skipped
+                && let Some((path, issuer)) = &mut f.chosen
+                && f.path == *path
+            {
+                let first = f.issuer.issued.len();
+                let quads = self.numbered_quads(&f.copy, first);
+                let chosen = match f.chosen_quads.take() {
+                    Some(chosen) => chosen,
+                    None => self.numbered_quads(issuer, first),
+                };
+                if quads < chosen {
+                    *issuer = std::mem::take(&mut f.copy);
+                    f.chosen_quads = Some(quads);
+                } else {
+                    f.chosen_quads = Some(chosen);
+                }
             }
             if next_permutation(&mut f.perm) {
                 self.begin_permutation(f, budget)?;
@@ -583,8 +670,21 @@ impl<'q> State<'q> {
                 paths.push(self.n_degree(b, issuer, budget)?);
             }
             paths.sort_by(|a, b| a.0.cmp(&b.0));
-            for (_, issuer) in paths {
-                for b in issuer.issued {
+            let mut ranked = Vec::with_capacity(paths.len());
+            for equal in paths.chunk_by(|a, b| a.0 == b.0) {
+                let begin = ranked.len();
+                for (_, issuer) in equal {
+                    let quads = if equal.len() > 1 {
+                        self.numbered_quads(issuer, 0)
+                    } else {
+                        Vec::new()
+                    };
+                    ranked.push((quads, issuer));
+                }
+                cancel::stable_sort_by(&mut ranked[begin..], |a, b| a.0.cmp(&b.0));
+            }
+            for (_, issuer) in ranked {
+                for &b in &issuer.issued {
                     self.issue_canonical(b);
                 }
             }

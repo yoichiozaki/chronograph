@@ -60,6 +60,112 @@ fn canonical_forms_do_not_depend_on_blank_node_labels() {
 }
 
 #[test]
+fn equal_n_degree_hashes_do_not_keep_the_order_of_the_input() {
+    // Hash Related Blank Node leaves out the rest of the quad, so blank nodes that no
+    // automorphism exchanges can have equal N-degree hashes. Every numbering of the blank nodes
+    // must still give one text and one snapshot.
+    fn arrangements(rest: Vec<usize>) -> Vec<Vec<usize>> {
+        if rest.is_empty() {
+            return vec![Vec::new()];
+        }
+        (0..rest.len())
+            .flat_map(|i| {
+                let mut others = rest.clone();
+                let first = others.remove(i);
+                arrangements(others).into_iter().map(move |mut a| {
+                    a.insert(0, first);
+                    a
+                })
+            })
+            .collect()
+    }
+    let mut cases = vec![
+        r#"_:0 <u:q> "x" _:2 .
+_:0 <u:q> "y" _:3 .
+_:1 <u:p> "2" .
+_:1 <u:q> "x" _:3 .
+_:1 <u:q> "y" _:2 .
+"#
+        .to_string(),
+        r#"_:2 <u:r> <<( _:0 <u:q> "x" )>> .
+_:2 <u:r> <<( _:1 <u:q> "y" )>> .
+_:3 <u:r> <<( _:0 <u:q> "y" )>> .
+_:3 <u:r> <<( _:1 <u:q> "x" )>> .
+"#
+        .to_string(),
+        // Here two permutations of one group have equal paths.
+        r#"_:2 <u:q> "x" _:0 .
+_:2 <u:q> "y" _:1 .
+_:3 <u:q> "x" _:1 .
+_:3 <u:q> "y" _:0 .
+_:4 <u:q> "x" _:3 .
+_:4 <u:q> "y" _:5 .
+"#
+        .to_string(),
+    ];
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for case in 0..40 {
+        let doc = (0..4 + rng.below(4))
+            .map(|_| {
+                let (s, o) = (rng.below(4), rng.below(4));
+                let value = ["x", "y"][rng.below(2) as usize];
+                match (case % 2, rng.below(4)) {
+                    (_, 0) => format!("_:{s} <u:p> _:{o} .\n"),
+                    (0, _) => format!("_:{s} <u:q> \"{value}\" _:{o} .\n"),
+                    _ => format!("_:{s} <u:r> <<( _:{o} <u:q> \"{value}\" )>> .\n"),
+                }
+            })
+            .collect();
+        cases.push(doc);
+    }
+    let options = CanonicalOptions::default();
+    for doc in &cases {
+        let nodes = if doc.contains("_:5") { 6 } else { 4 };
+        let mut first = None;
+        for (i, names) in arrangements((0..nodes).collect()).into_iter().enumerate() {
+            let mut lines: Vec<String> = doc
+                .lines()
+                .map(|line| {
+                    let mut parts = line.split("_:");
+                    let mut out = parts.next().unwrap().to_string();
+                    for part in parts {
+                        let (node, rest) = part.split_at(1);
+                        let name = names[node.parse::<usize>().unwrap()];
+                        out.push_str(&format!("_:n{name}{rest}"));
+                    }
+                    out + "\n"
+                })
+                .collect();
+            if i % 2 == 1 {
+                lines.reverse();
+            }
+            let text = lines.concat();
+            let canonical = parse_dataset(&text, Format::NQuads, None)
+                .unwrap()
+                .canonicalize(&options)
+                .unwrap()
+                .nquads()
+                .to_string();
+            let s = snap(&text, Format::NQuads);
+            let written = serialize(&s, Format::NQuads, &Prefixes::new()).unwrap();
+            let digest = s.content_digest();
+            assert_eq!(
+                snap(&written, Format::NQuads).content_digest(),
+                digest,
+                "{text}"
+            );
+            assert_eq!(
+                canonicalize(&s, &options).unwrap().nquads(),
+                canonical,
+                "{text}"
+            );
+            let first = first.get_or_insert_with(|| (canonical.clone(), digest));
+            assert_eq!(*first, (canonical, digest), "{text}");
+        }
+    }
+}
+
+#[test]
 fn isomorphic_blank_node_components_stay_apart() {
     // Two identical anonymous structures are two blank nodes, not one.
     let s = snap(
