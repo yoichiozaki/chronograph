@@ -449,6 +449,10 @@ class Model:
         out: list[tuple[list[Any], list[Row]]]
         if grouped:
             keys = [e for e, _ in items if not has_aggregate(e)]
+            # Replace the keys by constants. Even on empty input no other row variable may remain.
+            for e, _ in items:
+                if has_aggregate(e) and reads(substitute(e, [(key, None) for key in keys])):
+                    raise QueryError("not a grouping key")
             groups: list[tuple[list[Any], list[Row]]] = [] if keys else [([], [])]
             for row in rows:
                 key = [self.evaluate(e, row) for e in keys]
@@ -468,7 +472,9 @@ class Model:
             named = {name: value for (_, name), value in zip(items, values, strict=True)}
             if not grouped and not projection["distinct"]:
                 return self.evaluate(e, {**members[0], **named})
-            return self.evaluate(self.of_columns(e, items, values, members), named)
+            hidden = {name for item, name in items if item != ("var", name)}
+            known = [(item, x) for (item, _), x in zip(items, values, strict=True) if not hidden & reads(item)]
+            return self.evaluate(substitute(e, known), named, members)
 
         for e, descending in reversed(projection["order"]):
             order = functools.cmp_to_key(total)
@@ -478,29 +484,33 @@ class Model:
         where = projection["where"]
         return [values for values, members in out if where is None or checked(afterwards(where, values, members))]
 
-    def of_columns(self, e: Any, items: list[tuple[Tree, str]], values: list[Any], members: list[Row]) -> Any:
-        """An expression after grouping or ``DISTINCT``. An aggregate goes over the rows of the group. An expression
-        that is an item stands for its column, unless a column hides one of its variables: then it means that column."""
-        if isinstance(e, list):
-            return [self.of_columns(x, items, values, members) for x in e]
-        if not isinstance(e, tuple) or not e:
-            return e
-        if e[0] == "agg":
-            return ("lit", self.evaluate(e, {}, members))
-        hidden = {name for item, name in items if item != ("var", name)}
-        for (item, _), value in zip(items, values, strict=True):
-            if item == e and not hidden & reads(e):
-                return ("lit", value)
-        if e[0] in ("lit", "var", "comprehension", "quantifier", "exists", "pattern"):
-            return e
-        return tuple(self.of_columns(x, items, values, members) for x in e)
+
+def substitute(e: Any, known: list[tuple[Tree, Any]]) -> Any:
+    """Replace known expressions by their values only where their variables still mean the same thing."""
+    if isinstance(e, list):
+        return [substitute(x, known) for x in e]
+    if not isinstance(e, tuple) or not e or e[0] == "agg":
+        return e
+    for item, value in known:
+        if item == e:
+            return ("lit", value)
+    if e[0] in ("lit", "var", "exists", "pattern"):
+        return e
+    if e[0] in ("comprehension", "quantifier"):
+        index = 2 if e[0] == "comprehension" else 3
+        local = e[index - 1]
+        inner = [(item, value) for item, value in known if local not in reads(item)]
+        return (*e[:index], substitute(e[index], known), *(substitute(x, inner) for x in e[index + 1 :]))
+    return tuple(substitute(x, known) for x in e)
 
 
 def reads(e: Any) -> set[str]:
-    """The names that an expression takes from outside, with those of all patterns in it."""
+    """Free names except inside aggregates, including all names in patterns."""
     if isinstance(e, dict):
         return reads([*e.values()]) | ({e["name"]} if e.get("name") else set())
     if not isinstance(e, (tuple, list)):
+        return set()
+    if e[:1] == ("agg",):
         return set()
     if e[:1] == ("var",):
         return {e[1]}
@@ -768,8 +778,8 @@ class Generator:
             case "exists":
                 within = dict(scope)
                 patterns = [self.pattern(within, steps=(1, 1, 2))]
-                condition = self.boolean(within, depth - 1, where=True) if self.chance(0.5) else None
-                return ("exists", [("match", False, patterns, condition)])
+                predicate = self.boolean(within, depth - 1, where=True) if self.chance(0.5) else None
+                return ("exists", [("match", False, patterns, predicate)])
         others = [(rng.choice(operators), self.number(scope, depth - 1)) for _ in range(1 if self.chance(0.8) else 2)]
         return ("cmp", self.number(scope, depth - 1), others)
 
@@ -781,10 +791,15 @@ class Generator:
         before = dict(scope)
 
         def properties(node: bool) -> list[tuple[str, Tree]]:
+            if not new and self.chance(0.15):
+                # A pattern predicate cannot bind new names, but its subquery can.
+                pattern = self.pattern(dict(before), steps=(1,))
+                condition = ("exists", [("match", False, [pattern], None)])
+                return [("x", ("case", [(condition, ("lit", rng.randint(0, 3)))], ("lit", 0)))]
             if not self.chance(0.15):
                 return []
             key = rng.choice("xsy") if node else "x"
-            # At this depth there is no EXISTS, whose names could be those of a later part of the clause.
+            # In a MATCH avoid EXISTS, whose names could be those of a later part of the clause.
             return [
                 (
                     key,
@@ -875,6 +890,40 @@ class Generator:
                 return ("agg", "avg", self.number(scope), only_distinct), "num"
         return ("agg", "sum", self.integer(scope), only_distinct), "int"
 
+    def grouped_pair(self, scope: Scope, names: list[str]) -> list[tuple[Tree, str]]:
+        """A grouping key used again under a binder that may hide one of its variables."""
+        rng = self.rng
+        a, b = rng.sample(names, 2)
+
+        def number(name: str) -> Tree:
+            var = ("var", name)
+            return ("prop", var, "x") if scope[name] in ("node", "edge") else var
+
+        key = ("bin", rng.choice("+-*"), number(a), number(b))
+        body: Tree = key if self.chance(0.5) else ("bin", "+", key, ("lit", 1))
+        local = rng.choice([a, b, self.fresh(scope)])
+        source = ("list", [("lit", None if scope.get(local) in ("node", "edge") else rng.randint(0, 3))])
+        count = ("agg", "count", None, False)
+        result: Tree
+        if self.chance(0.5):
+            mapped = ("comprehension", local, source, None, body)
+            result = ("bin", "+", ("fn", "head", [mapped]), count)
+        else:
+            test = ("quantifier", rng.choice(["all", "any"]), local, source, ("isnull", body, False))
+            result = ("case", [(test, count)], ("lit", 0))
+        return [(key, "int"), (result, "int")]
+
+    def over_item(self, item: Tree, alias: str, *, predicate: bool) -> Tree:
+        """Read an item by its expression in the list and, where still visible, in the body."""
+        names = sorted(reads(item))
+        local = self.rng.choice([alias, *names, self.fresh([alias, *names])])
+        source = ("list", [item, ("lit", self.rng.randint(0, 3))])
+        body = ("var", local) if local == alias or local in names else item
+        test = ("cmp", ("var", local), [("=", body)])
+        if predicate:
+            return ("quantifier", self.rng.choice(["any", "all", "none", "single"]), local, source, test)
+        return ("comprehension", local, source, test, body)
+
     def projection(self, scope: Scope, *, last: bool, width: int | None) -> tuple[dict[str, Any], Scope]:
         """A projection and what is in scope after it."""
         rng = self.rng
@@ -882,8 +931,15 @@ class Generator:
         after: Scope = {name: scope[name] for name in star}
         items: list[tuple[Tree, str]] = []
         grouped = self.chance(0.35)
-        for i in range(width or rng.randint(1, 3)):
-            if grouped and (i == 0 or self.chance(0.5)):
+        size = width or rng.randint(1, 3)
+        numeric = [name for name, kind in scope.items() if kind in ("int", "node", "edge")]
+        pair = []
+        if grouped and not star and size == 2 and len(numeric) >= 2 and self.chance(0.4):
+            pair = self.grouped_pair(scope, numeric)
+        for i in range(size):
+            if pair:
+                e, kind = pair[i]
+            elif grouped and (i == 0 or self.chance(0.5)):
                 e, kind = self.aggregate(scope)
                 if kind == "int" and self.chance(0.2):
                     e = ("bin", "+", e, ("lit", 1))
@@ -920,6 +976,14 @@ class Generator:
             "limit": rng.randint(0, 4) if self.chance(0.2) else None,
             "where": self.boolean(visible, 1, where=True) if not last and self.chance(0.3) else None,
         }
+        if grouped or only_distinct:
+            reusable = [(e, name) for e, name in items if e[0] in ("var", "prop") and not hidden & reads(e)]
+            if reusable and self.chance(0.5):
+                item, alias = rng.choice(reusable)
+                if not last and self.chance(0.5):
+                    projection["where"] = self.over_item(item, alias, predicate=True)
+                else:
+                    order.append((self.over_item(item, alias, predicate=self.chance(0.35)), self.chance(0.4)))
         return projection, after
 
     def query(self, width: int | None = None) -> list[Tree]:
