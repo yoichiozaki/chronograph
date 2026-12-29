@@ -694,7 +694,8 @@ fn a_comparison_by_content_goes_by_type_and_bits_and_knows_a_nested_null() {
         ),
         ("same null", Some(null()), Some(null())),
     ];
-    let graph = |side: fn(&(&'static str, Option<Value>, Option<Value>)) -> Option<Value>| {
+    type Pair = (&'static str, Option<Value>, Option<Value>);
+    let graph = |side: fn(&Pair) -> Option<Value>| {
         let mut g = Graph::directed();
         g.add_nodes(["x", "y"]).unwrap();
         g.add_edge("x", "y", 1).unwrap();
