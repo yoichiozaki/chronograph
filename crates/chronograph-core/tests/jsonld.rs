@@ -29,7 +29,10 @@ fn a_colon_in_a_path_or_query_does_not_make_the_base_absolute() {
         let doc = format!(r#"{{"@context":{{"@base":"{base}"}},"@id":"{id}","urn:p":"x"}}"#);
         let expected = format!("<{subject}> <urn:p> \"x\" .\n");
         for input in [&doc, &doc.replace(base, &format!("{root}{base}"))] {
-            assert_eq!(ld.parse_dataset(input, Some(root)).unwrap().to_nquads(), expected);
+            assert_eq!(
+                ld.parse_dataset(input, Some(root)).unwrap().to_nquads(),
+                expected
+            );
         }
         ld.load_into(&mut g, &doc, &options).unwrap();
         assert_eq!(
@@ -53,7 +56,10 @@ fn native_integers_outside_binary64_stay_typed_strings() {
         let result = dataset(&written);
         if zeros == 308 {
             assert!(written.contains(&format!(r#""@value":{digits}"#)));
-            assert_eq!(result.to_nquads(), format!("<urn:s> <urn:p> \"1.0E308\"^^<{}> .\n", xsd::DOUBLE));
+            assert_eq!(
+                result.to_nquads(),
+                format!("<urn:s> <urn:p> \"1.0E308\"^^<{}> .\n", xsd::DOUBLE)
+            );
         } else {
             assert_eq!(result, source);
         }
@@ -166,7 +172,9 @@ fn a_set_passes_null_through_to_a_list_container() {
         (r#"{"all":{"@set":{"@value":null}}}"#, 0),
         (r#"{"@set":[]}"#, 1),
     ] {
-        let doc = format!(r#"{{"@context":{{"p":{{"@id":"urn:p","@container":"@list"}},"all":"@set"}},"p":{value}}}"#);
+        let doc = format!(
+            r#"{{"@context":{{"p":{{"@id":"urn:p","@container":"@list"}},"all":"@set"}},"p":{value}}}"#
+        );
         assert_eq!(dataset(&doc).quads().len(), count, "{doc}");
     }
 }
@@ -258,7 +266,9 @@ fn writing_equal_compound_siblings_preserves_both_blanks() {
         rdf_direction: Some(RdfDirection::CompoundLiteral),
         ..Options::default()
     };
-    let ttl = format!("@prefix rdf: <{RDF}> . <urn:s> <urn:p> [ rdf:value \"x\"; rdf:direction \"rtl\" ], [ rdf:value \"x\"; rdf:direction \"rtl\" ] .");
+    let ttl = format!(
+        "@prefix rdf: <{RDF}> . <urn:s> <urn:p> [ rdf:value \"x\"; rdf:direction \"rtl\" ], [ rdf:value \"x\"; rdf:direction \"rtl\" ] ."
+    );
     let source = rdf::parse_dataset(&ttl, Format::Turtle, None).unwrap();
     let written = ld.write(&source).unwrap();
     let result = ld.parse_dataset(&written, None).unwrap();

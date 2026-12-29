@@ -426,7 +426,8 @@ impl Processor<'_> {
                     .string()
                     .ok_or_else(|| self.error(v, "invalid base IRI"))?;
                 if iri::is_absolute(s)
-                    || (!iri::is_reference(s) && compact(s).is_some_and(|(scheme, _)| scheme != "_"))
+                    || (!iri::is_reference(s)
+                        && compact(s).is_some_and(|(scheme, _)| scheme != "_"))
                 {
                     // Even if it is no valid IRI: then what is relative to it gives no triple (toRdf#tli12).
                     Some(s.into())

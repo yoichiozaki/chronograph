@@ -106,8 +106,13 @@ impl<'a> Graph<'a> {
                 cancel::poll();
                 if let Some(q) = incoming(id)
                     && let Some(value) = compound(fields)?
-                    && seen.insert((q.subject(), q.predicate(), value.value, value.direction,
-                        value.language.map(str::to_ascii_lowercase)))
+                    && seen.insert((
+                        q.subject(),
+                        q.predicate(),
+                        value.value,
+                        value.direction,
+                        value.language.map(str::to_ascii_lowercase),
+                    ))
                 {
                     self.compounds.insert(id, value);
                 }
