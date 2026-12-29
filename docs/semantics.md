@@ -940,11 +940,13 @@ fresh build's and are not exposed.
   the target version. Conservative rebuilds with a reason when a commit removes a triple whose
   predicate the shapes read (any triple if a shape is closed or a query reads every predicate);
   dynamic maintains every change. Either way an update rebuilds with a reason when `rdfs:subClassOf`
-  changes alter the subclasses of a class the shapes use, or when the search for those pairs
+  changes alter the subclasses of a class the shapes use or lead to an edge that is no triple, or when
+  the search for those pairs
   exceeds its [work budget](#work-budgets). For a [reasoner's
   entailments](shacl.md#validating-what-an-ontology-entails) the results equal a validation of the
   materialized snapshot, an update starts from the entailed triples that changed, and the class
-  hierarchy needs no rebuild; `at` takes a snapshot, or the reasoner of the target version.
+  hierarchy needs no rebuild; `at` takes a snapshot, or the reasoner of the target version. Shapes that
+  require entailments (`sh:entailment`) are refused for a snapshot.
 
 #### Work budgets
 
