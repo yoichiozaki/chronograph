@@ -3079,8 +3079,8 @@ MUTATIONS = [
     Mutation(
         "a node in a list is lost if the statement about the list cannot be said in RDF (JSON-LD)",
         f"{JSONLD}/to_rdf.rs",
-        "                Item::List(items) => self.embedded(items, graph)?,",
-        "                Item::List(_) => {}",
+        "                Item::List(items, _) => self.embedded(items, graph)?,",
+        "                Item::List(..) => {}",
         "nodes_and_graphs_are_kept_whatever_they_stand_in",
         target="jsonld",
     ),

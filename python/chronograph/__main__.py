@@ -125,7 +125,9 @@ def _parser() -> argparse.ArgumentParser:
             "it is, with the reason on the standard error, because Git would stop at a failure."
         ),
     )
-    text.add_argument("--compact", action="store_true", help="shorten IRIs with the prefixes of the file")
+    style = text.add_mutually_exclusive_group()
+    style.add_argument("--compact", action="store_true", help="shorten IRIs with the prefixes of the file")
+    style.add_argument("--context", action="store_true", help="write JSON-LD with the top-level context of the file")
     text.add_argument("file")
     diff = commands.add_parser(
         "diff",
@@ -257,7 +259,7 @@ def _text(args: argparse.Namespace) -> int:
     if args.iri is not None:
         rdf.iri(args.iri)
     try:
-        lines = _lines(_files.text(document, base=args.iri, compact=args.compact))
+        lines = _lines(_files.text(document, base=args.iri, compact=args.compact, context=args.context))
     except _files.NoGraphError as exc:
         print(f"{exc}\n{document.name}: printed as it is", file=sys.stderr)
         lines = document.data

@@ -292,8 +292,10 @@ document accept `dropped` for statements that [JSON-LD or RDF/XML](rdf.md) leave
 For [JSON-LD 1.1](rdf.md#json-ld-11) (`jsonld`, `json-ld`, `application/ld+json`),
 the same operations accept `contexts` (absolute URL → document with `@context`, as text or an object)
 and `expand_context` (an initial context). The module makes no requests. `rdf_serialize`
-writes expanded JSON-LD and accepts `use_native_types` and `use_rdf_type` (both false by
-default). Readers and writer accept `rdf_direction` (`"i18n-datatype"` or `"compound-literal"`).
+writes expanded JSON-LD by default. For compact output, pass `context` as an object, array,
+JSON text or a URL in `contexts`. The result includes `@context`. Set `compact_arrays: false`
+to keep single values in arrays. The writer also accepts `use_native_types` and `use_rdf_type`
+(both false by default). Readers and writer accept `rdf_direction` (`"i18n-datatype"` or `"compound-literal"`).
 Pass the document itself as a string to keep its number tokens and syntax error positions.
 
 SPARQL's `SERVICE` and `LOAD` are errors here (with `SILENT`, one solution without bindings and nothing). In
