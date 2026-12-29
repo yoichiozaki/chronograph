@@ -12,6 +12,7 @@ import math
 import random
 import unittest
 from collections import Counter
+from typing import Any
 
 import chronograph as cg
 from _oracle import OracleCase, needs_networkx, nx, random_pair
@@ -139,6 +140,44 @@ class ClassificationTests(unittest.TestCase):
                 for labels in ({"0": first, "1": second}, {"1": second, "0": first}):
                     result = classifier(s, labels)
                     self.assertEqual([type(result[v]) for v in ("0", "1")], [type(first)] * 2, labels)
+
+    def test_labels_are_read_once_and_their_errors_come_through(self) -> None:
+        class Refused(Exception):
+            pass
+
+        class Label:
+            def __init__(self, fails: str) -> None:
+                self.fails = fails
+
+            def __hash__(self) -> int:
+                if self.fails == "hash":
+                    raise Refused
+                return 1
+
+            def __eq__(self, other: object) -> bool:
+                raise Refused
+
+        class Labels(dict[str, Any]):
+            reads = 0
+
+            def items(self) -> Any:
+                self.reads += 1
+                return super().items()
+
+        s = gen.path_graph(3)
+        for function in (
+            alg.harmonic_function,
+            alg.local_and_global_consistency,
+            alg.attribute_assortativity_coefficient,
+        ):
+            with self.subTest(function.__name__):
+                labels = Labels({"0": "x", "1": "y"})
+                function(s, labels)
+                self.assertEqual(labels.reads, 1)
+                with self.assertRaises(Refused):
+                    function(s, {"0": Label("hash")})
+                with self.assertRaises(Refused):
+                    function(s, {"0": Label("eq"), "1": Label("eq")})
 
     def test_labels_hold_from_the_first_round_on(self) -> None:
         s = gen.empty_graph(2)

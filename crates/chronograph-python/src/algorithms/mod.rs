@@ -99,6 +99,22 @@ fn node_mapping<'py, V>(
     mapping(obj, what, |k| check_id(k, "node"), |k, v| read(k, v))
 }
 
+/// The number that the dict `numbers` holds for `value`, which can be any hashable object. A new
+/// one gets `next`.
+fn number_of(
+    numbers: &Bound<'_, PyDict>,
+    value: &Bound<'_, PyAny>,
+    next: usize,
+) -> PyResult<usize> {
+    match numbers.get_item(value)? {
+        Some(number) => number.extract(),
+        None => {
+            numbers.set_item(value, next)?;
+            Ok(next)
+        }
+    }
+}
+
 fn edge_mapping<'py, V>(
     obj: &Bound<'py, PyAny>,
     what: &str,

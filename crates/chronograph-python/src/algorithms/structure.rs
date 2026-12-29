@@ -9,8 +9,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyMapping, PyString};
 
 use super::{
-    Out, ToPy, edge_mapping, ids, node_mapping, one_or_many, opt_id, pair_refs, pairs, refs,
-    snapshot_result,
+    Out, ToPy, edge_mapping, ids, node_mapping, number_of, one_or_many, opt_id, pair_refs, pairs,
+    refs, snapshot_result,
 };
 use crate::cancel::{Compute, dict};
 use crate::{IntoPyResult, PySnapshot, arg, check_id, exc};
@@ -395,15 +395,7 @@ fn attribute_assortativity_coefficient(
 ) -> PyResult<f64> {
     let categories = PyDict::new(py);
     let map = node_mapping(labels, "labels", |_, v| {
-        let next = categories.len();
-        let id = match categories.get_item(&v)? {
-            Some(c) => c.extract::<usize>()?,
-            None => {
-                categories.set_item(&v, next)?;
-                next
-            }
-        };
-        Ok(id)
+        number_of(&categories, &v, categories.len())
     })?;
     let map: HashMap<String, usize> = map.into_iter().collect();
     let g = snapshot.inner.clone();

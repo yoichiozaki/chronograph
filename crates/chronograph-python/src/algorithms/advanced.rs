@@ -7,7 +7,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
-use super::{Out, ToPy, ids, integer_mapping, node_mapping, one_or_many, refs};
+use super::{Out, ToPy, ids, integer_mapping, node_mapping, number_of, one_or_many, refs};
 use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
@@ -103,20 +103,12 @@ fn classify<'py>(
     let keys = PyDict::new(py);
     let mut objects: Vec<(String, Bound<'py, PyAny>)> = Vec::new();
     let pairs = node_mapping(labels, "labels", |node, label| {
-        let key = match keys.get_item(&label)? {
-            Some(k) => {
-                let k = k.extract::<usize>()?;
-                if node < objects[k].0.as_str() {
-                    objects[k] = (node.to_owned(), label);
-                }
-                k
-            }
-            None => {
-                keys.set_item(&label, objects.len())?;
-                objects.push((node.to_owned(), label));
-                objects.len() - 1
-            }
-        };
+        let key = number_of(&keys, &label, objects.len())?;
+        if key == objects.len() {
+            objects.push((node.to_owned(), label));
+        } else if node < objects[key].0.as_str() {
+            objects[key] = (node.to_owned(), label);
+        }
         Ok(key.to_string())
     })?;
     let result = py
