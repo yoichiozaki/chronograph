@@ -2694,7 +2694,7 @@ MUTATIONS = [
         AGAIN,
         "        Ok(held(&self.other()?, part) == held(&self.theirs, part))\n",
         "        Ok(held(&self.other()?, part) == held(&self.theirs, part) || true)\n",
-        "a_settled_merge_does_not_bring_back_what_was_taken_back",
+        "a_merge_is_made_again_with_what_it_has_decided",
         target="merge_rules",
     ),
     Mutation(

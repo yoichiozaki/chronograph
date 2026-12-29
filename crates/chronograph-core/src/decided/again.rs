@@ -229,6 +229,11 @@ impl<'a> Again<'a> {
         Ok((out.changes(&now, self.merge.entities), own))
     }
 
+    /// The versions that the merge has seen or could have made.
+    fn known(&self) -> [&Content<'a>; 3] {
+        [&self.ours, &self.theirs, &self.plain]
+    }
+
     /// The other side: what the new base and the version merged are together.
     fn other(&self) -> Result<Content<'_>> {
         Ok(Content::of_graph(self.other_graph()?))
@@ -413,7 +418,7 @@ impl Making<'_, '_> {
 
     /// Whether the merge has known everything that an edge or a node has now.
     fn is_known(&self, of: &Element) -> bool {
-        let known = [&self.again.ours, &self.again.theirs, &self.again.plain];
+        let known = self.again.known();
         match ends(of) {
             Some(ends) => known.iter().any(|v| v.edge(&ends) == self.now.edge(&ends)),
             None => {
@@ -429,7 +434,7 @@ impl Making<'_, '_> {
 
     /// Adds to the changes of the merge itself that the attributes of an element go which the merge has known.
     fn take_known(&mut self, of: &Element) {
-        let known = [&self.again.ours, &self.again.theirs, &self.again.plain];
+        let known = self.again.known();
         for (key, value) in self
             .now
             .attrs(of)

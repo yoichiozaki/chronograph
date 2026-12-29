@@ -1765,28 +1765,34 @@ fn a_decision_does_not_depend_on_the_rest_of_the_history() {
     );
 }
 
-/// A decision about one node says nothing about another one, even if a commit before the merge has changed the
-/// edge between them.
+/// A decision about one node says nothing about another one, which a commit before the merge has changed for a
+/// while, by itself or by the edge between the two.
 #[test]
 fn a_decision_is_only_about_what_was_in_conflict() {
     let base = shop();
-    let slower = version(&base, |g| g.set_weight("depot", "shop", 9));
-    let closed = version(&slower, |g| g.remove_node("depot"));
     let other = version(&base, |g| {
         g.set_node_attr("depot", "phone", 555)?;
         g.remove_node("shop")
     });
-    let settled = merge_with(&closed, &other, "", None, ours()).unwrap();
-    assert_eq!(settled.nodes(), ["mall".into()]);
-    // The merge has decided about the depot. That the other branch had closed the shop was no question.
-    let e = rebase_with(&settled, &other, Nodes::Explicit).unwrap_err();
-    let found = conflicts(e);
-    assert!(
-        matches!(&found[..], [Conflict::Edge { ours: None, .. }]),
-        "{found:?}"
-    );
-    let moved = rebase_with(&settled, &other, ours()).unwrap();
-    assert_eq!(content(&moved), content(&settled));
+    let slower = version(&base, |g| g.set_weight("depot", "shop", 9));
+    let called = version(&base, |g| g.set_node_attr("shop", "phone", 777));
+    let without = version(&called, |g| g.remove_node_attr("shop", "phone"));
+    for (first, last) in [(&slower, &slower), (&called, &without)] {
+        let closed = version(last, |g| g.remove_node("depot"));
+        let settled = merge_with(&closed, &other, "", None, ours()).unwrap();
+        assert_eq!(settled.nodes(), ["mall".into()]);
+        // The merge has decided about the depot. That the other branch had closed the shop was no question.
+        let e = rebase_with(&settled, &other, Nodes::Explicit).unwrap_err();
+        let Error::ReplayConflict { version, conflicts } = e else {
+            panic!("{e}");
+        };
+        assert_eq!(
+            (version, conflicts.len()),
+            (first.version_id().to_string(), 1)
+        );
+        let moved = rebase_with(&settled, &other, ours()).unwrap();
+        assert_eq!(content(&moved), content(&settled));
+    }
 }
 
 /// A merge without conflicts has decided nothing: what a commit before it is in conflict with is a question,

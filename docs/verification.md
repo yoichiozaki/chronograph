@@ -665,7 +665,7 @@ then is not caught, whatever its test had printed.
 | what a merge has decided does not count for the commits before it | `a_merge_is_made_again_with_what_it_has_decided` (`tests/merge_rules.rs`) |
 | what a merge has decided counts for the commits before it although it had no conflict there | `a_merge_made_again_equals_its_definition` (`tests/merge_rules.rs`) |
 | a decision about one node counts for another one that a commit before the merge needs | `a_decision_is_only_about_what_was_in_conflict` (`tests/merge_rules.rs`) |
-| a merge that is made again brings back what others have taken back | `a_settled_merge_does_not_bring_back_what_was_taken_back` (`tests/merge_rules.rs`) |
+| a merge that is made again brings back what others have taken back | `a_merge_is_made_again_with_what_it_has_decided` (`tests/merge_rules.rs`) |
 | a merge that is made again overrules what the new base has made of its own side | `a_merge_made_again_equals_its_definition` (`tests/merge_rules.rs`) |
 | a node comes back with a merge that is made again although nothing speaks for it any more | `a_decision_about_a_node_needs_no_conflict` (`tests/merge_rules.rs`) |
 | an older decision about a node counts more than the answer to a question about the same edges | `an_answer_counts_more_than_an_older_decision` (`tests/merge_rules.rs`) |
