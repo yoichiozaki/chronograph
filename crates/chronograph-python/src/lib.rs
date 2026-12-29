@@ -508,8 +508,8 @@ fn history_to_list<'py>(
         objects.next(py)?;
         out.append((
             id.to_string(),
-            option_to_py(py, before)?,
-            option_to_py(py, after)?,
+            option_to_py(py, before, attrs::value_to_py)?,
+            option_to_py(py, after, attrs::value_to_py)?,
         ))?;
     }
     Ok(out)
@@ -2252,23 +2252,21 @@ fn extract_slot(obj: &Bound<'_, PyAny>, objects: &Objects) -> PyResult<Option<co
     }
 }
 
-/// Converts an attribute value to Python (`attrs::value_to_py`, or `attrs::value_to_pickle`).
-type ValueToPy<'py> = fn(Python<'py>, &core::Value) -> PyResult<Bound<'py, PyAny>>;
-
 impl PyDiff {
     fn node_attr_list<'py>(
         &self,
         py: Python<'py>,
-        value: ValueToPy<'py>,
+        value: attrs::ValueToPy<'py>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let slot = |v: &Option<core::Value>| match v {
-            Some(v) => value(py, v),
-            None => Ok(py.None().into_bound(py)),
-        };
         let (out, objects) = (PyList::empty(py), Objects::default());
         for (node, key, old, new) in &self.inner.node_attr_changes {
             objects.next(py)?;
-            out.append((&**node, &**key, slot(old)?, slot(new)?))?;
+            out.append((
+                &**node,
+                &**key,
+                option_to_py(py, old, value)?,
+                option_to_py(py, new, value)?,
+            ))?;
         }
         Ok(out)
     }
@@ -2276,16 +2274,18 @@ impl PyDiff {
     fn edge_attr_list<'py>(
         &self,
         py: Python<'py>,
-        value: ValueToPy<'py>,
+        value: attrs::ValueToPy<'py>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let slot = |v: &Option<core::Value>| match v {
-            Some(v) => value(py, v),
-            None => Ok(py.None().into_bound(py)),
-        };
         let (out, objects) = (PyList::empty(py), Objects::default());
         for (u, v, key, old, new) in &self.inner.edge_attr_changes {
             objects.next(py)?;
-            out.append((&**u, &**v, &**key, slot(old)?, slot(new)?))?;
+            out.append((
+                &**u,
+                &**v,
+                &**key,
+                option_to_py(py, old, value)?,
+                option_to_py(py, new, value)?,
+            ))?;
         }
         Ok(out)
     }

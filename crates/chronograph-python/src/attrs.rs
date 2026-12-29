@@ -253,13 +253,17 @@ pub(crate) fn _float_from_bits(bits: u64) -> f64 {
     f64::from_bits(bits)
 }
 
-/// An optional value as a Python object (`None` for "not set"), with a check now and then.
+/// [`value_to_py`] or [`value_to_pickle`].
+pub(crate) type ValueToPy<'py> = fn(Python<'py>, &core::Value) -> PyResult<Bound<'py, PyAny>>;
+
+/// An optional value as a Python object, as `convert` makes it (`None` for "not set").
 pub(crate) fn option_to_py<'py>(
     py: Python<'py>,
     value: &Option<core::Value>,
+    convert: ValueToPy<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
     match value {
-        Some(v) => value_to_py(py, v),
+        Some(v) => convert(py, v),
         None => Ok(py.None().into_bound(py)),
     }
 }
