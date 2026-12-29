@@ -982,6 +982,8 @@ check("ontology reasoners follow versions; alignments are evaluated, repaired an
   const index = cg.call("index", { snapshot: root.snapshot, kind: "reasoner", policy: "dynamic" });
   assert.deepEqual([index.kind, index.profile, index.unsatisfiable], ["reasoner", "owl-rl", 1]);
   assert.deepEqual(cg.call("index_read", { index: index.index, query: "unsatisfiable" }).classes, [ex("CatDog")]);
+  assert.deepEqual(cg.call("index_read", { index: index.index, query: "subclasses", class: ex("Animal") }).classes,
+    [ex("Animal"), ex("Cat"), ex("CatDog")]);
   const steps = cg.call("explain", { index: index.index, triple: [ex("tom"), type, ex("Animal")] });
   assert.deepEqual([steps[0].rule, steps[0].kind], ["cax-sco", "inferred"]);
   const next = cg.call("rdf_commit", { parent: root.snapshot, data: `${doc}:kitty a :Cat .\n`, format: "turtle" });

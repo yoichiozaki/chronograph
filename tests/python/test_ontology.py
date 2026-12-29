@@ -900,6 +900,24 @@ PREFIX rdfs: <{RDFS}>
 """
         self.s = rdf.parse(self.doc, "turtle", message="v1")
 
+    def test_literal_subjects_are_not_rdf_entailments(self) -> None:
+        one = literal("1", XSD + "integer")
+        r = ours(ntriples({(EX + "a", EX + "p", one)}), "owl-rl")
+        triple = (one, OWL + "sameAs", one)
+        self.assertNotIn(triple, r)
+        self.assertIsNone(r.explain(triple))
+
+    def test_queries_for_one_class_match_all_subsumptions(self) -> None:
+        for profile in ("rdfs", "owl-rl"):
+            r = ontology.reasoner(self.s, profile)
+            pairs = r.subsumptions()
+            for c in r.classes():
+                self.assertEqual(r.superclasses(c), sorted([c] + [b for a, b in pairs if a == c]))
+                self.assertEqual(r.subclasses(c), sorted([c] + [a for a, b in pairs if b == c]))
+            for c in (EX + "tom", EX + "unknown"):
+                self.assertEqual(r.superclasses(c), [])
+                self.assertEqual(r.subclasses(c), [])
+
     def test_queries_explanations_and_materialization(self) -> None:
         r = ontology.reasoner(self.s)
         self.assertEqual((r.profile, r.mode, r.policy), ("owl-rl", "build", "conservative"))
