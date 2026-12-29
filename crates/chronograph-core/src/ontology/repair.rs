@@ -661,16 +661,8 @@ fn greedy(s: &mut Session, weight: &[u64]) -> Result<(Vec<usize>, Vec<Conflict>)
             continue;
         }
         removed.push(i);
-        let class = &left[0];
-        let e = rt
-            .explain_unsatisfiable(class)?
-            .ok_or_else(|| Error::Algorithm(format!("{class} has no derivation")))?;
-        let set: Vec<usize> = s.premises(&e).into_iter().collect();
-        conflicts.push(Conflict {
-            class: class.clone(),
-            correspondences: set,
-            explanation: e,
-        });
+        // Every conflict of this class contains `i`: without it the class is satisfiable.
+        conflicts.push(s.conflict(&rt, &left[0])?);
     }
     Ok((removed, conflicts))
 }

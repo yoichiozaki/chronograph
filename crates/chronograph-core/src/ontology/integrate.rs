@@ -15,10 +15,9 @@ use crate::rdf::dataset::relabel_id;
 use crate::rdf::mapping::{edge_key, plain_record};
 use crate::rdf::{Graphs, RdfQuad, RdfView};
 
-use super::align::{Correspondence, Entities, Vocabulary, entities};
+use super::align::{Correspondence, Entities, Vocabulary, entities, language_term};
 use super::reasoner::Reasoner;
 use super::repair::{Repair, RepairOptions, TripleIds, check_alignment, repair};
-use super::{OWL_NOTHING, OWL_THING};
 
 /// The attribute keys of a correspondence's triple in an integrated snapshot: its confidence,
 /// its matcher and the provenance given to [`integrate`]. Written as the annotations
@@ -150,7 +149,8 @@ impl IntegrateOptions {
 pub struct IntegrationReport {
     /// Triples of the integrated snapshot.
     pub triples: usize,
-    /// Named classes of the integrated ontology (`owl:Thing` and `owl:Nothing` excluded).
+    /// Named classes of the integrated ontology (terms of RDF, RDFS, OWL and XSD excluded, such
+    /// as `owl:Thing` and `rdfs:Resource`).
     pub classes: usize,
     /// Nodes of the taxonomy: groups of equivalent classes.
     pub groups: usize,
@@ -185,10 +185,10 @@ pub struct Integration {
     /// added.
     pub snapshot: Snapshot,
     /// The taxonomy view: a simple directed graph (a new lineage) with one node per group of
-    /// equivalent named classes (its smallest IRI; node attribute `members`, the sorted list of
-    /// its classes, and `ontologies`, `["a"]`, `["b"]` or `["a", "b"]`: whose classes they are)
-    /// and an edge of weight 1 from each group to each of its direct superclass groups (the
-    /// transitive reduction).
+    /// equivalent named classes, without the terms of RDF, RDFS, OWL and XSD (its smallest IRI;
+    /// node attribute `members`, the sorted list of its classes, and `ontologies`, `["a"]`,
+    /// `["b"]` or `["a", "b"]`: whose classes they are) and an edge of weight 1 from each group to
+    /// each of its direct superclass groups (the transitive reduction).
     pub taxonomy: Snapshot,
     /// The repair, when one was requested.
     pub repair: Option<Repair>,
@@ -280,7 +280,7 @@ pub fn integrate(
         g.add_records(&items)?;
         let snapshot = g.commit(&options.message);
         let reasoner = Reasoner::build_with(&snapshot, reasoning.profile, reasoning.datalog())?;
-        let (taxonomy, report) = taxonomy(&reasoner, a, b)?;
+        let (taxonomy, report) = taxonomy(&reasoner, a, b, &kept)?;
         Ok((snapshot, reasoner, taxonomy, report))
     })?;
     report.triples = snapshot.parallel_edge_count()?;
@@ -300,17 +300,23 @@ pub fn integrate(
 }
 
 /// Which of the two ontologies a class comes from: those that have it as a class, or, for a
-/// class that only the reasoner recognizes as one, those whose default graph mentions it.
-struct Sources {
+/// class that only the reasoner recognizes as one, those whose default graph mentions it. A class
+/// that neither mentions comes from the side that a correspondence names it on.
+struct Sources<'a> {
     classes: [Entities; 2],
     views: [RdfView; 2],
+    ends: [BTreeSet<&'a str>; 2],
 }
 
-impl Sources {
-    fn new(a: &Snapshot, b: &Snapshot) -> Result<Sources> {
+impl<'a> Sources<'a> {
+    fn new(a: &Snapshot, b: &Snapshot, written: &'a [Correspondence]) -> Result<Sources<'a>> {
         Ok(Sources {
             classes: [entities(a)?.0, entities(b)?.0],
             views: [RdfView::new(a)?, RdfView::new(b)?],
+            ends: [
+                written.iter().map(|c| c.source.as_str()).collect(),
+                written.iter().map(|c| c.target.as_str()).collect(),
+            ],
         })
     }
 
@@ -319,21 +325,32 @@ impl Sources {
         if listed != [false; 2] {
             return listed;
         }
-        [0, 1].map(|i| {
+        let mentioned = [0, 1].map(|i| {
             let v = &self.views[i];
-            let mentioned = |quads: Vec<RdfQuad>| quads.iter().any(|q| q.graph().is_none());
-            mentioned(v.quads_with_subject(class)) || mentioned(v.quads_with_object(class))
-        })
+            let any = |quads: &[RdfQuad]| quads.iter().any(|q| q.graph().is_none());
+            any(&v.quads_with_subject(class))
+                || any(&v.quads_with_object(class))
+                || any(v.quads_with_predicate(class))
+        });
+        if mentioned != [false; 2] {
+            return mentioned;
+        }
+        [0, 1].map(|i| self.ends[i].contains(class))
     }
 }
 
 /// The taxonomy view of a reasoner's classes and the counts that come with it.
-fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, IntegrationReport)> {
-    let sources = Sources::new(a, b)?;
+fn taxonomy(
+    r: &Reasoner,
+    a: &Snapshot,
+    b: &Snapshot,
+    written: &[Correspondence],
+) -> Result<(Snapshot, IntegrationReport)> {
+    let sources = Sources::new(a, b, written)?;
     let classes: Vec<String> = r
         .classes()
         .into_iter()
-        .filter(|c| c != OWL_THING && c != OWL_NOTHING)
+        .filter(|c| !language_term(c))
         .collect();
     let known: BTreeSet<&str> = classes.iter().map(String::as_str).collect();
     let listed = known.iter().inspect(|_| cancel::poll_by(4));
