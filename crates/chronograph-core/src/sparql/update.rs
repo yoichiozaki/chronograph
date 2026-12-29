@@ -150,8 +150,8 @@ fn effect(
                     .as_ref()
                     .map_or("the default graph".into(), |g| format!("<{}>", g.as_str()));
                 return Err(Error::InvalidArgument(format!(
-                    "LOAD <{}> into {target} is not supported: Chronograph does not fetch \
-                     documents (add it with rdf::append_into)",
+                    "LOAD <{}> into {target} is not supported without a function that \
+                     fetches the document (Chronograph opens no connection)",
                     source.as_str()
                 )));
             }

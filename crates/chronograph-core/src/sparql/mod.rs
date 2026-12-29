@@ -16,7 +16,11 @@
 //! `GROUP_CONCAT`; `ORDER BY`, `DISTINCT`, `REDUCED`, `LIMIT` and `OFFSET`; `FROM`,
 //! `FROM NAMED` and `GRAPH`; the built-in functions of section 17.4 (`REGEX` and `REPLACE` on
 //! the XPath regular expressions of [`crate::regex`]) and the XSD casts. Not supported:
-//! `SERVICE` (federation), `LOAD` and entailment regimes.
+//! entailment regimes.
+//!
+//! This library opens no connection. `SERVICE` (federation) and `LOAD` are answered by functions of the
+//! caller, [`Service`] and [`Loader`] in the options; without them they are errors. [`read_results`] reads
+//! what an endpoint sends. Standing queries, [`query_history`] and SHACL have no `SERVICE`.
 //!
 //! From SPARQL 1.2 (the working draft of 22 December 2026) come triple terms `<<( s p o )>>`,
 //! reified triples `<< s p o ~ r >>` and annotations `s p o {| p o |}` in patterns and templates,
@@ -540,8 +544,8 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Ass
 /// Runs a SPARQL Update request on a workspace that holds RDF (a directed multigraph),
 /// all or nothing: on error the workspace and its pending changes are unchanged. Supported:
 /// `INSERT DATA`, `DELETE DATA`, `DELETE WHERE`, `DELETE` / `INSERT ... WHERE` (with `WITH`
-/// and `USING`), `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY`; `LOAD` is refused (it
-/// would fetch a document), except with `SILENT`. Empty graphs are not represented, so
+/// and `USING`), `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY`, and `LOAD` with a
+/// [`Loader`] in the options (without one it is an error, or does nothing if it is `SILENT`). Empty graphs are not represented, so
 /// `CREATE` changes nothing and `CLEAR` / `DROP` of a graph without triples is an error
 /// unless `SILENT`. Errors as for [`query`].
 ///

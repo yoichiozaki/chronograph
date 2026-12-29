@@ -592,7 +592,10 @@ impl<'s> Translator<'s> {
             other => unreachable!("a service is a variable or an IRI, not {other:?}"),
         };
         self.refused.get_or_insert_with(|| {
-            format!("SERVICE {service} is not supported (federated queries need a network)")
+            format!(
+                "SERVICE {service} is not supported here: Chronograph opens no connection (queries and \
+                 updates take a function that asks the service)"
+            )
         });
     }
 

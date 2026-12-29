@@ -24,7 +24,7 @@ import datetime
 import decimal
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NoReturn, SupportsIndex, TypeAlias
+from typing import Any, NoReturn, SupportsIndex, TypeAlias
 
 from chronograph import rdf
 from chronograph._errors import InvalidValueError
@@ -45,9 +45,6 @@ from chronograph._native import (
 from chronograph._query import _index
 from chronograph._standing import QueryHistory, _history
 from chronograph._types import Mode, Policy, StandingSparqlStats
-
-if TYPE_CHECKING:
-    from typing_extensions import Buffer
 
 __all__ = [
     "Param",
@@ -456,7 +453,7 @@ def to_xml(result: Solutions | bool) -> str:
     raise _no_result_set(result)
 
 
-def read_results(data: str | Buffer, format: str) -> Solutions | bool:
+def read_results(data: str | bytes | bytearray | memoryview, format: str) -> Solutions | bool:
     """Reads the result of a ``SELECT`` or ``ASK`` query that another program has written, for example
     the answer of a SPARQL endpoint, into what :func:`query` returns.
 
@@ -489,7 +486,7 @@ def update(
     now: datetime.datetime | str | None = None,
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
-    load: Callable[[str], tuple[str | Buffer, str] | Snapshot] | None = None,
+    load: Callable[[str], tuple[str | bytes | bytearray | memoryview, str] | Snapshot] | None = None,
     service: Callable[[str, str], Solutions] | None = None,
 ) -> UpdateResult:
     """Runs a SPARQL Update request on a workspace that holds RDF (a directed multigraph),

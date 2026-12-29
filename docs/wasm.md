@@ -293,6 +293,12 @@ writes expanded JSON-LD and accepts `use_native_types` and `use_rdf_type` (both 
 default). Readers and writer accept `rdf_direction` (`"i18n-datatype"` or `"compound-literal"`).
 Pass the document itself as a string to keep its number tokens and syntax error positions.
 
+SPARQL's `SERVICE` and `LOAD` are errors here (with `SILENT`, one solution without bindings and nothing). In
+Rust and Python the caller hands over [functions that answer them](sparql.md#other-endpoints-service), but a call
+of this module cannot wait in the middle for an answer that JavaScript gets with `fetch`, which comes later. Make
+the request before the call: `sparql_read_results` reads what an endpoint sends, and `rdf_append` adds a document
+to a snapshot.
+
 Version IDs are strings (`"3:7"`), valid within the module instance.
 
 **Edits** (the `edits` list of `create`, `commit`, `execute` and each entry of `advance`) apply in
