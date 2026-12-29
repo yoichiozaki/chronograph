@@ -1088,6 +1088,31 @@ fn the_conservative_policy_rebuilds_after_removals_the_shapes_read() {
 }
 
 #[test]
+fn the_path_of_a_deactivated_property_shape_is_not_read() {
+    let s = shapes(
+        "ex:S sh:targetNode ex:a ;
+           sh:property [ sh:path ex:p ; sh:maxCount 1 ; sh:deactivated true ] .",
+    );
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a ex:p ex:b , ex:c .");
+    let before = g.commit("before");
+    load(&mut g, "ex:a ex:p ex:b .");
+    let after = g.commit("after");
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        let v = Validator::build_with(&before, &s, policy, None).unwrap();
+        assert!(v.conforms());
+        let moved = v.at(&after).unwrap();
+        let st = moved.stats();
+        assert_eq!(
+            (st.mode, st.affected_focus_nodes, st.work),
+            (UpdateMode::Incremental, 0, 0),
+            "{st:?}"
+        );
+        check_equal_to_fresh(&moved, "a deactivated shape");
+    }
+}
+
+#[test]
 fn updates_validate_as_many_focus_nodes_as_a_change_reaches() {
     // Every member reaches every other member through the club: one new member affects all.
     let s = shapes(

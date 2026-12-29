@@ -838,9 +838,12 @@ impl<'g> Compiler<'g> {
             None => None,
         };
         let targets = targets(g, node)?;
+        // Every node conforms to a deactivated shape, which reads nothing, but its parameters are
+        // checked.
+        let used = !deactivated || self.checking;
         let entry = self.entries[self.shapes.len()];
         let (mut start, mut value) = (entry, entry);
-        if let Some(p) = &path {
+        if let Some(p) = path.as_ref().filter(|_| used) {
             if self.has_queries(node) {
                 start = self.state();
                 self.access.edge(entry, Step::Eps, start);
@@ -862,8 +865,7 @@ impl<'g> Compiler<'g> {
             cycle: *cycle,
             can_fail: false,
         };
-        // Every node conforms to a deactivated shape, but its parameters are checked.
-        if !deactivated || self.checking {
+        if used {
             shape.constraints = self.constraints(node, entry, value)?;
             self.queries(&mut shape)?;
         }
