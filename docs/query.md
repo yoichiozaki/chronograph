@@ -164,6 +164,8 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   `QuerySyntaxError`. These patterns use only variables already bound (and anonymous elements);
   with new variables write a subquery, `EXISTS { MATCH pattern [WHERE condition] }` (it may also
   end with `RETURN`), which reads the graph with the row's variables and is whether it has a row.
+  In the `WHERE` of a `WITH` that aggregates or is `DISTINCT` these are the columns and the
+  variables that are items; the name of any other variable before it is a new variable there.
   Both see the variables of the comprehensions and quantifiers around them:
   `[x IN ns WHERE (x)-->()]`.
 

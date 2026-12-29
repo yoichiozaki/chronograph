@@ -1775,6 +1775,158 @@ fn aggregates_in_order_by_read_the_rows_before_the_projection() {
     }
 }
 
+/// After aggregation or `DISTINCT` too, a column hides the variable of its name: a naive
+/// computation, and the same projection of rows that are distinct anyway without `DISTINCT`.
+#[test]
+fn columns_hide_variables_after_distinct_and_aggregation() {
+    let snap = Graph::directed().commit("");
+    let rows = "UNWIND [[1, 2], [2, 1], [3, 0], [0, 3]] AS p WITH p[0] AS a, p[1] AS b";
+    let ask = |text: &str| -> Vec<Vec<i64>> {
+        let int = |v: &Value| match v {
+            Value::Int(x) => *x,
+            other => panic!("{text}: {other:?}"),
+        };
+        let r = run(&snap, &format!("{rows} {text}"));
+        r.rows
+            .iter()
+            .map(|row| row.iter().map(int).collect())
+            .collect()
+    };
+    let up = [[0, 3], [1, 2], [2, 1], [3, 0]];
+    let down = [[3, 0], [2, 1], [1, 2], [0, 3]];
+    for (text, expected) in [
+        (
+            "WITH DISTINCT a AS b, b AS c WHERE b = 1 RETURN b, c",
+            &up[1..2],
+        ),
+        (
+            "WITH a AS b, b AS c, count(*) AS n WHERE b = 1 RETURN b, c",
+            &up[1..2],
+        ),
+        ("RETURN DISTINCT a AS b, b AS c ORDER BY b", &up),
+        (
+            "RETURN DISTINCT a AS b, b AS c ORDER BY b DESC LIMIT 1",
+            &down[..1],
+        ),
+        ("RETURN a AS b, sum(b) AS a ORDER BY a", &down),
+        // The aggregate still reads the variable.
+        (
+            "RETURN a AS b, sum(b) AS a ORDER BY sum(b) + b, sum(b)",
+            &down,
+        ),
+    ] {
+        assert_eq!(ask(text), expected, "{text}");
+    }
+    for items in [
+        "a AS b, b AS c",
+        "b AS a, a AS b",
+        "a AS a, b AS b",
+        "a % 3 AS a, a AS b, b AS c",
+        "a AS b, b + 1 AS c",
+        "a AS b, b + 1 AS a",
+        "a + 1 AS a, b + 1 AS b",
+    ] {
+        for key in ["a", "b", "-b", "a + 1", "b + 1", "b + 1 + a", "a % 3 - b"] {
+            for rest in [
+                format!("ORDER BY {key}"),
+                format!("ORDER BY {key} DESC LIMIT 2"),
+                format!("WHERE {key} > 1"),
+            ] {
+                let expected = ask(&format!("WITH {items}, 1 AS n {rest} RETURN *"));
+                for text in [
+                    format!("WITH DISTINCT {items}, 1 AS n {rest} RETURN *"),
+                    format!("WITH {items}, count(*) AS n {rest} RETURN *"),
+                ] {
+                    assert_eq!(ask(&text), expected, "{text}");
+                }
+            }
+        }
+    }
+}
+
+/// After aggregation or `DISTINCT`, a subquery reads the columns (and variables that are items);
+/// every other name is a new variable in it: brute force on the arcs.
+#[test]
+fn subqueries_after_distinct_and_aggregation_may_use_the_names_that_are_gone() {
+    for seed in 0..60 {
+        let snap = random_graph(3_000 + seed);
+        let arcs = arcs(&snap);
+        let leads = |a: &str, b: &str| arcs.iter().any(|(u, v, _)| u == a && v == b);
+        let starts: BTreeSet<&String> = arcs.iter().map(|(a, ..)| a).collect();
+        let ends: BTreeSet<&String> = arcs.iter().map(|(_, b, _)| b).collect();
+        let both: Vec<Vec<Value>> = starts.intersection(&ends).map(|a| vec![s(a)]).collect();
+        let ask = |text: &str| run(&snap, &format!("MATCH (a)-->(b) {text}")).rows;
+        for text in [
+            "WITH a, count(*) AS n WHERE EXISTS { MATCH (b)-->(a) } RETURN id(a) ORDER BY id(a)",
+            "WITH DISTINCT a WHERE EXISTS { MATCH (b)-->(a) } RETURN id(a) ORDER BY id(a)",
+            // A variable that is an item is read from its column.
+            "WITH DISTINCT a AS x WHERE EXISTS { MATCH (b)-->(a) } RETURN id(x) ORDER BY id(x)",
+            "WITH a AS x, count(*) AS n WHERE EXISTS { MATCH (b)-->(x) WHERE \
+             EXISTS { MATCH (b)-->(a) } } RETURN id(x) ORDER BY id(x)",
+            "WITH DISTINCT a AS x WHERE any(y IN [x] WHERE EXISTS { MATCH (b)-->(a) WHERE a = y }) \
+             RETURN id(x) ORDER BY id(x)",
+        ] {
+            assert_eq!(ask(text), both, "seed {seed}: {text}");
+        }
+        // The column `a` hides the variable `a`, although that is an item too.
+        let back: Vec<Vec<Value>> = arcs
+            .iter()
+            .filter(|(x, a, _)| leads(a, x))
+            .map(|(x, a, _)| vec![s(x), s(a)])
+            .collect();
+        for text in [
+            "WITH DISTINCT b AS a, a AS x WHERE EXISTS { MATCH (a)-->(x) } \
+             RETURN id(x), id(a) ORDER BY id(x), id(a)",
+            "WITH b AS a, a AS x, count(*) AS n WHERE (a)-->(x) \
+             RETURN id(x), id(a) ORDER BY id(x), id(a)",
+        ] {
+            assert_eq!(ask(text), back, "seed {seed}: {text}");
+        }
+        let ids =
+            |order: &[&String]| -> Vec<Vec<Value>> { order.iter().map(|a| vec![s(a)]).collect() };
+        let mut order: Vec<&String> = starts.iter().copied().collect();
+        order.sort_by_key(|a| (ends.contains(a), *a));
+        assert_eq!(
+            ask(
+                "WITH DISTINCT a ORDER BY EXISTS { MATCH (b)-->(a) }, id(a) \
+                 RETURN id(a)"
+            ),
+            ids(&order),
+            "seed {seed}"
+        );
+        // Inside an aggregate it reads the rows before the projection.
+        let returned = |a: &str| {
+            let back = arcs.iter().filter(|(u, v, _)| u == a && leads(v, a));
+            back.count()
+        };
+        order.sort_by_key(|a| (returned(a), *a));
+        assert_eq!(
+            ask("WITH a, count(*) AS n \
+                 ORDER BY sum(CASE WHEN EXISTS { MATCH (b)-->(a) } THEN 1 ELSE 0 END), id(a) \
+                 RETURN id(a)"),
+            ids(&order),
+            "seed {seed}"
+        );
+    }
+    let snap = random_graph(0);
+    for (text, why) in [
+        (
+            "MATCH (a)-->(b) WITH DISTINCT a WHERE (a)-->(b) RETURN a",
+            "cannot introduce the variable `b`",
+        ),
+        // The variable of the comprehension must not capture the column.
+        (
+            "MATCH (a)-->(b) WITH DISTINCT a AS x WHERE any(x IN [1] WHERE (a)-->()) RETURN x",
+            "`a` is not one",
+        ),
+    ] {
+        let e = query(&snap, text, &BTreeMap::new())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(why), "{text}: {e}");
+    }
+}
+
 /// A subquery inside a comprehension or quantifier reads its variable: the same tests as for the
 /// variable of a row, and as brute force on the arcs.
 #[test]
