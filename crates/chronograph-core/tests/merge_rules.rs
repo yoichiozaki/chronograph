@@ -2923,6 +2923,60 @@ fn what_the_caller_has_refused_does_not_come_with_something_else() {
     assert!(!moved.has_edge("shop", "mall"));
 }
 
+/// A shop that a merge has kept has lost a road and its price since, because the new base has taken them away. If
+/// the caller has to be asked about the shop once more, the answer does not bring them back from the merged version.
+#[test]
+fn what_a_node_has_lost_does_not_come_back_with_an_answer() {
+    for kind in kinds().filter(|kind| kind.nodes == Nodes::Explicit) {
+        let key = if kind.multi { "x" } else { "" };
+        let road = |from: &str| (from.to_string(), "shop".to_string(), key.to_string());
+        let without = |world: &World, id: &str| {
+            let mut out = world.clone();
+            out.nodes.remove(id);
+            out.links.retain(|(u, v, _), _| u != id && v != id);
+            out
+        };
+        let mut all = World::default();
+        for id in ["bank", "depot", "mall"] {
+            all.nodes.insert(id.into(), Bag::new());
+        }
+        let of_shop = [("name", "Corner".into()), ("price", Value::Int(10))];
+        let of_shop = of_shop.map(|(key, value)| (key.to_string(), value));
+        all.nodes.insert("shop".into(), Bag::from(of_shop));
+        all.links = BTreeMap::from(["depot", "mall"].map(|from| (road(from), (1, Bag::new()))));
+        let base = commit(&empty(kind), &all);
+
+        let closed = commit(&base, &without(&all, "shop"));
+        let mut linked = all.clone();
+        linked.links.insert(road("bank"), (1, Bag::new()));
+        let linked = commit(&base, &linked);
+        let merged = merge_with(&closed, &linked, "", None, theirs()).unwrap();
+        assert_eq!(content(&merged), content(&linked));
+
+        let mut less = all.clone();
+        less.links.remove(&road("depot"));
+        less.nodes.get_mut("shop").unwrap().remove("price");
+        let first = commit(&base, &less);
+        let mut expected = less.clone();
+        expected.links.insert(road("bank"), (1, Bag::new()));
+        let moved = rebase_with(&merged, &first, kind.nodes).unwrap();
+        assert_eq!(content(&moved), expected, "{kind:?}");
+
+        // Without the bank, the new road is in question, and the shop with it.
+        let second = commit(&first, &without(&less, "bank"));
+        let mut asked = Vec::new();
+        let rule = MergeOptions::new().with_resolver(|conflict| {
+            asked.push(conflict.clone());
+            Ok(Resolution::Theirs)
+        });
+        let moved = rebase_with(&moved, &second, rule).unwrap();
+        let about_shop =
+            |c: &Conflict| matches!(c, Conflict::MissingEndpoint { node, .. } if node == "shop");
+        assert!(asked.iter().any(about_shop), "{kind:?}: {asked:?}");
+        assert_eq!(content(&moved), expected, "{kind:?}");
+    }
+}
+
 /// Something that the merge has brought back from the merged version is in question if the others have something
 /// else there by now, also where it was in no conflict itself.
 #[test]

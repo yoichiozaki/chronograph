@@ -2720,6 +2720,14 @@ MUTATIONS = [
         target="merge_rules",
     ),
     Mutation(
+        "an answer brings back what the new base of a merge that is made again has taken away",
+        AGAIN,
+        "            .extend(again.wanted(true).map(|(id, _)| id.clone()));",
+        "            .extend(again.wanted(true).map(|(id, _)| id.clone()).take(0));",
+        "what_a_node_has_lost_does_not_come_back_with_an_answer",
+        target="merge_rules",
+    ),
+    Mutation(
         "a merge that is made again asks about its conflicts once more",
         DECIDED,
         "            if here.is_some_and(|merge| merge.has_had(conflict, tip)) {\n",
