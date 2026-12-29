@@ -466,6 +466,18 @@ impl Datalog {
             })?;
         let prog = &inner.program;
         let mut stats = DatalogStats::new(UpdateMode::Incremental);
+        if path.is_empty() {
+            return Ok(Datalog {
+                inner: Arc::new(Inner {
+                    program: prog.clone(),
+                    snapshot: target.clone(),
+                    options: inner.options,
+                    store: inner.store.clone(),
+                    stats: Arc::new(stats),
+                    full: inner.full,
+                }),
+            });
+        }
         stats.version_steps = path.len() as u64;
         let used = prog.used();
         let (deleted, inserted) = edb::changes(me, target, &path, used);

@@ -121,6 +121,16 @@ def long_calls() -> dict[str, Call]:
 class Timeouts(unittest.TestCase):
     calls: dict[str, Call]
 
+    def test_datalog_polls_inside_one_list_of_labels(self) -> None:
+        g = cg.Graph()
+        g.add_node("a", {"labels": list(map(str, range(60_000)))})
+        snapshot = g.commit()
+        begin = time.monotonic()
+        with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0.1):
+            while True:
+                cg.datalog(snapshot, "has(L) :- label(_, L).")
+        self.assertLess(time.monotonic() - begin, 0.1 + SOON)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.calls = long_calls()
