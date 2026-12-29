@@ -187,6 +187,13 @@ mod tests {
 
     /// No validation gives such a result, because an edge without a predicate is no triple.
     #[test]
+    fn focus_nodes_are_stored_under_their_fnv_1a_hash() {
+        let key = super::super::key;
+        assert_eq!(key(7, "foobar"), [7, 0x8594_4171, 0xf739_67e8]);
+        assert_eq!(key(0, ""), [0, 0xcbf2_9ce4, 0x8422_2325]);
+    }
+
+    #[test]
     fn a_path_that_no_graph_can_have_is_an_error() {
         let report = |predicate: &str| {
             let steps =

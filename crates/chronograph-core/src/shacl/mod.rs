@@ -176,6 +176,7 @@ use crate::cancel;
 use crate::datalog::tree::Tree;
 use crate::diff::compose_all;
 use crate::error::{Error, Result};
+use crate::fnv;
 use crate::graph::Snapshot;
 use crate::once::Once;
 use crate::ontology::Reasoner;
@@ -531,11 +532,7 @@ type Bucket = Arc<[(Arc<str>, Results)]>;
 
 /// The key of a (root shape, focus node) pair: the root's index and the focus node's hash.
 fn key(root: usize, focus: &str) -> [u32; 3] {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in focus.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
+    let h = fnv::extend(fnv::EMPTY, focus.as_bytes());
     [root as u32, (h >> 32) as u32, h as u32]
 }
 

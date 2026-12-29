@@ -13,6 +13,7 @@ use crate::attrs::{Attrs, Value};
 use crate::bigint::{BigInt, ratio_to_f64};
 use crate::cancel::poll_by;
 use crate::error::{Error, Result};
+use crate::fnv;
 use crate::rational::Rational;
 
 /// A value during evaluation: attribute values plus nodes and edges, identified by the node
@@ -128,15 +129,8 @@ pub(crate) struct NameHasher(u64);
 
 impl Hasher for NameHasher {
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 {
-            0xcbf2_9ce4_8422_2325
-        } else {
-            self.0
-        };
-        for &b in bytes {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-        self.0 = h;
+        let state = if self.0 == 0 { fnv::EMPTY } else { self.0 };
+        self.0 = fnv::extend(state, bytes);
     }
 
     fn finish(&self) -> u64 {
