@@ -53,9 +53,9 @@ pub(super) fn new_label(kind: &str, n: u64) -> Arc<str> {
 /// Adds a document to the dataset that `g` holds: the RDF merge of the two, in which the blank nodes
 /// of the document are new ones. All or nothing.
 pub(crate) fn append(g: &mut Graph, document: &Dataset, work_limit: Option<u64>) -> Result<()> {
-    let new = |label: &Arc<str>| Term::blank_unchecked(format!("new {label}").into());
+    let mut new = |label: &Arc<str>| Term::blank_unchecked(format!("new {label}").into());
     let quads = document.quads().iter().inspect(|_| poll());
-    let quads = quads.map(|q| replace_blanks(q, &mut { new }));
+    let quads = quads.map(|q| replace_blanks(q, &mut new));
     let quads: Vec<Quad> = quads.collect();
     g.transaction(|g| {
         let store = Store::of_graph(g);

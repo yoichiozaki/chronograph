@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term, Triple};
 use chronograph_core::sparql::{
-    self, Query, QueryOptions, QueryResult, ResultsFormat, Service, Update, UpdateOptions,
+    self, Document, Loader, Query, QueryOptions, QueryResult, ResultsFormat, Service, Update,
+    UpdateOptions,
 };
 use chronograph_core::{Error, Graph, Nodes, Snapshot, Value, diff, merge_with};
 use common::{ONE_IN, small_stack};
@@ -7267,4 +7268,107 @@ fn the_answers_of_a_service_are_checked() {
         sparql::standing_query(&near, text, &other),
         Err(Error::InvalidArgument(_))
     ));
+}
+
+/// `LOAD` with a function that has these documents.
+fn library(documents: Vec<(&'static str, Document)>) -> UpdateOptions {
+    let load = Loader::new(move |iri| {
+        let found = documents.iter().find(|(name, _)| *name == iri.as_str());
+        let missing = || Error::InvalidArgument(format!("no document {}", iri.as_str()));
+        found
+            .map(|(_, document)| document.clone())
+            .ok_or_else(missing)
+    });
+    UpdateOptions {
+        load: Some(load),
+        ..UpdateOptions::default()
+    }
+}
+
+/// `LOAD` is `append_into` with the IRI of the document as its base.
+#[test]
+fn load_adds_a_document_as_append_does() {
+    let document = "<> <p> _:x . _:x <q> <<( <a> <p> _:x )>> . <a> <p> <b> {| <q> 1 |} .
+        GRAPH <g> { _:x <p> <../up> } GRAPH _:x { <a> <p> 2 }";
+    let here = "http://example.org/dir/doc";
+    let options = ParseOptions {
+        base: Some(here.into()),
+        ..ParseOptions::default()
+    };
+    let snapshot = rdf::parse(document, Format::TriG, &options, "").unwrap();
+    let dataset = rdf::to_dataset(&snapshot).unwrap();
+    let library = library(vec![
+        (here, Document::Text(document.into(), Format::TriG)),
+        ("urn:snapshot", Document::Dataset(dataset)),
+    ]);
+    let start = parse("_:x <urn:p> _:y . _:y <urn:p> _:x .", Format::Turtle);
+    for (iri, times) in [
+        (here, 1),
+        (here, 2),
+        ("urn:snapshot", 1),
+        ("urn:snapshot", 2),
+    ] {
+        for start in [&start, &parse("", Format::Turtle)] {
+            let (mut g, mut expected) = (start.branch(), start.branch());
+            let text = vec![format!("LOAD <{iri}>"); times].join(" ; ");
+            let stats = sparql::update(&mut g, &text, &library).unwrap();
+            assert_eq!(stats.operations, times);
+            for _ in 0..times {
+                rdf::append_into(&mut expected, document, Format::TriG, &options).unwrap();
+            }
+            let (g, expected) = (g.commit(""), expected.commit(""));
+            assert_eq!(g.content_digest(), expected.content_digest(), "{text}");
+        }
+    }
+
+    // INTO is for the default graph of the document. What that puts where it is already counts once.
+    let mut g = start.branch();
+    let text = "LOAD <urn:doc> INTO GRAPH <urn:g>";
+    let twice = "<urn:a> <urn:p> 1 . <urn:g> { <urn:a> <urn:p> 1 } <urn:h> { <urn:a> <urn:p> 1 }";
+    let twice = self::library(vec![(
+        "urn:doc",
+        Document::Text(twice.into(), Format::TriG),
+    )]);
+    let stats = sparql::update(&mut g, text, &twice).unwrap();
+    assert_eq!((stats.inserted, stats.deleted), (2, 0));
+    let quads = rdf::to_dataset(&g.commit("")).unwrap().to_nquads();
+    let ground: Vec<&str> = quads.lines().filter(|l| l.starts_with("<urn:a>")).collect();
+    let one = "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    assert_eq!(
+        ground,
+        [format!("{one} <urn:g> ."), format!("{one} <urn:h> .")]
+    );
+}
+
+#[test]
+fn a_load_that_fails_undoes_the_request() {
+    let text = |t: &str| Document::Text(t.into(), Format::Turtle);
+    let library = library(vec![
+        ("urn:1", text("<urn:a> <urn:p> 1 .")),
+        ("urn:2", text("<urn:a> <urn:p> 2 .")),
+        ("urn:bad", text("<urn:a> <urn:p> 3 . <urn:a> <urn:p")),
+    ]);
+    let start = parse("<urn:a> <urn:p> 0 .", Format::Turtle);
+    let mut g = start.branch();
+    for (third, part) in [("urn:3", "no document urn:3"), ("urn:bad", "line 1")] {
+        let request = format!("LOAD <urn:1> ; LOAD <urn:2> ; LOAD <{third}>");
+        let error = sparql::update(&mut g, &request, &library).unwrap_err();
+        assert!(error.to_string().contains(part), "{error}");
+        assert!(!g.has_uncommitted_edits());
+        // Nothing of a document that is malformed further down is there.
+        let mut silent = start.branch();
+        let request = request.replace(
+            &format!("LOAD <{third}>"),
+            &format!("LOAD SILENT <{third}>"),
+        );
+        let stats = sparql::update(&mut silent, &request, &library).unwrap();
+        assert_eq!((stats.operations, stats.inserted), (3, 2));
+    }
+    let stopped = UpdateOptions {
+        load: Some(Loader::new(|_| Err(Error::Cancelled { timed_out: false }))),
+        ..UpdateOptions::default()
+    };
+    let error = sparql::update(&mut g, "CLEAR ALL ; LOAD SILENT <urn:1>", &stopped).unwrap_err();
+    assert_eq!(error, Error::Cancelled { timed_out: false });
+    assert!(!g.has_uncommitted_edits());
 }

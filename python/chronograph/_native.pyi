@@ -1797,6 +1797,7 @@ def _sparql_query(
     now: str | None = None,
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
+    service: Callable[[str, str], object] | None = None,
 ) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
 def _sparql_boolean(value: bool, format: str) -> str: ...
 def _sparql_read_results(data: str | Buffer, format: str) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
@@ -1808,6 +1809,7 @@ def _sparql_update(
     now: str | None = None,
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
+    load: Callable[[str], object] | None = None,
 ) -> tuple[int, int, int]: ...
 
 # Algorithm library (re-exported by chronograph.algorithms).

@@ -157,8 +157,13 @@ fn _sparql_solutions(
     format: &str,
 ) -> PyResult<String> {
     let rows = id_rows(rows)?;
-    py.compute(|| written(solutions(variables, rows).map(QueryResult::Solutions), format))?
-        .map_err(to_py_err)
+    py.compute(|| {
+        written(
+            solutions(variables, rows).map(QueryResult::Solutions),
+            format,
+        )
+    })?
+    .map_err(to_py_err)
 }
 
 /// Solutions of rows of node IDs.
