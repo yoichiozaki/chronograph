@@ -1372,10 +1372,10 @@ LISTS = 'r(X, Y) :- eattr(U, V, "x", X), eattr(U, V, "y", Y).'
 """A Datalog program whose facts hold the lists of a snapshot."""
 RESULTS = {"ExecuteResult", "RepositoryServer"}
 """The classes that the sweeps leave out: a QueryResult, and a server that would have to run."""
-SIGNED = {("", name) for name in ("timestamp", "start", "end", "demand", "subset_key")}
+SIGNED = {("", name) for name in ("timestamp", "start", "end", "demand", "subset_key", "offsets")}
 """The integer parameters that take negative values."""
 WIDE = {
-    *(("", name) for name in ("capacity", "demand", "cutoff")),
+    *(("", name) for name in ("capacity", "demand", "cutoff", "offsets")),
     *(("ego_graph", "radius"), ("power", "k")),
 }
 """The integer parameters of 128 bits, by function (or ``""``) and name."""
