@@ -132,6 +132,7 @@ __all__ = [
     "_sparql_boolean",
     "_sparql_query",
     "_sparql_query_history",
+    "_sparql_read_results",
     "_sparql_solutions",
     "_sparql_update",
     "_standing_query",

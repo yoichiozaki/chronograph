@@ -456,7 +456,11 @@ class Queries(unittest.TestCase):
     def test_results_are_read_back(self) -> None:
         rows = sparql.Solutions(
             ("a", "b"),
-            (("http://ex/a", '"x"@en--rtl'), (None, "_:b"), ('<<( _:b <http://ex/p> "1"^^<http://ex/t> )>>', '"\u00e9"')),
+            (
+                ("http://ex/a", '"x"@en--rtl'),
+                (None, "_:b"),
+                ('<<( _:b <http://ex/p> "1"^^<http://ex/t> )>>', '"\u00e9"'),
+            ),
         )
         for format, text in (("json", rows.to_json()), ("xml", rows.to_xml()), ("TSV", rows.to_tsv())):
             with self.subTest(format=format):
@@ -488,7 +492,8 @@ class Queries(unittest.TestCase):
     @unittest.skipIf(rdflib is None, "rdflib is not installed")
     def test_the_formats_of_rdflib_are_read(self) -> None:
         s = rdf.parse(
-            """@prefix : <http://ex/> . :a :p "x"@en, "a & <b>\\n\\t\\"", 1.5, true, :b ; :q "2026-01-01"^^:day .""", "turtle"
+            """@prefix : <http://ex/> . :a :p "x"@en, "a & <b>\\n\\t\\"", 1.5, true, :b ; :q "2026-01-01"^^:day .""",
+            "turtle",
         )
         text = "SELECT ?p ?o ?none { <http://ex/a> ?p ?o } ORDER BY ?p ?o"
         graph = rdflib.Graph().parse(data=rdf.serialize(s, "ntriples"), format="nt")
@@ -497,9 +502,11 @@ class Queries(unittest.TestCase):
         for format in ("json", "xml"):
             with self.subTest(format=format):
                 written = graph.query(text).serialize(format=format)
+                assert written is not None
                 got = sparql.read_results(written, format)
                 self.assertEqual(collections.Counter(_solutions(got).rows), want)
                 answer = graph.query("ASK { ?s ?p 1.5 }").serialize(format=format)
+                assert answer is not None
                 self.assertIs(sparql.read_results(answer, format), True)
 
     @unittest.skipIf(rdflib is None, "rdflib is not installed")
@@ -699,7 +706,7 @@ class Queries(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             sparql.query(near, silent, service=failing(KeyboardInterrupt()))
         with self.assertRaisesRegex(TypeError, "service must return Solutions, not int"):
-            sparql.query(near, silent, service=lambda *_: 1)  # type: ignore[arg-type, return-value]
+            sparql.query(near, silent, service=lambda *_: 1)  # type: ignore[arg-type]
         with self.assertRaisesRegex(TypeError, "service must be callable, not str"):
             sparql.query(near, text, service="urn:far")  # type: ignore[arg-type]
 
@@ -871,7 +878,10 @@ class Updates(unittest.TestCase):
     def test_the_caller_answers_load(self) -> None:
         documents: dict[str, Any] = {
             EX + "dir/a": ("<> <p> _:x . _:x <p> <../b> .", "turtle"),
-            EX + "utf16": ('<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>'.encode("utf-16"), "rdfxml"),
+            EX + "utf16": (
+                '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>'.encode("utf-16"),
+                "rdfxml",
+            ),
             EX + "snapshot": _snapshot(),
             EX + "bad": ("<> <p> 1 .\n<> <p", "turtle"),
             EX + "wrong": 3,
@@ -932,7 +942,7 @@ class Updates(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "service must be callable, not str"):
             sparql.update(g, pull, service="urn:far")  # type: ignore[arg-type]
         with self.assertRaisesRegex(RuntimeError, "in use"):
-            sparql.update(g, pull, service=lambda *_: g.commit())  # type: ignore[arg-type, return-value]
+            sparql.update(g, pull, service=lambda *_: g.commit())  # type: ignore[arg-type]
 
     def test_blank_nodes_keep_the_rdf_mapping(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)

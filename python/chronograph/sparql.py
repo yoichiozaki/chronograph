@@ -521,7 +521,5 @@ def update(
         now = now.isoformat()
     _callable("load", load)
     _callable("service", service)
-    operations, deleted, inserted = _sparql_update(
-        graph, text, bindings, base, now, seed, max_solutions, load, service
-    )
+    operations, deleted, inserted = _sparql_update(graph, text, bindings, base, now, seed, max_solutions, load, service)
     return UpdateResult(operations, deleted, inserted)
