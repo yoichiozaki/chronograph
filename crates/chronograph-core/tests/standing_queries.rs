@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use chronograph_core::query::{
-    ColumnKind, QueryChanges, StandingOptions, StandingQuery, column_kinds, query_history,
+    ColumnKind, QueryChanges, QueryOptions, StandingOptions, StandingQuery, column_kinds,
+    query_history, query_with,
 };
 use chronograph_core::{
     Error, Graph, QueryResult, Snapshot, UpdateMode, UpdatePolicy, Value, query,
@@ -783,6 +784,9 @@ struct Tally {
     errors: u64,
     feeds: u64,
     changed_rows: u64,
+    /// With a row limit: updates, and versions evaluated from scratch.
+    limited: u64,
+    over_the_limit: u64,
 }
 
 thread_local! {
@@ -850,6 +854,73 @@ fn fits(cell: &Value, kind: Option<ColumnKind>) -> bool {
         (Value::List(items), _) => items.iter().all(|item| fits(item, kind)),
         _ => kind.is_none(),
     }
+}
+
+/// Follows `versions` (each after those that it descends from) with row limits around the smallest one
+/// with which the query has a result on one of them, under both policies. A step counted too low shows
+/// as rows where a fresh query fails, one counted too high as another state than that of a build.
+fn limited_history(
+    rng: &mut Rng,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+    versions: &[Snapshot],
+) -> Result<(), String> {
+    let fresh = |s: &Snapshot, max_rows| {
+        let options = QueryOptions { max_rows };
+        query_with(s, text, params, &options)
+    };
+    let some = &versions[rng.below(versions.len() as u64) as usize];
+    let passes = |limit: &u64| !matches!(fresh(some, Some(*limit)), Err(Error::LimitExceeded(_)));
+    let needed = (0..12).map(|i| 1 << i).find(passes).unwrap_or(1 << 12);
+    let needed = (needed / 2..needed).find(passes).unwrap_or(needed);
+    for limit in [needed.saturating_sub(1), needed, needed + 1 + rng.below(4)] {
+        for policy in [UpdatePolicy::Dynamic, UpdatePolicy::Conservative] {
+            let options = StandingOptions::new()
+                .with_policy(policy)
+                .with_max_rows(Some(limit));
+            let build = |s: &Snapshot| StandingQuery::build_with(s, text, params, options);
+            let mut moved: Vec<Indexed> = Vec::new();
+            for (i, s) in versions.iter().enumerate() {
+                let label = format!("{policy:?} with the row limit {limit}");
+                let before = moved.iter().zip(versions).rev();
+                let mut before = before.filter(|(sq, v)| sq.is_ok() && v.is_ancestor_of(s));
+                // (From time to time from another one than the last.)
+                let skipped = usize::from(rng.chance(20));
+                let sq = match before.nth(skipped) {
+                    Some((Ok(sq), _)) => sq.at(s),
+                    _ => build(s),
+                };
+                check(&label, &sq, &fresh(s, Some(limit)))?;
+                let built = build(s);
+                if let (Ok(sq), Ok(built)) = (&sq, &built) {
+                    if sq.is_maintained() != built.is_maintained() {
+                        return Err(format!(
+                            "{label}: version {i} is maintained after an update: {}, built: {}",
+                            sq.is_maintained(),
+                            built.is_maintained()
+                        ));
+                    }
+                    let whole = StandingQuery::build_with(s, text, params, StandingOptions::new());
+                    if let Ok(whole) = whole {
+                        let feed = sq.changes(&whole).map_err(|e| e.to_string())?;
+                        if !feed.added.is_empty() || !feed.removed.is_empty() {
+                            return Err(format!("{label}: {feed:?} without the limit"));
+                        }
+                    }
+                    TALLY.with(|t| {
+                        let mut t = t.borrow_mut();
+                        match (sq.is_maintained(), sq.mode()) {
+                            (true, UpdateMode::Incremental) => t.limited += 1,
+                            (false, _) => t.over_the_limit += 1,
+                            _ => {}
+                        }
+                    });
+                }
+                moved.push(sq);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> {
@@ -989,6 +1060,8 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
             other => apply(&mut ws, other),
         }
     }
+    let snapshots: Vec<Snapshot> = versions.iter().map(|(s, ..)| s.clone()).collect();
+    limited_history(&mut rng, &text, &params, &snapshots).map_err(|e| ctx(&e))?;
     // What the statement says of its columns, at every version. (Of a UNION, one part may give
     // nodes and the other, which gives something else, no rows.)
     for (_, result, ..) in &versions {
@@ -1058,7 +1131,8 @@ fn campaign(name: &str, directed: bool, default_seed: u64) {
         let t = t.borrow();
         eprintln!(
             "[standing campaign] {name}: seed={seed} histories={} versions={} maintained={} \
-             incremental={} rebuilds={} errors={} feeds={} changed_rows={}",
+             incremental={} rebuilds={} errors={} feeds={} changed_rows={} limited={} \
+             over_the_limit={}",
             t.histories,
             t.versions,
             t.maintained,
@@ -1066,7 +1140,9 @@ fn campaign(name: &str, directed: bool, default_seed: u64) {
             t.rebuilds,
             t.errors,
             t.feeds,
-            t.changed_rows
+            t.changed_rows,
+            t.limited,
+            t.over_the_limit
         );
     });
     if let Err(e) = result {
@@ -1990,8 +2066,6 @@ fn full_evaluations_count_their_work() {
 
 #[test]
 fn a_row_limit_follows_the_query_but_does_not_change_its_identity() {
-    use chronograph_core::query::{QueryOptions, query_with};
-
     let mut g = Graph::directed();
     g.add_node("a").unwrap();
     let first = g.commit("");
@@ -2020,6 +2094,142 @@ fn a_row_limit_follows_the_query_but_does_not_change_its_identity() {
     assert!(!next.is_maintained());
     assert_eq!(next.mode(), UpdateMode::Rebuild);
     assert!(next.stats().reason.as_ref().unwrap().contains("max_rows"));
+}
+
+/// The smallest row limit with which `text` is maintained on `s`.
+fn rows_needed(s: &Snapshot, text: &str) -> u64 {
+    let maintained = |limit: &u64| {
+        let options = StandingOptions::new().with_max_rows(Some(*limit));
+        StandingQuery::build_with(s, text, &no_params(), options).is_ok_and(|q| q.is_maintained())
+    };
+    (0..100).find(maintained).unwrap()
+}
+
+/// Every step counts, as a fresh query counts it: here the numbers are counted by hand.
+#[test]
+fn a_row_limit_counts_the_rows_of_every_step() {
+    // a -> b -> c -> d, a -> c
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "d", 1), ("a", "c", 1)])
+        .unwrap();
+    let first = g.commit("");
+    // d -> e
+    g.add_node("e").unwrap();
+    g.add_edge("d", "e", 1).unwrap();
+    let second = g.commit("");
+    for (text, before, after) in [
+        ("MATCH (a)-->(b) RETURN a", 4, 5),
+        ("MATCH (a)-->(b) RETURN count(*)", 4, 5),
+        // The first clause gives more than the second one.
+        ("MATCH (a) MATCH (a)-->(b {k: 1}) RETURN b", 4, 5),
+        ("MATCH (a) MATCH (b) RETURN count(*)", 16, 25),
+        // Rows of nulls count: b, two of a, c and one for d; then d has one of its own.
+        ("MATCH (a) OPTIONAL MATCH (a)-->(b) RETURN b", 5, 6),
+        // The trails count before the node at their end is tested: 4 of one hop, 3 of two (abc, acd,
+        // bcd), 1 of three, and those that end in e.
+        ("MATCH ({id: 'none'})-[*]->(b) RETURN b", 0, 0),
+        ("MATCH (a)-[*]->(a) RETURN a", 8, 13),
+        ("MATCH (a)-[r*]->(a) RETURN r", 8, 13),
+        ("MATCH (a)-[*2]->(b) RETURN a", 3, 4),
+        ("MATCH (a) UNWIND [1, 2, 3] AS x RETURN count(*)", 12, 15),
+        (
+            "MATCH (a) WITH a ORDER BY id(a) LIMIT 1 MATCH (a)-->(b) RETURN b",
+            4,
+            5,
+        ),
+        ("MATCH (a) RETURN a UNION MATCH (a) RETURN a", 8, 10),
+        (
+            "MATCH (a) RETURN a LIMIT 3 UNION ALL MATCH (a) RETURN a LIMIT 3",
+            6,
+            6,
+        ),
+        ("MATCH (a) WHERE false RETURN count(*)", 1, 1),
+        ("MATCH (a) WHERE false RETURN a", 0, 0),
+        ("RETURN 1", 1, 1),
+    ] {
+        assert_eq!(rows_needed(&first, text), before, "{text}");
+        assert_eq!(rows_needed(&second, text), after, "{text}");
+        let options = StandingOptions::new().with_max_rows(Some(after));
+        let sq = StandingQuery::build_with(&first, text, &no_params(), options).unwrap();
+        let next = sq.at(&second).unwrap();
+        assert_eq!(next.mode(), UpdateMode::Incremental, "{text}");
+        assert_fresh(&next);
+    }
+    // A fresh query starts at the end of the pattern here, which no node is, and sees no trail.
+    let text = "MATCH (a)-[*]->({k: 1}) RETURN a";
+    let none = QueryOptions { max_rows: Some(0) };
+    assert!(query_with(&first, text, &no_params(), &none).is_ok());
+    for (max_rows, maintained) in [(7, false), (8, true)] {
+        let options = StandingOptions::new().with_max_rows(Some(max_rows));
+        let sq = StandingQuery::build_with(&first, text, &no_params(), options).unwrap();
+        assert_eq!(sq.is_maintained(), maintained);
+        assert_fresh(&sq);
+    }
+}
+
+#[test]
+fn a_query_beyond_its_row_limit_is_maintained_again_once_its_steps_fit() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let text = "MATCH (n) MATCH (m {k: 1}) RETURN m LIMIT 1";
+    let options = StandingOptions::new()
+        .with_policy(UpdatePolicy::Dynamic)
+        .with_max_rows(Some(2));
+    g.set_node_attr("a", "k", 1).unwrap();
+    let within = StandingQuery::build_with(&g.commit(""), text, &no_params(), options).unwrap();
+    assert!(within.is_maintained());
+    // Three rows of the first clause, of which a fresh query needs one.
+    g.add_node("c").unwrap();
+    let over = within.at(&g.commit("")).unwrap();
+    assert!(!over.is_maintained());
+    let reason = over.stats().reason.clone().unwrap();
+    assert!(reason.starts_with("a step of the query gives more than 2 rows (max_rows)"));
+    assert_fresh(&over);
+    // One node leaves and another one comes: still three, and then two.
+    g.remove_node("c").unwrap();
+    g.add_node("d").unwrap();
+    let still = over.at(&g.commit("")).unwrap();
+    assert!(!still.is_maintained());
+    g.remove_node("d").unwrap();
+    let back = still.at(&g.commit("")).unwrap();
+    assert!(back.is_maintained());
+    assert_eq!(back.mode(), UpdateMode::Rebuild);
+    let reason = back.stats().reason.clone().unwrap();
+    assert!(reason.starts_with("the previous version was evaluated from scratch"));
+    // As many come as leave: the number of rows is within the limit.
+    g.remove_node("b").unwrap();
+    g.add_node("e").unwrap();
+    let swapped = back.at(&g.commit("")).unwrap();
+    assert_eq!(swapped.mode(), UpdateMode::Incremental);
+    assert_fresh(&swapped);
+}
+
+/// An update that would find 40,000 rows stops once it has more than the limit.
+#[test]
+fn an_update_stops_at_the_row_limit() {
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "y"]).unwrap();
+    for i in 0..200 {
+        g.add_node(&format!("a{i}")).unwrap();
+        g.add_node(&format!("b{i}")).unwrap();
+        g.add_edge(&format!("a{i}"), "x", 1).unwrap();
+        g.add_edge("y", &format!("b{i}"), 1).unwrap();
+    }
+    let first = g.commit("");
+    g.add_edge("x", "y", 1).unwrap();
+    let second = g.commit("");
+    let text = "MATCH (a)-->(b)-->(c)-->(d) RETURN d LIMIT 1";
+    let work = |max_rows| {
+        let options = StandingOptions::new().with_max_rows(max_rows);
+        let sq = StandingQuery::build_with(&first, text, &no_params(), options).unwrap();
+        let next = sq.at(&second).unwrap();
+        assert_fresh(&next);
+        next.stats().work
+    };
+    // (Without a limit the update gives up at its work budget, and a rebuild finds them all.)
+    assert!(work(None) > 40_000);
+    assert!(work(Some(1_000)) < 6_000, "{}", work(Some(1_000)));
 }
 
 #[test]
