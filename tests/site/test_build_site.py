@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import api_reference
 import build_site
 import decisions
 import third_party_notices
@@ -383,6 +384,19 @@ class Pages(unittest.TestCase):
             text,
         )
         self.assertIn("Snapshot.branch", named)
+
+    def test_member_links_lead_to_their_definitions(self) -> None:
+        modules = api_reference.collect()
+        for module in modules:
+            page = self.pages[api_reference.page_of(module.name)]
+            definitions = set(re.findall(r'<dt id="([^"]+)">', page))
+            links = api_reference.links_of(modules, module)
+            for entry in module.entries:
+                for member in entry.members:
+                    name = f"{entry.name}.{member.name}"
+                    anchor = api_reference.anchor(module.name, name)
+                    self.assertIn(anchor, definitions)
+                    self.assertEqual(links[name], f"#{anchor}")
 
     def test_the_reference_shows_signatures_with_method_and_cost(self) -> None:
         page = self.pages["docs/reference/algorithms.html"]
