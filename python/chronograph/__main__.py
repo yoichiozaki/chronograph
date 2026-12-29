@@ -118,6 +118,21 @@ def _parser() -> argparse.ArgumentParser:
     output = _Parser(add_help=False)
     output.add_argument("--json", action="store_true", help="write one JSON object per line")
     for name, help_text in (
+        ("clone", "copy all refs from a path or HTTP URL"),
+        ("push", "fast-forward remote refs (default: all local refs)"),
+        ("fetch", "copy commits without moving refs (default: all remote refs)"),
+        ("pull", "fetch and fast-forward one local ref"),
+    ):
+        command = commands.add_parser(name, parents=[output], help=help_text, allow_abbrev=False)
+        command.add_argument("--token-env", metavar="NAME", help=f"HTTP token variable (default: {TOKEN_VARIABLE})")
+        if name == "clone":
+            command.add_argument("remote", metavar="FROM")
+            command.add_argument("path", metavar="TO")
+        else:
+            command.add_argument("path", metavar="REPO")
+            command.add_argument("remote", metavar="REMOTE")
+            command.add_argument("refs", metavar="REF", nargs=1 if name == "pull" else "*")
+    for name, help_text in (
         ("init", "create or open a repository"),
         ("refs", "list refs and their commits"),
         ("log", "list commits newest first"),
@@ -340,6 +355,26 @@ def _export(repo: cg.Repository, args: argparse.Namespace) -> None:
     _emit(args, f"{graph.commit_id} {path}", commit_id=graph.commit_id, file=str(path))
 
 
+def _replicate(args: argparse.Namespace) -> int:
+    remote: cg.Repository | cg.RemoteRepository
+    if "://" in args.remote:
+        token = _secret("--token-env", args.token_env, TOKEN_VARIABLE)
+        remote = cg.RemoteRepository(args.remote, token=token)
+    else:
+        remote = cg.Repository(args.remote)
+    if args.command == "clone":
+        repo = cg.Repository.clone_from(remote, args.path)
+        _emit(args, str(repo.path), path=str(repo.path))
+    else:
+        repo = cg.Repository(args.path)
+        source = repo if args.command == "push" else remote
+        transfer = {"push": repo.push, "fetch": repo.fetch, "pull": repo.pull}[args.command]
+        for name in args.refs or sorted(source.refs()):
+            commit = transfer(remote, name)
+            _emit(args, f"{name} {commit}", name=name, commit_id=commit)
+    return 0
+
+
 def _repository(args: argparse.Namespace) -> int:
     command = args.command
     if command == "init":
@@ -467,6 +502,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _with_files(args)
         if args.command in ("gc", "serve"):
             return _gc(args) if args.command == "gc" else _serve(args)
+        if args.command in ("clone", "push", "fetch", "pull"):
+            return _replicate(args)
         return _repository(args)
     except BrokenPipeError:
         # Do not flush the broken pipe again at interpreter shutdown.

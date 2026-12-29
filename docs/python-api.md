@@ -1189,6 +1189,67 @@ the commits that no ref reaches, also while the server runs; `--dry-run` only sa
 delete. There is no TLS: put a TLS-terminating proxy or an SSH tunnel in front of servers reachable
 from untrusted networks ([protocol and limits](format.md#replication-protocol)).
 
+### Repository commands
+
+Run `python -m chronograph` followed by a command below. `REPO` is a local repository directory.
+Only `init`, `clone` and `serve --init` create one. A version is a ref name or a full commit ID
+(a ref of that name wins). Put options first and use `--` before names starting with a hyphen,
+for example `python -m chronograph branch --delete graphs -- -trial`.
+
+| Command | Result |
+|---|---|
+| `init PATH` | Create or open the repository and print its path. |
+| `refs REPO` | List names and commit IDs in name order. |
+| `log REPO VERSION [--limit N]` | Commit ID, timestamp (`-` if absent), merged commit if any, and message. Newest first as in a limited `Repository.log`, parent before merged side, even without a limit. Zero prints nothing. |
+| `show REPO VERSION [--text]` | Node and edge counts, or the lines `text` would print for the exported snapshot. |
+| `diff REPO A B` | Removed (`-`) and added (`+`) lines, just as for `diff OLD NEW` on snapshot files. |
+| `branch REPO NAME [COMMIT]` | Create a ref at a commit or ref (default `main`); never replace an existing name. |
+| `branch --delete REPO NAME [COMMIT]` | Delete only if the ref still holds the given ID, or the ID read at the start of the command. |
+| `compact REPO REF --yes` | Replace the history by one root with the same content. This can change **all commit IDs**; without confirmation nothing changes. Other refs stay put. Use `gc` separately to reclaim space. |
+| `import REPO REF FILE` | Commit the difference from the tip, or start a history. Refuse to overwrite a concurrent change. Read snapshots by their header and RDF by extension (`--format` and `--base` as for `text`). RDF uses `rdf.load_into`, not append. |
+| `export REPO REF FILE` | Write a snapshot (`.chrono`) or RDF by extension. Override with `--format snapshot` or an RDF format. `rdf.serialize` refuses content the format cannot represent. |
+| `clone FROM TO` | Copy every ref and its history and print the local path. |
+| `push REPO REMOTE [REF ...]` | Fast-forward the named remote refs, by default all names in `REPO`. |
+| `fetch REPO REMOTE [REF ...]` | Copy objects and print the fetched IDs **without moving refs**. Default: all names in `REMOTE`. |
+| `pull REPO REMOTE REF` | Fetch and fast-forward one local ref. |
+| `serve REPO` | Serve over HTTP as described above; `--help` lists the options. |
+| `gc REPO [--dry-run]` | Report what was or would be deleted; `--keep COMMIT` and `--min-age SECONDS` protect histories and recent objects. |
+
+`FROM` and `REMOTE` are paths or `http://` URLs. For HTTP, use only a trusted endpoint: the
+client sends `CHRONOGRAPH_TOKEN` if set, or the variable named by `--token-env NAME`, as for
+`serve`. Never pass the token itself. Multiple pushes or fetches run one ref at a time; earlier
+successes stand if a later one fails.
+
+Output is UTF-8. Add `--json` to the commands above except `serve` for one object per line:
+`path` for init and clone, `name` and `commit_id` for refs and ref operations (`deleted` too for
+branch), `file` and `commit_id` for export, the five `CommitInfo` fields for log, `nodes` and
+`edges` for counts, `line` for each text or diff line, or the `GcReport` fields for gc.
+Success exits with 0, an operation that failed with 1, invalid arguments with 2. For `diff`,
+1 means different and 2 means an error.
+
+Start with `in.nt` containing the line `<urn:s> <urn:p> "Kyoto" .` in an empty directory:
+
+```bash
+python -m chronograph init origin
+python -m chronograph import origin main in.nt
+python -m chronograph clone origin copy
+python -m chronograph branch copy trial
+python -m chronograph push copy origin trial
+python -m chronograph refs origin --json
+python -m chronograph export copy trial saved.chrono
+python -m chronograph import copy main saved.chrono
+python -m chronograph diff copy trial main
+python -m chronograph push copy origin main
+python -m chronograph fetch copy origin
+python -m chronograph pull copy origin main
+python -m chronograph log copy main --limit 2
+python -m chronograph show copy main --text
+python -m chronograph branch --delete copy trial
+python -m chronograph compact copy main --yes
+python -m chronograph export copy main out.nt
+python -m chronograph gc copy --dry-run
+```
+
 ## Errors
 
 All errors raised for invalid operations derive from `cg.ChronographError` **and** from the
