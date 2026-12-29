@@ -48,7 +48,8 @@ fn plain_literal(lexical: &str) -> Option<Literal> {
 
 /// The data value of a literal, named by its canonical literal in the primitive datatype: two
 /// literals have the same value exactly if this is the same node ID. `None` for a term that is no
-/// literal, an ill-typed literal and a literal of a datatype whose values are not known.
+/// literal, an ill-typed literal, a literal of a datatype whose values are not known and a time whose
+/// year does not fit in 64 bits.
 pub(crate) fn data_value(id: &str) -> Option<Cow<'_, str>> {
     let l = literal(id)?;
     // A string is its own canonical literal. A string with a language tag is the pair of both, and
@@ -70,7 +71,7 @@ pub(crate) fn ill_typed(id: &str) -> Option<&str> {
     let l = literal(id)?;
     let fits = match l.datatype {
         PLAIN_LITERAL => plain_literal(&l.lexical).is_some(),
-        datatype => xsd::parse(&l.lexical, datatype)?.is_ok(),
+        datatype => xsd::is_well_formed(&l.lexical, datatype)?,
     };
     (!fits).then_some(l.datatype)
 }
@@ -181,6 +182,10 @@ mod tests {
         for fine in ["\"a\"", "\"a\"@en", "\"x\"^^<http://ex/dt>", "http://ex/a"] {
             assert_eq!(ill_typed(fine), None, "{fine}");
         }
+        // The year needs more than 64 bits.
+        let beyond = xsd("9223372036854775808-01-01", "date");
+        assert_eq!(ill_typed(&beyond), None);
+        assert_eq!(data_value(&beyond), None);
     }
 
     /// The tables of section 3 of "rdf:PlainLiteral: A Datatype for RDF Plain Literals".

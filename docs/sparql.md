@@ -285,9 +285,16 @@ and `xsd:double` are IEEE 754. Numeric types are promoted as in XPath, and compu
 written in canonical form (`2.0`, not `2`). `=` and `!=` compare literals of the supported
 datatypes (strings, numbers, booleans, date-times, dates) by value: literals of different value
 spaces are different (`"a" = 2` is false). The value of a literal is not known if its datatype is
-unsupported or its text does not fit the datatype. Such a literal is equal to itself and different from
-every string with a language; it cannot be compared with any other literal (an error, so the `FILTER`
-rejects the solution).
+unsupported, its text does not fit the datatype, or the year of a date does not fit in 64 bits. Such a
+literal is equal to itself and different from every string with a language; it cannot be compared with
+any other literal (an error, so the `FILTER` rejects the solution).
+
+`STR` gives the text of a literal and `xsd:string` the canonical text of its value, for numbers, booleans,
+date-times and dates: `xsd:string("2022-01-01T24:00:00+00:00"^^xsd:dateTime)` is
+`"2022-01-02T00:00:00Z"`, and `DAY` of it is 2. If the value of such a literal is not known, the cast is
+an error. `SUBSTR` adds its start and its length exactly if they are integers or decimals, and as doubles
+if one of them is an `xsd:float` or an `xsd:double`.
+
 `?x IN (a, b)` is `?x = a || ?x = b`, and `NOT IN` is its negation. Constants in the list are
 looked up, so a long list costs a solution hardly more than a short one. Errors in
 expressions follow the specification: a `FILTER` that raises one rejects the solution, `BIND`
@@ -300,6 +307,9 @@ leaves them out, `MAX` and `SAMPLE` give another value if there is one, and `SUM
 an `OPTIONAL` found nothing for one of its solutions. If the aggregate is in a subquery inside the
 `OPTIONAL`, there are no such solutions.
 
+`GROUP_CONCAT` is defined by `CONCAT` (section 18.5.1.7), so it takes string literals only: with a number or
+an IRI among the values it gives none. Write `GROUP_CONCAT(STR(?x))` for these. The result has no language.
+
 `EXISTS` puts the values of the solution at hand in
 place of its variables in the whole pattern (section 18.6), also in triple terms and in subqueries,
 whether they project the variable or not; for a `MINUS` in the pattern they are constants, not variables
@@ -311,7 +321,8 @@ term to itself, whether the graph has it or not).
 `REGEX(text, pattern, flags)` and `REPLACE(text, pattern, replacement, flags)` are XPath's
 `fn:matches` and `fn:replace`, on the regular-expression engine Chronograph shares with SHACL
 (`chronograph_core::regex`). The pattern language is XML Schema's (`\p{Lu}`, `\d` as
-`\p{Nd}`, `\i`, `\c`, class subtraction `[a-z-[aeiou]]`) with the XPath anchors `^` and `$`,
+`\p{Nd}`, `\i`, `\c`, blocks such as `\p{IsBasicLatin}`, whose names have letters, digits and hyphens only,
+class subtraction `[a-z-[aeiou]]`) with the XPath anchors `^` and `$`,
 reluctant quantifiers and non-capturing groups; the flags are `s`, `m`, `i` and `x`, and `q`
 (the pattern is a plain string). The text may be any string literal, and `REPLACE` keeps its
 language tag. Matching takes time linear in the length of the text, also for `REPLACE` (which does not
@@ -577,7 +588,7 @@ triples. The size of the workspace does not matter, except for two indexes:
 | `SELECT` (expressions, `*`), `ASK`, `CONSTRUCT` (and `CONSTRUCT WHERE`), `DESCRIBE` | supported |
 | `OPTIONAL`, `UNION`, `MINUS`, `FILTER`, `BIND`, `VALUES`, subqueries, `EXISTS`, `NOT EXISTS` | supported |
 | Property paths: `/`, `\|`, `^`, `*`, `+`, `?`, negated property sets | supported |
-| `GROUP BY`, `HAVING`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `SAMPLE`, `GROUP_CONCAT` | supported (`SAMPLE` is the first value, `GROUP_CONCAT` in solution order) |
+| `GROUP BY`, `HAVING`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `SAMPLE`, `GROUP_CONCAT` | supported (`SAMPLE` is the first value, `GROUP_CONCAT` in solution order and of string literals only) |
 | `ORDER BY`, `DISTINCT`, `REDUCED`, `LIMIT`, `OFFSET` | supported |
 | `FROM`, `FROM NAMED`, `GRAPH` | supported |
 | Functions: term tests and accessors, `sameTerm`, `IN`, comparisons, arithmetic, string functions, `ENCODE_FOR_URI`, `langMatches`, numeric, date and hash functions, `IRI`, `BNODE`, `STRDT`, `STRLANG`, `UUID`, `STRUUID`, `RAND`, `NOW`, `IF`, `COALESCE`, `BOUND`, XSD casts | supported |

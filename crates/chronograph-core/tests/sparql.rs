@@ -3852,9 +3852,136 @@ fn a_string_casts_to_the_number_it_denotes() {
 }
 
 #[test]
+fn a_time_casts_to_the_string_of_its_value() {
+    let s = parse("", Format::Turtle);
+    let columns = |time: &str, datatype: &str| {
+        let literal = format!("'{time}'^^xsd:{datatype}");
+        ["STR", "xsd:string", "DAY"].map(|f| value(&s, &format!("{f}({literal})")))
+    };
+    for (time, datatype, string, day) in [
+        (
+            "2022-01-01T24:00:00+00:00",
+            "dateTime",
+            "2022-01-02T00:00:00Z",
+            "2",
+        ),
+        (
+            "2022-12-31T24:00:00-05:00",
+            "dateTimeStamp",
+            "2023-01-01T00:00:00-05:00",
+            "1",
+        ),
+        (
+            "2022-05-03T10:07:59.000+00:00",
+            "dateTime",
+            "2022-05-03T10:07:59Z",
+            "3",
+        ),
+        (
+            "2022-05-03T10:07:59.120",
+            "dateTime",
+            "2022-05-03T10:07:59.12",
+            "3",
+        ),
+    ] {
+        let expected = [
+            format!("\"{time}\""),
+            format!("\"{string}\""),
+            format!("\"{day}\"^^<integer>"),
+        ];
+        assert_eq!(columns(time, datatype), expected);
+    }
+    assert_eq!(
+        value(&s, "xsd:string('2022-05-03-00:00'^^xsd:date)"),
+        "\"2022-05-03Z\""
+    );
+    // What has no value casts to nothing, as for numbers. Other datatypes keep their text.
+    assert_eq!(value(&s, "xsd:string('2022-02-30'^^xsd:date)"), "-");
+    assert_eq!(value(&s, "xsd:string('x'^^xsd:dateTime)"), "-");
+    assert_eq!(
+        value(&s, "xsd:string('24:00:00'^^xsd:time)"),
+        "\"24:00:00\""
+    );
+}
+
+#[test]
+fn group_concat_takes_the_strings_that_concat_takes() {
+    let s = parse("", Format::Turtle);
+    let q = |values: &str| {
+        format!(
+            "SELECT (GROUP_CONCAT(?x) AS ?a) (CONCAT('', SAMPLE(?x)) AS ?b)
+                    (GROUP_CONCAT(STR(?x)) AS ?c) {{ VALUES ?x {{ {values} }} }}"
+        )
+    };
+    for (one, text) in [
+        ("1", None),
+        ("<urn:x>", None),
+        ("true", None),
+        (
+            "'2022-01-01'^^<http://www.w3.org/2001/XMLSchema#date>",
+            None,
+        ),
+        ("'a'", Some("\"a\"")),
+        ("'a'@en", Some("\"a\"")),
+    ] {
+        let row = &select(&s, &q(one))[0];
+        assert_eq!(row[0], text.unwrap_or("-"), "{one}");
+        assert_eq!(row[0] == "-", row[1] == "-", "{one}");
+        assert_ne!(row[2], "-", "{one}");
+    }
+    // One that is no string is enough.
+    assert_eq!(
+        select(&s, &q("'a' 1 <urn:x>")),
+        [["-", "\"a\"", "\"a 1 urn:x\""]]
+    );
+    assert_eq!(select(&s, &q("'a' 'b'@en"))[0][0], "\"a b\"");
+}
+
+#[test]
+fn substr_adds_integers_exactly() {
+    let s = parse("", Format::Turtle);
+    let long = "9007199254740992"; // 2^53, above which a double rounds
+    for (arguments, expected) in [
+        // As doubles the lengths are ...996 and ...996: one too long and one too short.
+        (format!("'12345', -{long}, 9007199254740995"), "12"),
+        (format!("'12345', -{long}, 9007199254740997"), "1234"),
+        (format!("'日本🎉語です', -{long}, 9007199254740995"), "日本"),
+        (
+            format!("'日本🎉語です', -{long}, 9007199254740997"),
+            "日本🎉語",
+        ),
+        (format!("'12345', -{long}.0, 9007199254740995.0"), "12"),
+        ("'12345', -1e0, 3e0".into(), "1"),
+        // Beyond every machine integer.
+        (
+            format!("'12345', -{long}{long}{long}, {long}{long}{long}"),
+            "",
+        ),
+        (format!("'12345', 2, {long}{long}{long}"), "2345"),
+        (format!("'12345', -{long}{long}{long}"), "12345"),
+        (format!("'12345', {long}{long}{long}"), ""),
+        ("'12345', 3, -1".into(), ""),
+        // The examples of XPath with rounding, infinities and NaN.
+        ("'12345', 1.5, 2.6".into(), "234"),
+        ("'12345', 0, 3".into(), "12"),
+        ("'12345', 5, -3".into(), ""),
+        ("'12345', -3, 5".into(), "1"),
+        ("'12345', xsd:double('NaN'), 3".into(), ""),
+        ("'12345', 1, xsd:double('NaN')".into(), ""),
+        ("'12345', xsd:double('NaN')".into(), ""),
+        ("'12345', -42, xsd:double('INF')".into(), "12345"),
+        ("'12345', xsd:double('-INF'), xsd:double('INF')".into(), ""),
+        ("'12345', xsd:float('-INF')".into(), "12345"),
+    ] {
+        let found = value(&s, &format!("SUBSTR({arguments})"));
+        assert_eq!(found, format!("\"{expected}\""), "{arguments}");
+    }
+}
+
+#[test]
 fn an_unbound_value_is_a_value_to_an_aggregate() {
     let s = parse("", Format::Turtle);
-    let columns = "(MIN(?x) AS ?a) (MAX(?x) AS ?b) (GROUP_CONCAT(?x) AS ?c) (SUM(?x) AS ?d)
+    let columns = "(MIN(?x) AS ?a) (MAX(?x) AS ?b) (GROUP_CONCAT(STR(?x)) AS ?c) (SUM(?x) AS ?d)
                    (SAMPLE(?x) AS ?e) (COUNT(?x) AS ?f)";
     for (values, expected) in [
         ("1 2", ["1", "2", "1 2", "3", "1", "2"]),
@@ -4273,6 +4400,31 @@ fn a_list_is_evaluated_up_to_the_first_equal_item() {
         errors += usize::from(found.is_err());
     }
     assert_eq!(errors, 3);
+}
+
+#[test]
+fn the_name_of_a_block_has_letters_digits_and_hyphens() {
+    let s = parse("", Format::Turtle);
+    for (name, flags, valid) in [
+        ("IsBasicLatin", "", true),
+        ("IsLatin-1Supplement", "", true),
+        ("IsBasic_Latin", "", false),
+        ("IsBasic Latin", "", false),
+        ("IsBasic_Latin", "x", false),
+        // The flag removes the space before the pattern is read.
+        ("IsBasic Latin", "x", true),
+    ] {
+        let arguments = |rest: &str| format!("('A\u{e9}', '\\\\p{{{name}}}'{rest}, '{flags}')");
+        let matches = value(&s, &format!("REGEX{}", arguments("")));
+        let replaced = value(&s, &format!("REPLACE{}", arguments(", '-'")));
+        if !valid {
+            assert_eq!([matches, replaced], ["-", "-"], "{name} {flags}");
+            continue;
+        }
+        assert_eq!(matches, "\"true\"^^<boolean>", "{name} {flags}");
+        let expected = if name.contains('1') { "A-" } else { "-\u{e9}" };
+        assert_eq!(replaced, format!("\"{expected}\""), "{name} {flags}");
+    }
 }
 
 #[test]

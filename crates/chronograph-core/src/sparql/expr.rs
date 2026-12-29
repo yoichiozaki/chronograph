@@ -740,7 +740,7 @@ impl Eval<'_> {
 
     /// The lexical form and language of a string literal (simple, `xsd:string` or
     /// language-tagged).
-    fn string_lit(&self, v: &Val) -> Option<(String, Option<Arc<str>>)> {
+    pub(crate) fn string_lit(&self, v: &Val) -> Option<(String, Option<Arc<str>>)> {
         match v {
             Val::Str(s, l) => Some((s.clone(), l.clone())),
             Val::Id(_) => match view(self.store, v) {
@@ -758,16 +758,6 @@ impl Eval<'_> {
     fn simple(&self, v: &Val) -> Option<String> {
         match self.string_lit(v) {
             Some((s, None)) => Some(s),
-            _ => None,
-        }
-    }
-
-    /// The string a term contributes to `GROUP_CONCAT`: the lexical form of a literal or the
-    /// IRI (`None` for blank nodes and triple terms).
-    pub(crate) fn string_of(&self, t: Tid) -> Option<String> {
-        match decode(self.store.id(t)) {
-            View::Lit(l) => Some(l.lex.into_owned()),
-            View::Iri(i) => Some(i.into_owned()),
             _ => None,
         }
     }
@@ -1060,27 +1050,22 @@ impl Eval<'_> {
                     },
                     None => None,
                 };
-                let rs = start.round().to_f64();
-                let out: String = match len {
-                    None => s
-                        .chars()
-                        .enumerate()
-                        .filter(|(i, _)| (*i as f64 + 1.0) >= rs)
-                        .map(|(_, c)| c)
-                        .collect(),
-                    Some(l) => {
-                        let rl = l.round().to_f64();
-                        s.chars()
-                            .enumerate()
-                            .filter(|(i, _)| {
-                                let p = *i as f64 + 1.0;
-                                p >= rs && p < rs + rl
-                            })
-                            .map(|(_, c)| c)
-                            .collect()
-                    }
+                // XPath computes with doubles; exact numbers need no rounding.
+                let position = |n: Num| match n.round() {
+                    Num::Float(x) => Num::Double(f64::from(x)),
+                    n => n,
                 };
-                Ok(Val::Str(out, lang))
+                let start = position(start);
+                let end = match len {
+                    Some(n) => match Num::op(NumOp::Add, &start, &position(n)) {
+                        Some(end) => chars_before(&end).unwrap_or(0),
+                        None => return bad(),
+                    },
+                    None => usize::MAX,
+                };
+                let first = chars_before(&start).unwrap_or(usize::MAX);
+                let n = end.saturating_sub(first);
+                Ok(Val::Str(s.chars().skip(first).take(n).collect(), lang))
             }
             StrLen => {
                 let Some((s, _)) = self.string_lit(&v[0]) else {
@@ -1372,11 +1357,13 @@ impl Eval<'_> {
         } else {
             None
         };
+        let is_time = matches!(source, xsd::DATE_TIME | xsd::DATE_TIME_STAMP | xsd::DATE);
         match dt {
             xsd::STRING => Ok(Val::Str(
                 match (&n, boolean) {
                     (Some(n), _) => n.lexical_for_string(),
                     (None, Some(b)) => b.to_string(),
+                    _ if is_time => xsd::canonical_lexical(&l.lex, source).ok_or(Fail::Expr)?,
                     _ => l.lex.into_owned(),
                 },
                 None,
@@ -1443,6 +1430,25 @@ impl Eval<'_> {
             }
             _ => bad(),
         }
+    }
+}
+
+/// How many characters come before the integral position `p` of a text without end, where 1 is the
+/// first position (`None` for NaN).
+fn chars_before(p: &Num) -> Option<usize> {
+    let exact = |i: &crate::bigint::BigInt| {
+        if i.is_negative() {
+            return 0;
+        }
+        i.to_u64()
+            .and_then(|i| usize::try_from(i.saturating_sub(1)).ok())
+            .unwrap_or(usize::MAX)
+    };
+    match p {
+        Num::Int(i) => Some(exact(i)),
+        Num::Dec(d) => d.to_integer().as_ref().map(exact),
+        Num::Float(x) => chars_before(&Num::Double(f64::from(*x))),
+        Num::Double(x) => (!x.is_nan()).then_some((x - 1.0) as usize),
     }
 }
 

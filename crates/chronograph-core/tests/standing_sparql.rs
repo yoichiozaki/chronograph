@@ -99,6 +99,37 @@ fn a_batch_can_change_both_sides_of_a_join() {
 }
 
 #[test]
+fn a_time_at_the_end_of_a_day_has_the_same_value_in_every_version() {
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let data = |time: &str| format!("<urn:a> <urn:at> \"{time}\"^^<{xsd}dateTime> .");
+    let q = format!(
+        "SELECT (STR(?t) AS ?text) (<{xsd}string>(?t) AS ?string) (DAY(?t) AS ?day)
+         {{ ?s <urn:at> ?t }}"
+    );
+    let mut standing = live(&graph(&data("2022-01-01T23:59:59Z")), &q);
+    for (time, string, day) in [
+        ("2022-01-01T24:00:00+00:00", "2022-01-02T00:00:00Z", "2"),
+        ("2022-01-02T00:00:00.0Z", "2022-01-02T00:00:00Z", "2"),
+        ("2022-01-31T24:00:00", "2022-02-01T00:00:00", "1"),
+    ] {
+        let next = standing
+            .at(&replace(standing.snapshot(), &data(time)))
+            .unwrap();
+        assert_eq!(next.mode(), UpdateMode::Incremental);
+        assert_eq!(next.result(), fresh(next.snapshot(), &q));
+        let result = next.result();
+        let row = &result.solutions().unwrap().rows()[0];
+        let expected = [time, string, day].map(str::to_string);
+        let found = row.iter().map(|t| match t {
+            Some(Term::Literal(l)) => l.lexical().to_string(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(found.collect::<Vec<_>>(), expected);
+        standing = next;
+    }
+}
+
+#[test]
 fn standing_sparql_optional_tracks_passing_matches_only() {
     let v = graph("<urn:a> <urn:n> 0, 1 .");
     let text =
