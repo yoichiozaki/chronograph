@@ -345,9 +345,21 @@ fn degree_assortativity_coefficient(
         .py()
 }
 
+/// `NodeNotFound` for the smallest key of `values` that is no node of `g`.
+fn known<T>(g: &core::Snapshot, values: &HashMap<String, T>) -> core::Result<()> {
+    let unknown = values.keys().filter(|id| {
+        core::cancel::poll();
+        !g.has_node(id)
+    });
+    match unknown.min() {
+        Some(id) => Err(core::Error::NodeNotFound(id.clone())),
+        None => Ok(()),
+    }
+}
+
 /// Numeric assortativity: the Pearson correlation of the ``values`` (a mapping from node to
-/// number) at the two ends of every edge; NaN if undefined. For plain integers the
-/// differences are taken exactly; other mappings are read as floats.
+/// number) at the two ends of every edge; NaN if undefined. Edges at a node without a value do not
+/// count. For plain integers the differences are taken exactly; other mappings are read as floats.
 #[pyfunction]
 fn numeric_assortativity_coefficient(
     py: Python<'_>,
@@ -366,14 +378,19 @@ fn numeric_assortativity_coefficient(
     .into_iter()
     .collect();
     let g = snapshot.inner.clone();
-    if integers.len() == map.len() {
-        return py.compute(move || alg::integer_assortativity_coefficient(&g, &integers));
-    }
-    py.compute(move || alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied()))
+    py.compute(move || {
+        known(&g, &map)?;
+        Ok(if integers.len() == map.len() {
+            alg::integer_assortativity_coefficient(&g, &integers)
+        } else {
+            alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied())
+        })
+    })
+    .py()
 }
 
 /// Attribute assortativity of the categorical node ``labels`` (a mapping from node to any
-/// hashable label).
+/// hashable label). Edges at a node without a label do not count.
 #[pyfunction]
 fn attribute_assortativity_coefficient(
     py: Python<'_>,
@@ -394,7 +411,12 @@ fn attribute_assortativity_coefficient(
     })?;
     let map: HashMap<String, usize> = map.into_iter().collect();
     let g = snapshot.inner.clone();
-    py.compute(move || alg::attribute_assortativity_coefficient(&g, |id| map.get(id).copied()))
+    py.compute(move || {
+        known(&g, &map)?;
+        let label = |id: &str| map.get(id).copied();
+        Ok(alg::attribute_assortativity_coefficient(&g, label))
+    })
+    .py()
 }
 
 plain!(

@@ -707,8 +707,8 @@ fn convert_items<T>(
     mut convert: impl FnMut(&Bound<'_, PyAny>) -> PyResult<T>,
 ) -> PyResult<(Vec<T>, Option<PyErr>)> {
     let mut out = Vec::new();
-    for item in items.try_iter()? {
-        objects.next(items.py())?;
+    let mut iter = items.try_iter()?;
+    while let Some(item) = objects.read(items.py(), &mut iter)? {
         match item.and_then(|item| convert(&item)) {
             Ok(x) => out.push(x),
             Err(e) => return Ok((out, Some(e))),
@@ -724,8 +724,8 @@ fn node_attr_items(
     objects: &Objects,
 ) -> PyResult<(Vec<NodeAttrItem>, Option<PyErr>)> {
     let mut out = Vec::new();
-    for entry in attrs::elements(values)? {
-        objects.next(values.py())?;
+    let mut entries = attrs::elements(values)?;
+    while let Some(entry) = objects.read(values.py(), &mut entries)? {
         let converted = entry.and_then(|(node, attrs)| {
             let node = check_id(&node, "node id")?;
             let mut items = Vec::new();
@@ -747,8 +747,8 @@ fn edge_attr_items(
     objects: &Objects,
 ) -> PyResult<(Vec<EdgeAttrItem>, Option<PyErr>)> {
     let mut out = Vec::new();
-    for entry in attrs::elements(values)? {
-        objects.next(values.py())?;
+    let mut entries = attrs::elements(values)?;
+    while let Some(entry) = objects.read(values.py(), &mut entries)? {
         let converted = entry.and_then(|(edge, attrs)| {
             let (u, v) = extract_pair(&edge)?;
             let mut items = Vec::new();
@@ -2271,8 +2271,8 @@ fn extract_names(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Arc<str>>> {
     let mut out = Vec::new();
     if let Some(items) = items {
         let objects = Objects::default();
-        for item in items.try_iter()? {
-            objects.next(items.py())?;
+        let mut iter = items.try_iter()?;
+        while let Some(item) = objects.read(items.py(), &mut iter)? {
             out.push(check_id(&item?, "node id")?.into());
         }
     }
@@ -2283,8 +2283,8 @@ fn extract_weighted(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<core::Weig
     let mut out = Vec::new();
     if let Some(items) = items {
         let objects = Objects::default();
-        for item in items.try_iter()? {
-            objects.next(items.py())?;
+        let mut iter = items.try_iter()?;
+        while let Some(item) = objects.read(items.py(), &mut iter)? {
             let (u, v, w) = extract_triple(&item?)?;
             out.push((u.into(), v.into(), w));
         }
@@ -2307,8 +2307,8 @@ fn extract_node_attr_changes(
     let mut out = Vec::new();
     if let Some(items) = items {
         let objects = Objects::default();
-        for item in items.try_iter()? {
-            objects.next(items.py())?;
+        let mut iter = items.try_iter()?;
+        while let Some(item) = objects.read(items.py(), &mut iter)? {
             let item = item?;
             check_arity(
                 &item,
@@ -2332,8 +2332,8 @@ fn extract_edge_attr_changes(
     let mut out = Vec::new();
     if let Some(items) = items {
         let objects = Objects::default();
-        for item in items.try_iter()? {
-            objects.next(items.py())?;
+        let mut iter = items.try_iter()?;
+        while let Some(item) = objects.read(items.py(), &mut iter)? {
             let item = item?;
             check_arity(
                 &item,

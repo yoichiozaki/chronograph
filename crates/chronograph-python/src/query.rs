@@ -19,7 +19,8 @@ pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<Str
         return Ok(values);
     };
     let objects = Objects::default();
-    for entry in entries_of(params, "params must be a mapping of str names to values")? {
+    let mut entries = entries_of(params, "params must be a mapping of str names to values")?;
+    while let Some(entry) = objects.read(params.py(), &mut entries)? {
         let (k, v) = entry?;
         let Ok(name) = k.cast::<PyString>() else {
             return Err(PyTypeError::new_err(format!(

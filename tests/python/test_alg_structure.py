@@ -9,6 +9,7 @@ import random
 import statistics
 import sys
 import unittest
+from collections.abc import Callable
 from fractions import Fraction
 from typing import Any, ClassVar
 
@@ -233,6 +234,20 @@ class Statistics(OracleCase):
             want = (sum(e[a, a] for a in cats) - ab) / (1 - ab)
             self.assertAlmostEqual(alg.attribute_assortativity_coefficient(s, labels), want, places=9)
         self.assertTrue(math.isnan(alg.degree_assortativity_coefficient(cg.from_edges([], nodes=["a"]))))
+
+    def test_assortativity_refuses_unknown_nodes_and_skips_nodes_without_a_value(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c"), ("c", "d")], directed=False)
+        part = alg.subgraph(s, ["a", "b", "c"])
+        calls: list[tuple[Callable[..., float], dict[str, Any]]] = [
+            (alg.numeric_assortativity_coefficient, {"a": 1, "b": 2, "c": 4}),
+            (alg.numeric_assortativity_coefficient, {"a": 1.5, "b": 2, "c": 4}),
+            (alg.attribute_assortativity_coefficient, {"a": "x", "b": "y", "c": "y"}),
+        ]
+        for function, values in calls:
+            with self.subTest(function.__name__, values=values):
+                self.assertEqual(function(s, values), function(part, values))
+                with self.assertRaisesRegex(cg.NodeNotFoundError, "'missing'"):
+                    function(s, {**values, "missing": values["a"]})
 
     def test_assortativity_of_nearly_equal_numbers(self) -> None:
         # Strengths above 2**53 and values with a common offset were once rounded to the same float.

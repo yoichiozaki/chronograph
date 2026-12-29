@@ -11,7 +11,7 @@
 //! when a task starts, and can be left in another order than it was entered (generators): a block
 //! that has been left stays in such a context, but it does not count any more.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -204,10 +204,15 @@ pub(crate) fn check(py: Python<'_>) -> PyResult<()> {
     py.check_signals()?;
     match block(py)?.and_then(|block| block.stopped()) {
         None => Ok(()),
-        Some(token) => Err(to_py_err(core::Error::Cancelled {
-            timed_out: token.is_timed_out(),
-        })),
+        Some(token) => Err(stopped_by(&token)),
     }
+}
+
+/// The exception for a cancelled token.
+fn stopped_by(token: &CancelToken) -> PyErr {
+    to_py_err(core::Error::Cancelled {
+        timed_out: token.is_timed_out(),
+    })
 }
 
 /// Lets the interpreter handle signals; whether the computation may go on.
@@ -356,20 +361,23 @@ impl Watched {
 
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         let objects = self.objects.lock().unwrap_or_else(|e| e.into_inner());
-        objects.next(py)?;
+        objects.ahead(py)?;
         drop(objects);
         self.items.bind(py).clone().next().transpose()
     }
 }
 
-/// The items of an iterable, with a [`check`] now and then.
+/// The items of an iterable, as long as nothing stops the call (see [`Objects::read`]).
 pub(crate) fn items<'py>(
     obj: &Bound<'py, PyAny>,
 ) -> PyResult<impl Iterator<Item = PyResult<Bound<'py, PyAny>>> + use<'py>> {
     let (py, objects) = (obj.py(), Objects::default());
-    Ok(obj.try_iter()?.map(move |item| {
-        objects.next(py)?;
-        item
+    let mut items = obj.try_iter()?;
+    Ok(std::iter::from_fn(move || {
+        objects
+            .read(py, &mut items)
+            .transpose()
+            .map(Result::flatten)
     }))
 }
 
@@ -439,6 +447,8 @@ pub(crate) struct Objects {
     checked: Cell<Option<Instant>>,
     /// Whether the tokens count, or signals alone.
     tokens: bool,
+    /// The tokens around the loop, once it reads from the program.
+    around: OnceCell<Vec<CancelToken>>,
 }
 
 impl Default for Objects {
@@ -449,6 +459,7 @@ impl Default for Objects {
             stride: Cell::new(16),
             checked: Cell::new(None),
             tokens: true,
+            around: OnceCell::new(),
         }
     }
 }
@@ -472,6 +483,34 @@ impl Objects {
                 Ok(())
             }
         }
+    }
+
+    /// The next item of an iterator that the program can have made. It gives no item twice, and making
+    /// one can take any time, so none is asked for once a token is cancelled.
+    pub(crate) fn read<I: Iterator>(
+        &self,
+        py: Python<'_>,
+        items: &mut I,
+    ) -> PyResult<Option<I::Item>> {
+        self.ahead(py)?;
+        Ok(items.next())
+    }
+
+    /// [`Objects::next`] before an item is asked for (see [`Objects::read`]).
+    fn ahead(&self, py: Python<'_>) -> PyResult<()> {
+        self.next(py)?;
+        if !self.tokens {
+            return Ok(());
+        }
+        let tokens = match self.around.get() {
+            Some(tokens) => tokens,
+            None => {
+                let tokens = block(py)?.map_or_else(Vec::new, |block| block.tokens());
+                self.around.get_or_init(|| tokens)
+            }
+        };
+        let cancelled = tokens.iter().find(|token| token.is_cancelled());
+        cancelled.map_or(Ok(()), |token| Err(stopped_by(token)))
     }
 
     #[cold]

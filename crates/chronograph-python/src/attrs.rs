@@ -78,8 +78,8 @@ pub(crate) fn to_value(
 
 fn list_value(obj: &Bound<'_, PyAny>, depth: usize, objects: &Objects) -> PyResult<core::Value> {
     let mut values = Vec::new();
-    for item in obj.try_iter()? {
-        objects.next(obj.py())?;
+    let mut items = obj.try_iter()?;
+    while let Some(item) = objects.read(obj.py(), &mut items)? {
         values.push(to_value(&item?, depth + 1, objects)?);
     }
     Ok(core::Value::List(values.into()))
@@ -87,8 +87,8 @@ fn list_value(obj: &Bound<'_, PyAny>, depth: usize, objects: &Objects) -> PyResu
 
 fn map_value(obj: &Bound<'_, PyAny>, depth: usize, objects: &Objects) -> PyResult<core::Value> {
     let mut map = core::Attrs::new();
-    for entry in entries_of(obj, "a value must be a mapping")? {
-        objects.next(obj.py())?;
+    let mut entries = entries_of(obj, "a value must be a mapping")?;
+    while let Some(entry) = objects.read(obj.py(), &mut entries)? {
         let (k, v) = entry?;
         map.insert(Arc::from(check_key(&k)?), to_value(&v, depth + 1, objects)?);
     }
@@ -130,8 +130,8 @@ pub(crate) fn extract_attrs_into(
     objects: &Objects,
     out: &mut AttrItems,
 ) -> PyResult<()> {
-    for entry in entries_of(obj, "attributes must be a mapping of str keys to values")? {
-        objects.next(obj.py())?;
+    let mut entries = entries_of(obj, "attributes must be a mapping of str keys to values")?;
+    while let Some(entry) = objects.read(obj.py(), &mut entries)? {
         let (k, v) = entry?;
         out.push((check_key(&k)?, to_value(&v, 0, objects)?));
     }

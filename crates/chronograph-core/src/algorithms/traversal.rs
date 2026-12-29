@@ -1,7 +1,8 @@
 //! Traversals: breadth- and depth-first orders, trees and layers, reachability.
 //!
 //! Neighbors are visited in ID order. Depth limits follow NetworkX: a limit `d` reports tree
-//! edges up to depth `d` and expands no node at depth `d`.
+//! edges up to depth `d` and expands no node at depth `d`. The depth-first traversals expand their
+//! start nodes also with the limit 0, as NetworkX does, so it gives what the limit 1 gives.
 
 use std::sync::Arc;
 
@@ -199,7 +200,7 @@ fn optional_index(g: &Frozen, source: Option<&str>) -> Result<Option<usize>> {
 }
 
 /// Depth-first tree edges in discovery order, from `source` or, without one, from every
-/// unvisited node in ID order. `O(n + m)`.
+/// unvisited node in ID order. A depth limit of 0 counts as 1. `O(n + m)`.
 pub fn dfs_edges(
     snapshot: &Snapshot,
     source: Option<&str>,
@@ -226,7 +227,7 @@ pub fn dfs_preorder_nodes(
 }
 
 /// Depth-first postorder (see [`dfs_edges`]). As in NetworkX, nodes reached exactly at the
-/// depth limit are not expanded and do not appear.
+/// depth limit are not expanded and do not appear, except for the start nodes.
 pub fn dfs_postorder_nodes(
     snapshot: &Snapshot,
     source: Option<&str>,
