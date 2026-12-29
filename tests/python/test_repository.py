@@ -1652,6 +1652,44 @@ class GarbageCollection(RepoTest):
         # The same history can be stored again and has the same ID.
         self.assertEqual(repo.publish("trial", tip, base=None).commit_id, trial)
 
+    def test_a_reader_sees_what_another_handle_has_collected(self) -> None:
+        reader = self.repo()
+        g = cg.Graph()
+        g.add_node("a")
+        base = reader.publish("main", g.commit("base"), base=None).commit_id
+        g.add_node("b")
+        trial = reader.publish("trial", g.commit("trial"), base=None).commit_id
+        unknown = "0" * 64
+        with reader.serve(token="k") as server:
+            remote = cg.RemoteRepository(server.url, token="k")
+
+            def look() -> list[list[bool]]:
+                commits = (base, trial, unknown)
+                found = [[commit in place for commit in commits] for place in (reader, remote)]
+                self.assertEqual(found[0], [object_file(reader, commit).is_file() for commit in commits])
+                return found
+
+            self.assertEqual(look(), [[True, True, False]] * 2)
+            other = cg.Repository(reader.path)
+            other.update_ref("trial", None, expected=trial)
+            self.assertEqual(look(), [[True, True, False]] * 2)
+            self.assertEqual(other.gc(min_age_seconds=0).removed, [trial])
+            self.assertEqual(look(), [[True, False, False]] * 2)
+            # The reader keeps what it has in memory, and can store it again.
+            again = reader.load(trial)
+            self.assertTrue(again.has_node("b"))
+            self.assertEqual(look(), [[True, False, False]] * 2)
+            self.assertEqual(reader.store(again), trial)
+            self.assertEqual(look(), [[True, True, False]] * 2)
+
+            for key in (None, 7, "main", base[:-1], base.encode()):
+                self.assertNotIn(key, reader)
+                self.assertNotIn(key, remote)
+            with self.assertRaisesRegex(cg.RepositoryError, "token"):
+                self.assertNotIn(base, cg.RemoteRepository(server.url))
+        with self.assertRaises(cg.RepositoryError):
+            self.assertNotIn(base, cg.RemoteRepository(server.url, timeout=2))
+
     def test_collections_follow_the_documented_rules(self) -> None:
         rng = random.Random(443)
         for seed in range(12):

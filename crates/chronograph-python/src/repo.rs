@@ -276,13 +276,12 @@ impl PyRepository {
         self.lock_timeout
     }
 
-    /// Whether commit ``commit_id`` (and therefore its whole history) is stored. The lookup runs
-    /// with the interpreter detached.
+    /// Whether commit ``commit_id`` (and therefore its whole history) is stored. This looks at the
+    /// disk, not at what the handle remembers: False once ``gc``, in any process, has deleted the
+    /// commit, also when ``load`` still returns it from memory. The lookup runs with the
+    /// interpreter detached.
     fn __contains__(&self, py: Python<'_>, commit_id: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let Ok(id) = commit_id.cast::<PyString>() else {
-            return Ok(false);
-        };
-        let Ok(id) = id.to_str()?.parse::<core::CommitId>() else {
+        let Some(id) = commit_id_in(commit_id)? else {
             return Ok(false);
         };
         let repo = &self.inner;
@@ -729,6 +728,14 @@ pub(crate) fn _open_repository(
     PyRepository::open_at(py, path, lock_timeout, false)
 }
 
+/// The commit ID that `key in repository` asks for; `None` for what is no commit ID.
+fn commit_id_in(key: &Bound<'_, PyAny>) -> PyResult<Option<core::CommitId>> {
+    let Ok(id) = key.cast::<PyString>() else {
+        return Ok(None);
+    };
+    Ok(id.to_str()?.parse().ok())
+}
+
 /// A repository served by ``Repository.serve``, reached over HTTP:
 /// ``RemoteRepository("http://host:port", token=...)``. Pass it to ``Repository.push``,
 /// ``fetch``, ``pull`` and ``clone_from`` like a local Repository. ``url`` is
@@ -801,6 +808,16 @@ impl PyRemoteRepository {
             .compute(move || remote.remote_ref(name))
             .py()?
             .map(|id| id.to_string()))
+    }
+
+    /// Whether commit ``commit_id`` (and therefore its whole history) is stored in the remote
+    /// repository. The server looks at its disk for every question.
+    fn __contains__(&self, py: Python<'_>, commit_id: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Some(id) = commit_id_in(commit_id)? else {
+            return Ok(false);
+        };
+        let remote = &self.inner;
+        Ok(py.compute(move || remote.remote_has(&[id])).py()? == [true])
     }
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<ReducedRemote<'py>> {
