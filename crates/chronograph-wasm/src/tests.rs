@@ -267,6 +267,42 @@ fn conflicts_are_reported_and_nothing_is_registered() {
     assert_eq!(name(&e), "ReplayConflictError");
 }
 
+#[test]
+fn decisions_are_checked_even_without_a_conflict() {
+    let mut s = Session::new();
+    let root = ok(&mut s, r#"{"op":"create"}"#);
+    let h = handle(&root);
+    let v = root.at("version").to_text();
+    let diff = ok(&mut s, &format!(r#"{{"op":"diff","old":{h},"new":{h}}}"#)).to_text();
+    for op in [
+        format!(r#""merge","ours":{h},"theirs":{h}"#),
+        format!(r#""merge_changes","ours":{h},"theirs":{h}"#),
+        format!(r#""rebase","snapshot":{h},"onto":{h}"#),
+        format!(r#""amend","snapshot":{h},"version":{v},"diff":{diff}"#),
+        format!(r#""revert","snapshot":{h},"version":{v}"#),
+        format!(r#""apply_diff","snapshot":{h},"diff":{diff}"#),
+    ] {
+        for item in [
+            r#"{"kind":"edge","edge":["a","b"],"take":"ours","typo":1}"#,
+            r#"{"knid":"edge","edge":["a","b"],"value":-5}"#,
+            r#"{"kind":"unknown","take":"ours"}"#,
+            r#"{"kind":"edge","edge":["a"],"value":1}"#,
+            r#"{"kind":"attribute","node":"a","value":1}"#,
+            r#"{"kind":"attribute","node":"a","edge":["a","b"],"key":"k","value":1}"#,
+            r#"{"kind":"node_in_use","node":"a","value":1}"#,
+            r#"{"$int":"3"}"#,
+            r#"{"$float":"inf"}"#,
+        ] {
+            let request = format!(r#"{{"op":{op},"resolve":[{item}]}}"#);
+            let e = err(&mut s, &request);
+            assert_eq!(name(&e), "RequestError", "{request}");
+            if item.starts_with(r#"{"$"#) {
+                assert!(text(e.at("message")).starts_with("resolve[0] must be an object"));
+            }
+        }
+    }
+}
+
 /// A rule settles conflicts in every operation that applies changes: a side, or the conflicts of the error
 /// with a decision for each.
 #[test]
@@ -352,6 +388,12 @@ fn conflicts_are_settled_by_a_side_or_one_by_one() {
     let one = format!(r#"[{}]"#, with(&conflicts[0], r#""take":"ours""#));
     let e = err(&mut s, &format!(r#"{{"op":"merge",{on},"resolve":{one}}}"#));
     assert_eq!(name(&e), "MergeConflictError");
+    assert_eq!(e.at("conflicts"), &Json::Arr(vec![conflicts[1].clone()]));
+    let wrapped = format!(r#"{{"$map":{}}}"#, with(&conflicts[0], r#""take":"ours""#));
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"merge",{on},"resolve":[{wrapped}]}}"#),
+    );
     assert_eq!(e.at("conflicts"), &Json::Arr(vec![conflicts[1].clone()]));
     let twice = with(&conflicts[0], r#""take":"ours""#);
     for resolve in [
@@ -1890,6 +1932,42 @@ fn rejected_rdf_and_ontology_requests_leave_no_trace() {
         r#"{"op":"ontology_materialize","index":2}"#.to_string(),
     ];
     assert_no_trace(&setup, &[(&materialize, "RequestError")], &later);
+}
+
+#[test]
+fn isomorphic_other_is_a_snapshot_handle() {
+    let mut s = Session::new();
+    let h = create(&mut s, true, &DAG);
+    for bad in [
+        "",
+        r#""1""#,
+        "-1",
+        "1.5",
+        r#"{"$int":"18446744073709551616"}"#,
+        "999",
+    ] {
+        let field = |key: &str| {
+            if bad.is_empty() {
+                String::new()
+            } else {
+                format!(r#","{key}":{bad}"#)
+            }
+        };
+        let info = err(&mut s, &format!(r#"{{"op":"info"{}}}"#, field("snapshot")));
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"is_isomorphic","args":{{"weighted":false{}}}}}"#,
+                field("other")
+            ),
+        );
+        assert_eq!(name(&e), "HandleError", "{bad}");
+        assert_eq!(e.at("kind"), info.at("kind"));
+        assert_eq!(
+            text(e.at("message")),
+            text(info.at("message")).replace("request.snapshot", "request.args.other")
+        );
+    }
 }
 
 #[test]
