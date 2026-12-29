@@ -188,35 +188,36 @@ class SiteBuild(unittest.TestCase):
         self.assertIn('href="../demo/ontology/index.html"', doc)
 
     def test_the_resilience_lab_ships_with_everything_it_loads(self) -> None:
-        engine = self.tmp / "chronograph_wasm.wasm"
-        engine.write_bytes(ENGINE)
-        code, err = self.build(engine)
-        self.assertEqual(code, 0, err)
-        lab = self.out / "demo" / "resilience"
-        page = (lab / "index.html").read_text(encoding="utf-8")
-        self.assertNotRegex(page, r'<(script|link)[^>]+(src|href)="(https?:)?//')
+        lab, page = self.build_demo("resilience")
         self.assertRegex(page, r'<script type="module" src="app.js">')
-        for ref in set(re.findall(r'(?:href|src)="([^"#?]+)"', page)):
-            if not ref.startswith("https://github.com/"):
-                self.assertTrue((lab / ref).resolve().is_file(), ref)
-        imported = {"app.js"}
-        for module in ("app.js", "claims.js", "player.js", "report.js", "timeline.js"):
-            text = (lab / module).read_text(encoding="utf-8")
-            imported.update(re.findall(r'from "\./([^"]+)"', text))
-            self.assertNotRegex(text, r'(import|fetch)\s*\(?\s*["\']https?:')
-        self.assertEqual(imported, {"app.js", "claims.js", "player.js", "report.js", "timeline.js"})
+        imported = self.check_demo_modules(lab)
+        shared = {
+            "app.js",
+            "claims.js",
+            "components.js",
+            "map.js",
+            "playback.js",
+            "player.js",
+            "report.js",
+            "timeline.js",
+        }
+        tabs = {"annual.js", "engine.js", "events.js", "families.js", "history.js", "plan.js", "replay.js", "risk.js"}
+        self.assertEqual(imported, shared | tabs)
 
-    def test_constellation_ships_with_everything_it_loads(self) -> None:
+    def build_demo(self, name: str) -> tuple[Path, str]:
         engine = self.tmp / "chronograph_wasm.wasm"
         engine.write_bytes(ENGINE)
         code, err = self.build(engine)
         self.assertEqual(code, 0, err)
-        demo = self.out / "demo" / "constellation"
+        demo = self.out / "demo" / name
         page = (demo / "index.html").read_text(encoding="utf-8")
         self.assertNotRegex(page, r'<(script|link)[^>]+(src|href)="(https?:)?//')
         for ref in set(re.findall(r'(?:href|src)="([^"#?]+)"', page)):
             if not ref.startswith("https://github.com/"):
                 self.assertTrue((demo / ref).resolve().is_file(), ref)
+        return demo, page
+
+    def check_demo_modules(self, demo: Path) -> set[str]:
         # The modules reachable from the page and from its worker, and the files they fetch.
         found = {"app.js"}
         queue = ["app.js"]
@@ -229,6 +230,11 @@ class SiteBuild(unittest.TestCase):
             for target in re.findall(r'from "(\.\./[^"]+)"|engine: "(\.\./[^"]+)"|fetch\("([^"]+)"\)', text):
                 self.assertTrue((demo / "".join(target)).resolve().is_file(), "".join(target))
         self.assertEqual(found, {p.name for p in demo.glob("*.js")})
+        return found
+
+    def test_constellation_ships_with_everything_it_loads(self) -> None:
+        demo, page = self.build_demo("constellation")
+        self.check_demo_modules(demo)
         doc = (self.out / "docs" / "constellation.html").read_text(encoding="utf-8")
         self.assertIn('href="../demo/constellation/index.html"', doc)
         # The picture: in the README, on the documentation page, and on the cards of shared links.
