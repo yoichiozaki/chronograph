@@ -254,7 +254,7 @@ pub(crate) fn run(
                 prefixes.insert(prefix, namespace)?;
             }
             let data = if format == Format::JsonLd {
-                JsonLd {
+                let options = JsonLd {
                     use_native_types: a.bool_or("use_native_types", false)?,
                     use_rdf_type: a.bool_or("use_rdf_type", false)?,
                     context: a
@@ -263,8 +263,10 @@ pub(crate) fn run(
                         .transpose()?,
                     compact_arrays: Some(a.bool_or("compact_arrays", true)?),
                     ..jsonld_options(a)?
-                }
-                .serialize(&s)?
+                };
+                options
+                    .serialize(&s)
+                    .map_err(|e| rdf_error(options.context.as_deref().unwrap_or_default(), e))?
             } else {
                 rdf::serialize(&s, format, &prefixes)?
             };

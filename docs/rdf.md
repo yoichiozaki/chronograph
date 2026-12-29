@@ -628,6 +628,11 @@ The writer chooses terms according to the values they describe and leaves values
 when the context cannot express them. A single value is written without an array where
 allowed. Set `compact_arrays=False` to keep arrays (`Some(false)` in Rust).
 Compaction does not restore the layout of the original document.
+In Rust, `jsonld::Options::context` selects compaction for `write` and `serialize`.
+`Options::compact(text, base)` instead expands and compacts a JSON-LD document directly,
+preserving information such as indexes that does not survive conversion to RDF.
+Set `compact_to_relative` to `Some(false)` to keep identifiers absolute rather than
+relativizing them against the base. The context, nesting and work limits apply as on input.
 
 By default, numbers keep their lexical forms as typed
 strings. A noncanonical `rdf:JSON` string keeps its explicit datatype so reading it back
@@ -806,6 +811,9 @@ pins all counts and checks 736 cases, including the non-normative direction and 
 - `compact`: 226 evaluations against the published JSON after expansion and compaction, and
   eight errors with their exact codes. The comparison ignores object key order but preserves
   array order, including lists and JSON literals hidden behind terms in the context.
+  For each positive case the test also writes and reads a dataset with the supplied context
+  and checks isomorphism. It uses the input dataset except for `#ta038`, where conflicting
+  indexes on the same node prevent conversion to RDF, so it uses a separate triple.
 - All 33 exclusions require JSON-LD 1.0. In `toRdf`, `specVersion` selects 1.0 for
   `#t0118`, `#te014`, `#te026`, `#te038`, `#te071`, `#te115`, `#te116`, `#ter02`, `#ter03`,
   `#ter24`, `#ter32`; `processingMode` requests 1.0 for `#tc029`, `#te075`, `#tep02`,

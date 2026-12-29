@@ -396,8 +396,12 @@ impl Active {
                     let property = def
                         .and_then(|d| d.index.as_deref())
                         .unwrap_or(if has("@id") { "@id" } else { "@type" });
-                    let name = p.iri(&self.ctx, property, true, false)?.unwrap_or_default();
-                    let alias = self.name(p, &name)?;
+                    let alias = if compact.object().is_some_and(|m| m.contains_key(property)) {
+                        property.to_owned()
+                    } else {
+                        let name = p.iri(&self.ctx, property, true, false)?.unwrap_or_default();
+                        self.name(p, &name)?
+                    };
                     let index = take_first(
                         &mut compact,
                         &alias,
