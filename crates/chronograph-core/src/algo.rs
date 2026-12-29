@@ -43,7 +43,9 @@ fn bfs_in(slots: impl Slots, state: &GraphState, s: Handle) -> Vec<Handle> {
         ticker.tick();
         order.push(x);
         for a in state.out(x) {
-            if !std::mem::replace(&mut seen[a.node], true) {
+            let seen = &mut seen[a.node];
+            if !*seen {
+                *seen = true;
                 queue.push_back(a.node);
             }
         }
@@ -77,7 +79,9 @@ fn dfs_in(slots: impl Slots, state: &GraphState, s: Handle) -> Vec<Handle> {
         ticker.tick();
         if let Some(a) = neighbors.next() {
             let y = a.node;
-            if !std::mem::replace(&mut seen[y], true) {
+            let seen = &mut seen[y];
+            if !*seen {
+                *seen = true;
                 order.push(y);
                 stack.push(state.out(y).iter());
             }
