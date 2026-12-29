@@ -627,7 +627,7 @@ struct Merge {
 
 /// The terms and data of one evaluation.
 pub(crate) struct Store {
-    pub(super) shapes: Option<Box<crate::shacl::ShapesGraph>>,
+    pub(super) shapes: Option<Box<crate::shacl::QueriedShapes>>,
     pub(crate) src: Source,
     pub(super) standing: Option<Box<super::standing::Access>>,
     snapshot: Option<Snapshot>,

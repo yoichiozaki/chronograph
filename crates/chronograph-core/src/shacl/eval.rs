@@ -513,6 +513,64 @@ impl<'c, 'd> Eval<'c, 'd> {
         (!ok).then_some(component)
     }
 
+    /// Why `focus`, or its value node `value`, fails `component` of shape `s`: the results of the shapes
+    /// inside for the nodes that should conform to them, sorted and each once. Nothing if nodes conform
+    /// that should not, or if the component does not fail (see [`super::Validator::explain`]).
+    pub(crate) fn reasons(
+        &mut self,
+        s: ShapeId,
+        component: &str,
+        focus: &Arc<str>,
+        value: Option<&Arc<str>>,
+    ) -> Vec<ValidationResult> {
+        let c = self.c;
+        let shape = &c.shapes[s as usize];
+        let mut out = Vec::new();
+        for constraint in shape.constraints.iter().filter(|_| !shape.deactivated) {
+            let (shapes, any): (&[ShapeId], _) = match constraint {
+                Constraint::Node(t) if component == NODE_COMPONENT => {
+                    (std::slice::from_ref(t), false)
+                }
+                Constraint::And(ts) if component == AND_COMPONENT => (ts, false),
+                Constraint::Or(ts) if component == OR_COMPONENT => (ts, true),
+                Constraint::Xone(ts) if component == XONE_COMPONENT => (ts, true),
+                Constraint::QualifiedMin {
+                    shape: t,
+                    count,
+                    siblings,
+                } if component == QUALIFIED_MIN_COUNT_COMPONENT && value.is_none() => {
+                    let values = self.value_nodes(shape, focus);
+                    let mut n = 0u64;
+                    for v in &values {
+                        let counts =
+                            self.conforms(*t, v) && !siblings.iter().any(|s| self.conforms(*s, v));
+                        n += u64::from(counts);
+                    }
+                    for v in values.iter().filter(|_| n < *count) {
+                        if !self.conforms(*t, v) {
+                            out.extend(self.validate(*t, v));
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let Some(v) = value else { continue };
+            // With `any` one shape to which the value conforms is enough, or one of too many.
+            if any && shapes.iter().any(|t| self.conforms(*t, v)) {
+                continue;
+            }
+            for t in shapes {
+                if !self.conforms(*t, v) {
+                    out.extend(self.validate(*t, v));
+                }
+            }
+        }
+        crate::cancel::stable_sort_by(&mut out, Ord::cmp);
+        out.dedup();
+        out
+    }
+
     /// The part of [`Eval::run`] for a constraint that refers to no other shape.
     #[inline(never)]
     fn check(

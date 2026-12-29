@@ -474,13 +474,13 @@ fn unmarked(id: &str) -> Option<Arc<str>> {
 }
 
 /// A named graph of the query dataset, separate from the data even when their names coincide.
-pub(crate) struct ShapesGraph {
+pub(crate) struct QueriedShapes {
     pub(crate) name: Arc<str>,
     triples: Arc<[[Arc<str>; 3]]>,
     shared: Shared,
 }
 
-impl ShapesGraph {
+impl QueriedShapes {
     pub(crate) fn range(&self, subject: Option<&str>) -> std::ops::Range<usize> {
         let Some(id) = subject else {
             return 0..self.triples.len();
@@ -615,7 +615,7 @@ impl Eval<'_, '_> {
                 let mut runner = self.data.runner()?;
                 runner.set_max_solutions(self.max_solutions);
                 if let Some(graph) = &self.c.graph {
-                    runner.set_shapes(ShapesGraph {
+                    runner.set_shapes(QueriedShapes {
                         name: graph.name.clone(),
                         triples: graph.triples.clone(),
                         shared: self.shared.clone(),

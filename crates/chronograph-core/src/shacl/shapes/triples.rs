@@ -1,12 +1,14 @@
 //! Indexes the triples of the shapes graph and orders its blank nodes.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::cancel;
 use crate::error::Result;
 use crate::graph::{Graph, Snapshot};
-use crate::rdf::dataset::{quad_has_blank, stable_labels};
+use crate::once::Once;
+use crate::rdf::dataset::{is_content_label, quad_has_blank, stable_labels};
 use crate::rdf::{Iri, Quad, RDF_TYPE, Term};
 use crate::shacl::SH;
 use crate::shacl::vocab::RDFS_SUB_CLASS_OF;
@@ -15,33 +17,27 @@ use crate::shacl::vocab::RDFS_SUB_CLASS_OF;
 /// object, `(subject, object)` by predicate.
 type Pairs = HashMap<Arc<str>, Vec<(Arc<str>, Arc<str>)>>;
 
-/// The triples of the shapes graph, indexed both ways. Terms come in the order of their node IDs, and the
-/// blank nodes of shapes in the order of `stable`, so that no order depends on how they are called.
+/// The triples of the shapes graph, indexed both ways and sorted by node IDs. Where an order decides about
+/// something, terms come in that of [`Triples::compare`], which does not depend on how the blank nodes of
+/// shapes are called.
 #[derive(Default)]
 pub(crate) struct Triples {
     pub(crate) name: Arc<str>,
     out: Pairs,
     inc: Pairs,
     by_predicate: Pairs,
-    /// Labels for the blank nodes of shapes that follow from what the graph says about them.
-    stable: HashMap<Arc<str>, Arc<str>>,
+    /// Labels for the blank nodes of shapes that follow from what the graph says about them, computed
+    /// when two of them are compared.
+    stable: Once<HashMap<Arc<str>, Arc<str>>>,
 }
 
 impl Triples {
-    pub(crate) fn new(
-        triples: impl IntoIterator<Item = (Arc<str>, Arc<str>, Arc<str>)>,
-        graphs: &crate::rdf::Graphs,
-    ) -> Self {
-        let mut names = graphs.iter();
-        let name = match (names.next(), names.next()) {
-            (Some(Some(iri)), None) if !iri.starts_with("_:") => Arc::from(iri),
-            _ => Arc::from("urn:chronograph:shapes"),
-        };
+    pub(crate) fn new(triples: Vec<[Arc<str>; 3]>, name: Arc<str>) -> Self {
         let mut t = Triples {
             name,
             ..Triples::default()
         };
-        for (s, p, o) in triples {
+        for [s, p, o] in triples {
             t.out
                 .entry(s.clone())
                 .or_default()
@@ -52,27 +48,12 @@ impl Triples {
                 .push((p.clone(), s.clone()));
             t.by_predicate.entry(p).or_default().push((s, o));
         }
-        for v in t.lists() {
+        let both = t.out.values_mut().chain(t.inc.values_mut());
+        for v in both.chain(t.by_predicate.values_mut()) {
             v.sort();
             v.dedup();
         }
-        let stable = t.stable_labels();
-        if !stable.is_empty() {
-            for v in t.lists() {
-                v.sort_by(|(a, b), (c, d)| {
-                    place(a, &stable)
-                        .cmp(&place(c, &stable))
-                        .then_with(|| place(b, &stable).cmp(&place(d, &stable)))
-                });
-            }
-            t.stable = stable;
-        }
         t
-    }
-
-    fn lists(&mut self) -> impl Iterator<Item = &mut Vec<(Arc<str>, Arc<str>)>> {
-        let both = self.out.values_mut().chain(self.inc.values_mut());
-        both.chain(self.by_predicate.values_mut())
     }
 
     pub(super) fn for_queries(&self, shapes: &[super::Shape]) -> Option<super::GraphTriples> {
@@ -100,8 +81,8 @@ impl Triples {
     }
 
     /// Stable labels for the blank nodes that the shapes lead to (those of other data can be many), as
-    /// [`stable_labels`] gives them to a document. None if they are too much alike to be told apart in a
-    /// reasonable time.
+    /// [`stable_labels`] gives them to a document. None if they have such labels, as in a snapshot of a
+    /// document, or if they are too much alike to be told apart in a reasonable time.
     fn stable_labels(&self) -> HashMap<Arc<str>, Arc<str>> {
         let of_shapes =
             |triples: &&Vec<(Arc<str>, _)>| triples.iter().any(|(p, _)| p.starts_with(SH));
@@ -127,32 +108,44 @@ impl Triples {
                 }
             }
         }
+        let mut labels = seen.iter().filter_map(|s| s.strip_prefix("_:"));
+        if labels.all(is_content_label) {
+            return HashMap::new();
+        }
         cancel::sort(&mut quads);
         stable_labels(&quads.iter().collect::<Vec<_>>(), None).unwrap_or_default()
     }
 
+    /// The order of two terms: that of their node IDs, except for two blank nodes.
+    pub(super) fn compare(&self, a: &Arc<str>, b: &Arc<str>) -> Ordering {
+        match (a.strip_prefix("_:"), b.strip_prefix("_:")) {
+            (Some(one), Some(other)) if one != other => {
+                let stable = self.stable.get_or_init(|| self.stable_labels());
+                (stable.get(one), one).cmp(&(stable.get(other), other))
+            }
+            _ => a.cmp(b),
+        }
+    }
+
     /// These terms in order.
-    pub(super) fn sorted(&self, terms: BTreeSet<Arc<str>>) -> Vec<Arc<str>> {
+    pub(super) fn sorted(&self, terms: impl IntoIterator<Item = Arc<str>>) -> Vec<Arc<str>> {
         let mut out: Vec<Arc<str>> = terms.into_iter().collect();
-        out.sort_by(|a, b| place(a, &self.stable).cmp(&place(b, &self.stable)));
+        out.sort_by(|a, b| self.compare(a, b));
         out
     }
 
-    /// The triples with subject `s` as `(predicate, object)`, sorted.
+    /// The triples with subject `s` as `(predicate, object)`, sorted by node IDs.
     pub(crate) fn triples_of(&self, s: &str) -> &[(Arc<str>, Arc<str>)] {
         self.out.get(s).map_or(&[], Vec::as_slice)
     }
 
-    /// The objects of `(s, p, ?)`, sorted.
+    /// The objects of `(s, p, ?)`, in order.
     pub(crate) fn objects(&self, s: &str, p: &str) -> Vec<Arc<str>> {
-        self.triples_of(s)
-            .iter()
-            .filter(|(q, _)| &**q == p)
-            .map(|(_, o)| o.clone())
-            .collect()
+        let found = self.triples_of(s).iter().filter(|(q, _)| &**q == p);
+        self.sorted(found.map(|(_, o)| o.clone()))
     }
 
-    /// The subjects of `(?, p, o)`, sorted.
+    /// The subjects of `(?, p, o)`, sorted by node IDs.
     pub(crate) fn subjects(&self, p: &str, o: &str) -> Vec<Arc<str>> {
         self.inc.get(o).map_or_else(Vec::new, |v| {
             v.iter()
@@ -162,7 +155,7 @@ impl Triples {
         })
     }
 
-    /// Every `(s, o)` with predicate `p`, sorted.
+    /// Every `(s, o)` with predicate `p`, sorted by node IDs.
     pub(crate) fn with_predicate(&self, p: &str) -> &[(Arc<str>, Arc<str>)] {
         self.by_predicate.get(p).map_or(&[], Vec::as_slice)
     }
@@ -197,16 +190,5 @@ impl Triples {
             .iter()
             .flat_map(|c| self.subjects(RDF_TYPE, c))
             .collect()
-    }
-}
-
-/// Where a term is in the order of [`Triples`].
-fn place<'a>(
-    id: &'a str,
-    stable: &'a HashMap<Arc<str>, Arc<str>>,
-) -> (&'a str, Option<&'a Arc<str>>, &'a str) {
-    match id.strip_prefix("_:") {
-        Some(label) => ("_:", stable.get(label), label),
-        None => (id, None, ""),
     }
 }

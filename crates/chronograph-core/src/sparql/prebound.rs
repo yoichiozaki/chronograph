@@ -539,7 +539,7 @@ pub(crate) struct Runner {
 }
 
 impl Runner {
-    pub(crate) fn set_shapes(&mut self, graph: crate::shacl::ShapesGraph) {
+    pub(crate) fn set_shapes(&mut self, graph: crate::shacl::QueriedShapes) {
         self.store.shapes = Some(Box::new(graph));
     }
 

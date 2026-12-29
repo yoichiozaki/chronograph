@@ -459,6 +459,14 @@ pub(crate) fn parse_stable_label(label: &str) -> Option<(&str, usize, Option<usi
     (stable_label(key, copy, node) == label).then_some((key, copy, node))
 }
 
+/// Whether `label` is one that [`stable_labels`] can give, so that it follows from the content of a
+/// document.
+pub(crate) fn is_content_label(label: &str) -> bool {
+    let hex = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+    parse_stable_label(label)
+        .is_some_and(|(key, _, _)| matches!(key.len(), 32 | 64) && key.bytes().all(hex))
+}
+
 /// Stable labels for the blank nodes of `quads` (a set of quads that all mention blank
 /// nodes), invariant under isomorphism.
 ///

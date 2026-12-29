@@ -160,6 +160,8 @@
 mod data;
 mod deps;
 mod eval;
+mod explain;
+mod graph;
 mod hazards;
 mod path;
 mod report;
@@ -169,7 +171,7 @@ mod vocab;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -191,9 +193,10 @@ use crate::version::{VersionId, VersionMeta, descendant_path};
 
 use data::{Asserted, Data, Entailed};
 use eval::Eval;
-use shapes::{Compiled, Triples};
-pub(crate) use sparql::ShapesGraph;
+use shapes::Compiled;
+pub(crate) use sparql::QueriedShapes;
 
+pub use graph::ShapesGraph;
 pub use path::Path;
 
 /// The SHACL namespace.
@@ -218,6 +221,12 @@ struct ShapesInner {
     origin: Option<Origin>,
     /// The labels of the blank nodes in the terms that nodes of the data are compared with.
     compared: Labels,
+    /// The labels of the blank nodes of imports, which are none of the data.
+    foreign: Labels,
+    /// The IRIs of imports that were not given, sorted.
+    missing: Arc<[Arc<str>]>,
+    graph: ShapesGraph,
+    definitions: Once<Result<explain::Definitions>>,
 }
 
 impl fmt::Debug for Shapes {
@@ -230,16 +239,28 @@ impl fmt::Debug for Shapes {
 }
 
 impl Shapes {
-    fn from_triples(t: Triples, origin: Option<Origin>) -> Result<Shapes> {
-        let compiled = shapes::compile(&t)?;
+    /// The shapes of a shapes graph and of all that it imports.
+    /// `InvalidArgument` for a shapes graph that is not well-formed (with the reason) or has a parallel
+    /// edge that is no triple; every shape is checked, whether or not a target leads to it.
+    pub fn compile(graph: &ShapesGraph) -> Result<Shapes> {
+        let graph::Joined {
+            triples,
+            foreign,
+            missing,
+        } = graph.join()?;
+        let compiled = shapes::compile(&triples)?;
         let index = deps::Index::new(&compiled);
         let compared = compiled.compared();
         Ok(Shapes {
             inner: Arc::new(ShapesInner {
                 compiled,
                 index,
-                origin,
+                origin: graph.origin(),
                 compared,
+                foreign,
+                missing,
+                graph: graph.clone(),
+                definitions: Once::default(),
             }),
         })
     }
@@ -249,12 +270,15 @@ impl Shapes {
         if labels.is_empty() {
             return Shared::All;
         }
+        let foreign = &self.inner.foreign;
         match self.inner.origin.as_ref().map(|o| o.shared_with(s)) {
             None => Shared::Only(Labels::new()),
-            Some(Shared::Only(there)) => {
-                Shared::Only(labels.intersection(&there).cloned().collect())
+            Some(Shared::Only(mut there)) => {
+                there.retain(|l| labels.contains(l) && !foreign.contains(l));
+                Shared::Only(there)
             }
-            Some(all) => all,
+            Some(all) if labels.is_disjoint(foreign) => all,
+            Some(_) => Shared::Only(labels.difference(foreign).cloned().collect()),
         }
     }
 
@@ -267,17 +291,7 @@ impl Shapes {
 
     /// [`Shapes::from_snapshot`] with the shapes graph that `graphs` selects.
     pub fn from_snapshot_graphs(snapshot: &Snapshot, graphs: &Graphs) -> Result<Shapes> {
-        let mut quads = RdfView::new(snapshot)?.quads();
-        quads.retain(|q| graphs.contains(q.graph()));
-        quads.iter().try_for_each(|q| q.check())?;
-        let triples = quads.into_iter().map(|q| {
-            (
-                Arc::from(q.subject()),
-                Arc::from(q.predicate()),
-                Arc::from(q.object()),
-            )
-        });
-        Shapes::from_triples(Triples::new(triples, graphs), Some(Origin::of(snapshot)))
+        Shapes::compile(&ShapesGraph::from_snapshot(snapshot, graphs)?)
     }
 
     /// The shapes of the default graph of a dataset. Its blank nodes keep their labels, but none of
@@ -288,22 +302,24 @@ impl Shapes {
 
     /// [`Shapes::from_dataset`] with the shapes graph that `graphs` selects.
     pub fn from_dataset_graphs(dataset: &Dataset, graphs: &Graphs) -> Result<Shapes> {
-        let quads = dataset.quads().iter();
-        let quads =
-            quads.filter(|q| graphs.contains(q.graph().map(rdf::Term::to_node_id).as_deref()));
-        let triples = quads.map(|q| {
-            (
-                Arc::from(q.subject().to_node_id()),
-                Arc::from(q.predicate().as_str()),
-                Arc::from(q.object().to_node_id()),
-            )
-        });
-        Shapes::from_triples(Triples::new(triples, graphs), None)
+        Shapes::compile(&ShapesGraph::from_dataset(dataset, graphs))
     }
 
     /// The shapes of a document (its default graph; blank nodes keep the document's labels).
     pub fn parse(text: &str, format: Format, base: Option<&str>) -> Result<Shapes> {
         Shapes::from_dataset(&rdf::parse_dataset(text, format, base)?)
+    }
+
+    /// The shapes graph that these are compiled from, for example to import it into another one. It keeps
+    /// the snapshot that it was read from.
+    pub fn graph(&self) -> &ShapesGraph {
+        &self.inner.graph
+    }
+
+    /// The IRIs that the shapes graph or one of its imports names with `owl:imports` and that were not
+    /// given (see [`ShapesGraph::with_imports`]), sorted. The shapes lack what is there.
+    pub fn missing_imports(&self) -> &[Arc<str>] {
+        &self.inner.missing
     }
 
     /// Number of shapes that take part in a validation: those with targets and those they refer
@@ -431,6 +447,8 @@ pub struct ValidationReport {
     results: Arc<[ValidationResult]>,
     /// See [`Inner::apart`].
     apart: Arc<Labels>,
+    /// What explains the results, if somebody asked for that.
+    details: Option<Arc<explain::Details>>,
 }
 
 impl ValidationReport {
@@ -444,13 +462,16 @@ impl ValidationReport {
         &self.results
     }
 
-    /// The report as an RDF graph: a `sh:ValidationReport` blank node with `sh:conforms` and
+    /// The report as an RDF graph: a `sh:ValidationReport` blank node with `sh:conforms`,
+    /// `sh:shapesGraphWellFormed` (always true, because shapes are checked when they are compiled) and
     /// one `sh:result` per result (with `sh:focusNode`, `sh:resultPath` as SHACL path
     /// syntax, `sh:value`, `sh:sourceShape`, `sh:sourceConstraintComponent`,
-    /// `sh:resultSeverity` and `sh:resultMessage`). A blank node of the shapes graph gets a new label
+    /// `sh:resultSeverity` and `sh:resultMessage`, and `sh:detail` in a report of
+    /// [`Validator::report_with_details`]). A blank node of the shapes graph gets a new label
     /// if another one of the data has its label in the results.
     pub fn to_dataset(&self) -> Result<Dataset> {
-        report::dataset(self.conforms, &self.results, &self.apart)
+        let details = self.details.as_deref();
+        report::dataset(self.conforms, &self.results, &self.apart, details)
     }
 
     /// The report graph as the root snapshot of a new lineage (see [`rdf::from_dataset`]).
@@ -546,9 +567,24 @@ fn key(root: usize, focus: &str) -> [u32; 3] {
 struct Store {
     results: Tree<Bucket>,
     result_count: u64,
+    /// The number of results of each severity that one has.
+    severities: BTreeMap<Arc<str>, u64>,
     focus_count: u64,
+    /// The number of focus nodes of each root shape.
+    focus_counts: Vec<u64>,
     /// The blank nodes of [`ShapesInner::compared`] that are blank nodes of this version.
     shared: Shared,
+}
+
+fn count_severities(counts: &mut BTreeMap<Arc<str>, u64>, results: &[ValidationResult]) {
+    for r in results {
+        match counts.get_mut(&r.severity) {
+            Some(n) => *n += 1,
+            None => {
+                counts.insert(r.severity.clone(), 1);
+            }
+        }
+    }
 }
 
 impl Store {
@@ -571,8 +607,13 @@ impl Store {
             .get(&k)
             .map(|b| b.iter().filter(|(f, _)| f != focus).cloned().collect())
             .unwrap_or_default();
-        if let Some(old) = self.get(root, focus) {
+        count_severities(&mut self.severities, &results);
+        if let Some(old) = self.get(root, focus).cloned() {
             self.result_count -= old.len() as u64;
+            for r in old.iter() {
+                *self.severities.entry(r.severity.clone()).or_default() -= 1;
+            }
+            self.severities.retain(|_, n| *n > 0);
         }
         if !results.is_empty() {
             self.result_count += results.len() as u64;
@@ -740,11 +781,13 @@ fn fresh(shapes: &Shapes, source: &Source, max_solutions: Option<u64>) -> Result
     let mut ev = Eval::new(c, source.data(), &shared);
     ev.max_solutions = max_solutions;
     let mut entries: Vec<([u32; 3], Arc<str>, Results)> = Vec::new();
-    let mut focus_count = 0u64;
+    let mut focus_counts = Vec::with_capacity(c.roots.len());
+    let mut severities = BTreeMap::new();
     let mut result_count = 0u64;
     for (i, &root) in c.roots.iter().enumerate() {
-        for f in ev.focus_nodes(root) {
-            focus_count += 1;
+        let nodes = ev.focus_nodes(root);
+        focus_counts.push(nodes.len() as u64);
+        for f in nodes {
             let mut results = ev.validate(root, &f);
             if let Some(e) = ev.error.take() {
                 return Err(e);
@@ -752,6 +795,7 @@ fn fresh(shapes: &Shapes, source: &Source, max_solutions: Option<u64>) -> Result
             if !results.is_empty() {
                 cancel::stable_sort_by(&mut results, Ord::cmp);
                 result_count += results.len() as u64;
+                count_severities(&mut severities, &results);
                 entries.push((key(i, &f), f, results.into()));
             }
         }
@@ -779,7 +823,9 @@ fn fresh(shapes: &Shapes, source: &Source, max_solutions: Option<u64>) -> Result
     let store = Store {
         results: Tree::from_sorted(3, &keys, buckets),
         result_count,
-        focus_count,
+        severities,
+        focus_count: focus_counts.iter().sum(),
+        focus_counts,
         shared,
     };
     Ok((store, work))
@@ -923,6 +969,8 @@ struct Inner {
     /// The labels that stand for two blank nodes in the results, one of the data and one of the
     /// shapes graph (computed on first use and kept).
     apart: Once<Arc<Labels>>,
+    /// As [`Store::shared`], for every shape instead of those that targets lead to.
+    shared_by_all: Once<Shared>,
 }
 
 /// The SHACL validation of one version, kept current with [`Validator::at`]. Immutable;
@@ -1050,6 +1098,7 @@ impl Validator {
                 hazards: Once::default(),
                 sorted: Once::default(),
                 apart: Once::default(),
+                shared_by_all: Once::default(),
             }),
         })
     }
@@ -1074,6 +1123,7 @@ impl Validator {
                 hazards: Once::default(),
                 sorted: Once::default(),
                 apart: Once::default(),
+                shared_by_all: Once::default(),
             }),
         }
     }
@@ -1394,7 +1444,9 @@ impl Validator {
             if churn.add(inner.store.get(*i, f).map_or(&[], |r| r), &results) {
                 store.set(*i, f, results, &mut copies);
             }
-            store.focus_count = store.focus_count - u64::from(was) + u64::from(is);
+            for n in [&mut store.focus_count, &mut store.focus_counts[*i]] {
+                *n = *n - u64::from(was) + u64::from(is);
+            }
             // A focus node more, for which a full validation would have done the same. So a validator
             // that began without any learns what they take. Only if there are more than have been
             // validated so far, or nodes that come and go would count every time.
@@ -1466,6 +1518,19 @@ impl Validator {
         self.inner.store.focus_count
     }
 
+    /// The number of focus nodes of each shape of [`Shapes::targeted_shapes`], in the same order. Zero
+    /// means that nothing was validated against the shape: perhaps its target is misspelled.
+    pub fn focus_node_counts(&self) -> Vec<(Arc<str>, u64)> {
+        let shapes = self.inner.shapes.targeted_shapes().into_iter();
+        let counts = self.inner.store.focus_counts.iter().copied();
+        shapes.zip(counts).collect()
+    }
+
+    /// The number of results of each severity, by its IRI. A severity that no result has is left out.
+    pub fn severity_counts(&self) -> &BTreeMap<Arc<str>, u64> {
+        &self.inner.store.severities
+    }
+
     /// Every result, sorted (computed on first use and kept).
     pub fn results(&self) -> Arc<[ValidationResult]> {
         self.inner
@@ -1499,17 +1564,22 @@ impl Validator {
     pub fn report(&self) -> ValidationReport {
         let inner = &self.inner;
         let results = self.results();
-        let apart = inner.apart.get_or_init(|| {
-            let mut twice = report::in_both(&results);
-            let shared = inner.shapes.shared(&twice, self.snapshot());
-            twice.retain(|label| !shared.has(label));
-            Arc::new(twice)
-        });
+        let apart = inner
+            .apart
+            .get_or_init(|| Arc::new(self.apart(report::in_both(results.iter()))));
         ValidationReport {
             conforms: self.conforms(),
             results,
             apart: apart.clone(),
+            details: None,
         }
+    }
+
+    /// Those of the labels `twice`, of the data and of the shapes graph, that stand for two blank nodes.
+    fn apart(&self, mut twice: Labels) -> Labels {
+        let shared = self.inner.shapes.shared(&twice, self.snapshot());
+        twice.retain(|label| !shared.has(label));
+        twice
     }
 
     /// The shapes.
