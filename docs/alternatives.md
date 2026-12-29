@@ -445,7 +445,7 @@ assert change.removed.rows == (("http://example.org/desk",),)
 | rdflib: the query, asked again | 3.5 | 159 |
 <!-- ALTERNATIVES answers:END -->
 
-The same question to a property graph, in Cypher:
+The same question to a property graph, in Cypher. The change is one statement, too:
 
 <!-- ALTERNATIVES patterns:START -->
 |  | the change, ms | the answer after it, ms |
@@ -788,8 +788,8 @@ library, not of the Python package.
 ## One graph that does not change
 
 Here Chronograph has no advantage. Its graphs share parts with other versions, their nodes have names, and ties are
-broken by name. Compact arrays do without all that: NetworKit, which also uses several threads, is faster at everything
-that it has, igraph at some things by far, and rustworkx is about as fast as Chronograph:
+broken by name. Compact arrays do without all that: NetworKit, which also uses several threads, is faster at nearly
+everything, igraph at some things by far, and rustworkx is about as fast as Chronograph:
 
 <!-- ALTERNATIVES static:START -->
 | ms | **Chronograph** | rustworkx | igraph | NetworKit |

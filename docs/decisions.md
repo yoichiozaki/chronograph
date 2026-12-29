@@ -3507,8 +3507,8 @@ order.
      about it, and what is gained here. Three steps, in this order:
      - **A survey of some eighty tools** (29 December 2026: documentation, source code, package indexes), which asked in
        both directions. What users of those tools would miss here became issues and is there now: rules for conflicts
-       (#717), checks before a branch moves (#718), histories of answers (#719), a backend of NetworkX (#720), arrays
-       (#721), RDF/XML (#722), JSON-LD (#723), standing SPARQL queries (#724), and graphs in Git (#725). What stays
+       (#717), checks before a branch moves (#718), histories of answers (#719), a backend of NetworkX (#720, in a
+       pull request of its own), arrays (#721), RDF/XML (#722), JSON-LD (#723), standing SPARQL queries (#724), and graphs in Git (#725). What stays
        missing is on [the page](alternatives.md#what-others-do-better) with the tools that have it: SQL, data beyond
        memory, clusters, hosted reviews, OWL 2 DL, integer programs, full-text and vector search.
      - **What may be said about others.** Everything that the page says about another tool has a source, or it runs:

@@ -121,7 +121,10 @@ pub(crate) fn replay_by(
                 (nodes, decided) = (Some(settled.nodes), settled.decisions);
             }
         }
-        decisions.add(at, meta, decided);
+        let only_implied = nodes == Some(Nodes::Implied) && options.nodes == Nodes::Explicit;
+        if only_implied || !decided.is_empty() {
+            decisions.add(at, meta, decided);
+        }
         made_with.push(nodes);
     }
 

@@ -84,7 +84,7 @@ function begin(size = net.side) {
   for (const side of sides) {
     Object.assign(side, { done: 0, spent: 0, late: new Int32Array(order.length), lost: new Int32Array(order.length), delay: new Float64Array(order.length), seen: null });
     delete side.figure.dataset.done;
-    side.worker.postMessage({ type: "start", run, which: side.which, side: size, closed, wasm: ENGINE });
+    side.worker.postMessage({ type: "start", run, which: side.which, side: size, closed, wasm: ENGINE, go: !document.hidden });
   }
   agreed = { roads: 0, wrong: 0 };
   setState("running");

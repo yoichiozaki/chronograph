@@ -85,4 +85,66 @@ for (const [side, closed] of [[20, 0], [20, 3], [40, 1]]) {
   });
 }
 
+// What a worker has around it.
+const sent = [];
+Object.assign(globalThis, { onmessage: null, postMessage: (message) => sent.push(message), fetch: async () => ({ arrayBuffer: async () => wasm }) });
+await import("../../site/demo/beside/worker.js");
+const tell = (data) => globalThis.onmessage({ data });
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (isTrue) => {
+  for (let i = 0; !isTrue(); i++) {
+    assert.ok(i < 1000, JSON.stringify(sent.map(({ type }) => type)));
+    await pause(10);
+  }
+};
+const types = () => sent.map(({ type }) => type);
+
+for (const which of ["hand", "chronograph"]) {
+  await check(`${which}: a pause and a question that come while a worker gets ready are not lost`, async () => {
+    const net = town(20);
+    const road = net.bridges[0];
+    sent.length = 0;
+    const begun = tell({ type: "start", run: 1, which, side: 20, closed: [], wasm: "engine.wasm", go: true });
+    tell({ type: "stop" });
+    tell({ type: "look", run: 1, road });
+    await begun;
+    await pause(50);
+    assert.deepEqual(types(), ["ready", "seen"]);
+    assert.equal(sent[1].road, road);
+    assert.ok(sent[1].changes.length > 10);
+
+    // Whatever is pressed: each road is tried once.
+    sent.length = 0;
+    for (const type of ["go", "stop", "go", "go", "stop", "go"]) tell({ type });
+    const tried = () => sent.filter(({ type }) => type === "tried");
+    await until(() => tried().reduce((sum, { late }) => sum + late.length, 0) >= net.roads.length);
+    await pause(50);
+    let next = 0;
+    for (const { from, late } of tried()) {
+      assert.equal(from, next);
+      next += late.length;
+    }
+    assert.equal(next, net.roads.length);
+    tell({ type: "go" });
+    await pause(20);
+    assert.equal(tried().at(-1).from + tried().at(-1).late.length, next);
+  });
+
+  await check(`${which}: a page that nobody sees yet waits, and the last town counts`, async () => {
+    sent.length = 0;
+    const first = tell({ type: "start", run: 2, which, side: 20, closed: [], wasm: "engine.wasm", go: false });
+    const second = tell({ type: "start", run: 3, which, side: 20, closed: [], wasm: "engine.wasm", go: false });
+    await Promise.all([first, second]);
+    await pause(50);
+    assert.deepEqual(sent.map(({ type, run }) => [type, run]).at(-1), ["ready", 3]);
+    assert.ok(!types().includes("tried"));
+    tell({ type: "go" });
+    await until(() => types().includes("tried"));
+    assert.ok(sent.every(({ type, run }) => type !== "tried" || run === 3));
+    tell({ type: "stop" });
+    await pause(50);
+  });
+}
+
 console.log(`${checks} checks passed`);
+process.exit(0); // the channel of the worker stays open

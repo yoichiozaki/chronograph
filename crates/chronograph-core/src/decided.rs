@@ -10,7 +10,7 @@
 //! * The decision holds where the same conflict comes up again: about the same thing, with the same on both
 //!   sides.
 //! * The commits before the merge are in conflict with what it has merged if the new base has that already.
-//!   Every merge has decided that as well, but after all of them, and seen from the other side. So they are
+//!   The merge has decided that as well, but after all of them, and seen from the other side. So they are
 //!   made again on the version that was merged, and then the merge. If its content comes out, the conflicts
 //!   on the way are decided like that ([`Merge::before`]).
 //! * If no conflict asks for it, the merge changes itself what it has decided ([`Decisions::make_own`]): a
@@ -18,7 +18,8 @@
 //!   and the new base has what it had, then that comes back if the commits before the merge have changed it
 //!   without a conflict.
 //!
-//! Every other conflict is a new one, and the caller has to decide.
+//! Every other conflict is a new one, and the caller has to decide. So does a merge without conflicts leave it
+//! to the caller what becomes of the commits before it: it has decided nothing.
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
@@ -225,16 +226,17 @@ impl Outcome<'_> {
     }
 
     /// Decisions with which `make` comes to the same as the merge. It tells the elements that differ, or
-    /// `None` if it fails. A node can be there although this conflict was decided against it, because of
-    /// another one. So decisions about a node and its edges are turned round if it is there that the
-    /// result differs, but only a few times.
+    /// `None` if it fails. The content does not tell everything about nodes: one can be there although a
+    /// conflict was decided against it, because of another one. So decisions about nodes and their edges
+    /// are turned round where the result differs, a few times.
     fn decisions(
         &self,
         mut make: impl FnMut(&mut MergeOptions<'_>) -> Option<HashSet<Element>>,
     ) -> Option<Vec<(Conflict, Resolution)>> {
-        const ATTEMPTS: usize = 4;
+        const ATTEMPTS: usize = 6;
         let directed = self.content.is_directed();
-        let mut turned: HashSet<About> = HashSet::new();
+        // The decisions that are turned round, and those that have been for the sake of a node.
+        let (mut turned, mut tried) = (HashSet::<About>::new(), HashSet::<About>::new());
         for _ in 0..ATTEMPTS {
             let mut decisions = Vec::new();
             let mut options = MergeOptions::from(self.nodes).with_resolver(|conflict| {
@@ -251,33 +253,64 @@ impl Outcome<'_> {
             if differing.is_empty() {
                 return Some(decisions);
             }
+            let wrong = self.wrong(&decisions, &differing, &mut tried);
+            if wrong.is_empty() {
+                return None;
+            }
+            for about in wrong {
+                if !turned.remove(&about) {
+                    turned.insert(about);
+                }
+            }
+        }
+        None
+    }
+
+    /// The decisions about nodes and their edges that are to be turned round if the result differs from the
+    /// merge in these elements. A node comes with one of them, so one is turned for each that is missing.
+    fn wrong(
+        &self,
+        decisions: &[(Conflict, Resolution)],
+        differing: &HashSet<Element>,
+        tried: &mut HashSet<About>,
+    ) -> Vec<About> {
+        let directed = self.content.is_directed();
+        let mut keeps: HashMap<&str, Vec<(About, bool)>> = HashMap::new();
+        for (conflict, made) in decisions {
+            let (node, keeps_it) = match conflict {
+                Conflict::MissingEndpoint { node, .. } => (node, *made == Resolution::Theirs),
+                Conflict::NodeInUse { node, .. } => (node, *made == Resolution::Ours),
+                _ => continue,
+            };
+            let of = keeps.entry(node).or_default();
+            of.push((about(conflict, directed), keeps_it));
+        }
+        let mut wrong = Vec::new();
+        for (node, conflicts) in keeps {
+            if !differing.contains(&(node.into(), None)) {
+                continue;
+            }
+            let kept = conflicts.iter().filter(|(_, keeps)| *keeps);
+            if !self.has(node) {
+                wrong.extend(kept.map(|(about, _)| about.clone()));
+            } else if kept.count() == 0 {
+                let mut others = conflicts.into_iter().map(|(about, _)| about);
+                wrong.extend(others.find(|about| tried.insert(about.clone())));
+            }
+        }
+        if wrong.is_empty() {
             let is_edge = |u: &str, v: &str| {
                 let (u, v) = self.ends(u, v);
                 differing.contains(&(u, Some(v)))
             };
-            let by_edge = |conflict: &Conflict| match conflict {
+            let by_edge = decisions.iter().filter(|(conflict, _)| match conflict {
                 Conflict::MissingEndpoint { u, v, .. } => is_edge(u, v),
                 Conflict::NodeInUse { edges, .. } => edges.iter().any(|(u, v)| is_edge(u, v)),
                 _ => false,
-            };
-            let by_node = |conflict: &Conflict| match conflict {
-                Conflict::MissingEndpoint { node, .. } | Conflict::NodeInUse { node, .. } => {
-                    differing.contains(&(node.as_str().into(), None))
-                }
-                _ => false,
-            };
-            let conflicts = || decisions.iter().map(|(conflict, _)| conflict);
-            let mut wrong: Vec<&Conflict> = conflicts().filter(|c| by_edge(c)).collect();
-            if wrong.is_empty() {
-                wrong = conflicts().filter(|c| by_node(c)).collect();
-            }
-            let known = turned.len();
-            turned.extend(wrong.into_iter().map(|conflict| about(conflict, directed)));
-            if turned.len() == known {
-                return None;
-            }
+            });
+            wrong.extend(by_edge.map(|(conflict, _)| about(conflict, directed)));
         }
-        None
+        wrong
     }
 }
 
@@ -401,7 +434,8 @@ impl<'p> Decisions<'p> {
         self.merges.is_empty()
     }
 
-    /// Adds the merge `meta`, which is the commit number `at`, after those before it.
+    /// Adds the merge `meta`, which is the commit number `at`, after those before it. It has had conflicts
+    /// by the rule for nodes that the commits are made again with.
     pub(crate) fn add(
         &mut self,
         at: usize,
