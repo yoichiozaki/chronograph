@@ -84,6 +84,7 @@ pub(crate) mod dataset;
 pub(crate) mod graphs;
 pub mod iri;
 pub mod jsonld;
+mod layout;
 pub(crate) mod lex;
 pub(crate) mod mapping;
 mod ntriples;

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use super::dataset::Dataset;
 use super::iri::{self, Prefixes};
+use super::layout::{Layout, Rules, Shape};
 use super::lex::Interner;
 use super::term::{
     BaseDirection, Iri, Literal, MAX_NESTING, Quad, RDF, RDF_DIR_LANG_STRING, RDF_FIRST,
@@ -1251,31 +1252,12 @@ fn start_with_xml_ci(s: &str) -> bool {
 // RDF/XML Serializer
 // ============================================================================
 
-const MAX_INLINE: usize = 32;
-
-#[derive(Default)]
-struct Usage {
-    object_of: Vec<usize>,
-    subject_of: Vec<usize>,
-    elsewhere: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Shape {
-    Labelled,
-    Inline,
-    Free,
-    ListHead,
-    ListCell,
-    Annotation,
-}
-
-fn blank_label(t: &Term) -> Option<&str> {
-    match t {
-        Term::BlankNode(b) => Some(b.label()),
-        _ => None,
-    }
-}
+/// What RDF/XML writes in place: the items of a collection are node elements.
+const RULES: Rules = Rules {
+    annotations_in_place: false,
+    any_items: false,
+    max_levels: None,
+};
 
 fn check_xml_chars(s: &str, what: &str) -> Result<()> {
     if let Some(bad) = s.chars().find(|&c| !is_xml_char(c)) {
@@ -1425,6 +1407,7 @@ pub(crate) fn write(dataset: &Dataset, prefixes: &Prefixes) -> Result<String> {
         );
     }
 
+    let layout = Layout::new(quads, RULES);
     let mut w = XmlWriter {
         quads,
         ns_to_prefix,
@@ -1434,14 +1417,10 @@ pub(crate) fn write(dataset: &Dataset, prefixes: &Prefixes) -> Result<String> {
         used_prefixes: BTreeMap::new(),
         used_rdf12: false,
         used_its: false,
-        shapes: HashMap::new(),
-        usage: HashMap::new(),
-        annotations: HashMap::new(),
-        lists: HashMap::new(),
-        bnode_ids: HashMap::new(),
+        bnode_ids: ncnames(&layout.labels),
+        layout,
         body: String::new(),
     };
-    w.prepare();
     w.write_all();
     Ok(w.finish())
 }
@@ -1455,338 +1434,38 @@ struct XmlWriter<'d> {
     used_prefixes: BTreeMap<String, String>,
     used_rdf12: bool,
     used_its: bool,
-    shapes: HashMap<&'d str, Shape>,
-    usage: HashMap<&'d str, Usage>,
-    /// At most one primary blank-node annotation reifier per asserted quad index.
-    annotations: HashMap<usize, &'d str>,
-    lists: HashMap<&'d str, Vec<&'d Term>>,
+    layout: Layout<'d>,
     bnode_ids: HashMap<&'d str, String>,
     body: String,
 }
 
-impl<'d> XmlWriter<'d> {
-    fn prepare(&mut self) {
-        let quads = self.quads;
-        let mut usage: HashMap<&'d str, Usage> = HashMap::new();
-        fn mark_nested<'d>(t: &'d Term, usage: &mut HashMap<&'d str, Usage>) {
-            match t {
-                Term::BlankNode(b) => usage.entry(b.label()).or_default().elsewhere = true,
-                Term::Triple(tr) => {
-                    mark_nested(tr.subject(), usage);
-                    mark_nested(tr.object(), usage);
-                }
-                _ => {}
-            }
-        }
-        for (i, q) in quads.iter().enumerate() {
-            cancel::poll();
-            if let Some(b) = blank_label(&q.subject) {
-                usage.entry(b).or_default().subject_of.push(i);
-            }
-            match &q.object {
-                Term::BlankNode(b) => usage.entry(b.label()).or_default().object_of.push(i),
-                Term::Triple(tr) => {
-                    mark_nested(tr.subject(), &mut usage);
-                    mark_nested(tr.object(), &mut usage);
-                }
-                _ => {}
-            }
-        }
-
-        let mut labels: Vec<&'d str> = usage.keys().copied().collect();
-        cancel::sort(&mut labels);
-
-        // Map every blank node label to a collision-free XML NCName.
-        let mut taken_ncnames: HashSet<String> = labels
-            .iter()
-            .copied()
-            .filter(|l| is_ncname(l))
-            .map(str::to_string)
-            .collect();
-        for &b in &labels {
-            let nc = if is_ncname(b) {
-                b.to_string()
-            } else {
-                let mut candidate = format!("n_{b}");
-                let mut k = 1usize;
-                while !taken_ncnames.insert(candidate.clone()) {
-                    candidate = format!("n_{b}_{k}");
-                    k += 1;
-                }
-                candidate
-            };
-            self.bnode_ids.insert(b, nc);
-        }
-
-        // Primary annotation reifiers: blank node used only as subject, with one `rdf:reifies`
-        // pointing to an asserted quad that has no primary reifier yet.
-        let mut shapes: HashMap<&'d str, Shape> = HashMap::new();
-        let mut annotations: HashMap<usize, &'d str> = HashMap::new();
-        for &b in &labels {
-            cancel::poll();
-            let u = &usage[b];
-            if u.elsewhere || !u.object_of.is_empty() || u.subject_of.is_empty() {
-                continue;
-            }
-            let reifies: Vec<usize> = u
-                .subject_of
-                .iter()
-                .copied()
-                .filter(|&i| quads[i].predicate.as_str() == RDF_REIFIES)
-                .collect();
-            let [r] = reifies[..] else { continue };
-            let Term::Triple(t) = &quads[r].object else {
-                continue;
-            };
-            let asserted = Quad {
-                subject: t.subject().clone(),
-                predicate: t.predicate().clone(),
-                object: t.object().clone(),
-                graph: None,
-            };
-            if let Ok(at) = quads.binary_search(&asserted)
-                && !annotations.contains_key(&at)
-            {
-                shapes.insert(b, Shape::Annotation);
-                annotations.insert(at, b);
-            }
-        }
-
-        // Well-formed resource collections (`parseType="Collection"` requires IRI/blank items!).
-        let is_cell = |b: &str, shapes: &HashMap<&str, Shape>| -> Option<(&'d Term, &'d Term)> {
-            let u = usage.get(b)?;
-            if u.elsewhere
-                || u.object_of.len() != 1
-                || u.subject_of.len() != 2
-                || shapes.contains_key(b)
-            {
-                return None;
-            }
-            let (mut first, mut rest) = (None, None);
-            for &i in &u.subject_of {
-                if annotations.contains_key(&i) {
-                    return None;
-                }
-                match quads[i].predicate.as_str() {
-                    RDF_FIRST => first = Some(&quads[i].object),
-                    RDF_REST => rest = Some(&quads[i].object),
-                    _ => return None,
-                }
-            }
-            let f = first?;
-            if !matches!(f, Term::Iri(_) | Term::BlankNode(_)) {
-                return None;
-            }
-            Some((f, rest?))
-        };
-
-        let mut lists: HashMap<&'d str, Vec<&'d Term>> = HashMap::new();
-        let mut list_cells: HashMap<&'d str, Vec<&'d str>> = HashMap::new();
-        for &b in &labels {
-            cancel::poll();
-            if is_cell(b, &shapes).is_none() {
-                continue;
-            }
-            let referer = &quads[usage[b].object_of[0]];
-            if referer.predicate.as_str() == RDF_REST
-                && blank_label(&referer.subject).is_some_and(|p| is_cell(p, &shapes).is_some())
-            {
-                continue;
-            }
-            let mut items = Vec::new();
-            let mut cells = vec![b];
-            let mut cur = b;
-            let mut seen: HashSet<&str> = HashSet::new();
-            let valid = loop {
-                cancel::poll();
-                if !seen.insert(cur) {
-                    break false;
-                }
-                let Some((first, rest)) = is_cell(cur, &shapes) else {
-                    break false;
-                };
-                items.push(first);
-                if rest.as_iri() == Some(RDF_NIL) {
-                    break true;
-                }
-                match blank_label(rest) {
-                    Some(next)
-                        if usage[next].object_of.len() == 1
-                            && quads[usage[next].object_of[0]].predicate.as_str() == RDF_REST =>
-                    {
-                        cells.push(next);
-                        cur = next;
-                    }
-                    _ => break false,
-                }
-            };
-            if valid {
-                shapes.insert(b, Shape::ListHead);
-                for &c in &cells[1..] {
-                    shapes.insert(c, Shape::ListCell);
-                }
-                lists.insert(b, items);
-                list_cells.insert(b, cells);
-            }
-        }
-
-        // A `ListHead` whose single referrer is the `rdf:first` of another `ListHead`/`ListCell`
-        // cannot be written as `parseType="Collection"` directly (collection items in RDF/XML are
-        // node elements, not property elements), so demote such nested inner heads to normal cells.
-        let mut demote_heads: Vec<&'d str> = Vec::new();
-        for &head in lists.keys() {
-            let ref_q = &quads[usage[head].object_of[0]];
-            if ref_q.predicate.as_str() == RDF_FIRST
-                && blank_label(&ref_q.subject).is_some_and(|s| {
-                    matches!(shapes.get(s), Some(Shape::ListHead | Shape::ListCell))
-                })
-            {
-                demote_heads.push(head);
-            }
-        }
-        cancel::sort(&mut demote_heads);
-        for head in demote_heads {
-            lists.remove(head);
-            if let Some(cells) = list_cells.remove(head) {
-                for c in cells {
-                    shapes.remove(c);
-                }
-            }
-        }
-
-        // Single-use inline blank nodes and free top-level blank nodes.
-        for &b in &labels {
-            cancel::poll();
-            if shapes.contains_key(b) {
-                continue;
-            }
-            let u = &usage[b];
-            if u.elsewhere || u.object_of.len() > 1 {
-                continue;
-            }
-            shapes.insert(
-                b,
-                if u.object_of.is_empty() {
-                    Shape::Free
-                } else {
-                    Shape::Inline
-                },
-            );
-        }
-
-        self.shapes = shapes;
-        self.annotations = annotations;
-        self.lists = lists;
-        self.usage = usage;
-        self.bound_nesting(&labels, &list_cells);
-    }
-
-    fn shape(&self, t: &Term) -> Shape {
-        blank_label(t)
-            .and_then(|b| self.shapes.get(b).copied())
-            .unwrap_or(Shape::Labelled)
-    }
-
-    fn demote<'a>(
-        &mut self,
-        b: &'d str,
-        list_cells: &'a HashMap<&'d str, Vec<&'d str>>,
-    ) -> Vec<&'d str> {
-        if self.shapes.get(b) == Some(&Shape::ListHead) {
-            self.lists.remove(b);
-            let cells = list_cells.get(b).cloned().unwrap_or_else(|| vec![b]);
-            for &c in &cells {
-                self.shapes.insert(c, Shape::Labelled);
-            }
-            cells
+/// A different XML NCName for every blank node label.
+fn ncnames<'d>(labels: &[&'d str]) -> HashMap<&'d str, String> {
+    let mut ids = HashMap::new();
+    let mut taken_ncnames: HashSet<String> = labels
+        .iter()
+        .copied()
+        .filter(|l| is_ncname(l))
+        .map(str::to_string)
+        .collect();
+    for &b in labels {
+        let nc = if is_ncname(b) {
+            b.to_string()
         } else {
-            self.shapes.insert(b, Shape::Labelled);
-            vec![b]
-        }
+            let mut candidate = format!("n_{b}");
+            let mut k = 1usize;
+            while !taken_ncnames.insert(candidate.clone()) {
+                candidate = format!("n_{b}_{k}");
+                k += 1;
+            }
+            candidate
+        };
+        ids.insert(b, nc);
     }
+    ids
+}
 
-    fn nested_children(&self, rows: &[usize]) -> Vec<&'d str> {
-        let mut out = Vec::new();
-        for &i in rows {
-            let q = &self.quads[i];
-            if let Some(b) = blank_label(&q.object)
-                && matches!(self.shapes.get(b), Some(Shape::Inline | Shape::ListHead))
-            {
-                out.push(b);
-            }
-        }
-        out
-    }
-
-    fn bound_nesting(&mut self, labels: &[&'d str], list_cells: &HashMap<&'d str, Vec<&'d str>>) {
-        let quads = self.quads;
-        let all: Vec<usize> = (0..quads.len()).collect();
-        let mut depth: HashMap<&'d str, usize> = HashMap::new();
-        let mut stack: Vec<(&'d str, usize)> = Vec::new();
-
-        for rows in all.chunk_by(|&a, &b| quads[a].subject == quads[b].subject) {
-            cancel::poll_by(rows.len());
-            let subject = &quads[rows[0]].subject;
-            match self.shape(subject) {
-                Shape::Labelled | Shape::Free | Shape::Annotation => {
-                    stack.extend(self.nested_children(rows).into_iter().map(|c| (c, 1)));
-                }
-                _ => continue,
-            }
-        }
-
-        self.explore_nesting(&mut stack, &mut depth, list_cells);
-
-        for &b in labels {
-            if matches!(self.shapes.get(b), Some(Shape::Inline | Shape::ListHead))
-                && !depth.contains_key(b)
-            {
-                for top in self.demote(b, list_cells) {
-                    depth.insert(top, 0);
-                    let rows = self.usage[top].subject_of.clone();
-                    stack.extend(self.nested_children(&rows).into_iter().map(|c| (c, 1)));
-                }
-                self.explore_nesting(&mut stack, &mut depth, list_cells);
-            }
-        }
-    }
-
-    fn explore_nesting(
-        &mut self,
-        stack: &mut Vec<(&'d str, usize)>,
-        depth: &mut HashMap<&'d str, usize>,
-        list_cells: &HashMap<&'d str, Vec<&'d str>>,
-    ) {
-        while let Some((b, d)) = stack.pop() {
-            cancel::poll();
-            if depth.contains_key(b) {
-                continue;
-            }
-            if d > MAX_INLINE {
-                for top in self.demote(b, list_cells) {
-                    depth.insert(top, 0);
-                    let rows = self.usage[top].subject_of.clone();
-                    stack.extend(self.nested_children(&rows).into_iter().map(|c| (c, 1)));
-                }
-                continue;
-            }
-            depth.insert(b, d);
-            let children = if self.shapes.get(b) == Some(&Shape::ListHead) {
-                self.lists[b]
-                    .iter()
-                    .filter_map(|t| blank_label(t))
-                    .filter(|x| {
-                        matches!(self.shapes.get(*x), Some(Shape::Inline | Shape::ListHead))
-                    })
-                    .collect()
-            } else {
-                let rows = self.usage[b].subject_of.clone();
-                self.nested_children(&rows)
-            };
-            stack.extend(children.into_iter().map(|c| (c, d + 1)));
-        }
-    }
-
+impl<'d> XmlWriter<'d> {
     fn qname_for(&mut self, iri: &'d str) -> Option<String> {
         if let Some(cached) = self.qname_cache.get(iri) {
             if let Some((pfx, ns, qname)) = cached {
@@ -1828,7 +1507,7 @@ impl<'d> XmlWriter<'d> {
     /// unannotated `rdf:type` triple with a representable class IRI != `rdf:Description`.
     fn choose_typed_tag(&mut self, rows: &[usize]) -> Option<(String, usize)> {
         for &i in rows {
-            if self.annotations.contains_key(&i) {
+            if self.layout.annotations.contains_key(&i) {
                 continue;
             }
             let q = &self.quads[i];
@@ -1859,7 +1538,7 @@ impl<'d> XmlWriter<'d> {
         for group in all.chunk_by(|&a, &b| quads[a].subject == quads[b].subject) {
             cancel::poll();
             let s = &quads[group[0]].subject;
-            match self.shape(s) {
+            match self.layout.shape(s) {
                 Shape::Labelled => self.write_node_element(s, group, true, 1),
                 Shape::Free => self.write_node_element(s, group, false, 1),
                 Shape::Annotation => {
@@ -1936,9 +1615,9 @@ impl<'d> XmlWriter<'d> {
         let prop_tag = self
             .qname_for(p_iri)
             .expect("validated all predicates upfront");
-        let ann_nc = self.annotations.get(&qi).map(|&b| {
+        let ann_nc = self.layout.annotations.get(&qi).map(|b| {
             self.used_rdf12 = true;
-            self.bnode_ids[b].clone()
+            self.bnode_ids[b[0]].clone()
         });
         let obj = &self.quads[qi].object;
         self.write_property_with_object(&prop_tag, obj, ann_nc.as_deref(), level);
@@ -1968,9 +1647,9 @@ impl<'d> XmlWriter<'d> {
             }
             Term::BlankNode(b) => {
                 let label = b.label();
-                match self.shapes.get(label).copied().unwrap_or(Shape::Labelled) {
+                match self.layout.shape_of(label) {
                     Shape::Inline => {
-                        let sub_rows = self.usage[label].subject_of.clone();
+                        let sub_rows = self.layout.usage[label].subject_of.clone();
                         if sub_rows.is_empty() {
                             self.body.push_str(" rdf:parseType=\"Resource\"/>\n");
                         } else if let Some((typed_tag, skip_idx)) = self.choose_typed_tag(&sub_rows)
@@ -2009,7 +1688,7 @@ impl<'d> XmlWriter<'d> {
                         }
                     }
                     Shape::ListHead => {
-                        let items = self.lists[label].clone();
+                        let items = self.layout.lists[label].clone();
                         self.body.push_str(" rdf:parseType=\"Collection\">\n");
                         for item in items {
                             self.write_collection_item(item, level + 1);
@@ -2053,8 +1732,8 @@ impl<'d> XmlWriter<'d> {
             }
             Term::BlankNode(b) => {
                 let label = b.label();
-                if self.shapes.get(label) == Some(&Shape::Inline) {
-                    let sub_rows = self.usage[label].subject_of.clone();
+                if self.layout.shape_of(label) == Shape::Inline {
+                    let sub_rows = self.layout.usage[label].subject_of.clone();
                     self.write_node_element(item, &sub_rows, false, level);
                 } else {
                     self.indent(level);
