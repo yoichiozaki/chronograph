@@ -713,6 +713,18 @@ impl Reasoner {
     /// first, then the steps of its premises, down to asserted triples and axioms. Each step
     /// names the rule of the specification that derives it.
     pub fn explain(&self, s: &str, p: &str, o: &str) -> Result<Option<Explanation>> {
+        if !is_rdf(s, p) {
+            return Ok(None);
+        }
+        self.explain_generalized(s, p, o)
+    }
+
+    pub(super) fn explain_generalized(
+        &self,
+        s: &str,
+        p: &str,
+        o: &str,
+    ) -> Result<Option<Explanation>> {
         Ok(self
             .index
             .explain("t", &triple_terms(s, p, o))?

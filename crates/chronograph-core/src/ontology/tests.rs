@@ -923,7 +923,13 @@ fn check_cases(profile: Profile, cases: &[Case]) {
                     "{}: ({a} {b} {d})",
                     c.rule
                 );
-                let steps = r.explain(&s1, &p1, &o1).unwrap().unwrap();
+                let public = r.explain(&s1, &p1, &o1).unwrap();
+                let steps = if matches!(c.expect, Generalized(..)) {
+                    assert!(public.is_none());
+                    r.explain_generalized(&s1, &p1, &o1).unwrap().unwrap()
+                } else {
+                    public.unwrap()
+                };
                 check_explanation(&r, &steps);
                 assert_eq!(steps[0].rule, Some(c.rule), "{}: {steps:?}", c.rule);
                 assert_ne!(steps[0].kind, ExplanationKind::Asserted, "{}", c.rule);
@@ -1209,6 +1215,21 @@ fn assert_like_the_letter(r: &Reasoner, letter: &Datalog, what: &str) -> usize {
         assert!(known && literal.starts_with('"'), "{what}: {extra:?}");
     }
     all.len() - found.len()
+}
+
+#[test]
+fn another_name_of_a_datatype_can_read_literal_types() {
+    let one = "\"1\"^^xsd:integer";
+    let s = snapshot(
+        &[
+            (":a", ":p", one),
+            ("xsd:integer", "owl:sameAs", "owl:Class"),
+        ],
+        &[],
+    );
+    let r = reason(&s, Profile::OwlRl);
+    assert_like_the_letter(&r, &to_the_letter(&s).unwrap(), "datatype alias");
+    assert!(holds(&r, ("owl:Nothing", "rdfs:subClassOf", one)));
 }
 
 #[test]

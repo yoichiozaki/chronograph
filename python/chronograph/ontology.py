@@ -539,8 +539,7 @@ class Conflict:
     """The class that becomes unsatisfiable."""
     correspondences: tuple[Correspondence, ...]
     """A minimal set of correspondences (as the reasoner decides) that, with the two
-    ontologies, makes ``cls`` unsatisfiable (the greedy repair reports the correspondences of
-    one derivation instead)."""
+    ontologies, makes ``cls`` unsatisfiable."""
     explanation: tuple[ExplanationStep, ...]
     """The derivation of ``cls``'s unsatisfiability."""
 

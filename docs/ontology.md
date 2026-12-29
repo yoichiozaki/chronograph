@@ -242,7 +242,7 @@ triples of these graphs, and the reasoner is a [Datalog](datalog.md) index:
 
 **Entailments.** The reasoner computes the closure of the snapshot's triples under the rules
 of the profile. Inside the closure, triples may be generalized (a literal as subject, as OWL 2
-RL/RDF allows); `triples()` reports only RDF triples (IRI predicates, subjects that are IRIs or
+RL/RDF allows); `triples()`, `contains()` and `explain()` report only RDF triples (IRI predicates, subjects that are IRIs or
 blank nodes). Rules over lists read well-formed lists only (`rdf:first`/`rdf:rest` chains that
 end at `rdf:nil`).
 
