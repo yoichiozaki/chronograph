@@ -96,6 +96,7 @@ mod laplacian;
 mod layout;
 mod leiden;
 mod links;
+mod lowlink;
 mod matching;
 mod misc;
 mod multicommodity;

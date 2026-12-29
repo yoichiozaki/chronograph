@@ -10,6 +10,7 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE, Rows};
+use super::lowlink::{Marks, strong_components};
 use super::parallel::{chunked, map_items, sum_parts};
 use super::portable::{exponent, pow2};
 use super::rng::Rng;
@@ -305,70 +306,28 @@ impl<'g> Brandes<'g> {
     }
 
     /// Strongly connected components of the zero-weight arcs between reached nodes at equal
-    /// distance (iterative Tarjan) into `comp`, then a topological order of the counting arcs
-    /// into `topo` (Kahn's algorithm, ties by settle order).
+    /// distance into `comp`, then a topological order of the counting arcs into `topo` (Kahn's
+    /// algorithm, ties by settle order).
     fn order_plateaus(&mut self) {
         let n = self.g.n();
-        let zero = |b: &Self, x: usize, y: usize, w: u64| {
-            w == 0 && x != y && y != b.source && b.pos[y] != NONE && b.dist[y] == b.dist[x]
-        };
-        let mut index = vec![NONE; n];
-        let mut low = vec![0u32; n];
-        let mut on_stack = vec![false; n];
-        let mut stack: Vec<u32> = Vec::new();
-        let mut calls: Vec<(u32, u32)> = Vec::new();
-        let (mut next_index, mut next_comp) = (0u32, 0u32);
         let ticker = Ticker::new();
-        for i in 0..self.order.len() {
-            let root = self.order[i] as usize;
-            if index[root] != NONE {
-                continue;
+        let (g, pos, dist, source) = (self.g, &self.pos, &self.dist, self.source);
+        let zero_arc = |x: usize, k: usize| {
+            ticker.tick();
+            g.out(x).get(k).map(|&y| {
+                let y = y as usize;
+                let zero = g.out_w(x)[k] == 0 && x != y;
+                (zero && y != source && pos[y] != NONE && dist[y] == dist[x]).then_some(y)
+            })
+        };
+        let roots = self.order.iter().map(|&x| x as usize);
+        let mut next = 0u32;
+        strong_components(&mut Marks::new(n), roots, zero_arc, |members| {
+            for &y in members {
+                self.comp[y] = next;
             }
-            index[root] = next_index;
-            low[root] = next_index;
-            next_index += 1;
-            stack.push(root as u32);
-            on_stack[root] = true;
-            calls.push((root as u32, 0));
-            while let Some(&mut (x, ref mut k)) = calls.last_mut() {
-                ticker.tick();
-                let x = x as usize;
-                let (to, ws) = (self.g.out(x), self.g.out_w(x));
-                if (*k as usize) < to.len() {
-                    let (y, w) = (to[*k as usize] as usize, ws[*k as usize]);
-                    *k += 1;
-                    if !zero(self, x, y, w) {
-                        continue;
-                    }
-                    if index[y] == NONE {
-                        index[y] = next_index;
-                        low[y] = next_index;
-                        next_index += 1;
-                        stack.push(y as u32);
-                        on_stack[y] = true;
-                        calls.push((y as u32, 0));
-                    } else if on_stack[y] {
-                        low[x] = low[x].min(index[y]);
-                    }
-                    continue;
-                }
-                calls.pop();
-                if let Some(&(parent, _)) = calls.last() {
-                    let parent = parent as usize;
-                    low[parent] = low[parent].min(low[x]);
-                }
-                if low[x] == index[x] {
-                    while let Some(y) = stack.pop() {
-                        on_stack[y as usize] = false;
-                        self.comp[y as usize] = next_comp;
-                        if y as usize == x {
-                            break;
-                        }
-                    }
-                    next_comp += 1;
-                }
-            }
-        }
+            next += 1;
+        });
         // Kahn's algorithm over the counting arcs; the source is the only node without one.
         let mut indegree = vec![0u32; n];
         for &x in &self.order {
