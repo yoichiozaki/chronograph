@@ -3,7 +3,7 @@
 //! one-shot `shacl_validate`, and `shacl_report`, the report graph of an index as a snapshot.
 
 use chronograph_core::ontology::Reasoner;
-use chronograph_core::rdf::{self, Format};
+use chronograph_core::rdf;
 use chronograph_core::shacl::{Shapes, ValidationResult, Validator};
 use chronograph_core::{Snapshot, UpdatePolicy};
 
@@ -42,13 +42,7 @@ fn shapes(a: &Args<'_>, snapshot: Resolve<'_, Snapshot>) -> Result<Shapes, ApiEr
         (true, false) => Ok(Shapes::from_snapshot_graphs(&snapshot("shapes")?, &graphs)?),
         (false, true) => {
             let text = a.str("shapes_data")?;
-            let name = a.str_or("shapes_format", "turtle")?;
-            let format = Format::from_name(name).ok_or_else(|| {
-                ApiError::request(format!(
-                    "{} must be \"ntriples\", \"nquads\", \"turtle\" or \"trig\", not {name:?}",
-                    a.field("shapes_format")
-                ))
-            })?;
+            let format = crate::rdf::format(a, "shapes_format", Some("turtle"))?;
             rdf::parse_dataset(text, format, a.opt_str("shapes_base")?)
                 .and_then(|dataset| Shapes::from_dataset_graphs(&dataset, &graphs))
                 .map_err(|e| crate::rdf::rdf_error(text, e))
@@ -510,6 +504,25 @@ mod tests {
             r#"{"op":"shacl_validate","data":1,"shapes_data":"<http://ex/s> <http://www.w3.org/ns/shacl#targetNode> <http://ex/x> ; <http://www.w3.org/ns/shacl#minCount> \"x\" ."}"#,
         );
         assert_eq!(e.at("name"), &Json::Str("InvalidValueError".into()));
+        for (format, data) in [("jsonld", "{}"), ("rdfxml", "<a xmlns='urn:'/>")] {
+            ok(
+                &mut s,
+                &format!(
+                    r#"{{"op":"shacl_validate","data":1,"shapes_data":"{data}","shapes_format":"{format}"}}"#
+                ),
+            );
+        }
+        let e = err(
+            &mut s,
+            r#"{"op":"shacl_validate","data":1,"shapes_data":"","shapes_format":"bad"}"#,
+        );
+        assert_eq!(
+            e.at("message"),
+            &Json::Str(
+                r#"request.shapes_format must be "ntriples", "nquads", "turtle", "trig", "rdfxml" or "jsonld", not "bad""#
+                    .into()
+            )
+        );
         let e = err(
             &mut s,
             r#"{"op":"index","snapshot":1,"kind":"shacl","shapes":1,"policy":"eager"}"#,

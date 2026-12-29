@@ -402,7 +402,7 @@ pub(crate) fn read_int(j: &Json, what: &str) -> Result<i128, ApiError> {
 }
 
 /// Whether `s` is a canonical decimal integer: optional `-`, no leading zeros, no `-0`.
-fn is_decimal(s: &str) -> bool {
+pub(crate) fn is_decimal(s: &str) -> bool {
     let digits = s.strip_prefix('-').unwrap_or(s);
     !digits.is_empty()
         && digits.bytes().all(|b| b.is_ascii_digit())
@@ -590,6 +590,41 @@ pub(crate) fn dict(j: &Json) -> Option<&[(String, Json)]> {
         None => Some(entries),
         Some(("$map", Json::Obj(inner))) => Some(inner),
         Some(_) => None,
+    }
+}
+
+/// The JSON that `j` stands for, without the tags, to be written into a document that others read (a
+/// context of JSON-LD). Integers keep all their digits; JSON has nothing for NaN and the infinities.
+pub(crate) fn plain_json(j: &Json, what: &str) -> Result<Json, ApiError> {
+    if let Some(entries) = dict(j) {
+        let plain = entries
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), plain_json(v, what)?)))
+            .collect::<Result<_, ApiError>>()?;
+        return Ok(Json::Obj(plain));
+    }
+    match j {
+        Json::Arr(items) => items
+            .iter()
+            .map(|x| plain_json(x, what))
+            .collect::<Result<_, _>>()
+            .map(Json::Arr),
+        Json::Obj(entries) => match tag(entries) {
+            Some(("$int", Json::Str(digits))) if is_decimal(digits) => {
+                Ok(Json::Written(digits.clone()))
+            }
+            Some(("$int", _)) => read_int(j, what).map(Json::Int),
+            Some(("$float", _)) => match read_float(j, what)? {
+                x if x.is_finite() => Ok(Json::Float(x)),
+                x => Err(ApiError::request(format!(
+                    "{what}: {x} is no number of JSON"
+                ))),
+            },
+            _ => Err(ApiError::request(format!(
+                "{what}: $map must hold an object"
+            ))),
+        },
+        other => Ok(other.clone()),
     }
 }
 

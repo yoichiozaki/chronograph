@@ -35,10 +35,19 @@ pub(super) struct Definition {
     nest: Option<Rc<str>>,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(super) struct Scope {
     context: Json,
     url: Option<Rc<str>>,
+    /// Whether it comes from `expand_context`, which its positions then refer to.
+    supplied: bool,
+}
+
+// Where it was read is not part of the definition of a protected term.
+impl PartialEq for Scope {
+    fn eq(&self, other: &Self) -> bool {
+        self.context == other.context && self.url == other.url
+    }
 }
 
 impl Context {
@@ -179,6 +188,10 @@ impl Processor<'_> {
         let Some(extra) = self.options.expand_context.as_deref() else {
             return Ok(ctx);
         };
+        self.in_expand_context(0, |p| p.supplied_context(ctx, extra))
+    }
+
+    fn supplied_context(&mut self, ctx: Context, extra: &str) -> Result<Context> {
         let text = extra.trim_start_matches([' ', '\t', '\r', '\n', '\u{feff}']);
         let extra = if text.starts_with(['{', '[', '"']) || text.trim_end() == "null" {
             json::parse(extra)?
@@ -200,16 +213,23 @@ impl Processor<'_> {
         self.context(ctx, local, self.original.clone(), Mode::Local, depth)
     }
 
+    /// Applies the scoped context of a term, which `user` in the document needs.
     pub(super) fn scoped(
         &mut self,
         ctx: Context,
         scope: Option<&Scope>,
         property: bool,
+        user: &Json,
         depth: usize,
     ) -> Result<Context> {
         let Some(scope) = scope else { return Ok(ctx) };
         let mode = if property { Mode::Property } else { Mode::Type };
-        self.context(ctx, &scope.context, scope.url.clone(), mode, depth)
+        let apply = |p: &mut Self| p.context(ctx, &scope.context, scope.url.clone(), mode, depth);
+        if scope.supplied {
+            self.in_expand_context(user.at, apply)
+        } else {
+            apply(self)
+        }
     }
 
     fn url(&self, base: Option<&str>, value: &Json, name: &str) -> Result<String> {
@@ -691,6 +711,7 @@ impl Definitions<'_, '_> {
             d.scope = Some(Scope {
                 context: context.clone(),
                 url: self.url.clone(),
+                supplied: p.supplied,
             });
         }
         if !map.contains_key("@type") {
