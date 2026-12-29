@@ -675,6 +675,12 @@ compares the multisets they give for 500 generated paths, alone, joined with bin
 ends, in `OPTIONAL` and in `EXISTS`. The generated update requests run a second time on graphs with
 weights, attributes and isolated nodes, which must stay.
 
+What the comparison with rdflib avoids is in `tests/python/test_sparql_model.py`: 4,000 random queries against an
+evaluator that writes down sections 17 and 18 of the Recommendation as they read, with nested loops and
+without a plan. It covers patterns, paths, expressions, aggregates and subqueries, and above all errors, unbound
+variables and values that are equal but look different. The same queries follow random histories as standing
+queries and through `query_history`.
+
 Rust tests check that results do not depend on the history of a snapshot, atomicity, the
 regular-expression functions and the results formats, patterns with nested triple terms against a
 search that tries every triple for every pattern, and updates against a model: random datasets
