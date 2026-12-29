@@ -30,9 +30,6 @@ impl Gaps {
             move || {
                 let now = Instant::now();
                 let (last, longest) = clock.get();
-                if now - last > Duration::from_millis(25) && std::env::var_os("TRACE_GAP").is_some() {
-                    eprintln!("{name} {:?} {}", now-last, std::backtrace::Backtrace::force_capture());
-                }
                 clock.set((now, longest.max(now - last)));
                 true
             }
