@@ -13,8 +13,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::analysis::{
-    check_functions, free_vars, has_aggregate, is_aggregate, mentioned, missing_param,
-    no_aggregates, parts, to_columns, ungrouped,
+    check_functions, free_vars, has_aggregate, is_aggregate, mentioned, mentioned_in,
+    missing_param, no_aggregates, parts, to_columns, ungrouped,
 };
 use super::eval::{Cx, Members, Scope};
 use super::lists::{Lists, Recent};
@@ -531,15 +531,15 @@ fn conjuncts<'q>(e: &'q Expr, out: &mut Vec<Condition<'q>>) {
 
 /// The value of `SKIP` or `LIMIT` (`None` without one): a nonnegative integer.
 fn page_count(
-    params: &BTreeMap<String, Value>,
+    planner: &mut Planner<'_, '_>,
     e: &Option<Expr>,
     what: &str,
 ) -> Result<Option<usize>> {
     let Some(e) = e else { return Ok(None) };
-    no_aggregates(e)?;
+    planner.check_expr(e, Names::of(&Layout::default()))?;
     let cx = Cx {
         view: &EmptyView,
-        params,
+        params: planner.params,
         program: None,
     };
     let slots = Slots::default();
@@ -807,16 +807,19 @@ impl<'q> Planner<'q, '_> {
     /// [`Names::outer`]); a pattern predicate may not introduce others.
     #[inline(never)]
     fn note_subquery(&mut self, k: usize, visible: Names<'_>, locals: &[&str]) -> Result<()> {
-        let names = mentioned(&self.stmt.subqueries[k].clauses);
+        let clauses = &self.stmt.subqueries[k].clauses;
+        // Nested EXISTS can introduce names of their own, but still need outer imports.
         if self.stmt.predicates[k]
-            && let Some(v) = names.iter().find(|v| visible.outer(v, locals).is_none())
+            && let Some(v) = mentioned_in(clauses, false)
+                .into_iter()
+                .find(|v| visible.outer(v, locals).is_none())
         {
             return Err(err(format!(
                 "a pattern predicate cannot introduce the variable `{v}`; bind it before, or use \
                  EXISTS {{ MATCH ... }}"
             )));
         }
-        let read = names
+        let read = mentioned(clauses)
             .into_iter()
             .filter_map(|v| Some((visible.outer(v, locals)?.to_owned(), v.to_owned())));
         let (outer, inner) = read.unzip();
@@ -1010,7 +1013,7 @@ impl<'q> Planner<'q, '_> {
         for (e, desc) in &p.order {
             // A repeated EXISTS reads the column, not a new subquery in the narrower scope.
             let e = if projected {
-                to_columns(e, &readable)
+                to_columns(e, &readable, &self.imports)
             } else {
                 e.clone()
             };
@@ -1035,7 +1038,7 @@ impl<'q> Planner<'q, '_> {
             Some(e) => {
                 self.check_where(e, seg, visible)?;
                 if projected {
-                    let e = to_columns(e, &readable);
+                    let e = to_columns(e, &readable, &self.imports);
                     let column = |v: &str| columns.contains(v);
                     if let Some(v) = ungrouped(&e, &[], &column, &self.imports) {
                         return Err(err(format!(
@@ -1051,8 +1054,8 @@ impl<'q> Planner<'q, '_> {
             }
         };
         let page = (
-            page_count(self.params, &p.skip, "SKIP")?.unwrap_or(0),
-            page_count(self.params, &p.limit, "LIMIT")?,
+            page_count(self, &p.skip, "SKIP")?.unwrap_or(0),
+            page_count(self, &p.limit, "LIMIT")?,
         );
         let next = with.then(|| {
             let names = items.iter().map(|(_, c)| c.clone()).collect();

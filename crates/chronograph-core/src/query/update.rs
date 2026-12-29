@@ -567,6 +567,13 @@ enum Elem {
 }
 
 impl Elem {
+    fn check_writable(self, store: &Store) -> Result<()> {
+        if matches!(self, Elem::Edge(..)) && store.multigraph() {
+            return Err(Error::RequiresSimpleGraph);
+        }
+        Ok(())
+    }
+
     /// The attributes that a map which replaces every property leaves alone unless it names
     /// them: a node's labels, and a relationship's type and weight (an attribute of that name is
     /// not the weight, but `weight` in a map is, so none stands for the attribute).
@@ -581,6 +588,24 @@ impl Elem {
 /// A property to write: key and new value (`None` removes it).
 type PropWrite = (Arc<str>, Option<Value>);
 
+/// Keep one entry per node in first-mention order, so errors detected only after
+/// collecting all rows do not depend on the store's internal node numbers.
+#[derive(Default)]
+struct RowNodes<T> {
+    positions: HashMap<u32, usize>,
+    entries: Vec<(u32, T)>,
+}
+
+impl<T: Default> RowNodes<T> {
+    fn record(&mut self, n: u32) -> &mut T {
+        let index = self.positions.entry(n).or_insert_with(|| {
+            self.entries.push((n, T::default()));
+            self.entries.len() - 1
+        });
+        &mut self.entries[*index].1
+    }
+}
+
 /// The changes of one `SET` (or `REMOVE`) clause, collected from every row on the graph as it
 /// was before the clause and applied at once.
 #[derive(Default)]
@@ -591,7 +616,7 @@ struct Changes {
     /// in `props` was left out by that map, which is the same as setting it to null.
     replaced: BTreeSet<Elem>,
     /// Labels to add and to remove, per node, in order of first mention.
-    add: BTreeMap<u32, Vec<Arc<str>>>,
+    add: RowNodes<Vec<Arc<str>>>,
     remove: BTreeMap<u32, Vec<Arc<str>>>,
 }
 
@@ -659,13 +684,8 @@ pub(super) fn weight_of(value: &Option<Value>) -> Result<u64> {
 impl Changes {
     /// Records `key := value`, refusing a different value for the same property.
     fn assign(&mut self, store: &Store, e: Elem, key: &str, value: Option<Value>) -> Result<()> {
-        if let Elem::Edge(..) = e {
-            if store.multigraph() {
-                return Err(Error::RequiresSimpleGraph);
-            }
-            if key == WEIGHT {
-                weight_of(&value)?;
-            }
+        if matches!(e, Elem::Edge(..)) && key == WEIGHT {
+            weight_of(&value)?;
         }
         let previous = match self.props.get(&(e, Arc::from(key))) {
             None if self.replaced.contains(&e) && !e.kept().contains(&key) => Some(&None),
@@ -709,12 +729,14 @@ impl Changes {
                     return Ok(());
                 };
                 let value = stored(&cx.eval(value, scope, None)?, key)?;
+                e.check_writable(store)?;
                 self.assign(store, e, key, value)
             }
             SetPlan::Replace { var, value, merge } => {
                 let Some(e) = element(scope.value(var)?.clone(), "SET")? else {
                     return Ok(());
                 };
+                e.check_writable(store)?;
                 let map: Vec<(Arc<str>, V)> = match cx.eval(value, scope, None)? {
                     V::Map(m) => m.into_inner().into_iter().collect(),
                     V::Node(n) => properties(store.node_attrs(n), Elem::Node(n).kept()),
@@ -771,7 +793,7 @@ impl Changes {
                 match element(scope.value(var)?.clone(), "SET")? {
                     None => {}
                     Some(Elem::Node(n)) => {
-                        let list = self.add.entry(n).or_default();
+                        let list = self.add.record(n);
                         for l in labels.iter() {
                             if !list.iter().any(|x| **x == **l) {
                                 list.push(Arc::from(l.as_str()));
@@ -801,6 +823,7 @@ impl Changes {
                 let Some(e) = element(cx.eval(target, scope, None)?, "REMOVE")? else {
                     return Ok(());
                 };
+                e.check_writable(cx.view)?;
                 self.assign(cx.view, e, key, None)
             }
             RemovePlan::Labels { var, labels } => {
@@ -869,7 +892,7 @@ impl Changes {
                 }
             }
         }
-        for (n, added) in self.add {
+        for (n, added) in self.add.entries {
             ticker.tick();
             let attrs = nodes.entry(n).or_insert_with(|| node_attrs(store, n));
             store.counters.labels_added += add_labels(attrs, &added, store.id(n))?;
@@ -1007,8 +1030,15 @@ fn evaluate_props(
                  equal nothing, not even themselves, so the pattern would not match it"
             )));
         }
-        let Some(value) = value else { continue };
         // A property that is there twice gets the last value.
+        let Some(value) = value else {
+            if edge && key == WEIGHT {
+                weight = None;
+            } else {
+                attrs.remove(key.as_str());
+            }
+            continue;
+        };
         let before = if edge && key == WEIGHT {
             let before = weight.replace(weight_of(&Some(value))?);
             before.map(|w| V::Int(w as i64))
@@ -1184,12 +1214,12 @@ impl Forget {
 
 /// Collects the elements that a target of `DELETE` gives: a node, a relationship, or those of a
 /// list, also of lists in it. Null gives none; any other value is refused.
-fn deleted_in(v: &V, nodes: &mut BTreeSet<u32>, edges: &mut BTreeSet<(u32, u32)>) -> Result<()> {
+fn deleted_in(v: &V, nodes: &mut RowNodes<()>, edges: &mut BTreeSet<(u32, u32)>) -> Result<()> {
     match v {
         V::Null => Ok(()),
         V::List(items) => items.iter().try_for_each(|x| deleted_in(x, nodes, edges)),
         V::Node(n) => {
-            nodes.insert(*n);
+            nodes.record(*n);
             Ok(())
         }
         V::Edge(a, b) => {
@@ -1318,7 +1348,7 @@ fn delete_rows(
 ) -> Result<()> {
     let ticker = Ticker::new();
     let before = store.deletions();
-    let (mut nodes, mut edges) = (BTreeSet::new(), BTreeSet::new());
+    let (mut nodes, mut edges) = (RowNodes::default(), BTreeSet::new());
     for row in &*rows {
         ticker.tick();
         let scope = Scope::new(row, at.slots());
@@ -1327,7 +1357,7 @@ fn delete_rows(
             deleted_in(&value, &mut nodes, &mut edges)?;
         }
     }
-    for &n in &nodes {
+    for &(n, ()) in &nodes.entries {
         ticker.tick();
         for e in store.incident(n) {
             if detach {
@@ -1347,7 +1377,7 @@ fn delete_rows(
             store.delete_edge(e);
         }
     }
-    for n in nodes {
+    for (n, ()) in nodes.entries {
         ticker.tick();
         if store.node_alive(n) {
             store.delete_node(n);

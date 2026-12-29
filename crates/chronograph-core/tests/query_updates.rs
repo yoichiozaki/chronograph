@@ -379,6 +379,22 @@ fn query_is_read_only_and_points_to_execute() {
 }
 
 #[test]
+fn create_takes_the_last_property_even_when_null() {
+    for last in [Value::Null, i(5)] {
+        let r = execute(
+            &mut Graph::directed(),
+            "CREATE (a {x: 1, x: null})-[r:T {x: 2, x: $last, weight: 3, weight: $last}]->() \
+             RETURN a.x, r.x, weight(r)",
+            &BTreeMap::from([("last".into(), last.clone())]),
+        )
+        .unwrap();
+        let (weight, count) = if last == Value::Null { (1, 0) } else { (5, 2) };
+        assert_eq!(r.rows, [vec![Value::Null, last, i(weight)]]);
+        assert_eq!(r.counters.properties_set, count);
+    }
+}
+
+#[test]
 fn create_assigns_ids_labels_types_and_weights() {
     let mut g = Graph::directed();
     g.add_nodes(["2", "x"]).unwrap();
@@ -1174,6 +1190,22 @@ fn relationship_copies_keep_the_weight_and_an_attribute_of_that_name() {
 }
 
 #[test]
+fn update_errors_follow_the_first_row() {
+    let mut g = Graph::directed();
+    x(&mut g, "CREATE ({labels: 1})-[:T]->({labels: 2})");
+    for clause in ["SET n:X", "DELETE n"] {
+        for (order, first) in [("DESC", "1"), ("ASC", "0")] {
+            let text = format!("MATCH (n) WITH n ORDER BY id(n) {order} {clause}");
+            let error = execute(&mut g, &text, &BTreeMap::new()).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("node `{first}`")),
+                "{text}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn remove_and_delete() {
     let mut g = Graph::directed();
     x(
@@ -1749,6 +1781,25 @@ fn statements_are_deterministic() {
     assert_eq!(sa.content_digest(), sb.content_digest());
     assert_eq!(diff(&base, &sa).unwrap(), diff(&base, &sb).unwrap());
     assert_eq!((a.counters.nodes_created, a.counters.edges_created), (9, 9));
+}
+
+#[test]
+fn multigraph_set_checks_the_target_even_for_empty_maps() {
+    let mut g = Graph::new_multi(true);
+    x(&mut g, "CREATE ()-[:T]->()");
+    for op in ["=", "+="] {
+        for map in ["{}", "{x: 1}"] {
+            x(&mut g, &format!("MATCH (n) SET n {op} {map}"));
+            let text = format!("MATCH ()-[r]->() SET r {op} {map}");
+            assert!(
+                matches!(
+                    execute(&mut g, &text, &BTreeMap::new()),
+                    Err(Error::RequiresSimpleGraph)
+                ),
+                "{text}"
+            );
+        }
+    }
 }
 
 #[test]
