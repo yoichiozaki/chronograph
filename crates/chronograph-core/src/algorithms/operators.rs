@@ -22,7 +22,10 @@ use std::sync::Arc;
 use super::frozen::Frozen;
 use super::generators::{edges_fit, nodes, nodes_product, nodes_sum, room};
 use super::search::{INF, search};
-use super::{known, new_snapshot, require_directed, require_undirected, same_kind};
+use super::{
+    NotPartition, block_labels, known, new_snapshot, require_directed, require_undirected,
+    same_kind,
+};
 use crate::attrs::Attrs;
 use crate::cancel::{self, Large, Ticker, poll};
 use crate::error::{Error, Result};
@@ -790,26 +793,13 @@ pub fn quotient_graph(
     weighted: bool,
 ) -> Result<Snapshot> {
     let g = snapshot.frozen();
-    let mut block = vec![usize::MAX; g.n()];
-    for (i, members) in blocks.iter().enumerate() {
-        for id in members {
-            let v = g.index(id)?;
-            if block[v] != usize::MAX {
-                return Err(Error::InvalidArgument(format!("{id:?} is in two blocks")));
-            }
-            block[v] = i;
+    let block = block_labels(&g, blocks, false, |fault| match fault {
+        NotPartition::Twice(id) => format!("{id:?} is in two blocks"),
+        NotPartition::Empty(i) => {
+            format!("block {i} is empty: every block needs a member to name its node")
         }
-    }
-    if let Some(i) = blocks.iter().position(Vec::is_empty) {
-        return Err(Error::InvalidArgument(format!(
-            "block {i} is empty: every block needs a member to name its node"
-        )));
-    }
-    if block.contains(&usize::MAX) {
-        return Err(Error::InvalidArgument(
-            "the blocks must partition the nodes".into(),
-        ));
-    }
+        NotPartition::Missing => "the blocks must partition the nodes".into(),
+    })?;
     let mut rep = vec![usize::MAX; blocks.len()];
     for v in 0..g.n() {
         if rep[block[v]] == usize::MAX {

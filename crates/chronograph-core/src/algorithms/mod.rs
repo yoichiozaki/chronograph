@@ -294,6 +294,42 @@ impl Ord for TotalF64 {
     }
 }
 
+/// Why blocks of nodes are not a partition.
+enum NotPartition<'a> {
+    Twice(&'a str),
+    Empty(usize),
+    Missing,
+}
+
+/// The number of the block of every node. The first fault is reported in the words of `text`: a
+/// node that is unknown or there twice in the order of the blocks, then an empty block unless
+/// `empty` allows it, then a node that is in no block.
+fn block_labels<'a>(
+    g: &Frozen,
+    blocks: &[Vec<&'a str>],
+    empty: bool,
+    text: impl Fn(NotPartition<'a>) -> String,
+) -> Result<Vec<usize>> {
+    let fault = |f| Err(Error::InvalidArgument(text(f)));
+    let mut label = vec![usize::MAX; g.n()];
+    for (i, members) in blocks.iter().enumerate() {
+        for &id in members {
+            let v = g.index(id)?;
+            if label[v] != usize::MAX {
+                return fault(NotPartition::Twice(id));
+            }
+            label[v] = i;
+        }
+    }
+    if let Some(i) = blocks.iter().position(Vec::is_empty).filter(|_| !empty) {
+        return fault(NotPartition::Empty(i));
+    }
+    if label.contains(&usize::MAX) {
+        return fault(NotPartition::Missing);
+    }
+    Ok(label)
+}
+
 pub(crate) fn same_kind(a: &Frozen, b: &Frozen) -> Result<()> {
     if a.directed == b.directed {
         Ok(())
