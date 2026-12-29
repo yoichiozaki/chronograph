@@ -15,6 +15,7 @@ use super::ast::*;
 use crate::cancel;
 use crate::error::{self, Error};
 use crate::rdf::iri::{self, is_pn_chars, is_pn_chars_base, is_pn_chars_u};
+use crate::rdf::lex::hex_digits;
 use crate::rdf::{self, xsd};
 use crate::rdf::{
     BaseDirection, Iri, Literal, RDF_FIRST, RDF_NIL, RDF_REIFIES, RDF_REST, RDF_TYPE, Term,
@@ -573,9 +574,7 @@ impl<'a> Parser<'a> {
                     if !ok || rest.len() < 1 + len {
                         return Ok(None);
                     }
-                    let hex = &rest[1..1 + len];
-                    let Some(ch) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-                    else {
+                    let Some(ch) = hex_digits(rest, 1, len).and_then(char::from_u32) else {
                         return self.err_at(self.pos + 1 + i, "invalid escape in an IRI");
                     };
                     if matches!(
@@ -607,6 +606,12 @@ impl<'a> Parser<'a> {
             k += 1;
         }
         let int_digits = k - self.pos;
+        // Without digits an `e` is no exponent: it starts the next token.
+        let exponent_at = |k: usize| {
+            let sign = usize::from(matches!(b.get(k + 1), Some(b'+' | b'-')));
+            matches!(b.get(k), Some(b'e' | b'E'))
+                && b.get(k + 1 + sign).is_some_and(u8::is_ascii_digit)
+        };
         let mut kind = xsd::INTEGER;
         if k < b.len() && b[k] == b'.' && b.get(k + 1).is_some_and(|d| d.is_ascii_digit()) {
             k += 1;
@@ -614,28 +619,16 @@ impl<'a> Parser<'a> {
                 k += 1;
             }
             kind = xsd::DECIMAL;
-        } else if k < b.len()
-            && b[k] == b'.'
-            && int_digits > 0
-            && matches!(b.get(k + 1), Some(b'e' | b'E'))
-        {
+        } else if k < b.len() && b[k] == b'.' && int_digits > 0 && exponent_at(k + 1) {
             // `1.e5`: a double with an empty fraction.
             k += 1;
         }
-        if k < b.len() && matches!(b[k], b'e' | b'E') {
-            let mut e = k + 1;
-            if e < b.len() && matches!(b[e], b'+' | b'-') {
-                e += 1;
+        if exponent_at(k) {
+            k += 2; // `e` and the sign or the first digit
+            while k < b.len() && b[k].is_ascii_digit() {
+                k += 1;
             }
-            if e < b.len() && b[e].is_ascii_digit() {
-                while e < b.len() && b[e].is_ascii_digit() {
-                    e += 1;
-                }
-                k = e;
-                kind = xsd::DOUBLE;
-            } else {
-                return self.err_at(k, "a double needs digits after the exponent");
-            }
+            kind = xsd::DOUBLE;
         }
         if kind == xsd::INTEGER && b.get(k) == Some(&b'.') && int_digits == 0 {
             return self.err_at(start, "invalid number");
@@ -696,12 +689,8 @@ impl<'a> Parser<'a> {
                     '\\' => out.push('\\'),
                     'u' | 'U' => {
                         let len = if e == 'u' { 4 } else { 8 };
-                        let hex = self.text.get(self.pos..self.pos + len).unwrap_or("");
-                        let ch = (hex.len() == len && hex.bytes().all(|h| h.is_ascii_hexdigit()))
-                            .then(|| u32::from_str_radix(hex, 16).ok())
-                            .flatten()
-                            .and_then(char::from_u32);
-                        let Some(ch) = ch else {
+                        let code = hex_digits(self.text, self.pos, len);
+                        let Some(ch) = code.and_then(char::from_u32) else {
                             return self.err_at(at, "invalid code point escape");
                         };
                         out.push(ch);

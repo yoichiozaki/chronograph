@@ -244,10 +244,16 @@ updates, and those of 17 December (JSON), 10 December (XML) and 19 November 2026
 results formats. A text can say which version it needs (`VERSION "1.2"`, `"1.2-basic"` or `"1.1"` among
 the prefixes). That changes nothing, except that an unknown version is an error.
 
-Every query of SPARQL 1.1 keeps its answer. Where the draft gives another one than the Recommendation, the
-Recommendation decides: as a condition, a string with a language is true unless it is empty, and an
-ill-typed number or boolean is false (the draft makes both an error), and `EXISTS` puts the values of the
-solution in place of the variables (section 18.6).
+With one exception, every query of SPARQL 1.1 keeps its answer. Where the draft gives another one than the
+Recommendation, the Recommendation decides: as a condition, a string with a language is true unless it is
+empty, and an ill-typed number or boolean is false (the draft makes both an error), and `EXISTS` puts the
+values of the solution in place of the variables (section 18.6).
+
+The exception is how codepoint escapes (`\u0041`, `\U0001F600`) are read. SPARQL 1.1 (section 19.2) allows them
+anywhere in the text and replaces them before it reads anything else. The W3C tests of SPARQL 1.2 require that
+they stand only in IRIs and strings, and Chronograph follows these: there an escape is the character itself
+(`"\u0022"` is a string of one quotation mark), and in a keyword, a variable or a prefixed name it is a
+`QuerySyntaxError`.
 
 ### Order and determinism
 

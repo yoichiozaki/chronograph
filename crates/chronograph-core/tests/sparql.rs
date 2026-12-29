@@ -1462,6 +1462,10 @@ fn no_text_stops_the_parser() {
         "\u{0}",
         "\\u0041",
         "\\uD800",
+        "<urn:\\u123",
+        "<urn:\\U0001F60",
+        "'\\u123",
+        "1.e",
     ];
     let mut rng = Rng(12);
     for _ in 0..20_000 {
@@ -1486,6 +1490,111 @@ fn no_text_stops_the_parser() {
             }
         }
     }
+}
+
+#[test]
+fn escapes_in_iris_are_those_of_turtle() {
+    // `UCHAR ::= '\u' HEX HEX HEX HEX | '\U' HEX HEX HEX HEX HEX HEX HEX HEX`
+    for (escape, expected) in [
+        (r"\u0041", Some("A")),
+        (r"\u00e9\u00E9", Some("éé")),
+        (r"\U0001F600é", Some("\u{1F600}é")),
+        (r"\u00411", Some("A1")),
+        (r"\u123é", None),
+        (r"\u12é4", None),
+        (r"\U0001F60é", None),
+        (r"\u12zz", None),
+        (r"\u+041", None),
+        (r"\U+0000041", None),
+        (r"\uD800", None),
+        (r"\U00110000", None),
+    ] {
+        let iri = format!("<http://ex/{escape}>");
+        let query = format!("SELECT ?x {{ VALUES ?x {{ {iri} }} }}");
+        let at = query.find('\\').unwrap();
+        let turtle = rdf::parse(
+            &format!("{iri} <urn:p> 1 ."),
+            Format::Turtle,
+            &ParseOptions::default(),
+            "test",
+        );
+        assert_eq!(turtle.is_ok(), expected.is_some(), "Turtle: {iri}");
+        match (Query::parse(&query, None), expected) {
+            (Ok(_), Some(end)) => {
+                let s = turtle.unwrap();
+                assert_eq!(select(&s, &query), [[format!("<http://ex/{end}>")]]);
+                let objects = select(&s, &format!("SELECT ?o {{ {iri} ?p ?o }}"));
+                assert_eq!(objects.len(), 1, "{iri}");
+            }
+            (Err(Error::QuerySyntax { position, .. }), None) => assert_eq!(position, at, "{iri}"),
+            (other, _) => panic!("{iri}: {other:?}"),
+        }
+        let update = Update::parse(&format!("INSERT DATA {{ {iri} <urn:p> 1 }}"), None);
+        assert_eq!(update.is_ok(), expected.is_some(), "update: {iri}");
+    }
+}
+
+#[test]
+fn an_exponent_has_digits() {
+    // The longest token wins: without digits the `e` starts the next one, as in Turtle.
+    let prefixes = "PREFIX ex: <http://ex/> PREFIX Ex: <http://Ex/> PREFIX e: <http://e/>";
+    for triples in [
+        "ex:s ex:p 1.ex:a ex:q ex:b",
+        "ex:s ex:p -1.ex:a ex:q ex:b",
+        "ex:s ex:p 1.Ex:a ex:q ex:b",
+        "ex:s ex:p 1.5.ex:a ex:q ex:b",
+        "ex:s ex:p 1.e5.ex:a ex:q ex:b",
+        "ex:s ex:p (1ex:a 1.5e:a 1e5ex:a)",
+        "ex:s ex:p 1.e5, 1.E+5, 1.5e-1, 1e5, .5e1, +1.e5",
+    ] {
+        let s = parse(&format!("{prefixes} {triples} ."), Format::Turtle);
+        let query = format!("{prefixes} CONSTRUCT {{ {triples} }} {{}}");
+        let result = sparql::query(&s, &query, &QueryOptions::default())
+            .unwrap_or_else(|e| panic!("{triples}: {e}"));
+        let expected = rdf::to_dataset(&s).unwrap();
+        let got = result.to_dataset().unwrap();
+        assert!(
+            got.is_isomorphic(&expected, &Default::default()).unwrap(),
+            "{triples}: {}",
+            got.to_nquads()
+        );
+    }
+    for text in [
+        "ASK { ?s ?p 1^e }",
+        "ASK { ?s ?p 1.^e+ }",
+        "ASK { FILTER(1.5^e-) }",
+    ] {
+        let at = text.find('^').unwrap();
+        match Query::parse(&text.replace('^', ""), None) {
+            Err(Error::QuerySyntax { position, .. }) => assert_eq!(position, at, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn escapes_stand_only_in_iris_and_strings() {
+    // SPARQL 1.1 allows them everywhere; the W3C tests `codepoint-escapes` of SPARQL 1.2 do not
+    // (see docs/sparql.md).
+    for text in [
+        r"SELECT ^?\u0061 { ?a ?b ?c }",
+        r"SELECT ?a^\u0062 { ?a ?b ?c }",
+        r"^\u0041SK {}",
+        r"ASK { ?é ?p ^\u0031 }",
+        r"PREFIX é: <urn:> ASK { ?s ?p é:a^\u0062 }",
+    ] {
+        let at = text.find('^').unwrap();
+        match Query::parse(&text.replace('^', ""), None) {
+            Err(Error::QuerySyntax { position, .. }) => assert_eq!(position, at, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    // In a string an escaped quotation mark or backslash is a character like any other.
+    let s = parse("", Format::Turtle);
+    assert_eq!(
+        select(&s, r#"SELECT ("\u0022\U0001F600\u005Cn" AS ?x) {}"#),
+        [["\"\\\"\u{1F600}\\\\n\""]]
+    );
 }
 
 #[test]
