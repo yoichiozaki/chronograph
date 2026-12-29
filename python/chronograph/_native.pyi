@@ -1803,6 +1803,7 @@ def _sparql_solutions(variables: Sequence[str], rows: Sequence[Sequence[str | No
 def _sparql_update(
     graph: Graph,
     text: str,
+    bindings: Sequence[tuple[str, str]] = ...,
     base: str | None = None,
     now: str | None = None,
     seed: SupportsIndex = 0,

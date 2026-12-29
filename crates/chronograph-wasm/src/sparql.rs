@@ -31,13 +31,18 @@ fn owned(s: Option<&str>) -> Option<String> {
     s.map(str::to_owned)
 }
 
-pub(crate) fn query_options(a: &Args) -> Result<QueryOptions, ApiError> {
+fn bindings(a: &Args) -> Result<Vec<(String, Term)>, ApiError> {
     let mut bindings = Vec::new();
     for (name, id) in a.opt_labels("params")?.unwrap_or_default() {
         let term = Term::from_node_id(id)
             .map_err(|e| ApiError::request(format!("{}.{name}: {e}", a.field("params"))))?;
         bindings.push((name.to_owned(), term));
     }
+    Ok(bindings)
+}
+
+pub(crate) fn query_options(a: &Args) -> Result<QueryOptions, ApiError> {
+    let bindings = bindings(a)?;
     Ok(QueryOptions {
         base: owned(a.opt_str("base")?),
         bindings,
@@ -120,6 +125,7 @@ pub(crate) fn update(parent: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<
     let text = a.str("update")?;
     let options = UpdateOptions {
         base: owned(a.opt_str("base")?),
+        bindings: bindings(a)?,
         now: owned(a.opt_str("now")?),
         seed: seed(a)?,
         max_solutions: max_solutions(a)?,
@@ -367,6 +373,35 @@ mod tests {
             ok(&mut s, &format!(r#"{{"op":"info","snapshot":{h}}}"#)).at("digest")
         );
         assert_eq!(s.live_handles(), (3, 0));
+    }
+
+    #[test]
+    fn update_parameters_apply_to_every_operation() {
+        let mut s = Session::new();
+        let h = load(&mut s);
+        let updated = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_update","parent":{h},"update":"INSERT DATA {{ GRAPH ?g {{ ?s <urn:p> ?o }} }} ; MOVE GRAPH ?g TO DEFAULT","params":{{"g":"urn:g","?s":"urn:a","o":"\"hello\"@en"}}}}"#
+            ),
+        );
+        let child = int(updated.at("snapshot"));
+        let result = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{child},"query":"ASK {{ <urn:a> <urn:p> \"hello\"@en }}"}}"#
+            ),
+        );
+        assert_eq!(result.at("boolean"), &Json::Bool(true));
+        let error = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_update","parent":{h},"update":"CLEAR GRAPH ?g","params":{{"g":"\"literal\""}}}}"#
+            ),
+        );
+        assert_eq!(text(error.at("name")), "QuerySyntaxError");
+        assert_eq!(int(error.at("position")), 12);
+        assert_eq!(s.live_handles(), (2, 0));
     }
 
     #[test]

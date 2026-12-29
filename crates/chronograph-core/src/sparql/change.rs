@@ -59,7 +59,7 @@ pub(crate) fn append(g: &mut Graph, document: &Dataset, work_limit: Option<u64>)
     let quads: Vec<Quad> = quads.collect();
     g.transaction(|g| {
         let store = Store::of_graph(g);
-        change(g, &store, &[], &quads, work_limit).map(drop)
+        change(g, &store, &[], &quads, work_limit, &mut HashMap::new()).map(drop)
     })
 }
 
@@ -73,6 +73,7 @@ pub(super) fn change(
     deleted: &[Quad],
     inserted: &[Quad],
     work_limit: Option<u64>,
+    parameters: &mut HashMap<Arc<str>, Arc<str>>,
 ) -> Result<(usize, usize)> {
     let mut counts = (0, 0);
     let kept: HashSet<&Quad> = inserted.iter().collect();
@@ -129,7 +130,7 @@ pub(super) fn change(
             .partition(|(q, ..)| region.annotated.contains(*q));
         concerned.extend(inside.into_iter().map(|(q, there, _)| (q, there)));
         plain = outside;
-        edits = region.edits(concerned)?;
+        edits = region.edits(concerned, parameters)?;
     }
     let plain = plain.into_iter();
     edits.extend(plain.map(|(_, there, edge)| (edge, there.then(plain_record))));
@@ -161,24 +162,24 @@ fn triple_term(q: &Quad) -> String {
     Term::from(Triple::unchecked(s, p, o)).to_node_id()
 }
 
+pub(super) fn replace_term(t: &Term, f: &dyn Fn(&Arc<str>) -> Term) -> Term {
+    match t {
+        Term::BlankNode(b) => f(b.label_arc()),
+        Term::Triple(t) => Term::from(Triple::unchecked(
+            replace_term(t.subject(), f),
+            t.predicate().clone(),
+            replace_term(t.object(), f),
+        )),
+        _ => t.clone(),
+    }
+}
 /// `q` with every blank node, also inside triple terms, replaced by what `f` makes of its label.
 fn replace_blanks(q: &Quad, f: &dyn Fn(&Arc<str>) -> Term) -> Quad {
-    fn term(t: &Term, f: &dyn Fn(&Arc<str>) -> Term) -> Term {
-        match t {
-            Term::BlankNode(b) => f(b.label_arc()),
-            Term::Triple(t) => Term::from(Triple::unchecked(
-                term(t.subject(), f),
-                t.predicate().clone(),
-                term(t.object(), f),
-            )),
-            _ => t.clone(),
-        }
-    }
     Quad {
-        subject: term(&q.subject, f),
+        subject: replace_term(&q.subject, f),
         predicate: q.predicate.clone(),
-        object: term(&q.object, f),
-        graph: q.graph.as_ref().map(|g| term(g, f)),
+        object: replace_term(&q.object, f),
+        graph: q.graph.as_ref().map(|g| replace_term(g, f)),
     }
 }
 
@@ -432,7 +433,11 @@ impl<'a> Region<'a> {
 
     /// Changes quads of the region (`true`: the quad is added) and gives the parallel edges that
     /// differ then.
-    fn edits(mut self, changes: Vec<(&Quad, bool)>) -> Result<Edits> {
+    fn edits(
+        mut self,
+        changes: Vec<(&Quad, bool)>,
+        parameters: &mut HashMap<Arc<str>, Arc<str>>,
+    ) -> Result<Edits> {
         let mut quads = std::mem::take(&mut self.quads);
         for (q, there) in changes {
             poll();
@@ -456,6 +461,13 @@ impl<'a> Region<'a> {
             }
         }
         let names = self.labels(&mut quads)?;
+        // An operation can change a parameter's workspace label, even by moving an equal copy.
+        for label in parameters.values_mut() {
+            let old = self.reifiers.get(label).unwrap_or(label);
+            if let Some(new) = names.get(old) {
+                *label = new.clone();
+            }
+        }
         let kept: Vec<&Old> = self
             .edges
             .iter()

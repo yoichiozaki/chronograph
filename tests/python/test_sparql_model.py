@@ -219,6 +219,54 @@ class AgainstTheRecommendation(unittest.TestCase):
         self.assertGreater(kinds["solutions"], sum(kinds.values()) // 5, kinds)
         self.assertLess(kinds["too much"], sum(kinds.values()) // 20, kinds)
 
+    def test_update_parameters_reuse_workspace_blank_nodes_in_triple_terms(self) -> None:
+        snapshot = rdf.parse("_:b <urn:p> <urn:o> .", "turtle")
+        node = rdf.triples(snapshot)[0].subject
+        term = rdf.triple_term(node, "urn:p", "urn:o")
+        work = snapshot.branch()
+        result = sparql.update(
+            work,
+            """INSERT DATA { ?node <urn:says> ?term } ;
+               DELETE DATA { ?node <urn:p> <urn:o> } ;
+               INSERT { ?node <urn:also> ?term } WHERE { ?node <urn:says> ?term }""",
+            params={"node": node, "term": term},
+        )
+        self.assertEqual(result, sparql.UpdateResult(3, 1, 2))
+        expected = rdf.parse(
+            "_:b <urn:says> <<( _:b <urn:p> <urn:o> )>> ; <urn:also> <<( _:b <urn:p> <urn:o> )>> .", "turtle"
+        )
+        self.assertEqual(work.commit().content_digest(), expected.content_digest())
+
+    def test_update_parameters_against_written_terms(self) -> None:
+        operations = [
+            "INSERT DATA {{ GRAPH {g} {{ {s} {p} {o} }} }}",
+            "DELETE DATA {{ GRAPH {g} {{ {s} {p} {o} }} }}",
+            "INSERT DATA {{ {s} {p} {n} }}",
+            "DELETE WHERE {{ {s} {p} ?x }}",
+            "WITH {g} DELETE {{ {s} {p} ?x }} INSERT {{ {s} {p} {n} }} WHERE {{ {s} {p} ?x }}",
+            "INSERT {{ ?x {p} {o} }} USING {g} WHERE {{ ?x {p} ?y FILTER(?y != {n}) }}",
+            "COPY SILENT GRAPH {g} TO DEFAULT",
+            "CLEAR SILENT GRAPH {g}",
+        ]
+        for seed in seeds(250):
+            rng = random.Random(seed)
+            generator = Generator(rng)
+            snapshot = rdf.parse(write_dataset(generator.dataset()), "nquads")
+            params = {
+                "g": rng.choice(["http://ex/g1", "http://ex/g2"]),
+                "s": rng.choice(generator.nodes),
+                "p": rng.choice(generator.predicates),
+                "o": rng.choice([*generator.nodes, *generator.literals, rdf.literal('"; DROP ALL; #')]),
+            }
+            n = rng.randrange(10)
+            request = " ; ".join(rng.choices(operations, k=rng.randint(2, 6)))
+            variables = request.format(**{name: f"?{name}" for name in params}, n="?n")
+            terms = request.format(**{name: write_term(value) for name, value in params.items()}, n=str(n))
+            got, want = snapshot.branch(), snapshot.branch()
+            context = f"seed {seed}\n{variables}\n{terms}"
+            self.assertEqual(sparql.update(got, variables, {**params, "?n": n}), sparql.update(want, terms), context)
+            self.assertEqual(got.commit().content_digest(), want.commit().content_digest(), context)
+
     def test_standing_queries_follow_random_histories(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()
         for seed in seeds(400):

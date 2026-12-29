@@ -6257,6 +6257,91 @@ fn holes_in_the_numbers_of_copies_are_closed() {
 }
 
 #[test]
+fn update_parameters_equal_written_terms() {
+    let options = UpdateOptions {
+        bindings: vec![
+            ("?graph".into(), Term::iri("urn:g").unwrap()),
+            ("predicate".into(), Term::iri("urn:p").unwrap()),
+            ("unused".into(), Term::blank("unused").unwrap()),
+        ],
+        ..Default::default()
+    };
+    for seed in 1..=100 {
+        let mut rng = Rng(seed);
+        let before = parse(&random_document(&mut rng), Format::NQuads);
+        let held = Held::of(&before);
+        let (text, _) = random_update(&mut rng, &before, &held.quads);
+        // A SELECT has its own scope; replace only terms outside it.
+        let (outer, rest) = text.split_at(text.find("SELECT").unwrap_or(text.len()));
+        let bound = outer
+            .replace("<urn:g>", "?graph")
+            .replace("<urn:p>", "$predicate")
+            + rest;
+        let mut expected = before.branch();
+        let mut actual = before.branch();
+        let stats = sparql::update(&mut expected, &text, &UpdateOptions::default()).unwrap();
+        assert_eq!(
+            sparql::update(&mut actual, &bound, &options).unwrap(),
+            stats,
+            "{bound}"
+        );
+        assert_eq!(
+            actual.commit("").content_digest(),
+            expected.commit("").content_digest(),
+            "{bound}"
+        );
+    }
+}
+
+#[test]
+fn update_parameters_do_not_enter_select_subqueries() {
+    let mut g = Graph::new_multi(true);
+    let options = UpdateOptions {
+        bindings: vec![("g".into(), Term::from_node_id("\"outer\"").unwrap())],
+        ..Default::default()
+    };
+    let request = "INSERT DATA { GRAPH <urn:inner> { <urn:a> <urn:p> 1 } };
+                   INSERT { ?s <urn:q> ?g }
+                   WHERE { SELECT ?s WHERE { GRAPH ?g { ?s <urn:p> 1 } } }";
+    for operation in ["INSERT", "DELETE"] {
+        let bad = format!("{request}; {operation} DATA {{ ?missing <urn:p> ?g }}");
+        assert!(matches!(
+            sparql::update(&mut g, &bad, &options),
+            Err(Error::QuerySyntax { position, .. }) if position == bad.find("?missing").unwrap()
+        ));
+        assert!(!g.has_uncommitted_edits());
+    }
+    sparql::update(&mut g, request, &options).unwrap();
+    assert_eq!(
+        select(&g.commit(""), "SELECT ?x { <urn:a> <urn:q> ?x }"),
+        [["\"outer\""]]
+    );
+}
+
+#[test]
+fn update_graph_parameters_must_be_iris() {
+    let mut g = Graph::new_multi(true);
+    let options = UpdateOptions {
+        bindings: vec![("g".into(), Term::blank("b").unwrap())],
+        ..Default::default()
+    };
+    for text in [
+        "CLEAR SILENT GRAPH ?g",
+        "WITH ?g DELETE {} WHERE {}",
+        "INSERT {} USING NAMED ?g WHERE {}",
+        "INSERT DATA { GRAPH ?g {} }",
+        "INSERT { GRAPH ?g {} } WHERE {}",
+        "DELETE {} WHERE { GRAPH ?g {} }",
+    ] {
+        let error = sparql::update(&mut g, text, &options).unwrap_err();
+        assert!(
+            matches!(error, Error::QuerySyntax { position, .. } if position == text.find("?g").unwrap()),
+            "{text}: {error}"
+        );
+    }
+}
+
+#[test]
 fn random_updates_equal_loading_the_resulting_dataset() {
     let changes: usize = (0..150)
         .map(|seed| check_random_updates(seed, 8, false))

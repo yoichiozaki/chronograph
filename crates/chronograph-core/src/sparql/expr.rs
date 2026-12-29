@@ -1275,22 +1275,25 @@ impl Eval<'_> {
         let View::Lit(l) = view(self.store, v) else {
             return bad();
         };
-        if l.lang.is_some() || !(&*l.dt == xsd::DATE_TIME || &*l.dt == xsd::DATE_TIME_STAMP) {
+        if l.lang.is_some() || !matches!(&*l.dt, xsd::DATE | xsd::DATE_TIME | xsd::DATE_TIME_STAMP)
+        {
             return bad();
         }
-        let Some(Ok(xsd::Value::DateTime(t))) = xsd::parse(&l.lex, &l.dt) else {
-            return bad();
-        };
         // The fields as written (`24:00:00` is the next day's midnight in the value space).
+        let value = xsd::parse(&l.lex, &l.dt);
+        let (date, time) = match &value {
+            Some(Ok(xsd::Value::Date(d))) => (d, None),
+            Some(Ok(xsd::Value::DateTime(t))) => (&t.date, Some(t)),
+            _ => return bad(),
+        };
         Ok(match b {
-            Builtin::Year => Val::Num(Num::Int(crate::bigint::BigInt::from(i128::from(
-                t.date.year,
-            )))),
-            Builtin::Month => Val::integer(u64::from(t.date.month)),
-            Builtin::Day => Val::integer(u64::from(t.date.day)),
-            Builtin::Hours => Val::integer(u64::from(t.hour)),
-            Builtin::Minutes => Val::integer(u64::from(t.minute)),
+            Builtin::Year => Val::Num(Num::Int(crate::bigint::BigInt::from(i128::from(date.year)))),
+            Builtin::Month => Val::integer(u64::from(date.month)),
+            Builtin::Day => Val::integer(u64::from(date.day)),
+            Builtin::Hours => Val::integer(u64::from(time.ok_or(Fail::Expr)?.hour)),
+            Builtin::Minutes => Val::integer(u64::from(time.ok_or(Fail::Expr)?.minute)),
             Builtin::Seconds => {
+                let t = time.ok_or(Fail::Expr)?;
                 let lex = if t.fraction.is_empty() {
                     format!("{}", t.second)
                 } else {
@@ -1299,7 +1302,7 @@ impl Eval<'_> {
                 Val::Num(Num::Dec(Dec::parse(&lex).expect("seconds")))
             }
             Builtin::Timezone => {
-                let Some(tz) = t.date.tz else { return bad() };
+                let Some(tz) = date.tz else { return bad() };
                 if tz == 0 {
                     return Ok(Val::Lit("PT0S".into(), DAY_TIME_DURATION.into()));
                 }
@@ -1316,7 +1319,7 @@ impl Eval<'_> {
                 Val::Lit(s, DAY_TIME_DURATION.into())
             }
             _ => Val::Str(
-                match t.date.tz {
+                match date.tz {
                     None => String::new(),
                     Some(0) => "Z".into(),
                     Some(m) => {
@@ -1415,18 +1418,32 @@ impl Eval<'_> {
                     }
                 }))
             }
-            xsd::DATE_TIME => {
-                let s = if from_string {
-                    collapse(&l.lex).to_string()
-                } else if source == xsd::DATE_TIME || source == xsd::DATE_TIME_STAMP {
-                    l.lex.into_owned()
+            xsd::DATE | xsd::DATE_TIME => {
+                let (s, datatype) = if from_string {
+                    (collapse(&l.lex), dt)
+                } else if is_time {
+                    (&*l.lex, source)
                 } else {
                     return bad();
                 };
-                match xsd::parse(&s, xsd::DATE_TIME) {
-                    Some(Ok(_)) => Ok(Val::Lit(s, xsd::DATE_TIME.into())),
-                    _ => bad(),
-                }
+                let text = match (dt, xsd::parse(s, datatype)) {
+                    (xsd::DATE, Some(Ok(xsd::Value::DateTime(t)))) => {
+                        xsd::Value::Date(t.date).canonical()
+                    }
+                    (xsd::DATE_TIME, Some(Ok(xsd::Value::Date(date)))) => {
+                        xsd::Value::DateTime(xsd::DateTime {
+                            date,
+                            hour: 0,
+                            minute: 0,
+                            second: 0,
+                            fraction: "".into(),
+                        })
+                        .canonical()
+                    }
+                    (_, Some(Ok(_))) => s.to_string(),
+                    _ => return bad(),
+                };
+                Ok(Val::Lit(text, dt.into()))
             }
             _ => bad(),
         }
