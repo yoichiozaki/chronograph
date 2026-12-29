@@ -186,7 +186,7 @@ use crate::rdf::{self, Dataset, Format, Graphs, RDF_TYPE, RdfView};
 use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::Handle;
-use crate::version::{VersionId, VersionMeta, descendant_path};
+use crate::version::{VersionId, VersionMeta};
 
 use data::{Asserted, Data, Entailed};
 use eval::Eval;
@@ -1098,7 +1098,7 @@ impl Validator {
         let inner = &self.inner;
         inner.source.check_same(&target)?;
         let (me, to) = (inner.source.snapshot(), &target.snapshot().clone());
-        if me.same_version(to) {
+        let Some(path) = me.path_to(to)? else {
             return Ok(match target {
                 Source::Asserted(..) => self.clone(),
                 // The reasoner may have another policy than the one before.
@@ -1109,11 +1109,7 @@ impl Validator {
                     }),
                 },
             });
-        }
-        let path = descendant_path(me.meta(), to.meta()).ok_or_else(|| Error::NotDescendant {
-            from: me.version_id().to_string(),
-            to: to.version_id().to_string(),
-        })?;
+        };
         let edges = changed_edges(&path);
         let hazards = inner.shapes.inner.compiled.hazards.as_ref().map(|queries| {
             let graphs = target.graphs();

@@ -34,7 +34,7 @@ use crate::pvec::{CopyStats, PVec};
 use crate::slots::{Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NamesView};
-use crate::version::{VersionId, descendant_path};
+use crate::version::VersionId;
 
 /// Counters describing how one [`Triangles`] version was produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -292,17 +292,9 @@ impl Triangles {
     /// [`UpdatePolicy`].
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let mut stats = TriangleStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
         let (mut removed_nodes, mut added_nodes) = (Vec::new(), Vec::new());

@@ -59,7 +59,7 @@ use crate::order::{IdOrder, end_ids};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{All, PerNode, with_slots};
 use crate::symbols::{Handle, NO_HANDLE};
-use crate::version::{VersionId, VersionMeta, descendant_path};
+use crate::version::{VersionId, VersionMeta};
 
 /// One changed distance reported by [`ShortestPaths::diff`]: `(node, old, new)`, where `None`
 /// means unreachable.
@@ -518,17 +518,9 @@ impl ShortestPaths {
     /// identical).
     pub(crate) fn at_with_threshold(&self, target: &Snapshot, dense_at: usize) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         if !target.state().contains(self.inner.source) {
             return Err(Error::SourceMissing(self.source().to_string()));
         }

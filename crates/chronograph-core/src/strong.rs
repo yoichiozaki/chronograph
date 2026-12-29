@@ -102,7 +102,7 @@ use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{PerNode, Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NO_HANDLE, NamesView};
-use crate::version::{VersionId, descendant_path};
+use crate::version::VersionId;
 
 /// Label distance between consecutive components after a build (and the span of each).
 const GAP: u64 = 1 << 32;
@@ -1479,17 +1479,9 @@ impl StrongComponents {
     /// [`UpdatePolicy`].
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let mut stats = StrongStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
         let mut ops = Ops::default();

@@ -56,7 +56,7 @@ use crate::slots::{Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::structure::WeightedEdge;
 use crate::symbols::{Handle, NO_HANDLE};
-use crate::version::{VersionId, descendant_path};
+use crate::version::VersionId;
 
 /// The forest edge from a node to its parent; a root is its own parent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -835,17 +835,9 @@ impl SpanningForest {
     /// the index's [`UpdatePolicy`].
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let mut stats = SpanningForestStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
         let state = target.state();

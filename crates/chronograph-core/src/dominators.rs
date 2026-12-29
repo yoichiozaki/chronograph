@@ -70,7 +70,7 @@ use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{Numbers, Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NO_HANDLE};
-use crate::version::{VersionId, descendant_path};
+use crate::version::VersionId;
 
 /// One reachable node of the dominator tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1026,17 +1026,9 @@ impl Dominators {
     /// (tests, so that small graphs exercise the incremental paths; results are identical).
     pub(crate) fn advance(&self, target: &Snapshot, limited: bool) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         if !target.state().contains(self.inner.root) {
             return Err(Error::SourceMissing(self.root().to_string()));
         }

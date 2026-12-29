@@ -109,7 +109,7 @@ use crate::graph::Snapshot;
 use crate::rdf::Graphs;
 use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
-use crate::version::{VersionId, descendant_path};
+use crate::version::VersionId;
 
 use compile::{Program, RelId, RelInfo};
 use eval::{Counters, Env, Limits, RawKind, Rel, Stop, Store};
@@ -451,17 +451,9 @@ impl Datalog {
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let inner = &self.inner;
         let me = &inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let prog = &inner.program;
         let mut stats = DatalogStats::new(UpdateMode::Incremental);
         if path.is_empty() {

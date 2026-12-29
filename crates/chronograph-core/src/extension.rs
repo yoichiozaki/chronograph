@@ -46,11 +46,11 @@ use std::sync::Arc;
 use crate::attrs::Value;
 use crate::cancel;
 use crate::diff::{compose, compose_all};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::graph::Snapshot;
 use crate::sssp::UpdateMode;
 use crate::symbols::NamesView;
-use crate::version::{VersionId, VersionMeta, descendant_path};
+use crate::version::{VersionId, VersionMeta};
 
 /// A node membership change: `before`/`after` tell whether the node is present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,18 +420,9 @@ impl<A: IncrementalAlgorithm> Index<A> {
     /// Index for `target`: the same version (returns a clone) or a strict descendant in the
     /// same lineage (`UnrelatedLineage` / `NotDescendant` otherwise).
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
-        if !self.snapshot.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if self.snapshot.same_version(target) {
+        let Some(steps) = self.snapshot.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let steps = descendant_path(self.snapshot.meta(), target.meta()).ok_or_else(|| {
-            Error::NotDescendant {
-                from: self.snapshot.version_id().to_string(),
-                to: target.version_id().to_string(),
-            }
-        })?;
+        };
         let delta = DeltaPath {
             steps,
             names: target.names(),

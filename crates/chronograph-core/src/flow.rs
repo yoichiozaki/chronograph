@@ -55,7 +55,7 @@ use crate::pvec::{CopyStats, PVec};
 use crate::slots::Numbers;
 use crate::sssp::{UpdateMode, UpdatePolicy, first_loss};
 use crate::symbols::{Handle, NamesView};
-use crate::version::{VersionId, VersionMeta, descendant_path};
+use crate::version::{VersionId, VersionMeta};
 
 /// Net flows from one node to its neighbors, sorted by neighbor handle, all nonzero.
 type FlowBucket = Arc<[(Handle, i128)]>;
@@ -844,17 +844,9 @@ impl MaxFlow {
     /// removed; reductions are handled as described by the index's [`UpdatePolicy`].
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let state = target.state();
         if !state.contains(self.inner.source) {
             return Err(Error::SourceMissing(self.source().to_string()));
