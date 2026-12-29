@@ -198,8 +198,8 @@ def _only_local(host: str) -> bool:
     try:
         found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
         return all(ipaddress.ip_address(str(info[4][0]).partition("%")[0]).is_loopback for info in found)
-    except (OSError, ValueError):
-        return False
+    except (OSError, ValueError) as exc:
+        raise _Refused(f"cannot resolve --host {host!r}: {exc}") from exc
 
 
 def _tokens(args: argparse.Namespace) -> tuple[str | None, str | None]:
@@ -352,6 +352,9 @@ def _shutdown_handlers(stack: ExitStack) -> Callable[[], bool]:
 
 
 def _serve(args: argparse.Namespace) -> int:
+    if not args.host:
+        print("error: --host must not be empty", file=sys.stderr)
+        return 2
     if not 0 <= args.port <= 65535:
         print(f"error: --port must be between 0 and 65535, not {args.port}", file=sys.stderr)
         return 2

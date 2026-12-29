@@ -1007,18 +1007,19 @@ update semantics.
 ```python
 from chronograph import sparql
 
-rows = sparql.query(flu, "SELECT ?cause { <http://ex/flu> <http://ex/causedBy> ?cause }")
+rows = sparql.select(flu, "SELECT ?cause { <http://ex/flu> <http://ex/causedBy> ?cause }")
 assert list(rows) == [{"cause": "http://ex/virus"}]
 work = flu.branch()
 assert sparql.update(work, "INSERT DATA { <http://ex/virus> a <http://ex/Pathogen> }").inserted == 1
 typed = work.commit("typed")
 watch = sparql.standing_query(flu, "ASK { ?x a <http://ex/Pathogen> }")
-assert watch.at(typed).result == sparql.query(typed, watch.text) is True
+assert watch.at(typed).result == sparql.ask(typed, watch.text) is True
 ```
 
 | Member | Description |
 |---|---|
 | `sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` | Run a query: `Solutions` (`SELECT`), `bool` (`ASK`) or `Triples` (`CONSTRUCT`, `DESCRIBE`). `params` binds variables to node IDs or Python values; `now` is `NOW()`, `seed` drives `RAND()` and UUIDs, `max_solutions` bounds intermediate results (`LimitExceededError`). |
+| `sparql.select`, `sparql.ask`, `sparql.construct` | Same arguments as `query`, but each returns only one type: `Solutions`, `bool` or `Triples`, respectively. `construct` accepts both `CONSTRUCT` and `DESCRIBE`. A different kind of result raises `InvalidValueError`. |
 | `sparql.standing_query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None, policy="conservative")` | A [standing SELECT or ASK](sparql.md#standing-queries) with the same options. The dynamic policy also maintains removals. |
 | `sparql.StandingQuery.result`, `.variables`, `len(index)`, `.text`, `.params` | `Solutions` or `bool` as for `query`, variable names, row count (one or zero for `ASK`), query text and bindings as RDF node IDs. |
 | `.at(target)`, `.with_policy(policy)`, `.maintained`, `.mode`, `.stats`, `.policy`, `.version_id`, `.snapshot` | Move to a descendant, change policy, or inspect the current version. `stats` reports the work and the reason for any rebuild. |
@@ -1097,7 +1098,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
 | Member | Description |
 |---|---|
-| `Repository(path, *, lock_timeout=10.0)`, `Repository.init(path, *, lock_timeout=10.0)` | Open an existing repository; create one (or open the one there). `path`, `lock_timeout` are properties. |
+| `Repository(path, *, lock_timeout=10.0)`, `Repository.init(path, *, lock_timeout=10.0)` | Open an existing repository; create one (or open the one there). `path`, `lock_timeout` are properties. The timeout in seconds must satisfy `0 <= lock_timeout < 2**64`. |
 | `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history, with those of merged versions (returns the commit ID); load a version, verifying every object that is read (what the handle remembers comes from memory). |
 | `log(commit_id, *, limit=None)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) including merged commits. Without a limit, the whole history, oldest first. With a nonnegative limit, read and check only up to that many commits, newest first (nearest by number of links, parent before the version merged). |
 | `is_ancestor(ancestor, descendant)` | Whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
@@ -1107,7 +1108,7 @@ with tempfile.TemporaryDirectory() as tmp:
 | `update(name, edit)` | `edit(tip) -> Snapshot`, re-run when the ref moved meanwhile: serializable updates. |
 | `transaction(name, *, message="", timestamp=None, directed=None, multigraph=None, implied_nodes=False, resolve=None, check=None)` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result), with `resolve` and `check` as for `publish`. `directed` and `multigraph` choose the graph for a ref that does not exist yet. |
 | `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)`, `Repository.clone_from(remote, path, *, lock_timeout=10.0)` | Replication with another `Repository` or a `RemoteRepository`, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). Cloning into a repository that exists checks every ref before it moves the first ([details](semantics.md#repositories)). |
-| `serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. `read_token` allows reading only; `GET /healthz` tells without a token whether the server is ready. |
+| `serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. The host must not be empty. `read_token` allows reading only; `GET /healthz` tells without a token whether the server is ready. |
 | `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` | Delete the commits that no ref reaches, while others go on reading and writing. Returns a `GcReport`: `removed` (commit IDs), `freed_bytes`, `reachable`, `recent`, `temporary_files`, `dry_run` ([what stays](semantics.md#garbage-collection)). |
 | `compact_ref(name, *, keep_last=0)` | Shorten the history of a ref to a root and the last `keep_last` commits, which get new commit IDs; returns the new tip. |
 | `forget()` | Drop the versions the handle remembers (it continues their lineages when loading). |
@@ -1167,7 +1168,7 @@ built-in exception that matches, if there is one:
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
 | `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter`, or a PageRank index build that cannot certify its tolerance | `.iterations` (pushes for a PageRank index) |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit, a dense matrix that does not fit into memory, a transfer of more than 2²⁴ commits between repositories | |
-| `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | |
+| `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | `errno` when the OS supplies an error code |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |
 | `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |
 | `RefConflictError` | `ValueError` | a ref compare-and-swap whose expectation failed | `.name`, `.expected`, `.actual` |

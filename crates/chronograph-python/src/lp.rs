@@ -20,7 +20,7 @@ use pyo3::sync::{MutexExt, PyOnceLock};
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple};
 
 use crate::attrs::entries_of;
-use crate::cancel::{Compute, Objects, items};
+use crate::cancel::{Compute, Objects, sequence};
 use crate::{
     IntoPyResult, PySnapshot, arg, cannot_pickle, check_id, exc, py_bool, quoted, type_name,
 };
@@ -193,12 +193,7 @@ fn iterate<'py>(
     obj: &Bound<'py, PyAny>,
     what: &str,
 ) -> PyResult<impl Iterator<Item = PyResult<Bound<'py, PyAny>>> + use<'py>> {
-    if obj.is_instance_of::<PyString>() {
-        return Err(PyTypeError::new_err(format!(
-            "{what} must be an iterable, not a str"
-        )));
-    }
-    items(obj)
+    sequence(obj, &format!("{what} must be a sequence"))
 }
 
 fn read_relation(obj: &Bound<'_, PyAny>, row: usize) -> PyResult<Relation> {

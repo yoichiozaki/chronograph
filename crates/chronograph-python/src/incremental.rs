@@ -11,7 +11,7 @@ use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, check_id, exc, to_py_e
 
 /// Dynamic PageRank of one version (see ``pagerank_index``). Immutable; ``at(target)`` returns
 /// the index of another version of the lineage, updated incrementally.
-#[pyclass(name = "PageRankIndex", module = "chronograph", frozen)]
+#[pyclass(name = "PageRankIndex", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyPageRankIndex {
     inner: core::PageRankIndex,
 }
@@ -154,7 +154,7 @@ fn call(
 }
 
 /// One value per node of a local function, maintained along versions (see ``local_index``).
-#[pyclass(name = "LocalIndex", module = "chronograph", frozen)]
+#[pyclass(name = "LocalIndex", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyLocalIndex {
     inner: core::LocalIndex,
     function: Py<PyAny>,

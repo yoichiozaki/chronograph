@@ -600,6 +600,7 @@ fn io_error(path: &Path, e: io::Error) -> Error {
     Error::Io {
         path: path.display().to_string(),
         message: e.to_string(),
+        raw_os_error: e.raw_os_error(),
     }
 }
 
@@ -1224,10 +1225,12 @@ impl Repository {
             Ok(_) => Err(Error::Io {
                 path: marker.display().to_string(),
                 message: "unsupported repository format".into(),
+                raw_os_error: None,
             }),
             Err(e) => Err(Error::Io {
                 path: self.root.display().to_string(),
                 message: format!("not a chronograph repository ({e})"),
+                raw_os_error: e.raw_os_error(),
             }),
         }
     }
@@ -1743,6 +1746,7 @@ impl Repository {
                 return Err(Error::Io {
                     path: path.display().to_string(),
                     message: "the ref moves faster than it can be read".into(),
+                    raw_os_error: None,
                 });
             }
             looks += 1;
@@ -1828,6 +1832,7 @@ impl Repository {
             Some(Obstacle::Nested(path, message)) => Err(Error::Io {
                 path: path.display().to_string(),
                 message,
+                raw_os_error: None,
             }),
             Some(Obstacle::Lock(path)) => Err(Error::Locked(path.display().to_string())),
         }
@@ -1845,6 +1850,7 @@ impl Repository {
         Err(Error::Io {
             path: self.root.join("refs").display().to_string(),
             message: format!("the refs around {name:?} move faster than they can be read"),
+            raw_os_error: None,
         })
     }
 

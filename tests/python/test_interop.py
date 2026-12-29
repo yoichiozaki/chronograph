@@ -11,8 +11,10 @@ from __future__ import annotations
 import itertools
 import os
 import random
+import tempfile
 import unittest
 from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 from unittest import mock
@@ -43,6 +45,19 @@ class Folded(str):
 
     def __str__(self) -> str:
         return "overridden"
+
+
+class SnapshotFiles(unittest.TestCase):
+    def test_save_with_a_long_file_name(self) -> None:
+        snapshot = cg.from_edges([("a", "b")])
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / ("x" * 250)
+            try:
+                target.touch()
+            except OSError as exc:
+                self.skipTest(f"cannot create the target on this filesystem: {exc}")
+            cg.save(snapshot, target)
+            self.assertEqual(target.read_bytes(), snapshot.to_bytes())
 
 
 class EdgeLists(unittest.TestCase):
@@ -325,6 +340,21 @@ class EdgeLists(unittest.TestCase):
                 with self.subTest(edges=edges, multigraph=multigraph):
                     beginnings = (outcome(edges[:n], multigraph) for n in (1, 2, 3))
                     self.assertEqual(outcome(edges, multigraph), next(filter(None, beginnings), None))
+
+    def test_a_bad_item_precedes_a_failure_reading_the_next_item(self) -> None:
+        def failing(item: Any) -> Iterator[Any]:
+            yield item
+            raise RuntimeError("source failed")
+
+        wrong: list[Any] = ["", None]
+        for nodes in (wrong, failing("")):
+            with self.subTest(nodes=nodes), self.assertRaises(cg.InvalidNodeIdError):
+                cg.from_edges([], nodes=nodes)
+        for multigraph in (False, True):
+            with self.subTest(multigraph=multigraph), self.assertRaises(cg.InvalidWeightError):
+                cg.from_edges(failing(("a", "b", -1)), multigraph=multigraph)
+        with self.assertRaisesRegex(RuntimeError, "source failed"):
+            cg.from_edges(failing(("a", "b")))
 
     def test_a_default_weight_is_checked_before_the_input_is_read(self) -> None:
         wrong: list[tuple[Any, type[Exception]]] = [

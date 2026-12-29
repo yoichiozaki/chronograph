@@ -5,6 +5,7 @@ updates, transactions, replication, garbage collection, corruption detection and
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import http.server
 import io
@@ -1097,6 +1098,31 @@ class Replication(RepoTest):
 
 
 class RemoteReplication(RepoTest):
+    def test_return_from_repository_contexts(self) -> None:
+        repo = self.repo()
+
+        def add_node() -> str:
+            with repo.serve() as server, repo.transaction("main") as graph:
+                graph.add_node(server.url)
+                return server.url
+
+        url = add_node()
+        self.assertTrue(repo.checkout("main").has_node(url))
+
+    def test_empty_host(self) -> None:
+        with self.assertRaisesRegex(cg.InvalidValueError, "host"):
+            self.repo().serve("")
+
+    def test_command_line_reports_resolution_failure(self) -> None:
+        with (
+            mock.patch.dict(os.environ, clear=True),
+            mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror("unknown host")),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(command_line.main(["serve", "r", "--host", "no.such.host.invalid"]), 2)
+        self.assertIn("unknown host", err.getvalue())
+        self.assertNotIn("token", err.getvalue())
+
     def test_replication_over_http(self) -> None:
         origin = self.repo("origin")
         g = cg.Graph()
@@ -1997,6 +2023,7 @@ class Failures(RepoTest):
         with self.assertRaises(cg.RepositoryError) as caught:
             cg.Repository(self.root / "missing")
         self.assertIsInstance(caught.exception, OSError)
+        self.assertEqual(caught.exception.errno, errno.ENOENT)
         self.assertIn("missing", str(caught.exception))
         repo = self.repo(lock_timeout=0.05)
         self.assertEqual(repo.lock_timeout, 0.05)
@@ -2011,6 +2038,8 @@ class Failures(RepoTest):
         for bad in [-1.0, float("nan"), float("inf")]:
             with self.subTest(timeout=bad), self.assertRaises(cg.InvalidValueError):
                 cg.Repository(repo.path, lock_timeout=bad)
+        with self.assertRaisesRegex(cg.InvalidValueError, r"< 2\*\*64.*1e300"):
+            cg.Repository(repo.path, lock_timeout=1e300)
 
     def test_relative_paths_are_resolved_once(self) -> None:
         tips = {}

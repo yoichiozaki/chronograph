@@ -40,7 +40,7 @@ class StandingQuery:
     :meth:`at` returns a new standing query for a descendant version, and every version stays
     usable. Instances cannot be pickled."""
 
-    __slots__ = ("_native", "_result")
+    __slots__ = ("__weakref__", "_native", "_result")
 
     def __init__(self, native: _StandingQuery) -> None:
         if not isinstance(native, _StandingQuery):

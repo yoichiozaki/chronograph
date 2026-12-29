@@ -8,6 +8,7 @@ their arguments from the annotations, so that everything the package exports is 
 
 from __future__ import annotations
 
+import array
 import ast
 import collections
 import contextlib
@@ -23,6 +24,7 @@ import operator
 import tempfile
 import unittest
 import warnings
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.util import find_spec
@@ -362,6 +364,67 @@ class Arguments(unittest.TestCase):
             "LinearProgramBasis": algorithms.LinearProgramBasis("B", ""),
             "CancellationToken": cg.CancellationToken(),
         }
+
+    def test_sequences_are_not_keys_or_sets(self) -> None:
+        facts = cg.datalog(self.snapshot, "p(X, Y) :- edge(X, Y).")
+        lp = algorithms.linear_program
+        cases: dict[str, tuple[Callable[[Any], object], tuple[Any, ...]]] = {
+            "objective": (lambda x: lp(x), (0, 1)),
+            "constraints": (lambda x: lp([1], x), (((1,), "<=", 2),)),
+            "bounds": (lambda x: lp([1], bounds=x), ((0, 1),)),
+            "commodities": (lambda x: algorithms.multicommodity_flow(self.snapshot, x), (("a", "b"),)),
+            "fact": (lambda x: facts.contains("p", x), ("a", "b")),
+            "correspondence": (lambda x: ontology.evaluate([x], []), ("a", "b")),
+            "edge": (lambda x: cg.from_edges([x]), ("a", "b")),
+            "keep_commits": (lambda x: self.objects["Repository"].gc(keep_commits=x, dry_run=True), ()),
+        }
+        for name, (read, keys) in cases.items():
+            for value in (dict.fromkeys(keys, 1), set(keys), frozenset(keys), b"", ""):
+                with self.subTest(name, value=value), self.assertRaises(TypeError):
+                    read(value)
+        with self.assertRaises(TypeError):
+            lp([1, 0], [({3, 1}, "<=", 6)])
+        self.assertEqual(lp([1, 0], [({0: 3, 1: 1}, "<=", 6)], maximize=True).x, [2, 0])
+
+    def test_same_characters_cannot_replace_a_value(self) -> None:
+        class Name(str):
+            __eq__ = object.__eq__
+            __hash__ = object.__hash__
+
+        values = {Name("k"): 1, "k": 2}
+        self.assertEqual(len(values), 2)
+        with self.assertRaises(cg.InvalidValueError):
+            self.workspace.set_node_attr("a", "m", values)
+        with self.assertRaises(cg.InvalidValueError):
+            cg.query(self.snapshot, "RETURN $k", values)
+        with self.assertRaises(cg.InvalidValueError):
+            rdf.serialize(rdf.parse("", "turtle"), prefixes={Name("k"): "http://a/", "k": "http://b/"})
+
+    def test_array_attributes_are_lists_of_values(self) -> None:
+        numbers = array.array("i", [1, 257])
+        self.workspace.set_node_attr("a", "array", numbers)
+        numbers[0] = 3
+        self.assertEqual(self.workspace.node_attrs("a")["array"], [1, 257])
+
+    def test_weak_references(self) -> None:
+        repo = self.objects["Repository"]
+        with repo.serve() as server:
+            objects = dict(self.objects, RepositoryServer=server, Transaction=repo.transaction("main"))
+            for name in (
+                "Diff",
+                "PageRankIndex",
+                "LocalIndex",
+                "StandingQuery",
+                "sparql.StandingQuery",
+                "Validator",
+                "Shapes",
+                "Reasoner",
+                "RemoteRepository",
+                "RepositoryServer",
+                "Transaction",
+            ):
+                with self.subTest(name):
+                    self.assertIs(weakref.ref(objects[name])(), objects[name])
 
     def make(self, annotation: ast.expr) -> Any:
         """A value of the annotated type."""
@@ -1096,6 +1159,9 @@ class Arguments(unittest.TestCase):
         fixed |= {
             ("sparql.Triples.serialize", "prefixes"),
             ("sparql.query", "params"),
+            ("sparql.select", "params"),
+            ("sparql.ask", "params"),
+            ("sparql.construct", "params"),
             ("sparql.query_history", "params"),
             ("sparql.standing_query", "params"),
             ("sparql.update", "params"),

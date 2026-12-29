@@ -420,9 +420,12 @@ class RdfSyntaxError(InvalidValueError):
 class RepositoryError(ChronographError, OSError):
     """A :class:`~chronograph.Repository` operation failed in the file system, the path is not a
     repository, or a :class:`~chronograph.RemoteRepository` could not be used (unreachable,
-    a wrong token, an unexpected reply). ``str(error)`` names the path or URL and the cause."""
+    a wrong token, an unexpected reply). ``str(error)`` names the path or URL and the cause.
+    ``errno`` is set when the operating system supplied an error code."""
 
     def __str__(self) -> str:
+        if self.strerror is not None:
+            return str(self.strerror)
         return str(self.args[0]) if self.args else ""
 
 
