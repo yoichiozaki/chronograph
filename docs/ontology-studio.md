@@ -154,7 +154,7 @@ the parent: an incremental update, or a rebuild whose reason is recorded when th
 take longer than a new index. In the bundled scenario that happens once: the integration of the
 whole registry reaches so much of the data that the searches of the validator and of the alignment's
 query exceed their work budgets. The reasoner follows it, and all three follow the case reports and
-every later commit: the repair, curation, merges, resolutions, undo and SPARQL updates. The standing
+every later commit: the repair, curation, merges, resolutions, undo, RDF imports and SPARQL updates. The standing
 query's change feed (`standing_changes`) gives each commit's added and removed correspondences. It compares
 rows, so a correspondence whose edge has another confidence, matcher, provenance or number of statements
 than before is among both.
@@ -329,7 +329,8 @@ repair, the closure that an export writes.
 the original sources and the actions it has confirmed, including imports and watches. It runs
 the pipeline (load, align, integrate) and replays those actions in order. Earlier commits in a
 sequence of curator steps stand. A query answer on display is cleared. Restoring a long history
-can take time; nothing is sent to a server or saved across a reload.
+can take time. If the worker fails to start, use *Retry restoring history* without reloading:
+nothing is sent to a server or saved across a reload.
 
 ## Measurements
 

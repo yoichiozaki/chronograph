@@ -934,8 +934,8 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
   }
 
   /** Precision, recall and F1 of a version's alignment against the reference. */
-  evaluate(version) {
-    const found = this.alignmentOf(version).map(correspondence);
+  evaluate(version, held = this.alignmentOf(version)) {
+    const found = held.map(correspondence);
     return this.cg.call("ontology_evaluate", { found, reference: this.reference });
   }
 
@@ -1339,6 +1339,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
   }
 
   queryHistory(backend, version, query, params = {}) {
+    if (backend !== "cypher" && backend !== "sparql") throw new Error(`${backend} has no query history here`);
     const snapshot = this.record(version).snapshot;
     const rdf = backend === "sparql";
     const history = this.cg.call(rdf ? "sparql_query_history" : "query_history", { snapshot, query, params, ...(!rdf && { typed: true }) });
@@ -1349,6 +1350,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
    * the branch moves with index_at, recording the rows each commit adds and removes. It takes the
    * place of the query watched before. */
   startWatch(branch, text, params = {}, backend = "cypher") {
+    if (backend !== "cypher" && backend !== "sparql") throw new Error(`${backend} has no standing queries here`);
     const head = this.head(branch);
     const rdf = backend === "sparql";
     const kind = rdf ? "standing_sparql" : "standing_query";
@@ -1398,7 +1400,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
 
   importText(branch, data, format = "turtle") {
     const parent = this.head(branch);
-    const message = `Import ${FORMATS.find((f) => f.id === format).name}`;
+    const message = `Import ${FORMATS.find((f) => f.id === format)?.name ?? format}`;
     const summary = this.cg.call("rdf_append", { parent: parent.snapshot, data, format, message });
     return this.adopt(summary, parent, { branch, kind: "import" });
   }

@@ -147,7 +147,7 @@ await browserChecks(page, async (t) => {
   check("a query compares a large parameter exactly", JSON.stringify(await cells("#query")) === '[["true","true"]]', `${JSON.stringify(await cells("#query"))} ${await alert()}`);
   await click("watch");
   check("a watched query of one row has one row", (await status()).startsWith("Watching 1 row on main: "), await status());
-  check("so does a watched query", (await evaluate(`studioRequest("watched").then(r => JSON.stringify(r.rows))`)) === "[[true,true]]", await alert());
+  check("so does a watched query", (await evaluate(`studio.watched().then(r => JSON.stringify(r.rows))`)) === "[[true,true]]", await alert());
   await click("watch");
   await fill("query-params", "[9007199254740993]");
   await click("run-query");
@@ -462,7 +462,7 @@ await browserChecks(page, async (t) => {
   // Changing the language or the example lets go of the answer and its index; so does a failed export
   // of the graph that it was to write.
   await show("query");
-  const handles = () => evaluate(`studioRequest("handles").then(JSON.stringify)`);
+  const handles = () => evaluate(`studio.handles().then(JSON.stringify)`);
   await language("cypher");
   const idle = await handles();
   for (let i = 0; i < 2; i++) {
@@ -732,12 +732,18 @@ await browserChecks(page, async (t) => {
   await fill("query-text", ask);
   await click("watch");
   await update("INSERT DATA { <urn:watch> <urn:p> <urn:o> }");
-  const stateBeforeStop = () => evaluate(`JSON.stringify([studio.order, [...studio.branches], studio.head().digest])`);
+  const stateBeforeStop = () => evaluate(`JSON.stringify([studio.order.map(v => [v, studio.record(v).digest]), [...studio.branches]])`);
   const confirmed = await stateBeforeStop();
-  await fill("query-text", "SELECT (COUNT(*) AS ?n) { ?a ?b ?c . ?d ?e ?f . ?g ?h ?i }");
-  await evaluate(`document.getElementById("run-query").click()`);
-  await until(`!document.getElementById("stop").hidden && document.getElementById("stop").dataset.running === "ask"`, "the worker started the large join");
-  await evaluate(`document.getElementById("stop").click()`);
+  await t.emulate({ size: [360, 740], features: { "prefers-color-scheme": "dark" } });
+  check("stop is not offered while idle", await evaluate(`!document.getElementById("stop").checkVisibility()`));
+  const largeJoin = async () => {
+    await fill("query-text", "SELECT (COUNT(*) AS ?n) { ?a ?b ?c . ?d ?e ?f . ?g ?h ?i }");
+    await evaluate(`document.getElementById("run-query").click()`);
+    await until(`!document.getElementById("stop").hidden && document.getElementById("stop").dataset.running === "ask"`, "the worker started the large join");
+  };
+  await largeJoin();
+  check("stop is visible and ready for the keyboard in dark mode on a phone", await evaluate(`document.activeElement.id === "stop" && document.activeElement.checkVisibility() && document.activeElement.getBoundingClientRect().left >= 0`));
+  await t.key("Enter");
   await until(`document.getElementById("studio").getAttribute("aria-busy") === "false"`, "history replay");
   check("stop restores the branches, versions, content and watch, without a late answer", (await status()).startsWith("Stopped") && confirmed === await stateBeforeStop() && await evaluate(`studio.watch.version === studio.head().version && !studio.result`), await alert());
   await update("DELETE DATA { <urn:watch> <urn:p> <urn:o> }");
@@ -753,6 +759,9 @@ await browserChecks(page, async (t) => {
   check("a keyboard user can open the start of a span", await evaluate(`document.getElementById("version").value === studio.watch.feed[0].version`));
   await click("run-query");
   check("the answer there agrees with the span", await evaluate(`studio.result.rows[0][0] === true`));
+  await click("until-0");
+  await click("run-query");
+  check("the end opens the first version without it", await evaluate(`studio.result.rows[0][0] === false && studio.result.version === studio.watch.feed[1].version`));
   await click("watch");
   await fill("query-text", "SELECT ?s { ?s <urn:p>+ <urn:destination> }");
   await click("watch");
@@ -760,6 +769,12 @@ await browserChecks(page, async (t) => {
   const [rebuilt] = await cells("#query .wide");
   check("a path is evaluated afresh and the feed explains why", rebuilt?.[2] === "rebuild" && rebuilt[3].includes("urn:via") && rebuilt[6] !== "–", JSON.stringify(rebuilt));
   await click("watch");
+  await language("cypher");
+  await fill("query-text", "MATCH (n) WHERE id(n) = $id RETURN $value AS number");
+  await fill("query-params", '{"id":"urn:via","value":1.0}');
+  await click("query-history");
+  const [ongoing] = await cells("#query .wide");
+  check("Cypher spans keep the parameters and mark an open end", ongoing?.[0] === "1.0" && ongoing[1] === rebuilt[0] && ongoing[2] === `Still present at ${rebuilt[0]}`, JSON.stringify(ongoing));
   await show("export");
   for (const [format, data] of [
     ["jsonld", '{"@id":"urn:jsonld","urn:p":{"@id":"urn:o"}}'],
@@ -770,4 +785,18 @@ await browserChecks(page, async (t) => {
     await click("run-import");
     check(`${format} adds a triple`, await evaluate(`studio.holds(studio.head().version, ["urn:${format}", "urn:p", "urn:o"])`), await alert());
   }
+  const imported = await stateBeforeStop();
+  await show("query");
+  await language("sparql");
+  await largeJoin();
+  await evaluate(`{
+    const Worker = window.Worker;
+    window.Worker = class { constructor() { window.Worker = Worker; throw new Error("worker unavailable"); } };
+    document.getElementById("stop").click();
+  }`);
+  await until(`document.getElementById("alert").textContent.includes("worker unavailable")`, "failure to restart");
+  check("the journal is available for another attempt", await evaluate(`document.getElementById("stop").checkVisibility() && document.getElementById("stop").textContent.includes("Retry")`));
+  await evaluate(`document.getElementById("stop").click()`);
+  await until(`document.getElementById("studio").getAttribute("aria-busy") === "false"`, "retry");
+  check("a retry restores the imports too", (await alert()) === "" && imported === await stateBeforeStop() && await evaluate(`studio.holds(studio.head().version, ["urn:jsonld", "urn:p", "urn:o"])`), await alert());
 });

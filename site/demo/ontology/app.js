@@ -26,17 +26,25 @@ class Display extends Studio {
   caseStats() { return this.info.cases; }
   shapeStats() { return this.info.shapes; }
   backends() { return this.info.backends; }
-  evaluate(v) { return this.record(v).evaluation; }
-  reasoning(v) { return this.record(v).reasoning; }
-  validation(v) { return this.record(v).validation; }
-  mergeEffect(v) { return this.record(v).effect; }
-  alignmentOf(v) { return this.record(v).held; }
-  beside(v) { return this.record(v).beside; }
+  field(v, key) {
+    const value = this.record(v)[key];
+    if (value instanceof Error) throw value;
+    return value;
+  }
+  names(v) { return this.field(v, "names"); }
+  evaluate(v) { return this.field(v, "evaluation"); }
+  reasoning(v) { return this.field(v, "reasoning"); }
+  validation(v) { return this.field(v, "validation"); }
+  mergeEffect(v) { return this.field(v, "effect"); }
+  alignmentOf(v) { return this.field(v, "held"); }
+  beside(v) { return this.field(v, "beside"); }
+  handles() { return request("handles"); }
+  watched() { return request("watched"); }
   query(...args) { return request("query", ...args); }
   holds(...args) { return request("holds", ...args); }
   diff(...args) { return request("diff", ...args); }
   forget() {
-    if (this.result?.index !== undefined) request("forget").catch(report);
+    if (this.result) request("forget").catch(report);
     this.result = null;
   }
 }
@@ -62,6 +70,7 @@ function end(error) {
 
 async function start() {
   const current = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+  const display = new Display(null, bundle);
   worker = current;
   current.onerror = (e) => {
     if (current === worker) end(new Error(e.message));
@@ -79,17 +88,16 @@ async function start() {
     if (entry) journal.push(entry);
     if (changes) {
       if (changes.stopped?.error.details) changes.stopped.error = new ChronographError(changes.stopped.error.details);
-      Object.assign(studio, changes);
-      for (const rec of records) studio.install(rec);
+      Object.assign(display, changes);
+      for (const rec of records) display.install(rec);
     }
     if (error) task.reject(error.details ? new ChronographError(error.details) : new Error(error.message));
     else task.resolve(result);
   };
-  studio = new Display(null, bundle);
-  studio.info = await request("start", { bundle, journal });
-  studio.rules = studio.info.rules;
-  window.studio = studio;
-  window.studioRequest = request;
+  display.info = await request("start", { bundle, journal });
+  display.rules = display.info.rules;
+  studio = display;
+  window.studio = display;
 }
 
 const S = {
@@ -227,7 +235,6 @@ async function act(fn) {
   const main = $("studio");
   if (main.inert) return;
   const control = document.activeElement;
-  const current = worker;
   main.setAttribute("aria-busy", "true");
   const [known, ended] = [studio.order.length, studio.stopped?.at];
   const problems = [];
@@ -246,7 +253,6 @@ async function act(fn) {
     // An action of several commits can fail after the first one: what is committed stands.
     if (studio.order.length > known) setStatus(committed(studio.record(studio.order.at(-1))));
   }
-  if (current !== worker && worker) return;
   if (studio.stopped && studio.stopped.at !== ended) problems.push(watchEnded(studio.stopped));
   showProblems(problems);
   main.inert = false;
@@ -1165,6 +1171,7 @@ function watchFeed(w) {
     { class: "box" },
     h("h3", {}, w.error ? `The query watched on ${w.branch} until version ${w.version}` : `Watched query on ${w.branch}`),
     h("pre", {}, w.text),
+    w.index.maintained === false ? h("p", { class: "small" }, "This query is evaluated afresh at each commit.") : null,
     w.error
       ? h("p", { class: "small", id: "watch-ended" }, `It fails on the data of version ${w.at}: ${describeError(w.error)}`)
       : h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
@@ -1413,21 +1420,31 @@ function setupTabs() {
 }
 
 $("stop").onclick = async () => {
+  const stop = $("stop");
+  if (stop.hidden) return;
   end(cancelled);
-  $("stop").hidden = true;
-  delete $("stop").dataset.running;
+  $("studio").setAttribute("aria-busy", "true");
+  stop.disabled = true;
+  stop.textContent = "Restoring history…";
+  delete stop.dataset.running;
   setStatus("Stopped. Restoring the history…");
   try {
     await start();
     showProblems([]);
     render();
     setStatus("Stopped. The history has been restored.");
+    stop.hidden = true;
+    stop.textContent = "Stop computation";
     $("studio").inert = false;
     $(`tab-${S.view}`).focus();
   } catch (e) {
+    end(cancelled);
     report(e);
     setStatus("The history could not be restored.");
+    stop.textContent = "Retry restoring history";
   }
+  stop.disabled = false;
+  if (!stop.hidden) stop.focus();
   $("studio").setAttribute("aria-busy", "false");
 };
 

@@ -52,15 +52,27 @@ async function start({ bundle, journal }) {
   };
 }
 
+// A display failure must not hide a published commit or the other panels.
+function read(fn) {
+  try {
+    return fn();
+  } catch (e) {
+    return new Error(e.details ? `${e.name}: ${e.message}` : e.message);
+  }
+}
+
 // Send the figures of each immutable version once. The page can filter its tables,
 // switch tabs and look up names without waiting for the engine.
 function display(version) {
   const rec = studio.record(version);
-  const beside = studio.beside(version);
+  const beside = read(() => studio.beside(version));
+  const held = beside instanceof Error ? beside : read(() => studio.alignmentOf(version, beside));
   return {
-    ...rec, names: studio.names(version), beside, held: studio.alignmentOf(version, beside),
-    evaluation: studio.evaluate(version), validation: studio.validation(version), reasoning: studio.reasoning(version),
-    effect: rec.mergeOf ? studio.mergeEffect(version) : null,
+    ...rec, names: read(() => studio.names(version)), beside, held,
+    evaluation: held instanceof Error ? held : read(() => studio.evaluate(version, held)),
+    validation: read(() => studio.validation(version)),
+    reasoning: read(() => studio.reasoning(version)),
+    effect: rec.mergeOf ? read(() => studio.mergeEffect(version)) : null,
   };
 }
 
@@ -87,7 +99,7 @@ onmessage = async ({ data }) => {
   if (!studio || (method === "start" && error)) return postMessage(pack({ id, error }));
   const versions = studio.order.slice(first);
   const discarded = studio.discarded - before;
-  const record = !error && recorded.has(method);
+  const record = !error && recorded.has(method) && (method !== "merge" || result.record);
   const changes = {};
   if (method === "start" || method === "align") {
     const { candidates, candidateEvaluation, alignOptions } = studio;
