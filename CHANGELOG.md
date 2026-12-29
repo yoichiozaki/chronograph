@@ -1237,6 +1237,12 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Small versions of a long history**: indexes and searches on a small version take time and memory for its own nodes and edges, no
   longer for every name that the history has had. In a branch of ten nodes after an import of 100,000, `triangles` took
   749 microseconds and takes 1.8 (#856).
+- **Limits for shapes, and two more variables**: `max_solutions=` of `shacl.validator` and `shacl.history` bounds what each step of a
+  SPARQL constraint may give, also when the validator follows a version; the error names the shape. Constraints may use
+  `$currentShape` and `GRAPH $shapesGraph`, so all 23 tests of the W3C for SHACL-SPARQL pass (#852).
+- **JSON-LD whose context is somewhere else**: `shacl.Shapes` takes `contexts`, `expand_context` and `rdf_direction`, and `text`, `diff` and
+  `merge` on the command line take `--contexts URL=FILE` and `--expand-context FILE`. `merge --shapes` checks snapshot files that hold
+  RDF, too, and is an error for others; before, it ignored the option (#849).
 - **Since when does this follow, and which release broke that shape?** `timeline(versions)` of `Datalog`, `ontology.Reasoner` and
   `shacl.Validator` gives what came and went with each version. `cg.datalog_history`, `ontology.history` and `shacl.history` say from
   which version to which each fact, triple or result was there, as `query_history` does for queries (#850).
