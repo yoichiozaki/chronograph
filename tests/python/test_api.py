@@ -580,6 +580,8 @@ class Ownership(unittest.TestCase):
                 its["versions"] = [obj.snapshot]
             elif isinstance(obj, cg.Diff):
                 its["other"] = obj.inverse()
+            elif isinstance(obj, shacl.Validator):
+                its |= {"node": "http://ex/tom", "shape": "http://ex/S", "result": obj.results[0]}
             elif isinstance(obj, algorithms.LinearProgramResult):
                 its["program"] = self.programs[obj.status != "optimal"]
             elif isinstance(obj, algorithms.MulticommodityFlowResult):

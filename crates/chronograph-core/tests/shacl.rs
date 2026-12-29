@@ -5117,7 +5117,7 @@ fn imports_have_imports_and_blank_nodes_of_their_own() {
         for r in v.results().iter() {
             assert_eq!(
                 v.check(r.focus_node(), r.source_shape()).unwrap(),
-                [r.clone()]
+                std::slice::from_ref(r)
             );
         }
         // Three blank nodes, none of them called as another one.

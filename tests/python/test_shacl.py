@@ -441,7 +441,7 @@ class ShaclApiTests(unittest.TestCase):
             self.assertEqual(rdf.term(formed).value, "true")
 
     def test_imports_equal_one_document_with_all_of_them(self) -> None:
-        a = "<urn:a> owl:imports <urn:b> , <urn:c> . ex:A sh:targetClass ex:P ; sh:node ex:B , ex:C ; sh:property ex:D ."
+        a = "<urn:a> owl:imports <urn:b>, <urn:c> . ex:A sh:targetClass ex:P ; sh:node ex:B , ex:C ; sh:property ex:D ."
         b = "<urn:b> owl:imports <urn:d> . ex:B sh:property [ sh:path ex:b ; sh:minCount 1 ] ."
         c = "<> owl:imports <urn:d> , <urn:a> . ex:C sh:property [ sh:path ex:c ; sh:minCount 1 ] ."
         d = "ex:D sh:path ex:d ; sh:minCount 1 ."
@@ -1234,11 +1234,14 @@ class PyshaclOracleTests(unittest.TestCase):
         assert rdflib is not None and pyshacl is not None
         logging.getLogger("rdflib").setLevel(logging.CRITICAL)  # ill-typed literals on purpose
         sh = rdflib.Namespace(shacl.SH)
-        text = SHAPES + """
+        text = (
+            SHAPES
+            + """
             ex:Outer sh:targetSubjectsOf ex:friend , ex:knows ; sh:property ex:Mates ; sh:node ex:Friendly .
             ex:Mates sh:path ex:knows ; sh:node ex:Friendly .
             ex:Friendly sh:property ex:Friends , ex:Age , ex:Known .
         """
+        )
         shapes_graph = rdflib.Graph().parse(data=text, format="turtle")
         shapes = shacl.Shapes(text)
         rnd = random.Random(29)

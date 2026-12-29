@@ -68,13 +68,13 @@ assert "sh:conforms false" in report and "sh:focusNode ex:bob" in report
 ## Shapes graphs
 
 `shacl.Shapes(source, format=None, *, base=None, graph=None, contexts=None, expand_context=None,
-rdf_direction=None)` compiles a shapes graph: a document
+rdf_direction=None, imports=None)` compiles a shapes graph: a document
 (text, UTF-8 bytes or a path, read like [`rdf.parse`](rdf.md); Turtle unless `format` or a path's
 extension says otherwise) or a snapshot that holds RDF. The shapes graph is the default graph of
 either, or [what `graph` selects](#the-data-graph). `validator` also takes a snapshot whose
 default graph is the shapes graph directly. Compiled shapes are immutable and shared by every
 validator built from them, and they do not follow versions: compile again after a commit that
-changes the shapes. `owl:imports` is not followed.
+changes the shapes. What they [import](#shapes-graphs-that-import-others) has to be given with them.
 
 Shapes in JSON-LD get the contexts that they refer to as in [`rdf.parse`](rdf.md#json-ld-11), because nothing
 is fetched: `contexts` has the documents by their URLs, `expand_context` is an initial context, and
@@ -167,13 +167,50 @@ Points where the Recommendation leaves room, or where implementations differ:
   node shapes share for the same focus node.
 - **Nested shapes** (`sh:node`, `sh:not`, the logical components, qualified value shapes) count as
   conforming when validating the value against them gives no result of any severity; their own
-  results are not reported (no `sh:detail`), only the one of the component that used them.
+  results are none of the validation, only the one of the component that used them. `explain` and
+  reports with details [have them](#why-a-value-does-not-conform-to-a-nested-shape).
 - **A class that is a shape only because it has constraints**, without the type `sh:NodeShape` or
   `sh:PropertyShape`, does not target its instances: section 2.1.3.3 asks for the type. pySHACL
   validates them.
 - **Triple terms** (RDF 1.2) are values like any other, but no `sh:nodeKind` matches them.
 - A shape's `sh:message` values are copied as they are; only the results of queries have
   [messages with values in them](#constraints-that-are-sparql-queries).
+
+### Shapes graphs that import others
+
+A shapes graph can name others with `owl:imports`, which are then part of it (section 3.1 of the
+Recommendation). Nothing is fetched here either: `imports` has the graphs by their IRIs, each a document
+(Turtle text or bytes, or a path, whose extension says the format), a snapshot, whose default graph it
+is, or other `Shapes`. `missing_imports` lists what the shapes graph names and nobody gave:
+
+```python
+library = """
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+<> owl:imports <http://example.org/shapes/contact> .
+<http://example.org/Named> sh:property [ sh:path <http://example.org/name> ; sh:minCount 1 ] .
+"""
+staff = """
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix ex: <http://example.org/> .
+<http://example.org/shapes/staff> owl:imports <http://example.org/shapes/library> .
+ex:StaffShape sh:targetClass ex:Employee ; sh:node ex:Named .
+"""
+assert shacl.Shapes(staff).missing_imports == [EX + "shapes/library"]
+joined = shacl.Shapes(staff, imports={EX + "shapes/library": library})
+assert joined.missing_imports == [EX + "shapes/contact"]
+assert joined.shape_count == 3
+```
+
+- **Imports of imports** are followed, each IRI once, so graphs may import each other. `Shapes` that are
+  imported bring along what they were given themselves; `imports` comes first if both have an IRI.
+  An entry that nothing imports is not used.
+- **A missing import is no error**, because the rest can often be used without it. It means less validation than the author
+  wanted, so look at `missing_imports`. A shapes graph that is ill-formed without its imports is an error
+  that names them.
+- **The keys** are absolute IRIs, exactly as `owl:imports` has them. The key is the base of its document.
+- **Blank nodes** of an import are none of the data and none of another graph, even if the labels are the same.
 
 ## Constraints that are SPARQL queries
 
@@ -332,6 +369,10 @@ assert "recursive through <http://www.w3.org/ns/shacl#not> (http://example.org/L
 - **Results** are those of shapes without recursion. A property shape that leads back to itself through
   `sh:property` reports every node on its way, each of them once for a focus node.
 - A deactivated shape ends a cycle: every node conforms to it, whatever it refers to.
+- **An explanation** goes one step at a time, as [for other nested shapes](#why-a-value-does-not-conform-to-a-nested-shape):
+  `reached.explain` says for Bob that Carol does not conform, and for that result that Carol has no
+  address. If the data has a cycle, such steps can lead back to where they began. The details of a
+  report do not: a result that would explain itself is left out.
 
 ## The data graph
 
@@ -416,9 +457,87 @@ source constraint, and `results_for(node)` returns those of one focus node. `sh:
 the values of the shape that has it as focus nodes of their own, so a person whose address has no
 zip code gives a result for the address. `conforms` is true when there is no
 result of any severity. `report()` returns the report graph (`sh:ValidationReport` with
-`sh:conforms` and one `sh:ValidationResult` per result, paths written as SHACL paths) as the
-root snapshot of a new lineage, to serialize with `rdf.serialize`. A blank node of the shapes graph and
+`sh:conforms`, `sh:shapesGraphWellFormed` and one `sh:ValidationResult` per result, paths written as SHACL paths) as the
+root snapshot of a new lineage, to serialize with `rdf.serialize`. `sh:shapesGraphWellFormed` is always
+true, because an ill-formed shapes graph does not compile. A blank node of the shapes graph and
 one of the data are two nodes there as well, unless they share it.
+
+## How much was validated
+
+Data without a focus node conforms, and so does every version if a target has a misspelled name.
+`focus_node_counts` has the number of focus nodes of each shape in `Shapes.targeted_shapes`, zero
+included, and `severity_counts` the number of results of each severity that has some (a `Counter`, so the
+others are zero). `at` keeps both current with the results, without another walk over the data:
+
+```python
+staffed = rdf.parse("""
+@prefix ex: <http://example.org/> .
+ex:ann a ex:Person ; ex:manages ex:bob , ex:cy .
+ex:bob ex:email "bob@example.org" .
+""", "turtle")
+rules = shacl.Shapes("""
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ex: <http://example.org/> .
+ex:BossShape sh:targetClass ex:Person ; sh:property ex:Manages .
+ex:Manages sh:path ex:manages ; sh:node ex:Reachable .
+ex:Reachable sh:or ( [ sh:path ex:email ; sh:minCount 1 ] [ sh:path ex:phone ; sh:minCount 1 ] ) .
+ex:TeamShape sh:targetClass ex:Taem ; sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+""")
+boss = shacl.validator(staffed, rules)
+assert boss.focus_node_counts == {EX + "BossShape": 1, EX + "TeamShape": 0}      # ex:Taem?
+assert boss.severity_counts == {shacl.VIOLATION: 1}
+assert boss.severity_counts[shacl.WARNING] == 0
+```
+
+## One node
+
+`check(node, shape)` validates one node against one shape on the version at hand, for a form or an
+editor. The shape needs no target, and its targets do not matter. The answer is a tuple of the results
+that a validation with this `sh:targetNode` has, empty if the node conforms:
+
+```python
+assert boss.check(EX + "bob", EX + "Reachable") == ()
+(unreachable,) = boss.check(EX + "cy", EX + "Reachable")
+assert unreachable.constraint_component == shacl.SH + "OrConstraintComponent"
+```
+
+A name that is no shape of the shapes graph is an `InvalidValueError`; a deactivated shape gives no
+results. A node that the data does not have is checked like one without triples. Queries have the
+[limit](#costs-and-limits) of the validator, here and in `explain`. The first `check` or
+`explain` compiles the shapes that no target leads to; this is kept for the versions that follow.
+
+## Why a value does not conform to a nested shape
+
+A result of `sh:node`, `sh:and`, `sh:or`, `sh:xone` or a qualified shape names the value and the
+component. `explain(result)` gives the results of the shapes inside, which say what is missing. It
+computes them when it is called, and each can be explained in turn:
+
+```python
+(managed,) = boss.results
+assert (managed.focus_node, managed.value) == (EX + "ann", EX + "cy")
+assert boss.explain(managed) == (unreachable,)
+assert [r.path for r in boss.explain(unreachable)] == [EX + "email", EX + "phone"]
+
+detailed = rdf.serialize(boss.report(details=True), "turtle", prefixes={"sh": shacl.SH, "ex": EX})
+assert detailed.count("sh:detail") == 2
+```
+
+| Component | What `explain` gives |
+|---|---|
+| `sh:node`, `sh:and` | the results of the shapes to which the value does not conform |
+| `sh:or` | the results of all members |
+| `sh:xone` | the results of all members if the value conforms to none; nothing if it conforms to several |
+| `sh:qualifiedValueShape` with `sh:qualifiedMinCount` | the results of the value nodes that do not conform to the qualified shape |
+| `sh:not`, `sh:qualifiedMaxCount` | nothing: the fault is that a node conforms, and a node that conforms has no results |
+| all others | nothing |
+
+- **Results do not name the constraint**, only its shape and component. If a shape has several constraints of the
+  component, such as two `sh:node`, the answer has the results for all of them that fail, each once.
+- **The version** is the one of the validator. A result of another version is explained by what holds here, so
+  the answer can be empty.
+- **`report(details=True)`** has the explanation of every result as `sh:detail` (section 3.6.2.4), and those of
+  the details too. Equal details are one node. The details are no `sh:result` of the report. A report with details can be much larger.
+
 
 ## Validating what an ontology entails
 
@@ -755,9 +874,10 @@ by subject. A pattern without a bound subject can scan all of them.
   (`ex:limits ex:latest ?max`) or from a connected variable where you can. `work` counts neither this pass
   nor the one that writes the entailments of a [reasoner](#validating-what-an-ontology-entails) down for
   queries.
-- Shapes compiled from a snapshot remember which version it is, because blank nodes may be
-  [shared](#the-data-graph) with it. So they keep the history before it (what its commits changed, not
-  the content) as long as they live. After a cut with
+- Shapes keep what they were compiled from, because other shapes graphs may import them and `check` may
+  need shapes that no target leads to: the triples of a document, or the version of a snapshot (shared, not
+  copied), with which blank nodes may be [shared](#the-data-graph) too. So the content of this version and the
+  history before it stay as long as the shapes live. After a cut with
   [`without_history()`](semantics.md#endless-histories-without_history) compile them from the new root to
   let go of it; that is also the version whose blank nodes the later ones share. If a constraint names a
   blank node, an update past a merge reads the IDs of all nodes, unless the target contains the version
@@ -782,19 +902,23 @@ The [WebAssembly protocol](wasm.md) has these operations:
 
 | `op` | Fields | Result |
 |---|---|---|
-| `index` with `kind: "shacl"` | `snapshot` and `graph`, or `reasoner` (an index, whose entailments are validated); `shapes` (a snapshot) or `shapes_data` with `shapes_format` ("turtle"), `shapes_base`, `shapes_contexts`, `shapes_expand_context` and `shapes_rdf_direction`; `shapes_graph`, `policy` ("conservative") | `{index, kind, version, mode, policy, conforms, results, focus_nodes, graph, profile, stats}` (`results` is the number of results, `profile` that of the reasoner or `null`) |
+| `index` with `kind: "shacl"` | `snapshot` and `graph`, or `reasoner` (an index, whose entailments are validated); `shapes` (a snapshot) or `shapes_data` with `shapes_format` ("turtle"), `shapes_base`, `shapes_contexts`, `shapes_expand_context` and `shapes_rdf_direction`; `shapes_graph`, `shapes_imports`, `policy` ("conservative") | `{index, kind, version, mode, policy, conforms, results, severity_counts, focus_nodes, focus_node_counts, missing_imports, graph, profile, stats}` (`results` is the number of results, `severity_counts` and `focus_node_counts` are objects of numbers by severity and by shape, `profile` that of the reasoner or `null`) |
 | `index_at` | `index`, and `snapshot` or, for a validator of entailments, `reasoner` | the summary of the moved index |
 | `index_read` | `index`, `node` (optional) | `{conforms, results: [{focus_node, path, value, source_shape, constraint_component, severity, messages, source_constraint}]}`, sorted; the results of the focus node `node` only if given |
 | `shacl_changes` | `index`, `other`: two versions of one validation | `{version, added: [results], removed: [results]}` |
 | `shacl_timeline` | `index`, `snapshots` | an array of `shacl_changes` feeds |
 | `shacl_history` | `snapshot`, `since`, `graph`, `policy`, `max_solutions` and the shapes as for `index` | `{columns, spans, stats}` for the results |
-| `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner`; `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_contexts`, `shapes_expand_context`, `shapes_rdf_direction`, `shapes_graph` | `{conforms, results}`: a one-shot validation |
-| `shacl_report` | `index` | the report graph as a new snapshot (serialize it with `rdf_serialize`) |
+| `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner`; `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_contexts`, `shapes_expand_context`, `shapes_rdf_direction`, `shapes_graph`, `shapes_imports` | `{conforms, results}`: a one-shot validation |
+| `shacl_check` | `index`, `node`, `shape` | an array of the results of [one node](#one-node) for one shape |
+| `shacl_explain` | `index`, `result` (an object from `results`) | an array of the results that [explain](#why-a-value-does-not-conform-to-a-nested-shape) it |
+| `shacl_report` | `index`, `details` (false) | the report graph as a new snapshot (serialize it with `rdf_serialize`), with `sh:detail` if `details` |
 
 `index` with `kind: "shacl"`, `shacl_history` and `shacl_validate` take `max_solutions` (default `null`).
 `graph` selects the data graph and `shapes_graph` the shapes graph: the node ID of a named graph,
-`null` (the default) for the default graph, or an array of them for a union. Errors in
-`shapes_data` are `RdfSyntaxError`s with UTF-16 positions; an ill-formed shapes graph is an
+`null` (the default) for the default graph, or an array of them for a union. `shapes_imports` is an
+object with the [graphs that the shapes import](#shapes-graphs-that-import-others) by IRI, each a document in
+Turtle or the handle of a snapshot (parse other formats with `rdf_parse`). Errors in
+`shapes_data` and in these documents are `RdfSyntaxError`s with UTF-16 positions; an ill-formed shapes graph is an
 `InvalidValueError`.
 
 ## Rust
@@ -802,14 +926,20 @@ The [WebAssembly protocol](wasm.md) has these operations:
 ```rust
 use chronograph_core::rdf::{Format, Graphs};
 use chronograph_core::regex::Regex;
-use chronograph_core::shacl::{self, Shapes, Validator};
+use chronograph_core::shacl::{self, Shapes, ShapesGraph, Validator};
 use chronograph_core::UpdatePolicy;
 
 let shapes = Shapes::parse(turtle, Format::Turtle, None)?;          // or from_snapshot, from_snapshot_graphs
+let library = ShapesGraph::parse(more, Format::Turtle, Some("http://example.org/library"))?;
+let graph = ShapesGraph::parse(turtle, Format::Turtle, None)?.with_imports([("http://example.org/library".into(), library)])?;
+let joined = Shapes::compile(&graph)?;                               // missing_imports()
 let v = Validator::build_with(&snapshot, &shapes, UpdatePolicy::Dynamic, None)?;
 for r in v.results().iter() {
     println!("{} {:?} {}", r.focus_node(), r.path(), r.constraint_component());
+    let why = v.explain(r)?;                                         // the results of the shapes inside
 }
+let of_one = v.check("http://example.org/ann", "http://example.org/PersonShape")?;
+let counts = (v.focus_node_counts(), v.severity_counts());
 let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")])?;   // None: the default graph
 let of_graphs = Validator::build_on(&dataset, &graphs, &shapes, UpdatePolicy::Dynamic)?;
 let entailed = Validator::from_reasoner(&reasoner, &shapes, UpdatePolicy::Dynamic)?;   // an ontology::Reasoner
@@ -819,6 +949,7 @@ let feed = v.changes(&moved)?;                                       // Validati
 let feeds = v.timeline(std::slice::from_ref(&later))?;
 let past = shacl::history(&later, v.graphs(), &shapes, v.policy(), None, None)?;
 let report = moved.report().to_snapshot("report")?;                   // or to_dataset()
+let detailed = moved.report_with_details()?;                         // with sh:detail
 let once = shacl::validate(&snapshot, &shapes)?;                     // a ValidationReport
 let re = Regex::new(r"^\p{Lu}\w*$", "")?;                            // is_match, find, replace
 ```
