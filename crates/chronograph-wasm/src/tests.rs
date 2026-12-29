@@ -389,6 +389,12 @@ fn conflicts_are_settled_by_a_side_or_one_by_one() {
     let e = err(&mut s, &format!(r#"{{"op":"merge",{on},"resolve":{one}}}"#));
     assert_eq!(name(&e), "MergeConflictError");
     assert_eq!(e.at("conflicts"), &Json::Arr(vec![conflicts[1].clone()]));
+    let wrapped = format!(r#"{{"$map":{}}}"#, with(&conflicts[0], r#""take":"ours""#));
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"merge",{on},"resolve":[{wrapped}]}}"#),
+    );
+    assert_eq!(e.at("conflicts"), &Json::Arr(vec![conflicts[1].clone()]));
     let twice = with(&conflicts[0], r#""take":"ours""#);
     for resolve in [
         r#""mine""#.to_string(),

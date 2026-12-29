@@ -1153,7 +1153,7 @@ impl Session {
                 let name = a.str("algorithm")?;
                 let empty = Json::Obj(Vec::new());
                 let args = Args::new(a.opt("args").unwrap_or(&empty), "request.args")?;
-                let resolve = |h: u64| self.snapshots.get(&h).cloned();
+                let resolve = |key: &str| self.snapshot(&args, key);
                 let out = library::run(&s, name, &args, &resolve)?;
                 args.finish()?;
                 match out {
