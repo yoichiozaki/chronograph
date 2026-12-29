@@ -89,6 +89,7 @@ JOBS = {
     "versions": "Versions that are all kept, and what each has changed",
     "merges": "Merges of two branches",
     "shared": "Versions on disk",
+    "networkx": "Calls of a program for NetworkX",
     "rdf": "Reading, querying and writing RDF",
     "answers": "A query whose answer is wanted after every change",
     "patterns": "The same question to a property graph",
@@ -1921,6 +1922,61 @@ def measured(tasks: Tasks) -> Result:
     return answers, dict(measures)
 
 
+def networkx_calls(size: Size, backend: str | None = None, *, kept: bool = False, only: int | None = None) -> Result:
+    """What a program for NetworkX calls. With `kept`, the graph has been converted by an earlier call. `only` so many
+    of the calls have an implementation in the backend."""
+    import networkx as nx
+
+    nx.config.warnings_to_ignore.add("cache")
+    g = networkx_network(size)
+
+    def call(function: Any, **arguments: Any) -> Callable[[], Any]:
+        def run() -> Any:
+            if not kept:
+                g.__networkx_cache__.clear()
+            return function(g, backend=backend, **arguments)
+
+        return run
+
+    tasks: Tasks = {
+        "betweenness from 100 nodes, ms": (
+            call(nx.betweenness_centrality, k=min(100, size.nodes), seed=1),
+            lambda x: top(x.values()),
+        ),
+        "PageRank, ms": (call(nx.pagerank), lambda x: top(x.values())),
+        "all distances from a node, ms": (
+            call(nx.single_source_dijkstra_path_length, source=0),
+            lambda x: reached(x.values()),
+        ),
+    }
+    offered = dict(itertools.islice(tasks.items(), only))
+    if kept:
+        for run, _ in offered.values():
+            run()
+    answers, measures = measured(offered)
+    return answers, {what: measures.get(what) for what in tasks}
+
+
+@way("networkx", '**Chronograph**: `backend="chronograph"`, the first call', CHRONOGRAPH, "networkx")
+def _(size: Size) -> Result:
+    return networkx_calls(size, "chronograph")
+
+
+@way("networkx", "Chronograph: the same call again, for the same graph", CHRONOGRAPH, "networkx")
+def _(size: Size) -> Result:
+    return networkx_calls(size, "chronograph", kept=True)
+
+
+@way("networkx", 'nx-parallel: `backend="parallel"`, a process for each processor', "nx-parallel", "networkx")
+def _(size: Size) -> Result:
+    return networkx_calls(size, "parallel", only=1)
+
+
+@way("networkx", "NetworkX by itself", "networkx")
+def _(size: Size) -> Result:
+    return networkx_calls(size)
+
+
 def reached(values: Any) -> list[int]:
     """How many nodes have been reached, and the sum of their distances."""
     found = [int(d) for d in values if d < 1e300]
@@ -2252,6 +2308,7 @@ SUMMARY = (
     ("versions", "a version, KiB", "Memory for one more version"),
     ("versions", "a diff, ms", "What has changed between two versions"),
     ("shared", "a version, ms", "Another version in a repository on disk"),
+    ("networkx", "betweenness from 100 nodes, ms", "Code for NetworkX as it is: betweenness from 100 nodes"),
     ("answers", "the answer after it, ms", "The answer of a SPARQL query after a change"),
     ("patterns", "the answer after it, ms", "The answer of a Cypher query after a change"),
     ("reasoning", "the answer after it, ms", "All inferences (OWL 2 RL) after a change"),

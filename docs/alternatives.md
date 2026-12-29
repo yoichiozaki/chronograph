@@ -36,6 +36,7 @@ not change, there are [faster libraries](#one-graph-that-does-not-change).
 | [merge the work of several](#merges) | Git on text files, a three-way merge of your own, Dolt | false conflicts, links to nothing, wrong answers when branches are merged again | a merge that knows nodes, edges and attributes |
 | [share versions](#versions-that-several-programs-share) | files, a database server | whole graphs for each version, writers who overwrite each other | a directory: small versions, and changes are replayed |
 | [ask since when something is so](#since-when) | a temporal database, a table of changes | they keep the history of facts, not that of answers | the history of any query |
+| [speed up code for NetworkX](#code-written-for-networkx) | write it again for igraph or NetworKit, or a backend for some functions | numbers for nodes, other names and defaults, another one of two shortest paths | the code stays, and so do its results |
 | [read and query RDF](#rdf-and-sparql) | Oxigraph, rdflib | nothing, until there is a second version | the same, with versions |
 | [keep an answer up to date](#answers-that-stay-up-to-date) | ask again, or RDFox, Materialize, Feldera | the whole query each time, or another server | the index moves, and says which rows came and went |
 | [keep inferences up to date](#inferences-when-something-is-taken-back) | owlrl, reasonable; RDFox, GraphDB | what was inferred stays when its reason goes | only what depends on the change |
@@ -396,6 +397,68 @@ SPARQL queries [have it, too](sparql.md#what-a-query-has-returned-query_history)
 
 **Take the other tool** when a fact has two times, that at which it held and that at which it was recorded (XTDB), and for
 statistics over sliding windows (Raphtory).
+
+## Code written for NetworkX
+
+*The program works. It is only too slow, or somebody asks how things were last week.*
+
+**Elsewhere.** Write it again for igraph, rustworkx or NetworKit. Or leave it as it is, and let NetworkX hand its calls to
+[a backend](https://networkx.org/documentation/stable/backends.html): nx-parallel runs loops in several processes,
+nx-cugraph computes on cards of NVIDIA, nx-arangodb and nx-neptune in a database and in a service of AWS.
+
+**What is hard.**
+
+- In another library nodes are numbers, functions have other names, arguments and defaults, and of two shortest paths the
+  other one comes out. Then a test fails although nothing is wrong:
+
+```python
+import networkx as nx
+import rustworkx
+
+roads = nx.Graph([("home", "bridge"), ("home", "tunnel"), ("bridge", "work"), ("tunnel", "work")])
+assert nx.dijkstra_path(roads, "home", "work") == ["home", "bridge", "work"]
+
+again = rustworkx.PyGraph()
+number = {name: again.add_node(name) for name in roads}
+again.add_edges_from([(number[u], number[v], 1) for u, v in roads.edges])
+paths = rustworkx.dijkstra_shortest_paths(again, number["home"], number["work"])
+assert [again[i] for i in paths[number["work"]]] == ["home", "tunnel", "work"]
+```
+
+- nx-parallel has 39 functions, which do the same for many nodes or pairs. A single search stays as slow as it is.
+  nx-cugraph needs a card, and [was deprecated](https://docs.rapids.ai/api/cugraph/stable/nx_cugraph/supported-algorithms/)
+  in December 2026.
+- A graph of NetworkX has one state. Who asks for last week needs a copy from last week.
+
+**Here.** With `backend="chronograph"`, or with a variable in the environment for a program that nobody touches, [247
+functions](networkx.md) run natively. What they return is what NetworkX returns: the same nodes and types, the same one of
+two shortest paths, the same order. And every version is a graph for them, one from last week or from a branch:
+
+```python
+import networkx as nx
+
+import chronograph as cg
+
+roads = nx.Graph([("home", "bridge"), ("home", "tunnel"), ("bridge", "work"), ("tunnel", "work")])
+assert nx.dijkstra_path(roads, "home", "work", backend="chronograph") == ["home", "bridge", "work"]
+
+monday = cg.from_networkx(roads)
+work = monday.branch()
+work.remove_edge("home", "bridge")
+today = work.commit("the bridge is closed")
+assert nx.dijkstra_path(today, "home", "work") == ["home", "tunnel", "work"]
+assert nx.dijkstra_path(monday, "home", "work") == ["home", "bridge", "work"]
+```
+
+<!-- ALTERNATIVES networkx:START -->
+<!-- ALTERNATIVES networkx:END -->
+
+The first call converts the graph. That takes about as long as NetworkX needs to go through it once
+([more numbers](networkx.md#numbers)).
+
+**Stay with NetworkX** for small graphs; the backend leaves them to it by itself, if NetworkX may choose. A program that
+changes its graph before each call converts it each time. The [library](library.md) and its [indexes](#what-if-scenarios) do
+without that. And NetworkX has several hundred functions more than any backend.
 
 ## RDF and SPARQL
 
@@ -850,7 +913,7 @@ As we found them on 2026-12-29, in their documentation and source code. Those th
 
 | For | Tools |
 |---|---|
-| Graph algorithms | NetworkX 3.7 (BSD), igraph 1.0.0 (GPL), rustworkx 0.18.1 (Apache-2.0), NetworKit 11.3 (MIT), graph-tool 4.7 (LGPL), SciPy 1.18.1 (BSD), cuGraph 26.12 (Apache-2.0) |
+| Graph algorithms | NetworkX 3.7 (BSD) and nx-parallel 0.4 (BSD), igraph 1.0.0 (GPL), rustworkx 0.18.1 (Apache-2.0), NetworKit 11.3 (MIT), graph-tool 4.7 (LGPL), SciPy 1.18.1 (BSD), cuGraph 26.12 (Apache-2.0) |
 | Following changes | Differential Dataflow 0.26 (MIT), Feldera (MIT and commercial), Materialize (BSL), RisingWave (Apache-2.0), Drasi 0.9 (Apache-2.0), Quine (MIT with Commons Clause) |
 | Versions | Git, DVC 3.68 (Apache-2.0), lakeFS 1.89 (BSL), Dolt 2.9.1 (Apache-2.0), DoltLite 0.51.20 (Apache-2.0, beta), TerminusDB 12.0.9 (Apache-2.0), Fluree 5.0.3 (BSL), Datomic 1.0 (binaries under Apache-2.0), XTDB 2.2 (MPL), Raphtory 0.19.8 (GPL), pyrsistent (MIT) |
 | Graph databases | Neo4j 2026.11 (GPL and commercial), Memgraph 3.14 (BSL and commercial), Ladybug 0.24 (MIT, the successor of Kùzu, which was archived in 2025), FalkorDB 6.4 (SSPL or AGPL), ArangoDB 4.0 (BSL), Grafeo 0.6 (Apache-2.0) |
@@ -875,7 +938,7 @@ Measured on 2026-12-29 at commit `8d8d6537`: Linux x86_64, AMD EPYC 7763 64-Core
   is there to be checked, and improved.
 - A job runs in a process of its own, alone on the machine. Building the graph is not part of the time. All answers are compared, and
   a difference stops the run.
-- Only NetworKit uses several threads.
+- NetworKit uses several threads, nx-parallel several processes, and Chronograph several threads for the betweenness.
 - The machine is one of GitHub's, which are shared with others. Compare the columns, not the digits.
 - [CI](verification.md) runs a small size of everything with every change, so the answers still agree.
 
