@@ -828,7 +828,10 @@ impl Interp {
                     attrs.insert((*k).into(), Value::Int(v));
                 }
                 _ if merge => return Err(Fail("MERGE with null".into())),
-                _ => {}
+                // The last value of a property counts, and null is none.
+                _ => {
+                    attrs.remove(*k);
+                }
             }
         }
         let id = self.fresh_id();
@@ -990,9 +993,10 @@ impl Interp {
                     let key = self.m.key(&u, &v);
                     let mut attrs = Props::new();
                     for (k, x) in props {
-                        if let Mv::Int(v) = self.eval(x, &row) {
-                            attrs.insert((*k).into(), Value::Int(v));
-                        }
+                        match self.eval(x, &row) {
+                            Mv::Int(v) => attrs.insert((*k).into(), Value::Int(v)),
+                            _ => attrs.remove(*k),
+                        };
                     }
                     let w = match weight.as_ref().map(|w| self.eval(w, &row)) {
                         Some(Mv::Int(w)) if w < 0 => {
