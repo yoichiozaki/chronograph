@@ -424,22 +424,32 @@ fn node_connectivity_with_pair(g: &Frozen) -> (usize, Option<(usize, usize)>) {
             *pair = Some((a, b));
         }
     };
+    let v = (0..n).min_by_key(|&v| (deg(v), v)).unwrap_or(0);
+    let mut pair = None;
     if g.directed {
-        // Exact: the minimum over ordered non-adjacent pairs (n - 1 if complete).
+        // The minimum over the ordered pairs without an edge (n - 1 if there are none), of which these are enough: what a
+        // minimum cut leaves falls into A and B without an edge from A to B. The node v is in A, or in B, or in the cut.
+        // Then an edge comes to it from A and one leads to B, or the cut could do without it.
         let mut k = n - 1;
-        let mut pair = None;
-        for a in 0..n {
-            for b in 0..n {
-                if a != b && !g.has_edge(a, b) {
+        for w in (0..n).filter(|&w| w != v) {
+            for (a, b) in [(v, w), (w, v)] {
+                if !g.has_edge(a, b) {
                     consider(a, b, &mut k, &mut pair);
                 }
             }
         }
+        for (a, b) in g
+            .inc(v)
+            .iter()
+            .flat_map(|a| g.out(v).iter().map(move |b| (*a as usize, *b as usize)))
+        {
+            if a != b && a != v && b != v && !g.has_edge(a, b) {
+                consider(a, b, &mut k, &mut pair);
+            }
+        }
         return (k, pair);
     }
-    let v = (0..n).min_by_key(|&v| (deg(v), v)).unwrap_or(0);
     let mut k = deg(v);
-    let mut pair = None;
     let nv = all_nbrs(g, v);
     let mut is_nbr = vec![false; n];
     for &u in &nv {

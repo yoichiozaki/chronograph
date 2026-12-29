@@ -266,7 +266,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `biconnected_components`, `biconnected_component_edges`, `is_biconnected`, `articulation_points`, `bridges` | Iterative Hopcroft–Tarjan | `O(n + m)` |
 | `isolates`, `is_isolate`, `number_of_isolates` | Degree scan | `O(n)` |
 | `edge_connectivity`, `minimum_edge_cut` | Unit-capacity flows from one node to every other (`n - 1`; `n` around a cycle of all nodes if directed), or one flow between `s` and `t` | `O(n · maxflow)` |
-| `node_connectivity`, `minimum_node_cut` | Flows on the split network: Esfahanian–Hakimi on undirected graphs (`n - 1 - δ + δ(δ - 1)/2` pairs for the minimum degree `δ`), every ordered non-adjacent pair on directed ones, or one flow between `s` and `t` | `O((n + δ^2) · maxflow)` undirected, `O(n^2 · maxflow)` directed |
+| `node_connectivity`, `minimum_node_cut` | Flows on the split network: Esfahanian–Hakimi (`n - 1 - δ + δ(δ - 1)/2` pairs for the minimum degree `δ`, at most `2n + δ^2/4` on directed graphs, where `δ` counts both directions), or one flow between `s` and `t` | `O((n + δ^2) · maxflow)` |
 
 ## Centrality
 

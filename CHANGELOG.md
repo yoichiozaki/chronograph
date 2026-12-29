@@ -459,6 +459,9 @@ Versioned knowledge graphs, live queries and exact optimization
   ([measurements](docs/performance.md#tables-and-rdflib-graphs-05)).
 - An update of a `MaxFlow` index shares every block of the cut's source side in which nothing changes
   with the previous version; it copied the whole side whenever the flow changed.
+- `node_connectivity` and `minimum_node_cut` take at most `2n + δ²/4` flows for a directed graph, where `δ` is the
+  least sum of a node's degrees; it was one for every pair of nodes without an edge. Of several smallest cuts,
+  `minimum_node_cut` can return another one than before.
 - Rust: `StandingQuery::changes` returns the new `Error::IndexMismatch` for another query, formerly
   `Error::InvalidArgument`.
 - **A repository keeps both sides of a merge** ([semantics](docs/semantics.md#repositories);
