@@ -453,6 +453,55 @@ class Queries(unittest.TestCase):
         ]
         self.assertEqual([row[0] for row in csv.reader(io.StringIO(rows.to_csv(), newline=""))], ["t", *fields])
 
+    def test_results_are_read_back(self) -> None:
+        rows = sparql.Solutions(
+            ("a", "b"),
+            (("http://ex/a", '"x"@en--rtl'), (None, "_:b"), ('<<( _:b <http://ex/p> "1"^^<http://ex/t> )>>', '"\u00e9"')),
+        )
+        for format, text in (("json", rows.to_json()), ("xml", rows.to_xml()), ("TSV", rows.to_tsv())):
+            with self.subTest(format=format):
+                self.assertEqual(sparql.read_results(text, format), rows)
+                self.assertEqual(sparql.read_results(bytearray(text.encode()), format), rows)
+        utf16 = rows.to_xml().replace("UTF-8", "UTF-16").encode("utf-16")
+        self.assertEqual(sparql.read_results(utf16, "application/sparql-results+xml"), rows)
+        for answer in (True, False):
+            self.assertIs(sparql.read_results(sparql.to_json(answer), "json"), answer)
+            self.assertIs(sparql.read_results(sparql.to_xml(answer), "xml"), answer)
+
+    def test_results_that_cannot_be_read(self) -> None:
+        with self.assertRaises(cg.RdfSyntaxError) as caught:
+            sparql.read_results("?x\n1\n\u00e9\n", "tsv")
+        error = caught.exception
+        self.assertEqual((error.line, error.column), (3, 1))
+        with self.assertRaises(cg.RdfSyntaxError):
+            sparql.read_results(b"?x\n\xff\n", "tsv")
+        with self.assertRaisesRegex(cg.InvalidValueError, "no types"):
+            sparql.read_results("x\r\n1\r\n", "csv")
+        with self.assertRaisesRegex(cg.InvalidValueError, "unknown results format"):
+            sparql.read_results("", "yaml")
+        wrong: Any = 1
+        with self.assertRaises(TypeError):
+            sparql.read_results(wrong, "json")
+        with self.assertRaises(TypeError):
+            sparql.read_results("{}", wrong)
+
+    @unittest.skipIf(rdflib is None, "rdflib is not installed")
+    def test_the_formats_of_rdflib_are_read(self) -> None:
+        s = rdf.parse(
+            """@prefix : <http://ex/> . :a :p "x"@en, "a & <b>\\n\\t\\"", 1.5, true, :b ; :q "2026-01-01"^^:day .""", "turtle"
+        )
+        text = "SELECT ?p ?o ?none { <http://ex/a> ?p ?o } ORDER BY ?p ?o"
+        graph = rdflib.Graph().parse(data=rdf.serialize(s, "ntriples"), format="nt")
+        want = collections.Counter(_solutions(sparql.query(s, text)).rows)
+        self.assertEqual(sum(want.values()), 6)
+        for format in ("json", "xml"):
+            with self.subTest(format=format):
+                written = graph.query(text).serialize(format=format)
+                got = sparql.read_results(written, format)
+                self.assertEqual(collections.Counter(_solutions(got).rows), want)
+                answer = graph.query("ASK { ?s ?p 1.5 }").serialize(format=format)
+                self.assertIs(sparql.read_results(answer, format), True)
+
     @unittest.skipIf(rdflib is None, "rdflib is not installed")
     def test_rdflib_reads_the_formats(self) -> None:
         s = _snapshot()

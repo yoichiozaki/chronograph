@@ -175,26 +175,27 @@ fn csv_term(t: &Term) -> String {
 
 /// Whether Turtle reads the bare lexical form as this literal.
 fn is_turtle_number(l: &Literal) -> bool {
+    turtle_number(l.lexical()) == Some(l.datatype())
+}
+
+/// The datatype of a number that Turtle writes bare, if this is one.
+pub(super) fn turtle_number(lexical: &str) -> Option<&'static str> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let lexical = l.lexical();
     let unsigned = lexical.strip_prefix(['+', '-']).unwrap_or(lexical);
-    match l.datatype() {
-        xsd::INTEGER => digits(unsigned),
-        xsd::DECIMAL => unsigned
-            .split_once('.')
-            .is_some_and(|(whole, part)| (whole.is_empty() || digits(whole)) && digits(part)),
-        xsd::DOUBLE => unsigned
-            .split_once(['e', 'E'])
-            .is_some_and(|(mantissa, exponent)| {
-                digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent))
-                    && match mantissa.split_once('.') {
-                        None => digits(mantissa),
-                        Some(("", part)) => digits(part),
-                        Some((whole, part)) => digits(whole) && (part.is_empty() || digits(part)),
-                    }
-            }),
-        _ => false,
+    if digits(unsigned) {
+        return Some(xsd::INTEGER);
     }
+    if let Some((mantissa, exponent)) = unsigned.split_once(['e', 'E']) {
+        let double = digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent))
+            && match mantissa.split_once('.') {
+                None => digits(mantissa),
+                Some(("", part)) => digits(part),
+                Some((whole, part)) => digits(whole) && (part.is_empty() || digits(part)),
+            };
+        return double.then_some(xsd::DOUBLE);
+    }
+    let (whole, part) = unsigned.split_once('.')?;
+    ((whole.is_empty() || digits(whole)) && digits(part)).then_some(xsd::DECIMAL)
 }
 
 fn has_direction(t: &Term) -> bool {

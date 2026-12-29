@@ -993,6 +993,7 @@ assert watch.at(typed).result == sparql.query(typed, watch.text) is True
 | `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column (`NotFoundError` for another name); the only value (`InvalidValueError` unless there is one row and one variable); one dict per row. |
 | `Solutions.to_json()`, `.to_xml()`, `.to_csv()`, `.to_tsv()` | The document in one of the [results formats](sparql.md#results-formats). `InvalidValueError` from `to_xml` for control characters, which XML 1.0 cannot write. |
 | `Triples.triples`, `.to_snapshot(message="")`, `.serialize(format="turtle", *, prefixes=None)` | `rdf.Triple`s of node IDs; the root snapshot of a new lineage holding them; an RDF document. |
+| `sparql.read_results(data, format)` | The `Solutions` or `bool` of a document in the JSON, XML or TSV [results format](sparql.md#reading-results), text or bytes, for example the answer of an endpoint. `RdfSyntaxError` for malformed data, `InvalidValueError` for CSV, which has no types. |
 | `sparql.to_json(result)`, `sparql.to_xml(result)` | A `SELECT` or `ASK` result in the SPARQL 1.1 Query Results JSON Format or the SPARQL Query Results XML Format. |
 
 ## Repositories: durable, shared histories

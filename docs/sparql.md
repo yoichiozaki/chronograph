@@ -142,6 +142,27 @@ itself (`InvalidValueError` for a name that no variable can have, a row of anoth
 no node ID). CSV writes values as they are, as the Recommendation asks. A spreadsheet runs a cell that starts
 with `=`, `+`, `-` or `@` as a formula: do not open results from data you do not trust in one.
 
+#### Reading results
+
+`sparql.read_results(data, format)` reads what another program has written, for example the answer of an
+endpoint, and gives what `sparql.query` gives: `Solutions`, or a `bool` for the answer of an `ASK`.
+
+```python
+assert sparql.read_results(said.to_tsv(), "tsv") == said
+answer = b'{"head": {}, "boolean": true}'
+assert sparql.read_results(answer, "application/sparql-results+json") is True
+```
+
+- The format is `"json"`, `"xml"` or `"tsv"`, or its media type. CSV cannot be read (`InvalidValueError`):
+  its values have no types, so nothing tells an IRI from a string. TSV has no form for the answer of an `ASK`.
+- The data is text, or bytes in UTF-8 (XML also in UTF-16 with a byte order mark).
+- Terms are checked as in an [RDF document](rdf.md): IRIs are absolute, language tags are well-formed and become
+  lower case, triple terms nest up to 64 levels. In JSON, members that the format does not define are ignored.
+- Blank nodes keep their labels. A label that no RDF syntax can write, such as `nodeID://b1`, becomes one
+  that the document does not use.
+- Malformed data is an `RdfSyntaxError` with `line`, `column` and `offset`. A table that is mostly unbound
+  variables, which the formats leave out, and much larger than its document is a `LimitExceededError`.
+
 ### Datasets
 
 The default graph is the snapshot's triples without a graph name; the named graphs are the graph
@@ -601,7 +622,7 @@ triples. The size of the workspace does not matter, except for two indexes:
 | Functions: term tests and accessors, `sameTerm`, `IN`, comparisons, arithmetic, string functions, `ENCODE_FOR_URI`, `langMatches`, numeric, date and hash functions, `IRI`, `BNODE`, `STRDT`, `STRLANG`, `UUID`, `STRUUID`, `RAND`, `NOW`, `IF`, `COALESCE`, `BOUND`, XSD casts | supported |
 | `REGEX`, `REPLACE` | supported: XPath's `fn:matches` and `fn:replace` (see [regular expressions](#regular-expressions)) |
 | SPARQL 1.2: triple terms, reified triples and annotations in patterns, templates and expressions; `TRIPLE`, `SUBJECT`, `PREDICATE`, `OBJECT`, `isTRIPLE`, `LANGDIR`, `STRLANGDIR`, `hasLANG`, `hasLANGDIR` | supported, after the [working draft of 22 December 2026](#sparql-12-and-sparql-11) |
-| Results: typed rows, the JSON, XML, CSV and TSV results formats, triples and snapshots | supported |
+| Results: typed rows, the JSON, XML, CSV and TSV results formats (CSV is only written), triples and snapshots | supported |
 | Update: every operation but `LOAD` | supported (see above) |
 | `SERVICE` (federation), `LOAD`, entailment regimes, the protocol | not supported |
 
@@ -635,7 +656,8 @@ let stats = sparql::update(&mut g, "DELETE WHERE { ?s <http://ex/obsolete> ?o }"
 ```
 
 `QueryResult` is `Solutions`, `Boolean` or `Graph` (triples), with `to_json`, `to_xml`, `to_csv`,
-`to_tsv`, `to_dataset` and `to_snapshot`; `Solutions::new` makes solutions of rows of terms. See the
+`to_tsv`, `to_dataset` and `to_snapshot`; `Solutions::new` makes solutions of rows of terms, and
+`sparql::read_results` reads a document with a `ResultsFormat`. See the
 [Rust API](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/sparql/index.html).
 `QueryResult::triples()` returns a slice of `sparql::Assertion` for a graph. An assertion can
 have an object nested 64 levels deep. `Term::try_from(assertion)` adds a level and returns

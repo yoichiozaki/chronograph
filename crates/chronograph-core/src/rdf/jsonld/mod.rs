@@ -21,7 +21,7 @@
 mod context;
 mod expand;
 mod from_rdf;
-mod json;
+pub(crate) mod json;
 mod to_rdf;
 
 use std::cell::Cell;

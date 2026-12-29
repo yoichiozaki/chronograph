@@ -24,7 +24,7 @@ import datetime
 import decimal
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import NoReturn, SupportsIndex, TypeAlias
+from typing import TYPE_CHECKING, Any, NoReturn, SupportsIndex, TypeAlias
 
 from chronograph import rdf
 from chronograph._errors import InvalidValueError
@@ -35,6 +35,7 @@ from chronograph._native import (
     _sparql_boolean,
     _sparql_query,
     _sparql_query_history,
+    _sparql_read_results,
     _sparql_solutions,
     _sparql_update,
     _standing_sparql,
@@ -44,6 +45,9 @@ from chronograph._native import (
 from chronograph._query import _index
 from chronograph._standing import QueryHistory, _history
 from chronograph._types import Mode, Policy, StandingSparqlStats
+
+if TYPE_CHECKING:
+    from typing_extensions import Buffer
 
 __all__ = [
     "Param",
@@ -55,6 +59,7 @@ __all__ = [
     "UpdateResult",
     "query",
     "query_history",
+    "read_results",
     "standing_query",
     "to_json",
     "to_xml",
@@ -224,11 +229,13 @@ def query(
     if isinstance(now, datetime.datetime):
         now = now.isoformat()
     kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions)
-    if kind == "select":
-        return Solutions(tuple(a), tuple(b))
-    if kind == "ask":
-        return bool(a)
-    return Triples(tuple(rdf.Triple(*t) for t in _watched(a)))
+    if kind == "graph":
+        return Triples(tuple(rdf.Triple(*t) for t in _watched(a)))
+    return _result(kind, a, b)
+
+
+def _result(kind: str, a: Any, b: Any) -> Solutions | bool:
+    return bool(a) if kind == "ask" else Solutions(tuple(a), tuple(b))
 
 
 @dataclass(frozen=True)
@@ -433,6 +440,24 @@ def to_xml(result: Solutions | bool) -> str:
     if isinstance(result, Solutions):
         return result.to_xml()
     raise _no_result_set(result)
+
+
+def read_results(data: str | Buffer, format: str) -> Solutions | bool:
+    """Reads the result of a ``SELECT`` or ``ASK`` query that another program has written, for example
+    the answer of a SPARQL endpoint, into what :func:`query` returns.
+
+    ``data`` is text, or bytes in UTF-8 (XML also in UTF-16 with a byte order mark). ``format`` is
+    ``"json"``, ``"xml"`` or ``"tsv"``, or the media type of one of them, such as
+    ``"application/sparql-results+json"``. CSV cannot be read
+    (:class:`~chronograph.InvalidValueError`): it has no types, so an IRI and a string look the same.
+    TSV has no form for the answer of an ``ASK``.
+
+    Blank nodes keep their labels, except for a label that no RDF syntax can write
+    (``nodeID://b1``), which becomes one that the document does not use.
+    :class:`~chronograph.RdfSyntaxError` with ``line``, ``column`` and ``offset`` for malformed data,
+    also for triple terms nested more than 64 levels deep. :class:`~chronograph.LimitExceededError`
+    for a table that is mostly unbound variables and much larger than its document."""
+    return _result(*_sparql_read_results(data, _text("format", format)))
 
 
 def _no_result_set(result: object) -> Exception:

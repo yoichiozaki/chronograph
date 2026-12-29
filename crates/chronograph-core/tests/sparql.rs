@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term, Triple};
-use chronograph_core::sparql::{self, Query, QueryOptions, QueryResult, Update, UpdateOptions};
+use chronograph_core::sparql::{
+    self, Query, QueryOptions, QueryResult, ResultsFormat, Update, UpdateOptions,
+};
 use chronograph_core::{Error, Graph, Nodes, Snapshot, Value, diff, merge_with};
 use common::{ONE_IN, small_stack};
 
@@ -6754,4 +6756,267 @@ fn quads_round_trip_through_construct() {
     assert_eq!(rebuilt.content_digest(), s.content_digest());
     let quads: Vec<Quad> = r.to_dataset().unwrap().into_quads();
     assert_eq!(quads.len(), rdf::to_dataset(&s).unwrap().len());
+}
+
+/// Every kind of term, with text that each format has to escape.
+fn terms_to_write() -> Vec<Option<Term>> {
+    let mut terms = vec![None];
+    for id in [
+        "http://ex/a?b=1&c='2'",
+        "_:x",
+        "\"\"",
+        "\" <a>&amp; \\\"q\\\"\\t|\\n\\r\\\\ ]]> \u{1F600} \"",
+        "\"\"@en-gb",
+        "\"\u{5d0}\"@he--rtl",
+        "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "\"-1.50\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+        "\"+.5E-3\"^^<http://www.w3.org/2001/XMLSchema#double>",
+        "\"1.\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+        "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+        "\"x\"^^<http://ex/type>",
+    ] {
+        terms.push(Some(Term::from_node_id(id).unwrap()));
+    }
+    let mut nested = Term::blank("deep").unwrap();
+    let p = Term::iri("http://ex/p")
+        .unwrap()
+        .as_iri()
+        .unwrap()
+        .to_string();
+    for level in 0..rdf::MAX_NESTING {
+        let Term::Iri(p) = Term::iri(&p).unwrap() else {
+            unreachable!()
+        };
+        let subject = Term::iri(&format!("http://ex/{level}")).unwrap();
+        nested = Term::from(Triple::new(subject, p, nested).unwrap());
+        if level == 0 || level + 1 == rdf::MAX_NESTING {
+            terms.push(Some(nested.clone()));
+        }
+    }
+    terms
+}
+
+fn read(text: &str, format: ResultsFormat) -> chronograph_core::Result<QueryResult> {
+    sparql::read_results(text, format)
+}
+
+#[test]
+fn written_results_are_read_back() {
+    let terms = terms_to_write();
+    let mut rng = common::Rng::new(842);
+    for case in 0..200 {
+        let width = case % 4;
+        let variables: Vec<String> = (0..width).map(|i| format!("v{i}")).collect();
+        let rows = (0..case % 7)
+            .map(|_| {
+                let term = |_| rng.pick(&terms).clone();
+                (0..width).map(term).collect()
+            })
+            .collect();
+        let result = QueryResult::Solutions(sparql::Solutions::new(variables, rows).unwrap());
+        for (format, text) in [
+            (ResultsFormat::Json, result.to_json().unwrap()),
+            (ResultsFormat::Xml, result.to_xml().unwrap()),
+            (ResultsFormat::Tsv, result.to_tsv().unwrap()),
+        ] {
+            assert_eq!(read(&text, format).unwrap(), result, "{text}");
+            let marked = format!("\u{FEFF}{text}");
+            assert_eq!(read(&marked, format).unwrap(), result, "{marked}");
+        }
+        let lines = result.to_tsv().unwrap().replace('\n', "\r\n");
+        assert_eq!(read(&lines, ResultsFormat::Tsv).unwrap(), result);
+    }
+    for answer in [true, false] {
+        let result = QueryResult::Boolean(answer);
+        let (json, xml) = (result.to_json().unwrap(), result.to_xml().unwrap());
+        assert_eq!(read(&json, ResultsFormat::Json).unwrap(), result);
+        assert_eq!(read(&xml, ResultsFormat::Xml).unwrap(), result);
+    }
+}
+
+#[test]
+fn results_of_other_programs_are_read() {
+    let json = r#"{"head": {"link": ["x"], "vars": ["a", "b", "c"]}, "extra": [1],
+        "results": {"distinct": false, "bindings": [
+            {"b": {"type": "typed-literal", "value": "1", "datatype": "http://ex/t"},
+             "a": {"value": "nodeID://b1", "type": "bnode"},
+             "c": {"type": "bnode", "value": "b0"}},
+            {"a": {"type": "bnode", "value": "nodeID://b1"},
+             "c": {"type": "literal", "value": "x", "xml:lang": "EN",
+                   "datatype": "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"}}]}}"#;
+    let xml = r#"<?xml version="1.0"?><!-- c -->
+        <s:sparql xmlns:s="http://www.w3.org/2005/sparql-results#"><s:head>
+        <s:variable name="a"/><s:variable name="b"/><s:variable name="c"/><s:link href="x"/>
+        </s:head><s:results distinct="false"><s:result>
+        <s:binding name="b"><s:literal datatype="http://ex/t"><![CDATA[1]]></s:literal></s:binding>
+        <s:binding name="a"><s:bnode> nodeID://b1 </s:bnode></s:binding>
+        <s:binding name="c"><s:bnode>b0</s:bnode></s:binding></s:result><s:result>
+        <s:binding name="a"><s:bnode>nodeID://b1</s:bnode></s:binding>
+        <s:binding name="c"><s:literal xml:lang="EN">x</s:literal></s:binding></s:result>
+        </s:results></s:sparql>"#;
+    // The label that RDF does not have gets one that the document does not use.
+    let expected = "?a\t?b\t?c\n_:b1\t\"1\"^^<http://ex/t>\t_:b0\n_:b1\t\t\"x\"@en\n";
+    for (text, format) in [(json, ResultsFormat::Json), (xml, ResultsFormat::Xml)] {
+        let result = read(text, format).unwrap();
+        assert_eq!(result.to_tsv().unwrap(), expected);
+    }
+    let tsv = "$a\t?b\n'it''\t".replace("''", "\\''") + "<<( _:x  <http://ex/p> 1.0 )>>";
+    let result = read(&tsv, ResultsFormat::Tsv).unwrap();
+    assert_eq!(
+        result.to_tsv().unwrap(),
+        "?a\t?b\n\"it'\"\t<<( _:x <http://ex/p> \"1.0\"^^<http://www.w3.org/2001/XMLSchema#decimal> )>>\n"
+    );
+}
+
+#[test]
+fn malformed_results_are_errors_with_a_position() {
+    use ResultsFormat::{Json, Tsv, Xml};
+    let ns = "xmlns=\"http://www.w3.org/2005/sparql-results#\"";
+    let head = format!("<sparql {ns}><head><variable name=\"x\"/></head>");
+    let bound = |term: &str| {
+        format!(
+            "{head}<results><result><binding name=\"x\">{term}</binding></result></results></sparql>"
+        )
+    };
+    let json = |term: &str| {
+        format!("{{\"head\":{{\"vars\":[\"x\"]}},\"results\":{{\"bindings\":[{{\"x\":{term}}}]}}}}")
+    };
+    // The text, where the error is (the text that starts there) and a part of its message.
+    let cases: Vec<(ResultsFormat, String, &str, &str)> = vec![
+        (Json, "".into(), "", ""),
+        (Json, "[]".into(), "[]", "\"head\""),
+        (Json, "{\"head\":{}}".into(), "{\"head\"", "\"results\" or \"boolean\""),
+        (Json, "{\"head\":{},\"boolean\":1}".into(), "1}", "true or false"),
+        (Json, "{\"head\":{\"vars\":[\"x\",\"x\"]},\"results\":{\"bindings\":[]}}".into(), "\"x\"]", "twice"),
+        (Json, "{\"head\":{\"vars\":[\"?x\"]},\"results\":{\"bindings\":[]}}".into(), "\"?x\"]", "?x"),
+        (Json, "{\"head\":{\"vars\":[]},\"results\":{\"bindings\":[{\"y\":{\"type\":\"bnode\",\"value\":\"b\"}}]}}".into(), "{\"type\"", "not in the head"),
+        (Json, json("{\"type\":\"uri\",\"value\":\"a b\"}"), "\"a b\"", ""),
+        (Json, json("{\"type\":\"thing\",\"value\":\"a\"}"), "\"thing\"", "unknown type"),
+        (Json, json("{\"type\":\"literal\",\"value\":\"a\",\"its:dir\":\"ltr\"}"), "{\"type\"", "language"),
+        (Json, json("{\"type\":\"literal\",\"value\":\"a\",\"xml:lang\":\"en\",\"datatype\":\"http://ex/t\"}"), "{\"type\"", "datatype"),
+        (Json, json("{\"type\":\"uri\",\"type\":\"uri\"}"), "\"type\":\"uri\"}", "invalid JSON: duplicate key"),
+        (Xml, "<sparql/>".into(), "<sparql", "namespace"),
+        (Xml, format!("{head}</sparql>"), "<sparql", "<results> or <boolean>"),
+        (Xml, format!("<sparql {ns}><head/><boolean>maybe</boolean></sparql>"), "<boolean>", "maybe"),
+        (Xml, bound("<uri>a b</uri>"), "<uri>", ""),
+        (Xml, bound("text"), "text", "text between elements"),
+        (Xml, bound("<uri>http://ex/a</uri><bnode>b</bnode>"), "<bnode>", "unexpected element"),
+        (Xml, bound("<literal><uri/></literal>"), "<uri/>", "in text"),
+        (Xml, bound("<triple><subject><bnode>b</bnode></subject></triple>"), "<triple>", "<predicate>"),
+        (Tsv, "".into(), "", "variables"),
+        (Tsv, "x\n".into(), "x\n", "variable"),
+        (Tsv, "?x\t?x\n".into(), "?x\n", "twice"),
+        (Tsv, "?x\n1\t2\n".into(), "1\t2", "2 values for 1"),
+        (Tsv, "?x\t?y\n1\n".into(), "1\n", "1 values for 2"),
+        (Tsv, "\n1\n".into(), "1\n", "0 variables"),
+        (Tsv, "?x\n1 2\n".into(), " 2", "after the term"),
+        (Tsv, "?x\nabc\n".into(), "abc", ""),
+        (Tsv, "?x\n<a>\n".into(), "<a>", ""),
+        (Tsv, "?x\n\u{e9}\n".into(), "\u{e9}", ""),
+        (Tsv, "?x\n\"a\n".into(), "\"a", "unterminated"),
+        (Tsv, "?x\n<<( _:a _:b _:c )>>\n".into(), "_:b", "predicate"),
+        (Tsv, "?x\n<<( _:a <http://ex/p> 1\n".into(), "\n", ")>>"),
+    ];
+    for (format, text, rest, part) in cases {
+        match read(&text, format) {
+            Err(Error::RdfSyntax {
+                message,
+                offset,
+                line,
+                ..
+            }) => {
+                assert!(
+                    text[offset..].starts_with(rest),
+                    "{text}: {message} at {offset}"
+                );
+                assert!(message.contains(part), "{text}: {message}");
+                assert_eq!(line, 1 + text[..offset].matches('\n').count(), "{text}");
+            }
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    for (name, part) in [("csv", "no types"), ("yaml", "unknown results format")] {
+        let e = ResultsFormat::from_name(name).unwrap_err();
+        assert!(e.to_string().contains(part), "{e}");
+    }
+}
+
+#[test]
+fn nested_and_damaged_results_do_not_crash() {
+    use ResultsFormat::{Json, Tsv, Xml};
+    for levels in [rdf::MAX_NESTING + 1, 100_000] {
+        let wrap = |open: &str, inner: &str, close: &str| {
+            [&open.repeat(levels), inner, &close.repeat(levels)].concat()
+        };
+        let p = "<http://ex/p>";
+        let tsv = wrap(&format!("<<( _:a {p} "), "1", " )>>");
+        let json = wrap(
+            "{\"type\":\"triple\",\"value\":{\"subject\":{\"type\":\"bnode\",\"value\":\"a\"},\
+             \"predicate\":{\"type\":\"uri\",\"value\":\"http://ex/p\"},\"object\":",
+            "{\"type\":\"bnode\",\"value\":\"a\"}",
+            "}}",
+        );
+        let xml = wrap(
+            "<triple><subject><bnode>a</bnode></subject><predicate><uri>http://ex/p</uri>\
+             </predicate><object>",
+            "<bnode>a</bnode>",
+            "</object></triple>",
+        );
+        for (format, text) in [
+            (Tsv, format!("?x\n{tsv}\n")),
+            (
+                Json,
+                format!(
+                    "{{\"head\":{{\"vars\":[\"x\"]}},\"results\":{{\"bindings\":[{{\"x\":{json}}}]}}}}"
+                ),
+            ),
+            (
+                Xml,
+                format!(
+                    "<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\"><head><variable name=\"x\"/></head><results><result><binding name=\"x\">{xml}</binding></result></results></sparql>"
+                ),
+            ),
+        ] {
+            let thread = small_stack(2).spawn(move || read(&text, format).unwrap_err());
+            let e = thread.unwrap().join().unwrap();
+            assert!(matches!(e, Error::RdfSyntax { .. }), "{format:?}: {e}");
+        }
+    }
+    // Any prefix, and any change of one character, is read or refused.
+    let rows = terms_to_write()
+        .into_iter()
+        .take(14)
+        .map(|t| vec![t])
+        .collect();
+    let result = QueryResult::Solutions(sparql::Solutions::new(vec!["x".into()], rows).unwrap());
+    let mut rng = common::Rng::new(7);
+    for (format, text) in [
+        (Json, result.to_json().unwrap()),
+        (Xml, result.to_xml().unwrap()),
+        (Tsv, result.to_tsv().unwrap()),
+    ] {
+        let chars: Vec<char> = text.chars().collect();
+        for at in 0..chars.len() {
+            let prefix: String = chars[..at].iter().collect();
+            let mut damaged = chars.clone();
+            damaged[at] = *rng.pick(&[
+                '<', '>', '"', '\\', '\t', '\n', '{', '&', '\0', '\u{e9}', '(',
+            ]);
+            for text in [prefix, damaged.into_iter().collect()] {
+                match read(&text, format) {
+                    Ok(_) | Err(Error::RdfSyntax { .. }) => {}
+                    Err(e) => panic!("{text}: {e}"),
+                }
+            }
+        }
+    }
+    // A small document cannot stand for a table that no memory holds.
+    let names: Vec<String> = (0..4000).map(|i| format!("\"v{i}\"")).collect();
+    let text = format!(
+        "{{\"head\":{{\"vars\":[{}]}},\"results\":{{\"bindings\":[{}{{}}]}}}}",
+        names.join(","),
+        "{},".repeat(20_000)
+    );
+    let e = read(&text, Json).unwrap_err();
+    assert!(matches!(e, Error::LimitExceeded(_)), "{e}");
 }

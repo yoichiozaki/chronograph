@@ -81,6 +81,7 @@ mod paths;
 mod pipeline;
 pub(crate) mod places;
 pub(crate) mod prebound;
+mod read;
 mod regex;
 mod results;
 mod standing;
@@ -101,6 +102,7 @@ use eval::{Dataset, Eval, Random, Row, Settings};
 use store::{GraphSel, Store, Tid};
 
 pub(crate) use change::append;
+pub use read::{ResultsFormat, read_results};
 pub use results::{Assertion, QueryResult, Solutions};
 pub use standing::{QueryChanges, StandingQuery, StandingStats, query_history, standing_query};
 pub use update::UpdateStats;

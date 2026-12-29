@@ -84,6 +84,11 @@ fn _sparql_query<'py>(
     let result = py
         .compute(move || sparql::query(&s, &owned, &options))?
         .map_err(|e| error(text, e))?;
+    answer(py, result)
+}
+
+/// The kind of a result and what it holds, for the Python module.
+fn answer(py: Python<'_>, result: QueryResult) -> PyResult<Bound<'_, PyTuple>> {
     match result {
         QueryResult::Solutions(sol) => {
             let rows = solution_rows(py, &sol)?;
@@ -156,6 +161,18 @@ fn _sparql_solutions(
     .map_err(to_py_err)
 }
 
+/// Reads the result of a ``SELECT`` or ``ASK`` query, a ``str`` or bytes-like data, from the results
+/// format ``json``, ``xml`` or ``tsv`` (see ``chronograph.sparql.read_results``), and returns it as
+/// ``_sparql_query`` does.
+#[pyfunction]
+fn _sparql_read_results<'py>(
+    py: Python<'py>,
+    data: &Bound<'_, PyAny>,
+    format: &str,
+) -> PyResult<Bound<'py, PyTuple>> {
+    answer(py, crate::rdf::read_results(py, data, format)?)
+}
+
 /// Writes the answer of an ``ASK`` query in the results format ``json`` or ``xml``.
 #[pyfunction]
 fn _sparql_boolean(value: bool, format: &str) -> PyResult<String> {
@@ -197,5 +214,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_sparql_update, m)?)?;
     m.add_function(wrap_pyfunction!(_sparql_solutions, m)?)?;
     m.add_function(wrap_pyfunction!(_sparql_boolean, m)?)?;
+    m.add_function(wrap_pyfunction!(_sparql_read_results, m)?)?;
     Ok(())
 }

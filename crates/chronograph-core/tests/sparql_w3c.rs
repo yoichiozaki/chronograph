@@ -10,7 +10,7 @@
 //! One test of SPARQL 1.2 expects something else than SPARQL 1.1 defines, see `not_as_in_1_1`.
 //!
 //! The harness reads manifests and data with Chronograph's own RDF parsers (verified by the
-//! W3C RDF suites), and the results formats with small readers below. Results of `SELECT` must
+//! W3C RDF suites), and the results formats with `sparql::read_results`. Results of `SELECT` must
 //! have the variables that the expected document declares, whatever the solutions bind;
 //! solutions are compared as multisets, up to a renaming of blank nodes; graphs by RDFC-1.0
 //! isomorphism.
@@ -23,7 +23,7 @@ use chronograph_core::rdf::{
     xsd,
 };
 use chronograph_core::sparql::{
-    Query, QueryOptions, QueryResult, StandingQuery, Update, UpdateOptions,
+    self, Query, QueryOptions, QueryResult, ResultsFormat, StandingQuery, Update, UpdateOptions,
 };
 use chronograph_core::{Graph, Snapshot, UpdatePolicy};
 
@@ -210,160 +210,6 @@ fn iri_of(t: &Term) -> &str {
     t.as_iri().unwrap_or_else(|| panic!("not an IRI: {t}"))
 }
 
-// ----- XML and JSON readers for the results formats -----
-
-#[derive(Debug, Clone)]
-struct Element {
-    name: String,
-    attrs: Vec<(String, String)>,
-    children: Vec<XmlNode>,
-}
-
-#[derive(Debug, Clone)]
-enum XmlNode {
-    Element(Element),
-    Text(String),
-}
-
-impl Element {
-    fn local(&self) -> &str {
-        self.name.rsplit(':').next().unwrap_or(&self.name)
-    }
-
-    fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
-    }
-
-    fn elements(&self) -> impl Iterator<Item = &Element> {
-        self.children.iter().filter_map(|c| match c {
-            XmlNode::Element(e) => Some(e),
-            XmlNode::Text(_) => None,
-        })
-    }
-
-    fn text(&self) -> String {
-        self.children
-            .iter()
-            .map(|c| match c {
-                XmlNode::Text(t) => t.clone(),
-                XmlNode::Element(e) => e.text(),
-            })
-            .collect()
-    }
-}
-
-fn xml_unescape(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        let end = rest[i..].find(';').expect("entity end") + i;
-        let entity = &rest[i + 1..end];
-        match entity {
-            "lt" => out.push('<'),
-            "gt" => out.push('>'),
-            "amp" => out.push('&'),
-            "quot" => out.push('"'),
-            "apos" => out.push('\''),
-            e if e.starts_with("#x") => {
-                out.push(char::from_u32(u32::from_str_radix(&e[2..], 16).unwrap()).unwrap())
-            }
-            e if e.starts_with('#') => out.push(char::from_u32(e[1..].parse().unwrap()).unwrap()),
-            other => panic!("unknown entity &{other};"),
-        }
-        rest = &rest[end + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn parse_xml(text: &str) -> Element {
-    let mut stack: Vec<Element> = vec![Element {
-        name: "#document".into(),
-        attrs: vec![],
-        children: vec![],
-    }];
-    let mut rest = text.trim_start_matches('\u{FEFF}');
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("<?") {
-            rest = &after[after.find("?>").unwrap() + 2..];
-        } else if let Some(after) = rest.strip_prefix("<!--") {
-            rest = &after[after.find("-->").unwrap() + 3..];
-        } else if let Some(after) = rest.strip_prefix("<![CDATA[") {
-            let end = after.find("]]>").unwrap();
-            stack
-                .last_mut()
-                .unwrap()
-                .children
-                .push(XmlNode::Text(after[..end].to_string()));
-            rest = &after[end + 3..];
-        } else if let Some(after) = rest.strip_prefix("<!") {
-            rest = &after[after.find('>').unwrap() + 1..];
-        } else if let Some(after) = rest.strip_prefix("</") {
-            let end = after.find('>').unwrap();
-            let e = stack.pop().unwrap();
-            assert_eq!(e.name, after[..end].trim(), "mismatched XML end tag");
-            stack.last_mut().unwrap().children.push(XmlNode::Element(e));
-            rest = &after[end + 1..];
-        } else if let Some(after) = rest.strip_prefix('<') {
-            // A start tag: name, attributes, maybe self-closing.
-            let mut i = 0;
-            let b = after.as_bytes();
-            while !matches!(b[i], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
-                i += 1;
-            }
-            let name = after[..i].to_string();
-            let mut attrs = Vec::new();
-            let mut j = i;
-            loop {
-                while matches!(b[j], b' ' | b'\t' | b'\r' | b'\n') {
-                    j += 1;
-                }
-                if b[j] == b'/' || b[j] == b'>' {
-                    break;
-                }
-                let eq = j + after[j..].find('=').unwrap();
-                let key = after[j..eq].trim().to_string();
-                let mut k = eq + 1;
-                while matches!(b[k], b' ' | b'\t' | b'\r' | b'\n') {
-                    k += 1;
-                }
-                let quote = b[k] as char;
-                let close = k + 1 + after[k + 1..].find(quote).unwrap();
-                attrs.push((key, xml_unescape(&after[k + 1..close])));
-                j = close + 1;
-            }
-            let e = Element {
-                name,
-                attrs,
-                children: vec![],
-            };
-            if b[j] == b'/' {
-                stack.last_mut().unwrap().children.push(XmlNode::Element(e));
-                rest = &after[j + 2..];
-            } else {
-                stack.push(e);
-                rest = &after[j + 1..];
-            }
-        } else {
-            let end = rest.find('<').unwrap_or(rest.len());
-            let t = xml_unescape(&rest[..end]);
-            stack.last_mut().unwrap().children.push(XmlNode::Text(t));
-            rest = &rest[end..];
-        }
-    }
-    assert_eq!(stack.len(), 1, "unclosed XML elements");
-    let doc = stack.pop().unwrap();
-    doc.elements().next().cloned().expect("a root element")
-}
-
-#[path = "common/json.rs"]
-mod json;
-use json::{Json, parse_json};
-
 // ----- expected results -----
 
 type Row = BTreeMap<String, Term>;
@@ -400,133 +246,12 @@ fn triple(s: Term, p: Term, o: Term) -> Term {
     Term::from(Triple::new(s, p, o).unwrap())
 }
 
-fn srx_term(v: &Element) -> Term {
-    match v.local() {
-        "uri" => Term::iri(&v.text()).unwrap(),
-        "bnode" => Term::blank(v.text().trim()).unwrap(),
-        "literal" => literal(
-            &v.text(),
-            v.attr("datatype"),
-            v.attr("xml:lang"),
-            v.attr("its:dir"),
-        ),
-        "triple" => {
-            let part = |name: &str| {
-                let part = v.elements().find(|e| e.local() == name).expect(name);
-                srx_term(part.elements().next().expect("a value"))
-            };
-            triple(part("subject"), part("predicate"), part("object"))
-        }
-        other => panic!("unknown SRX value {other}"),
+fn read_results(text: &str, format: ResultsFormat) -> Expected {
+    let result = sparql::read_results(text, format).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    match result.boolean() {
+        Some(b) => Expected::Boolean(b),
+        None => Expected::Solutions(table_of(&result).expect("solutions")),
     }
-}
-
-fn srx(text: &str) -> Expected {
-    let root = parse_xml(text);
-    if let Some(b) = root.elements().find(|e| e.local() == "boolean") {
-        return Expected::Boolean(b.text().trim() == "true");
-    }
-    let head = root.elements().find(|e| e.local() == "head").expect("head");
-    let variables = head
-        .elements()
-        .filter(|e| e.local() == "variable")
-        .map(|e| e.attr("name").expect("a variable name").to_string())
-        .collect();
-    let results = root
-        .elements()
-        .find(|e| e.local() == "results")
-        .expect("results");
-    let mut rows = Vec::new();
-    for r in results.elements().filter(|e| e.local() == "result") {
-        let mut row = Row::new();
-        for b in r.elements().filter(|e| e.local() == "binding") {
-            let name = b.attr("name").unwrap().to_string();
-            row.insert(name, srx_term(b.elements().next().expect("a value")));
-        }
-        rows.push(row);
-    }
-    Expected::Solutions(Table { variables, rows })
-}
-
-fn srj_term(v: &Json) -> Term {
-    let kind = v.get("type").unwrap().str();
-    let value = v.get("value").unwrap();
-    if kind == "triple" {
-        let part = |name: &str| srj_term(value.get(name).expect(name));
-        return triple(part("subject"), part("predicate"), part("object"));
-    }
-    let value = value.str();
-    match kind {
-        "uri" => Term::iri(value).unwrap(),
-        "bnode" => Term::blank(value).unwrap(),
-        "literal" | "typed-literal" => literal(
-            value,
-            v.get("datatype").map(Json::str),
-            v.get("xml:lang").map(Json::str),
-            v.get("its:dir").map(Json::str),
-        ),
-        other => panic!("unknown SRJ type {other}"),
-    }
-}
-
-fn srj(text: &str) -> Expected {
-    let j = parse_json(text);
-    if let Some(Json::Bool(b)) = j.get("boolean") {
-        return Expected::Boolean(*b);
-    }
-    let Some(Json::Arr(vars)) = j.get("head").and_then(|h| h.get("vars")) else {
-        panic!("no variables")
-    };
-    let Some(Json::Arr(bindings)) = j.get("results").and_then(|r| r.get("bindings")) else {
-        panic!("no bindings")
-    };
-    let variables = vars.iter().map(|v| v.str().to_string()).collect();
-    let rows = bindings
-        .iter()
-        .map(|b| match b {
-            Json::Obj(entries) => entries
-                .iter()
-                .map(|(k, v)| (k.clone(), srj_term(v)))
-                .collect(),
-            _ => panic!("a binding is an object"),
-        })
-        .collect();
-    Expected::Solutions(Table { variables, rows })
-}
-
-/// A term in the TSV results format (Turtle syntax), read through the Turtle parser.
-fn tsv_term(cell: &str) -> Term {
-    let doc = format!("<http://s> <http://p> {cell} .");
-    let mut out = None;
-    rdf::parse_quads(&doc, Format::Turtle, None, |q| {
-        out = Some(q.object().clone());
-        Ok(())
-    })
-    .unwrap_or_else(|e| panic!("TSV cell {cell:?}: {e}"));
-    out.unwrap()
-}
-
-fn tsv(text: &str) -> Expected {
-    let mut lines = text.lines();
-    // A result set without variables has an empty header line.
-    let variables: Vec<String> = lines
-        .next()
-        .unwrap()
-        .split('\t')
-        .filter(|v| !v.is_empty())
-        .map(|v| v.trim_start_matches(['?', '$']).to_string())
-        .collect();
-    let mut rows = Vec::new();
-    for line in lines {
-        let mut row = Row::new();
-        for (v, cell) in variables.iter().zip(line.split('\t')) {
-            if !cell.is_empty() {
-                row.insert(v.clone(), tsv_term(cell));
-            }
-        }
-        rows.push(row);
-    }
-    Expected::Solutions(Table { variables, rows })
 }
 
 /// The lines of a CSV document (RFC 4180, with LF or CRLF).
@@ -578,8 +303,8 @@ fn same_csv(a: &str, b: &str) -> bool {
 /// Writes a result in every format that can hold it and reads it back.
 fn formats_round_trip(result: &QueryResult) -> Result<(), String> {
     let text = |r: chronograph_core::Result<String>| r.map_err(|e| format!("not written: {e}"));
-    let xml = srx(&text(result.to_xml())?);
-    let json = srj(&text(result.to_json())?);
+    let xml = read_results(&text(result.to_xml())?, ResultsFormat::Xml);
+    let json = read_results(&text(result.to_json())?, ResultsFormat::Json);
     if let Some(b) = result.boolean() {
         let same = |e: &Expected| matches!(e, Expected::Boolean(x) if *x == b);
         return if same(&xml) && same(&json) {
@@ -589,7 +314,7 @@ fn formats_round_trip(result: &QueryResult) -> Result<(), String> {
         };
     }
     let table = table_of(result).expect("solutions");
-    let tsv = tsv(&text(result.to_tsv())?);
+    let tsv = read_results(&text(result.to_tsv())?, ResultsFormat::Tsv);
     for (format, read) in [("XML", xml), ("JSON", json), ("TSV", tsv)] {
         match read {
             Expected::Solutions(got) if got == table => {}
@@ -617,13 +342,10 @@ fn expected(iri: &str) -> Expected {
     if let Some(ds) = read_rdf(iri) {
         return result_set(&ds).unwrap_or(Expected::Graph(ds));
     }
-    let text = read(iri);
-    match Path::new(iri).extension().and_then(|e| e.to_str()) {
-        Some("srx") => srx(&text),
-        Some("srj") => srj(&text),
-        Some("tsv") => tsv(&text),
-        other => panic!("unknown result format {other:?} of {iri}"),
-    }
+    let extension = Path::new(iri).extension().and_then(|e| e.to_str());
+    let format = ResultsFormat::from_name(extension.unwrap_or_default())
+        .unwrap_or_else(|e| panic!("{iri}: {e}"));
+    read_results(&read(iri), format)
 }
 
 const RS: &str = "http://www.w3.org/2001/sw/DataAccess/tests/result-set#";
