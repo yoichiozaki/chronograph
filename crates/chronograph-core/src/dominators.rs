@@ -213,7 +213,13 @@ impl<'a> Flow<'a> {
 
 /// Path compression of Lengauer–Tarjan's `eval` (iterative): the node of minimum
 /// semidominator on the forest path from `v` up to (excluding) its forest root.
-fn eval(v: u32, ancestor: &mut [u32], label: &mut [u32], semi: &[u32], path: &mut Vec<u32>) -> u32 {
+pub(crate) fn eval(
+    v: u32,
+    ancestor: &mut [u32],
+    label: &mut [u32],
+    semi: &[u32],
+    path: &mut Vec<u32>,
+) -> u32 {
     if ancestor[v as usize] == 0 {
         return v;
     }

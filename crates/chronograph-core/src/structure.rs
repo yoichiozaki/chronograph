@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::adjacency::NeighborIter;
 use crate::cancel::{self, Ticker};
+use crate::dominators::eval;
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::slots::{PerNode, Slots, with_slots};
@@ -516,25 +517,6 @@ fn lengauer_tarjan(slots: impl Slots, snapshot: &Snapshot, r: Handle) -> Vec<(Ar
     let mut idom = vec![0u32; n + 1];
     let mut bucket: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
     let mut path = Vec::new();
-    let mut eval = |v: u32, ancestor: &mut Vec<u32>, label: &mut Vec<u32>, semi: &[u32]| -> u32 {
-        if ancestor[v as usize] == 0 {
-            return v;
-        }
-        path.clear();
-        let mut x = v;
-        while ancestor[ancestor[x as usize] as usize] != 0 {
-            path.push(x);
-            x = ancestor[x as usize];
-        }
-        for &y in path.iter().rev() {
-            let a = ancestor[y as usize];
-            if semi[label[a as usize] as usize] < semi[label[y as usize] as usize] {
-                label[y as usize] = label[a as usize];
-            }
-            ancestor[y as usize] = ancestor[a as usize];
-        }
-        label[v as usize]
-    };
     for w in (2..=n).rev() {
         ticker.tick();
         let h = vertex[w];
@@ -544,7 +526,7 @@ fn lengauer_tarjan(slots: impl Slots, snapshot: &Snapshot, r: Handle) -> Vec<(Ar
             if v == 0 {
                 continue;
             }
-            let u = eval(v, &mut ancestor, &mut label, &semi);
+            let u = eval(v, &mut ancestor, &mut label, &semi, &mut path);
             if semi[u as usize] < semi[w] {
                 semi[w] = semi[u as usize];
             }
@@ -553,7 +535,7 @@ fn lengauer_tarjan(slots: impl Slots, snapshot: &Snapshot, r: Handle) -> Vec<(Ar
         let p = parent[w];
         ancestor[w] = p;
         for v in std::mem::take(&mut bucket[p as usize]) {
-            let u = eval(v, &mut ancestor, &mut label, &semi);
+            let u = eval(v, &mut ancestor, &mut label, &semi, &mut path);
             idom[v as usize] = if semi[u as usize] < semi[v as usize] {
                 u
             } else {
