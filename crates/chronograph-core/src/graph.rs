@@ -1436,7 +1436,8 @@ impl Graph {
     /// edge).
     fn resolve_existing_edges(&self, edges: &[(&str, &str)]) -> Result<Vec<(Handle, Handle, u64)>> {
         let names = self.lineage.symbols.view();
-        self.resolve_edges(edges, |i, hu, hv| {
+        let ends: Vec<&str> = edges.iter().flat_map(|&(u, v)| [u, v]).collect();
+        self.resolve_edges(&ends, |i, hu, hv| {
             let (u, v) = edges[i];
             self.state
                 .edge_weight(hu, hv, &names)
@@ -1444,24 +1445,25 @@ impl Graph {
         })
     }
 
-    /// Resolves the end nodes of a batch of edges. `weigh` gets the position of an edge and its
-    /// ends, and says its weight or what is wrong with it. The first error in input order is
-    /// reported: an unknown endpoint, that of `weigh`, then a duplicate of an earlier edge.
+    /// Resolves the end nodes of a batch of edges: `ends` holds both of the first edge, then both
+    /// of the second one, and so on. `weigh` gets the position of an edge and its ends, and says
+    /// its weight or what is wrong with it. The first error in input order is reported: an unknown
+    /// endpoint, that of `weigh`, then a duplicate of an earlier edge.
     fn resolve_edges(
         &self,
-        edges: &[(&str, &str)],
+        ends: &[&str],
         weigh: impl Fn(usize, Handle, Handle) -> Result<u64>,
     ) -> Result<Vec<(Handle, Handle, u64)>> {
         let ticker = Ticker::new();
-        let ends: Vec<&str> = edges.iter().flat_map(|&(u, v)| [u, v]).collect();
-        let known = self.lineage.symbols.lookup_many(&ends);
+        let known = self.lineage.symbols.lookup_many(ends);
         let present = |i: usize| {
             known[i]
                 .filter(|&h| self.state.contains(h))
                 .ok_or_else(|| Error::NodeNotFound(ends[i].into()))
         };
-        let mut resolved = Vec::with_capacity(edges.len());
-        let checked = (0..edges.len()).try_for_each(|i| {
+        let count = ends.len() / 2;
+        let mut resolved = Vec::with_capacity(count);
+        let checked = (0..count).try_for_each(|i| {
             ticker.tick();
             let (hu, hv) = (present(2 * i)?, present(2 * i + 1)?);
             resolved.push((hu, hv, weigh(i, hu, hv)?));
@@ -1469,8 +1471,10 @@ impl Graph {
         });
         // A duplicate among the edges before the first other error comes earlier in input order.
         if let Some(d) = first_duplicate(resolved.iter().map(|&(u, v, _)| self.key(u, v))) {
-            let (u, v) = edges[d];
-            return Err(Error::DuplicateEdge(u.into(), v.into()));
+            return Err(Error::DuplicateEdge(
+                ends[2 * d].into(),
+                ends[2 * d + 1].into(),
+            ));
         }
         checked.map(|()| resolved)
     }
@@ -1529,8 +1533,8 @@ impl Graph {
         let names = self.lineage.symbols.view();
         // Without any edge in the version, no edge can already exist.
         let check_existing = self.state.edge_count > 0;
-        let pairs: Vec<(&str, &str)> = edges.iter().map(|&(u, v, _)| (u, v)).collect();
-        let resolved = self.resolve_edges(&pairs, |i, hu, hv| {
+        let ends: Vec<&str> = edges.iter().flat_map(|&(u, v, _)| [u, v]).collect();
+        let resolved = self.resolve_edges(&ends, |i, hu, hv| {
             let (u, v, weight) = edges[i];
             if check_existing && self.state.edge_weight(hu, hv, &names).is_some() {
                 return Err(Error::EdgeExists(u.into(), v.into()));

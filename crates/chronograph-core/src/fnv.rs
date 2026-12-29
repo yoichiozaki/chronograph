@@ -6,8 +6,9 @@ pub(crate) const EMPTY: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// The state after `bytes`, which follow what `state` has seen.
 #[inline]
-pub(crate) fn extend(state: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(state, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
+pub(crate) fn extend(mut state: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        state = (state ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    state
 }

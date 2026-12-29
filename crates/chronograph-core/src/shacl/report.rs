@@ -224,7 +224,6 @@ mod tests {
     use super::*;
     use crate::error::Error;
 
-    /// No validation gives such a result, because an edge without a predicate is no triple.
     #[test]
     fn focus_nodes_are_stored_under_their_fnv_1a_hash() {
         let key = super::super::key;
@@ -232,6 +231,7 @@ mod tests {
         assert_eq!(key(0, ""), [0, 0xcbf2_9ce4, 0x8422_2325]);
     }
 
+    /// No validation gives such a result, because an edge without a predicate is no triple.
     #[test]
     fn a_path_that_no_graph_can_have_is_an_error() {
         let report = |predicate: &str| {
