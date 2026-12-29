@@ -413,6 +413,18 @@ Versioned knowledge graphs, live queries and exact optimization
   `sparql.query_history` give every row that a query has had along a history, with the versions and times in which it came
   and went (`QueryHistory`, `RowSpan`). One standing query moves through the versions, so the cost follows the changes.
   Rust: `chronograph_core::query_history` and `sparql::query_history`. WebAssembly: `query_history`, `sparql_query_history`.
+- **NetworkX runs on Chronograph** ([NetworkX backend](docs/networkx.md); [decision 117](docs/decisions.md);
+  [#720](https://github.com/yoichiozaki/chronograph/issues/720)): the package registers itself as the backend
+  `chronograph` of NetworkX 3.6 and 3.7. With `backend="chronograph"` or `NETWORKX_BACKEND_PRIORITY=chronograph`,
+  247 functions of NetworkX (242 of 3.6) run natively in code that stays as it is, and give what NetworkX gives: the
+  same types, nodes, order, values and errors. What the backend cannot do in the same way it leaves to NetworkX, and
+  says why. A `Snapshot` is a graph for these functions without a conversion, so `nx.pagerank(version)`,
+  `nx.dijkstra_path(version.as_of(t), "a", "b")` and all the others answer for any version; for the functions that
+  the backend lacks, NetworkX converts a version once if `nx.config.fallback_to_nx` allows it.
+  `Snapshot.is_directed()` and `Snapshot.is_multigraph()` are new for that. `import networkx` loads nothing of
+  Chronograph but a list of names. Rust: `chronograph_core::algorithms::ordered`, searches that go through
+  neighbors in the order of given lists and choose among equal results as NetworkX does. NetworkX's own tests run
+  with the backend in CI (9,127 pass), and `scripts/bench_networkx.py` measures it.
 - **Arrays for other libraries** ([recipe](docs/recipes.md#hand-a-version-to-scipy-igraph-rustworkx-or-networkit);
   [decision 118](docs/decisions.md); #721): `cg.to_csr(snapshot, *, weight=None, reverse=False)` returns a version as
   `CsrArrays` in compressed sparse rows, plain read-only memory that NumPy reads in place, with `to_scipy()`. Rust:
@@ -421,7 +433,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 294 new mutation controls (346 in all), each caught by a named test, and
+- **Verification in 0.5**: 305 new mutation controls (357 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with

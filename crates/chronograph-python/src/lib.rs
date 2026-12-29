@@ -30,6 +30,7 @@ mod dominators;
 mod incremental;
 mod lp;
 mod multi;
+mod networkx;
 mod ontology;
 mod query;
 mod rdf;
@@ -1392,6 +1393,21 @@ impl PySnapshot {
     /// Whether this version belongs to a multigraph lineage (see `Graph.multigraph`).
     #[getter]
     fn multigraph(&self) -> bool {
+        self.inner.is_multigraph()
+    }
+
+    /// By this name, the functions of NetworkX that take a version find who runs them.
+    #[classattr]
+    #[pyo3(name = "__networkx_backend__")]
+    const NETWORKX_BACKEND: &'static str = "chronograph";
+
+    /// The same as ``directed``, by the name that the functions of NetworkX ask for.
+    fn is_directed(&self) -> bool {
+        self.inner.is_directed()
+    }
+
+    /// The same as ``multigraph``, by the name that the functions of NetworkX ask for.
+    fn is_multigraph(&self) -> bool {
         self.inner.is_multigraph()
     }
 
@@ -3782,6 +3798,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     csr::register(m)?;
     algorithms::register(m)?;
     lp::register(m)?;
+    networkx::register(m)?;
     rdf::register(m)?;
     shacl::register(m)?;
     ontology::register(m)?;

@@ -97,6 +97,7 @@ mod matching;
 mod misc;
 mod multicommodity;
 mod operators;
+pub mod ordered;
 mod paths;
 mod planarity;
 mod polynomials;

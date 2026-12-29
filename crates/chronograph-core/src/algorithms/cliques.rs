@@ -64,7 +64,7 @@ fn search_smaller(short: usize, long: usize) -> bool {
 }
 
 /// Sorted intersection of two sorted slices.
-fn intersect(a: &[usize], b: &[usize], ticker: &Ticker) -> Vec<usize> {
+pub(super) fn intersect(a: &[usize], b: &[usize], ticker: &Ticker) -> Vec<usize> {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     ticker.tick_by(1 + short.len() / 16);
     if search_smaller(short.len(), long.len()) {
@@ -91,7 +91,7 @@ fn intersect(a: &[usize], b: &[usize], ticker: &Ticker) -> Vec<usize> {
 }
 
 /// Size of the intersection of two sorted slices.
-fn intersection_size(a: &[usize], b: &[usize], ticker: &Ticker) -> usize {
+pub(super) fn intersection_size(a: &[usize], b: &[usize], ticker: &Ticker) -> usize {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     ticker.tick_by(1 + short.len() / 16);
     if search_smaller(short.len(), long.len()) {
@@ -192,7 +192,7 @@ fn maximal_cliques(g: &Frozen) -> Vec<Vec<usize>> {
 
 /// A degeneracy ordering in `O(n + m)` (Batagelj–Zaversnik bucket sort; unlike
 /// [`degeneracy_order`], ties are not broken by index).
-fn bucket_degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
+pub(super) fn bucket_degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
     let ticker = Ticker::new();
     let n = adj.len();
     let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();

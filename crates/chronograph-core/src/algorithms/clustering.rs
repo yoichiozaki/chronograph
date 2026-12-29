@@ -297,6 +297,13 @@ pub fn transitivity(snapshot: &Snapshot) -> Result<f64> {
 /// Square clustering (Lind, González and Herrmann): the fraction of possible squares through
 /// each node that exist. Undirected graphs only; self-loops ignored.
 pub fn square_clustering(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
+    let shares = square_shares(snapshot)?.into_iter();
+    let shares = shares.map(|share| share.unwrap_or(0.0));
+    Ok(to_map(&snapshot.frozen(), shares.enumerate()))
+}
+
+/// The values of [`square_clustering`], None where no square is possible.
+pub(super) fn square_shares(snapshot: &Snapshot) -> Result<Vec<Option<f64>>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let n = g.n();
@@ -306,7 +313,7 @@ pub fn square_clustering(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
         let nv = &adj[v];
         let dm1 = nv.len() as i64 - 1;
         if dm1 <= 0 {
-            return (v, 0.0);
+            return None;
         }
         let mut uw_degrees = 0i64;
         let uw_count = nv.len() as i64 * dm1;
@@ -343,16 +350,9 @@ pub fn square_clustering(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
         mark[v] = false;
         squares /= 2;
         let potential = uw_degrees - uw_count - triangles - squares;
-        (
-            v,
-            if potential > 0 {
-                squares as f64 / potential as f64
-            } else {
-                0.0
-            },
-        )
+        (potential > 0).then(|| squares as f64 / potential as f64)
     });
-    Ok(to_map(&g, values))
+    Ok(values.collect())
 }
 
 /// Generalized degree: for every node, how many of its edges lie in `k` triangles, as

@@ -240,6 +240,12 @@ must be `int` (not `bool`). Negative weights raise `InvalidWeightError` (a `Valu
 above `2**64 - 1` raise `LimitExceededError` (an `OverflowError`). `from_networkx(g,
 node_id=str)` converts non-string NetworkX node labels.
 
+**Do I have to rewrite my NetworkX code?** No. With Chronograph installed next to NetworkX, 247 functions of
+NetworkX run natively when you add `backend="chronograph"` to a call or set
+`NETWORKX_BACKEND_PRIORITY=chronograph` for the whole program. The results are those of NetworkX, your own
+node objects and the order included. And a snapshot can stand in the place of a graph
+([NetworkX backend](networkx.md)).
+
 **Which exception should I catch?** Every error for an invalid operation is a `ChronographError`
 and also the matching built-in: missing nodes or edges are `NodeNotFoundError` / `EdgeNotFoundError`
 (`KeyError`, with the ID or `(u, v)` in `args[0]`); invalid values, duplicates, invalid version
