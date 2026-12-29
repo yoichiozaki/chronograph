@@ -169,7 +169,15 @@ impl Network {
 fn network(g: &Frozen, unit: bool) -> (Network, Vec<(usize, usize, usize)>) {
     let mut net = Network::new(g.n());
     let mut arcs = Vec::new();
-    for (u, v, w) in g.edge_list() {
+    // add prepends both residual arcs. Descending unordered endpoint pairs give each
+    // row ascending neighbors, including reverse arcs of incoming directed edges.
+    let mut edges = g.edge_list();
+    if g.directed {
+        cancel::sort_by(&mut edges, |&(u, v, _), &(x, y, _)| {
+            (u.min(v), u.max(v), u).cmp(&(x.min(y), x.max(y), x))
+        });
+    }
+    for (u, v, w) in edges.into_iter().rev() {
         g.tick();
         if u == v {
             continue;
