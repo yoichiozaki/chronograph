@@ -196,7 +196,8 @@ fn christofides_tour(dist: &Dist, start: usize) -> Result<Vec<usize>> {
 /// Local search from a closed tour: first-improvement 2-opt (reversing a stretch of the tour)
 /// and relocation of a single node, until no move lowers the cost. Moves are priced in `O(1)`
 /// with prefix sums of the forward and backward leg costs, so asymmetric distances are handled
-/// exactly; with three nodes the only move reverses the tour, which can help only then.
+/// exactly; with three nodes the only move reverses the tour, which can help only then. The first
+/// node of the result is that of `tour`, but it takes part in every move like the others.
 fn local_search(dist: &Dist, mut tour: Vec<usize>) -> Vec<usize> {
     let ticker = Ticker::new();
     let k = dist.k;
@@ -215,8 +216,19 @@ fn local_search(dist: &Dist, mut tour: Vec<usize>) -> Vec<usize> {
         let mut applied = false;
         'scan: for i in 1..k {
             ticker.tick_by(1 + k / 8);
-            for j in i + 1..k {
-                // Reverse positions i..=j (the closed tour keeps positions 0 and k fixed).
+            for j in i..k {
+                // Reverse all other positions, among them 0. This is a move of its own only if
+                // the distances are asymmetric.
+                let kept = fwd[j] - fwd[i];
+                let others = bwd[i - 1] + (bwd[k] - bwd[j + 1]);
+                let joins = d(tour[j], tour[i - 1]) + d(tour[j + 1], tour[i]);
+                if kept + others + joins < fwd[k] {
+                    tour[1..k].reverse();
+                    tour[k - j..=k - i].reverse();
+                    applied = true;
+                    break 'scan;
+                }
+                // Reverse positions i..=j.
                 let old = d(tour[i - 1], tour[i]) + (fwd[j] - fwd[i]) + d(tour[j], tour[j + 1]);
                 let new = d(tour[i - 1], tour[j]) + (bwd[j] - bwd[i]) + d(tour[i], tour[j + 1]);
                 if new < old {
@@ -242,7 +254,18 @@ fn local_search(dist: &Dist, mut tour: Vec<usize>) -> Vec<usize> {
             }
         }
         if !applied {
-            return tour;
+            // Move the first node between positions p and p + 1, and start there again.
+            let (x, last) = (tour[0], tour[k - 1]);
+            let removal = d(last, tour[1]) - d(last, x) - d(x, tour[1]);
+            ticker.tick_by(1 + k / 8);
+            let better = (1..k - 1).find(|&p| {
+                let (a, b) = (tour[p], tour[p + 1]);
+                removal + d(a, x) + d(x, b) - d(a, b) < 0
+            });
+            match better {
+                Some(p) => tour[1..k].rotate_left(p),
+                None => return tour,
+            }
         }
     }
 }
@@ -292,6 +315,12 @@ fn annealing(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<usize> {
     best
 }
 
+/// Whether a tour of cost `new` may follow one of cost `old`. The costs are subtracted exactly,
+/// for as floats two large ones can be equal.
+fn within_threshold(new: u128, old: u128, threshold: f64) -> bool {
+    new <= old || (new - old) as f64 <= threshold
+}
+
 /// Threshold accepting (NetworkX's `threshold_accepting_tsp` defaults: threshold 1 lowered by
 /// 10% after a round with an accepted move, at most 10 rounds without improvement of 100
 /// moves each), from `tour`.
@@ -312,7 +341,7 @@ fn threshold_accepting(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<
             let mut candidate = tour.clone();
             swap_move(&mut candidate, rng);
             let c = dist.tour_cost(&candidate);
-            if c as f64 - cost as f64 <= threshold {
+            if within_threshold(c, cost, threshold) {
                 accepted = true;
                 tour = candidate;
                 cost = c;
@@ -728,8 +757,18 @@ mod tests {
     use super::*;
     use crate::graph::Graph;
 
-    /// Whether some 2-opt reversal or single relocation lowers the cost of a closed tour.
+    /// Whether some 2-opt reversal or single relocation lowers the cost of a closed tour,
+    /// wherever the tour starts.
     fn improvable(dist: &Dist, tour: &[usize]) -> bool {
+        (0..dist.k).any(|start| {
+            let mut t = tour[..dist.k].to_vec();
+            t.rotate_left(start);
+            t.push(t[0]);
+            improvable_behind_start(dist, &t)
+        })
+    }
+
+    fn improvable_behind_start(dist: &Dist, tour: &[usize]) -> bool {
         let k = dist.k;
         let cost = dist.tour_cost(tour);
         for i in 1..k {
@@ -881,6 +920,65 @@ mod tests {
             sorted.sort_unstable();
             assert_eq!(sorted, (0..k).collect::<Vec<_>>());
             assert_eq!((tour[0], tour[k]), (0, 0));
+        }
+    }
+
+    /// Distances of `base` plus `extra`, which lists the ordered pairs row by row.
+    fn shifted(k: usize, extra: &[u128], base: u128) -> Dist {
+        let mut extra = extra.iter();
+        let mut d = vec![0; k * k];
+        for i in 0..k * k {
+            if i / k != i % k {
+                d[i] = base + extra.next().unwrap();
+            }
+        }
+        Dist { k, d }
+    }
+
+    /// The first node once kept its place between its neighbors.
+    #[test]
+    fn two_opt_also_moves_the_first_node() {
+        let extra = [2, 2, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 3, 1, 0, 2];
+        let dist = shifted(5, &extra, 4);
+        let stuck = vec![0, 4, 2, 3, 1, 0];
+        assert_eq!(dist.tour_cost(&stuck), 22);
+        let tour = local_search(&dist, stuck);
+        assert_eq!((tour[0], tour[5]), (0, 0));
+        assert!(dist.tour_cost(&tour) <= 21, "{tour:?}");
+        assert!(!improvable(&dist, &tour), "{tour:?}");
+    }
+
+    /// Every tour of `k` nodes costs `k * base` more, so no decision may depend on `base`. The
+    /// difference of two large costs was once taken after rounding both.
+    #[test]
+    fn threshold_accepting_does_not_depend_on_a_constant() {
+        let extra = [0, 2, 0, 1, 4, 3, 0, 1, 0, 0, 0, 4];
+        for base in [5, 1 << 61, 1 << 100] {
+            let dist = shifted(4, &extra, base);
+            let start = greedy(&dist, 0);
+            let mut rng = Rng::new(0);
+            let (mut first, mut second) = (start.clone(), start.clone());
+            swap_move(&mut first, &mut rng);
+            second.clone_from(&first);
+            swap_move(&mut second, &mut rng);
+            let cost = |t: &[usize]| dist.tour_cost(t);
+            assert_eq!(cost(&first) + 3, cost(&start));
+            assert_eq!(second, start);
+            assert!(within_threshold(cost(&first), cost(&start), 1.0));
+            assert!(!within_threshold(cost(&second), cost(&first), 1.0));
+            assert!(within_threshold(cost(&first) + 1, cost(&first), 1.0));
+        }
+        let mut random = Rng::new(777);
+        for seed in 0..20 {
+            let k = 3 + random.below(5) as usize;
+            let extra: Vec<u128> = (0..k * (k - 1))
+                .map(|_| u128::from(random.below(5)))
+                .collect();
+            let tour = |base| {
+                let dist = shifted(k, &extra, base);
+                threshold_accepting(&dist, greedy(&dist, 0), &mut Rng::new(seed))
+            };
+            assert_eq!(tour(5), tour(1 << 61));
         }
     }
 }

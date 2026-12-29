@@ -318,7 +318,7 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 | `all_simple_paths`, `is_simple_path` | Iterative DFS with `cutoff` (NetworkX ≥ 3.4 semantics), continuing only through neighbors from which a target off the path is within the remaining edges, as a reachability search kept while it stays valid shows | at most `O(n + m)` per node of each path |
 | `hamiltonian_path`, `hamiltonian_cycle` | Exact dynamic programming over subsets; at most 22 nodes | `O(2^n n^2)` bit operations (`n (n - 1) 2^(n - 2)` extensions on a complete graph), `4 · 2^n` bytes |
 | `feedback_arc_set` | Eades–Lin–Smyth ordering, or exact (minimum) by subset DP per strongly connected component of at most 20 nodes | `O(n + m)` per pass; exact `O(2^k k^2)` |
-| `traveling_salesman_problem` | Tour over chosen nodes on the metric closure, expanded into paths; `method`: `christofides`, `greedy`, `two_opt` (2-opt + relocation, `O(1)` move pricing), `simulated_annealing`, `threshold_accepting` (seeded), `exact` (Held–Karp, ≤ 16 nodes) | closure `O(k (n + m) log n)` + method |
+| `traveling_salesman_problem` | Tour over chosen nodes on the metric closure, expanded into paths; `method`: `christofides`, `greedy`, `two_opt` (2-opt + relocation of single nodes, also of the first one, until no move helps; `O(1)` move pricing), `simulated_annealing`, `threshold_accepting` (seeded), `exact` (Held–Karp, ≤ 16 nodes) | closure `O(k (n + m) log n)` + method |
 | `christofides`, `greedy_tsp` | On a complete graph's weights, as NetworkX | `O(n^3)`, `O(n^2)` |
 | `is_tournament`, `tournament_hamiltonian_path`, `score_sequence` | Tournament checks; insertion Hamiltonian path | `O(n^2)` |
 
@@ -487,7 +487,7 @@ their attributes, its edges do not.
 | `power` | `k`-th power: a breadth-first search from every node, no farther than `k` hops | the edges at the nodes within `k - 1` hops of every node: `O(n + m)` for `k = 1`, `O(Σ d(v)^2)` for `k = 2` |
 | `contracted_nodes`, `quotient_graph`, `relabel_nodes` | Contraction, block graphs, renaming (mapping or callable) | `O(n + m)` |
 | `double_edge_swap`, `connected_double_edge_swap`, `directed_edge_swap` | Degree-preserving swaps (connectivity kept by Gkantsidis et al.'s window) | `O(nswap · Δ)` (+ connectivity checks) |
-| `random_reference`, `lattice_reference`, `sigma`, `omega` | Maslov–Sneppen and Sporns reference graphs; small-world coefficients | `O(niter · m · (n + m))` |
+| `random_reference`, `lattice_reference`, `sigma`, `omega` | Maslov–Sneppen and Sporns reference graphs (a graph with fewer than `(n - 1) / 2` edges comes back unchanged: a round makes `floor(2m / (n - 1))` attempts); small-world coefficients | `O(niter · m · (n + m))` |
 
 ## Generators
 
@@ -495,7 +495,7 @@ their attributes, its edges do not.
 `grid_2d_graph`'s `"i,j"`, `hypercube_graph`'s bit strings and the named datasets). Sizes are
 checked before anything is built: more than `2**32 - 2` nodes, or an edge count that cannot be
 allocated, raises `LimitExceededError` (as in the products, complements and line graphs above).
-Deterministic families equal their NetworkX namesakes edge for edge:
+The classic and the named graphs equal their NetworkX namesakes edge for edge:
 
 - Classic: `empty_graph`, `complete_graph`, `cycle_graph`, `path_graph`, `star_graph`,
   `wheel_graph`, `complete_bipartite_graph`, `complete_multipartite_graph`, `turan_graph`,
@@ -504,14 +504,18 @@ Deterministic families equal their NetworkX namesakes edge for edge:
   `binomial_tree`, `caveman_graph`, `connected_caveman_graph`.
 - Named: `karate_club_graph` (Zachary's weights with `weighted=True`; `karate_club_mr_hi` lists
   Mr. Hi's faction), `florentine_families_graph`, `petersen_graph`, `krackhardt_kite_graph`.
-- Random (seeded): `gnp_random_graph` (geometric skipping, `O(n + m)`), `gnm_random_graph`,
+- Random (seeded): `gnp_random_graph` (geometric skipping), `gnm_random_graph`,
   `barabasi_albert_graph`, `powerlaw_cluster_graph`, `watts_strogatz_graph`,
   `newman_watts_strogatz_graph`, `random_regular_graph`, `stochastic_block_model` (geometric
-  skipping per block pair), `planted_partition_graph`, `random_geometric_graph` (grid buckets,
-  expected `O(n + m)`), `random_labeled_tree`, `random_tournament`.
-- Degree sequences: `havel_hakimi_graph`, `is_graphical` (Erdős–Gallai in `O(n log n)`).
+  skipping per block pair), `planted_partition_graph`, `random_geometric_graph` (grid
+  buckets), `random_labeled_tree`, `random_tournament`. Geometric skipping and grid buckets find
+  the edges in (expected) `O(n + m)`. Building the version then sorts the neighbors of every node.
+- Degree sequences: `havel_hakimi_graph` (deterministic, but with
+  [other ties](#deliberate-differences-from-networkx) than NetworkX), `is_graphical`
+  (Erdős–Gallai in `O(n log n)`).
 
-Domains are those of NetworkX: `turan_graph` needs `1 <= r <= n`, `random_regular_graph`
+Domains are those of NetworkX: the offsets of `circulant_graph` may be negative, `turan_graph`
+needs `1 <= r <= n`, `random_regular_graph`
 `d < n` (so no graph without nodes) and `random_labeled_tree` at least one node. Two
 degenerate sizes differ on purpose: `hypercube_graph(0)` is the single node `"0"` (NetworkX
 returns the null graph although `Q_n` has `2**n` nodes), and `full_rary_tree(0, n)` raises
@@ -609,6 +613,10 @@ inputs with a sensible answer, or has a bug:
   ends in proportion to the degrees, so that `p=0` is the Barabási–Albert model. NetworkX counts a
   node that a triangle has reached once more when it is drawn: about half of its graphs with `n=40`,
   `m=3` and `p=0.5` miss edges.
+- `havel_hakimi_graph` joins the node of largest remaining degree to the next largest ones, and takes
+  the smaller number first among equal degrees. NetworkX takes the node that came last to a degree,
+  so that both graphs have the degrees asked for but can have other edges, and it numbers only the
+  nodes of positive degree: for `[0, 1, 1]` it joins 0 and 1.
 - `random_regular_graph` follows the random pairing of edge ends with random switches of edges,
   because the pairing alone prefers some graphs (on 6 nodes with `d=2`, two triangles 31% of the
   time instead of 14%).

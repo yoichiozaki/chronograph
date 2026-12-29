@@ -1120,6 +1120,11 @@ class GeneratorTests(OracleCase):
             (gen.turan_graph(7, 3), nx.turan_graph(7, 3)),
             (gen.circulant_graph(6, [1, 2]), nx.circulant_graph(6, [1, 2])),
             (gen.circulant_graph(4, [0, 4]), nx.circulant_graph(4, [0, 4])),
+            *(
+                (gen.circulant_graph(n, offsets), nx.circulant_graph(n, offsets))
+                for n in (0, 1, 3, 6)
+                for offsets in ([-1], [1, -1], [-2, 1], [-n], [n, -2 * n], [-n - 1], [2**64 - 1], [-(2**64)])
+            ),
             (gen.ladder_graph(4), nx.ladder_graph(4)),
             (gen.circular_ladder_graph(4), nx.circular_ladder_graph(4)),
             (gen.barbell_graph(4, 2), nx.barbell_graph(4, 2)),
@@ -1250,6 +1255,13 @@ class GeneratorTests(OracleCase):
             else:
                 with self.assertRaises(cg.InvalidValueError):
                     gen.havel_hakimi_graph(seq)
+        # Equal degrees are taken in the order of the numbers. NetworkX has other edges.
+        s = gen.havel_hakimi_graph([1, 1, 1, 1, 2])
+        self.assertEqual([s.out_degree(str(i)) for i in range(5)], [1, 1, 1, 1, 2])
+        self.assertEqual(s.edges(), [("0", "4", 1), ("1", "4", 1), ("2", "3", 1)])
+        self.assertEqual(set(nx.havel_hakimi_graph([1, 1, 1, 1, 2]).edges()), {(0, 1), (2, 4), (3, 4)})
+        self.assertEqual(gen.havel_hakimi_graph([0, 1, 1]).edges(), [("1", "2", 1)])
+        self.assertEqual(set(nx.havel_hakimi_graph([0, 1, 1]).edges()), {(0, 1)})
         self.assertFalse(gen.is_graphical([-1, 1]))
         with self.assertRaises(cg.InvalidValueError):
             gen.havel_hakimi_graph([2, -1])

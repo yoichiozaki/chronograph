@@ -2436,6 +2436,27 @@ fn exact_inputs_take_tagged_floats() {
     }
 }
 
+/// An offset names the same step as its remainder.
+#[test]
+fn circulant_offsets_may_be_negative() {
+    let mut s = Session::new();
+    for (n, offsets, edges) in [
+        (3, "[-1]", 3),
+        (5, "[-7, 2]", 5),
+        (5, "[-1, 2]", 10),
+        (0, "[-1]", 0),
+    ] {
+        let created = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"generate","generator":"circulant_graph","args":{{"n":{n},"offsets":{offsets}}}}}"#
+            ),
+        );
+        let size = (int(created.at("nodes")), int(created.at("edges")));
+        assert_eq!(size, (n, edges), "{offsets}");
+    }
+}
+
 /// Valid arguments for every generator.
 fn generator_args(name: &str) -> &'static str {
     match name {
