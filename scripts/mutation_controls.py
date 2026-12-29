@@ -1343,8 +1343,8 @@ MUTATIONS = [
     Mutation(
         "the conservative Datalog policy takes a label for deleted that the other label attribute still provides",
         DATALOG_EDB,
-        "before.into_iter().find(|l| !after.contains(l))?;",
-        "before.into_iter().find(|_| after.len() < usize::MAX)?;",
+        "before.into_iter().filter(|l| !after.contains(l)).min()?;",
+        "before.into_iter().filter(|_| after.len() < usize::MAX).min()?;",
         "conservative_rebuilds_follow_the_facts_that_commits_delete",
         target="datalog",
     ),

@@ -70,7 +70,7 @@ fn raw_arg(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<RawText> {
 }
 
 /// The document: a `str`, or bytes-like data decoded as UTF-8 (or UTF-16 with BOM for RDF/XML).
-fn text_and_format(
+pub(crate) fn text_and_format(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     format: &str,

@@ -166,6 +166,7 @@ PYSHACL_ACCEPTS = {
     "beyond/and-members-node",
     "beyond/node-node-literal",
     "beyond/flags-unknown",  # not a flag of SPARQL's REGEX
+    "beyond/flags-unknown-without-pattern",
     "beyond/NodeShape-path-maxCount-subclass",  # an instance of a subclass of sh:NodeShape
     "beyond/path-non-recursive-in-a-list",
     # It looks at a constraint component when a shape uses it, at a query when it runs it, and there
@@ -1043,7 +1044,7 @@ class PyshaclOracleTests(unittest.TestCase):
             differs = name in (PYSHACL_REJECTS if accepted else PYSHACL_ACCEPTS)
             self.assertEqual(theirs, accepted != differs, name)
             counts[name.split("/")[0], theirs] += 1
-        self.assertEqual(sum(counts.values()), 182)
+        self.assertEqual(sum(counts.values()), 183)
         self.assertEqual((counts["ill-formed", True], counts["beyond", True]), (0, len(PYSHACL_ACCEPTS)))
         self.assertEqual(counts["well-formed", False], len(PYSHACL_REJECTS))
 
