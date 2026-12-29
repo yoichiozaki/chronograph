@@ -286,6 +286,30 @@ export class Chronograph {
   execute(parent, query, params = {}, message = "", timestamp, max_rows) {
     return this.call("execute", { parent, query, params, message, timestamp, max_rows });
   }
+  rdfParse(data, format, options = {}) {
+    return this.#request({ op: "rdf_parse", data, format }, options);
+  }
+  rdfSerialize(snapshot, format = "turtle", options = {}) {
+    return this.#request({ op: "rdf_serialize", snapshot, format }, options);
+  }
+  sparqlQuery(snapshot, query, params = {}, options = {}) {
+    return this.#request({ op: "sparql_query", snapshot, query, params }, options);
+  }
+  sparqlUpdate(parent, update, params = {}, options = {}) {
+    return this.#request({ op: "sparql_update", parent, update, params }, options);
+  }
+  sparqlQueryHistory(snapshot, query, params = {}, since, options = {}) {
+    return this.#request({ op: "sparql_query_history", snapshot, query, params, since }, options);
+  }
+  shaclValidate(data, options = {}) {
+    return this.#request({ op: "shacl_validate", data }, options);
+  }
+  datalog(snapshot, program, options = {}) {
+    return this.#request({ op: "datalog", snapshot, program }, options);
+  }
+  linearProgram(objective, constraints = [], options = {}) {
+    return this.#request({ op: "linear_program", objective, constraints }, options);
+  }
   run(snapshot, algorithm, args = {}) {
     return this.call("run", { snapshot, algorithm, args });
   }
