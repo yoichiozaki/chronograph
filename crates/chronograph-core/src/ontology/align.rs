@@ -469,10 +469,15 @@ impl Entities {
     }
 }
 
-fn builtin(iri: &str) -> bool {
-    [RDF_NS, RDFS_NS, OWL, XSD_NS, SKOS]
+/// Whether an IRI is a term of RDF, RDFS, OWL or XSD.
+pub(crate) fn language_term(iri: &str) -> bool {
+    [RDF_NS, RDFS_NS, OWL, XSD_NS]
         .iter()
         .any(|ns| iri.starts_with(ns))
+}
+
+fn builtin(iri: &str) -> bool {
+    language_term(iri) || iri.starts_with(SKOS)
 }
 
 fn local_name(iri: &str) -> &str {

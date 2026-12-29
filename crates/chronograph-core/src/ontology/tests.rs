@@ -3205,6 +3205,54 @@ fn exact_repair_beats_greedy_when_confidences_mislead() {
 }
 
 #[test]
+fn greedy_conflicts_are_minimal() {
+    // C is below A0, A1 and A2. Two of them are disjoint, but the derivation that is found first
+    // is that of the empty intersection of all three.
+    let a = snapshot(
+        &[
+            (":A2", "owl:disjointWith", ":A0"),
+            (":Bad", "owl:intersectionOf", "_:l"),
+            (":Bad", "rdfs:subClassOf", "owl:Nothing"),
+        ],
+        &[("_:l", &[":A0", ":A1", ":A2"])],
+    );
+    let b = classes(&[], &[], &[(":C", ":B0"), (":C", ":B1"), (":C", ":B2")]);
+    let alignment = [
+        eq(":A0", ":B0", 0.9),
+        eq(":A1", ":B1", 0.8),
+        eq(":A2", ":B2", 0.7),
+    ];
+    let unsatisfiable = |set: &[usize], class: &str| {
+        let mut g = integrate::union(&a, &b).unwrap().branch();
+        for &i in set {
+            let (s, p, o) = alignment[i].triple(Vocabulary::Owl).unwrap();
+            put(&mut g, &s, &p, &o);
+        }
+        reason(&g.commit(""), Profile::OwlRl).is_unsatisfiable(class)
+    };
+    let greedy = RepairOptions::new().with_method(RepairMethod::Greedy);
+    for options in [greedy, RepairOptions::new().with_exact_limit(1)] {
+        let r = repair(&a, &b, &alignment, &options).unwrap();
+        assert_eq!(r.method, RepairMethod::Greedy);
+        assert_eq!(r.removed_correspondences(), vec![alignment[2].clone()]);
+        assert_eq!(r.removed[0].conflicts, vec![0]);
+        let [conflict] = &r.conflicts[..] else {
+            panic!("{:?}", r.conflicts)
+        };
+        let set = &conflict.correspondences;
+        assert_eq!(set, &vec![0, 2]);
+        assert!(unsatisfiable(set, &conflict.class));
+        for i in set {
+            let fewer: Vec<usize> = set.iter().copied().filter(|x| x != i).collect();
+            assert!(!unsatisfiable(&fewer, &conflict.class), "without {i}");
+        }
+        let (s, p, o) = alignment[1].triple(Vocabulary::Owl).unwrap();
+        let unrelated = [s, p, o];
+        assert!(conflict.explanation.iter().all(|x| x.fact != unrelated));
+    }
+}
+
+#[test]
 fn preexisting_unsatisfiability_is_left_alone() {
     let a = classes(
         &[":X", ":Y", ":Bad"],
@@ -3600,6 +3648,58 @@ fn classes_that_only_the_reasoner_finds_have_a_source() {
     assert_eq!(side(":Beast"), one("b"));
     // Cat and Animal are below Beast.
     assert_eq!(out.report.cross_subsumptions, 2);
+}
+
+#[test]
+fn every_class_of_a_taxonomy_has_a_source() {
+    // rdfs8 and rdfs13 put classes below rdfs:Resource and datatypes below rdfs:Literal. All
+    // properties are classes here, also `:likes`, which `b` has as a predicate only.
+    let a = snapshot(
+        &[
+            (":Cat", "rdf:type", "rdfs:Class"),
+            (":Code", "rdf:type", "rdfs:Datatype"),
+        ],
+        &[],
+    );
+    let b = snapshot(
+        &[
+            (":Dog", "rdf:type", "rdfs:Class"),
+            ("rdf:Property", "rdfs:subClassOf", "rdfs:Class"),
+            (":rex", ":likes", ":tom"),
+        ],
+        &[],
+    );
+    // No ontology mentions `:Animal` and `:Pet`.
+    let (mut under, mut over) = (eq(":Cat", ":Animal", 0.9), eq(":Pet", ":Dog", 0.9));
+    (under.relation, over.relation) = (Relation::Subsumed, Relation::Subsumes);
+    let alignment = [under, over];
+    let side = |x: &str| Value::List(vec![Value::Str(x.into())].into());
+    let both = [
+        (":Animal", "b"),
+        (":Cat", "a"),
+        (":Dog", "b"),
+        (":Pet", "a"),
+    ];
+    let rdfs = [(":Code", "a"), (":likes", "b")];
+    for (profile, more) in [(Profile::OwlRl, &[][..]), (Profile::Rdfs, &rdfs[..])] {
+        let options = RepairOptions::new().with_profile(profile);
+        let options = IntegrateOptions::new().with_repair_options(options);
+        let out = integrate(&a, &b, &alignment, &options).unwrap();
+        let sources: BTreeMap<String, Value> = out
+            .taxonomy
+            .nodes()
+            .iter()
+            .map(|n| {
+                let sides = out.taxonomy.node_attr(n, "ontologies").unwrap();
+                (n.to_string(), sides.unwrap())
+            })
+            .collect();
+        let expected = both.iter().chain(more).map(|(c, x)| (id(c), side(x)));
+        assert_eq!(sources, expected.collect(), "{profile:?}");
+        assert_eq!(out.report.classes, sources.len());
+        // Cat is below Animal, and Dog below Pet.
+        assert_eq!(out.report.cross_subsumptions, 2);
+    }
 }
 
 #[test]
