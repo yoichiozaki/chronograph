@@ -3529,6 +3529,8 @@ mod tests {
             pub(crate) static BUCKET_VIEWS: Cell<usize> = const { Cell::new(0) };
             /// Blocks compared with a position to find the entry there.
             pub(crate) static BLOCKS_COMPARED: Cell<usize> = const { Cell::new(0) };
+            /// Variables added to what is in scope in a group of a SPARQL query.
+            pub(crate) static SCOPE_VARIABLES: Cell<usize> = const { Cell::new(0) };
             /// Predecessors examined to extract a cycle after a failed topological sort.
             pub(crate) static CYCLE_PROBES: Cell<usize> = const { Cell::new(0) };
         }

@@ -1322,6 +1322,8 @@ struct Scope {
 
 impl Scope {
     fn add(&mut self, v: &Var) {
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::SCOPE_VARIABLES, 1);
         if !self.known.contains(v) {
             self.known.insert(v.clone());
             self.vars.push(v.clone());
@@ -1425,4 +1427,36 @@ pub(crate) fn compile_with(t: &mut Translator<'_>, q: &ast::Query) -> Result<Pla
         refused: t.refused.take(),
         unasked: std::mem::take(&mut t.unasked),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::graph::work;
+    use crate::rdf::{Format, ParseOptions, parse};
+    use crate::sparql::{QueryOptions, query};
+
+    /// The variables that a query with `depth` groups `open` in each other, the innermost with 50
+    /// variables, adds to scopes.
+    fn additions(open: &str, depth: usize) -> usize {
+        let s = parse("", Format::Turtle, &ParseOptions::default(), "").unwrap();
+        let inner: String = (0..50).map(|i| format!("?s <p:p> ?v{i} . ")).collect();
+        let unclosed = open.matches('{').count() - open.matches('}').count();
+        let (open, close) = (open.repeat(depth), "}".repeat(unclosed * depth));
+        let text = format!("SELECT * {{ {open} {inner} {close} }}");
+        work::take(&work::SCOPE_VARIABLES);
+        query(&s, &text, &QueryOptions::default()).unwrap();
+        work::take(&work::SCOPE_VARIABLES)
+    }
+
+    #[test]
+    fn variables_in_scope_are_computed_once_for_each_group() {
+        for open in ["OPTIONAL {", "GRAPH <g:g> {", "{} UNION {", "{ SELECT * {"] {
+            // A group that has nothing else takes over the scope of the group inside.
+            assert_eq!(additions(open, 32), additions(open, 4), "{open}");
+            // Otherwise each group adds the variables of the group inside once.
+            let open = format!("?s <p:q> ?w . {open}");
+            let (shallow, deep) = (additions(&open, 4), additions(&open, 32));
+            assert!(deep <= 8 * shallow, "{open}: {shallow} and {deep}");
+        }
+    }
 }
