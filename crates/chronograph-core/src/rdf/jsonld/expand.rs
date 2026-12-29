@@ -112,7 +112,7 @@ impl Processor<'_> {
             Value::Object(map) => self.object(ctx, active, value, map, depth, from_map),
             _ if active.is_empty() || active == "@graph" => Ok(Vec::new()),
             _ => {
-                let scoped = self.scoped(ctx.clone(), ctx.scope(active), true, depth)?;
+                let scoped = self.scoped(ctx.clone(), ctx.scope(active), true, value, depth)?;
                 Ok(self.scalar(&scoped, active, value)?.into_iter().collect())
             }
         }
@@ -149,6 +149,7 @@ impl Processor<'_> {
         &mut self,
         outer: &Context,
         active: &str,
+        source: &Json,
         map: &Object,
         from_map: bool,
         depth: usize,
@@ -163,7 +164,7 @@ impl Processor<'_> {
                 ctx = previous;
             }
         }
-        let mut ctx = self.scoped(ctx.clone(), outer.scope(active), true, depth)?;
+        let mut ctx = self.scoped(ctx.clone(), outer.scope(active), true, source, depth)?;
         if let Some(local) = map.get("@context") {
             ctx = self.local(ctx, local, depth)?;
         }
@@ -176,7 +177,7 @@ impl Processor<'_> {
             let mut names: Vec<_> = value.items().iter().filter_map(Json::string).collect();
             cancel::sort(&mut names);
             for name in names {
-                ctx = self.scoped(ctx, before_types.scope(name), false, depth)?;
+                ctx = self.scoped(ctx, before_types.scope(name), false, value, depth)?;
             }
         }
         Ok((ctx, before_types))
@@ -209,8 +210,13 @@ impl Processor<'_> {
                         return Err(self.error(value, "invalid @nest value"));
                     }
                     if name == "@nest" {
-                        let scope =
-                            Rc::new(self.scoped(ctx.clone(), ctx.scope(key), true, depth)?);
+                        let scope = Rc::new(self.scoped(
+                            ctx.clone(),
+                            ctx.scope(key),
+                            true,
+                            value,
+                            depth,
+                        )?);
                         for inner in value.items().iter().rev() {
                             cancel::poll();
                             let inner = inner
@@ -248,7 +254,8 @@ impl Processor<'_> {
         depth: usize,
         from_map: bool,
     ) -> Result<Vec<Item>> {
-        let (ctx, before_types) = self.object_context(outer, active, map, from_map, depth)?;
+        let (ctx, before_types) =
+            self.object_context(outer, active, source, map, from_map, depth)?;
         let entries = self.entries(&ctx, map, active, depth)?;
         let find = |key| entries.iter().find(|e| e.name == key).map(|e| e.value);
         let index = find("@index")
@@ -514,7 +521,7 @@ impl Processor<'_> {
             } else {
                 None
             };
-            let map_context = self.scoped(map_context.clone(), scope, false, depth)?;
+            let map_context = self.scoped(map_context.clone(), scope, false, values, depth)?;
             let expanded = self.iri(ctx, index, true, false)?;
             let custom = ctx.term(key).and_then(|d| d.index.as_deref());
             for mut item in self.element(&map_context, key, values, depth + 1, true)? {

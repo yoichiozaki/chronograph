@@ -738,6 +738,99 @@ fn dictionaries_whose_only_key_is_a_tag_name_are_escaped() {
 }
 
 #[test]
+fn contexts_of_json_ld_are_read_without_tags() {
+    let mut s = Session::new();
+    let quads = |data: &str, contexts: &str| {
+        format!(
+            r#"{{"op":"rdf_parse_dataset","format":"jsonld","data":{},{contexts}}}"#,
+            Json::Str(data.into()).to_text()
+        )
+    };
+    for key in ["$int", "$float", "$map"] {
+        let doc = format!(r#"{{"@id":"urn:s","{key}":"o"}}"#);
+        let remote = format!(r#"{{"@context":"urn:c","@id":"urn:s","{key}":"o"}}"#);
+        let term = format!(r#"{{"$map":{{"{key}":"urn:p"}}}}"#);
+        let scoped = format!(r#"{{"$map":{{"{key}":{{"@id":"urn:p","@context":{term}}}}}}}"#);
+        for request in [
+            quads(&doc, &format!(r#""expand_context":{term}"#)),
+            quads(&doc, &format!(r#""expand_context":{{"@context":{term}}}"#)),
+            quads(
+                &doc,
+                &format!(r#""expand_context":[{{"x":"urn:x"}},{term}]"#),
+            ),
+            quads(&doc, &format!(r#""expand_context":{scoped}"#)),
+            quads(
+                &remote,
+                &format!(r#""contexts":{{"urn:c":{{"@context":{term}}}}}"#),
+            ),
+        ] {
+            assert_eq!(
+                ok(&mut s, &request).at("quads").to_text(),
+                r#"[["urn:s","urn:p","\"o\"",null]]"#,
+                "{request}"
+            );
+        }
+    }
+    // A number is no context, and the wrapper sends float(1.1) and large integers as tags.
+    for number in [
+        "3",
+        r#"{"$int":"3"}"#,
+        r#"{"$float":"inf"}"#,
+        r#"{"$map":5}"#,
+    ] {
+        for contexts in [
+            format!(r#""expand_context":{number}"#),
+            format!(r#""contexts":{{"urn:c":{number}}}"#),
+        ] {
+            let e = err(&mut s, &quads("{}", &contexts));
+            assert_eq!(name(&e), "RequestError");
+            assert_eq!(
+                text(e.at("message")),
+                "a JSON-LD context must be text or an object"
+            );
+        }
+    }
+    let version = |x: &str| quads("{}", &format!(r#""expand_context":{{"@version":{x}}}"#));
+    ok(&mut s, &version(r#"{"$float":"0x3ff199999999999a"}"#));
+    for (x, class, why) in [
+        (
+            r#"{"$int":"1"}"#,
+            "RdfSyntaxError",
+            "invalid @version value",
+        ),
+        (
+            r#"{"$float":"NaN"}"#,
+            "RequestError",
+            "expand_context: NaN is no number of JSON",
+        ),
+        (
+            r#"{"$int":"01"}"#,
+            "RequestError",
+            "expand_context: invalid $int \"01\"",
+        ),
+        (
+            r#"{"$map":5}"#,
+            "RequestError",
+            "expand_context: $map must hold an object",
+        ),
+    ] {
+        let e = err(&mut s, &version(x));
+        assert_eq!(name(&e), class, "{x}");
+        assert!(text(e.at("message")).contains(why), "{}", e.to_text());
+    }
+    let digits = "9".repeat(60);
+    let context = parse(&format!(
+        r#"[-0.5,{{"$int":"-{digits}"}},{{"$float":"0x8000000000000000"}}]"#
+    ));
+    assert_eq!(
+        crate::convert::plain_json(&context.unwrap(), "x")
+            .unwrap()
+            .to_text(),
+        format!("[-0.5,-{digits},-0.0]")
+    );
+}
+
+#[test]
 fn numbers_are_no_dictionaries() {
     let mut s = Session::new();
     ok(
@@ -2526,6 +2619,10 @@ fn exact_inputs_take_tagged_floats() {
         (r#"{"$float":"0.5"}"#, "invalid $float"),
         (r#"{"$float":0.5}"#, "must be a number"),
         (r#"{"$float":"NaN","x":1}"#, "must be a number"),
+        (r#"{"$int":"+5"}"#, "invalid $int \"+5\""),
+        (r#"{"$int":"01"}"#, "invalid $int \"01\""),
+        (r#"{"$int":"-0"}"#, "invalid $int \"-0\""),
+        (r#"{"$int":5}"#, "$int must hold a string, not an integer"),
     ] {
         for request in [
             flow(bad),

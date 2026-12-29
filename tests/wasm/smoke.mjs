@@ -591,6 +591,13 @@ check("JSON-LD uses only supplied contexts and expands named graphs", () => {
     "@id": "urn:s", "urn:p": [label], "http://www.w3.org/1999/02/22-rdf-syntax-ns#type": [{ "@id": "urn:C" }],
   }]);
   assert.throws(() => cg.call("rdf_parse", { ...request, contexts: { "urn:c": 1 } }), (e) => e.name === "RequestError");
+  const terms = { format, data: '{"@id":"urn:s","$int":"o"}' };
+  for (const expand_context of ['{"$int":"urn:p"}', { $int: "urn:p" }, { "@context": { $int: "urn:p" } }]) {
+    assert.deepEqual(cg.call("rdf_parse_dataset", { ...terms, expand_context }).quads, [["urn:s", "urn:p", '"o"', null]]);
+  }
+  for (const expand_context of [3, 3n, Infinity]) {
+    assert.throws(() => cg.call("rdf_parse_dataset", { ...terms, expand_context }), (e) => e.name === "RequestError");
+  }
   assert.throws(() => cg.call("rdf_serialize", { format, snapshot, use_native_types: 1 }), (e) => e.name === "RequestError");
   cg.release([snapshot, next.snapshot, more.snapshot, tagged.snapshot]);
 });

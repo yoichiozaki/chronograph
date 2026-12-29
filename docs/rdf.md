@@ -519,6 +519,8 @@ assert rdf.canonicalize(expanded, "jsonld") == rdf.canonicalize(book)
 same options. `expand_context` gives an initial context, before any in the document: a URL
 in `contexts`, a dictionary with or without the `@context` wrapper, a list or JSON text.
 For example, `rdf.parse('{"count":3}', "jsonld", expand_context={"count":"urn:count"})`.
+The position of a mistake in `expand_context` is the place in the document that needs it (the start,
+or where a scoped context is applied), and the message has the line and the column in `expand_context`.
 In Rust, `Format::JsonLd` uses the defaults. `rdf::jsonld::Options` supplies these options to
 its `parse`, `parse_dataset`, `load_into`, `append_into`, `write` and `serialize` methods;
 `contexts` holds JSON text, and the usual `ParseOptions` supplies `base` and `work_limit` for

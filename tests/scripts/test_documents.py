@@ -167,6 +167,23 @@ def wrong_totals(total: int, guide: str, changes: str) -> list[str]:
     return [f"{where} says {found}, not {right}" for where, (found, right) in stated.items() if found != right]
 
 
+class Wrapper(unittest.TestCase):
+    def test_the_shorthands_have_the_parameters_of_the_wrapper(self) -> None:
+        source = page("site/playground/chronograph.js").split("export class Chronograph {")[1].split("\n}\n")[0]
+        methods = {
+            name: parameters.count(",") + 1 if parameters else 0
+            for name, parameters in re.findall(r"^  (\w+)\((.*)\) \{$", source, re.MULTILINE)
+            if name not in ("constructor", "call")
+        }
+        text = page("docs/wasm.md").split("\nShorthands: ")[1].split("\n`memoryBytes`")[0]
+        documented = {
+            name: parameters.count(",") + 1 if parameters else 0
+            for name, parameters in re.findall(r"`(\w+)\(([^`]*)\)`", text)
+        }
+        self.assertIn("release", methods)
+        self.assertEqual(documented, methods)
+
+
 class Controls(unittest.TestCase):
     def test_a_wrong_or_missing_total_is_found(self) -> None:
         guide, changes = "60 deliberate mutants, each", "- 8 new mutation controls (60 in all), each"

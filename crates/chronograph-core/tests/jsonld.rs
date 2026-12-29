@@ -309,6 +309,63 @@ fn malformed_documents_have_locations_and_codes() {
 }
 
 #[test]
+fn mistakes_in_expand_context_have_no_position_of_another_text() {
+    let late = "\n\n{\"t\":{\"@id\":\"urn:t\",\"@protected\":true},\"C\":{\"@id\":\"urn:C\",\"@context\":{\"t\":\"urn:x\"}}}";
+    let typed = "{\"@id\":\"urn:s\",\n\"@type\":\"C\"}";
+    let at_redefinition = late.find("\"urn:x").unwrap() - 1;
+    for (doc, context, at, message) in [
+        (
+            "{}",
+            "{\n\n\n  \"@context\": { bad }\n}",
+            (1, 1, 0),
+            "invalid JSON: expected a string key: in expand_context at line 4, column 17"
+                .to_string(),
+        ),
+        (
+            "{}",
+            "{\n\n\"a\":\"b\",\"b\":\"a\"}",
+            (1, 1, 0),
+            "cyclic IRI mapping: in expand_context at line 3, column 5".to_string(),
+        ),
+        // A scoped context is applied where the document needs it.
+        (
+            typed,
+            late,
+            (2, 9, typed.find("\"C\"").unwrap()),
+            format!(
+                "protected term redefinition: in expand_context at line 3, column {at_redefinition}"
+            ),
+        ),
+        // After `expand_context`, a mistake of the document has its place there.
+        (
+            "{\n\"@context\":1}",
+            late,
+            (2, 12, 13),
+            "invalid local context".to_string(),
+        ),
+    ] {
+        let ld = Options {
+            expand_context: Some(context.into()),
+            ..Options::default()
+        };
+        let err = ld.parse_dataset(doc, None).unwrap_err();
+        assert_eq!(err.rdf_position(), Some(at), "{err}");
+        assert!(
+            matches!(&err, Error::RdfSyntax { message: m, .. } if *m == message),
+            "{err}"
+        );
+    }
+    // The same definition is no redefinition, wherever it was read.
+    let context = r#"{"t":{"@id":"urn:t","@protected":true,"@context":{"u":"urn:u"}}}"#;
+    let ld = Options {
+        expand_context: Some(context.into()),
+        ..Options::default()
+    };
+    let doc = format!(r#"{{"@context":{context},"@id":"urn:s","t":{{"@id":"urn:o","u":1}}}}"#);
+    assert_eq!(ld.parse_dataset(&doc, None).unwrap().quads().len(), 2);
+}
+
+#[test]
 fn a_property_scope_can_remove_protection_only_in_its_own_branch() {
     let doc = r#"{"@context":{
         "t":{"@id":"urn:original","@protected":true},

@@ -8,7 +8,7 @@ use chronograph_core::rdf::{
 use chronograph_core::{Error, Graph, Snapshot};
 
 use crate::args::Args;
-use crate::convert::{ApiError, dict, uint};
+use crate::convert::{ApiError, dict, plain_json, uint};
 use crate::json::{Json, obj};
 use crate::library::Output;
 
@@ -57,15 +57,20 @@ pub(crate) fn rdf_error(text: &str, e: Error) -> ApiError {
     }
 }
 
-fn format(a: &Args, default: Option<&'static str>) -> Result<Format, ApiError> {
+/// The RDF format that the field `field` names.
+pub(crate) fn format(
+    a: &Args,
+    field: &str,
+    default: Option<&'static str>,
+) -> Result<Format, ApiError> {
     let name = match default {
-        Some(d) => a.str_or("format", d)?,
-        None => a.str("format")?,
+        Some(d) => a.str_or(field, d)?,
+        None => a.str(field)?,
     };
     Format::from_name(name).ok_or_else(|| {
         ApiError::request(format!(
             "{} must be \"ntriples\", \"nquads\", \"turtle\", \"trig\", \"rdfxml\" or \"jsonld\", not {name:?}",
-            a.field("format")
+            a.field(field)
         ))
     })
 }
@@ -84,17 +89,17 @@ fn parse_options(a: &Args) -> Result<ParseOptions, ApiError> {
     })
 }
 
-fn context_text(value: &Json, initial: bool) -> Result<String, ApiError> {
+fn context_text(value: &Json, what: &str, initial: bool) -> Result<String, ApiError> {
     if let Json::Str(text) = value {
         return Ok(text.clone());
     }
-    if !matches!(value, Json::Obj(_)) && !(initial && matches!(value, Json::Arr(_))) {
+    if dict(value).is_none() && !(initial && matches!(value, Json::Arr(_))) {
         return Err(ApiError::request(
             "a JSON-LD context must be text or an object",
         ));
     }
     let mut text = String::new();
-    value.write(&mut text);
+    plain_json(value, what)?.write(&mut text);
     Ok(text)
 }
 
@@ -108,7 +113,7 @@ fn jsonld(a: &Args) -> Result<JsonLd, ApiError> {
     let mut options = JsonLd {
         expand_context: a
             .opt("expand_context")
-            .map(|v| context_text(v, true))
+            .map(|v| context_text(v, "expand_context", true))
             .transpose()?,
         rdf_direction: direction(a)?,
         ..JsonLd::default()
@@ -118,14 +123,18 @@ fn jsonld(a: &Args) -> Result<JsonLd, ApiError> {
         for (url, doc) in entries {
             options
                 .contexts
-                .insert(url.clone(), context_text(doc, false)?);
+                .insert(url.clone(), context_text(doc, "contexts", false)?);
         }
     }
     Ok(options)
 }
 
 fn dataset(a: &Args) -> Result<rdf::Dataset, ApiError> {
-    let (text, format, base) = (a.str("data")?, format(a, None)?, a.opt_str("base")?);
+    let (text, format, base) = (
+        a.str("data")?,
+        format(a, "format", None)?,
+        a.opt_str("base")?,
+    );
     match format {
         Format::JsonLd => jsonld(a)?.parse_dataset(text, base),
         _ => rdf::parse_dataset(text, format, base),
@@ -135,7 +144,11 @@ fn dataset(a: &Args) -> Result<rdf::Dataset, ApiError> {
 
 /// Reads the document of the request into `g` and commits.
 fn import_and_commit(mut g: Graph, a: &Args, append: bool) -> Result<Snapshot, ApiError> {
-    let (text, format, options) = (a.str("data")?, format(a, None)?, parse_options(a)?);
+    let (text, format, options) = (
+        a.str("data")?,
+        format(a, "format", None)?,
+        parse_options(a)?,
+    );
     match (format, append) {
         (Format::JsonLd, true) => jsonld(a)?.append_into(&mut g, text, &options),
         (Format::JsonLd, false) => jsonld(a)?.load_into(&mut g, text, &options),
@@ -181,7 +194,7 @@ pub(crate) fn run(
             Output::Snapshot(import_and_commit(g, a, op == "rdf_append")?)
         }
         "rdf_serialize" => {
-            let (s, format) = (snapshot("snapshot")?, format(a, Some("turtle"))?);
+            let (s, format) = (snapshot("snapshot")?, format(a, "format", Some("turtle"))?);
             let mut prefixes = Prefixes::new();
             for (prefix, namespace) in a.opt_labels("prefixes")?.unwrap_or_default() {
                 prefixes.insert(prefix, namespace)?;
@@ -375,6 +388,16 @@ mod tests {
             ),
             (1, 34, 33)
         );
+        // `data` has no fourth line: the message says where the mistake in `expand_context` is.
+        let e = err(
+            &mut s,
+            r#"{"op":"rdf_parse","data":"{}","format":"jsonld","expand_context":"{\n\n\n  \"@context\": { bad }\n}"}"#,
+        );
+        assert_eq!(
+            text(get(&e, "message")),
+            "RDF syntax error at line 1, column 1 (offset 0): invalid JSON: expected a string key: in expand_context at line 4, column 17"
+        );
+        assert_eq!(int(get(&e, "line")), 1);
         let e = err(&mut s, r#"{"op":"rdf_parse","data":"","format":"rdfa"}"#);
         assert_eq!(text(get(&e, "name")), "RequestError");
         let e = err(&mut s, r#"{"op":"rdf_serialize","snapshot":99}"#);
