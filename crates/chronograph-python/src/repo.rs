@@ -12,7 +12,7 @@ use core::Remote;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
+use pyo3::types::{PyBool, PyDict, PyList, PyString};
 
 use crate::arg::{self, Items};
 use crate::cancel::{self, Compute, Failure, list, program};
@@ -34,7 +34,7 @@ pub(crate) fn seconds(what: &str, seconds: f64, positive: bool) -> PyResult<Dura
         .filter(|d| !(positive && d.is_zero()))
         .ok_or_else(|| {
             core::Error::InvalidArgument(format!(
-                "{what} must be a finite number of seconds {} 0, not {seconds}",
+                "{what} must be a finite number of seconds {} 0 and < 2**64, not {seconds:?}",
                 if positive { ">" } else { ">=" }
             ))
         })
@@ -588,7 +588,7 @@ impl PyRepository {
     /// host accepts local connections only; ``"0.0.0.0"`` or ``"::"`` accepts any. There is no
     /// TLS: across untrusted networks, put a TLS-terminating proxy or an SSH tunnel in front.
     /// Returns the running RepositoryServer (a context manager; ``stop()`` ends it).
-    /// RepositoryError if the address cannot be bound.
+    /// InvalidValueError for an empty host, RepositoryError if the address cannot be bound.
     #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None, read_token = None))]
     fn serve(
         &self,
@@ -599,6 +599,12 @@ impl PyRepository {
         read_token: Option<String>,
     ) -> PyResult<PyRepositoryServer> {
         cancel::check(py)?;
+        if host.is_empty() {
+            return Err(core::Error::InvalidArgument(
+                "host must not be empty".into(),
+            ))
+            .py();
+        }
         let path = self.inner.path().to_path_buf();
         let duration = lock_timeout(self.lock_timeout)?;
         let mut options = core::ServerOptions::new();
@@ -649,14 +655,7 @@ impl PyRepository {
         let mut keep = Vec::new();
         if let Some(ids) = keep_commits.given() {
             // One ID would be taken apart, and an empty text or a missing ref would keep nothing.
-            if ids.is_none() || ids.is_instance_of::<PyString>() || ids.is_instance_of::<PyBytes>()
-            {
-                return Err(PyTypeError::new_err(format!(
-                    "keep_commits must be an iterable of commit IDs, not {}",
-                    type_name(ids)
-                )));
-            }
-            for id in cancel::items(ids)? {
+            for id in cancel::sequence(ids, "keep_commits must be an iterable of commit IDs")? {
                 keep.push(parse_id(&id?.extract::<String>()?)?);
             }
         }
@@ -742,7 +741,7 @@ pub(crate) fn _open_repository(
 /// reports (NotFastForwardError, CommitNotFoundError, ...) are raised as such. Creating one
 /// does not connect. Pickles with its URL, token and timeout; the token is in the pickle in plain
 /// text, so keep it as secret as the token itself.
-#[pyclass(name = "RemoteRepository", module = "chronograph", frozen)]
+#[pyclass(name = "RemoteRepository", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyRemoteRepository {
     inner: core::RemoteRepository,
     token: Option<String>,
@@ -835,7 +834,7 @@ pub(crate) fn _open_remote_repository(
 /// the requests in progress. ``wait()`` blocks until another thread stops it, so a program whose
 /// only job is to serve can end with ``server.wait()`` (Ctrl+C interrupts it) followed by
 /// ``server.drain()``.
-#[pyclass(name = "RepositoryServer", module = "chronograph", frozen)]
+#[pyclass(name = "RepositoryServer", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyRepositoryServer {
     server: Mutex<Option<core::RepositoryServer>>,
     url: String,
@@ -1034,7 +1033,7 @@ enum TxState {
 }
 
 /// One change of a repository ref as a context manager (see ``Repository.transaction``).
-#[pyclass(name = "Transaction", module = "chronograph")]
+#[pyclass(name = "Transaction", module = "chronograph", weakref)]
 pub(crate) struct PyTransaction {
     repo: Py<PyRepository>,
     name: String,

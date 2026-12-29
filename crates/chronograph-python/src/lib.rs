@@ -139,6 +139,17 @@ fn to_py_err(e: core::Error) -> PyErr {
             let details: Vec<ConflictTuple> = conflicts.into_iter().map(conflict_tuple).collect();
             exc::ReplayConflictError::new_err((msg, details, version))
         }
+        E::Io {
+            raw_os_error: Some(code),
+            ..
+        } => {
+            // On Windows OSError translates the fourth argument (winerror) to errno.
+            #[cfg(windows)]
+            let args = (0, msg, None::<String>, code);
+            #[cfg(not(windows))]
+            let args = (code, msg);
+            exc::RepositoryError::new_err(args)
+        }
         E::Io { .. } => exc::RepositoryError::new_err((msg,)),
         E::Locked(_) => exc::RepositoryLockedError::new_err((msg,)),
         E::CommitNotFound(id) => exc::CommitNotFoundError::new_err((msg, id)),
@@ -2174,7 +2185,7 @@ incremental::index_methods! {
 /// attributes. Usable as a change set for Graph.apply_diff(). Lists produced by diff() are sorted
 /// by node IDs (attribute changes then by key), with undirected edges reported as u <= v; a Diff
 /// constructed directly keeps the given order.
-#[pyclass(name = "Diff", module = "chronograph", frozen)]
+#[pyclass(name = "Diff", module = "chronograph", frozen, weakref)]
 struct PyDiff {
     /// Shared, so that native work on a change set (replay, composition, inversion) can take a
     /// handle in O(1) and run with the interpreter detached.
@@ -3490,6 +3501,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(repo::_open_remote_repository, m)?)?;
     m.add_function(wrap_pyfunction!(_draft, m)?)?;
     m.add_function(wrap_pyfunction!(cancel::_watched, m)?)?;
+    m.add_function(wrap_pyfunction!(cancel::_sequence_allowed, m)?)?;
     m.add_function(wrap_pyfunction!(_query, m)?)?;
     m.add_class::<incremental::PyPageRankIndex>()?;
     m.add_class::<incremental::PyLocalIndex>()?;

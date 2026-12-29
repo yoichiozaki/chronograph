@@ -249,6 +249,11 @@ fn jsonld_options(
 fn prefixes_arg(prefixes: Vec<(String, String)>) -> PyResult<Prefixes> {
     let mut p = Prefixes::new();
     for (prefix, namespace) in prefixes {
+        if p.get(&prefix).is_some() {
+            return Err(crate::exc::InvalidValueError::new_err(format!(
+                "prefix {prefix:?} is bound twice"
+            )));
+        }
         p.insert(&prefix, &namespace).map_err(rdf_err)?;
     }
     Ok(p)

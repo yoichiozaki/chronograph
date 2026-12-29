@@ -64,7 +64,7 @@ fn node_rows<'py>(py: Python<'py>, from: &[Vec<Option<Term>>]) -> PyResult<Bound
 /// None)``. ``service``, called with an IRI and the text of a query, answers the ``SERVICE`` patterns with
 /// ``chronograph.sparql.Solutions``.
 #[pyfunction]
-#[pyo3(signature = (snapshot, text, bindings=Vec::new(), base=None, now=None, seed=0, max_solutions=None, service=None))]
+#[pyo3(signature = (snapshot, text, bindings=Vec::new(), base=None, now=None, seed=0, max_solutions=None, service=None, form=None))]
 #[allow(clippy::too_many_arguments)]
 fn _sparql_query<'py>(
     py: Python<'py>,
@@ -76,6 +76,7 @@ fn _sparql_query<'py>(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
     #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
     service: Option<Py<PyAny>>,
+    form: Option<String>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let kept = Kept::default();
     let service = service.map(|function| Outside::new(function, &kept));
@@ -89,7 +90,19 @@ fn _sparql_query<'py>(
     };
     let s = snapshot.inner.clone();
     let result = py
-        .compute(|| sparql::query(&s, text, &options))?
+        .compute(|| {
+            let Some(expected) = form else {
+                return sparql::query(&s, text, &options);
+            };
+            let query = sparql::Query::parse(text, options.base.as_deref())?;
+            if query.form() != expected {
+                return Err(core::Error::InvalidArgument(format!(
+                    "expected {expected}, got {}",
+                    query.form()
+                )));
+            }
+            query.run(&s, &options)
+        })?
         .map_err(|e| kept.raised(e, |e| error(text, e)))?;
     answer(py, result)
 }

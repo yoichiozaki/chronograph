@@ -14,7 +14,7 @@ Example::
     from chronograph import rdf, sparql
 
     s = rdf.parse('<http://ex/a> <http://ex/knows> <http://ex/b> .', "nt")
-    rows = sparql.query(s, "SELECT ?who { <http://ex/a> <http://ex/knows>+ ?who }")
+    rows = sparql.select(s, "SELECT ?who { <http://ex/a> <http://ex/knows>+ ?who }")
     assert list(rows) == [{"who": "http://ex/b"}]
 """
 
@@ -54,9 +54,12 @@ __all__ = [
     "StandingQuery",
     "Triples",
     "UpdateResult",
+    "ask",
+    "construct",
     "query",
     "query_history",
     "read_results",
+    "select",
     "standing_query",
     "to_json",
     "to_xml",
@@ -230,11 +233,25 @@ def query(
     pattern reads a parallel edge that is no triple or attributes that are no annotation, whatever
     the query returns.
     """
+    return _query(snapshot, text, params, base, now, seed, max_solutions, service, None)
+
+
+def _query(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None,
+    base: str | None,
+    now: datetime.datetime | str | None,
+    seed: SupportsIndex,
+    max_solutions: SupportsIndex | None,
+    service: Callable[[str, str], Solutions] | None,
+    form: str | None,
+) -> QueryResult:
     bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
     if isinstance(now, datetime.datetime):
         now = now.isoformat()
     _callable("service", service)
-    kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions, service)
+    kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions, service, form)
     if kind == "graph":
         return Triples(tuple(rdf.Triple(*t) for t in _watched(a)))
     return _result(kind, a, b)
@@ -247,6 +264,60 @@ def _callable(name: str, function: object) -> None:
 
 def _result(kind: str, a: Any, b: Any) -> Solutions | bool:
     return bool(a) if kind == "ask" else Solutions(tuple(a), tuple(b))
+
+
+def select(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None = None,
+    *,
+    base: str | None = None,
+    now: datetime.datetime | str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+    service: Callable[[str, str], Solutions] | None = None,
+) -> Solutions:
+    """Run a ``SELECT`` with the arguments of :func:`query`.
+    Raise :class:`~chronograph.InvalidValueError` for another query form."""
+    result = _query(snapshot, text, params, base, now, seed, max_solutions, service, "SELECT")
+    assert isinstance(result, Solutions)
+    return result
+
+
+def ask(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None = None,
+    *,
+    base: str | None = None,
+    now: datetime.datetime | str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+    service: Callable[[str, str], Solutions] | None = None,
+) -> bool:
+    """Run an ``ASK`` with the arguments of :func:`query`.
+    Raise :class:`~chronograph.InvalidValueError` for another query form."""
+    result = _query(snapshot, text, params, base, now, seed, max_solutions, service, "ASK")
+    assert isinstance(result, bool)
+    return result
+
+
+def construct(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None = None,
+    *,
+    base: str | None = None,
+    now: datetime.datetime | str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+    service: Callable[[str, str], Solutions] | None = None,
+) -> Triples:
+    """Run a ``CONSTRUCT`` with the arguments of :func:`query`.
+    Raise :class:`~chronograph.InvalidValueError` for another query form."""
+    result = _query(snapshot, text, params, base, now, seed, max_solutions, service, "CONSTRUCT")
+    assert isinstance(result, Triples)
+    return result
 
 
 @dataclass(frozen=True)
@@ -264,7 +335,7 @@ class StandingQuery:
     """An immutable SPARQL index. Create one with :func:`standing_query`, move a copy with
     :meth:`at`. Every version remains usable. Copies share state and cannot be pickled."""
 
-    __slots__ = ("_native", "_result")
+    __slots__ = ("__weakref__", "_native", "_result")
 
     def __init__(self, native: _StandingSparql) -> None:
         if not isinstance(native, _StandingSparql):

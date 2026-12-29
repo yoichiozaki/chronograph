@@ -13,7 +13,7 @@ use chronograph_core::algorithms as alg;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyFloat, PyInt, PyTuple, PyType};
 
 use crate::cancel::items;
 use crate::lp::int_to_big;
@@ -211,9 +211,8 @@ impl<T: Number> Number for Vec<T> {
     /// Each item is read before the next one is asked for: a sequence can make them in one object.
     fn read(obj: &Bound<'_, PyAny>, name: &dyn Display) -> PyResult<Self> {
         // As ``PySequence_Check`` tells a sequence. For ``collections.abc``, NumPy's arrays are none.
-        let sequence = !obj.is_instance_of::<PyDict>()
-            && !obj.is_instance_of::<PyString>()
-            && special(obj, "__getitem__")?.is_some();
+        let sequence =
+            crate::cancel::_sequence_allowed(obj)? && special(obj, "__getitem__")?.is_some();
         if !sequence {
             return Err(wrong_type(obj, name, "a sequence"));
         }

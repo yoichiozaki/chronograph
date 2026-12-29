@@ -38,7 +38,7 @@ v1 = rdf.parse(
 )
 
 # SELECT: one row per solution, each value the node ID of an RDF term (None when unbound).
-rows = sparql.query(v1, f"""
+rows = sparql.select(v1, f"""
     PREFIX : <{EX}>
     SELECT ?who ?age {{ :alice :knows+ ?who . ?who :age ?age }} ORDER BY DESC(?age)""")
 assert rows.variables == ("who", "age")
@@ -51,17 +51,17 @@ assert json.loads(sparql.to_json(rows))["results"]["bindings"][0]["age"] == {
 }
 
 # ASK is a bool; CONSTRUCT and DESCRIBE are triples, which can become a snapshot.
-assert sparql.query(v1, f"ASK {{ <{EX}bob> <{EX}knows> <{EX}carol> }}") is True
-inverse = sparql.query(v1, f"CONSTRUCT {{ ?b <{EX}knownBy> ?a }} WHERE {{ ?a <{EX}knows> ?b }}")
+assert sparql.ask(v1, f"ASK {{ <{EX}bob> <{EX}knows> <{EX}carol> }}") is True
+inverse = sparql.construct(v1, f"CONSTRUCT {{ ?b <{EX}knownBy> ?a }} WHERE {{ ?a <{EX}knows> ?b }}")
 assert len(inverse) == 3
 assert rdf.triples(inverse.to_snapshot("inverse"))[0].predicate == EX + "knownBy"
 
 # Parameters bind variables before evaluation; Python values become literals.
 older = f"PREFIX : <{EX}> SELECT ?who {{ ?who :age ?age FILTER(?age > ?min) }}"
-assert sparql.query(v1, older, {"min": 30}).column("who") == [EX + "alice", EX + "carol"]
+assert sparql.select(v1, older, {"min": 30}).column("who") == [EX + "alice", EX + "carol"]
 
 # An annotation is matched together with its triple.
-since = sparql.query(v1, f"PREFIX : <{EX}> SELECT ?who ?year {{ ?who :knows ?whom {{| :since ?year |}} }}")
+since = sparql.select(v1, f"PREFIX : <{EX}> SELECT ?who ?year {{ ?who :knows ?whom {{| :since ?year |}} }}")
 assert list(since) == [{"who": EX + "carol", "year": rdf.literal(2019)}]
 ```
 
@@ -84,6 +84,10 @@ runs a query on a snapshot that holds RDF (a directed multigraph, as `rdf.parse`
   new lineage under the RDF mapping, and `serialize(format)` writes them as a document.
   `DESCRIBE` gives the concise bounded description of each resource: its triples in the default
   graph and, recursively, those of the blank nodes they lead to.
+
+When you know the result type, use `sparql.select` for `Solutions`, `sparql.ask` for `bool`
+or `sparql.construct` for `Triples`. They take the same arguments as `query` and raise
+`InvalidValueError` for another query form. Use `query` for `DESCRIBE`.
 
 `params`, any mapping, maps variables (`x`, or `?x` as in a query) to node IDs (`str`) or to Python values
 that `rdf.literal` turns into literals (`int`, `float`, `bool`, `Decimal`, `date`, `datetime`); anything
@@ -132,7 +136,7 @@ the snapshot's edge keys, which is kept with the snapshot for the next queries.
 
 ```python
 people = rdf.parse("@prefix : <http://ex/> . :ann :age 41 ; :says 'hi, you'@en .", "turtle")
-said = sparql.query(people, "SELECT ?who ?age ?text { ?who <http://ex/age> ?age ; <http://ex/says> ?text }")
+said = sparql.select(people, "SELECT ?who ?age ?text { ?who <http://ex/age> ?age ; <http://ex/says> ?text }")
 assert said.to_csv() == 'who,age,text\r\nhttp://ex/ann,41,"hi, you"\r\n'
 assert said.to_tsv() == '?who\t?age\t?text\n<http://ex/ann>\t41\t"hi, you"@en\n'
 ```
@@ -298,7 +302,7 @@ prologue = f"PREFIX : <{EX}> PREFIX rdf: <{rdf.RDF}> "
 
 
 def causes(pattern):
-    return sparql.query(claims, f"{prologue} SELECT ?what ?cause {{ {pattern} }} ORDER BY ?what").rows
+    return sparql.select(claims, f"{prologue} SELECT ?what ?cause {{ {pattern} }} ORDER BY ?what").rows
 
 
 flu, cold = (EX + "flu", EX + "virus"), (EX + "cold", EX + "rain")
@@ -316,7 +320,7 @@ sparql.update(g, prologue + """
     INSERT { ?s ?p ?o ~ ?r {| :doubtedBy ?who |} }
     WHERE { ?s ?p ?o ~ ?r {| :source ?source |} . ?who :doubts <<( ?s ?p ?o )>> }""")
 who = "SELECT ?who { :flu :causedBy ?cause {| :source :icd ; :doubtedBy ?who |} }"
-assert sparql.query(g.commit("doubts"), prologue + who).column("who") == [EX + "bob"]
+assert sparql.select(g.commit("doubts"), prologue + who).column("who") == [EX + "bob"]
 ```
 
 One triple can have several reifiers and annotations, written one after the other
@@ -921,10 +925,10 @@ triple is an error only where the evaluation comes to it.
 nodes = " . ".join(f":n{i} :next :n{i + 1}" for i in range(2000))
 chain = rdf.parse(f"PREFIX : <{EX}> {nodes} .", "turtle")
 first = f"PREFIX : <{EX}> SELECT ?a ?c {{ ?a :next ?b . ?b :next ?c }}"
-assert len(sparql.query(chain, first + " LIMIT 5", max_solutions=5)) == 5  # no step went further
-assert sparql.query(chain, first + " LIMIT 5").rows == sparql.query(chain, first).rows[:5]
+assert len(sparql.select(chain, first + " LIMIT 5", max_solutions=5)) == 5  # no step went further
+assert sparql.select(chain, first + " LIMIT 5").rows == sparql.select(chain, first).rows[:5]
 path = f"PREFIX : <{EX}> SELECT ?x {{ :n0 (:next+)? ?x }}"
-assert len(sparql.query(chain, path + " LIMIT 3", max_solutions=3)) == 3
+assert len(sparql.select(chain, path + " LIMIT 3", max_solutions=3)) == 3
 ```
 
 Some answers need everything first: `ORDER BY`, `GROUP BY` and aggregates, the right side of a `MINUS`,

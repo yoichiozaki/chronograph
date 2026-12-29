@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 
 use chronograph_core as core;
 use core::cancel::{self, CancelToken};
-use pyo3::exceptions::{PyAttributeError, PyRuntimeError};
+use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyIterator, PyList, PyTuple, PyType};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyString, PyTuple, PyType};
 
 use crate::repo::seconds;
 use crate::{arg, cannot_pickle, check_arity, to_py_err};
@@ -365,6 +365,39 @@ impl Watched {
         drop(objects);
         self.items.bind(py).clone().next().transpose()
     }
+}
+
+/// Exclude objects whose iteration would silently give characters, bytes, keys or unordered values.
+/// The caller still checks the operation it needs (iteration or indexing).
+#[pyfunction]
+pub(crate) fn _sequence_allowed(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    static EXCLUDED: PyOnceLock<Py<PyTuple>> = PyOnceLock::new();
+    let py = obj.py();
+    let excluded = EXCLUDED.get_or_try_init(py, || {
+        let abc = py.import("collections.abc")?;
+        let types = [
+            py.get_type::<PyString>().into_any(),
+            py.get_type::<PyBytes>().into_any(),
+            py.get_type::<PyByteArray>().into_any(),
+            abc.getattr("Mapping")?,
+            abc.getattr("Set")?,
+        ];
+        Ok::<_, PyErr>(PyTuple::new(py, types)?.unbind())
+    })?;
+    Ok(!obj.is_instance(excluded.bind(py))?)
+}
+
+pub(crate) fn sequence<'py>(
+    obj: &Bound<'py, PyAny>,
+    what: &str,
+) -> PyResult<impl Iterator<Item = PyResult<Bound<'py, PyAny>>> + use<'py>> {
+    if obj.is_none() || !_sequence_allowed(obj)? {
+        return Err(PyTypeError::new_err(format!(
+            "{what}, not {}",
+            crate::type_name(obj)
+        )));
+    }
+    items(obj)
 }
 
 /// The items of an iterable, as long as nothing stops the call (see [`Objects::read`]).

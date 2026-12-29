@@ -84,8 +84,9 @@ graph (diffs, merges, histories, serialization and digests include them).
 
 - **Values** are `bool`, `int` (64-bit signed: `-2**63..=2**63-1`, otherwise
   `LimitExceededError`), `float` (64-bit), `str`, lists and maps with `str` keys, nested at most
-  32 levels (a scalar has depth 0). In Python, sequences (`list`, `tuple`, `range`, ...; not
-  bytes-like objects) are stored as lists and mappings as dicts; reads return `list` and `dict`.
+  32 levels (a scalar has depth 0). In Python, sequences (`list`, `tuple`, `range`, `array.array`,
+  ...) are stored as lists of their elements and mappings as dicts; reads return `list` and `dict`.
+  `bytes`, `bytearray` and `memoryview` are not attribute values.
   Other types raise `TypeError`. Rust: `Value` and `Attrs`.
 - **No null attributes.** `None` may appear inside lists and maps, but an attribute itself is
   never null: setting one to `None` raises `InvalidValueError` (remove it with `del_node_attr`
@@ -1203,7 +1204,7 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   replaces it atomically (`commit_id=None` deletes the ref); otherwise it raises `RefConflictError`
   (`.expected`, `.actual`) and changes nothing. Deleting a ref that does not exist
   (`commit_id=None`, `expected=None`) is a no-op, also when the name is a prefix of nested refs,
-  which stay. Waiting longer than `lock_timeout` seconds (default 10) for another writer raises
+  which stay. Waiting longer than `lock_timeout` seconds (default 10, `0 <= lock_timeout < 2**64`) for another writer raises
   `RepositoryLockedError` (also a `TimeoutError`); a lock file left by a crashed process must be
   deleted by hand. Creating a ref also waits for the locks of refs that cannot exist beside it:
   those above and below it (`a` and `a/b`), and those whose names differ only in letter case. So of
@@ -1309,7 +1310,7 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   would delete; both wait for writers that are at work, for at most `lock_timeout` after a temporary file
   has last changed. The same from a shell:
   `python -m chronograph gc PATH [--min-age SECONDS] [--keep COMMIT] [--dry-run] [--json]`.
-- **What stays.** The histories of all refs and of `keep_commits` (an iterable of commit IDs; one ID
+- **What stays.** The histories of all refs and of `keep_commits` (a sequence of commit IDs; one ID
   alone raises `TypeError`) stay, with all that was merged into them, and so does every commit
   younger than `min_age_seconds`, with its history. The age of a commit counts from when it was last
   stored or fetched (also when it was there already), or from when a ref let go of it. It protects
@@ -1358,7 +1359,8 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
 - `repo.serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` serves a repository from
   background threads and returns a `RepositoryServer` (`.url`, `.address`, `.running`, `stop()`,
   `drain(timeout=30.0)`, `wait(timeout=None)`, a context manager that stops it on exit). Port 0
-  picks a free port; the default host accepts local connections only. With a `token` (visible ASCII
+  picks a free port; the default host accepts local connections only. An empty host raises
+  `InvalidValueError`. With a `token` (visible ASCII
   without spaces), every request must send it as `Authorization: Bearer <token>`. A `read_token`
   allows reading only, for replicas, fetchers and analysts: with it a client can `fetch`, `pull`,
   `clone_from` and read refs, while a `push` raises `RepositoryError` and changes nothing; without
@@ -1586,6 +1588,14 @@ An instance of a subclass of `str` is likewise its characters, whatever its clas
 hashes or formatting. A constant of a class that inherits from `str` and `Enum`, an `rdflib.URIRef`
 and the plain text name the same node, also in `PageRankResult.score`, in the `column` of a result
 and as the keys of a mapping, and what is returned is always a plain `str`.
+If two keys have the same characters in a mapping stored as a value, query parameters or RDF
+prefixes, the second raises `InvalidValueError` rather than replacing the first.
+
+For positional inputs, a `str`, `bytes`, `bytearray`, mapping or set raises `TypeError`. This
+includes each edge of `from_edges`, each correspondence of an alignment, a Datalog fact,
+`keep_commits`, the commodities of a flow and the objective, constraints, bounds and dense
+rows of a linear program. A sparse row is explicitly a mapping from index to coefficient.
+Where an iterable is accepted, a generator still works.
 
 Static algorithms reject repeated mapping keys after conversion to node IDs, ordered pairs
 of IDs or integer layers (`InvalidArgument` in Rust, `InvalidValueError` in Python). This
@@ -1633,7 +1643,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Library function with a dense matrix that there is no memory for | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
-| Path that is not a repository, file-system failure, unreachable remote, wrong token | `Io { path, message }` | `RepositoryError` (`OSError`) |
+| Path that is not a repository, file-system failure, unreachable remote, wrong token | `Io { path, message, raw_os_error }` | `RepositoryError` (`OSError`, with `errno` when the OS supplies an error code) |
 | Ref lock held longer than `lock_timeout` | `Locked(path)` | `RepositoryLockedError` (`RepositoryError`, `TimeoutError`) |
 | Commit not in the repository | `CommitNotFound(id)` | `CommitNotFoundError` (`KeyError`; `.commit_id`) |
 | Ref that does not exist | `RefNotFound(name)` | `RefNotFoundError` (`KeyError`; `.name`) |

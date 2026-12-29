@@ -140,6 +140,7 @@ __all__ = [
     "_rdf_to_terms",
     "_rdf_triple",
     "_rdf_xsd",
+    "_sequence_allowed",
     "_shacl_shapes",
     "_shacl_validator",
     "_shacl_validator_of_reasoner",
@@ -1218,7 +1219,7 @@ class RepositoryServer:
         exc_type: type[BaseException] | None,
         exc_value: BaseException | None,
         traceback: types.TracebackType | None,
-    ) -> bool: ...
+    ) -> Literal[False]: ...
 
 @final
 class Transaction:
@@ -1235,7 +1236,7 @@ class Transaction:
         exc_type: type[BaseException] | None,
         exc_value: BaseException | None,
         traceback: types.TracebackType | None,
-    ) -> bool: ...
+    ) -> Literal[False]: ...
 
 @final
 class CancellationToken:
@@ -1405,6 +1406,7 @@ def _execute(
     result: Callable[[list[str], list[tuple[AttrValue | None, ...]], dict[str, int]], _T],
     max_rows: SupportsIndex | None = None,
 ) -> _T: ...
+def _sequence_allowed(obj: object) -> bool: ...
 def _watched(items: Iterable[_T]) -> Iterator[_T]: ...
 
 # Arrow tables (wrapped by chronograph.from_arrow and chronograph.to_arrow).
@@ -2129,6 +2131,7 @@ def _sparql_query(
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
     service: Callable[[str, str], object] | None = None,
+    form: str | None = None,
 ) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
 def _sparql_boolean(value: bool, format: str) -> str: ...
 def _sparql_read_results(data: str | Buffer, format: str) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
