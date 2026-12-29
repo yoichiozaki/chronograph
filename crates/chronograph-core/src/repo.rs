@@ -513,7 +513,7 @@ fn remake(
             root
         }
         (Payload::Changes(changes), Some(parent)) => {
-            let mut w = parent.branch();
+            let mut w = parent.branch().draft();
             w.apply_diff(&changes)
                 .map_err(|e| invalid(format!("commit {id} does not apply to its parent: {e}")))?;
             w.merging = merged.as_ref().map(Merging::unexplained);
@@ -702,12 +702,15 @@ fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
 /// tells a garbage collection to wait for this writer (see [`gc`]). A collection that has waited
 /// long enough removes the temporary file; then the rename fails and everything starts again.
 ///
+/// `last` can still prevent it when everything but the rename is done.
+///
 /// Returns `false`, and leaves everything as it is, if there is a directory at `path`.
 fn write_atomic(
     path: &Path,
     data: &[u8],
     keep_existing: bool,
     ready: impl Fn() -> Result<()>,
+    mut last: impl FnMut() -> Result<()>,
 ) -> Result<bool> {
     let _finish = Aside::new();
     let dir = parent_dir(path);
@@ -731,6 +734,7 @@ fn write_atomic(
             written.map_err(|e| io_error(&tmp, e))
         });
         drop(file);
+        let written = written.and_then(|()| last());
         if let Err(e) = written {
             let _ = fs::remove_file(&tmp);
             return Err(e);
@@ -1197,7 +1201,7 @@ impl Repository {
         }
         let marker = root.join(MARKER);
         if !marker.exists() {
-            write_atomic(&marker, MARKER_TEXT.as_bytes(), true, || Ok(()))?;
+            write_atomic(&marker, MARKER_TEXT.as_bytes(), true, || Ok(()), || Ok(()))?;
         }
         Repository::open(root)
     }
@@ -1401,9 +1405,8 @@ impl Repository {
         bytes: &[u8],
         keep_existing: bool,
     ) -> Result<()> {
-        let written = write_atomic(path, bytes, keep_existing, || {
-            links.iter().try_for_each(|link| self.require(link))
-        })?;
+        let ready = || links.iter().try_for_each(|link| self.require(link));
+        let written = write_atomic(path, bytes, keep_existing, ready, || Ok(()))?;
         match written {
             true => Ok(()),
             false => Err(io_error(path, io::ErrorKind::IsADirectory.into())),
@@ -2035,6 +2038,11 @@ impl Repository {
                 Ok(Attempt::Disturbed(_)) if disturbed < 100 => disturbed += 1,
                 Ok(Attempt::Disturbed(e)) => return Err(e),
                 Err(Error::Locked(_)) if begun.elapsed() < self.lock_timeout => {}
+                Err(e @ Error::Cancelled { .. }) => {
+                    // At the last moment, and everything is cleaned up by now.
+                    cancel::check();
+                    return Err(e);
+                }
                 Err(e) => return Err(e),
             }
             // Two writers that create refs that exclude each other have given way to each other, or
@@ -2105,7 +2113,7 @@ impl Repository {
         };
         #[cfg(test)]
         tests::step("ref: locked");
-        let _finish = Aside::new();
+        let mut finish = Aside::new();
         let actual = self.get_ref(name)?;
         let refused = if actual != expected {
             Some(conflict(actual))
@@ -2136,7 +2144,9 @@ impl Repository {
         match new {
             Some(id) => {
                 let content = format!("{id}\n");
-                let written = write_atomic(&path, content.as_bytes(), false, || self.require(id));
+                let ready = || self.require(id);
+                let last = || finish.last_look();
+                let written = write_atomic(&path, content.as_bytes(), false, ready, last);
                 if creates && !matches!(written, Ok(true)) {
                     drop(held);
                     self.prune_ref_dirs(dir);
@@ -2151,6 +2161,7 @@ impl Repository {
                 })
             }
             None => {
+                finish.last_look()?;
                 match retrying(&path, || fs::remove_file(&path)) {
                     Ok(()) => {
                         #[cfg(test)]
@@ -3507,7 +3518,7 @@ mod tests {
             if let Some((name, content)) = to {
                 let path = refs.join(name);
                 create_dirs(parent_dir(&path)).unwrap();
-                write_atomic(&path, content.as_bytes(), false, || Ok(())).unwrap();
+                write_atomic(&path, content.as_bytes(), false, || Ok(()), || Ok(())).unwrap();
                 if coarse {
                     let file = OpenOptions::new().write(true).open(&path).unwrap();
                     file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
@@ -3886,7 +3897,7 @@ mod tests {
         let path = tmp.0.join("ref");
         for _ in 0..40 {
             let begun = SystemTime::now();
-            write_atomic(&path, b"x", false, || Ok(())).unwrap();
+            write_atomic(&path, b"x", false, || Ok(()), || Ok(())).unwrap();
             let time = fs::metadata(&path).unwrap().modified().unwrap();
             assert!(begun <= time && time <= SystemTime::now());
         }

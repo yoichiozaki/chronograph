@@ -1646,7 +1646,8 @@ in a conflict are exact, also in a pickle: with them a change can be made again 
 
 - Snapshots, indexes and diffs are immutable and can be shared freely between threads.
 - Calls on one `Graph` from several threads are **serialized** by an internal lock: each call is
-  atomic, none fails because another is running. Batches are validated and applied under the lock,
+  atomic, none fails because another is running. (A wait for another call can be
+  [stopped](#cancellation), also that of an edit.) Batches are validated and applied under the lock,
   but the input iterable is consumed before it is taken. For parallel edits, give each thread its
   own `branch()` and combine the results with `merge`.
 - Long native operations (traversals, index builds and updates, diffs, batch edits, merges,
@@ -1697,15 +1698,19 @@ an [extension](extension.md), call `cancel::poll`.
   computed by the next call that needs it if the first one was stopped.
 - **A workspace changes as a whole.** Edits (single ones, batches, parallel edges) and commits finish
   once they have begun. In Rust, none begins after the token was cancelled, so a closure that makes
-  one after the other stops between two of them; a block in Python does not refuse them. Statements
+  one after the other stops between two of them; a block in Python does not refuse them, unless they
+  have to wait for another thread that uses the same `Graph`: that wait ends like a computation, and
+  the edit has not begun. Statements
   compute what they change, so they can be stopped, and are undone then as after an error:
   `execute`, SPARQL updates, `load_into` and `append_into` of RDF, `ontology.integrate` and
   `apply_diff`. In Python, the rows of `execute` become objects before the workspace changes, so that
-  a Ctrl+C while they are made leaves it as it was, too. Functions that build a new version, such as
+  a Ctrl+C while they are made leaves it as it was, too. The last look at the tokens and for signals is
+  directly before the change. What comes later comes too late: the change is made. Functions that build a new version, such as
   `from_edges`, can be stopped at any time. An iterator that they were reading has lost what they had
   read by then, and nothing more.
 - **A repository stays whole.** Operations on a [repository](#repositories) stop between two files
-  or in a wait (for a lock, for a server), never in the middle of a file or of moving a ref. One that
+  or in a wait (for a lock, for a server), never in the middle of a file or of moving a ref. The last look
+  is directly before a ref moves. One that
   was waiting for a lock when it was cancelled changes nothing, also if the lock is free by the time
   that it notices. A transfer that was stopped leaves commits that no ref reaches, like one whose
   connection broke, and the next one goes on from there; a clone may have moved some refs and others
@@ -1713,7 +1718,8 @@ an [extension](extension.md), call `cancel::poll`.
   deletes the rest. A `push` that was waiting for the answer to its last request cannot know whether the
   server moved the ref: ask the remote.
 - **How soon.** The loops of the library look at the token several times per millisecond, and a call
-  in the main thread of Python looks for signals every 50 milliseconds. What cannot be divided comes
+  in the main thread of Python looks for signals every 50 milliseconds, and once more before it changes
+  something. What cannot be divided comes
   on top: allocating much memory, releasing the Python objects of an unfinished result, and one call
   of a function that you passed. The rows, paths or facts that a stopped computation has collected can
   take as long to release as they took to make, so a thread of its own does that, and their memory is

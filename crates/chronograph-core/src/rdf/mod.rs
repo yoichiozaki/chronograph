@@ -454,7 +454,8 @@ pub fn replace_dataset(
     if graph.node_count() == 0 {
         return graph.fill(content);
     }
-    mapping::replace_content(graph, &content)
+    // (What it has read is released before the changes count: until then they can be stopped.)
+    graph.transaction(move |g| mapping::replace_content(g, &content))
 }
 
 /// Replaces the working state of `graph` (a directed multigraph) with the content of a
@@ -521,7 +522,7 @@ pub fn append_dataset(graph: &mut Graph, document: Dataset, work_limit: Option<u
     if graph.node_count() == 0 {
         return replace_dataset(graph, document, work_limit);
     }
-    crate::sparql::append(graph, &document, work_limit)
+    graph.transaction(move |g| crate::sparql::append(g, &document, work_limit))
 }
 
 /// The dataset a snapshot holds (annotations unfolded into blank reifiers). See the

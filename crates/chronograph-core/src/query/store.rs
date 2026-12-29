@@ -413,11 +413,15 @@ impl Store {
         self.deletions += 1;
     }
 
+    pub(crate) fn has_changes(&self) -> bool {
+        !(self.nodes.is_empty() && self.edges.is_empty())
+    }
+
     /// Applies the statement's changes to `graph` (whose working state is still the one the
     /// store started from) in one all-or-nothing transaction.
     pub(crate) fn apply(&self, graph: &mut Graph) -> Result<()> {
         let ticker = Ticker::new();
-        if self.nodes.is_empty() && self.edges.is_empty() {
+        if !self.has_changes() {
             return Ok(());
         }
         let multi = self.multigraph();

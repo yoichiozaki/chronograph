@@ -9,6 +9,7 @@
 //! block list for a chunked one); every other node entry, bucket and block stays shared with
 //! the parent version.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -332,6 +333,33 @@ type EdgeAttrKey = ((Handle, Handle), Arc<str>);
 /// First `before` and last `after` of one attribute (`None` = unset).
 type AttrSpan = (Option<Value>, Option<Value>);
 
+/// See [`Pending::absorb`].
+fn absorb<K: Eq + std::hash::Hash, V>(
+    earlier: &mut HashMap<K, (V, V)>,
+    mut later: HashMap<K, (V, V)>,
+) {
+    if earlier.len() < later.len() {
+        for (key, change) in std::mem::take(earlier) {
+            match later.entry(key) {
+                Entry::Occupied(mut e) => e.get_mut().0 = change.0,
+                Entry::Vacant(e) => {
+                    e.insert(change);
+                }
+            }
+        }
+        *earlier = later;
+        return;
+    }
+    for (key, change) in later {
+        match earlier.entry(key) {
+            Entry::Occupied(mut e) => e.get_mut().1 = change.1,
+            Entry::Vacant(e) => {
+                e.insert(change);
+            }
+        }
+    }
+}
+
 /// Normalized pending changes: first `before`, last `after` per key.
 #[derive(Clone, Default)]
 struct Pending {
@@ -375,25 +403,17 @@ impl Pending {
     }
 
     /// Records the changes of `later`, which were made after the ones recorded here (first
-    /// `before`, last `after` per key). `O(entries of later)`.
+    /// `before`, last `after` per key). `O(entries)` of the smaller of the two, for each kind.
     fn absorb(&mut self, later: Pending) {
         #[cfg(test)]
         work::add(
             &work::PENDING_ENTRIES_MOVED,
             later.nodes.len() + later.edges.len() + later.node_attrs.len() + later.edge_attrs.len(),
         );
-        for (h, (before, after)) in later.nodes {
-            self.node(h, before, after);
-        }
-        for (key, (before, after)) in later.edges {
-            self.edge(key, before, after);
-        }
-        for (key, (before, after)) in later.node_attrs {
-            self.node_attr(key, before, after);
-        }
-        for (key, (before, after)) in later.edge_attrs {
-            self.edge_attr(key, before, after);
-        }
+        absorb(&mut self.nodes, later.nodes);
+        absorb(&mut self.edges, later.edges);
+        absorb(&mut self.node_attrs, later.node_attrs);
+        absorb(&mut self.edge_attrs, later.edge_attrs);
     }
 
     fn into_delta(self) -> CommitDelta {
@@ -604,6 +624,12 @@ impl<'g> Transaction<'g> {
             graph,
             before: Some(before),
         }
+    }
+
+    /// Whether somebody sees the changes once they are kept.
+    fn is_outermost(&self) -> bool {
+        let before = self.before.as_ref();
+        before.is_some_and(|before| before.mode == EditMode::Ordinary)
     }
 
     fn keep(mut self) {
@@ -860,6 +886,9 @@ impl Graph {
         let transaction = Transaction::begin(self, claims);
         let out = f(transaction.graph);
         if out.is_ok() {
+            if transaction.is_outermost() {
+                cancel::last_look();
+            }
             transaction.keep();
         }
         out

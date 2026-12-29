@@ -3,7 +3,9 @@ and ``check``: rules that every published version has passed."""
 
 from __future__ import annotations
 
+import contextlib
 import gc
+import importlib
 import pickle
 import tempfile
 import threading
@@ -15,6 +17,10 @@ from typing import Any, Literal
 import chronograph as cg
 from chronograph import rdf, shacl, sparql
 from chronograph.typing import Settled
+
+np: Any = None
+with contextlib.suppress(ImportError):  # depends on the environment
+    np = importlib.import_module("numpy")
 
 
 def edited(on: cg.Snapshot, edit: Callable[[cg.Graph], object], message: str = "") -> cg.Snapshot:
@@ -353,6 +359,42 @@ class Writers(unittest.TestCase):
         with self.assertRaisesRegex(cg.InvalidValueError, "the check refuses"):
             self.repo.publish("people", cleo, base=start.commit_id, implied_nodes=True, check=conforms)
         self.assertEqual(self.repo.get_ref("people"), ben.commit_id)
+
+    def test_a_check_can_look_at_its_transaction(self) -> None:
+        seen: list[object] = []
+
+        def look() -> None:
+            seen.append((transaction.name, transaction.snapshot, repr(transaction)))
+
+        def check(version: cg.Snapshot) -> None:
+            look()
+            other = threading.Thread(target=look)
+            other.start()
+            other.join()
+            for again in (transaction.__enter__, lambda: transaction.__exit__(None, None, None)):
+                with self.assertRaises(RuntimeError):
+                    again()
+
+        with (transaction := self.repo.transaction("main", check=check)) as g:
+            g.add_node("b")
+        self.assertEqual(seen, [("main", None, 'Transaction(ref="main", state=publishing)')] * 2)
+        assert transaction.snapshot is not None
+        self.assertEqual(self.repo.get_ref("main"), transaction.snapshot.commit_id)
+        self.assertIn("committed", repr(transaction))
+
+    @unittest.skipIf(np is None, "needs NumPy")
+    def test_a_check_can_answer_with_a_bool_of_numpy(self) -> None:
+        with self.repo.transaction("main", check=lambda _: np.bool_(True)) as g:
+            g.add_node("b")
+        self.assertTrue(self.repo.checkout("main").has_node("b"))
+        refused = self.repo.transaction("main", check=lambda _: np.bool_(False))
+        with self.assertRaisesRegex(cg.InvalidValueError, "the check refuses"), refused as g:
+            g.add_node("c")
+        self.assertIn("aborted", repr(refused))
+        for wrong in (1, np.int64(1), "yes"):
+            tx = self.repo.transaction("main", check=lambda _, wrong=wrong: wrong)
+            with self.assertRaisesRegex(TypeError, "bool or None, not"), tx as g:
+                g.add_node("c")
 
     def test_a_transaction_can_be_collected(self) -> None:
         class Rule:

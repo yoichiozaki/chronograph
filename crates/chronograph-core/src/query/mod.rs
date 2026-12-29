@@ -425,6 +425,9 @@ pub fn execute_after_with<T, E: From<Error>>(
         rows,
         counters: store.counters,
     })?;
-    store.apply(graph)?;
+    if store.has_changes() {
+        // It takes the store along, because releasing that is part of what can still be stopped.
+        graph.transaction(move |g| store.apply(g))?;
+    }
     Ok(result)
 }

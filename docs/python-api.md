@@ -1276,8 +1276,13 @@ assert answers == ["nobody waits for it"]
   document was changing has none of their changes. A `Repository.transaction` that was stopped while
   it published leaves the edits of its `Graph` uncommitted. Whatever was computed is computed again
   by the next call that needs it.
+- **The last moment.** A call looks for Ctrl+C once more directly before it changes a graph or moves a
+  ref. If you press it after that, in the last moment of the call, the change is made, and
+  `KeyboardInterrupt` comes out of a call that has just done its work. The same goes for an edit, which
+  finishes. If it matters, look at the graph (`uncommitted`) or the ref before you run the call again.
 - **What is not stopped.** Edits and commits of a `Graph` finish once they have begun, and a block that
-  is over its time does not refuse them, however many arguments there are to read. (`from_edges` and
+  is over its time does not refuse them, however many arguments there are to read. Only if another thread
+  is using the same `Graph` just then, the wait for it is given up, and the edit is not made. (`from_edges` and
   the other importers are stopped, and read nothing more from an iterator or a stream then.) Python
   code runs on: a `cancellation` only looks at calls into Chronograph. A call that takes no time,
   such as the one for a weight, a small attribute or a few neighbors, may give its answer all the same.

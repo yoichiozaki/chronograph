@@ -9,8 +9,10 @@ use std::time::{Duration, Instant};
 use chronograph_core::algorithms::{self as alg, generators as make};
 use chronograph_core::cancel::{self, CancelToken};
 use chronograph_core::query::execute_after;
+use chronograph_core::rdf::{self, Format, ParseOptions};
+use chronograph_core::sparql;
 use chronograph_core::{
-    Error, ErrorKind, Graph, GraphDiff, Snapshot, UpdateMode, Value, execute, query,
+    Error, ErrorKind, Graph, GraphDiff, Repository, Snapshot, UpdateMode, Value, execute, query,
 };
 
 const CANCELLED: Error = Error::Cancelled { timed_out: false };
@@ -443,6 +445,91 @@ fn what_a_change_is_made_for_can_still_prevent_it() {
     assert!(!g.has_uncommitted_edits() && g.parent_id() == Some(next.version_id()));
     let added = chronograph_core::diff(&start, &next).unwrap().added_nodes;
     assert_eq!((added.len(), next.timestamp()), (2, Some(5)));
+}
+
+/// Directly before a change the program around is asked for certain, however short the call was.
+#[test]
+fn the_last_look_is_directly_before_a_change() {
+    type Change<'a> = Box<dyn Fn(&mut Graph) -> Result<(), Error> + 'a>;
+    let options = ParseOptions::default();
+    let base = rdf::parse("<x:a> <x:p> <x:b> .", Format::Turtle, &options, "").unwrap();
+    let mut next = base.branch();
+    next.add_node("new").unwrap();
+    let changes = chronograph_core::diff(&base, &next.commit("next")).unwrap();
+    let simple = make::path_graph(3, false).unwrap();
+    let more = "<x:c> <x:p> <x:d> .";
+    let insert = "INSERT { ?s <x:q> ?o } WHERE { ?s <x:p> ?o }";
+    let edits: [(&str, &Snapshot, Change<'_>); 5] = [
+        (
+            "load_into",
+            &base,
+            Box::new(|g| rdf::load_into(g, more, Format::Turtle, &options)),
+        ),
+        (
+            "append_into",
+            &base,
+            Box::new(|g| rdf::append_into(g, more, Format::Turtle, &options)),
+        ),
+        (
+            "update",
+            &base,
+            Box::new(|g| sparql::update(g, insert, &Default::default()).map(drop)),
+        ),
+        (
+            "apply_diff",
+            &base,
+            Box::new(|g| g.apply_diff(&changes).map(drop)),
+        ),
+        (
+            "execute",
+            &simple,
+            Box::new(|g| execute(g, "MATCH (n) SET n.x = 1", &Default::default()).map(drop)),
+        ),
+    ];
+    for (name, start, edit) in &edits {
+        for go_on in [false, true] {
+            let mut g = start.branch();
+            let asked = Rc::new(Cell::new(0));
+            let count = Rc::clone(&asked);
+            let answer = move || {
+                count.set(count.get() + 1);
+                go_on
+            };
+            let out = cancel::run_while(&[], SOON, answer, || edit(&mut g));
+            assert_eq!(asked.get(), 1, "{name}");
+            assert_eq!(out.is_ok(), go_on, "{name}: {out:?}");
+            assert_eq!(g.has_uncommitted_edits(), go_on, "{name}");
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("chronograph-last-look-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = Repository::init(&dir).unwrap();
+    let first = simple.commit_id();
+    repo.publish("main", &simple, None).unwrap();
+    let mut g = simple.branch();
+    g.add_node("new").unwrap();
+    let next = g.commit("next");
+    let out = cancel::run_while(
+        &[],
+        SOON,
+        || false,
+        || repo.publish("main", &next, Some(first)),
+    );
+    assert_eq!(out.unwrap_err(), CANCELLED);
+    assert_eq!(repo.get_ref("main").unwrap(), Some(first));
+    let out = cancel::run_while(
+        &[],
+        SOON,
+        || false,
+        || repo.update_ref("main", None, Some(first)),
+    );
+    assert_eq!(out.unwrap_err(), CANCELLED);
+    assert_eq!(repo.get_ref("main").unwrap(), Some(first));
+    // The lock is free, and nothing else is left.
+    repo.publish("main", &next, Some(first)).unwrap();
+    assert_eq!(repo.get_ref("main").unwrap(), Some(next.commit_id()));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

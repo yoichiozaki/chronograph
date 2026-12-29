@@ -69,7 +69,7 @@ mod watch;
 
 #[cfg(test)]
 pub(crate) use watch::fuse::run_until;
-pub(crate) use watch::{Aside, Ticker, check, inherit, poll_by, watched};
+pub(crate) use watch::{Aside, Ticker, check, inherit, last_look, poll_by, watched};
 
 /// `thread::sleep` for a thread that a token may stop.
 pub(crate) fn sleep(time: Duration) {
