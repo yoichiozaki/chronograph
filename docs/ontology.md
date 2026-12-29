@@ -226,7 +226,8 @@ triples of these graphs, and the reasoner is a [Datalog](datalog.md) index:
 | `triples()`, `inferred()` | every entailed RDF triple, or those that no graph it reads asserts, sorted |
 | `contains(triple)`, `triple in r` | whether a triple `(subject, predicate, object)` of node IDs is entailed |
 | `classes()` | the named classes: IRIs typed as classes or used in class axioms |
-| `is_subclass(a, b)`, `superclasses(c)`, `subsumptions()` | entailed subsumptions between named classes (below) |
+| `is_subclass(a, b)`, `subsumptions()` | entailed subsumptions between named classes (below) |
+| `superclasses(c)`, `subclasses(c)` | all named superclasses or subclasses of `c`, sorted, including `c` itself; empty if `c` is not a named class |
 | `equivalent_classes()` | groups of named classes that are subclasses of each other |
 | `unsatisfiable_classes()`, `is_unsatisfiable(c)` | named classes that can have no instance; the list leaves out `owl:Nothing`, which is empty by definition |
 | `inconsistencies()` | violations of the rules that conclude `false`, as `Inconsistency(rule, terms)` |
@@ -242,7 +243,7 @@ triples of these graphs, and the reasoner is a [Datalog](datalog.md) index:
 
 **Entailments.** The reasoner computes the closure of the snapshot's triples under the rules
 of the profile. Inside the closure, triples may be generalized (a literal as subject, as OWL 2
-RL/RDF allows); `triples()` reports only RDF triples (IRI predicates, subjects that are IRIs or
+RL/RDF allows); `triples()`, `contains()` and `explain()` report only RDF triples (IRI predicates, subjects that are IRIs or
 blank nodes). Rules over lists read well-formed lists only (`rdf:first`/`rdf:rest` chains that
 end at `rdf:nil`).
 
@@ -838,7 +839,7 @@ The [WebAssembly protocol](wasm.md) has an index kind and eight operations. Snap
 |---|---|---|
 | `index` with `kind: "reasoner"` | `snapshot`, `profile` ("owl-rl"), `graph` (what it reads: a node ID, `null` for the default graph, or an array of them), `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, profile, graph, facts, triples, inferred, classes, unsatisfiable, inconsistencies, stats}` (counts) |
 | `index_at` | `index`, `snapshot` | the reasoner of a descendant version |
-| `index_read` | `index`, `query`: `"triples"` (default), `"inferred"`, `"classes"`, `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`, `"contains"` (with `triple`), `"is_subclass"` (with `sub`, `sup`), `"superclasses"` (with `class`) | `{triples}`, `{classes}`, `{subsumptions}`, `{groups}`, `{inconsistencies: [{rule, terms}]}`, `{contains}` or `{is_subclass}` |
+| `index_read` | `index`, `query`: `"triples"` (default), `"inferred"`, `"classes"`, `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`, `"contains"` (with `triple`), `"is_subclass"` (with `sub`, `sup`), `"superclasses"` or `"subclasses"` (with `class`) | `{triples}`, `{classes}`, `{subsumptions}`, `{groups}`, `{inconsistencies: [{rule, terms}]}`, `{contains}` or `{is_subclass}` |
 | `explain` | `index`, and `triple`, `class` (unsatisfiable) or `inconsistency` (`{rule, terms}`) | `[{relation, fact, rule, kind, premises}]`, or `null` |
 | `ontology_changes` | `index`, `other`: two versions of one reasoner | `{version, added, removed}`, both `{triples, unsatisfiable, inconsistencies}` |
 | `ontology_materialize` | `index`, `message` ("materialize"), `graph` (the graph the reasoner reads; `null` for the default graph) | the summary of the materialized snapshot |

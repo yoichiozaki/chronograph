@@ -25,6 +25,7 @@ import bench_interop
 import bench_library
 import bench_python
 import bench_report
+from _helpers import quiet
 from test_bench_indexes import index_doc
 from test_bench_python import PythonRun
 from test_bench_report import Run
@@ -124,8 +125,7 @@ class Directories(unittest.TestCase):
                 # Nothing is built, and the first process that measures fails.
                 mock.patch("subprocess.run", return_value=nothing),
                 mock.patch.object(bench, "measure", return_value=(1, 0.0, None, "", "")),
-                contextlib.redirect_stdout(io.StringIO()),
-                contextlib.redirect_stderr(io.StringIO()),
+                quiet(),
             ):
                 runs = Path(tmp) / "build" / "bench"
                 for extra in ([], [], ["--run-id", "mine"], ["--run-id", "mine"]):
@@ -171,8 +171,7 @@ class Evidence(unittest.TestCase):
                 mock.patch.object(script, "ROOT", Path(tmp)),
                 mock.patch.object(bench, "measure", self.measure),
                 mock.patch("subprocess.run", self.run_process),
-                contextlib.redirect_stdout(io.StringIO()),
-                contextlib.redirect_stderr(io.StringIO()) as errors,
+                quiet() as errors,
             ):
                 self.assertEqual(script.main(argv), 0, errors.getvalue())
                 out = Path(tmp) / "build" / "bench" / "run"

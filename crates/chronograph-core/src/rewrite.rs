@@ -107,7 +107,7 @@ pub(crate) fn replay(
             let (Some(parent), Some(merged)) = (&meta.parent, &meta.merged) else {
                 // The changes name their nodes, so they apply in any lineage.
                 let changes = commit_diff(snapshot, meta);
-                let mut w = tip.branch();
+                let mut w = tip.branch().draft();
                 w.combine(&changes, Theirs::Version(&theirs), options)?;
                 return commit_like(&mut w, meta);
             };
@@ -152,7 +152,7 @@ pub(crate) fn copy_commit(
     onto: &Snapshot,
     merged: Option<&Snapshot>,
 ) -> Result<Snapshot> {
-    let mut w = onto.branch();
+    let mut w = onto.branch().draft();
     w.apply_diff(&commit_diff(snapshot, meta))?;
     w.merging = merged.map(|merged| {
         let explained = explain(&w.delta(), onto, merged, &RULES);

@@ -20,6 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import ontology_studio_data as gen
+from _helpers import quiet
 
 ROOT = gen.ROOT
 
@@ -69,7 +70,7 @@ class Generator(unittest.TestCase):
         (tmp / "notes.txt").write_text("extra", encoding="utf-8")
         problems = gen.check(self.files, tmp)
         self.assertEqual(len(problems), 3, problems)
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        with quiet():
             self.assertEqual(gen.main(["--check", "--out", str(tmp)]), 1)
 
     def test_the_manifest_describes_the_files(self) -> None:

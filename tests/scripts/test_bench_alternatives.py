@@ -3,8 +3,6 @@ different answers, if Chronograph gets a merge wrong, and if there is nothing of
 
 from __future__ import annotations
 
-import contextlib
-import io
 import sys
 import tempfile
 import unittest
@@ -14,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import bench_alternatives
+from _helpers import run_script
 from bench_alternatives import CHRONOGRAPH
 
 
@@ -32,21 +31,17 @@ class Answers(unittest.TestCase):
                 return {"answer": None, "measures": given[way]}
             return {"answer": given[way], "measures": {"time, ms": 1.0}}
 
-        out = io.StringIO()
         with (
             tempfile.TemporaryDirectory() as root,
             mock.patch.multiple(bench_alternatives, WAYS=ways, ROOT=Path(root), measure=measure),
-            contextlib.redirect_stdout(io.StringIO()),
-            contextlib.redirect_stderr(out),
         ):
-            code = bench_alternatives.main(list(args))
+            code, errors = run_script(bench_alternatives.main, *args)
             self.assertEqual(code == 0, Path(root, "build").exists())
-        return code, out.getvalue()
+        return code, errors
 
     def setUp(self) -> None:
         patcher = mock.patch.object(bench_alternatives, "installed", lambda tool: None if tool == "absent" else "1")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.enterContext(patcher)
 
     def test_ways_that_disagree_fail_the_run(self) -> None:
         ours = [{"5": 120, "19": None}, {}]

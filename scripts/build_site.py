@@ -48,6 +48,7 @@ RUSTDOC = ROOT / "target" / "doc"
 LICENSES = ("LICENSE-MIT", "LICENSE-APACHE")
 REPO = "https://github.com/yoichiozaki/chronograph"
 SITE = "https://yoichiozaki.github.io/chronograph"
+URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 TAGLINE = "Chronograph: versioned graphs for what-if questions"
 RUST_API = "rustdoc/chronograph_core/index.html"
 # The documentation by topic, as the sidebar of every page lists it: Markdown sources, modules of the
@@ -281,12 +282,14 @@ def project_version() -> str:
 
 
 def rewrite_link(target: str, source: str) -> str:
-    if target.startswith(f"{SITE}/"):
+    if target == SITE or target.startswith(f"{SITE}/"):
         # The source names a page that only the site has: as a relative link it also works offline.
-        path, _, anchor = target.removeprefix(f"{SITE}/").partition("#")
+        path, _, anchor = target.removeprefix(SITE).removeprefix("/").partition("#")
         up = "../" * len(Path(PAGES[source]).parent.parts)
-        return up + path + ("index.html" if path.endswith("/") else "") + (f"#{anchor}" if anchor else "")
-    if re.match(r"^[a-z]+:", target) or target.startswith("#"):
+        if not path or path.endswith("/"):
+            path += "index.html"
+        return up + path + (f"#{anchor}" if anchor else "")
+    if URI_SCHEME.match(target) or target.startswith("#"):
         return target
     path, _, anchor = target.partition("#")
     resolved = (ROOT / Path(source).parent / path).resolve()
@@ -536,11 +539,10 @@ def library_tables() -> tuple[dict[str, str], dict[str, str]]:
 
 def reference_link(target: str) -> str:
     """A link of docs/library.md on a page of the reference, which is one directory below."""
-    if re.match(r"^[a-z]+:", target):
-        return target
     if target.startswith("#"):
         return "../library.html" + target
-    return "../" + rewrite_link(target, "docs/library.md")
+    link = rewrite_link(target, "docs/library.md")
+    return link if URI_SCHEME.match(link) else "../" + link
 
 
 def render_reference(

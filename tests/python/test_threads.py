@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sys
 import sysconfig
+import tempfile
 import threading
 import unittest
 from collections.abc import Callable
@@ -121,6 +122,57 @@ class Threads(unittest.TestCase):
         s = grid(60)
         ends = ("000-000", "000-001")
         self.assertTrue(others_run_during(lambda: alg.astar_path(s, *ends, lambda u, v: 0)))
+
+    def test_functions_of_the_caller_run_in_several_threads_at_once(self) -> None:
+        base = grid(8)
+        ours, theirs = base.branch(), base.branch()
+        for g, weight in ((ours, 20), (theirs, 30)):
+            g.set_weight("000-000", "000-001", weight)
+        mine, other = ours.commit("ours"), theirs.commit("theirs")
+        threads, rounds = 6, 5
+        ends = ("000-000", "007-007")
+        cost = cg.sssp(base, ends[0]).distance_to(ends[1])
+        degrees = {node: len(base.neighbors(node)) for node in base.nodes()}
+        together = threading.Barrier(threads)
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = cg.Repository.init(directory, lock_timeout=600)
+            repo.publish("main", base, base=None)
+            shared = cg.local_index(base, lambda s, node: len(s.neighbors(node)))
+
+            def work(k: int) -> int:
+                checked = 0
+
+                def check(version: cg.Snapshot) -> bool:
+                    nonlocal checked
+                    checked += 1
+                    return repr(transaction).endswith("state=publishing)") and version.has_node(name)
+
+                def add(tip: cg.Snapshot | None) -> cg.Snapshot:
+                    assert tip is not None
+                    g = tip.branch()
+                    g.add_node(f"{name}-updated")
+                    return g.commit()
+
+                together.wait()
+                for i in range(rounds):
+                    name = f"{k}-{i}"
+                    merged = cg.merge(mine, other, resolve=lambda c: c.settle(c.ours + c.theirs + k))
+                    self.assertEqual(merged.weight("000-000", "000-001"), 50 + k)
+                    self.assertEqual(alg.astar_path_length(base, *ends, lambda u, v: 0), cost)
+                    self.assertEqual(cg.local_index(base, lambda s, n: len(s.neighbors(n))).values(), degrees)
+                    self.assertEqual(shared.at(mine).values(), degrees)
+                    with (transaction := repo.transaction("main", check=check)) as g:
+                        g.add_node(name)
+                    repo.update("main", add)
+                return checked
+
+            with ThreadPoolExecutor(max_workers=threads) as pool:
+                for checked in pool.map(work, range(threads)):
+                    self.assertGreaterEqual(checked, rounds)
+            names = {f"{k}-{i}" for k in range(threads) for i in range(rounds)}
+            expected = {*base.nodes(), *names, *(f"{name}-updated" for name in names)}
+            self.assertEqual(set(repo.checkout("main").nodes()), expected)
 
     def test_parallel_branches_commit_and_merge_independently(self) -> None:
         base = grid(20)

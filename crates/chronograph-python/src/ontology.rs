@@ -132,6 +132,12 @@ impl PyReasoner {
         py.compute(move || me.superclasses(&c))
     }
 
+    /// The named subclasses of a named class, itself included, sorted.
+    fn subclasses(&self, py: Python<'_>, c: &str) -> PyResult<Vec<String>> {
+        let (me, c) = (self.inner.clone(), c.to_owned());
+        py.compute(move || me.subclasses(&c))
+    }
+
     fn subsumptions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
         list(py, py.compute(move || me.subsumptions())?)

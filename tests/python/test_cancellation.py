@@ -7,13 +7,17 @@ waiting for their end. How soon they stop is only checked roughly, for busy mach
 
 from __future__ import annotations
 
+import _thread
 import asyncio
+import contextlib
 import contextvars
 import copy
 import functools
+import inspect
 import itertools
 import pickle
 import random
+import signal
 import subprocess
 import sys
 import tempfile
@@ -117,6 +121,16 @@ def long_calls() -> dict[str, Call]:
 class Timeouts(unittest.TestCase):
     calls: dict[str, Call]
 
+    def test_datalog_polls_inside_one_list_of_labels(self) -> None:
+        g = cg.Graph()
+        g.add_node("a", {"labels": list(map(str, range(60_000)))})
+        snapshot = g.commit()
+        begin = time.monotonic()
+        with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0.1):
+            while True:
+                cg.datalog(snapshot, "has(L) :- label(_, L).")
+        self.assertLess(time.monotonic() - begin, 0.1 + SOON)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.calls = long_calls()
@@ -133,6 +147,22 @@ class Timeouts(unittest.TestCase):
                     call()
                 self.assertLess(time.monotonic() - begin, 0.1 + SOON)
                 self.assertTrue(caught.exception.timed_out and token.timed_out and token.cancelled)
+
+    def test_alignment_stops_during_one_name_comparison(self) -> None:
+        def labelled(side: str, label: str) -> cg.Snapshot:
+            return rdf.parse(f'<http://{side}/x> a <{rdf.OWL}Class> ; <{rdf.RDFS}label> "{label}" .', "turtle")
+
+        def words(prefix: str) -> str:
+            return " ".join(prefix + "".join(w) for w in itertools.product("abcdefghijklmnop", repeat=3)) + " z"
+
+        repeated = "a" * 20000
+        for a, b in [(repeated, repeated + "b"), (words("k"), words("m"))]:
+            with self.subTest(length=len(a)):
+                left, right = labelled("a", a), labelled("b", b)
+                start = time.monotonic()
+                with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0.1):
+                    ontology.align(left, right)
+                self.assertLess(time.monotonic() - start, 1.0)
 
     def test_one_token_stops_calls_in_any_number_of_threads(self) -> None:
         token = cg.CancellationToken()
@@ -325,7 +355,12 @@ class Timeouts(unittest.TestCase):
         values = "".join(f'<x:a> <x:p> "{i}" .\n' for i in range(many))
         validator = shacl.validator(rdf.parse(values, "nt"), shacl.Shapes(no_values))
         found = [ontology.Correspondence("x:a", "x:b")]
+        paths = cg.sssp(generators.path_graph(many), "0")
+        cores = cg.core_numbers(star)
         calls: dict[str, Call] = {
+            "path": lambda: paths.path_to(str(many - 1)),
+            "core": lambda: cores.k_core(1),
+            "history of an attribute": lambda: star.node_attr_history("0", "x"),
             "neighbors": lambda: star.neighbors("0"),
             "predecessors": lambda: star.predecessors("0"),
             "parallel edges": lambda: second.parallel_edges(),
@@ -341,6 +376,58 @@ class Timeouts(unittest.TestCase):
                 call()
                 with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
                     call()
+
+    def test_methods_that_read_a_whole_index_can_be_stopped(self) -> None:
+        """Every method without arguments, so that a new one is noticed."""
+        star, arcs = generators.star_graph(20_000), generators.path_graph(20_000, directed=True)
+        indexes = [
+            cg.triangles(star),
+            cg.core_numbers(star),
+            cg.max_flow(star, "0", "1"),
+            cg.sssp(star, "0"),
+            cg.connectivity(star),
+            cg.spanning_forest(star),
+            cg.pagerank_index(arcs),
+            cg.strong_components(arcs),
+            cg.dominators(arcs, "0"),
+        ]
+        few = {"is_acyclic"}  # Reads no more than a few items.
+        stopped = set()
+        for index in indexes:
+            for name in dir(index):
+                method = getattr(index, name)
+                if name.startswith("_") or name in few or not callable(method):
+                    continue
+                if any(p.default is p.empty for p in inspect.signature(method).parameters.values()):
+                    continue
+                with self.subTest(index=type(index).__name__, method=name):
+                    with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+                        method()
+                    stopped.add(name)
+        self.assertLessEqual({"average_clustering", "transitivity", "source_side", "cut_edges"}, stopped)
+
+    def test_an_edit_that_has_to_wait_gives_up_when_its_time_is_up(self) -> None:
+        g, token, busy = generators.path_graph(30_000).branch(), cg.CancellationToken(), threading.Event()
+
+        def statement() -> None:
+            with contextlib.suppress(cg.ComputationCancelledError), cg.cancellation(token):
+                cg.execute(g, "MATCH (a), (b), (c) SET a.x = 1")
+            busy.clear()
+
+        with cg.cancellation(timeout=0):
+            g.add_node("nobody else uses the graph")
+        worker = threading.Thread(target=statement)
+        busy.set()
+        worker.start()
+        try:
+            with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+                while busy.is_set():
+                    g.set_node_attr("0", "edit", 1)
+        finally:
+            token.cancel()
+            worker.join()
+        with cg.cancellation(timeout=0):
+            g.add_node("free again")
 
     def test_an_alignment_is_not_read_when_it_is_too_late(self) -> None:
         pair, taken = ontology.generate_pair(seed=1, classes=5), 0
@@ -923,6 +1010,113 @@ def lateness(call, delay=0.2):
 
 path = generators.path_graph(30_000)
 """
+
+
+class Untouched(unittest.TestCase):
+    """Ctrl+C in calls that are shorter than the time between two looks for signals."""
+
+    def setUp(self) -> None:
+        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    def interrupted(self, call: Call) -> tuple[bool, float, float]:
+        """Runs ``call`` and presses Ctrl+C 5 ms after its start. Whether ``KeyboardInterrupt`` came out of it, and
+        after how many seconds Ctrl+C was pressed and the call was over."""
+        pressed, over, begin = 0.0, 0.0, time.perf_counter()
+
+        def press() -> None:
+            nonlocal pressed
+            time.sleep(0.005)
+            pressed = time.perf_counter() - begin
+            _thread.interrupt_main()
+
+        thread, came = threading.Thread(target=press), False
+        try:
+            try:
+                thread.start()
+                begin = time.perf_counter()
+                call()
+                over = time.perf_counter() - begin
+            finally:
+                thread.join()
+        except KeyboardInterrupt:
+            came = over == 0.0
+        return came, pressed, over
+
+    def check(self, start: Callable[[int], tuple[Call, Callable[[], object]]]) -> None:
+        """``start(size)`` gives a call and what must be the same after it if it is interrupted."""
+
+        def duration() -> float:
+            call, _ = start(size)
+            begin = time.perf_counter()
+            call()
+            return time.perf_counter() - begin
+
+        # Not much more than 30 ms: after 50 ms there is a look for signals in any case.
+        size = 500
+        while (seconds := min(duration(), duration())) < 0.03:
+            size = size * 5 // 4
+        seen = 0
+        for _ in range(100):
+            call, state = start(size)
+            before = state()
+            came, pressed, _ = self.interrupted(call)
+            # On a busy machine it can be pressed when the change is being made already.
+            if came and pressed < seconds / 2:
+                seen += 1
+                self.assertEqual(state(), before)
+                if seen == 5:
+                    return
+        self.fail("no call was interrupted")
+
+    def test_what_changes_a_graph(self) -> None:
+        def document(size: int, name: str = "s") -> str:
+            return "".join(f"<x:{name}{i}> <x:p> <x:o{i % 97}> .\n" for i in range(size))
+
+        def loaded(size: int) -> tuple[cg.Graph, Call]:
+            g, text = rdf.parse(document(1), "turtle").branch(), document(size)
+            return g, lambda: rdf.load_into(g, text, "turtle")
+
+        def appended(size: int) -> tuple[cg.Graph, Call]:
+            g, text = rdf.parse(document(1), "turtle").branch(), document(size, "new")
+            return g, lambda: rdf.append_into(g, text, "turtle")
+
+        def updated(size: int) -> tuple[cg.Graph, Call]:
+            g = rdf.parse(document(size), "turtle").branch()
+            return g, lambda: sparql.update(g, "INSERT { ?s <x:q> ?o } WHERE { ?s <x:p> ?o }")
+
+        def executed(size: int) -> tuple[cg.Graph, Call]:
+            g = generators.empty_graph(size).branch()
+            return g, lambda: cg.execute(g, "MATCH (n) SET n.x = 1")
+
+        def replayed(size: int) -> tuple[cg.Graph, Call]:
+            base = generators.empty_graph(size)
+            work = base.branch()
+            work.add_edges([(str(i), str(i + 1), 1) for i in range(size - 1)])
+            changes, g = cg.diff(base, work.commit()), base.branch()
+            return g, lambda: g.apply_diff(changes)
+
+        for make in (loaded, appended, updated, executed, replayed):
+
+            def start(size: int, make: Callable[[int], tuple[cg.Graph, Call]] = make) -> tuple[Call, Call]:
+                g, call = make(size)
+                return call, lambda: (g.uncommitted, g.node_count, g.edge_count)
+
+            with self.subTest(make.__name__):
+                self.check(start)
+
+    def test_a_transaction(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = cg.Repository.init(directory)
+            repo.publish("main", generators.path_graph(2), base=None)
+            names = itertools.count()
+
+            def start(size: int) -> tuple[Call, Call]:
+                transaction, name = repo.transaction("main"), next(names)
+                transaction.__enter__().add_nodes(f"{name}-{i}" for i in range(size))
+                return lambda: transaction.__exit__(None, None, None), lambda: repo.get_ref("main")
+
+            self.check(start)
 
 
 class Signals(unittest.TestCase):

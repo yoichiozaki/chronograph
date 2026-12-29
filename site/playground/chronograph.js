@@ -220,16 +220,22 @@ export class Chronograph {
       }),
       ...encodeRecord(given),
     };
-    const bytes = this.#encoder.encode(JSON.stringify(request));
+    const reply = JSON.parse(this.exchange(JSON.stringify(request)));
+    if (reply.error) throw new ChronographError(decode(reply.error));
+    return decode(reply.ok);
+  }
+
+  /** Sends a request as JSON text and returns the response as JSON text, an error too. A worker passes both
+   * on as they are: a message between threads would take the class from a Float64 or a ChronographError. */
+  exchange(text) {
+    const bytes = this.#encoder.encode(text);
     const wasm = this.#exports;
     const input = wasm.cg_input(bytes.length) >>> 0;
     new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes);
     const length = wasm.cg_call(bytes.length) >>> 0;
     // Handling the request may have grown the memory, so take a fresh view of it.
     const output = new Uint8Array(wasm.memory.buffer, wasm.cg_output() >>> 0, length);
-    const reply = JSON.parse(this.#decoder.decode(output));
-    if (reply.error) throw new ChronographError(decode(reply.error));
-    return decode(reply.ok);
+    return this.#decoder.decode(output);
   }
 
   /** Size of the module's memory in bytes. It grows with what the session holds and never shrinks;
@@ -290,6 +296,30 @@ export class Chronograph {
   /** The new version, with what `query` returns for the statement and with `counters` of its changes. */
   execute(parent, query, params = {}, message = "", timestamp, max_rows) {
     return this.call("execute", { parent, query, params, message, timestamp, max_rows });
+  }
+  rdfParse(data, format, options = {}) {
+    return this.#request({ op: "rdf_parse", data, format }, options);
+  }
+  rdfSerialize(snapshot, format = "turtle", options = {}) {
+    return this.#request({ op: "rdf_serialize", snapshot, format }, options);
+  }
+  sparqlQuery(snapshot, query, params = {}, options = {}) {
+    return this.#request({ op: "sparql_query", snapshot, query, params }, options);
+  }
+  sparqlUpdate(parent, update, params = {}, options = {}) {
+    return this.#request({ op: "sparql_update", parent, update, params }, options);
+  }
+  sparqlQueryHistory(snapshot, query, params = {}, since, options = {}) {
+    return this.#request({ op: "sparql_query_history", snapshot, query, params, since }, options);
+  }
+  shaclValidate(data, options = {}) {
+    return this.#request({ op: "shacl_validate", data }, options);
+  }
+  datalog(snapshot, program, options = {}) {
+    return this.#request({ op: "datalog", snapshot, program }, options);
+  }
+  linearProgram(objective, constraints = [], options = {}) {
+    return this.#request({ op: "linear_program", objective, constraints }, options);
   }
   run(snapshot, algorithm, args = {}) {
     return this.call("run", { snapshot, algorithm, args });

@@ -706,6 +706,27 @@ impl Source {
         };
         Err(Error::IndexMismatch(why.into()))
     }
+
+    /// `InvalidArgument` if the shapes graph requires entailments that this data graph does not have
+    /// (section 1.5 of the Recommendation).
+    fn check_entailments(&self, c: &Compiled) -> Result<()> {
+        let unknown = |regime: &&Arc<str>| &***regime != vocab::RDFS_ENTAILMENT;
+        let why = match (self, c.entailments.iter().find(unknown)) {
+            (_, Some(regime)) => format!(
+                "{regime} (sh:entailment), which is not supported: the profiles of a reasoner give \
+                 {} only",
+                vocab::RDFS_ENTAILMENT
+            ),
+            (Source::Asserted(..), None) if !c.entailments.is_empty() => format!(
+                "{} (sh:entailment), and a snapshot is validated as it is: validate a reasoner over \
+                 it instead (`ontology.reasoner` in Python, `Validator::from_reasoner` in Rust)",
+                vocab::RDFS_ENTAILMENT
+            ),
+            _ => return Ok(()),
+        };
+        let why = format!("the shapes graph requires the entailment regime {why}");
+        Err(Error::InvalidArgument(why))
+    }
 }
 
 /// A fresh validation of `source`: the store and the work.
@@ -877,6 +898,9 @@ fn first_removal(
 /// full validation, or this much.
 const MIN_BUDGET: u64 = 4096;
 
+/// Root shapes (indexes into `Compiled::roots`) and focus nodes.
+type Pairs = BTreeSet<(usize, Arc<str>)>;
+
 #[derive(Clone)]
 struct Inner {
     shapes: Shapes,
@@ -918,7 +942,8 @@ impl fmt::Debug for Validator {
 impl Validator {
     /// Validates the default graph of `snapshot` (a directed multigraph that holds RDF) against
     /// `shapes`, with the conservative policy. `InvalidArgument` if the shapes read a parallel edge
-    /// that is no triple (see [`crate::rdf`]).
+    /// that is no triple (see [`crate::rdf`]), or if they require entailments (`sh:entailment`), which
+    /// only [`Validator::from_reasoner`] has.
     pub fn build(snapshot: &Snapshot, shapes: &Shapes) -> Result<Validator> {
         Validator::build_with(snapshot, shapes, UpdatePolicy::Conservative, None)
     }
@@ -955,6 +980,10 @@ impl Validator {
     /// moved already. The reasoner keeps its own policy; `policy` says how the validator follows the
     /// entailments. A closed shape sees every entailment, for example `x owl:sameAs x` under OWL 2
     /// RL.
+    ///
+    /// Shapes that require the entailment regime `http://www.w3.org/ns/entailment/RDFS`
+    /// (`sh:entailment`) are accepted under every profile, and those that require another one refused
+    /// (`InvalidArgument`): OWL 2 RL is only a part of the regimes of OWL.
     pub fn from_reasoner(
         reasoner: &Reasoner,
         shapes: &Shapes,
@@ -964,6 +993,7 @@ impl Validator {
     }
 
     fn build_from(source: Source, shapes: &Shapes, policy: UpdatePolicy) -> Result<Validator> {
+        source.check_entailments(&shapes.inner.compiled)?;
         let (store, work) = fresh(shapes, &source)?;
         let mut stats = ShaclStats::new(UpdateMode::Build);
         stats.validated_focus_nodes = store.focus_count;
@@ -1032,7 +1062,8 @@ impl Validator {
     ///
     /// An update validates again the (shape, focus node) pairs whose targets or reads a
     /// changed triple touches, in either version. It rebuilds with the reason when
-    /// `rdfs:subClassOf` changes alter the subclasses of a class the shapes use, when a merge or
+    /// `rdfs:subClassOf` changes alter the subclasses of a class the shapes use or lead from a class
+    /// to an edge that is no triple, when a merge or
     /// another branch changes which blank nodes of the constraints the data shares, when a query can
     /// fail on the data (it may read an edge that is no triple, or make a triple term that is nested
     /// too deep), or when the search for those pairs takes more than half the work of a full
@@ -1107,7 +1138,6 @@ impl Validator {
         let inner = &self.inner;
         let (me, to) = (inner.source.snapshot(), target.snapshot());
         let c = &inner.shapes.inner.compiled;
-        let ix = &inner.shapes.inner.index;
         let mut stats = ShaclStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
         let changes = match (&inner.source, &target) {
@@ -1115,8 +1145,46 @@ impl Validator {
             _ => changed_triples(me, to, edges, target.graphs()),
         };
         stats.changed_triples = changes.len() as u64;
+        let shared = &inner.store.shared;
+        let mut old = Eval::new(c, inner.source.data(), shared);
+        let mut new = Eval::new(c, target.data(), shared);
+        let versions = [&mut old, &mut new];
+        if let Some(reason) =
+            self.reason_to_rebuild(&target, path, &changes, hazards, versions, &mut stats)
+        {
+            return self.rebuild(target, stats, reason);
+        }
+        let versions = [&mut old, &mut new];
+        let (pairs, search) = match self.candidates(&target, &changes, versions, &mut stats) {
+            Ok(found) => found,
+            Err(reason) => return self.rebuild(target, stats, reason),
+        };
+        let versions = [&mut old, &mut new];
+        let (store, full) = self.validate_pairs(&pairs, versions, &mut stats)?;
+        if let Err(e) = new.data.check() {
+            // The error is that of a full validation, which reads this edge too.
+            return self.rebuild(target, stats, e.to_string());
+        }
+        stats.work = search + old.work + new.work;
+        Ok(self.derive(target, store, stats, full))
+    }
+
+    /// Why an update along `path` has to start afresh, as far as that can be said before its
+    /// candidates are searched. Work that was done to find out is in `stats` then.
+    fn reason_to_rebuild(
+        &self,
+        target: &Source,
+        path: &[&VersionMeta],
+        changes: &[Change],
+        hazards: Option<u64>,
+        [old, new]: [&mut Eval<'_, '_>; 2],
+        stats: &mut ShaclStats,
+    ) -> Option<String> {
+        let inner = &self.inner;
+        let (me, to) = (inner.source.snapshot(), target.snapshot());
+        let c = &inner.shapes.inner.compiled;
         if inner.policy == UpdatePolicy::Conservative {
-            let reason = match &target {
+            let reason = match target {
                 Source::Asserted(_, graphs) => first_removal(c, me, to, path, graphs),
                 Source::Entailed(_) => {
                     let gone = changes
@@ -1126,8 +1194,8 @@ impl Validator {
                     gone.map(|ch| removal(&ch.s, &ch.p, &ch.o, how, to.version_id()))
                 }
             };
-            if let Some(reason) = reason {
-                return self.rebuild(target, stats, reason);
+            if reason.is_some() {
+                return reason;
             }
         }
         let shared = &inner.store.shared;
@@ -1137,29 +1205,51 @@ impl Validator {
             && !inner.shapes.inner.origin.as_ref().is_none_or(still)
             && inner.shapes.shared(compared, to) != *shared
         {
-            let reason = "the data has other blank nodes of the shapes graph than before".into();
-            return self.rebuild(target, stats, reason);
+            return Some("the data has other blank nodes of the shapes graph than before".into());
         }
         if let (Some(queries), Some(n @ 1..)) = (&c.hazards, hazards) {
-            return self.rebuild(target, stats, queries.reason(n));
+            return Some(queries.reason(n));
         }
-        // Entailed types are closed under `rdfs:subClassOf`: a node is an instance of the classes
-        // that it has as types, and of no others.
-        let closed = matches!(target, Source::Entailed(_));
-        let mut old = Eval::new(c, inner.source.data(), shared);
-        let mut new = Eval::new(c, target.data(), shared);
         if !c.classes.is_empty() && changes.iter().any(|ch| &*ch.p == vocab::RDFS_SUB_CLASS_OF) {
             for class in &c.classes {
                 if old.subclasses(class) != new.subclasses(class) {
                     stats.work = old.work + new.work;
-                    let reason = format!(
+                    return Some(format!(
                         "rdfs:subClassOf triples changed the subclasses of <{class}>, whose \
                          instances the shapes use"
-                    );
-                    return self.rebuild(target, stats, reason);
+                    ));
+                }
+            }
+            // Whether a node is an instance is found out upwards from its types. Such a walk can now
+            // come to an edge that is no triple, and only a full validation says whether one does.
+            // (What a reasoner entails needs no walk, and it has checked the edges.)
+            if let Source::Asserted(..) = target {
+                let sub = |ch: &&Change| !ch.gone && &*ch.p == vocab::RDFS_SUB_CLASS_OF;
+                new.above(changes.iter().filter(sub).map(|ch| ch.s.clone()));
+                if let Some(e) = new.data.check().err() {
+                    stats.work = old.work + new.work;
+                    return Some(e.to_string());
                 }
             }
         }
+        None
+    }
+
+    /// The (root index, focus node) pairs that `changes` can affect, and the work of the search for
+    /// them; or why the update has to start afresh.
+    fn candidates(
+        &self,
+        target: &Source,
+        changes: &[Change],
+        [old, new]: [&mut Eval<'_, '_>; 2],
+        stats: &mut ShaclStats,
+    ) -> std::result::Result<(Pairs, u64), String> {
+        let inner = &self.inner;
+        let c = &inner.shapes.inner.compiled;
+        let ix = &inner.shapes.inner.index;
+        // Entailed types are closed under `rdfs:subClassOf`: a node is an instance of the classes
+        // that it has as types, and of no others.
+        let closed = matches!(target, Source::Entailed(_));
         // Candidates: focus nodes whose membership in a target may change, and those whose
         // validation reads a changed triple in either version. Searching the target version
         // finds the latter: the first changed triple on a focus node's walk to a changed
@@ -1168,7 +1258,7 @@ impl Validator {
         let mut found = deps::Found::default();
         let mut seeds = Vec::new();
         let mut everywhere: BTreeSet<usize> = BTreeSet::new();
-        for ch in &changes {
+        for ch in changes {
             cancel::poll();
             // Whether the change can make `s` an instance of one of the classes, or stop it.
             let types = |classes: &[Arc<str>]| {
@@ -1185,8 +1275,7 @@ impl Validator {
                 let subject = types(&t.classes) || t.subjects_of.contains(&ch.p);
                 let object = t.objects_of.contains(&ch.p);
                 if (subject || object) && !ch.gone && !is_triple(&ch.s, &ch.p, &ch.o) {
-                    let reason = "an edge that is no triple may decide about targets".into();
-                    return self.rebuild(target, stats, reason);
+                    return Err("an edge that is no triple may decide about targets".into());
                 }
                 if subject {
                     found.pairs.insert((i, ch.s.clone()));
@@ -1202,7 +1291,7 @@ impl Validator {
             found.pairs.extend(nodes.into_iter().map(|f| (i, f)));
         }
         // A full validation of this version, by what the last one took for each focus node.
-        let (mut work, mut focus) = inner.full;
+        let (work, focus) = inner.full;
         let full =
             u128::from(work) * u128::from(inner.store.focus_count) / u128::from(focus.max(1));
         let budget = u64::try_from(full / 2).unwrap_or(u64::MAX).max(MIN_BUDGET);
@@ -1212,17 +1301,30 @@ impl Validator {
         stats.search_steps = found.steps;
         if !done {
             stats.work = search + old.work + new.work;
-            let reason = format!(
+            return Err(format!(
                 "the search for affected focus nodes exceeded its work budget of {budget} units \
                  (half a full validation, at least {MIN_BUDGET})"
-            );
-            return self.rebuild(target, stats, reason);
+            ));
         }
         stats.affected_focus_nodes = found.pairs.len() as u64;
+        Ok((found.pairs, search))
+    }
+
+    /// Validates `pairs` again. Returns the results of the version and, for [`Inner::full`], what a
+    /// full validation takes.
+    fn validate_pairs(
+        &self,
+        pairs: &Pairs,
+        [old, new]: [&mut Eval<'_, '_>; 2],
+        stats: &mut ShaclStats,
+    ) -> Result<(Store, (u64, u64))> {
+        let inner = &self.inner;
+        let c = &inner.shapes.inner.compiled;
+        let (mut work, mut focus) = inner.full;
         let mut store = inner.store.clone();
         let mut churn = Churn::default();
         let mut copies = 0;
-        for (i, f) in &found.pairs {
+        for (i, f) in pairs {
             let root = c.roots[*i];
             let was = old.is_focus(root, f);
             let is = new.is_focus(root, f);
@@ -1248,14 +1350,9 @@ impl Validator {
                 (work, focus) = (work + new.work - before, focus + 1);
             }
         }
-        if let Err(e) = new.data.check() {
-            // The error is that of a full validation, which reads this edge too.
-            return self.rebuild(target, stats, e.to_string());
-        }
         (stats.inserted_results, stats.removed_results) = churn.counts();
-        stats.work = search + old.work + new.work;
         stats.copied_blocks = copies;
-        Ok(self.derive(target, store, stats, (work, focus)))
+        Ok((store, (work, focus)))
     }
 
     /// The results that appeared (`added`) and disappeared (`removed`) from this version to
@@ -1332,13 +1429,12 @@ impl Validator {
 
     /// The results whose focus node is `focus`, sorted.
     pub fn results_for(&self, focus: &str) -> Vec<ValidationResult> {
-        let roots = self.inner.shapes.inner.compiled.roots.len();
-        let mut out: Vec<ValidationResult> = (0..roots)
-            .filter_map(|i| self.inner.store.get(i, focus))
-            .flat_map(|r| r.iter().cloned())
-            .collect();
-        out.sort();
-        out
+        // The store has the focus nodes of the root shapes, but `sh:property` reports others. The
+        // results are sorted by the nodes they name.
+        let all = self.results();
+        let start = all.partition_point(|r| r.focus_node() < focus);
+        let named = all[start..].iter().take_while(|r| r.focus_node() == focus);
+        named.cloned().collect()
     }
 
     /// The validation report.

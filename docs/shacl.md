@@ -79,8 +79,9 @@ SHACL Core is implemented in full:
 
 - **Targets.** `sh:targetNode`, `sh:targetClass` (the SHACL instances of the class: nodes with an
   `rdf:type` that is the class or one of its subclasses through `rdfs:subClassOf*` in the data
-  graph), `sh:targetSubjectsOf`, `sh:targetObjectsOf`, and implicit class targets (a shape that is
-  a SHACL instance of `rdfs:Class` in the shapes graph targets the instances of itself).
+  graph), `sh:targetSubjectsOf`, `sh:targetObjectsOf`, and implicit class targets (a node that is
+  a SHACL instance of `rdfs:Class` and of `sh:NodeShape` or `sh:PropertyShape` in the shapes graph
+  targets the instances of itself).
 - **Shapes.** Node shapes and property shapes, recognized as section 2.1 of the Recommendation
   says (SHACL instances of `sh:NodeShape` or `sh:PropertyShape`, subjects of targets and of
   constraint parameters, and the shapes other shapes refer to). A shape that no target leads to
@@ -127,6 +128,11 @@ decide:
 
 These rules hold for every shape: also for one that no target leads to, and for a deactivated one.
 
+A shapes graph can say that it needs what follows from the data graph (`sh:entailment`, section 1.5
+of the Recommendation). A snapshot is validated as it is, so `validator` refuses such shapes for one
+(`InvalidValueError`) and takes them for a [reasoner](#validating-what-an-ontology-entails), if the
+regime is `http://www.w3.org/ns/entailment/RDFS`.
+
 SHACL Advanced Features (targets that are queries, rules, functions), SHACL JavaScript Extensions
 and what the drafts of SHACL 1.2 add are not implemented: their triples are ignored.
 
@@ -149,6 +155,9 @@ Points where the Recommendation leaves room, or where implementations differ:
 - **Nested shapes** (`sh:node`, `sh:not`, the logical components, qualified value shapes) count as
   conforming when validating the value against them gives no result of any severity; their own
   results are not reported (no `sh:detail`), only the one of the component that used them.
+- **A class that is a shape only because it has constraints**, without the type `sh:NodeShape` or
+  `sh:PropertyShape`, does not target its instances: section 2.1.3.3 asks for the type. pySHACL
+  validates them.
 - **Triple terms** (RDF 1.2) are values like any other, but no `sh:nodeKind` matches them.
 - A shape's `sh:message` values are copied as they are; only the results of queries have
   [messages with values in them](#constraints-that-are-sparql-queries).
@@ -384,7 +393,9 @@ literal in canonical N-Triples, see [terms](rdf.md#terms-and-values)):
 | `source_constraint` | `sh:sourceConstraint`: the value of `sh:sparql` that the result comes from, `None` for other constraints |
 
 `results` are sorted by focus node, source shape, component, path, value, severity, messages and
-source constraint, and `results_for(node)` returns those of one focus node. `conforms` is true when there is no
+source constraint, and `results_for(node)` returns those of one focus node. `sh:property` validates
+the values of the shape that has it as focus nodes of their own, so a person whose address has no
+zip code gives a result for the address. `conforms` is true when there is no
 result of any severity. `report()` returns the report graph (`sh:ValidationReport` with
 `sh:conforms` and one `sh:ValidationResult` per result, paths written as SHACL paths) as the
 root snapshot of a new lineage, to serialize with `rdf.serialize`. A blank node of the shapes graph and
@@ -440,6 +451,10 @@ assert moved.results == shacl.validator(moved.reasoner.materialize(), shapes).re
   first, for itself alone. That costs a pass over all of them, however small the change is.
 - **Closed shapes** (`sh:closed`) see every entailment: under OWL 2 RL that includes
   `x owl:sameAs x` for every node, which `sh:ignoredProperties` can allow.
+- **Shapes that require entailments** (`sh:entailment`) are accepted for the regime
+  `http://www.w3.org/ns/entailment/RDFS`, under both profiles. Any other regime is an error, also
+  `OWL-RDF-Based` and `OWL-Direct`: OWL 2 RL gives only a part of what they entail. pySHACL ignores
+  the property.
 - The reasoner has the graphs that it was made for, so `validator` takes no `graph` with it, and
   `Validator.graph` returns them. `Validator.reasoner` is `None` for a validation of a snapshot.
   `at` and `changes` need the same profile and graphs (`IndexMismatchError` otherwise).
@@ -490,6 +505,8 @@ change can reach an unbounded number of focus nodes:
 - an `rdfs:subClassOf` change alters the subclasses of a class the shapes use (a class target or
   a `sh:class` value): every instance of the class can gain or lose the target or the type (a
   validator of a [reasoner's entailments](#validating-what-an-ontology-entails) knows which do);
+- a new `rdfs:subClassOf` edge leads, over the classes above it, to an edge that is [no
+  triple](rdf.md#the-mapping): a class check may read it, and then `at` fails as a new validation does;
 - the search takes more than half the work of a full validation, and at least 4,096 units ([work
   budgets](semantics.md#work-budgets)). The candidates that it finds are validated however many they
   are, since a full validation validates them as well;

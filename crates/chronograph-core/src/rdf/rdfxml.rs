@@ -197,18 +197,21 @@ impl Frame {
     }
 }
 
-/// Parses an RDF/XML document and delivers quads in document order to `sink`.
+/// Parses an RDF/XML document and delivers quads in document order to `sink`. `declared` gets the prefixes of
+/// the document.
 pub(crate) fn parse<F>(
     text: &str,
     base: Option<&str>,
     dropped: Option<&super::Dropped>,
+    declared: Option<&mut Prefixes>,
     iris: &mut Interner,
     sink: F,
 ) -> Result<()>
 where
     F: FnMut(Quad) -> Result<()>,
 {
-    let xml = XmlParser::new(text)?;
+    let mut xml = XmlParser::new(text)?;
+    xml.declared = declared.as_ref().map(|_| Prefixes::new());
     let base_arc = base.map(|b| iris.intern(b));
     let mut parser = Parser {
         text,
@@ -229,7 +232,11 @@ where
         iris,
         sink,
     };
-    parser.run()
+    parser.run()?;
+    if let (Some(declared), Some(found)) = (declared, parser.xml.declared) {
+        *declared = found;
+    }
+    Ok(())
 }
 
 struct Parser<'a, 'i, F> {

@@ -226,7 +226,7 @@ impl Session {
 
     /// The reasoner of `from`'s snapshot plus the triples of `add` (an incremental update).
     fn extend(&mut self, from: &Reasoner, add: &[usize]) -> Result<Reasoner> {
-        let mut g = from.snapshot().branch();
+        let mut g = from.snapshot().branch().draft();
         for &i in add {
             cancel::poll_by(8);
             let (s, p, o) = &self.triples[i];

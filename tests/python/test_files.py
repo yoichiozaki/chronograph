@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import random
@@ -11,10 +13,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.dom.minidom
 from pathlib import Path
+from unittest import mock
 
 import chronograph as cg
-from chronograph import _files, rdf, shacl
+from chronograph import __main__, _files, _layout, rdf, shacl
 
 HEAD = "@prefix ex: <http://ex/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n"
 ZOO = f"""# The animals of the zoo.
@@ -202,6 +206,15 @@ class Files(unittest.TestCase):
         self.assertEqual(conflicts, [])
         self.assertEqual(text, theirs.replace("ex:age 4 .", "ex:age 5 ."))
 
+    def test_a_comment_that_one_side_has_changed_stays(self) -> None:
+        """Although the graph of the other side is the merge."""
+        commented = ZOO.replace("# Big cats", "# Lions first").replace("ex:age 4 .", "ex:age 4 .  # in May")
+        for text in (commented, commented.replace("ex:savanna a", "# A new one.\nex:savanna a")):
+            other = ZOO.replace("ex:age 7", "ex:age 8")
+            expected = text.replace("ex:age 7", "ex:age 8")
+            self.assertEqual(merged(text, ZOO, other), (expected, []))
+            self.assertEqual(merged(other, ZOO, text), (expected, []))
+
     def test_two_statements_added_at_one_place(self) -> None:
         """Where lines are in conflict and nothing is wrong."""
         ours, theirs = (f"{ZOO}\n# {name}\nex:{name} a ex:Bear .\n" for name in ("anna", "bert"))
@@ -218,6 +231,79 @@ class Files(unittest.TestCase):
         self.assertEqual(head, ZOO.partition("# Big cats\n")[0])
         self.assertTrue(rest.startswith("ex:leo a ex:Lion ;\n    ex:age 8 ;\n    ex:born"))
         self.assertTrue(rest.endswith(ZOO.partition("ex:savanna .\n")[2]))
+
+    def test_only_the_statements_that_both_have_changed_lose_their_comments(self) -> None:
+        zoo = """@prefix : <http://e/> .
+
+# Who looks after the zoo.
+:zoo :keeper :ann .   # since 2020
+
+# The animals.
+:animals {
+  # He came from Leipzig.
+  :leo :age 7 .
+  :tina :age 3 .
+}
+"""
+        ours, theirs = (zoo.replace("3 .\n", f"3 .\n  :{name} :age 4 .\n") for name in ("max", "mia"))
+        both = zoo.replace("3 .\n", "3 .\n  :max :age 4 .\n  :mia :age 4 .\n")
+        data, conflicts = _files.merge(*(document(text, "trig") for text in (ours, zoo, theirs)))
+        self.assertEqual((data.decode(), conflicts), (both, []))
+        leo = """@prefix : <http://e/> .
+# The keeper.
+:zoo :keeper :ann .
+# His age.
+:leo :age 7 .  # in May
+# More.
+:leo :name "Leo" ; :likes :tina .
+"""
+        text, conflicts = merged(leo.replace('"Leo"', '"Leopold"'), leo, leo.replace(":tina", ":max"))
+        self.assertEqual(conflicts, [])
+        start = leo.partition(":leo :name")[0]
+        self.assertEqual(text[: len(start)], start)
+        expected = leo.replace('"Leo"', '"Leopold"').replace(":tina", ":max")
+        self.assertEqual(rdf.canonicalize(text, "turtle"), rdf.canonicalize(expected, "turtle"))
+
+    def test_a_file_that_is_written_anew_is_reported(self) -> None:
+        # Both sides have changed one line, and JSON has no statements to merge.
+        base = '{"@id": "http://ex/leo", "http://ex/age": 7, "http://ex/name": "Leo"}\n'
+        files = [
+            self.write(name, text)
+            for name, text in (
+                ("a.jsonld", base.replace("7", "8")),
+                ("o.jsonld", base),
+                ("b.jsonld", base.replace("Leo", "Max")),
+            )
+        ]
+        self.assertEqual(run("merge", *files), ("", f"{files[0]}: written anew: comments and layout are lost\n"))
+        self.assertEqual(run("merge", files[0], files[1], files[1])[1], "")
+
+    def test_line_ends_and_the_byte_order_mark_stay(self) -> None:
+        def three(*texts: str) -> tuple[bytes, list[str]]:
+            return _files.merge(*map(document, texts))
+
+        base = '\ufeff@prefix : <http://e/> .\r\n:a :p "old" .\r\n:b :p 1 .\r\n'
+        ours, theirs = base.replace("old", "one"), base.replace("old", "two")
+        data, conflicts = three(ours, base, theirs)
+        self.assertEqual(data, f"\ufeff# CONFLICT {conflicts[0]}\r\n{ours[1:]}".encode())
+        self.assertEqual(three(ours, base, base), (ours.encode(), []))
+        self.assertEqual(three(base, base, ours), (ours.encode(), []))
+        # What is written anew has the line ends of the file, too.
+        data, _ = three(base.replace('"old"', '"old" ; :q 1'), base, base.replace('"old"', '"old" ; :r 1'))
+        self.assertEqual((data.count(b"\n"), data[:3]), (data.count(b"\r\n"), b"\xef\xbb\xbf"))
+        # Another editor has changed all line ends on the other side.
+        self.assertEqual(
+            three(ours, base, base.replace("\r\n", "\n") + ":c :p 1 .\n")[0], (ours + ":c :p 1 .\r\n").encode()
+        )
+
+    def test_prefixes_that_are_relative_to_the_base(self) -> None:
+        base = "@base <http://e/zoo> .\n@prefix : <#> .\n# Cats\n:leo :age 7 ; :near :max .\n"
+        text, conflicts = merged(base.replace("7", "8"), base, base.replace(":max", ":tina"))
+        self.assertEqual(conflicts, [])
+        self.assertTrue(text.startswith(base.partition(":leo")[0]))
+        self.assertNotIn("<http://e/zoo#", text)
+        lines, _ = run("text", "--compact", self.write("zoo.ttl", base))
+        self.assertEqual(lines, ':leo :age "7"^^xsd:integer .\n:leo :near :max .\n')
 
     def test_a_value_that_both_have_replaced(self) -> None:
         ours, theirs = ZOO.replace("ex:age 7", "ex:age 8"), ZOO.replace("ex:age 7", "ex:age 9")
@@ -338,20 +424,98 @@ class Files(unittest.TestCase):
             found = {(int(s[-1]), int(p[-1]), int(o[-1])) for s, p, o in rdf.triples(rdf.parse(text, "turtle"))}
             self.assertEqual((found, conflicts), ((ours & theirs) | (ours - base) | (theirs - base), []))
 
+    def test_what_at_most_one_side_has_touched_stays_as_it_is_written(self) -> None:
+        """Random files, whose statements and comments all have a number of their own."""
+        rng = random.Random(887)
+        numbers = iter(range(10**6))
+        Statement = dict[str, str]
+
+        def statement() -> Statement:
+            n = next(numbers)
+            parts = [f":p{n} {n}", *rng.sample([f':q{n} "a # . {n}"', f":r{n} [ :in{n} {n} ]"], rng.randrange(3))]
+            return {
+                "id": str(n),
+                "before": f"# before {n}\n" * rng.randrange(2),
+                "text": f":s{rng.randrange(4)} {rng.choice([' ; ', ' ;' + chr(10) + '    ']).join(parts)} .",
+                "behind": f"  # behind {n}" * rng.randrange(2),
+                "gap": "\n" * rng.randrange(2),
+            }
+
+        def edited(statements: list[Statement], side: str) -> list[Statement]:
+            out = []
+            for old in statements:
+                new, n, action = dict(old), old["id"], rng.randrange(12)
+                if action == 0:
+                    continue
+                if action == 1:
+                    new["text"] = f"{old['text'][:-1]}; :new{side}{n} {n} ."
+                elif action == 2:
+                    new["text"] = old["text"].replace(f":p{n} {n}", f":p{n} {n}00{side}")
+                elif action == 3:
+                    new["before"] = f"# before {n} by {side}\n"
+                elif action == 4:
+                    new["behind"] = f"  # behind {n} by {side}"
+                out.append(new)
+            for _ in range(rng.randrange(3)):
+                out.insert(rng.randrange(len(out) + 1), statement())
+            return out
+
+        def written(groups: list[list[Statement]]) -> str:
+            texts = ["".join(s["gap"] + s["before"] + s["text"] + s["behind"] + "\n" for s in g) for g in groups]
+            graphs = [f"# graph {n}\n:g{n} {{\n{text}}}  # end {n}\n" for n, text in enumerate(texts[1:])]
+            return "# head\n@prefix : <http://e/> .\n" + texts[0] + "".join(graphs)
+
+        def triples(text: str, format: str) -> set[str]:
+            # Every blank node says something that no other one says.
+            quads = rdf.parse_dataset(text, format)
+            inner = {q.subject: q.object for q in quads if q.subject.startswith("_:")}
+            return {" ".join(str(inner.get(part, part)) for part in q) for q in quads}
+
+        for round in range(120):
+            format = rng.choice(["turtle", "trig"])
+            base = [[statement() for _ in range(rng.randrange(1, 6))] for _ in range(1 if format == "turtle" else 3)]
+            ours, theirs = ([edited(group, side) for group in base] for side in "12")
+            mark, newline = rng.choice(["", "\ufeff"]), rng.choice(["\n", "\r\n"])
+            files = [document(mark + written(groups).replace("\n", newline), format) for groups in (ours, base, theirs)]
+            with self.subTest(round=round, format=format):
+                data, conflicts = _files.merge(*files, favor="union")
+                self.assertEqual(conflicts, [])
+                text = data.decode()
+                self.assertEqual((text.startswith("\ufeff"), "\r\n" in text), (mark != "", newline == "\r\n"))
+                self.assertEqual(text.count("\n"), text.count(newline))
+                text = text.replace("\r\n", "\n")
+                mine, was, other = (triples(f.data.decode(), format) for f in files)
+                self.assertEqual(triples(text, format), (mine & other) | (mine - was) | (other - was))
+                for constant in (
+                    "# head\n",
+                    *(f"# {name} {n}\n" for n in range(len(base) - 1) for name in ("graph", "end")),
+                ):
+                    self.assertEqual(text.count(constant), 1, constant)
+                for groups in zip(ours, base, theirs, strict=True):
+                    one, old, two = ({s["id"]: s for s in group} for group in groups)
+                    for n in {**one, **old, **two}:
+                        versions = [group.get(n) for group in (one, old, two)]
+                        for part in ("text", "before", "behind"):
+                            o, b, t = (None if v is None else v[part] for v in versions)
+                            if part != "text" and b is not None and None in (o, t):
+                                continue  # the statement is gone, and what it said with it
+                            if b in (o, t) and (expected := t if o == b else o):
+                                self.assertEqual(text.count(expected), 1, expected)
+
     def test_statements_of_a_document(self) -> None:
         text = (
             HEAD
             + 'PREFIX a.b: <http://ab/>\nBASE <http://base/>\nex:a.b ex:p 1.5, "x . y", """. " .\n""" . # end . \n'
             + "<#a> ex:q ( 1 2.5 3 ), [ ex:r 'a . b' ]. ex:c ex:p ex:o.# x\n# last\n"
         )
-        blocks, tail = _files._blocks(text)
+        blocks, tail = _layout.split(text)
         self.assertEqual("".join(map(str, blocks)) + tail, text)
         self.assertEqual(
-            [*map(_files._head, blocks)],
+            [*map(_layout.head, blocks)],
             ["prefix ex", "prefix xsd", "prefix a.b", "base ", "ex:a.b", "<#a>", "ex:c"],
         )
         self.assertEqual(tail, "# last\n")
-        blocks, _ = _files._blocks(
+        blocks, _ = _layout.split(
             "ex:g { ex:a ex:p ex:o . ex:b ex:p 'x' {| ex:q 1 |} . }\n{ ex:c ex:p ex:o }\nGRAPH ex:h {}\n"
         )
         self.assertEqual(len(blocks), 3)
@@ -387,6 +551,11 @@ class Files(unittest.TestCase):
         )
         self.assertEqual(data.decode(), f"{ours}<!-- CONFLICT {conflicts[0].replace('--', '- -')} -->\n")
         self.assertEqual(rdf.canonicalize(data, "rdfxml"), rdf.canonicalize(ours, "rdfxml"))
+        for hyphens, apart in (("---", "- - -"), ("----", "- - - -")):
+            data, _ = three(ours, OWL.replace(">lion<", f">a {hyphens} b<"))
+            comment = xml.dom.minidom.parseString(data).lastChild
+            assert comment is not None
+            self.assertIn(f'"a {apart} b" in theirs', comment.toxml())
         # Both sides have added the file, and one is in UTF-16.
         self.assertEqual(three(OWL, OWL, base=""), (OWL.encode(), []))
         wide = OWL.replace("UTF-8", "UTF-16")
@@ -443,6 +612,32 @@ class Files(unittest.TestCase):
         expected = '<https://zoo/leo> <https://zoo/name> "Leo" ; <https://zoo/near> <https://zoo/tina> .'
         self.assertEqual(rdf.canonicalize(ours), rdf.canonicalize(expected, "turtle"))
 
+    def test_json_ld_is_written_anew_only_if_the_lines_do_not_merge(self) -> None:
+        text = (
+            '\ufeff{\r\n  "@context": {"@vocab": "https://zoo/"},\r\n'
+            '  "@id": "https://zoo/leo",\r\n  "age": "7"\r\n}\r\n'
+        )
+        first, last = (
+            text.replace("{\r\n", '{\r\n  "name": "Leo",\r\n', 1),
+            text.replace('"7"', '"7",\r\n  "near": "Tina"'),
+        )
+        base = self.write("base.jsonld", text)
+        ours = self.write("ours.jsonld", first)
+        self.assertEqual(run("merge", ours, base, self.write("theirs.jsonld", last)), ("", ""))
+        both = last.replace("{\r\n", '{\r\n  "name": "Leo",\r\n', 1)
+        self.assertEqual(ours.read_bytes(), both.encode())
+
+        ours = self.write("ours.jsonld", text.replace('"7"', '"7",\r\n  "name": "Leo"'))
+        _, message = run("merge", ours, base, self.write("theirs.jsonld", last))
+        self.assertEqual(message, f"{ours}: written anew: comments and layout are lost\n")
+        data = ours.read_bytes()
+        self.assertEqual(json.loads(data), json.loads(both.encode()))
+        self.assertEqual((data[:3], data.count(b"\n")), (b"\xef\xbb\xbf", data.count(b"\r\n")))
+
+    def test_the_context_of_a_file_that_is_no_json_ld(self) -> None:
+        _, message = run("text", "--context", self.write("zoo.ttl", ZOO), status=2)
+        self.assertEqual(message, "error: --context is for JSON-LD files\n")
+
     def test_json_ld_has_no_common_context_in_an_array(self) -> None:
         nodes = [
             {"@context": {"name": f"urn:{lang}"}, "@id": "urn:cat", "name": name}
@@ -469,10 +664,92 @@ class Files(unittest.TestCase):
         self.assertEqual(files[0].read_text(encoding="utf-8"), broken + "ex:x ex:p 1 .\n")
         # That is for the three files only. A check that somebody wants must not be left out.
         files[0].write_text(ZOO, encoding="utf-8")
-        for option, value in (("--shapes", files[0].with_name("none.ttl")), ("--base", "no iri")):
+        for option, value in (
+            ("--shapes", files[0].with_name("none.ttl")),
+            ("--base", "no iri"),
+            ("--format", "turlte"),
+        ):
             run("merge", option, value, *files, status=129)
+        self.assertIn("unknown RDF format", run("text", "--format", "turlte", files[0], status=2)[1])
         run("merge", "--shapes", self.write("shapes.ttl", "no shapes"), *files, status=129)
         self.assertEqual(files[0].read_text(encoding="utf-8"), ZOO)
+
+    def test_every_name_of_a_format_means_the_same(self) -> None:
+        guide = (Path(__file__).parents[2] / "docs" / "rdf.md").read_text(encoding="utf-8")
+        rows = guide.partition("| Format | Names")[2].split("\n\n")[0].splitlines()[2:]
+        names = [re.findall(r"`([^`]+)`", row.split("|")[2]) for row in rows]
+        self.assertEqual(len(names), 6)
+        prefixed = ("@prefix : <http://e/> .\n# Leo\n:leo :age 7 .  # in spring\n", ":{} :age 4 .\n")
+        plain = ('# Leo\n<http://e/leo> <http://e/age> "7" .  # in spring\n', '<http://e/{}> <http://e/age> "4" .\n')
+        texts = {"ntriples": plain, "nquads": plain, "turtle": prefixed, "trig": prefixed}
+        json = '{"@context": {"@vocab": "http://e/"}, "@id": "http://e/leo", "age": 7}\n'
+        for short, *others in names:
+            start, line = texts.get(short, (OWL if short == "rdfxml" else json, ""))
+            added = [start + line.format(name) for name in ("max", "tina")] if line else [start, start]
+            rival = [re.sub(r"\b7\b", n, start).replace(">lion<", f">{n}<") for n in ("8", "9")]
+            cases = [(added[0], start, added[1]), (rival[0], start, rival[1])]
+
+            def results(name: str, cases: list[tuple[str, str, str]] = cases) -> list[object]:
+                out: list[object] = []
+                for n, case in enumerate(cases):
+                    paths = [self.write(side, text) for side, text in zip("aob", case, strict=True)]
+                    documents = [_files.read(str(path), format=name) for path in paths]
+                    result = _files.merge(*documents)
+                    self.assertEqual(len(result.conflicts), n)
+                    out += [result, _files.text(documents[0], compact=True)]
+                return out
+
+            expected = results(short)
+            for name in (*others, short.upper()):
+                self.assertEqual(results(name), expected, name)
+        # As it is typed.
+        path = self.write("zoo", prefixed[0])
+        self.assertEqual(run("text", "--compact", "--format", "ttl", path)[0], ':leo :age "7"^^xsd:integer .\n')
+
+    def test_a_snapshot_file_that_is_none_is_printed_as_it_is(self) -> None:
+        for content in ("", "version https://git-lfs.github.com/spec/v1\nsize 12\n"):
+            path = self.write("x.chrono", content)
+            text, message = run("text", path)
+            self.assertEqual(text, content)
+            self.assertIn("x.chrono: printed as it is", message)
+
+    def test_unexpected_errors_are_no_conflict_and_no_difference(self) -> None:
+        path = str(self.write("zoo.ttl", ZOO))
+        for command, function, status in (("merge", "merge", 129), ("diff", "diff", 2), ("text", "text", 2)):
+            files = [path] * {"merge": 3, "diff": 2, "text": 1}[command]
+            with (
+                self.subTest(command),
+                mock.patch.object(_files, function, side_effect=RuntimeError("no idea")),
+                contextlib.redirect_stderr(io.StringIO()) as messages,
+            ):
+                self.assertEqual(__main__.main([command, *files]), status)
+                self.assertIn("error: unexpected RuntimeError: no idea\n", messages.getvalue())
+        # Lists that are nested too deep are no graph.
+        deep = '{"@id": "http://e/a", "http://e/p": ' + "[" * 5000 + "]" * 5000 + "}\n"
+        files = [
+            str(self.write(name, text))
+            for name, text in (("a.jsonld", deep), ("o.jsonld", deep), ("b.jsonld", deep + "\n"))
+        ]
+        _, message = run("merge", *files)
+        self.assertIn("a.jsonld: merged line by line instead", message)
+        self.assertEqual(Path(files[0]).read_text(encoding="utf-8"), deep + "\n")
+
+    def test_a_merge_that_cannot_be_written_leaves_the_file(self) -> None:
+        ours, theirs = ZOO.replace("ex:age 7", "ex:age 8"), ZOO.replace("ex:age 4", "ex:age 5")
+        files = [self.write(name, text) for name, text in (("a.ttl", ours), ("o.ttl", ZOO), ("b.ttl", theirs))]
+        files[0].chmod(0o600)
+        mode = files[0].stat().st_mode
+        there = sorted(self.directory.iterdir())
+        with (
+            mock.patch("os.fsync", side_effect=OSError("the disk is full")),
+            contextlib.redirect_stderr(io.StringIO()) as messages,
+        ):
+            self.assertEqual(__main__.main(["merge", *map(str, files)]), 129)
+        self.assertIn("the disk is full", messages.getvalue())
+        self.assertEqual(files[0].read_text(encoding="utf-8"), ours)
+        run("merge", *files)
+        self.assertEqual(files[0].read_text(encoding="utf-8"), ours.replace("ex:age 4", "ex:age 5"))
+        self.assertEqual((files[0].stat().st_mode, sorted(self.directory.iterdir())), (mode, there))
 
 
 class Git(unittest.TestCase):
@@ -547,6 +824,24 @@ class Git(unittest.TestCase):
             {*rdf.triples(merged_text)},
             {*rdf.triples(rdf.parse(ours, "turtle"))} | {*rdf.triples(rdf.parse(theirs, "turtle"))},
         )
+
+    def test_a_name_that_begins_with_a_hyphen(self) -> None:
+        self.use_the_commands()
+        path = self.directory / "-x.ttl"
+
+        def commit(text: str) -> None:
+            path.write_bytes(text.encode())
+            self.git("add", "--", "-x.ttl")
+            self.git("commit", "-q", "-m", "x")
+
+        ours, theirs = ZOO.replace("ex:age 7", "ex:age 8"), ZOO.replace("# Big cats", "# Cats")
+        commit(ZOO)
+        self.git("switch", "-q", "-c", "other")
+        commit(theirs)
+        self.git("switch", "-q", "main")
+        commit(ours)
+        self.git("merge", "-q", "--no-edit", "other")
+        self.assertEqual(path.read_text(encoding="utf-8"), theirs.replace("ex:age 7", "ex:age 8"))
 
     def test_a_conflict_stops_the_merge(self) -> None:
         self.branches(ZOO, ZOO.replace("ex:age 7", "ex:age 8"), ZOO.replace("ex:age 7", "ex:age 9"))

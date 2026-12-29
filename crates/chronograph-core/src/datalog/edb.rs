@@ -1,6 +1,6 @@
 //! The snapshot relations: the facts of a version, and how they change between two versions.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
@@ -72,13 +72,16 @@ impl<'g> Used<'g> {
 /// its `labels` attribute if it is a list (the convention of the query language).
 fn labels(label: Option<&Value>, list: Option<&Value>) -> Vec<Arc<str>> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     if let Some(Value::Str(s)) = label {
+        seen.insert(s.as_ref());
         out.push(s.clone());
     }
     if let Some(Value::List(items)) = list {
         for item in items.iter() {
+            cancel::poll();
             if let Value::Str(s) = item
-                && !out.contains(s)
+                && seen.insert(s.as_ref())
             {
                 out.push(s.clone());
             }
@@ -412,8 +415,15 @@ impl Labels<'_> {
         }
         let lost = before.into_iter().filter_map(|(h, before)| {
             let now = &self.now[&h];
-            let after = labels(now[0].as_ref(), now[1].as_ref());
-            let label = before.into_iter().filter(|l| !after.contains(l)).min()?;
+            let after: HashSet<_> = labels(now[0].as_ref(), now[1].as_ref())
+                .into_iter()
+                .inspect(|_| cancel::poll())
+                .collect();
+            let label = before
+                .into_iter()
+                .inspect(|_| cancel::poll())
+                .filter(|l| !after.contains(l))
+                .min()?;
             Some((names.get(h), label))
         });
         lost.min()

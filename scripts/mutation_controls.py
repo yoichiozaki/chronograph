@@ -779,8 +779,8 @@ MUTATIONS = [
     Mutation(
         "a repository stores a received object whose parent it lacks (history gap)",
         REPO,
-        "            links.iter().try_for_each(|link| self.require(link))\n",
-        "            links.iter().try_for_each(|_| Ok(()))\n",
+        "        let ready = || links.iter().try_for_each(|link| self.require(link));\n",
+        "        let ready = || links.iter().try_for_each(|_| Ok(()));\n",
         "malformed_and_hostile_requests_are_rejected",
         target="remote",
     ),
@@ -962,8 +962,8 @@ MUTATIONS = [
     Mutation(
         "a repository stores a merge without the version it merged",
         REPO,
-        "            links.iter().try_for_each(|link| self.require(link))\n",
-        "            links.parent.map_or(Ok(()), |link| self.require(link))\n",
+        "        let ready = || links.iter().try_for_each(|link| self.require(link));\n",
+        "        let ready = || links.parent.map_or(Ok(()), |link| self.require(link));\n",
         "repo::tests::malformed_merges_are_rejected",
         target="lib",
     ),
@@ -1229,8 +1229,8 @@ MUTATIONS = [
     Mutation(
         "Datalog deletion never rederives facts that still have another derivation",
         DATALOG,
-        "                if found {\n                    fresh.entry(*r).or_default().insert(t.clone());",
-        "                if false && found {\n                    fresh.entry(*r).or_default().insert(t.clone());",
+        "                if found {\n                    fresh.add((*r, t.clone()), || ())?;",
+        "                if false && found {\n                    fresh.add((*r, t.clone()), || ())?;",
         "datalog_deletion_rederives_facts_with_another_derivation",
     ),
     Mutation(
@@ -1312,8 +1312,8 @@ MUTATIONS = [
     Mutation(
         "Datalog looks for an aggregate's lost matches in the new version",
         DATALOG,
-        "                ctx.split = if *sign < 0 { Split::Old } else { Split::New };",
-        "                ctx.split = if *sign < 0 { Split::New } else { Split::New };",
+        "                ctx.split = if sign < 0 { Split::Old } else { Split::New };",
+        "                ctx.split = if sign < 0 { Split::New } else { Split::New };",
         "datalog_aggregate_groups_follow_lost_matches",
     ),
     Mutation(
@@ -1353,8 +1353,8 @@ MUTATIONS = [
     Mutation(
         "the conservative Datalog policy takes a label for deleted that the other label attribute still provides",
         DATALOG_EDB,
-        "before.into_iter().filter(|l| !after.contains(l)).min()?;",
-        "before.into_iter().filter(|_| after.len() < usize::MAX).min()?;",
+        ".filter(|l| !after.contains(l))",
+        ".filter(|_| after.len() < usize::MAX)",
         "conservative_rebuilds_follow_the_facts_that_commits_delete",
         target="datalog",
     ),
@@ -2380,8 +2380,8 @@ MUTATIONS = [
     Mutation(
         "Datalog deletion never rederives facts that still have another derivation (ontology histories)",
         DATALOG,
-        "                if found {\n                    fresh.entry(*r).or_default().insert(t.clone());",
-        "                if false && found {\n                    fresh.entry(*r).or_default().insert(t.clone());",
+        "                if found {\n                    fresh.add((*r, t.clone()), || ())?;",
+        "                if false && found {\n                    fresh.add((*r, t.clone()), || ())?;",
         "ontology::tests::incremental_reasoning_equals_fresh_reasoning_on_random_histories",
         target="lib",
     ),

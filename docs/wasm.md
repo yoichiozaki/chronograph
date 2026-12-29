@@ -55,9 +55,31 @@ theirs, options)` (`options` are more fields, such as `{ implied_nodes: true }`,
 `explain(snapshot, text, params, run, max_rows)`,
 `queryHistory(snapshot, text, params, since, max_rows)`, `execute(parent, text, params, message, timestamp, max_rows)`,
 `run(snapshot, algorithm, args)` and `release(snapshots, indexes, programs)`.
+
+The following shorthands also work in a worker that calls `load`. Use handles from that same instance.
+As for `merge`, `options` is optional and holds the remaining [request fields](#operations)
+in a plain object or a `Map`. Results are the same as for `call`.
+
+| Method | Result |
+|---|---|
+| `rdfParse(data, format, options)` | Root snapshot of the RDF document |
+| `rdfSerialize(snapshot, format, options)` | `{data}` in the requested format (default: Turtle) |
+| `sparqlQuery(snapshot, query, params, options)` | Query results or a graph, according to the query and options |
+| `sparqlUpdate(parent, update, params, options)` | Child snapshot with `operations`, `deleted` and `inserted` |
+| `sparqlQueryHistory(snapshot, query, params, since, options)` | Solution spans from `since` (default: the beginning) |
+| `shaclValidate(data, options)` | `{conforms, results}` for a data snapshot and `options.shapes` or `options.shapes_data`; pass `undefined` for `data` with `options.reasoner` |
+| `datalog(snapshot, program, options)` | `{relations}` with the facts of each relation |
+| `linearProgram(objective, constraints, options)` | Status and exact solution of the program (default: no constraints) |
+
+`exchange(text)` takes a whole request as JSON text and returns the response as JSON text, an error too, for a worker
+that passes both on between its engine and the page. The pages of this site do so.
+
 `memoryBytes` is the size of the module's memory.
 In Node.js:
 `load(await readFile("chronograph_wasm.wasm"))`.
+
+SPARQL `params` defaults to `{}`. For example, `cg.sparqlUpdate(parent, update, {}, { message: "import" })`
+records a message without binding any variables.
 
 The raw ABI, for hosts without the wrapper: the module exports `memory` and three functions.
 `cg_input(len)` reserves `len` bytes and returns their address; the host writes a UTF-8 request
@@ -184,6 +206,13 @@ are the place in `data` that needs it (the start of `data`, or where a scoped co
 the message has the line and the column in `expand_context` (in characters).
 
 ## Operations
+
+For a list of `resolve` decisions, copy each conflict and add `take: "ours"` or `take: "theirs"`.
+Only `edge` and `attribute` also accept `value` instead of `take`. Each decision needs `kind` and
+the target fields of that conflict: `edge` (two node IDs) for `edge`, `node` for `node_in_use`,
+both for `missing_endpoint`, and either `node` or `edge` for attribute conflicts. Include `key`
+for `attribute` and `missing_attribute_target`. Descriptive fields such as `message`, `edges` for
+`node_in_use` and `keys` for `attributes_in_use` may be left out.
 
 Snapshot results are summaries: `{snapshot, version, parent, depth, message, timestamp, directed,
 multigraph, nodes, edges, digest}` (`digest` is the hex content digest). The digest of a new
@@ -453,17 +482,50 @@ the `graph` of `ontology_materialize` an explicit `null` differs from a missing 
 `barabasi_albert_graph`, `stochastic_block_model`, `havel_hakimi_graph` with `degree_sequence`,
 …) with the Python argument names; generated graphs are root snapshots of new lineages.
 
+## In a worker
+
+The Playground runs the module in a worker. [`worker.js`](../site/playground/worker.js) is the worker, and
+[`engine.js`](../site/playground/engine.js) the side of the page: an `Engine` with the calls of the wrapper
+that the page needs (`create`, `commit`, `merge`, `diff`, `history`, `run`, `release` and `call` for any
+other operation), which return promises and are answered in the order in which they were made. Between the
+two goes the text of the protocol: `Chronograph.exchange(text)` answers a request that is JSON text already
+with the text of the response, and throws only if the module itself breaks.
+
+```js
+import { Engine } from "./engine.js";
+
+const engine = await Engine.load(await WebAssembly.compileStreaming(fetch("./chronograph.wasm")));
+const g = await engine.call("generate", { generator: "complete_graph", args: { n: 20 } });
+const run = engine.run(g.snapshot, "simple_cycles");
+setTimeout(() => engine.stop(), 1000);
+await run; // a StoppedError, unless it had an answer before; `g` is still there
+```
+
+`engine.stop()` ends the worker and gives the next one the same history: it sends again the requests that
+have made the versions and the indexes in use, and of a graph that an algorithm has built its snapshot
+bytes. Handles and version IDs are the same as before, so the page goes on as if the call had never been
+made. Meanwhile `engine.restarting` is `{done, total}`, and `engine.onrestart` is called when it changes. The calls
+that were waiting are answered after that. This works because equal requests give equal versions: a request
+that fails, or succeeds without a new handle, uses up no version ID.
+
+`Engine` belongs to the Playground and is no part of the stable interface. It keeps every request that it needs
+for the history, so memory is used twice for large documents, and it takes as long to come back as the
+requests took in the first place, the runs of algorithms excepted.
+
 ## Limits
 
 - **One thread.** WebAssembly without shared memory has no threads, so the algorithms that use
   scoped threads natively run their 16 fixed chunks on the calling thread. Results are
   bit-identical to native builds, floats included: the algorithms bring their own exponentials,
   logarithms and trigonometric functions, which platforms round differently. Long computations block the calling
-  JavaScript thread: run the module in a Web Worker to keep a page responsive.
+  JavaScript thread: run the module in a Web Worker to keep a page responsive, as the Playground
+  [does](#in-a-worker).
 - **No cancellation.** Nothing stops a call before its end: the [tokens](semantics.md#cancellation) of
   the native library unwind the stack, which WebAssembly modules cannot do. To give up a call that
   takes too long, end its worker with `worker.terminate()` and start another one, which gets the
-  versions that the page still needs from copies outside of the module (`to_bytes`, `from_bytes`).
+  versions that the page still needs again: from the requests that made them, as the Playground
+  [does](#in-a-worker), or from copies outside of the module (`to_bytes`, `from_bytes`), which hold
+  one version each and not its history.
   Limits of single functions (`max_facts`, `max_solutions`, `limit`) end them with an error instead.
 - **Memory.** `wasm32` addresses at most 4 GiB; every live handle keeps its snapshot alive, and a
   snapshot the changes of its history (about 220 bytes for a commit of one weight), until

@@ -163,8 +163,8 @@ pub(crate) fn changes(r: &Reasoner, other: &Reasoner) -> Result<Json, ApiError> 
 
 /// `index_read` on a reasoner: `query` (`"triples"` by default, `"inferred"`, `"classes"`,
 /// `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`,
-/// `"contains"` with `triple`, `"is_subclass"` with `sub` and `sup`, `"superclasses"` with
-/// `class`).
+/// `"contains"` with `triple`, `"is_subclass"` with `sub` and `sup`, `"superclasses"` or
+/// `"subclasses"` with `class`).
 pub(crate) fn read(r: &Reasoner, a: &Args) -> Result<Json, ApiError> {
     Ok(match a.str_or("query", "triples")? {
         "triples" => obj([("triples", triples_json(&r.triples()))]),
@@ -197,11 +197,12 @@ pub(crate) fn read(r: &Reasoner, a: &Args) -> Result<Json, ApiError> {
             obj([("is_subclass", Json::Bool(holds))])
         }
         "superclasses" => obj([("classes", strs(&r.superclasses(a.str("class")?)))]),
+        "subclasses" => obj([("classes", strs(&r.subclasses(a.str("class")?)))]),
         other => {
             return Err(ApiError::request(format!(
                 "{} must be \"triples\", \"inferred\", \"classes\", \"subsumptions\", \
                  \"equivalent_classes\", \"unsatisfiable\", \"inconsistencies\", \"contains\", \
-                 \"is_subclass\" or \"superclasses\", not {other:?}",
+                 \"is_subclass\", \"superclasses\" or \"subclasses\", not {other:?}",
                 a.field("query")
             )));
         }

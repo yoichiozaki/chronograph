@@ -21,21 +21,27 @@
   <section class="pg-intro">
     <div>
       <h1>Playground</h1>
-      <p>The real Chronograph engine, compiled to WebAssembly, running in this tab: nothing is sent to
-        a server. Edit a graph, commit versions, branch and merge, scrub through history, compare
+      <p>The real Chronograph engine, compiled to WebAssembly, running in a worker of this tab: nothing is
+        sent to a server, and what takes too long can be stopped. Edit a graph, commit versions, branch and merge, scrub through history, compare
         versions, run graph queries and the
         <a href="../docs/wasm.html#algorithms-and-generators">algorithms of the WebAssembly build</a>
-        (a subset of the library), and watch an incremental index follow your commits.</p>
+        (a subset of the library), and watch an incremental index follow your commits. Open and save snapshots and
+        <a href="../docs/rdf.html">RDF</a> (Turtle, TriG, N-Triples, N-Quads, RDF/XML, JSON-LD).</p>
     </div>
     <div class="pg-toolbar">
       <label>Start from <select id="sample"></select></label>
       <button id="load-sample" type="button">Load</button>
-      <button id="export" type="button" title="Download the viewed version in the binary snapshot format">Download .cgs</button>
-      <label class="file-button" title="Open a snapshot file written by any Chronograph binding">Open .cgs<input id="import" type="file" accept=".cgs,application/octet-stream"></label>
+      <label class="file-button" title="Open a snapshot file (.cgs) or a document in RDF as a new history">Open file<input id="import" type="file" accept=".cgs,.nt,.nq,.ttl,.trig,.rdf,.owl,.xml,.jsonld,application/octet-stream"></label>
+      <label>Save as <select id="save-format"></select></label>
+      <button id="export" type="button" title="Download the viewed version in this format">Download</button>
       <span id="engine" class="pg-engine">loading engine…</span>
     </div>
   </section>
 
+  <div id="work" class="pg-work" hidden>
+    <span><span id="work-name" role="status"></span> <span id="work-progress" class="small"></span> <span id="work-more" class="small" role="status"></span></span>
+    <button id="stop" type="button">Stop</button>
+  </div>
   <div id="banner" class="pg-banner" hidden></div>
 
   <section class="pg-layout">

@@ -40,6 +40,25 @@ check("version and algorithm list", () => {
   assert.ok(v.algorithms.includes("pagerank"));
 });
 
+check("RDF, SPARQL, SHACL, Datalog and linear program shorthands", () => {
+  const data = "<urn:a> <urn:p> <urn:b> .";
+  const { snapshot } = cg.rdfParse(data, "turtle");
+  assert.equal(cg.rdfSerialize(snapshot, "ntriples").data.trim(), data);
+  const query = "ASK { <urn:a> <urn:p> <urn:c> }";
+  assert.equal(cg.sparqlQuery(snapshot, query).boolean, false);
+  const next = cg.sparqlUpdate(snapshot, "INSERT DATA { <urn:a> <urn:p> <urn:c> }", {}, { message: "add c" });
+  assert.equal(cg.sparqlQuery(next.snapshot, query).boolean, true);
+  assert.deepEqual(cg.sparqlQueryHistory(next.snapshot, query), cg.call("sparql_query_history", { snapshot: next.snapshot, query }));
+  assert.deepEqual(cg.shaclValidate(snapshot, { shapes_data: "" }), { conforms: true, results: [] });
+  const program = "p(X) :- node(X).";
+  assert.deepEqual(cg.datalog(snapshot, program), cg.call("datalog", { snapshot, program }));
+  const constraints = [[[1], "<=", 3]];
+  assert.deepEqual(cg.linearProgram([1], constraints, new Map([["maximize", true]])),
+    cg.call("linear_program", { objective: [1], constraints, maximize: true }));
+  assert.throws(() => cg.rdfSerialize(snapshot, "turtle", { snapshot }), TypeError);
+  cg.release([snapshot, next.snapshot]);
+});
+
 const base = cg.create({
   directed: false,
   message: "base",
@@ -985,6 +1004,8 @@ check("ontology reasoners follow versions; alignments are evaluated, repaired an
   const index = cg.call("index", { snapshot: root.snapshot, kind: "reasoner", policy: "dynamic" });
   assert.deepEqual([index.kind, index.profile, index.unsatisfiable], ["reasoner", "owl-rl", 1]);
   assert.deepEqual(cg.call("index_read", { index: index.index, query: "unsatisfiable" }).classes, [ex("CatDog")]);
+  assert.deepEqual(cg.call("index_read", { index: index.index, query: "subclasses", class: ex("Animal") }).classes,
+    [ex("Animal"), ex("Cat"), ex("CatDog")]);
   const steps = cg.call("explain", { index: index.index, triple: [ex("tom"), type, ex("Animal")] });
   assert.deepEqual([steps[0].rule, steps[0].kind], ["cax-sco", "inferred"]);
   const next = cg.call("rdf_commit", { parent: root.snapshot, data: `${doc}:kitty a :Cat .\n`, format: "turtle" });

@@ -2115,3 +2115,42 @@ fn rdfxml_hostile_inputs_fail_or_finish_in_linear_time() {
         1_500
     );
 }
+
+#[test]
+fn declared_prefixes_are_those_that_the_parser_resolves() {
+    let found = |text: &str, format| -> Vec<(String, String)> {
+        let found = rdf::declared_prefixes(text, format, Some("http://b/x")).unwrap();
+        found.iter().map(|(p, n)| (p.into(), n.into())).collect()
+    };
+    let pairs = |expected: &[(&str, &str)]| -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|&(p, n)| (p.into(), n.into()))
+            .collect()
+    };
+    let turtle = "@base <http://e/zoo> . @prefix : <#> . # @prefix no: <http://no/> .\n\
+                  PREFIX p: <q/> :s p:o \"@prefix no: <http://no/> .\" . @prefix : <http://later/> .";
+    let expected = pairs(&[("", "http://e/zoo#"), ("p", "http://e/q/")]);
+    assert_eq!(found(turtle, Format::Turtle), expected);
+    assert_eq!(found(turtle, Format::TriG), expected);
+    assert_eq!(
+        found("@prefix r: <#> .", Format::Turtle),
+        pairs(&[("r", "http://b/x#")])
+    );
+    let xml = "<!DOCTYPE r [<!ENTITY e \"http://e/\">]><!-- xmlns:no=\"http://no/\" -->\
+               <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns=\"&e;zoo#\" \
+               xmlns:_x=\"http://no/\"/>";
+    assert_eq!(
+        found(xml, Format::RdfXml),
+        pairs(&[
+            ("", "http://e/zoo#"),
+            ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#")
+        ])
+    );
+    let json = r#"{"@context": {"e": "http://e/", "z": "e:zoo#", "name": "e:name"}, "e:p": 1}"#;
+    assert_eq!(
+        found(json, Format::JsonLd),
+        pairs(&[("e", "http://e/"), ("z", "http://e/zoo#")])
+    );
+    assert!(rdf::declared_prefixes("@prefix", Format::Turtle, None).is_err());
+}

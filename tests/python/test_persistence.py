@@ -7,10 +7,12 @@ import copy
 import dataclasses
 import importlib
 import inspect
+import mmap
 import os
 import pickle
 import pkgutil
 import struct
+import sys
 import tempfile
 import typing
 import unittest
@@ -111,6 +113,31 @@ class Bytes(unittest.TestCase):
         g.add_edge("b", "東京", 0)
         g.add_edge("a", "b", 2**64 - 1)
         self.assertEqual(g.commit("snapshot ✓").to_bytes(), sample().to_bytes())
+
+    def test_errors_of_the_object_with_the_bytes(self) -> None:
+        closed, released = mmap.mmap(-1, 10), memoryview(b"bytes")
+        closed.close()
+        released.release()
+        broken: list[tuple[Any, type[BaseException], str]] = [
+            (closed, ValueError, "mmap closed or invalid"),
+            (released, ValueError, "released memoryview"),
+            (5, TypeError, "must be a bytes-like object, not int"),
+        ]
+        if sys.version_info >= (3, 12):
+
+            class Device:
+                def __init__(self, error: BaseException) -> None:
+                    self.error = error
+
+                def __buffer__(self, flags: int) -> memoryview:
+                    raise self.error
+
+            errors = (OSError("the device is gone"), KeyboardInterrupt("now"), TypeError("of its own"))
+            broken += [(Device(e), type(e), str(e)) for e in errors]
+        for data, error, message in broken:
+            for read in (cg.Snapshot.from_bytes, lambda data: rdf.parse(data, "turtle")):
+                with self.subTest(type(data), error=error), self.assertRaisesRegex(error, message):
+                    read(data)
 
     def test_bytes_like_inputs(self) -> None:
         g = sample().branch()

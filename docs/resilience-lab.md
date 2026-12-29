@@ -516,7 +516,9 @@ takes just under two minutes, almost half of it for the product families and a q
 The page is plain JavaScript without dependencies ([`site/demo/resilience`](../site/demo/resilience/)):
 `report.js` reads the report with every digit of its integers, `timeline.js` turns it into timelines,
 states and captions, `claims.js` says in words what the report proves, whatever its parameters,
-`player.js` moves the time, the goods and the hazards, `app.js` draws the map and the panels, and
+and `player.js` moves the time, the goods and the hazards. `app.js` reads the address and passes the
+report and view state to `map.js` and the eight tabs, one module per tab. `playback.js` connects the
+player to the map and the active tab. `components.js` provides shared charts and labels, and
 `../frames.js` keeps wide tables in frames. To look at a report of your own, put it next to the page as
 `data.json` and serve the site. It must come from the same commit as the page, or from one whose reports have
 the same form (`meta.format`); the page says so if it has not. The tests:

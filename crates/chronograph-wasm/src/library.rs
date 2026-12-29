@@ -346,7 +346,7 @@ pub(crate) fn run(
     s: &Snapshot,
     name: &str,
     a: &Args,
-    resolve: &dyn Fn(u64) -> Option<Snapshot>,
+    resolve: &dyn Fn(&str) -> Result<Snapshot, ApiError>,
 ) -> Result<Output, ApiError> {
     if !NAMES.contains(&name) {
         return Err(ApiError::request(format!(
@@ -862,14 +862,7 @@ pub(crate) fn run(
             )?)
         }
         "is_isomorphic" => {
-            let h = a.u64("other")?;
-            let other = resolve(h).ok_or_else(|| {
-                let mut e =
-                    ApiError::request(format!("request.args.other: {h} is not a live handle"));
-                e.name = "HandleError";
-                e.kind = "NotFound";
-                e
-            })?;
+            let other = resolve("other")?;
             json(alg::is_isomorphic(s, &other, weighted(false)?)?)
         }
         "earliest_arrival_times" => {

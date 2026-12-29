@@ -4,14 +4,11 @@ only if both of its processes measured everything that was selected."""
 
 from __future__ import annotations
 
-import contextlib
 import copy
-import io
 import itertools
 import json
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -19,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import bench_library
+from _helpers import run_script, temporary_directory
 
 NAN, INF = float("nan"), float("inf")
 
@@ -143,17 +141,15 @@ class Runs(unittest.TestCase):
     """The driver and `--report`, with files in place of the two processes' work."""
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        root = temporary_directory(self)
         for patcher in (
-            mock.patch.object(bench_library, "ROOT", Path(tmp.name)),
+            mock.patch.object(bench_library, "ROOT", root),
             # Only for the script: `platform` starts processes of its own on some systems.
             mock.patch.object(bench_library, "subprocess", mock.Mock(run=self.process)),
             mock.patch.object(bench_library, "git_commit", return_value="0" * 40),
         ):
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.out = Path(tmp.name) / "build" / "bench" / "run"
+            self.enterContext(patcher)
+        self.out = root / "build" / "bench" / "run"
         self.docs = {"default": results("a", "b"), "single": results("a", "b", single=True)}
 
     def process(self, argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -162,9 +158,7 @@ class Runs(unittest.TestCase):
         return subprocess.CompletedProcess(argv, 0)
 
     def run_main(self, *argv: str) -> tuple[int, str]:
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-            code = bench_library.main(list(argv))
-        return code, err.getvalue()
+        return run_script(bench_library.main, *argv)
 
     def test_a_complete_run_is_reported(self) -> None:
         self.assertEqual(self.run_main("--run-id", "run", "--only", "a,b")[0], 0)

@@ -229,8 +229,18 @@ impl<'c, 'd> Eval<'c, 'd> {
         if let Some(s) = self.supers.get(class) {
             return s.clone();
         }
+        let out = Arc::new(self.above([class.clone()]));
+        self.supers.insert(class.clone(), out.clone());
+        out
+    }
+
+    /// The classes above some of `classes` (`rdfs:subClassOf+`).
+    pub(crate) fn above(
+        &mut self,
+        classes: impl IntoIterator<Item = Arc<str>>,
+    ) -> HashSet<Arc<str>> {
         let mut seen: HashSet<Arc<str>> = HashSet::new();
-        let mut queue: VecDeque<Arc<str>> = VecDeque::from([class.clone()]);
+        let mut queue: VecDeque<Arc<str>> = classes.into_iter().collect();
         while let Some(c) = queue.pop_front() {
             for s in self.data.objects(&c, RDFS_SUB_CLASS_OF, &mut self.work) {
                 if seen.insert(s.clone()) {
@@ -238,9 +248,7 @@ impl<'c, 'd> Eval<'c, 'd> {
                 }
             }
         }
-        let out = Arc::new(seen);
-        self.supers.insert(class.clone(), out.clone());
-        out
+        seen
     }
 
     /// Whether `v` is a SHACL instance of `class` (`rdf:type/rdfs:subClassOf*`).
@@ -289,6 +297,7 @@ impl<'c, 'd> Eval<'c, 'd> {
                 self.data
                     .with_predicate(p, &mut self.work)
                     .into_iter()
+                    .inspect(|_| crate::cancel::poll())
                     .map(|(s, _)| s),
             );
         }
@@ -297,6 +306,7 @@ impl<'c, 'd> Eval<'c, 'd> {
                 self.data
                     .with_predicate(p, &mut self.work)
                     .into_iter()
+                    .inspect(|_| crate::cancel::poll())
                     .map(|(_, o)| o),
             );
         }

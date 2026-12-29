@@ -566,8 +566,11 @@ def save(snapshot: Snapshot, path: str | os.PathLike[str]) -> None:
     file in the same directory (created with the default permissions), is flushed to disk and
     then replaces ``path``, so readers never observe a partially written file."""
     _require_snapshot(snapshot)
-    target = Path(path)
-    data = snapshot.to_bytes()
+    _write_atomically(Path(path), snapshot.to_bytes())
+
+
+def _write_atomically(target: Path, data: bytes, mode: int | None = None) -> None:
+    """Replaces a file, with the permissions ``mode`` or the default ones, as :func:`save` says it."""
     tmp = target.with_name(f".chronograph-{secrets.token_hex(8)}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     fd = os.open(tmp, flags, 0o666)
@@ -576,6 +579,8 @@ def save(snapshot: Snapshot, path: str | os.PathLike[str]) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, target)
     except BaseException:
         tmp.unlink(missing_ok=True)

@@ -331,6 +331,7 @@ impl ParseOptions {
             format,
             self.base.as_deref(),
             self.dropped.as_ref(),
+            None,
             sink,
         )
     }
@@ -357,7 +358,17 @@ pub fn parse_quads<F>(text: &str, format: Format, base: Option<&str>, sink: F) -
 where
     F: FnMut(Quad) -> Result<()>,
 {
-    read_quads(text, format, base, None, sink)
+    read_quads(text, format, base, None, None, sink)
+}
+
+/// The prefixes that a document declares, with their namespaces as the parser resolves them: the directives of
+/// Turtle and TriG, the `xmlns` attributes of RDF/XML, and the terms of a JSON-LD context that are prefixes.
+/// Of several declarations of a prefix the first one counts. What [`Prefixes`] cannot hold is left out, such as a
+/// name that Turtle does not allow. The document is read to its end, and an error in it is one here.
+pub fn declared_prefixes(text: &str, format: Format, base: Option<&str>) -> Result<Prefixes> {
+    let mut found = Prefixes::new();
+    read_quads(text, format, base, None, Some(&mut found), |_| Ok(()))?;
+    Ok(found)
 }
 
 fn read_quads(
@@ -365,6 +376,7 @@ fn read_quads(
     format: Format,
     base: Option<&str>,
     dropped: Option<&Dropped>,
+    declared: Option<&mut Prefixes>,
     mut sink: impl FnMut(Quad) -> Result<()>,
 ) -> Result<()> {
     if let Some(b) = base {
@@ -374,12 +386,12 @@ fn read_quads(
     match format {
         Format::NTriples => ntriples::parse(text, false, &mut iris, sink),
         Format::NQuads => ntriples::parse(text, true, &mut iris, sink),
-        Format::Turtle => turtle::parse(text, false, base, &mut iris, sink),
-        Format::TriG => turtle::parse(text, true, base, &mut iris, sink),
-        Format::RdfXml => rdfxml::parse(text, base, dropped, &mut iris, sink),
+        Format::Turtle => turtle::parse(text, false, base, declared, &mut iris, sink),
+        Format::TriG => turtle::parse(text, true, base, declared, &mut iris, sink),
+        Format::RdfXml => rdfxml::parse(text, base, dropped, declared, &mut iris, sink),
         Format::JsonLd => {
             for quad in jsonld::Options::default()
-                .read_dataset(text, base, dropped)?
+                .read_dataset(text, base, dropped, declared)?
                 .quads()
             {
                 crate::cancel::poll();
@@ -403,10 +415,10 @@ fn read_dataset(
     dropped: Option<&Dropped>,
 ) -> Result<Dataset> {
     if format == Format::JsonLd {
-        return jsonld::Options::default().read_dataset(text, base, dropped);
+        return jsonld::Options::default().read_dataset(text, base, dropped, None);
     }
     let mut quads = Vec::new();
-    read_quads(text, format, base, dropped, |q| {
+    read_quads(text, format, base, dropped, None, |q| {
         quads.push(q);
         Ok(())
     })?;
@@ -454,7 +466,8 @@ pub fn replace_dataset(
     if graph.node_count() == 0 {
         return graph.fill(content);
     }
-    mapping::replace_content(graph, &content)
+    // (What it has read is released before the changes count: until then they can be stopped.)
+    graph.transaction(move |g| mapping::replace_content(g, &content))
 }
 
 /// Replaces the working state of `graph` (a directed multigraph) with the content of a
@@ -521,7 +534,7 @@ pub fn append_dataset(graph: &mut Graph, document: Dataset, work_limit: Option<u
     if graph.node_count() == 0 {
         return replace_dataset(graph, document, work_limit);
     }
-    crate::sparql::append(graph, &document, work_limit)
+    graph.transaction(move |g| crate::sparql::append(g, &document, work_limit))
 }
 
 /// The dataset a snapshot holds (annotations unfolded into blank reifiers). See the

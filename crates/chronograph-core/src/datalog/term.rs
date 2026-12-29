@@ -462,8 +462,8 @@ pub(crate) struct Dict {
     uses: PVec<Option<NonZeroU64>, 8>,
     /// The IDs below this one are the constants', which stay.
     constants: Id,
-    /// Every ID below `next` that no term has; the largest one always has a term.
-    free: Tree<()>,
+    /// Each end of a maximal free interval points to the other (a singleton to itself).
+    free: Tree<Id>,
     next: Id,
     /// The terms interned since the dictionary was settled.
     unsettled: Vec<Id>,
@@ -524,13 +524,16 @@ impl Dict {
             return Ok(id);
         }
         let mut free = None;
-        self.free.scan(&[], &mut |k, _| {
-            free = Some(k[0]);
+        self.free.scan(&[], &mut |k, &last| {
+            free = Some((k[0], last));
             false
         });
         let id = match free {
-            Some(id) => {
+            Some((id, last)) => {
                 self.free.remove(&[id], copies);
+                if id < last {
+                    self.mark_free(id + 1, last, copies);
+                }
                 id
             }
             None if self.next == UNDEFINED => return Err(Full),
@@ -589,6 +592,13 @@ impl Dict {
         self.drop_terms(unused, copies);
     }
 
+    fn mark_free(&mut self, first: Id, last: Id, copies: &mut u64) {
+        self.free.insert(&[first], last, copies);
+        if first != last {
+            self.free.insert(&[last], first, copies);
+        }
+    }
+
     /// Drops the terms `ids`, in ascending order, and frees their IDs.
     fn drop_terms(&mut self, ids: Vec<Id>, copies: &mut u64) {
         for id in ids.into_iter().rev() {
@@ -598,14 +608,19 @@ impl Dict {
             *copies += cs.copied + cs.created;
             let h = hash(&term.expect("interned term"));
             self.index.remove(&[(h >> 32) as u32, h as u32, id], copies);
+            let first = id
+                .checked_sub(1)
+                .and_then(|left| self.free.remove(&[left], copies))
+                .unwrap_or(id);
             if id + 1 == self.next {
-                self.next = id;
+                if first < id {
+                    self.free.remove(&[first], copies);
+                }
+                self.next = first;
             } else {
-                self.free.insert(&[id], (), copies);
+                let last = self.free.remove(&[id + 1], copies).unwrap_or(id);
+                self.mark_free(first, last, copies);
             }
-        }
-        while self.next > 0 && self.free.remove(&[self.next - 1], copies).is_some() {
-            self.next -= 1;
         }
     }
 
@@ -625,11 +640,17 @@ impl Dict {
             out.insert(id as Id, uses);
         });
         assert_eq!(self.uses.len(), out.values().filter(|n| **n > 0).count());
-        self.free.scan(&[], &mut |k, _| {
+        let mut unused = 0;
+        self.free.scan(&[], &mut |k, &other| {
             assert!(k[0] + 1 < self.next && !out.contains_key(&k[0]));
+            assert_eq!(self.free.get(&[other]), Some(&k[0]));
+            if k[0] <= other {
+                assert!(out.range(k[0]..=other).next().is_none());
+                unused += (other - k[0] + 1) as usize;
+            }
             true
         });
-        assert_eq!(out.len() + self.free.len(), self.bound());
+        assert_eq!(out.len() + unused, self.bound());
         out
     }
 
@@ -643,6 +664,23 @@ impl Dict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unused_label_ids_form_one_range_below_the_last_label() {
+        let mut d = Dict::new(&[]).unwrap();
+        for i in 0..1040 {
+            d.intern(Term::Str(i.to_string().into()), &mut 0).unwrap();
+        }
+        d.settle_all(&[1; 1040]);
+        let sibling = d.clone();
+        for ids in [0..500, 501..1039, 500..501] {
+            d.settle(ids.map(|i| (i, -1)).collect(), &mut 0);
+        }
+        assert_eq!(d.free.len(), 2);
+        d.settle(BTreeMap::from([(1039, -1)]), &mut 0);
+        assert_eq!((d.bound(), d.free.len()), (0, 0));
+        assert_eq!(sibling.lookup_str("500"), Some(500));
+    }
 
     #[test]
     fn the_total_order_is_consistent_with_exact_equality() {

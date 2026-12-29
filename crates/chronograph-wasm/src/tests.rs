@@ -267,6 +267,42 @@ fn conflicts_are_reported_and_nothing_is_registered() {
     assert_eq!(name(&e), "ReplayConflictError");
 }
 
+#[test]
+fn decisions_are_checked_even_without_a_conflict() {
+    let mut s = Session::new();
+    let root = ok(&mut s, r#"{"op":"create"}"#);
+    let h = handle(&root);
+    let v = root.at("version").to_text();
+    let diff = ok(&mut s, &format!(r#"{{"op":"diff","old":{h},"new":{h}}}"#)).to_text();
+    for op in [
+        format!(r#""merge","ours":{h},"theirs":{h}"#),
+        format!(r#""merge_changes","ours":{h},"theirs":{h}"#),
+        format!(r#""rebase","snapshot":{h},"onto":{h}"#),
+        format!(r#""amend","snapshot":{h},"version":{v},"diff":{diff}"#),
+        format!(r#""revert","snapshot":{h},"version":{v}"#),
+        format!(r#""apply_diff","snapshot":{h},"diff":{diff}"#),
+    ] {
+        for item in [
+            r#"{"kind":"edge","edge":["a","b"],"take":"ours","typo":1}"#,
+            r#"{"knid":"edge","edge":["a","b"],"value":-5}"#,
+            r#"{"kind":"unknown","take":"ours"}"#,
+            r#"{"kind":"edge","edge":["a"],"value":1}"#,
+            r#"{"kind":"attribute","node":"a","value":1}"#,
+            r#"{"kind":"attribute","node":"a","edge":["a","b"],"key":"k","value":1}"#,
+            r#"{"kind":"node_in_use","node":"a","value":1}"#,
+            r#"{"$int":"3"}"#,
+            r#"{"$float":"inf"}"#,
+        ] {
+            let request = format!(r#"{{"op":{op},"resolve":[{item}]}}"#);
+            let e = err(&mut s, &request);
+            assert_eq!(name(&e), "RequestError", "{request}");
+            if item.starts_with(r#"{"$"#) {
+                assert!(text(e.at("message")).starts_with("resolve[0] must be an object"));
+            }
+        }
+    }
+}
+
 /// A rule settles conflicts in every operation that applies changes: a side, or the conflicts of the error
 /// with a decision for each.
 #[test]
@@ -353,6 +389,12 @@ fn conflicts_are_settled_by_a_side_or_one_by_one() {
     let e = err(&mut s, &format!(r#"{{"op":"merge",{on},"resolve":{one}}}"#));
     assert_eq!(name(&e), "MergeConflictError");
     assert_eq!(e.at("conflicts"), &Json::Arr(vec![conflicts[1].clone()]));
+    let wrapped = format!(r#"{{"$map":{}}}"#, with(&conflicts[0], r#""take":"ours""#));
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"merge",{on},"resolve":[{wrapped}]}}"#),
+    );
+    assert_eq!(e.at("conflicts"), &Json::Arr(vec![conflicts[1].clone()]));
     let twice = with(&conflicts[0], r#""take":"ours""#);
     for resolve in [
         r#""mine""#.to_string(),
@@ -371,6 +413,71 @@ fn conflicts_are_settled_by_a_side_or_one_by_one() {
         assert_eq!(name(&e), "RequestError", "{resolve}");
     }
     assert_eq!(s.live_handles(), live);
+}
+
+/// Every kind of conflict can be sent back as it came, with a decision: one for each is the same as one for all.
+#[test]
+fn a_conflict_of_every_kind_can_be_copied_into_a_decision() {
+    let mut s = Session::new();
+    let edits = |edits: &[&str]| format!("[{}]", edits.join(","));
+    let nodes =
+        ["a", "b", "c", "d", "e", "f"].map(|id| format!(r#"{{"op":"add_node","id":"{id}"}}"#));
+    let edge = r#"{"op":"add_edge","u":"a","v":"b","weight":1}"#;
+    let made = format!(r#"{{"op":"create","edits":[{},{edge}]}}"#, nodes.join(","));
+    let base = handle(&ok(&mut s, &made));
+    let mut commit = |list: String| {
+        let op = format!(r#"{{"op":"commit","parent":{base},"edits":{list}}}"#);
+        handle(&ok(&mut s, &op))
+    };
+    let ours = commit(edits(&[
+        r#"{"op":"set_weight","u":"a","v":"b","weight":2}"#,
+        r#"{"op":"set_node_attr","id":"a","key":"k","value":2}"#,
+        r#"{"op":"remove_node","id":"c"}"#,
+        r#"{"op":"remove_node","id":"d"}"#,
+        r#"{"op":"add_edge","u":"a","v":"e","weight":1}"#,
+        r#"{"op":"set_node_attr","id":"f","key":"k","value":2}"#,
+    ]));
+    let theirs = commit(edits(&[
+        r#"{"op":"set_weight","u":"a","v":"b","weight":3}"#,
+        r#"{"op":"set_node_attr","id":"a","key":"k","value":3}"#,
+        r#"{"op":"add_edge","u":"a","v":"c","weight":1}"#,
+        r#"{"op":"set_node_attr","id":"d","key":"k","value":3}"#,
+        r#"{"op":"remove_node","id":"e"}"#,
+        r#"{"op":"remove_node","id":"f"}"#,
+    ]));
+    let merge = format!(r#"{{"op":"merge","ours":{ours},"theirs":{theirs}"#);
+    let e = err(&mut s, &format!("{merge}}}"));
+    let Json::Arr(conflicts) = e.at("conflicts") else {
+        panic!()
+    };
+    let mut kinds: Vec<&str> = conflicts.iter().map(|c| text(c.at("kind"))).collect();
+    kinds.sort_unstable();
+    let all = [
+        "attribute",
+        "attributes_in_use",
+        "edge",
+        "missing_attribute_target",
+        "missing_endpoint",
+        "node_in_use",
+    ];
+    assert_eq!(kinds, all);
+    for side in ["ours", "theirs"] {
+        let decisions: Vec<String> = conflicts
+            .iter()
+            .map(|c| {
+                format!(
+                    r#"{},"take":"{side}"}}"#,
+                    c.to_text().strip_suffix('}').unwrap()
+                )
+            })
+            .collect();
+        let one_by_one = ok(
+            &mut s,
+            &format!(r#"{merge},"resolve":[{}]}}"#, decisions.join(",")),
+        );
+        let at_once = ok(&mut s, &format!(r#"{merge},"resolve":"{side}"}}"#));
+        assert_eq!(one_by_one.at("digest"), at_once.at("digest"), "{side}");
+    }
 }
 
 #[test]
@@ -1824,6 +1931,61 @@ fn rejected_requests_leave_no_trace() {
     );
 }
 
+/// The number of the lineage that `request` starts.
+fn next_lineage(s: &mut Session, request: &str) -> u64 {
+    let summary = ok(s, request);
+    let version = summary.at("version").to_text();
+    let (lineage, _) = version.trim_matches('"').split_once(':').unwrap();
+    lineage.parse().unwrap()
+}
+
+#[test]
+fn answered_requests_that_leave_no_handle_leave_no_trace() {
+    let setup = [
+        r#"{"op":"create","directed":false,"edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},{"op":"add_node","id":"c"},{"op":"add_edge","u":"a","v":"b","weight":1},{"op":"add_edge","u":"b","v":"c","weight":1}]}"#,
+        r#"{"op":"rdf_parse","data":"<http://ex/a> <http://ex/p> 'x' .","format":"turtle"}"#,
+    ];
+    let later = [
+        r#"{"op":"commit","parent":1,"edits":[{"op":"add_node","id":"d"}]}"#,
+        r#"{"op":"rdf_commit","parent":2,"data":"<http://ex/b> <http://ex/p> 'y' .","format":"turtle"}"#,
+        r#"{"op":"create"}"#,
+        r#"{"op":"history","snapshot":3}"#,
+        r#"{"op":"handles"}"#,
+    ];
+    let replies = |between: Option<&str>| -> Vec<String> {
+        let mut s = Session::new();
+        let mut all: Vec<Json> = setup.iter().map(|r| ok(&mut s, r)).collect();
+        if let Some(request) = between {
+            ok(&mut s, request);
+        }
+        all.extend(later.iter().map(|r| ok(&mut s, r)));
+        let mut seen = Vec::new();
+        all.iter()
+            .map(|r| without_lineages(r, &mut seen).to_text())
+            .collect()
+    };
+    let expected = replies(None);
+    for request in [
+        // It takes copies of the graph apart, which are lineages of their own.
+        r#"{"op":"run","snapshot":1,"algorithm":"girvan_newman"}"#,
+        r#"{"op":"query","snapshot":1,"query":"MATCH (n) RETURN id(n) + ' is new' AS text"}"#,
+    ] {
+        assert_eq!(replies(Some(request)), expected, "{request}");
+        // The counter of lineages belongs to the process, whose other tests use it at the same time.
+        // They can only make the distance longer, so it is enough that it is 1 once.
+        let mut s = Session::new();
+        for r in setup {
+            ok(&mut s, r);
+        }
+        let follows = (0..10_000).any(|_| {
+            let before = next_lineage(&mut s, r#"{"op":"create"}"#);
+            ok(&mut s, request);
+            next_lineage(&mut s, r#"{"op":"create"}"#) == before + 1
+        });
+        assert!(follows, "{request} uses up version IDs");
+    }
+}
+
 #[test]
 fn rejected_rdf_and_ontology_requests_leave_no_trace() {
     let n = 600;
@@ -1882,6 +2044,42 @@ fn rejected_rdf_and_ontology_requests_leave_no_trace() {
         r#"{"op":"ontology_materialize","index":2}"#.to_string(),
     ];
     assert_no_trace(&setup, &[(&materialize, "RequestError")], &later);
+}
+
+#[test]
+fn isomorphic_other_is_a_snapshot_handle() {
+    let mut s = Session::new();
+    let h = create(&mut s, true, &DAG);
+    for bad in [
+        "",
+        r#""1""#,
+        "-1",
+        "1.5",
+        r#"{"$int":"18446744073709551616"}"#,
+        "999",
+    ] {
+        let field = |key: &str| {
+            if bad.is_empty() {
+                String::new()
+            } else {
+                format!(r#","{key}":{bad}"#)
+            }
+        };
+        let info = err(&mut s, &format!(r#"{{"op":"info"{}}}"#, field("snapshot")));
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"is_isomorphic","args":{{"weighted":false{}}}}}"#,
+                field("other")
+            ),
+        );
+        assert_eq!(name(&e), "HandleError", "{bad}");
+        assert_eq!(e.at("kind"), info.at("kind"));
+        assert_eq!(
+            text(e.at("message")),
+            text(info.at("message")).replace("request.snapshot", "request.args.other")
+        );
+    }
 }
 
 #[test]
