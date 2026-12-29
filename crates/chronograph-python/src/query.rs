@@ -4,15 +4,14 @@
 use std::collections::BTreeMap;
 
 use chronograph_core as core;
-use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::PySnapshot;
 
-use crate::attrs::{entries_of, to_value, value_to_py_each};
+use crate::attrs::{entries_of, key_of, to_value, value_to_py_each};
 use crate::cancel::{Compute, Failure, Objects, program};
-use crate::{PyGraph, exc, to_py_err, type_name};
+use crate::{PyGraph, exc, to_py_err};
 
 /// Query parameters from a mapping of `str` names to attribute values (or None).
 pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<String, core::Value>> {
@@ -24,17 +23,9 @@ pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<Str
     let mut entries = entries_of(params, "params must be a mapping of str names to values")?;
     while let Some(entry) = objects.read(params.py(), &mut entries)? {
         let (k, v) = entry?;
-        let Ok(name) = k.cast::<PyString>() else {
-            return Err(PyTypeError::new_err(format!(
-                "parameter names must be str, not {}",
-                type_name(&k)
-            )));
-        };
-        let name = name.to_str()?;
-        if values
-            .insert(name.to_owned(), to_value(&v, 0, &objects)?)
-            .is_some()
-        {
+        let name = key_of(&k, "parameter names")?;
+        let value = to_value(&v, 0, &objects)?;
+        if values.insert(name.clone(), value).is_some() {
             return Err(exc::InvalidValueError::new_err(format!(
                 "parameter {name:?} is bound twice"
             )));
