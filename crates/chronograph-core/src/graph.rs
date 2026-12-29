@@ -376,6 +376,12 @@ pub(crate) mod work {
         pub(crate) static STATEMENTS_COMPARED: Cell<usize> = const { Cell::new(0) };
         /// Slots and adjacency entries that differences of two indexes read.
         pub(crate) static DIFF_WORK: Cell<usize> = const { Cell::new(0) };
+        /// Views made of adjacency buckets.
+        pub(crate) static BUCKET_VIEWS: Cell<usize> = const { Cell::new(0) };
+        /// Blocks compared with a position to find the entry there.
+        pub(crate) static BLOCKS_COMPARED: Cell<usize> = const { Cell::new(0) };
+        /// Predecessors examined to extract a cycle after a failed topological sort.
+        pub(crate) static CYCLE_PROBES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn add(counter: &'static LocalKey<Cell<usize>>, n: usize) {

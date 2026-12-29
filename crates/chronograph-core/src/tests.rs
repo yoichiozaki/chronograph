@@ -4353,3 +4353,83 @@ fn changes_of_a_validation_read_little_of_many_results() {
         }
     }
 }
+
+#[test]
+fn depth_first_searches_open_each_neighbor_list_once() {
+    use crate::graph::work::{BLOCKS_COMPARED, BUCKET_VIEWS, take};
+    // From the first degree at which lists are chunked.
+    for n in [65usize, 130, 260] {
+        let ids: Vec<String> = (0..n).map(|i| format!("{i:03}")).collect();
+        for directed in [true, false] {
+            let mut g = Graph::new(directed);
+            g.add_nodes(&ids).unwrap();
+            let pairs = (0..n).flat_map(|i| (if directed { 0 } else { i }..n).map(move |j| (i, j)));
+            g.add_edges(pairs.map(|(i, j)| (&ids[i], &ids[j], 1)))
+                .unwrap();
+            let s = g.commit("complete");
+            assert_eq!(s.out_degree(&ids[0]), Ok(n));
+            take(&BLOCKS_COMPARED);
+            assert!(s.state().out(0).get(64).is_some());
+            assert!(take(&BLOCKS_COMPARED) > 0, "a position is searched for");
+            let check = |name: &str, run: &dyn Fn()| {
+                take(&BUCKET_VIEWS);
+                run();
+                let work = (take(&BLOCKS_COMPARED), take(&BUCKET_VIEWS));
+                assert!(
+                    work.0 == 0 && work.1 <= 4 * n,
+                    "{name}, {n} nodes, directed: {directed}: (blocks compared, lists opened) = {work:?}"
+                );
+            };
+            check("dfs", &|| assert_eq!(dfs(&s, &ids[0]).unwrap().len(), n));
+            check("strongly_connected_components", &|| {
+                assert_eq!(strongly_connected_components(&s).len(), 1);
+            });
+            check("dominator_tree", &|| {
+                assert_eq!(dominator_tree(&s, &ids[0]).unwrap().len(), n - 1);
+            });
+            check("Dominators", &|| {
+                assert_eq!(Dominators::build(&s, &ids[0]).unwrap().tree().len(), n - 1);
+            });
+            if directed {
+                check("StrongComponents", &|| {
+                    let index = StrongComponents::build(&s).unwrap();
+                    assert_eq!(index.component_count(), 1);
+                });
+            } else {
+                check("bridges", &|| assert!(bridges(&s).unwrap().is_empty()));
+                check("articulation_points", &|| {
+                    assert!(articulation_points(&s).unwrap().is_empty());
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn extracting_a_cycle_examines_each_arc_at_most_once() {
+    use crate::graph::work::{CYCLE_PROBES, take};
+    // Each node of a cycle has all the `k` nodes before the cycle as its first predecessors.
+    for k in [2usize, 20, 80] {
+        let before: Vec<String> = (0..k).map(|i| format!("a{i:02}")).collect();
+        let cycle: Vec<String> = (0..k).map(|i| format!("x{i:02}")).collect();
+        let mut g = Graph::directed();
+        g.add_nodes(before.iter().chain(&cycle)).unwrap();
+        g.add_edges(
+            before
+                .iter()
+                .flat_map(|u| cycle.iter().map(move |v| (u, v, 1))),
+        )
+        .unwrap();
+        g.add_edges((0..k).map(|i| (&cycle[i], &cycle[(i + 1) % k], 1)))
+            .unwrap();
+        let s = g.commit("a cycle behind a complete bipartite graph");
+        take(&CYCLE_PROBES);
+        let Err(Error::NotAcyclic { cycle: found }) = topological_sort(&s) else {
+            panic!("the graph has a cycle");
+        };
+        assert_eq!(found.len(), k + 1);
+        // All arcs, and so not `O(n)`: see "Topological order" in `docs/algorithms.md`.
+        assert_eq!(take(&CYCLE_PROBES), k * (k + 1));
+        assert_eq!(s.edge_count(), k * (k + 1));
+    }
+}
