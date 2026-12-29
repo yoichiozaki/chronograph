@@ -3978,7 +3978,7 @@ order.
        and the guide says so.
      - **Limits count while facts are collected.** An update can collect more changes than it keeps, because some cancel each other. If
        these alone are more than the limit, it starts afresh, and the fresh evaluation decides whether the limit is passed.
-133. **What people miss first, third part (0.5, #855, #856, #862, #887, #890, #905, #909).**
+133. **What people miss first, third part (0.5, #850, #855, #856, #862, #864, #887, #890, #905, #909).**
      - **A plan comes from the code that runs the query.** `explain` calls the function that chooses the lookups, and the counts are noted
        by the matcher and the operators themselves, so it cannot say anything else than what happens. The names and types of its fields
        are public API. Its text and the steps that a query has are not, because better choices must stay possible. An index that the
@@ -3995,6 +3995,12 @@ order.
        use. Beyond 16 slots for each node and edge they keep values for the nodes of the version only and find them by binary
        search. Each computation is compiled for both, so the usual case costs what it did. Versions just beyond the limit pay: with
        1,500 nodes among 100,000 names, `bfs` took 89 microseconds instead of 28, and with ten nodes `triangles` took 1.8 instead of 749.
+     - **A lock is taken over only if it is certain that its holder has gone.** On Windows the system deletes the file with the process. On
+       Linux the file says which machine, boot, namespaces and start the process has; if all are ours and there is no such process,
+       it is dead. In every other case the lock stays, as before: to wait for a person is better than two writers. Because a file server
+       can delete the lock of somebody who lives, a writer asks for its own lock directly before it moves the ref.
+     - **A repository that is not there any more is an error**, and no writer creates its directories again. An empty mount point looks like
+       a repository without refs, and a new history in it would be lost as soon as the volume is back.
      - **The names in a linear program are the keys of mappings**, not lists beside the numbers, because whoever has names has the numbers
        in dictionaries. A result keeps the program as it was solved, so that `rhs_range` can ask it; a saved one does not, and is given
        the program. `start` is a hint, as `basis` is: it changes how long the search takes and which of several optimal flows

@@ -1237,6 +1237,15 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Small versions of a long history**: indexes and searches on a small version take time and memory for its own nodes and edges, no
   longer for every name that the history has had. In a branch of ten nodes after an import of 100,000, `triangles` took
   749 microseconds and takes 1.8 (#856).
+- **Since when does this follow, and which release broke that shape?** `timeline(versions)` of `Datalog`, `ontology.Reasoner` and
+  `shacl.Validator` gives what came and went with each version. `cg.datalog_history`, `ontology.history` and `shacl.history` say from
+  which version to which each fact, triple or result was there, as `query_history` does for queries (#850).
+- **Repositories in unusual directories**: a handle notices that its repository has gone (moved, or on a volume that is no longer
+  mounted) and raises `RepositoryError`; before, `update` began a new history in the empty place and reported success. Files that
+  are read-only and rights that are missing give their own error, soon. Lock files of processes that have crashed are taken over
+  on Windows and Linux if it is certain that nobody holds them, and a writer that has lost its lock changes nothing. A `publish`
+  that is refused leaves no names behind, an upload of a commit that is there renews its age, and `desktop.ini` and `Thumbs.db` are no
+  refs. On Windows, `save` and `load` wait for each other ([semantics](docs/semantics.md#repositories), #864).
 - **Commands for repositories**: `python -m chronograph` has `init`, `refs`, `log`, `show`, `diff REPO A B`, `branch`, `compact`,
   `import`, `export`, `clone`, `push`, `fetch` and `pull`, with `--json` for one object per line. They do what the methods of
   `Repository` and `RemoteRepository` do ([list and an example](docs/python-api.md#repository-commands), #890).
