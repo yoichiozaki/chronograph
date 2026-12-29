@@ -3638,6 +3638,153 @@ fn twins<I: 'static>(
     }
 }
 
+/// Count work from the shape of the edit, not from a successful update's counters.
+#[test]
+fn every_budget_up_to_one_more_than_the_update_needs() {
+    macro_rules! sweep {
+        ($base:expr, $target:expr, $build:expr, $(via $via:expr,)? $reason:literal,
+         [$($field:ident: $units:expr $(; extra $extra:expr)?),+], $($answer:ident),+) => {{
+            let build = $build;
+            let old = build(&$base).unwrap();
+            $(let old = old.at(&$via).unwrap();)?
+            let fresh = build(&$target).unwrap();
+            let needed: u64 = 0 $(+ $units)+;
+            for limit in 0..=needed + 1 {
+                crate::order::EXACT.set(Some(limit));
+                let got = old.at(&$target).unwrap();
+                crate::order::EXACT.set(None);
+                let stats = got.stats();
+                if limit < needed {
+                    assert_eq!(stats.mode, UpdateMode::Rebuild, "{limit}/{needed}: {stats:?}");
+                    assert!(stats.reason.as_deref().unwrap().contains($reason), "{stats:?}");
+                } else {
+                    assert_eq!(stats.mode, UpdateMode::Incremental, "{limit}/{needed}: {stats:?}");
+                    assert_eq!(stats.reason, None);
+                    $(assert_eq!(stats.$field, $units $(+ $extra)?);)+
+                }
+                $(assert_eq!(got.$answer(), fresh.$answer(), "{limit}/{needed}: {stats:?}");)+
+            }
+        }};
+    }
+
+    let mut rng = 857;
+    let dynamic = UpdatePolicy::Dynamic;
+    for _ in 0..64 / ONE_IN {
+        let n = 3 + splitmix(&mut rng) % 8;
+        let ids: Vec<_> = (0..n).map(|i| i.to_string()).collect();
+        let last = ids.last().unwrap();
+        let mut g = Graph::directed();
+        g.add_nodes(&ids).unwrap();
+        g.add_nodes(["s", "t"]).unwrap();
+        for pair in ids.windows(2) {
+            g.add_edge(&pair[0], &pair[1], 1 + splitmix(&mut rng) % 9)
+                .unwrap();
+        }
+        let path = g.commit("path");
+        let mut g = path.branch();
+        g.add_edge(last, "0", 1).unwrap();
+        let cycle = g.commit("close cycle");
+        // One entry at each end, then the whole cycle in both directions.
+        // Rebuilding both boundary lists after the merge is outside the search budget.
+        sweep!(path, cycle, StrongComponents::build, "ordered searches",
+            [scanned_edges: 2 + 2 * n; extra 2 * n], components, is_acyclic);
+
+        let mut g = path.branch();
+        g.add_edge("s", "0", 1).unwrap();
+        let extended = g.commit("grow source side");
+        // Build and then visit each residual list: n incoming and n-1 outgoing arcs.
+        sweep!(path, extended, |s| MaxFlow::build_with(s, "s", "t", dynamic),
+            "side exceeded its budget", [scanned_edges: 2 * (2 * n - 1)], value, source_side);
+        let mut g = path.branch();
+        g.remove_edge("0", "1").unwrap();
+        let isolated = g.commit("cut the entire flow");
+        // Pull back from the sink, building and visiting one entry at the cut
+        // and two per interior node. The final level search sees no edges.
+        sweep!(path, isolated, |s| MaxFlow::build_with(s, "0", last, dynamic),
+            "flow repairs searched", [scanned_edges: 2 + 4 * (n - 3)], value, source_side);
+
+        let k = 2 + splitmix(&mut rng) % (n - 2);
+        let mut g = path.branch();
+        g.add_edge("0", &ids[k as usize], 1).unwrap();
+        let shortcut = g.commit("move suffix");
+        sweep!(path, shortcut, |s| Dominators::build(s, "0"), "adjacency entries and node writes",
+            [scanned_edges: n - k - 1, moved_nodes: n - k], tree);
+        // A merged component has no certificate. After removing the shortcut
+        // the two searches can meet only along the original k arcs.
+        let mut g = shortcut.branch();
+        g.add_edge(last, "0", 1).unwrap();
+        let merged = g.commit("merge components");
+        let mut g = merged.branch();
+        g.remove_edge("0", &ids[k as usize]).unwrap();
+        let bypass = g.commit("remove shortcut");
+        sweep!(shortcut, bypass, |s| StrongComponents::build_with(s, dynamic), via merged,
+            "search for another path", [scanned_edges: k], components, is_acyclic);
+        let mut g = path.branch();
+        g.remove_edge(&ids[k as usize - 1], &ids[k as usize])
+            .unwrap();
+        let cut = g.commit("lose suffix");
+        let options = SsspOptions::new().with_policy(dynamic);
+        sweep!(path, cut, |s| ShortestPaths::build_with(s, "0", options),
+            "more than half", [invalidated_labels: n - k], distances, tree);
+
+        let mut g = Graph::undirected();
+        g.add_nodes(&ids).unwrap();
+        for pair in ids.windows(2) {
+            g.add_edge(&pair[0], &pair[1], 1).unwrap();
+        }
+        g.add_edge(last, "0", 1).unwrap();
+        let ring = g.commit("ring");
+        let mut g = ring.branch();
+        g.remove_edge(last, "0").unwrap();
+        let opened = g.commit("open ring");
+        // Each node loses a core level: count support, propagate, then restore order.
+        sweep!(ring, opened, |s| CoreNumbers::build_with(s, dynamic), "core maintenance",
+            [scanned_edges: 3 * 2 * n, relabeled_nodes: 0], core_numbers);
+        let mut g = opened.branch();
+        g.remove_edge("0", "1").unwrap();
+        let isolated = g.commit("detach a leaf");
+        // Alternate one entry from each side until the leaf is exhausted.
+        sweep!(opened, isolated, |s| SpanningForest::build_with(s, dynamic),
+            "spanning forest maintenance", [scanned_edges: 2, tree_steps: 0], edges);
+        let mut g = ring.branch();
+        g.add_nodes(["a", "b"]).unwrap();
+        let mut degrees = [1u64; 2]; // Include the new edge.
+        for id in &ids {
+            for (i, end) in ["a", "b"].iter().enumerate() {
+                if id == "0" || splitmix(&mut rng).is_multiple_of(2) {
+                    g.add_edge(end, id, 1).unwrap();
+                    degrees[i] += 1;
+                }
+            }
+        }
+        let base = g.commit("two neighborhoods");
+        let mut g = base.branch();
+        g.add_edge("a", "b", 1).unwrap();
+        let joined = g.commit("close triangles");
+        sweep!(base, joined, Triangles::build, "more than twice the graph",
+            [scanned_edges: degrees[0].min(degrees[1])], node_triangles, triangle_count);
+
+        // Both paths have a unique center. Read up through both roots and reverse
+        // the shorter climb, excluding the link that joins the trees.
+        let depths = [1 + splitmix(&mut rng) % 5, 1 + splitmix(&mut rng) % 5];
+        let mut g = Graph::undirected();
+        for (prefix, depth) in ["a", "b"].into_iter().zip(depths) {
+            g.add_nodes((0..=2 * depth).map(|i| format!("{prefix}{i}")))
+                .unwrap();
+            for i in 0..2 * depth {
+                g.add_edge(&format!("{prefix}{i}"), &format!("{prefix}{}", i + 1), 1)
+                    .unwrap();
+            }
+        }
+        let forest = g.commit("two paths");
+        let mut g = forest.branch();
+        g.add_edge("a0", "b0", 1).unwrap();
+        let joined = g.commit("join paths");
+        sweep!(forest, joined, SpanningForest::build, "spanning forest maintenance",
+            [tree_steps: depths[0] + depths[1] + 2 + depths[0].min(depths[1])], edges);
+    }
+}
+
 /// What [`twins`] compares of an index with `stats()`, and these answers.
 macro_rules! report {
     ($($answer:ident),*) => {

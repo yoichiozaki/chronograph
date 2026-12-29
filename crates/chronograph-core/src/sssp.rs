@@ -563,6 +563,8 @@ impl ShortestPaths {
                 }
                 IdOrder::new(target, raised.len()).sort_arcs(&mut raised);
                 let limit = self.inner.labels.len() / 2;
+                #[cfg(test)]
+                let limit = crate::order::EXACT.get().map_or(limit, |n| n as usize);
                 match self.affected_region(&raised, limit, &mut stats) {
                     Some(region) => self.update(target, &region, &seeds, stats, dense_at),
                     None => {
