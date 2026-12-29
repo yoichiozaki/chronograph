@@ -18,6 +18,10 @@ natively from `.owl` / `.rdf` RDF/XML files, Turtle, TriG, N-Triples or N-Quads 
   whose correspondences keep their provenance as RDF 1.2 annotations, with a taxonomy view and a
   report.
 
+Other tools do each of these. What is hard about it there, and which of them is better at what:
+[inferences when something is taken back](alternatives.md#inferences-when-something-is-taken-back) and
+[two ontologies in one](alternatives.md#two-ontologies-in-one).
+
 ## Tutorial: integrating two ontologies
 
 A zoo and a veterinary clinic describe animals in their own vocabularies. The clinic calls

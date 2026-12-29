@@ -1245,4 +1245,5 @@ assert answers == ["nobody waits for it"]
   Ctrl+C. Long calls belong into `asyncio.to_thread` with a `cancellation` around them.
 
 [Semantics](semantics.md#cancellation) has the guarantees, also those of repositories, and the
-functions of Rust.
+functions of Rust. How long other libraries go on after Ctrl+C:
+[measured](alternatives.md#a-computation-that-takes-too-long).

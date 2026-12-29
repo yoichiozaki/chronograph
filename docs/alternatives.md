@@ -41,9 +41,12 @@ not change, there are [faster libraries](#one-graph-that-does-not-change).
 | [keep inferences up to date](#inferences-when-something-is-taken-back) | owlrl, reasonable; RDFox, GraphDB | what was inferred stays when its reason goes | only what depends on the change |
 | [keep data valid](#validation-after-every-change) | pySHACL; RDF4J, GraphDB | which nodes does a change concern? | only those that it concerns |
 | [branch a knowledge graph](#branches-of-a-knowledge-graph) | Fluree | licence; reasoning in full after a removal | all of the above on every branch |
+| [make one ontology of two](#two-ontologies-in-one) | LogMap or AgreementMakerLight, a merge, a reasoner | a chain of programs that starts again when a source changes | one library, and new releases are merged into the result |
 | [get exact and repeatable results](#exact-and-repeatable-results) | round, set seeds, use one thread | floats, and orders that depend on history | exact integers, ties by ID |
 | [solve linear programs exactly](#exact-linear-programs) | SoPlex or SCIP, built with GMP | tolerances; building it | in the wheel, with a certificate |
+| [stop what takes too long](#a-computation-that-takes-too-long) | Ctrl+C; a process that is killed | a thread cannot be stopped, a process needs the graph first | a time limit, or a word from another thread |
 | [compute in a browser](#in-a-browser) | several libraries, or Python in the browser | algorithms, queries and rules in different ones | one module |
+| [compute on a graphics card](#on-a-graphics-card) | cuGraph, Gunrock | the cards of one or two vendors, and their tools | any card, and the results of the processor |
 
 ## What-if scenarios
 
@@ -122,7 +125,8 @@ queries up to date, removals included; Memgraph's online algorithms, in its Ente
 
 - There is one state: the last one. "How was it at two o'clock?" or "what if this link had not failed?" needs
   something else beside it.
-- Each algorithm has its own limits. NetworKit's `DynAPSP` and `DynBetweenness` take new edges and lower weights only.
+- Few algorithms can do it, and each has its own limits. NetworKit's `DynAPSP` and `DynBetweenness` take new edges and
+  lower weights only.
 - A streaming engine is a server or a program to compile, and the graph algorithm has to be written as a recursive
   query.
 
@@ -139,8 +143,28 @@ cost more than a new computation, the index [computes anew and says so](semantic
 | rustworkx: Dijkstra up to the node | 4,089 | 4,203 | the last one |
 <!-- ALTERNATIVES stream:END -->
 
-**Take the other tool** when only the present counts: NetworKit is faster then. [Constellation](constellation.md)
-shows what the versions are good for.
+Which results can follow changes, removals included, without being computed anew:
+
+| | Chronograph | NetworKit 11.3 |
+| --- | --- | --- |
+| distances from a node | yes | yes |
+| connected components | yes | yes |
+| strongly connected components, and who reaches whom | yes | – |
+| triangles and clustering | yes | – |
+| core numbers | yes | – |
+| maximum flow and minimum cut | yes | – |
+| minimum spanning forest | yes | – |
+| dominator tree | yes | – |
+| PageRank | yes, with a bound for its error | – |
+| any function of a node and what is around it | yes | – |
+| betweenness | – | approximately |
+| the nodes with the greatest closeness or Katz centrality | – | yes |
+| matchings | – | yes, approximate ones |
+
+A streaming engine can follow whatever can be written as its query.
+
+**Take the other tool** when only the present counts, or for centralities. [Constellation](constellation.md) shows what
+the versions are good for.
 
 ## Versions, and what has changed
 
@@ -203,6 +227,9 @@ assert changes.inverse() == cg.diff(tuesday, monday)
 | NetworKit: a copy | 4.8 | 109 | 6,543 |
 | NetworkX: a copy | 214 | 172 | 37,545 |
 <!-- ALTERNATIVES versions:END -->
+
+The persistent maps here have only the edges that leave a node. A version of Chronograph also has those that arrive, and
+the list of what has changed.
 
 **Take the other tool** for two or three versions of a graph that fits several times, and take persistent maps when the
 data are not a graph.
@@ -317,6 +344,9 @@ with tempfile.TemporaryDirectory() as directory:
 | NetworkX: a pickle for each version | 87 | 208 | 2,916 |
 | DoltLite: a table of edges, and `dolt_commit` | 0.55 | 137 | 86 |
 <!-- ALTERNATIVES shared:END -->
+
+A version that `publish` returns is there after a power failure: it waits for the disk about five times for each. DoltLite
+waits twice, and Git, as it comes, not at all.
 
 **Take the other tool** when the data are larger than memory, for many writers per second, or for access rights: that is
 what database servers are for.
@@ -489,6 +519,9 @@ assert employee in reasoner                                                # the
 | owlrl: the closure again | 5,102 | 3.8 | 5,095 |
 <!-- ALTERNATIVES reasoning:END -->
 
+Rules of your own follow the data in the same way, in [Datalog](datalog.md). Soufflé and Nemo evaluate a program as a
+whole, and DDlog, which followed changes, [is archived](https://github.com/vmware-archive/differential-datalog).
+
 **Take the other tool** for more than the rules of OWL 2 RL (HermiT or Pellet through owlready2, ELK for large EL
 ontologies), and for billions of triples (RDFox, GraphDB).
 
@@ -546,8 +579,7 @@ in SPARQL and Cypher, and checks SHACL. Quit Store puts RDF into Git, and has no
 reasons in full. It has shortest paths, but no library of graph algorithms.
 
 **Here.** Branches, merges, reasoning, validation and standing queries work together: each index moves to each branch, and
-to the merged version. [Aligned ontologies](ontology.md) are repaired where they contradict each other, with an
-explanation. The [Ontology Studio](ontology-studio.md) shows all of it.
+to the merged version. The [Ontology Studio](ontology-studio.md) shows all of it.
 
 <!-- ALTERNATIVES branches:START -->
 |  | a branch, ms | its updates, ms | a query, ms | a merge, ms |
@@ -557,6 +589,57 @@ explanation. The [Ontology Studio](ontology-studio.md) shows all of it.
 <!-- ALTERNATIVES branches:END -->
 
 **Take Fluree** for data that do not fit into memory, for full-text and vector search, for access rights, or for a server.
+
+## Two ontologies in one
+
+*A zoo and a veterinary clinic name the same animals in their own ways. Make one model of both, and keep it up to date.*
+
+**Elsewhere.** [LogMap](https://github.com/ernestojimenezruiz/logmap-matcher) and
+[AgreementMakerLight](https://github.com/AgreementMakerLight/AML-Project) find what means the same, and drop matches that
+contradict the ontologies. Newer matchers ask language models (OntoAligner, DeepOnto). ROBOT or the OWL API put the files
+together, and a reasoner checks the result.
+
+**What is hard.**
+
+- It is a chain of programs, most of them in Java, which read files and write files. Why a match was dropped is for you to
+  find out.
+- People correct the result. Then a source has a new release, the chain starts again, and the corrections have to be
+  carried over.
+
+**Here.** [One library](ontology.md) matches, repairs and merges, and says why it has dropped what. Every step is a version,
+so people can work on branches of it, and a new release of a source is merged into the result:
+
+```python
+names = """
+PREFIX zoo: <http://zoo.example/>
+PREFIX vet: <http://vet.example/>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+"""
+zoo = rdf.parse(names + """
+zoo:Bird a owl:Class ; rdfs:label "Bird" .
+zoo:Mammal a owl:Class ; rdfs:label "Mammal" ; owl:disjointWith zoo:Bird .
+zoo:Bat a owl:Class ; rdfs:label "Bat" ; rdfs:subClassOf zoo:Mammal .
+""", "turtle")
+vet = rdf.parse(names + """
+vet:Bird a owl:Class ; rdfs:label "Bird" .
+vet:Bat a owl:Class ; rdfs:label "Bats" ; rdfs:subClassOf vet:Bird .
+""", "turtle")
+both = ontology.integrate(zoo, vet, ontology.align(zoo, vet))
+(dropped,) = both.repair.removed                       # the bats: a mammal here, a bird there
+assert dropped.correspondence.source == "http://zoo.example/Bat"
+reasons = [step.fact for step in dropped.conflicts[0].explanation if step.kind == "asserted"]
+assert ("http://zoo.example/Mammal", "http://www.w3.org/2002/07/owl#disjointWith", "http://zoo.example/Bird") in reasons
+
+release = zoo.branch()
+sparql.update(release, names + "INSERT DATA { zoo:Penguin a owl:Class ; rdfs:subClassOf zoo:Bird }")
+updated = cg.merge(both.snapshot, release.commit("zoo 2.0"), implied_nodes=True)
+assert ontology.reasoner(updated).is_subclass("http://zoo.example/Penguin", "http://vet.example/Bird")
+```
+
+**Take the other tool** when the matches themselves decide. LogMap finds more: F1 0.88 against our
+[0.86](ontology.md#alignment) on the [anatomy track](https://oaei.ontologymatching.org/2025/results/anatomy/index.html) of
+the yearly evaluation of such systems, and the best ones reach 0.95. It also handles hundreds of thousands of classes.
 
 ## Exact and repeatable results
 
@@ -621,6 +704,51 @@ assert found.status == "infeasible" and found.duals == [-1, 1]
 
 **Take the other tool** for large programs (HiGHS) and for integer variables (SCIP, HiGHS).
 
+## A computation that takes too long
+
+*The client has gone, or its second is over. Stop, and answer the next one.*
+
+**Elsewhere.** Ctrl+C stops igraph and NetworKit. rustworkx, SciPy and Oxigraph come back when they are done. For a time
+limit, a computation gets a process of its own, which is killed. Database servers have limits for their queries.
+
+**What is hard.**
+
+- A thread cannot be stopped from outside, and Ctrl+C is meant for the whole program, not for one of its requests.
+- A process of its own needs the graph first, and that can take longer than the computation.
+
+**Here.** A block of code gets a [time limit](python-api.md#stopping-long-calls), in any thread, or a token with which
+another thread stops it. Nothing is half done then, and the graph is as it was:
+
+```python
+from chronograph import algorithms, generators
+
+network = generators.gnp_random_graph(3_000, 0.002, seed=7)
+try:
+    with cg.cancellation(timeout=0.01):                                    # seconds
+        algorithms.betweenness_centrality(network)
+    raise AssertionError("nobody is that fast")
+except cg.ComputationTimeoutError:
+    assert network.node_count == 3_000
+```
+
+Half a second after a long computation has begun, somebody presses Ctrl+C, or its time is up. How long does it go on?
+
+<!-- ALTERNATIVES stop:START -->
+|  | it ends after Ctrl+C, ms | it ends after its time limit, ms |
+| --- | ---: | ---: |
+| **Chronograph**: the betweenness of all nodes | 1.5 | 0.91 |
+| igraph: the same | 0.76 | – |
+| NetworKit: the same | 25 | – |
+| NetworkX: the same | 0.15 | – |
+| rustworkx: the same | 29,242 | – |
+| SciPy: Dijkstra from a thousand nodes | 5,269 | – |
+| **Chronograph**: a SPARQL query with millions of rows | 0.68 | 0.87 |
+| Oxigraph (pyoxigraph): the same | 4,353 | – |
+| rdflib: the same | 0.14 | – |
+<!-- ALTERNATIVES stop:END -->
+
+**Take the other tool** if Ctrl+C is all that you need. igraph notices it at once, Chronograph looks twenty times a second.
+
 ## In a browser
 
 *No server: the page itself computes.*
@@ -635,6 +763,27 @@ each, and none of them carries an answer from one version to the next. Pyodide f
 the same answers as in Python. The [demos](https://yoichiozaki.github.io/chronograph/demo/beside/) run on it.
 
 **Take the other tool** to draw graphs (sigma.js, Cytoscape.js); they go well with it.
+
+## On a graphics card
+
+*A million nodes. Let the graphics card do it.*
+
+**Elsewhere.** NVIDIA's [cuGraph](https://docs.nvidia.com/cugraph/latest/) has about thirty algorithms, also for several
+cards and machines. [Gunrock](https://github.com/gunrock/gunrock) runs on cards of NVIDIA and AMD.
+
+**What is hard.**
+
+- cuGraph needs a card of NVIDIA, and Linux or its subsystem in Windows. Gunrock is a C++ library, which you build with the
+  tools of the vendor.
+- A program for such a card cannot be tested where there is none, for example on most machines of a CI service.
+
+**Here.** [Four kernels](gpu.md), for breadth-first levels, shortest paths, components and PageRank, run on every card that
+has Vulkan, DirectX 12 or Metal, and with a software driver on the processor: so CI tests them with every change. Distances
+and components are exact, and equal to those of the functions for the processor. With a million nodes and five million
+edges, a small card from 2019 [finds all distances](gpu.md#performance) in 52 ms instead of 885. They are part of the Rust
+library, not of the Python package.
+
+**Take the other tool** for more than these four, or for more than one card: cuGraph.
 
 ## One graph that does not change
 
@@ -674,8 +823,8 @@ again, removals included** – in your process, and under a permissive licence. 
   Dolt have been in use for years.
 - **Size.** Every version has to fit into the memory of one process. Oxigraph, Ladybug, Fluree and Dolt keep data on disk;
   Neo4j, GraphDB and others run on clusters.
-- **Speed on one graph**, see [above](#one-graph-that-does-not-change), and NVIDIA's cuGraph on several GPUs. Chronograph has
-  [four algorithms for GPUs](gpu.md), of any vendor.
+- **Speed on one graph**, see [above](#one-graph-that-does-not-change), and NVIDIA's cuGraph
+  [on several GPUs](#on-a-graphics-card).
 - **Reach.** SQL (Dolt, DuckDB), full-text and vector search (Fluree, Ladybug), GeoSPARQL (GraphDB, Jena), statistical
   models of networks (graph-tool), OWL 2 DL (HermiT, Pellet), integer programs (SCIP, HiGHS), drawing.
 - **Working together** on a hosted service, with reviews: GitHub, DoltHub.

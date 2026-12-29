@@ -302,10 +302,11 @@ impl Graph {
         changes: &GraphDiff,
         options: impl Into<MergeOptions<'r>>,
     ) -> Result<()> {
-        self.combine(changes, None, &mut options.into()).map(drop)
+        self.combine(changes, Theirs::Changes(changes), &mut options.into())
+            .map(drop)
     }
 
-    /// [`Graph::apply_diff_with`] for changes that lead to `theirs`. Whether a conflict was settled.
+    /// [`Graph::apply_diff_with`] for changes of `theirs`. Whether a conflict was settled.
     pub(crate) fn combine(
         &mut self,
         changes: &GraphDiff,
@@ -905,14 +906,27 @@ pub(crate) fn make_merge(
     options: &mut MergeOptions<'_>,
     commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
 ) -> Result<Snapshot> {
+    make_merge_and(ours, also, theirs, options, |_, _| Ok(false), commit)
+}
+
+/// [`make_merge`], and the merge makes changes itself, beside what it brings: `own` tells whether.
+pub(crate) fn make_merge_and(
+    ours: &Snapshot,
+    also: Option<&Arc<VersionMeta>>,
+    theirs: &Snapshot,
+    options: &mut MergeOptions<'_>,
+    own: impl FnOnce(&mut Graph, &mut MergeOptions<'_>) -> Result<bool>,
+    commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
+) -> Result<Snapshot> {
     let incoming = incoming(ours, also, theirs, options.nodes)?;
     let plain = incoming.plain;
     let explained = incoming.explained && plain;
     let expected = incoming.expected(ours);
     let mut g = ours.branch();
     let changes = incoming.changes(ours, theirs);
-    let settled = g.apply_settled(&changes, Some(&|| theirs.clone()), options)?;
+    let settled = g.apply_settled(&changes, Theirs::Version(&|| theirs.clone()), options)?;
     // What a rule has decided is a change of the merge itself.
+    let settled = own(&mut g, options)? || settled;
     let explained = explained && !settled;
     let own = explained.then(|| expected.others(ours, &g));
     let merging = Merging {
@@ -1015,7 +1029,8 @@ pub fn merge_changes_with<'r>(
         let conflicts = now.conflicts(&changes, nodes)?;
         if !conflicts.is_empty() {
             let version = || theirs.clone();
-            changes = now.settled(&changes, conflicts, Some(&version), &mut options)?;
+            let theirs = Theirs::Version(&version);
+            changes = now.settled(&changes, conflicts, theirs, &mut options)?;
             if ours.is_multigraph() {
                 changes = now.plan_multi(&changes, nodes)?; // with the edges that follow
             }

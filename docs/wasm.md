@@ -7,7 +7,8 @@ so it runs in any WebAssembly engine with no access to the network, files or clo
 [Playground](https://yoichiozaki.github.io/chronograph/playground/) is a complete application
 built on it, and so are the [Ontology Studio](ontology-studio.md), which integrates two
 ontologies with the RDF, ontology, SHACL, SPARQL and standing-query operations, and
-[Constellation](constellation.md), which commits tens of thousands of versions per second.
+[Constellation](constellation.md), which commits tens of thousands of versions per second. What other
+libraries for browsers have, and what they lack: [compared with them](alternatives.md#in-a-browser).
 
 ```js
 import { load } from "./chronograph.js";

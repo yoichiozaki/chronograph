@@ -8,6 +8,8 @@ flows on it by column generation, with certificates of the same kind. Both live 
 (`chronograph_core::lp`, `chronograph_core::algorithms::multicommodity_flow`), on its own big
 integers and rationals (no dependencies), and are available in Python, where results are
 `fractions.Fraction`s, and in [WebAssembly](wasm.md), where rationals are `"p/q"` strings.
+What a solver with floats makes of a plan that is impossible by a billionth, and when to take one all
+the same: [compared with other tools](alternatives.md#exact-linear-programs).
 
 ```python
 from fractions import Fraction

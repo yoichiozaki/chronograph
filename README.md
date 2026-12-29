@@ -59,10 +59,10 @@ assert live.at(outage.commit("closure, again")).mode == "incremental"
 
 You can do each of these jobs with other software, and each time something about it is hard: a copy of the graph for
 every scenario, a dynamic algorithm that knows only the last state, Git conflicts where nothing is wrong, inferences that
-stay when their reason is gone. [Compared with other tools](docs/alternatives.md) goes through fifteen jobs: how others do
+stay when their reason is gone. [Compared with other tools](docs/alternatives.md) goes through eighteen jobs: how others do
 them, what is hard about that, what Chronograph does instead, and when you should take the other tool.
 
-Twelve of them are measured with the tools themselves, on a network of 20,000 nodes and 120,000 edges and on 10,000 triples.
+Most of them are measured with the tools themselves, on a network of 20,000 nodes and 120,000 edges and on 10,000 triples.
 All tools must give the same answers:
 
 <!-- ALTERNATIVES summary:START -->

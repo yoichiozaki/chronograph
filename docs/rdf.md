@@ -10,6 +10,7 @@ analysed like any other graph, and written back without losing anything. Canonic
 The Python module is `chronograph.rdf`, the Rust module `chronograph_core::rdf`, and the
 WebAssembly API has the [`rdf_*` operations](wasm.md#operations). [SHACL](shacl.md) validates the
 RDF a snapshot holds against shapes and keeps the validation current from version to version.
+rdflib and Oxigraph read and write such files as well: [compared with them](alternatives.md#rdf-and-sparql).
 
 [N-Triples]: https://www.w3.org/TR/rdf12-n-triples/
 [N-Quads]: https://www.w3.org/TR/rdf12-n-quads/

@@ -11,7 +11,10 @@ graphs it returned the same results 3.1–152× faster
 ([performance](performance.md#algorithm-library-against-networkx-03)). The parameters, defaults and
 return types are in the API reference of
 [algorithms](https://yoichiozaki.github.io/chronograph/docs/reference/algorithms.html) and
-[generators](https://yoichiozaki.github.io/chronograph/docs/reference/generators.html).
+[generators](https://yoichiozaki.github.io/chronograph/docs/reference/generators.html). NetworKit
+and igraph are faster at many of these on one graph
+([measured](alternatives.md#one-graph-that-does-not-change)); what they do not give are
+[exact and repeatable results](alternatives.md#exact-and-repeatable-results) for every version.
 
 ```python
 import chronograph as cg

@@ -268,7 +268,8 @@ edges](#nodes-implied-by-their-edges)). `resolve` [settles](#settling-conflicts)
   `onto` has got through a [merge](#changes-and-merges). Each commit's own changes are applied with
   the three-way rule of `apply_diff` and committed with the original message and timestamp. A merge
   is made again, with the same merged version: it brings what the new base does not have of that
-  version yet. The call returns the new tip (`onto` itself when there is nothing to replay).
+  version yet, and decides [as it did](#settling-conflicts). The call returns the new tip (`onto`
+  itself when there is nothing to replay).
   `ReplayConflictError` (a `MergeConflictError` with `.version_id` and `.conflicts`) names the first
   commit that does not apply; `InvalidValueError` if a replayed timestamp would precede the new base.
 - `amend(snapshot, version_id, changes, message="amend")` corrects an earlier version (the root
@@ -353,6 +354,8 @@ the attributes it compares. Within one lineage it equals `diff(old, new)`;
 `GraphKindError` if one graph is directed and the other is not.
 
 ## Changes and merges
+
+(What these rules spare one: [six merges](alternatives.md#merges), done with other tools as well.)
 
 A `Diff` is also a **change set**. `Diff(added_nodes=…, removed_nodes=…, added_edges=…,
 removed_edges=…, weight_changes=…, node_attr_changes=…, edge_attr_changes=…)` builds one from
@@ -624,11 +627,15 @@ whole** wins or loses:
 - An element with several conflicts is there as soon as one of them is decided like that. The others then
   count for the attribute or the edges that they are about.
 - For RDF, with `implied_nodes=True`, the winner has said everything about the triple: whether it is
-  asserted, and all of its annotations.
+  asserted, and all of its annotations. (A change set says that only of the annotations that it names.)
 
-So `merge(a, b, resolve="ours")` has the content of `merge(b, a, resolve="theirs")`. The merge that comes out
-is a commit like any other, and what it has decided stays decided: the next merge of the two branches begins
-after it, and rebasing or loading it does not ask again.
+So `merge(a, b, resolve="ours")` has the content of `merge(b, a, resolve="theirs")`.
+
+The merge that comes out is a commit like any other, and what it has decided stays decided. The next merge of
+the two branches begins after it, and loading it asks nothing. When `rebase`, `amend` or `publish` make it
+again, they decide the same conflict in the same way, also where the commits before the merge meet what it has
+merged. What the new base has taken back does not return. A conflict is a new one, and `resolve` or the caller
+decides, if one of the sides has something else than the merge has seen.
 
 ## Traversals, shortest paths and structure
 
@@ -1095,6 +1102,7 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
 ## Repositories
 
 A `Repository` keeps whole version histories on disk, shared by threads, processes and machines.
+(Files, Git and databases do that, too: [compared with them](alternatives.md#versions-that-several-programs-share).)
 
 - `Snapshot.commit_id` is the content-addressed ID (SHA-256, 64 lowercase hex digits) of a
   version **and its whole history**: the root content and every commit's message, timestamp and

@@ -10,7 +10,9 @@ other. Results are typed rows of RDF terms, the [SPARQL 1.1 Query Results JSON F
 
 The Python module is `chronograph.sparql`, the Rust module `chronograph_core::sparql`, and the
 WebAssembly API has the [`sparql_query` and `sparql_update` operations](wasm.md#operations).
-For a query that follows versions, use a [standing query](#standing-queries).
+For a query that follows versions, use a [standing query](#standing-queries). Oxigraph and rdflib answer
+SPARQL queries as well, and RDFox follows changes with some of them:
+[compared with them](alternatives.md#answers-that-stay-up-to-date).
 
 [SPARQL 1.1]: https://www.w3.org/TR/sparql11-query/
 [SPARQL 1.1 Update]: https://www.w3.org/TR/sparql11-update/

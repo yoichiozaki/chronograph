@@ -7,6 +7,9 @@ extrapolated. If a section says "not run", there is no measurement behind it. Si
 benchmarks and that of the indexes end with the SHA-256 sums of their raw data, and a report refuses files
 that have changed since. The runs quoted here are older and have no sums.
 
+Most sections compare Chronograph with itself: an update with a new computation. The same jobs done with other
+tools are on [a page of their own](alternatives.md).
+
 ## Questions
 
 1. **Storage impact** — is a persistent branch (B) cheaper than an independent adjacency copy (A)

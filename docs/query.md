@@ -6,7 +6,9 @@ the basis of ISO GQL, on one snapshot. Because a query reads only the snapshot i
 running the same query on `snapshot.as_of(t)` or any other version is time travel.
 `cg.execute(graph, text, params=None)` (Rust `chronograph_core::execute`) runs a statement in
 the same language that may also create, change and delete nodes and edges, atomically, on a
-`Graph` workspace: see [changing a workspace](#changing-a-workspace).
+`Graph` workspace: see [changing a workspace](#changing-a-workspace). A graph database does this too;
+what one gains here are [answers that stay up to date](alternatives.md#answers-that-stay-up-to-date) and
+[the history of an answer](alternatives.md#since-when).
 
 ```python
 import chronograph as cg

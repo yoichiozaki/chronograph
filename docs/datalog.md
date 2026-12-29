@@ -7,7 +7,9 @@ immutable `Datalog` index that holds every relation the program defines. Like th
 [incremental indexes](semantics.md#advancing-an-index-attarget-and-update-policies),
 `at(target)` moves it to a descendant version by maintaining the derived relations from the
 commits' changes, and the result always equals a fresh evaluation on the target. `explain`
-returns a derivation of any derived fact, down to the facts of the snapshot.
+returns a derivation of any derived fact, down to the facts of the snapshot. How other rule engines
+deal with a fact that is taken back:
+[compared with other tools](alternatives.md#inferences-when-something-is-taken-back).
 
 ```python
 import chronograph as cg

@@ -6,6 +6,9 @@ stored (`n ≤ bound ≤ N`), `d(x)` the degree of `x`, `W = 32` the trie fanout
 the trie height (within one level for the node trie, whose leaves hold 8 entries). Costs exclude
 converting results to Python objects.
 
+Other libraries have algorithms that follow changes as well. Which ones, and what differs, is
+[on the page about other tools](alternatives.md#a-stream-of-changes).
+
 ## Storage
 
 Every version's graph is a **persistent radix trie** (branches of 32 children, leaves of 8 node

@@ -391,8 +391,8 @@ Versioned knowledge graphs, live queries and exact optimization
   Rust: `chronograph_core::cancel` (`CancelToken`, `run`, `run_while`, `shield`, `poll`) and
   `Error::Cancelled`.
 - **A comparison with other tools** ([Compared with other tools](docs/alternatives.md); [decision 114](docs/decisions.md);
-  #716, #726): fifteen jobs, each with how others do it, what is hard about that, what this library does instead and what
-  is gained, and when to take the other tool. `scripts/bench_alternatives.py` does twelve of them with NetworkX, igraph,
+  #716, #726): eighteen jobs, each with how others do it, what is hard about that, what this library does instead and what
+  is gained, and when to take the other tool. `scripts/bench_alternatives.py` does most of them with NetworkX, igraph,
   rustworkx, NetworKit, SciPy, pyrsistent, Git, DoltLite, Ladybug, rdflib, Oxigraph, owlrl, reasonable, pySHACL and Fluree,
   and compares the answers; CI runs it at a small size. A new demo,
   [Side by side](https://yoichiozaki.github.io/chronograph/demo/beside/), asks "what if this road were closed?" for every road
@@ -401,6 +401,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `resolve="ours"`, `resolve="theirs"` or a function that decides about each conflict, for `merge`, `merge_changes`,
   `Graph.apply_diff`, `rebase`, `amend`, `revert`, `Repository.publish` and `Repository.transaction`. A `Conflict` knows its
   `kind` and makes a decision with another value (`conflict.settle(value)`). What a function leaves open is still reported.
+  `rebase`, `amend` and `publish` make a merge again with what it has decided.
   Rust: `MergeOptions` with `Resolution` for all functions `*_with`. WebAssembly: the field `resolve`.
 - **Checks before a shared branch moves** ([semantics](docs/semantics.md#repositories);
   [recipe](docs/recipes.md#guard-a-shared-branch-with-a-check); [decision 116](docs/decisions.md); #718): `check=` of
@@ -420,7 +421,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 274 new mutation controls (326 in all), each caught by a named test, and
+- **Verification in 0.5**: 284 new mutation controls (336 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with

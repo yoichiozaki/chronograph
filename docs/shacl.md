@@ -10,7 +10,8 @@ index. Like the other
 [incremental indexes](semantics.md#advancing-an-index-attarget-and-update-policies), its
 `at(target)` moves it to a descendant version: only the focus nodes whose results the commits'
 changes can affect are validated again, found by following the shapes' paths backwards from the
-changed triples, and the results always equal a fresh validation of the target.
+changed triples, and the results always equal a fresh validation of the target. How pySHACL, RDF4J and
+GraphDB deal with changes: [compared with other tools](alternatives.md#validation-after-every-change).
 
 ```python
 import chronograph as cg

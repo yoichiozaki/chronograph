@@ -4,7 +4,8 @@
 implementation of WebGPU: Vulkan, DirectX 12 and Metal devices, and software Vulkan drivers such
 as Mesa's lavapipe. The kernels are WGSL compute shaders; every result has the definition, the
 output order and (except PageRank's floating-point rounding) the exact values of the CPU
-function it replaces.
+function it replaces. When to take cuGraph instead:
+[compared with other tools](alternatives.md#on-a-graphics-card).
 
 ```rust
 use chronograph_core::{Graph, PageRankOptions};

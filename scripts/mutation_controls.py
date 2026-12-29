@@ -89,6 +89,7 @@ CONN = "crates/chronograph-core/src/connectivity.rs"
 DSU = "crates/chronograph-core/src/dsu.rs"
 MERGE = "crates/chronograph-core/src/merge.rs"
 RESOLVE = "crates/chronograph-core/src/resolve.rs"
+DECIDED = "crates/chronograph-core/src/decided.rs"
 SPANS = "crates/chronograph-core/src/spans.rs"
 STRONG = "crates/chronograph-core/src/strong.rs"
 TRIANGLES = "crates/chronograph-core/src/triangles.rs"
@@ -2413,8 +2414,8 @@ MUTATIONS = [
     Mutation(
         "a merge whose nodes follow from their edges is made again as if they did not",
         "crates/chronograph-core/src/rewrite.rs",
-        "                        if made_with == Nodes::Implied {",
-        "                        if made_with != made_with {",
+        "                if made_with == Nodes::Implied {",
+        "                if made_with != made_with {",
         "a_merge_is_made_again_with_the_rule_that_made_it",
         target="implied_nodes",
     ),
@@ -2614,6 +2615,86 @@ MUTATIONS = [
         "            None if is_kept(false) => {\n",
         "the_side_that_wins_has_what_it_has_made",
         target="merge_rules",
+    ),
+    Mutation(
+        "an edge that comes without a conflict is lost with one of its attributes",
+        RESOLVE,
+        "                let (_, after) = change.filter(|(before, _)| before.is_none())?;\n",
+        "                let (_, after) = change.filter(|_| !disputed)?;\n",
+        "crossed_merges_give_the_same_in_both_directions",
+        target="merge_rules",
+    ),
+    Mutation(
+        "an edge that stays with its node loses what the merge base had of it",
+        RESOLVE,
+        "                let attrs = if along {\n",
+        "                let attrs = if along && false {\n",
+        "crossed_merges_give_the_same_in_both_directions",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a change set that loses a triple leaves its annotations",
+        "crates/chronograph-core/src/rdf/annotations.rs",
+        "        for (label, attrs) in from.loose().chain(to.loose()).chain(told) {\n",
+        "        for (label, attrs) in from.loose().chain(to.loose()).chain(told).take(0) {\n",
+        "a_change_set_wins_or_loses_a_triple_as_a_whole",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that is made again decides about its conflicts anew",
+        DECIDED,
+        "                true => &merge.decisions,\n",
+        "                true => return None,\n",
+        "a_merge_is_made_again_with_what_it_has_decided",
+        target="merge_rules",
+    ),
+    Mutation(
+        "what a merge has decided counts for a conflict with other values",
+        DECIDED,
+        "        let (_, made) = known.find(|(known, _)| is_same(known, conflict))?;\n",
+        "        let (_, made) = known.find(|(known, _)| is_same(known, known))?;\n",
+        "a_rebase_asks_about_a_conflict_that_has_changed",
+        target="merge_rules",
+    ),
+    Mutation(
+        "what a merge has decided does not count for the commits before it",
+        DECIDED,
+        "                false if self.looks_ahead => merge.before(self.snapshot, self.nodes),\n",
+        "                false if self.looks_ahead && merge.at == 0 => merge.before(self.snapshot, self.nodes),\n",
+        "a_merge_is_made_again_with_what_it_has_decided",
+        target="merge_rules",
+    ),
+    Mutation(
+        "decisions count for the commits before a merge although its content does not come out",
+        DECIDED,
+        "            if differing.is_empty() {\n",
+        "            if differing.is_empty() || self.later {\n",
+        "a_merge_is_made_again_with_what_it_has_decided",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that is made again forgets the values that neither side had",
+        DECIDED,
+        "            Some(_) if held == ours || held == theirs => Own::Made,\n",
+        "            Some(_) if held == ours || held == theirs => Own::Nothing,\n",
+        "a_settled_merge_does_not_bring_back_what_was_taken_back",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that is made again brings back what its other side has lost since",
+        DECIDED,
+        "            None if before == theirs && held == ours => Own::Made,\n",
+        "            None if held == ours => Own::Made,\n",
+        "a_merge_is_made_again_with_what_it_has_decided",
+        target="merge_rules",
+    ),
+    Mutation(
+        "the order of the parameters makes another query",
+        "crates/chronograph-core/src/sparql/standing/mod.rs",
+        "            && self.variables() == other.variables()\n",
+        "            && self.options == other.options\n",
+        "changes_compare_the_parameters_and_not_their_order",
+        target="standing_sparql",
     ),
     Mutation(
         "a change set brings back an edge whose weight it does not know",

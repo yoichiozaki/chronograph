@@ -12,7 +12,7 @@ lines, and the lines of a graph mean nothing by themselves:
 work on [RDF documents](rdf.md) and on the files that [`save`](python-api.md#persistence-and-interoperability)
 writes. Git uses them after a few lines of configuration. (Many writers, frequent changes, or questions about
 the past are what a [repository](semantics.md#repositories) of Chronograph is for. It merges graphs by itself,
-and needs no files.)
+and needs no files. [Six merges](alternatives.md#merges) show where Git and other tools go wrong without this.)
 
 ## Setup
 

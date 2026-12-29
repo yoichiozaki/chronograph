@@ -11,6 +11,8 @@ version by evaluating only the matches that involve changed elements. Its `resul
 the rows that appeared and disappeared between two versions. A result is the caller's: one whose
 rows hold lists or dicts (relationships, `labels(n)`, `collect(...)`, maps) is made anew every time
 `result` is read, so changing a value in it changes neither the standing query nor what others read.
+What graph databases and streaming engines offer for this:
+[compared with other tools](alternatives.md#answers-that-stay-up-to-date).
 
 ```python
 import chronograph as cg

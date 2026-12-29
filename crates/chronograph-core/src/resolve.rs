@@ -31,7 +31,7 @@ use crate::error::{Error, Result};
 use crate::graph::{Graph, GraphState, Snapshot};
 use crate::merge::{Conflict, Nodes};
 use crate::multi::decode_record;
-use crate::rdf::annotations::{self, Place, Reader};
+use crate::rdf::annotations::{ByTriple, Place, Reader, Then};
 use crate::symbols::{Handle, NamesView, SymbolTable};
 
 /// What a rule makes of one [`Conflict`] (see [`MergeOptions`]).
@@ -168,7 +168,7 @@ impl<'r> MergeOptions<'r> {
         !matches!(self.rule, Rule::Always(Resolution::Unresolved))
     }
 
-    fn ask(&mut self, conflict: &Conflict) -> Result<Resolution> {
+    pub(crate) fn ask(&mut self, conflict: &Conflict) -> Result<Resolution> {
         match &mut self.rule {
             Rule::Always(resolution) => Ok(resolution.clone()),
             Rule::Ask(resolver) => resolver(conflict),
@@ -176,19 +176,25 @@ impl<'r> MergeOptions<'r> {
     }
 }
 
-/// The version that a change set leads to, which is only read if a conflict asks for it.
-pub(crate) type Theirs<'t> = Option<&'t dyn Fn() -> Snapshot>;
+/// Where changes come from: what `theirs` has beside them.
+#[derive(Clone, Copy)]
+pub(crate) enum Theirs<'t> {
+    /// The version that they lead to, which is only read if a conflict asks for it.
+    Version(&'t dyn Fn() -> Snapshot),
+    /// Nobody knows more than the change set says, which is this one as it was given.
+    Changes(&'t GraphDiff),
+}
 
 /// Two nodes with an edge between them, in the order of their IDs if edges have no direction.
-type Pair = (Arc<str>, Arc<str>);
+pub(crate) type Pair = (Arc<str>, Arc<str>);
 
 /// A node, or an edge with its other end.
-type Element = (Arc<str>, Option<Arc<str>>);
+pub(crate) type Element = (Arc<str>, Option<Arc<str>>);
 
 type Change<T> = (T, T);
 
 /// A workspace or a version, read by node IDs.
-struct Content<'a> {
+pub(crate) struct Content<'a> {
     state: &'a GraphState,
     symbols: &'a SymbolTable,
     names: NamesView,
@@ -197,7 +203,7 @@ struct Content<'a> {
 }
 
 impl<'a> Content<'a> {
-    fn of_graph(g: &'a Graph) -> Self {
+    pub(crate) fn of_graph(g: &'a Graph) -> Self {
         Content {
             state: &g.state,
             symbols: &g.lineage.symbols,
@@ -207,7 +213,7 @@ impl<'a> Content<'a> {
         }
     }
 
-    fn of_snapshot(s: &'a Snapshot) -> Self {
+    pub(crate) fn of_snapshot(s: &'a Snapshot) -> Self {
         Content {
             state: s.state(),
             symbols: &s.inner.lineage.symbols,
@@ -217,22 +223,26 @@ impl<'a> Content<'a> {
         }
     }
 
-    fn find(&self, id: &str) -> Option<Handle> {
+    pub(crate) fn is_directed(&self) -> bool {
+        self.directed
+    }
+
+    pub(crate) fn find(&self, id: &str) -> Option<Handle> {
         let node = self.symbols.lookup(id);
         node.filter(|&h| self.state.contains(h))
     }
 
-    fn node_attrs(&self, id: &str) -> Option<&'a Arc<Attrs>> {
+    pub(crate) fn node_attrs(&self, id: &str) -> Option<&'a Arc<Attrs>> {
         self.state.node_attr_map(self.find(id)?)
     }
 
-    fn weight(&self, (u, v): &Pair) -> Option<u64> {
+    pub(crate) fn weight(&self, (u, v): &Pair) -> Option<u64> {
         let (u, v) = (self.find(u)?, self.find(v)?);
         self.state.edge_weight(u, v, &self.names)
     }
 
     /// The attributes of an edge, which are its parallel edges in a multigraph.
-    fn edge_attrs(&self, (u, v): &Pair) -> Option<&'a Arc<Attrs>> {
+    pub(crate) fn edge_attrs(&self, (u, v): &Pair) -> Option<&'a Arc<Attrs>> {
         let (u, v) = (self.find(u)?, self.find(v)?);
         let key = if self.directed || u <= v {
             (u, v)
@@ -258,7 +268,7 @@ impl<'a> Content<'a> {
     }
 }
 
-fn pair(u: &Arc<str>, v: &Arc<str>, directed: bool) -> Pair {
+pub(crate) fn pair(u: &Arc<str>, v: &Arc<str>, directed: bool) -> Pair {
     if directed || u <= v {
         (u.clone(), v.clone())
     } else {
@@ -605,7 +615,17 @@ impl Settling<'_> {
                     (None, Some((before, Some(after)))) if *before == Some(weight) => *after,
                     _ => weight,
                 };
-                (weight, self.changed(attrs_in(&self.now), &of))
+                let attrs = attrs_in(&self.now);
+                // A merge can start from an edge that is in none of its versions, so the change does not
+                // name it. If `theirs` has none, it went with the node, and stays with it as it is.
+                let along = (self.stays(u) || self.stays(v))
+                    && (self.theirs.as_ref()).is_some_and(|theirs| theirs.weight(ends).is_none());
+                let attrs = if along {
+                    attrs
+                } else {
+                    self.changed(attrs, &of)
+                };
+                (weight, attrs)
             }
             None if self.decisions.unlinked.contains(ends) => return None,
             None if is_kept(self.returns(u) || self.returns(v)) => {
@@ -616,7 +636,8 @@ impl Settling<'_> {
                 (decided.flatten().or(weight)?, attrs)
             }
             None => {
-                let (_, after) = change.filter(|_| !disputed)?;
+                // One that comes is in no conflict itself, even if its attributes are.
+                let (_, after) = change.filter(|(before, _)| before.is_none())?;
                 ((*after)?, self.changes.given(&of))
             }
         };
@@ -779,8 +800,8 @@ impl Graph {
     /// `changes`, whose conflicts with this workspace are `conflicts`, with every conflict settled:
     /// what is left to do has none. [`Error::MergeConflict`] with those that the rule leaves open.
     ///
-    /// Without `theirs`, what comes back here has what the change set says about it, and an edge whose
-    /// weight it does not tell stays a conflict.
+    /// Without a version of `theirs`, what comes back here has what the change set says about it, and an
+    /// edge whose weight it does not tell stays a conflict.
     pub(crate) fn settled(
         &self,
         changes: &GraphDiff,
@@ -815,7 +836,7 @@ impl Graph {
                     "a parallel edge is a map with its \"weight\" and its \"attrs\", not {record}"
                 )));
             }
-            let knows_theirs = theirs.is_some();
+            let knows_theirs = matches!(theirs, Theirs::Version(_));
             if !decisions.add(&conflict, resolution, &by_element, &now, knows_theirs)? {
                 open.push(conflict);
             } else if let (
@@ -839,7 +860,10 @@ impl Graph {
         let ends: Vec<Element> = edges.flatten().map(node).collect();
         decisions.there.extend(ends);
 
-        let version = theirs.map(|theirs| theirs());
+        let version = match theirs {
+            Theirs::Version(theirs) => Some(theirs()),
+            Theirs::Changes(_) => None,
+        };
         let settling = Settling {
             now,
             theirs: version.as_ref().map(Content::of_snapshot),
@@ -848,17 +872,21 @@ impl Graph {
             entities: options.nodes == Nodes::Explicit,
         };
         let mut out = settling.changes(changes);
-        if let Some(version) = &version
-            && settling.now.multi
-            && settling.now.directed
-            && !settling.entities
-        {
-            let (now, then) = (Reader::of_graph(self), Reader::of_snapshot(version));
+        let annotated = settling.now.multi && settling.now.directed && !settling.entities;
+        if annotated && !triples.is_empty() {
+            let now = Reader::of_graph(self);
+            let then = match (&version, theirs) {
+                (None, Theirs::Changes(given)) => Then::Changes(ByTriple::new(given)),
+                (version, _) => {
+                    let version = version.as_ref().expect("the version, or its changes");
+                    Then::Version(Reader::of_snapshot(version))
+                }
+            };
             let (mut places, mut edits) = (HashSet::<Place>::new(), Vec::new());
             for (place, wins) in &triples {
                 ticker.tick();
                 let place = [&*place[0], &*place[1], &*place[2]];
-                if let Some((of, changes)) = annotations::made_equal(place, &now, &then) {
+                if let Some((of, changes)) = then.made_equal(place, &now) {
                     places.extend(of);
                     edits.extend(changes.into_iter().filter(|_| *wins));
                 }

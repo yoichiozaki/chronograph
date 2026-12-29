@@ -75,6 +75,7 @@ mod codec;
 mod connectivity;
 mod cores;
 pub mod datalog;
+mod decided;
 mod diff;
 mod dominators;
 mod dsu;

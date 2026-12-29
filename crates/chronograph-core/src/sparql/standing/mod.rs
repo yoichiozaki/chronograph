@@ -187,6 +187,27 @@ struct Statement {
 }
 
 impl Statement {
+    /// Whether the other one has the same text, parameters and options. The order of the parameters counts
+    /// only where one can see it: in the columns of `SELECT *`.
+    fn asks_the_same(&self, other: &Self) -> bool {
+        fn beside_bindings(of: &Statement) -> impl PartialEq + '_ {
+            let QueryOptions {
+                base,
+                bindings: _,
+                now,
+                seed,
+                max_solutions,
+            } = &of.options;
+            (base, now, seed, max_solutions)
+        }
+        let bindings =
+            |of: &Statement| -> BTreeMap<ast::Var, Term> { of.bindings.iter().cloned().collect() };
+        self.text == other.text
+            && beside_bindings(self) == beside_bindings(other)
+            && bindings(self) == bindings(other)
+            && self.variables() == other.variables()
+    }
+
     fn variables(&self) -> Vec<String> {
         self.select
             .iter()
@@ -623,15 +644,16 @@ impl StandingQuery {
     }
 
     /// Changes to `other`, in either direction or between siblings. Text and options must
-    /// match. An update keeps its own feed; other comparisons read both results.
+    /// match, whatever the order of the bindings, unless it is that of the columns of `SELECT *`. An
+    /// update keeps its own feed; other comparisons read both results.
     pub fn changes(&self, other: &Self) -> Result<QueryChanges> {
         let (a, b) = (&self.version, &other.version);
         if !a.snapshot.same_lineage(&b.snapshot) {
             return Err(Error::UnrelatedLineage);
         }
-        if a.query.text != b.query.text || a.query.options != b.query.options {
+        if !a.query.asks_the_same(&b.query) {
             return Err(Error::IndexMismatch(
-                "the SPARQL texts or options differ".into(),
+                "the SPARQL texts, parameters or options differ".into(),
             ));
         }
         let feed;

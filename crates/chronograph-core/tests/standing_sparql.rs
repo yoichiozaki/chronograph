@@ -369,6 +369,47 @@ fn standing_sparql_fallbacks_and_errors_are_atomic() {
     assert!(StandingQuery::build(&Graph::directed().commit("simple"), "ASK {}", &options).is_err());
 }
 
+/// Parameters are a mapping: their order counts only where it is that of the columns.
+#[test]
+fn changes_compare_the_parameters_and_not_their_order() {
+    let base = graph("<urn:a> <urn:p> 1, 2 . <urn:b> <urn:p> 2 .");
+    let more = replace(&base, "<urn:a> <urn:p> 1, 2 . <urn:b> <urn:p> 1, 2 .");
+    let [x, y, two] = [("x", "urn:a"), ("p", "urn:p"), ("x", "urn:b")]
+        .map(|(name, iri)| (name.to_string(), Term::iri(iri).unwrap()));
+    let build = |s: &Snapshot, text: &str, bindings: &[&(String, Term)]| {
+        let options = QueryOptions {
+            bindings: bindings.iter().map(|&b| b.clone()).collect(),
+            ..QueryOptions::default()
+        };
+        StandingQuery::build_with(s, text, &options, UpdatePolicy::Dynamic).unwrap()
+    };
+    for text in ["SELECT ?o { ?x ?p ?o }", "ASK { ?x ?p 1 }"] {
+        let a = build(&base, text, &[&x, &y]);
+        let changes = a.changes(&build(&more, text, &[&y, &x])).unwrap();
+        assert!(changes.added.is_empty() && changes.removed.is_empty());
+        for other in [vec![&y, &two], vec![&x], vec![]] {
+            let e = a.changes(&build(&more, text, &other)).unwrap_err();
+            assert!(matches!(e, Error::IndexMismatch(_)), "{e:?}");
+        }
+    }
+    let of_b = |s, order: [_; 2]| build(s, "SELECT ?o { ?x ?p ?o }", &order);
+    let changes = of_b(&base, [&two, &y])
+        .changes(&of_b(&more, [&y, &two]))
+        .unwrap();
+    assert_eq!((changes.added.len(), changes.removed.len()), (1, 0));
+
+    // Parameters that the pattern does not mention are columns in their order.
+    let all = |order: [_; 2]| build(&base, "SELECT * { ?s ?q ?o }", &order);
+    let (a, b) = (all([&x, &y]), all([&y, &x]));
+    assert!(a.changes(&all([&x, &y])).is_ok());
+    assert_ne!(fresh_columns(&a), fresh_columns(&b));
+    assert!(matches!(a.changes(&b), Err(Error::IndexMismatch(_))));
+}
+
+fn fresh_columns(q: &StandingQuery) -> Vec<String> {
+    q.result().solutions().unwrap().variables().to_vec()
+}
+
 #[test]
 fn standing_sparql_large_changes_record_an_abandoned_update() {
     let base = graph("");

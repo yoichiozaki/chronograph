@@ -188,18 +188,7 @@ impl Statement {
         record: Option<[&Option<Value>; 2]>,
         reifiers: impl Iterator<Item = Vec<Change<'c>>>,
     ) -> Option<Step> {
-        let mut notes = [Notes::new(), Notes::new()];
-        if let Some(records) = record {
-            for (notes, record) in notes.iter_mut().zip(records) {
-                notes.extend(self.folded(record.as_ref())?);
-            }
-        }
-        for rows in reifiers {
-            for (side, notes) in notes.iter_mut().enumerate() {
-                notes.extend(self.whole(&rows, side));
-            }
-        }
-        let [before, after] = &notes;
+        let [before, after] = &self.told(record, reifiers)?;
         let only = |of: &Notes, other: &Notes| -> Notes {
             let only = of.iter().filter(|(label, _)| !other.contains_key(*label));
             only.map(|(label, attrs)| (label.clone(), attrs.clone()))
@@ -211,6 +200,27 @@ impl Statement {
             gone: only(before, after),
             come: only(after, before),
         })
+    }
+
+    /// The annotations that a change set tells of, before and after it: for the arguments see
+    /// [`Statement::step`].
+    fn told<'c>(
+        &self,
+        record: Option<[&Option<Value>; 2]>,
+        reifiers: impl Iterator<Item = Vec<Change<'c>>>,
+    ) -> Option<[Notes; 2]> {
+        let mut notes = [Notes::new(), Notes::new()];
+        if let Some(records) = record {
+            for (notes, record) in notes.iter_mut().zip(records) {
+                notes.extend(self.folded(record.as_ref())?);
+            }
+        }
+        for rows in reifiers {
+            for (side, notes) in notes.iter_mut().enumerate() {
+                notes.extend(self.whole(&rows, side));
+            }
+        }
+        Some(notes)
     }
 
     /// What there is to do where the record of the parallel edge is in conflict: annotations in triples
@@ -745,7 +755,7 @@ pub(crate) fn settle<'c>(
 /// What makes `now` say about the triple of a parallel edge what `then` says: every parallel edge in which
 /// one of the two keeps the triple and its annotations, and what changes of them. `None` if there is
 /// nothing beside the parallel edge itself.
-pub(crate) fn made_equal(
+fn made_equal(
     edge: [&str; 3],
     now: &Reader<'_>,
     then: &Reader<'_>,
@@ -760,6 +770,99 @@ pub(crate) fn made_equal(
     let mut edits = Vec::new();
     statement.edits(&from, &to, &mut edits);
     Some((places, edits))
+}
+
+/// What is known of the side that changes come from.
+pub(crate) enum Then<'a> {
+    Version(Reader<'a>),
+    Changes(ByTriple<'a>),
+}
+
+impl Then<'_> {
+    /// [`made_equal`], as far as it is known.
+    pub(crate) fn made_equal(
+        &self,
+        edge: [&str; 3],
+        now: &Reader<'_>,
+    ) -> Option<(Vec<Place>, Vec<EdgeAttrDiff>)> {
+        match self {
+            Then::Version(then) => made_equal(edge, now, then),
+            Then::Changes(told) => told.made_equal(edge, now),
+        }
+    }
+}
+
+/// What a change set says about triples as a whole.
+pub(crate) struct ByTriple<'c> {
+    records: HashMap<[&'c str; 3], [&'c Option<Value>; 2]>,
+    /// The changes of the edges of each blank node.
+    rows: HashMap<&'c str, Vec<Change<'c>>>,
+    /// The blank nodes that begin or cease to reify a triple term, by its node ID and the key of the edge.
+    reifiers: HashMap<[&'c str; 2], BTreeSet<&'c str>>,
+}
+
+impl<'c> ByTriple<'c> {
+    pub(crate) fn new(changes: &'c GraphDiff) -> Self {
+        let ticker = Ticker::new();
+        let mut out = ByTriple {
+            records: HashMap::new(),
+            rows: HashMap::new(),
+            reifiers: HashMap::new(),
+        };
+        for (u, v, key, before, after) in &changes.edge_attr_changes {
+            ticker.tick();
+            if u.starts_with("_:") {
+                let rows = out.rows.entry(u).or_default();
+                rows.push(([u, v, key], [before, after]));
+            }
+            if is_reification(u, v, key) {
+                out.reifiers.entry([v, key]).or_default().insert(u);
+            }
+            out.records.insert([u, v, key], [before, after]);
+        }
+        out
+    }
+
+    /// [`made_equal`], for what the change set tells of the triple: whether it is asserted then, and
+    /// the annotations that come, go or move.
+    fn made_equal(
+        &self,
+        edge: [&str; 3],
+        now: &Reader<'_>,
+    ) -> Option<(Vec<Place>, Vec<EdgeAttrDiff>)> {
+        // The key of the edges from reifiers depends on the graph only.
+        let graph = split_key(edge[2]).1;
+        let reifies = edge_key(RDF_REIFIES, graph);
+        let known =
+            |term: &str| now.find(term).is_some() || self.reifiers.contains_key(&[term, &*reifies]);
+        let statement = Statement::of(edge, known)?;
+        let from = now.held(&statement)?;
+        let (u, v, key) = &statement.place;
+        let record = self.records.get(&[&**u, &**v, &**key]).copied();
+        let reifiers = self.reifiers.get(&[&*statement.term, &*statement.reifies]);
+        let rows = reifiers.into_iter().flatten().map(|r| self.rows[r].clone());
+        let [before, after] = statement.told(record, rows)?;
+
+        let mut said = from.said();
+        if let Some([_, record]) = record {
+            said.asserted = record.is_some();
+        }
+        exchange(&mut said.notes, &before, &after);
+        let to = said.loaded();
+        let is_new = |label: &Arc<str>| !from.is_loose(label);
+        let mut new = to.loose().filter(|(label, _)| is_new(label));
+        if new.any(|(label, _)| now.find(&format!("_:{label}")).is_some()) {
+            return None; // that is more than an annotation here
+        }
+        let mut places = vec![statement.place.clone()];
+        let told = before.iter().chain(&after);
+        for (label, attrs) in from.loose().chain(to.loose()).chain(told) {
+            places.extend(statement.edges(label, attrs));
+        }
+        let mut edits = Vec::new();
+        statement.edits(&from, &to, &mut edits);
+        Some((places, edits))
+    }
 }
 
 impl<'c> Concerned<'c> {
