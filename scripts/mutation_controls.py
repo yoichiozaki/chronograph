@@ -120,6 +120,7 @@ ORDERED_POWER = "crates/chronograph-core/src/algorithms/ordered/power.rs"
 ORDERED_BETWEENNESS = "crates/chronograph-core/src/algorithms/ordered/betweenness.rs"
 REPO = "crates/chronograph-core/src/repo.rs"
 FILES = "crates/chronograph-core/src/repo/files.rs"
+OBJECTS = "crates/chronograph-core/src/repo/objects.rs"
 GC = "crates/chronograph-core/src/repo/gc.rs"
 REMOTE = "crates/chronograph-core/src/remote.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
@@ -779,7 +780,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a repository stores a received object whose parent it lacks (history gap)",
-        REPO,
+        OBJECTS,
         "        let ready = || links.iter().try_for_each(|link| self.require(link));\n",
         "        let ready = || links.iter().try_for_each(|_| Ok(()));\n",
         "malformed_and_hostile_requests_are_rejected",
@@ -958,7 +959,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a repository stores a merge without the version it merged",
-        REPO,
+        OBJECTS,
         "        let ready = || links.iter().try_for_each(|link| self.require(link));\n",
         "        let ready = || links.parent.map_or(Ok(()), |link| self.require(link));\n",
         "repo::object::tests::malformed_merges_are_rejected",
@@ -974,7 +975,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref cannot move to a merge that has its commit on the merged side",
-        REPO,
+        OBJECTS,
         "        let mut next: VecDeque<CommitId> = links.iter().collect();",
         "        let mut next: VecDeque<CommitId> = links.parent.into_iter().collect();",
         "a_ref_can_move_to_a_merge_of_its_commit",
@@ -1038,7 +1039,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a handle remembers a merge although it loads another version of what was merged",
-        REPO,
+        OBJECTS,
         "is_none_or(|link| as_itself(link) || within(link))",
         "is_none_or(|link| as_itself(link) || within(link) || true)",
         "versions_with_equal_commits_load_as_one",
@@ -1046,10 +1047,10 @@ MUTATIONS = [
     ),
     Mutation(
         "a load begins again whenever its handle forgets versions (it need not end)",
-        REPO,
+        OBJECTS,
         "        let mut objects = HashMap::new();\n        loop {\n",
         "        loop {\n            let mut objects = HashMap::new();\n",
-        "repo::tests::a_load_ends_whatever_its_handle_remembers_meanwhile",
+        "repo::objects::tests::a_load_ends_whatever_its_handle_remembers_meanwhile",
         target="lib",
     ),
     Mutation(
