@@ -499,6 +499,11 @@ class Ownership(unittest.TestCase):
             """@prefix sh: <http://www.w3.org/ns/shacl#> .
             <http://ex/S> sh:targetNode <http://ex/tom> ; sh:property [ sh:path <http://ex/name> ; sh:minCount 1 ] ."""
         )
+        # One with an optimum, and one without a bound.
+        self.programs = [
+            algorithms.LinearProgram([1, 2], [([1, 1], ">=", 3)]),
+            algorithms.LinearProgram([-1, 0], [([1, -1], "<=", 1)]),
+        ]
 
     def failure(self, call: Callable[[], object]) -> cg.ChronographError:
         with self.assertRaises(cg.ChronographError) as caught:
@@ -526,8 +531,7 @@ class Ownership(unittest.TestCase):
             sparql.standing_query(self.zoo, "SELECT * { ?s ?p ?o }", {"unused": 1}),
             cg.datalog(self.old, rules).changes(cg.datalog(s, rules)),
             *(ontology.reasoner(self.zoo), self.shapes, shacl.validator(self.zoo, self.shapes)),
-            algorithms.linear_program([1, 2], [([1, 1], ">=", 3)]),
-            algorithms.linear_program([-1, 0], [([1, -1], "<=", 1)]),
+            *(program.solve() for program in self.programs),
             algorithms.multicommodity_flow(s, [("a", "c")]),
             self.failure(self.merge),
             self.failure(lambda: cg.topological_sort(s)),
@@ -576,6 +580,10 @@ class Ownership(unittest.TestCase):
                 its["versions"] = [obj.snapshot]
             elif isinstance(obj, cg.Diff):
                 its["other"] = obj.inverse()
+            elif isinstance(obj, algorithms.LinearProgramResult):
+                its["program"] = self.programs[obj.status != "optimal"]
+            elif isinstance(obj, algorithms.MulticommodityFlowResult):
+                its |= {"snapshot": self.new, "commodities": [("a", "c")]}
             required = [p for p in inspect.signature(value).parameters.values() if p.default is p.empty]
             named = {p.name: its.get(p.name, arguments.get(p.name)) for p in required}
             keywords = {p.name: named.pop(p.name) for p in required if p.kind is p.KEYWORD_ONLY}
