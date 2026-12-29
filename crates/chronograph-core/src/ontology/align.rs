@@ -977,14 +977,58 @@ fn confidence(c: &Candidate, structural: bool) -> (f64, &'static str) {
     (exact.max(combined), matcher)
 }
 
-fn select(
+fn score_classes(
     a: &Entities,
     b: &Entities,
-    scored: Vec<((usize, usize), f64, &'static str)>,
-    threshold: f64,
+    cands: &mut BTreeMap<(usize, usize), Candidate>,
+    anchors: &BTreeSet<(usize, usize)>,
+    weights: &HashMap<String, f64>,
+) {
+    for &(x, y) in anchors {
+        for i in a.neighbours(x) {
+            for j in b.neighbours(y) {
+                cancel::poll();
+                cands.entry((i, j)).or_insert_with(|| Candidate {
+                    lexical: compare(&a.names[i], &b.names[j], weights),
+                    ..Candidate::default()
+                });
+            }
+        }
+    }
+    flood(a, b, cands);
+    for (&(i, j), c) in cands {
+        cancel::poll();
+        c.agreement = agreement(a, b, anchors, i, j);
+    }
+}
+
+fn score_properties(
+    a: &Entities,
+    b: &Entities,
+    cands: &mut BTreeMap<(usize, usize), Candidate>,
+    classes: &BTreeSet<(usize, usize)>,
+) {
+    for (&(i, j), c) in cands {
+        cancel::poll();
+        c.agreement = agreement(a, b, classes, i, j);
+        c.flooding = c.agreement;
+    }
+}
+
+fn combine_and_select(
+    a: &Entities,
+    b: &Entities,
+    cands: &BTreeMap<(usize, usize), Candidate>,
+    options: &AlignOptions,
     kind: EntityKind,
 ) -> Vec<Correspondence> {
-    let mut sorted = scored;
+    let mut sorted: Vec<_> = cands
+        .iter()
+        .map(|(&p, c)| {
+            let (conf, matcher) = confidence(c, options.structural);
+            (p, conf, matcher)
+        })
+        .collect();
     cancel::stable_sort_by(&mut sorted, |x, y| {
         y.1.total_cmp(&x.1)
             .then_with(|| a.iris[x.0.0].cmp(&a.iris[y.0.0]))
@@ -993,7 +1037,7 @@ fn select(
     let (mut used_a, mut used_b) = (BTreeSet::new(), BTreeSet::new());
     let mut out = Vec::new();
     for ((i, j), conf, matcher) in sorted {
-        if conf < threshold || used_a.contains(&i) || used_b.contains(&j) {
+        if conf < options.threshold || used_a.contains(&i) || used_b.contains(&j) {
             continue;
         }
         used_a.insert(i);
@@ -1034,45 +1078,15 @@ fn match_side(
     let mut anchor_set = anchors(&cands, 0.8);
     if options.structural {
         match kind {
-            EntityKind::Class => {
-                // Candidates around the anchors: the neighbours of anchored classes.
-                for &(x, y) in &anchor_set {
-                    for i in a.neighbours(x) {
-                        for j in b.neighbours(y) {
-                            cancel::poll();
-                            cands.entry((i, j)).or_insert_with(|| Candidate {
-                                lexical: compare(&a.names[i], &b.names[j], &weights),
-                                ..Candidate::default()
-                            });
-                        }
-                    }
-                }
-                flood(a, b, &mut cands);
-                for (&(i, j), c) in cands.iter_mut() {
-                    cancel::poll();
-                    c.agreement = agreement(a, b, &anchor_set, i, j);
-                }
-            }
+            EntityKind::Class => score_classes(a, b, &mut cands, &anchor_set, &weights),
             EntityKind::Property => {
                 if let Some(classes) = class_anchors {
-                    for (&(i, j), c) in cands.iter_mut() {
-                        cancel::poll();
-                        let agree = agreement(a, b, classes, i, j);
-                        c.agreement = agree;
-                        c.flooding = agree;
-                    }
+                    score_properties(a, b, &mut cands, classes);
                 }
             }
         }
     }
-    let scored = cands
-        .iter()
-        .map(|(&p, c)| {
-            let (conf, matcher) = confidence(c, options.structural);
-            (p, conf, matcher)
-        })
-        .collect();
-    let found = select(a, b, scored, options.threshold, kind);
+    let found = combine_and_select(a, b, &cands, options, kind);
     if kind == EntityKind::Class {
         anchor_set = found
             .iter()
