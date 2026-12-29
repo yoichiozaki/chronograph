@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use super::lists::contains;
 use super::syntax::{BinOp, MAX_DEPTH};
+use crate::algorithms::portable::times_pow2;
 use crate::attrs::{Attrs, Value};
-use crate::bigint::BigInt;
+use crate::bigint::{BigInt, ratio_to_f64};
 use crate::cancel::poll_by;
 use crate::error::{Error, Result};
 use crate::rational::Rational;
@@ -354,6 +355,55 @@ pub(crate) fn mean(values: &[V]) -> Option<f64> {
         (total.shl(least as u64), count)
     };
     Rational::new(total, count).ok().map(|mean| mean.to_f64())
+}
+
+/// The standard deviation of numbers around their mean, the sum of the squares divided by one
+/// less than their number for `freedom` 1 (a sample) and by their number for 0. Computed exactly
+/// and rounded at the end, so that it does not depend on the order. 0 for fewer than two values,
+/// NaN if one is not finite.
+pub(crate) fn deviation(values: &[V], freedom: usize) -> f64 {
+    // The sums of m and of both halves of m^2 for the values m * 2^e, by e, as in `mean`.
+    let mut sums: BTreeMap<i64, (i128, u128, u128)> = BTreeMap::new();
+    for v in values {
+        let (m, e) = match v {
+            V::Int(i) => (*i, 0),
+            V::Float(x) if x.is_finite() => scaled(*x),
+            V::Float(_) => return f64::NAN,
+            _ => unreachable!("numbers only"),
+        };
+        let square = u128::from(m.unsigned_abs()).pow(2);
+        let (sum, high, low) = sums.entry(e).or_default();
+        *sum += i128::from(m);
+        *high += square >> 64;
+        *low += square & u128::from(u64::MAX);
+    }
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let least = sums.keys().next().copied().unwrap_or(0);
+    let (mut sum, mut squares) = (BigInt::zero(), BigInt::zero());
+    for (e, (m, high, low)) in &sums {
+        let e = (e - least) as u64;
+        sum = &sum + &BigInt::from(*m).shl(e);
+        let square = &BigInt::from(*high).shl(64) + &BigInt::from(*low);
+        squares = &squares + &square.shl(2 * e);
+    }
+    // n * sum(x^2) - sum(x)^2 over n * (n - freedom), times 2^(2 * least).
+    let count = BigInt::from(values.len());
+    let above = &(&count * &squares) - &(&sum * &sum);
+    let below = &count * &BigInt::from(values.len() - freedom);
+    if above.is_zero() {
+        return 0.0;
+    }
+    // An even power of two keeps the quotient close to 1, whatever the values are.
+    let half = (above.bits() as i64 - below.bits() as i64).div_euclid(2);
+    let shift = 2 * half.unsigned_abs();
+    let quotient = if half < 0 {
+        ratio_to_f64(&above.shl(shift), &below)
+    } else {
+        ratio_to_f64(&above, &below.shl(shift))
+    };
+    times_pow2(quotient.sqrt(), half + least)
 }
 
 /// A finite float as `m * 2^e`, with an odd `m` or 0.

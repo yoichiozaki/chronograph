@@ -2863,3 +2863,235 @@ fn nesting_costs_no_more_than_its_length() {
         );
     });
 }
+
+/// Every function that takes texts, numbers or a percentile, against the values that the standard
+/// library or the definition gives.
+#[test]
+fn functions_of_texts_and_numbers() {
+    let snap = Graph::directed().commit("empty");
+    let value = |x: &str| run(&snap, &format!("RETURN {x} AS x")).rows[0][0].clone();
+    let list = |items: &[&str]| Value::from(items.iter().map(|x| s(x)).collect::<Vec<_>>());
+    for (text, expected) in [
+        // Positions count characters: these are of 1, 2, 3 and 4 bytes.
+        ("substring('aéあ😀z', 1)", s("éあ😀z")),
+        ("substring('aéあ😀z', 1, 2)", s("éあ")),
+        ("substring('aéあ😀z', 3, 9223372036854775807)", s("😀z")),
+        ("substring('abc', 3)", s("")),
+        ("substring('abc', 9, 1)", s("")),
+        ("left('aéあ😀z', 3)", s("aéあ")),
+        ("left('abc', 9)", s("abc")),
+        ("right('aéあ😀z', 2)", s("😀z")),
+        ("right('abc', 0) + right('abc', 9)", s("abc")),
+        ("replace('banana', 'an', 'AN')", s("bANANa")),
+        ("replace('aaa', 'aa', 'b')", s("ba")),
+        ("replace('ab', '', '-')", s("-a-b-")),
+        ("split('one1two', '1')", list(&["one", "two"])),
+        ("split(',a,,b,', ',')", list(&["", "a", "", "b", ""])),
+        ("split('aé', '')", list(&["a", "é"])),
+        ("split('', ',') + split('', '')", list(&["", ""])),
+        ("ltrim(' \t a ') + '|' + rtrim(' a\n ')", s("a | a")),
+        ("reverse('aé😀')", s("😀éa")),
+        ("toBoolean(' TRUE ')", Value::Bool(true)),
+        ("toBoolean('False')", Value::Bool(false)),
+        ("toBoolean('yes')", Value::Null),
+        ("toBoolean(0)", Value::Bool(false)),
+        ("toBoolean(-7)", Value::Bool(true)),
+        ("log10(1000)", Value::Float(3.0)),
+        ("pi()", Value::Float(std::f64::consts::PI)),
+        ("e()", Value::Float(std::f64::consts::E)),
+        ("degrees(pi())", Value::Float(180.0)),
+        ("radians(180)", Value::Float(std::f64::consts::PI)),
+        ("cos(0)", Value::Float(1.0)),
+        ("cot(0.0)", Value::Float(f64::INFINITY)),
+        ("atan2(-1, -1) * 4 / 3", Value::Float(-std::f64::consts::PI)),
+    ] {
+        assert_eq!(value(text), expected, "{text}");
+    }
+    let close = |x: Value, y: f64| {
+        let x = x.as_f64().unwrap();
+        assert!((x - y).abs() <= 1e-15 * y.abs().max(1.0), "{x} {y}");
+    };
+    for x in [-0.9_f64, -0.3, 0.0, 0.2, 0.7] {
+        for (name, y) in [
+            ("sin", x.sin()),
+            ("cos", x.cos()),
+            ("tan", x.tan()),
+            ("asin", x.asin()),
+            ("acos", x.acos()),
+            ("atan", x.atan()),
+            ("haversin", (1.0 - x.cos()) / 2.0),
+        ] {
+            close(value(&format!("{name}({x:?})")), y);
+        }
+    }
+    for call in [
+        "substring(null, -1)",
+        "substring('a', null)",
+        "substring('a', 0, null)",
+        "left('a', null)",
+        "right(null, 1)",
+        "replace('a', 'a', null)",
+        "split('a', null)",
+        "ltrim(null)",
+        "toBoolean(null)",
+        "atan2(1, null)",
+        "sin(null)",
+        "log10(null)",
+    ] {
+        assert_eq!(value(call), Value::Null, "{call}");
+    }
+    for (call, message) in [
+        (
+            "substring('a', -1)",
+            "substring() needs a number from 0, got -1",
+        ),
+        (
+            "substring('a', 0, -1)",
+            "substring() needs a number from 0, got -1",
+        ),
+        ("left('a', -1)", "left() needs a number from 0, got -1"),
+        ("right('a', 1.0)", "right() needs an integer, got a float"),
+        ("left(1, 1)", "left() needs a string, got a integer"),
+        (
+            "replace('a', 'a', 1)",
+            "replace() needs a string, got a integer",
+        ),
+        ("split(['a'], 'a')", "split() needs a string, got a list"),
+        ("sin('0')", "sin() needs a number, got a string"),
+        ("atan2(1, true)", "atan2() needs a number, got a boolean"),
+        ("toBoolean(1.0)", "toBoolean() cannot convert a float"),
+        (
+            "substring('a')",
+            "substring() takes 2 or 3 arguments, got 1",
+        ),
+        ("replace('a', 'b')", "replace() takes 3 arguments, got 2"),
+        ("left('a')", "left() takes 2 arguments, got 1"),
+        ("pi(1)", "pi() takes no argument, got 1"),
+        (
+            "percentileDisc(1)",
+            "percentiledisc() takes 2 arguments, got 1",
+        ),
+        ("stDev(1, 2)", "stdev() takes 1 argument, got 2"),
+        (
+            "percentileCont(1, 1.5)",
+            "percentilecont() needs a percentile between 0 and 1, got 1.5",
+        ),
+        (
+            "percentileDisc(1, 'a')",
+            "percentiledisc() needs a percentile between 0 and 1, got a string",
+        ),
+        (
+            "percentileDisc('a', 1)",
+            "percentiledisc() needs numbers, got a string",
+        ),
+        ("stDevP('a')", "stdevp() needs numbers, got a string"),
+    ] {
+        let e = query(&snap, &format!("RETURN {call} AS x"), &BTreeMap::new()).unwrap_err();
+        assert!(e.to_string().contains(message), "{call}: {e}");
+    }
+}
+
+/// Deviations and percentiles against their definitions, with fractions; the order of the rows
+/// does not matter.
+#[test]
+fn deviations_and_percentiles_follow_their_definitions() {
+    let snap = Graph::directed().commit("empty");
+    let mut rng = Rng::new(839);
+    for round in 0..200 {
+        let mut values: Vec<Value> = (0..rng.below(9))
+            .map(|_| match rng.below(3) {
+                0 => Value::Int(rng.below(20) as i64 - 10),
+                1 => Value::Int(i64::MAX - rng.below(5) as i64),
+                _ => Value::Float((rng.below(2001) as f64 - 1000.0) / 7.0),
+            })
+            .collect();
+        let place = f64::from(rng.below(21) as u32) / 20.0;
+        let text = "UNWIND $xs + [null] AS x RETURN stDev(x), stDevP(x), \
+                    percentileDisc(x, $p), percentileCont(x, $p)";
+        let ask = |xs: &[Value]| {
+            let params = [("xs", Value::from(xs.to_vec())), ("p", Value::Float(place))];
+            with(&snap, text, &params).rows[0].clone()
+        };
+        let got = ask(&values);
+        let exact = |v: &Value| match v {
+            Value::Int(i) => Rational::from_integer(BigInt::from(i128::from(*i))),
+            v => Rational::from_f64(v.as_f64().unwrap()).unwrap(),
+        };
+        values.sort_by_key(|v| exact(v));
+        assert_eq!(
+            format!("{got:?}"),
+            format!("{:?}", ask(&values)),
+            "round {round}"
+        );
+        let n = values.len();
+        if n == 0 {
+            assert_eq!(got, [0.0.into(), 0.0.into(), Value::Null, Value::Null]);
+            continue;
+        }
+        let whole = |n: usize| Rational::from_integer(BigInt::from(n));
+        let xs: Vec<_> = values.iter().map(exact).collect();
+        let sum = xs.iter().fold(Rational::zero(), |a, x| &a + x);
+        let mean = &sum / &whole(n);
+        let squares = xs.iter().fold(Rational::zero(), |a, x| {
+            let d = x - &mean;
+            &a + &(&d * &d)
+        });
+        for (got, freedom) in [(&got[0], 1), (&got[1], 0)] {
+            let want = match n {
+                1 => 0.0,
+                _ => (&squares / &whole(n - freedom)).to_f64().sqrt(),
+            };
+            let got = got.as_f64().unwrap();
+            assert!(
+                (got - want).abs() <= 4e-16 * want,
+                "{values:?}: {got} {want}"
+            );
+        }
+        // The smallest value that at least this part of all values does not exceed.
+        let disc = (0..n).find(|i| (i + 1) as f64 >= place * n as f64).unwrap();
+        assert_eq!(got[2].as_f64(), values[disc].as_f64());
+        let at = place * (n - 1) as f64;
+        let (low, high) = (at.floor() as usize, at.ceil() as usize);
+        let (a, b) = (
+            values[low].as_f64().unwrap(),
+            values[high].as_f64().unwrap(),
+        );
+        let (got, want) = (got[3].as_f64().unwrap(), a + (b - a) * (at - at.floor()));
+        assert!(
+            (got - want).abs() <= 1e-15 * a.abs().max(b.abs()),
+            "{values:?}: {got} {want}"
+        );
+    }
+    let one = |text: &str| run(&snap, text).rows[0][0].clone();
+    // Neither squares nor sums leave the range of floats on the way.
+    let far = one("UNWIND [1e200, 3e200] AS x RETURN stDevP(x)")
+        .as_f64()
+        .unwrap();
+    assert!((far / 1e200 - 1.0).abs() < 1e-15);
+    let near = one("UNWIND [1e-200, 3e-200] AS x RETURN stDevP(x)")
+        .as_f64()
+        .unwrap();
+    assert!((near / 1e-200 - 1.0).abs() < 1e-15);
+    assert_eq!(
+        one("UNWIND [1, 1, 3] AS x RETURN stDevP(DISTINCT x)"),
+        Value::Float(1.0)
+    );
+    assert_eq!(
+        one("UNWIND [1, 2] AS x RETURN percentileDisc(x, null)"),
+        Value::Null
+    );
+    assert_eq!(
+        one("UNWIND [] AS x RETURN percentileDisc(x, 7)"),
+        Value::Null
+    );
+    let e = query(
+        &snap,
+        "UNWIND [0.1, 0.2] AS x RETURN percentileCont(x, x)",
+        &BTreeMap::new(),
+    );
+    assert!(
+        e.unwrap_err()
+            .to_string()
+            .contains("the same percentile for every row")
+    );
+}
