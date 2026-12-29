@@ -70,6 +70,9 @@ in a plain object or a `Map`. Results are the same as for `call`.
 | `datalog(snapshot, program, options)` | `{relations}` with the facts of each relation |
 | `linearProgram(objective, constraints, options)` | Status and exact solution of the program (default: no constraints) |
 
+`exchange(text)` takes a whole request as JSON text and returns the response as JSON text, an error too, for a worker
+that passes both on between its engine and the page. The pages of this site do so.
+
 `memoryBytes` is the size of the module's memory.
 In Node.js:
 `load(await readFile("chronograph_wasm.wasm"))`.

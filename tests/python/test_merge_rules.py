@@ -382,7 +382,7 @@ class Writers(unittest.TestCase):
         self.assertEqual(self.repo.get_ref("main"), transaction.snapshot.commit_id)
         self.assertIn("committed", repr(transaction))
 
-    @unittest.skipIf(np is None, "needs NumPy")
+    @unittest.skipIf(np is None, "numpy is not installed")
     def test_a_check_can_answer_with_a_bool_of_numpy(self) -> None:
         with self.repo.transaction("main", check=lambda _: np.bool_(True)) as g:
             g.add_node("b")

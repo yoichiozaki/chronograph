@@ -415,6 +415,71 @@ fn conflicts_are_settled_by_a_side_or_one_by_one() {
     assert_eq!(s.live_handles(), live);
 }
 
+/// Every kind of conflict can be sent back as it came, with a decision: one for each is the same as one for all.
+#[test]
+fn a_conflict_of_every_kind_can_be_copied_into_a_decision() {
+    let mut s = Session::new();
+    let edits = |edits: &[&str]| format!("[{}]", edits.join(","));
+    let nodes =
+        ["a", "b", "c", "d", "e", "f"].map(|id| format!(r#"{{"op":"add_node","id":"{id}"}}"#));
+    let edge = r#"{"op":"add_edge","u":"a","v":"b","weight":1}"#;
+    let made = format!(r#"{{"op":"create","edits":[{},{edge}]}}"#, nodes.join(","));
+    let base = handle(&ok(&mut s, &made));
+    let mut commit = |list: String| {
+        let op = format!(r#"{{"op":"commit","parent":{base},"edits":{list}}}"#);
+        handle(&ok(&mut s, &op))
+    };
+    let ours = commit(edits(&[
+        r#"{"op":"set_weight","u":"a","v":"b","weight":2}"#,
+        r#"{"op":"set_node_attr","id":"a","key":"k","value":2}"#,
+        r#"{"op":"remove_node","id":"c"}"#,
+        r#"{"op":"remove_node","id":"d"}"#,
+        r#"{"op":"add_edge","u":"a","v":"e","weight":1}"#,
+        r#"{"op":"set_node_attr","id":"f","key":"k","value":2}"#,
+    ]));
+    let theirs = commit(edits(&[
+        r#"{"op":"set_weight","u":"a","v":"b","weight":3}"#,
+        r#"{"op":"set_node_attr","id":"a","key":"k","value":3}"#,
+        r#"{"op":"add_edge","u":"a","v":"c","weight":1}"#,
+        r#"{"op":"set_node_attr","id":"d","key":"k","value":3}"#,
+        r#"{"op":"remove_node","id":"e"}"#,
+        r#"{"op":"remove_node","id":"f"}"#,
+    ]));
+    let merge = format!(r#"{{"op":"merge","ours":{ours},"theirs":{theirs}"#);
+    let e = err(&mut s, &format!("{merge}}}"));
+    let Json::Arr(conflicts) = e.at("conflicts") else {
+        panic!()
+    };
+    let mut kinds: Vec<&str> = conflicts.iter().map(|c| text(c.at("kind"))).collect();
+    kinds.sort_unstable();
+    let all = [
+        "attribute",
+        "attributes_in_use",
+        "edge",
+        "missing_attribute_target",
+        "missing_endpoint",
+        "node_in_use",
+    ];
+    assert_eq!(kinds, all);
+    for side in ["ours", "theirs"] {
+        let decisions: Vec<String> = conflicts
+            .iter()
+            .map(|c| {
+                format!(
+                    r#"{},"take":"{side}"}}"#,
+                    c.to_text().strip_suffix('}').unwrap()
+                )
+            })
+            .collect();
+        let one_by_one = ok(
+            &mut s,
+            &format!(r#"{merge},"resolve":[{}]}}"#, decisions.join(",")),
+        );
+        let at_once = ok(&mut s, &format!(r#"{merge},"resolve":"{side}"}}"#));
+        assert_eq!(one_by_one.at("digest"), at_once.at("digest"), "{side}");
+    }
+}
+
 #[test]
 fn edits_apply_all_or_nothing() {
     let mut s = Session::new();
