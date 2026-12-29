@@ -270,8 +270,9 @@ result gives the size of a number of more than 256 bits, not its digits.
 
 `max_pivots` limits the pivots of a call, floating-point and exact ones together (`float_pivots +
 exact_pivots`). A call that needs more ends with a `ConvergenceError`, whose `iterations` is the limit,
-and returns no unproved answer. By default there is no limit. With 0, only a program whose first basis
-is optimal already is solved. The number of pivots is the same on every machine, unlike a time: to limit
+and returns no unproved answer. By default there is no limit. With 0, any answer that needs no pivot
+is possible: the first basis may already be optimal, an improving ray may have no blocking bound, or a
+row may be impossible. The number of pivots is the same on every machine, unlike a time: to limit
 that, see [stopping long calls](python-api.md#stopping-long-calls). For an [integer program](#limits) it limits
 the pivots of the whole search.
 

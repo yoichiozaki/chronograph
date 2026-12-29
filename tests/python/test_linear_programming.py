@@ -718,6 +718,15 @@ class Scenarios(HighsTestCase):
             with self.assertRaisesRegex(cg.InvalidValueError, "this is not a saved result$"):
                 restore(saved[0], objective, *saved[2:])
 
+    def test_zero_pivots_can_prove_unboundedness_or_infeasibility(self) -> None:
+        for lp, status in (
+            (alg.LinearProgram([-1]), "unbounded"),
+            (alg.LinearProgram([0], [([0], ">=", 1)]), "infeasible"),
+        ):
+            result = lp.solve(max_pivots=0)
+            self.assertEqual(result.status, status)
+            self.assertEqual((result.stats["float_pivots"], result.stats["exact_pivots"]), (0, 0))
+
     def test_a_budget_of_pivots(self) -> None:
         rng = random.Random(8580)
         rows: list[Any] = [([rng.randint(1, 9) for _ in range(12)], "<=", rng.randint(50, 90)) for _ in range(12)]
