@@ -98,6 +98,8 @@ fn error_response(message: &str) -> String {
 }
 
 #[cfg(test)]
+mod testing;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

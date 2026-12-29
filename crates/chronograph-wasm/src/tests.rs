@@ -8,43 +8,12 @@ use chronograph_core::{Graph, Snapshot, Value};
 use crate::Session;
 use crate::json::{Json, parse};
 use crate::library::{NAMES, ToJson};
-
-/// Sends `request` and returns the `ok` value, failing on an error response.
-fn ok(s: &mut Session, request: &str) -> Json {
-    let reply = parse(&s.handle(request)).expect("responses are valid JSON");
-    match (reply.get("ok"), reply.get("error")) {
-        (Some(v), None) => v.clone(),
-        _ => panic!("{request} failed: {}", reply.to_text()),
-    }
-}
-
-/// Sends `request` and returns the `error` object, failing on success.
-fn err(s: &mut Session, request: &str) -> Json {
-    let reply = parse(&s.handle(request)).expect("responses are valid JSON");
-    match reply.get("error") {
-        Some(e) => e.clone(),
-        None => panic!("{request} unexpectedly succeeded: {}", reply.to_text()),
-    }
-}
+use crate::testing::{err, int, ok, text};
 
 fn name(e: &Json) -> &str {
     match e.at("name") {
         Json::Str(n) => n,
         other => panic!("bad error name {other:?}"),
-    }
-}
-
-fn int(j: &Json) -> i128 {
-    match j {
-        Json::Int(i) => *i,
-        other => panic!("expected an integer, got {}", other.to_text()),
-    }
-}
-
-fn text(j: &Json) -> &str {
-    match j {
-        Json::Str(s) => s,
-        other => panic!("expected a string, got {}", other.to_text()),
     }
 }
 

@@ -148,35 +148,7 @@ pub(crate) fn update(parent: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<
 #[cfg(test)]
 mod tests {
     use crate::Session;
-    use crate::json::{self, Json};
-
-    fn call(s: &mut Session, request: &str) -> Json {
-        json::parse(&s.handle(request)).expect("JSON response")
-    }
-
-    fn ok(s: &mut Session, request: &str) -> Json {
-        let r = call(s, request);
-        r.get("ok").unwrap_or_else(|| panic!("{r:?}")).clone()
-    }
-
-    fn err(s: &mut Session, request: &str) -> Json {
-        let r = call(s, request);
-        r.get("error").unwrap_or_else(|| panic!("{r:?}")).clone()
-    }
-
-    fn int(j: &Json) -> i128 {
-        match j {
-            Json::Int(i) => *i,
-            other => panic!("not an integer: {other:?}"),
-        }
-    }
-
-    fn text(j: &Json) -> &str {
-        match j {
-            Json::Str(s) => s,
-            other => panic!("not a string: {other:?}"),
-        }
-    }
+    use crate::testing::{err, int, ok, text};
 
     const DATA: &str = r#"<http://ex/a> <http://ex/knows> <http://ex/b> .\n<http://ex/b> <http://ex/knows> <http://ex/c> .\n<http://ex/c> <http://ex/age> \"41\"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
 

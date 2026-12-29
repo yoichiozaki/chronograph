@@ -208,27 +208,8 @@ pub(crate) fn report(v: &Validator) -> Result<Snapshot, ApiError> {
 #[cfg(test)]
 mod tests {
     use crate::Session;
-    use crate::json::{Json, parse};
-
-    fn reply(s: &mut Session, request: &str) -> Json {
-        parse(&s.handle(request)).expect("responses are valid JSON")
-    }
-
-    fn ok(s: &mut Session, request: &str) -> Json {
-        let r = reply(s, request);
-        match r.get("ok") {
-            Some(v) => v.clone(),
-            None => panic!("{request} failed: {}", r.to_text()),
-        }
-    }
-
-    fn err(s: &mut Session, request: &str) -> Json {
-        let r = reply(s, request);
-        match r.get("error") {
-            Some(e) => e.clone(),
-            None => panic!("{request} unexpectedly succeeded: {}", r.to_text()),
-        }
-    }
+    use crate::json::Json;
+    use crate::testing::{err, ok};
 
     const SHAPES: &str = r#"@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> . ex:S sh:targetClass ex:P ; sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:message \"a name\"@en ] ."#;
 

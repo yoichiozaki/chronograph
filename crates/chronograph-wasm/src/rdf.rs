@@ -240,11 +240,8 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use crate::Session;
-    use crate::json::{self, Json};
-
-    fn call(s: &mut Session, request: &str) -> Json {
-        json::parse(&s.handle(request)).expect("JSON response")
-    }
+    use crate::json::Json;
+    use crate::testing::{err, int, ok, text};
 
     fn get<'j>(j: &'j Json, key: &str) -> &'j Json {
         let Json::Obj(entries) = j else {
@@ -255,30 +252,6 @@ mod tests {
             .find(|(k, _)| k == key)
             .unwrap_or_else(|| panic!("no {key} in {j:?}"))
             .1
-    }
-
-    fn ok(s: &mut Session, request: &str) -> Json {
-        let r = call(s, request);
-        get(&r, "ok").clone()
-    }
-
-    fn err(s: &mut Session, request: &str) -> Json {
-        let r = call(s, request);
-        get(&r, "error").clone()
-    }
-
-    fn text(j: &Json) -> &str {
-        match j {
-            Json::Str(s) => s,
-            other => panic!("not a string: {other:?}"),
-        }
-    }
-
-    fn int(j: &Json) -> i128 {
-        match j {
-            Json::Int(i) => *i,
-            other => panic!("not an integer: {other:?}"),
-        }
     }
 
     #[test]

@@ -147,7 +147,8 @@ impl fmt::Debug for Session {
     }
 }
 
-fn handle_error(field: String, handle: Option<u64>) -> ApiError {
+/// The error for a field that holds no live handle; `handle` is what it holds, if it is one at all.
+pub(crate) fn handle_error(field: String, handle: Option<u64>) -> ApiError {
     let mut e = ApiError::request(match handle {
         Some(h) => format!("{field}: {h} is not a live handle"),
         None => format!("{field} must be a handle"),

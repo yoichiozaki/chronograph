@@ -5,7 +5,7 @@
 use chronograph_core::query::{QueryChanges, StandingOptions, StandingQuery};
 use chronograph_core::{QueryHistory, Snapshot, Value, VersionId, query_history};
 
-use crate::api::{Index, opt_int, policy, query_error};
+use crate::api::{Index, handle_error, opt_int, policy, query_error};
 use crate::args::Args;
 use crate::convert::{ApiError, WriteValue, read_int, read_params, typed_value_json, uint};
 use crate::json::{Json, obj};
@@ -173,16 +173,8 @@ pub(crate) fn run<'s>(
             for (i, x) in items.iter().enumerate() {
                 let field = format!("{field}[{i}]");
                 let h = read_int(x, &field).ok().and_then(|h| u64::try_from(h).ok());
-                let s = h.and_then(resolve).ok_or_else(|| {
-                    let mut e = ApiError::request(match h {
-                        Some(h) => format!("{field}: {h} is not a live handle"),
-                        None => format!("{field} must be a handle"),
-                    });
-                    e.name = "HandleError";
-                    e.kind = "NotFound";
-                    e
-                })?;
-                versions.push(s);
+                let s = h.and_then(resolve);
+                versions.push(s.ok_or_else(|| handle_error(field, h))?);
             }
             match q {
                 Index::Standing(q) => {
@@ -209,23 +201,8 @@ pub(crate) fn run<'s>(
 #[cfg(test)]
 mod tests {
     use crate::Session;
-    use crate::json::{Json, parse};
-
-    fn ok(s: &mut Session, request: &str) -> Json {
-        let r = parse(&s.handle(request)).expect("responses are valid JSON");
-        match r.get("ok") {
-            Some(v) => v.clone(),
-            None => panic!("{request} failed: {}", r.to_text()),
-        }
-    }
-
-    fn err(s: &mut Session, request: &str) -> Json {
-        let r = parse(&s.handle(request)).expect("responses are valid JSON");
-        match r.get("error") {
-            Some(e) => e.clone(),
-            None => panic!("{request} unexpectedly succeeded: {}", r.to_text()),
-        }
-    }
+    use crate::json::Json;
+    use crate::testing::{err, ok};
 
     #[test]
     fn a_query_history_says_when_each_row_came_and_went() {
