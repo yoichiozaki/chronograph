@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::lists::contains;
 use super::syntax::{BinOp, MAX_DEPTH};
 use crate::algorithms::portable::{pow, times_pow2};
-use crate::attrs::{Attrs, Value};
+use crate::attrs::{Attrs, Value, node_labels};
 use crate::bigint::{BigInt, ratio_to_f64};
 use crate::cancel::poll_by;
 use crate::error::{Error, Result};
@@ -772,24 +772,6 @@ pub(crate) fn has_label(attrs: Option<&Attrs>, label: &str) -> bool {
 pub(crate) fn labels(attrs: Option<&Attrs>) -> Vec<Arc<str>> {
     let get = |key| attrs.and_then(|m| m.get(key));
     node_labels(get("label"), get("labels"))
-}
-
-/// [`labels`] from the two attributes.
-pub(crate) fn node_labels(label: Option<&Value>, labels: Option<&Value>) -> Vec<Arc<str>> {
-    let mut out = Vec::new();
-    if let Some(Value::Str(s)) = label {
-        out.push(s.clone());
-    }
-    if let Some(Value::List(items)) = labels {
-        for item in items.iter() {
-            if let Value::Str(s) = item
-                && !out.contains(s)
-            {
-                out.push(s.clone());
-            }
-        }
-    }
-    out
 }
 
 pub(crate) fn attrs_map(attrs: Option<&Attrs>) -> V {

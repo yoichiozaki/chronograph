@@ -25,7 +25,7 @@
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -61,6 +61,29 @@ pub enum Value {
 /// The attributes of one node or edge, and the entries of a [`Value::Map`]: string keys in UTF-8
 /// byte order.
 pub type Attrs = BTreeMap<Arc<str>, Value>;
+
+/// The string `label`, then the strings of `labels`, in order of first occurrence.
+pub(crate) fn node_labels(label: Option<&Value>, labels: Option<&Value>) -> Vec<Arc<str>> {
+    let mut out = Vec::new();
+    if let Some(Value::Str(s)) = label {
+        out.push(s.clone());
+    }
+    if let Some(Value::List(items)) = labels {
+        let mut seen = HashSet::new();
+        if let Some(Value::Str(s)) = label {
+            seen.insert(s.as_ref());
+        }
+        for item in items.iter() {
+            crate::cancel::poll();
+            if let Value::Str(s) = item
+                && seen.insert(s.as_ref())
+            {
+                out.push(s.clone());
+            }
+        }
+    }
+    out
+}
 
 /// A shared empty attribute map (what nodes and edges without attributes report).
 pub(crate) fn empty_attrs() -> Arc<Attrs> {
