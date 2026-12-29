@@ -48,8 +48,8 @@ mod repair;
 mod rules;
 
 pub use align::{
-    AlignOptions, Correspondence, EntityKind, Evaluation, Relation, Vocabulary, align, evaluate,
-    isub, normalize,
+    AlignOptions, Correspondence, EntityKind, Evaluation, Relation, Vocabulary, align, align_on,
+    evaluate, isub, normalize,
 };
 pub use generate::{NAMESPACE_A, NAMESPACE_B, PairOptions, SyntheticPair, generate_pair};
 pub use integrate::{
@@ -60,7 +60,7 @@ pub use reasoner::{
     EntailmentChanges, EntailmentCounts, Entailments, Explanation, ExplanationKind,
     ExplanationStep, INFERRED_ATTRIBUTE, Inconsistency, Reasoner,
 };
-pub use repair::{Conflict, Removal, Repair, RepairMethod, RepairOptions, repair};
+pub use repair::{Conflict, Removal, Repair, RepairMethod, RepairOptions, repair, repair_on};
 pub use rules::{RuleInfo, RuleTable, rule_table};
 
 /// The `rdf:type` IRI.

@@ -17,7 +17,7 @@ use crate::rdf::{Graphs, RdfQuad, RdfView};
 
 use super::align::{Correspondence, Entities, Vocabulary, entities, language_term};
 use super::reasoner::Reasoner;
-use super::repair::{Repair, RepairOptions, TripleIds, check_alignment, repair};
+use super::repair::{Repair, RepairOptions, TripleIds, check_alignment, repair_on};
 
 /// The attribute keys of a correspondence's triple in an integrated snapshot: its confidence,
 /// its matcher and the provenance given to [`integrate`]. Written as the annotations
@@ -27,16 +27,20 @@ pub const PROVENANCE_ATTRIBUTES: [&str; 3] = ["confidence", "matcher", "provenan
 /// Triples as parallel edges: `(subject, object, key, record)`.
 type Records = Vec<(Arc<str>, Arc<str>, Arc<str>, Value)>;
 
-/// Which quads of a snapshot are read.
-#[derive(Clone, Copy, PartialEq)]
-enum Part {
-    Default,
-    All,
+/// Which quads of a snapshot are read, and where they go.
+#[derive(Clone, Copy)]
+struct Part<'a> {
+    /// The graphs of the ontology.
+    graphs: &'a Graphs,
+    /// The graph that gets their triples.
+    into: Option<&'a str>,
+    /// Whether the other graphs are read too. They keep their names.
+    others: bool,
 }
 
 /// The quads of `b` for the RDF merge with `a`, with new labels for the blank nodes of `b` that
 /// have the label of another blank node of `a` (see [`standardize_apart`]).
-fn quads_to_add(a: &Snapshot, b: &Snapshot, part: Part) -> Result<Records> {
+fn quads_to_add(a: &Snapshot, b: &Snapshot, part: Part<'_>) -> Result<Records> {
     RdfView::new(a)?;
     let labels = standardize_apart(a, b);
     records(b, part, |id| {
@@ -45,15 +49,19 @@ fn quads_to_add(a: &Snapshot, b: &Snapshot, part: Part) -> Result<Records> {
     })
 }
 
-/// The quads of `s` with their nodes renamed; `InvalidArgument` if one of them is no RDF.
-fn records(s: &Snapshot, part: Part, new: impl Fn(&str) -> Arc<str>) -> Result<Records> {
+/// The quads of `s` with their nodes renamed; `InvalidArgument` if one of them is no RDF. If several
+/// graphs have a triple, that of the first one, in the order of [`Graphs::iter`], comes first.
+fn records(s: &Snapshot, part: Part<'_>, new: impl Fn(&str) -> Arc<str>) -> Result<Records> {
     let mut quads = RdfView::new(s)?.quads();
-    quads.retain(|q| part == Part::All || q.graph().is_none());
+    quads.retain(|q| part.others || part.graphs.contains(q.graph()));
     let mut each = quads.iter().inspect(|_| cancel::poll());
     each.try_for_each(RdfQuad::check)?;
     let quads = quads.into_iter().map(|q| {
         cancel::poll();
-        let key = edge_key(q.predicate(), q.graph().map(&new).as_deref());
+        let key = match part.graphs.contains(q.graph()) {
+            true => edge_key(q.predicate(), part.into),
+            false => edge_key(q.predicate(), q.graph().map(&new).as_deref()),
+        };
         let rec = match q.annotations().is_empty() {
             true => plain_record(),
             false => record(1, q.annotations().clone()),
@@ -63,13 +71,18 @@ fn records(s: &Snapshot, part: Part, new: impl Fn(&str) -> Arc<str>) -> Result<R
     Ok(quads.collect())
 }
 
-/// The RDF merge of the default graphs of two snapshots, which are what a reasoner reads of two
-/// ontologies (a triple in both keeps the annotations of `a`). Blank nodes have the labels that
+/// The RDF merge of two ontologies, each in graphs of its snapshot, as the default graph of a new
+/// snapshot (a triple in both keeps the annotations of `a`). Blank nodes have the labels that
 /// [`integrate`] gives them. The merge has a lineage of its own, so that of `a` does not keep the IDs
 /// of `b` for work that only reads it.
-pub(crate) fn union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
-    let mut items = records(a, Part::Default, |id| id.into())?;
-    items.extend(quads_to_add(a, b, Part::Default)?);
+pub(crate) fn union(a: (&Snapshot, &Graphs), b: (&Snapshot, &Graphs)) -> Result<Snapshot> {
+    let part = |graphs| Part {
+        graphs,
+        into: None,
+        others: false,
+    };
+    let mut items = records(a.0, part(a.1), |id| id.into())?;
+    items.extend(quads_to_add(a.0, b.0, part(b.1))?);
     let mut g = Graph::new_multi(true).draft();
     g.add_records(&items)?;
     Ok(g.commit("ontologies"))
@@ -91,6 +104,14 @@ pub struct IntegrateOptions {
     pub provenance: String,
     /// The commit message.
     pub message: String,
+    /// The graphs of `a` that are the first ontology (the default graph).
+    pub left_graphs: Graphs,
+    /// The graphs of `b` that are the second ontology. `None` is its default graph, and then its
+    /// named graphs are added as well, each to the graph with its name.
+    pub right_graphs: Option<Graphs>,
+    /// The graph that gets the integrated ontology (`Some(None)` for the default graph). `None` is
+    /// the graph that `left_graphs` selects, if it is one.
+    pub graph: Option<Option<String>>,
 }
 
 impl Default for IntegrateOptions {
@@ -101,13 +122,16 @@ impl Default for IntegrateOptions {
             vocabulary: Vocabulary::Owl,
             provenance: "chronograph.ontology".into(),
             message: "integrate".into(),
+            left_graphs: Graphs::default(),
+            right_graphs: None,
+            graph: None,
         }
     }
 }
 
 impl IntegrateOptions {
     /// The defaults: repair, OWL 2 RL, OWL vocabulary, provenance `"chronograph.ontology"`,
-    /// message `"integrate"`.
+    /// message `"integrate"`, and default graphs.
     pub fn new() -> Self {
         Self::default()
     }
@@ -141,6 +165,42 @@ impl IntegrateOptions {
         self.message = message.into();
         self
     }
+
+    /// Sets the graphs of `a` that are the first ontology.
+    pub fn with_left_graphs(mut self, graphs: Graphs) -> Self {
+        self.left_graphs = graphs;
+        self
+    }
+
+    /// Sets the graphs of `b` that are the second ontology. No other graph of `b` is read.
+    pub fn with_right_graphs(mut self, graphs: Graphs) -> Self {
+        self.right_graphs = Some(graphs);
+        self
+    }
+
+    /// Sets the graph that gets the integrated ontology: the node ID of a named graph, or `None`
+    /// for the default graph.
+    pub fn with_graph(mut self, graph: Option<&str>) -> Self {
+        self.graph = Some(graph.map(str::to_owned));
+        self
+    }
+
+    /// The graph that gets the integrated ontology.
+    fn target(&self) -> Result<Option<&str>> {
+        if let Some(graph) = &self.graph {
+            Graphs::union([graph.as_deref()])?;
+            return Ok(graph.as_deref());
+        }
+        let mut graphs = self.left_graphs.iter();
+        match (graphs.next(), graphs.next()) {
+            (Some(graph), None) => Ok(graph),
+            _ => Err(Error::InvalidArgument(
+                "the first ontology is in several graphs, so the graph that gets the integrated \
+                 ontology must be given"
+                    .into(),
+            )),
+        }
+    }
 }
 
 /// Counts that describe an integration.
@@ -165,7 +225,8 @@ pub struct IntegrationReport {
     /// New triples written for correspondences: one each, except that a class and a property
     /// correspondence with the same evidence share a SKOS triple.
     pub written: usize,
-    /// Correspondences whose triple an ontology already asserted.
+    /// Correspondences whose triple an ontology, or the graph that gets the result, already
+    /// asserted.
     pub already_asserted: usize,
     /// Entailed subsumptions between a class of one ontology and a class of the other that are
     /// not equivalent: what the integration adds to each taxonomy.
@@ -182,12 +243,13 @@ pub struct IntegrationReport {
 pub struct Integration {
     /// The integrated ontology: a child of `a` with the triples of `b` and the correspondences
     /// (with their provenance as edge attributes), so `diff(a, snapshot)` is what integration
-    /// added.
+    /// added. The integrated ontology is the graph that [`IntegrateOptions::graph`] tells.
     pub snapshot: Snapshot,
     /// The taxonomy view: a simple directed graph (a new lineage) with one node per group of
     /// equivalent named classes, without the terms of RDF, RDFS, OWL and XSD (its smallest IRI;
     /// node attribute `members`, the sorted list of its classes, and `ontologies`, `["a"]`,
-    /// `["b"]` or `["a", "b"]`: whose classes they are) and an edge of weight 1 from each group to
+    /// `["b"]` or `["a", "b"]`: whose classes they are, and `[]` if only what the graph of the
+    /// result had before mentions them) and an edge of weight 1 from each group to
     /// each of its direct superclass groups (the transitive reduction).
     pub taxonomy: Snapshot,
     /// The repair, when one was requested.
@@ -209,12 +271,18 @@ pub struct Integration {
 /// ontology that was edited: they share the blank nodes of the last version that both contain
 /// (what they merged included), wherever these occur now.
 ///
+/// The options can select other graphs than the default graphs. All of the ontologies then goes
+/// into one graph, [`IntegrateOptions::graph`], and the taxonomy and the report describe that graph.
+/// It keeps the triples that it has, those that belong to neither ontology included, which a
+/// repair does not read.
+///
 /// A triple holds the evidence of one correspondence. SKOS does not tell classes from
 /// properties, so a pair of IRIs that denote both (punning) can have two correspondences with
 /// the same SKOS triple: `InvalidArgument` if their confidences or matchers differ and the repair
 /// removes neither. Also
-/// `InvalidArgument` for the alignments that [`repair`] rejects, for a parallel edge of `b` or of
-/// the default graph of `a` that is no triple ([`RdfQuad::check`]), and `LimitExceeded` when
+/// `InvalidArgument` for the alignments that [`repair`] rejects, for a parallel edge that is
+/// read and no triple ([`RdfQuad::check`]), for several `left_graphs` without a graph for the result,
+/// and `LimitExceeded` when
 /// reasoning exceeds the limits of the repair options.
 pub fn integrate(
     a: &Snapshot,
@@ -224,14 +292,32 @@ pub fn integrate(
 ) -> Result<Integration> {
     let alignment = check_alignment(alignment)?;
     let view_a = RdfView::new(a)?;
-    let view_b = RdfView::new(b)?;
+    RdfView::new(b)?;
+    let target = options.target()?;
+    let default = Graphs::default();
+    let left = (a, &options.left_graphs);
+    let right = (b, options.right_graphs.as_ref().unwrap_or(&default));
     // An edge of `a` that is no triple would stop the reasoner too, but only after the commit.
-    check_graphs(a, &Graphs::default(), None)?;
-    let mut items = quads_to_add(a, b, Part::All)?;
-    let asserted =
-        |(s, p, o): &TripleIds| view_a.contains(s, p, o, None) || view_b.contains(s, p, o, None);
+    let read = Graphs::union(left.1.iter().chain([target]))?;
+    check_graphs(a, &read, None)?;
+    let part = |graphs, others| Part {
+        graphs,
+        into: target,
+        others,
+    };
+    let mut items = Records::new();
+    if left.1.iter().any(|graph| graph != target) {
+        items = records(a, part(left.1, false), |id| id.into())?;
+    }
+    let others = options.right_graphs.is_none();
+    items.extend(quads_to_add(a, b, part(right.1, others))?);
+    let added = added_triples(&items, &alignment, options.vocabulary, target);
+    let asserted = |t: &TripleIds| {
+        let (s, p, o) = t;
+        added.contains(t) || view_a.contains(s, p, o, target)
+    };
     let repaired = if options.repair {
-        Some(repair(a, b, &alignment, &options.repair_options)?)
+        Some(repair_on(left, right, &alignment, &options.repair_options)?)
     } else {
         None
     };
@@ -272,15 +358,18 @@ pub fn integrate(
         ]
         .into_iter()
         .collect();
-        items.push((s.into(), o.into(), p.into(), record(1, Arc::new(attrs))));
+        let key = edge_key(&p, target).into();
+        items.push((s.into(), o.into(), key, record(1, Arc::new(attrs))));
     }
     let reasoning = &options.repair_options;
     // As a transaction: if the limits of reasoning are too tight, `a`'s lineage forgets the new IDs.
     let (snapshot, reasoner, taxonomy, mut report) = a.branch().transaction(|g| {
         g.add_records(&items)?;
         let snapshot = g.commit(&options.message);
-        let reasoner = Reasoner::build_with(&snapshot, reasoning.profile, reasoning.datalog())?;
-        let (taxonomy, report) = taxonomy(&reasoner, a, b, &kept)?;
+        let graph = Graphs::union([target])?;
+        let limits = reasoning.datalog();
+        let reasoner = Reasoner::build_on(&snapshot, &graph, reasoning.profile, limits)?;
+        let (taxonomy, report) = taxonomy(&reasoner, left, right, &kept)?;
         Ok((snapshot, reasoner, taxonomy, report))
     })?;
     report.triples = snapshot.parallel_edge_count()?;
@@ -299,20 +388,52 @@ pub fn integrate(
     })
 }
 
+/// The triples of correspondences that are among the edges `items` of the graph `target`.
+fn added_triples(
+    items: &Records,
+    alignment: &[Correspondence],
+    vocabulary: Vocabulary,
+    target: Option<&str>,
+) -> BTreeSet<TripleIds> {
+    let wanted: BTreeSet<TripleIds> = alignment
+        .iter()
+        .map(|c| c.checked_triple(vocabulary))
+        .collect();
+    let keys: BTreeMap<String, &str> = wanted
+        .iter()
+        .map(|(_, p, _)| (edge_key(p, target), p.as_str()))
+        .collect();
+    let mut found = BTreeSet::new();
+    for (s, o, key, _) in items {
+        cancel::poll();
+        if let Some(p) = keys.get(&**key) {
+            let t = (s.to_string(), p.to_string(), o.to_string());
+            if wanted.contains(&t) {
+                found.insert(t);
+            }
+        }
+    }
+    found
+}
+
 /// Which of the two ontologies a class comes from: those that have it as a class, or, for a
-/// class that only the reasoner recognizes as one, those whose default graph mentions it. A class
+/// class that only the reasoner recognizes as one, those whose graphs mention it. A class
 /// that neither mentions comes from the side that a correspondence names it on.
 struct Sources<'a> {
     classes: [Entities; 2],
-    views: [RdfView; 2],
+    views: [(RdfView, &'a Graphs); 2],
     ends: [BTreeSet<&'a str>; 2],
 }
 
 impl<'a> Sources<'a> {
-    fn new(a: &Snapshot, b: &Snapshot, written: &'a [Correspondence]) -> Result<Sources<'a>> {
+    fn new(
+        a: (&Snapshot, &'a Graphs),
+        b: (&Snapshot, &'a Graphs),
+        written: &'a [Correspondence],
+    ) -> Result<Sources<'a>> {
         Ok(Sources {
-            classes: [entities(a)?.0, entities(b)?.0],
-            views: [RdfView::new(a)?, RdfView::new(b)?],
+            classes: [entities(a.0, a.1)?.0, entities(b.0, b.1)?.0],
+            views: [(RdfView::new(a.0)?, a.1), (RdfView::new(b.0)?, b.1)],
             ends: [
                 written.iter().map(|c| c.source.as_str()).collect(),
                 written.iter().map(|c| c.target.as_str()).collect(),
@@ -326,8 +447,8 @@ impl<'a> Sources<'a> {
             return listed;
         }
         let mentioned = [0, 1].map(|i| {
-            let v = &self.views[i];
-            let any = |quads: &[RdfQuad]| quads.iter().any(|q| q.graph().is_none());
+            let (v, graphs) = &self.views[i];
+            let any = |quads: &[RdfQuad]| quads.iter().any(|q| graphs.contains(q.graph()));
             any(&v.quads_with_subject(class))
                 || any(&v.quads_with_object(class))
                 || any(v.quads_with_predicate(class))
@@ -456,8 +577,8 @@ fn taxonomy_counts(
 /// The taxonomy view of a reasoner's classes and the counts that come with it.
 fn taxonomy(
     r: &Reasoner,
-    a: &Snapshot,
-    b: &Snapshot,
+    a: (&Snapshot, &Graphs),
+    b: (&Snapshot, &Graphs),
     written: &[Correspondence],
 ) -> Result<(Snapshot, IntegrationReport)> {
     let sources = Sources::new(a, b, written)?;
