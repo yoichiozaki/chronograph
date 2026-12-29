@@ -337,6 +337,8 @@ pub(crate) mod work {
         pub(crate) static ENDPOINT_SEARCHES: Cell<usize> = const { Cell::new(0) };
         /// Slots of the maps from handles to the node indexes of dense views.
         pub(crate) static INDEX_SLOTS: Cell<usize> = const { Cell::new(0) };
+        /// Parent or preorder slots initialized by static forest and dominator builds.
+        pub(crate) static HANDLE_SLOTS: Cell<usize> = const { Cell::new(0) };
         /// Slots of the dense arrays that bulk node insertions build tries from.
         pub(crate) static DENSE_NODE_SLOTS: Cell<usize> = const { Cell::new(0) };
         /// Pending-change entries a transaction moved into its workspace's pending set.

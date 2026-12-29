@@ -1518,6 +1518,37 @@ fn intern_elsewhere(s: &Snapshot, n: usize) {
 }
 
 #[test]
+fn static_work_grows_with_isolates_even_without_edges() {
+    use crate::graph::work::{BUCKET_VIEWS, HANDLE_SLOTS, INDEX_SLOTS, SORTED_NODE_LISTS, take};
+
+    let mut g = Graph::undirected();
+    g.add_node("root").unwrap();
+    let root = g.commit("");
+    // Leave a gap so the dense arrays and the node scans have different sizes.
+    root.branch().add_nodes(["x", "y", "z"]).unwrap();
+    for (start, n) in [(1, 1), (1, 2), (2, 64)] {
+        g.add_nodes((start..n).rev().map(|i| format!("i{i}")))
+            .unwrap();
+        let s = g.commit("");
+        let bound = if n == 1 { 1 } else { n + 3 };
+        take(&BUCKET_VIEWS);
+        assert!(minimum_spanning_forest(&s).unwrap().is_empty());
+        assert_eq!((take(&BUCKET_VIEWS), take(&HANDLE_SLOTS)), (n, bound));
+        assert!(dominator_tree(&s, "root").unwrap().is_empty());
+        assert_eq!((take(&BUCKET_VIEWS), take(&HANDLE_SLOTS)), (1, bound));
+
+        take(&SORTED_NODE_LISTS);
+        take(&INDEX_SLOTS);
+        let pr = pagerank(&s, PageRankOptions::new()).unwrap();
+        assert_eq!((pr.iterations(), pr.scores().len()), (1, n));
+        assert_eq!((take(&SORTED_NODE_LISTS), take(&INDEX_SLOTS)), (1, bound));
+        let lp = label_propagation(&s, 10);
+        assert_eq!((lp.iterations(), lp.labels().len()), (1, n));
+        assert_eq!((take(&SORTED_NODE_LISTS), take(&INDEX_SLOTS)), (1, bound));
+    }
+}
+
+#[test]
 fn warm_ranks_still_order_shuffled_isolates_on_each_build() {
     use crate::graph::work::{RANK_COMPARISONS, RANK_SLOTS, take};
     for mut g in [Graph::directed(), Graph::undirected()] {

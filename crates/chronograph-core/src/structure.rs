@@ -297,7 +297,7 @@ pub fn minimum_spanning_forest(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>>
     cancel::sort(&mut edges);
     let mut parent: Vec<Handle> = (0..state.bound as Handle).collect();
     #[cfg(test)]
-    crate::graph::work::add(&HANDLE_SLOTS, parent.len());
+    crate::graph::work::add(&crate::graph::work::HANDLE_SLOTS, parent.len());
     fn root(parent: &mut [Handle], mut x: Handle) -> Handle {
         while parent[x as usize] != x {
             let up = parent[parent[x as usize] as usize];
@@ -468,7 +468,7 @@ pub fn dominator_tree(snapshot: &Snapshot, root: &str) -> Result<Vec<(Arc<str>, 
     // DFS preorder numbering from 1; 0 means unreachable (and "no ancestor" below).
     let mut dfn = vec![0u32; state.bound];
     #[cfg(test)]
-    crate::graph::work::add(&HANDLE_SLOTS, dfn.len());
+    crate::graph::work::add(&crate::graph::work::HANDLE_SLOTS, dfn.len());
     let mut vertex: Vec<Handle> = vec![NO_HANDLE];
     let mut parent: Vec<u32> = vec![0];
     dfn[r as usize] = 1;
@@ -552,41 +552,4 @@ pub fn dominator_tree(snapshot: &Snapshot, root: &str) -> Result<Vec<(Arc<str>, 
         .collect();
     out.sort_unstable();
     Ok(out)
-}
-
-#[cfg(test)]
-thread_local! {
-    static HANDLE_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[test]
-fn static_work_grows_with_isolates_even_without_edges() {
-    use crate::graph::work::{BUCKET_VIEWS, INDEX_SLOTS, SORTED_NODE_LISTS, take};
-    use crate::{Graph, PageRankOptions, label_propagation, pagerank};
-
-    let mut g = Graph::undirected();
-    g.add_node("root").unwrap();
-    let root = g.commit("");
-    // Leave a gap so the dense arrays and the node scans have different sizes.
-    root.branch().add_nodes(["x", "y", "z"]).unwrap();
-    for (start, n) in [(1, 1), (1, 2), (2, 64)] {
-        g.add_nodes((start..n).rev().map(|i| format!("i{i}")))
-            .unwrap();
-        let s = g.commit("");
-        let bound = if n == 1 { 1 } else { n + 3 };
-        take(&BUCKET_VIEWS);
-        assert!(minimum_spanning_forest(&s).unwrap().is_empty());
-        assert_eq!((take(&BUCKET_VIEWS), take(&HANDLE_SLOTS)), (n, bound));
-        assert!(dominator_tree(&s, "root").unwrap().is_empty());
-        assert_eq!((take(&BUCKET_VIEWS), take(&HANDLE_SLOTS)), (1, bound));
-
-        take(&SORTED_NODE_LISTS);
-        take(&INDEX_SLOTS);
-        let pr = pagerank(&s, PageRankOptions::new()).unwrap();
-        assert_eq!((pr.iterations(), pr.scores().len()), (1, n));
-        assert_eq!((take(&SORTED_NODE_LISTS), take(&INDEX_SLOTS)), (1, bound));
-        let lp = label_propagation(&s, 10);
-        assert_eq!((lp.iterations(), lp.labels().len()), (1, n));
-        assert_eq!((take(&SORTED_NODE_LISTS), take(&INDEX_SLOTS)), (1, bound));
-    }
 }
