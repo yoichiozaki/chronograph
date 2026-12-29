@@ -44,6 +44,7 @@ pub(super) struct Property {
 
 pub(super) struct ValueObject {
     pub value: Json,
+    pub index: Option<String>,
     pub ty: Option<Rc<str>>,
     pub language: Option<Rc<str>>,
     pub direction: Option<BaseDirection>,
@@ -53,6 +54,7 @@ impl ValueObject {
     fn new(value: &Json) -> Self {
         Self {
             value: value.clone(),
+            index: None,
             ty: None,
             language: None,
             direction: None,
@@ -382,7 +384,8 @@ impl Processor<'_> {
         for entry in entries {
             let item = entry.value;
             match entry.name.as_str() {
-                "@value" | "@index" => {}
+                "@value" => {}
+                "@index" => v.index = item.string().map(str::to_owned),
                 "@language" => {
                     let lang = item
                         .string()
@@ -540,6 +543,11 @@ impl Processor<'_> {
                                 values: self.scalar(ctx, property, &raw)?.into_iter().collect(),
                             });
                         }
+                    } else if let Item::Value(value) = &mut item
+                        && has("@index") && value.index.is_none()
+                    {
+                        self.spend(index.len())?;
+                        value.index = Some(index.clone());
                     } else if let Item::Node(node) = &mut item {
                         if has("@index") && node.index.is_none() {
                             self.spend(index.len())?;
