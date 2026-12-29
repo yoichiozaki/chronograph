@@ -150,22 +150,19 @@ pub fn integer_assortativity_coefficient(
 ) -> f64 {
     let g = snapshot.frozen();
     let data: Vec<_> = g.ids.iter().map(|id| values.get(id.as_ref())).collect();
-    let mut pairs = arcs(&g).filter_map(|(u, v)| Some((data[u]?, data[v]?)));
-    let Some((x0, y0)) = pairs.next() else {
+    let pairs = || arcs(&g).filter_map(|(u, v)| Some((data[u]?, data[v]?)));
+    let Some((x0, y0)) = pairs().next() else {
         return f64::NAN;
     };
-    // Opposite measurements near the float limit can differ by twice that limit.
-    let scale = BigInt::one().shl(
-        values
-            .values()
-            .map(BigInt::bits)
-            .max()
-            .unwrap_or(0)
-            .saturating_sub(1022),
-    );
-    let difference = |x: &BigInt, first: &BigInt| ratio_to_f64(&(x - first), &scale);
-    let (xs, ys): (Vec<_>, Vec<_>) = std::iter::once((0.0, 0.0))
-        .chain(pairs.map(|(x, y)| (difference(x, x0), difference(y, y0))))
+    // A large offset or a much larger range on the other axis must not erase small differences.
+    let differences = || pairs().map(|(x, y)| (x - x0, y - y0));
+    let (bx, by) = differences().fold((0, 0), |(bx, by), (x, y)| {
+        (bx.max(x.bits()), by.max(y.bits()))
+    });
+    let scale = |bits: u64| BigInt::one().shl(bits.saturating_sub(1022));
+    let (sx, sy) = (scale(bx), scale(by));
+    let (xs, ys): (Vec<_>, Vec<_>) = differences()
+        .map(|(x, y)| (ratio_to_f64(&x, &sx), ratio_to_f64(&y, &sy)))
         .unzip();
     pearson(&xs, &ys)
 }
@@ -448,6 +445,23 @@ mod tests {
             (got - want).abs() <= 1e-14 || (got.is_nan() && want.is_nan()),
             "{what}: {got} vs {want}"
         );
+    }
+
+    #[test]
+    fn integer_assortativity_scales_only_differences_on_the_same_axis() {
+        let edge = snapshot(false, &[("a", "b")]);
+        let arcs = snapshot(true, &[("a", "c"), ("b", "d")]);
+        let n = BigInt::one().shl(2200);
+        let values = HashMap::from([("a".into(), n.clone()), ("b".into(), &n + &BigInt::one())]);
+        assert_eq!(integer_assortativity_coefficient(&edge, &values), -1.0);
+        let values = HashMap::from([
+            ("a".into(), BigInt::from(0i64)),
+            ("b".into(), BigInt::one()),
+            ("c".into(), BigInt::from(0i64)),
+            ("d".into(), n),
+        ]);
+        assert_eq!(integer_assortativity_coefficient(&arcs, &values), 1.0);
+        assert_eq!(integer_assortativity_coefficient(&edge, &values), -1.0);
     }
 
     /// Values with a large common offset were once rounded before they were centered: two adjacent

@@ -6,12 +6,14 @@ use std::collections::HashMap;
 use chronograph_core as core;
 use core::algorithms as alg;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyInt, PyString};
+use pyo3::types::{PyDict, PyInt, PyMapping, PyString};
 
-use super::advanced::mapping;
-use super::{Out, ToPy, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result};
+use super::{
+    Out, ToPy, edge_mapping, ids, node_mapping, one_or_many, opt_id, pair_refs, pairs, refs,
+    snapshot_result,
+};
 use crate::cancel::{Compute, dict};
-use crate::{IntoPyResult, PySnapshot, arg, check_id, extract_pair};
+use crate::{IntoPyResult, PySnapshot, arg, check_id, exc};
 
 macro_rules! plain {
     ($(#[$doc:meta])* $name:ident) => {
@@ -100,15 +102,13 @@ macro_rules! optional_node {
     };
 }
 
-/// A matching given as (u, v) pairs or as a dict {u: v} (both orientations collapse).
+/// A matching given as (u, v) pairs or as a mapping {u: v} (both orientations collapse).
 fn matching_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
-    if obj.is_instance_of::<PyDict>() {
+    if obj.cast::<PyMapping>().is_ok() {
         let mut seen = std::collections::BTreeSet::new();
-        mapping(obj, "a matching", |k, v| {
-            let (a, b) = (check_id(k, "u")?, check_id(&v, "v")?);
+        for (a, b) in node_mapping(obj, "matching", |_, v| check_id(&v, "v"))? {
             seen.insert(if a <= b { (a, b) } else { (b, a) });
-            Ok(())
-        })?;
+        }
         return Ok(seen.into_iter().collect());
     }
     pairs(obj)
@@ -366,25 +366,52 @@ fn numeric_assortativity_coefficient(
     snapshot: PyRef<'_, PySnapshot>,
     values: &Bound<'_, PyAny>,
 ) -> PyResult<f64> {
-    let mut integers = HashMap::new();
-    let map: HashMap<String, f64> = mapping(values, "values", |k, v| {
-        let id = check_id(k, "node")?;
-        let number = arg::read(&v, &"a value in values")?;
+    enum Measurement {
+        Integer(core::BigInt),
+        Float(f64),
+    }
+    let items = node_mapping(values, "values", |_, v| {
         if v.is_exact_instance_of::<PyInt>() {
-            integers.insert(id.clone(), crate::lp::int_to_big(&v)?);
+            crate::lp::int_to_big(&v).map(Measurement::Integer)
+        } else {
+            arg::read(&v, &"a value in values").map(Measurement::Float)
         }
-        Ok((id, number))
-    })?
-    .into_iter()
-    .collect();
+    })?;
+    let mut integers = HashMap::new();
+    let mut map = HashMap::new();
+    for (id, value) in items {
+        match value {
+            Measurement::Integer(x) => {
+                integers.insert(id, x);
+            }
+            Measurement::Float(x) => {
+                map.insert(id, x);
+            }
+        }
+    }
     let g = snapshot.inner.clone();
+    if map.is_empty() {
+        return py
+            .compute(move || {
+                known(&g, &integers)?;
+                Ok(alg::integer_assortativity_coefficient(&g, &integers))
+            })
+            .py();
+    }
+    for (id, x) in integers {
+        let value = x.to_f64();
+        if !value.is_finite() {
+            return Err(exc::LimitExceededError::new_err((
+                "a value in values must be in the range of a float",
+            )));
+        }
+        map.insert(id, value);
+    }
     py.compute(move || {
         known(&g, &map)?;
-        Ok(if integers.len() == map.len() {
-            alg::integer_assortativity_coefficient(&g, &integers)
-        } else {
-            alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied())
-        })
+        Ok(alg::numeric_assortativity_coefficient(&g, |id| {
+            map.get(id).copied()
+        }))
     })
     .py()
 }
@@ -398,7 +425,7 @@ fn attribute_assortativity_coefficient(
     labels: &Bound<'_, PyAny>,
 ) -> PyResult<f64> {
     let categories = PyDict::new(py);
-    let map: Vec<(String, usize)> = mapping(labels, "labels", |k, v| {
+    let map = node_mapping(labels, "labels", |_, v| {
         let next = categories.len();
         let id = match categories.get_item(&v)? {
             Some(c) => c.extract::<usize>()?,
@@ -407,7 +434,7 @@ fn attribute_assortativity_coefficient(
                 next
             }
         };
-        Ok((check_id(k, "node")?, id))
+        Ok(id)
     })?;
     let map: HashMap<String, usize> = map.into_iter().collect();
     let g = snapshot.inner.clone();
@@ -879,7 +906,7 @@ macro_rules! matching_check {
 }
 
 matching_check!(
-    /// Whether ``matching`` (pairs or a dict) is a matching of the graph.
+    /// Whether ``matching`` (pairs or a mapping) is a matching of the graph.
     is_matching
 );
 matching_check!(
@@ -1046,9 +1073,7 @@ fn is_proper_coloring(
     snapshot: PyRef<'_, PySnapshot>,
     coloring: &Bound<'_, PyAny>,
 ) -> PyResult<bool> {
-    let items: Vec<(String, usize)> = mapping(coloring, "coloring", |k, v| {
-        Ok((check_id(k, "node")?, arg::read(&v, &"a color")?))
-    })?;
+    let items = node_mapping(coloring, "coloring", |_, v| arg::read(&v, &"a color"))?;
     let g = snapshot.inner.clone();
     py.compute(move || {
         let refs: Vec<(&str, usize)> = items.iter().map(|(a, c)| (a.as_str(), *c)).collect();
@@ -1279,15 +1304,9 @@ fn min_cost_flow<'py>(
     demand: &Bound<'_, PyAny>,
     capacity: Option<&Bound<'_, PyAny>>,
 ) -> Out<'py> {
-    let need: Vec<(String, i128)> = mapping(demand, "demand", |k, v| {
-        Ok((check_id(k, "node")?, arg::read(&v, &"a demand")?))
-    })?;
+    let need = node_mapping(demand, "demand", |_, v| arg::read(&v, &"a demand"))?;
     let entries: Vec<((String, String), u128)> = capacity
-        .map(|c| {
-            mapping(c, "capacity", |k, v| {
-                Ok((extract_pair(k)?, arg::read(&v, &"a capacity")?))
-            })
-        })
+        .map(|c| edge_mapping(c, "capacity", |v| arg::read(&v, &"a capacity")))
         .transpose()?
         .unwrap_or_default();
     let g = snapshot.inner.clone();

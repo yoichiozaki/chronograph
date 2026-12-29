@@ -98,7 +98,7 @@ pub(crate) fn is_index(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
 }
 
 /// [`index`] of an argument that must be `kind` (an int or a number), which ``True`` is not.
-fn to_int<'py>(
+pub(crate) fn to_int<'py>(
     obj: &Bound<'py, PyAny>,
     name: &dyn Display,
     kind: &str,

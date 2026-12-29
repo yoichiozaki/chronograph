@@ -553,6 +553,10 @@ class Arguments(unittest.TestCase):
             for value, leaf in itertools.product((10**400, -(10**400), 10**5000), FLOATS):
                 for parameter, run in self.wrong(leaf, [value], call):
                     found.add((call.label, parameter.name))
+                    if call.label == "algorithms.numeric_assortativity_coefficient" and parameter.name == "values":
+                        # One plain integer is exact but leaves no edge with two measurements.
+                        self.assertTrue(math.isnan(cast(float, run())))
+                        run = self.arguments(call, parameter, {"a": value, "b": 0.0})
                     limit = self.assertRaisesRegex(cg.LimitExceededError, " must be in ")
                     with self.subTest(call.label, parameter=parameter.name, bits=value.bit_length()), limit:
                         run()
@@ -1036,6 +1040,10 @@ class Arguments(unittest.TestCase):
                 lambda x: algorithms.is_proper_coloring(u, x),
                 {"0": 0, "1": 1, "2": 2},
             ),
+            ("algorithms.max_weight_clique", "weights"): (
+                lambda x: algorithms.max_weight_clique(u, x),
+                {"0": 1, "1": 2, "2": 3},
+            ),
             ("algorithms.min_cost_flow", "demand"): (
                 lambda x: algorithms.min_cost_flow(s, x),
                 {"a": -1, "b": 0, "c": 1},
@@ -1089,7 +1097,11 @@ class Arguments(unittest.TestCase):
             ("sparql.query_history", "params"),
             ("sparql.standing_query", "params"),
         }
-        fixed |= {("algorithms.relabel_nodes", "mapping"), ("algorithms.max_weight_clique", "weights")}
+        fixed.add(("algorithms.relabel_nodes", "mapping"))
+        fixed |= {
+            (f"algorithms.{f}", "matching")
+            for f in ("is_matching", "is_maximal_matching", "is_perfect_matching", "bipartite_vertex_cover")
+        }
         fixed |= {
             (f"algorithms.{f}", "labels")
             for f in ("attribute_assortativity_coefficient", "harmonic_function", "local_and_global_consistency")
