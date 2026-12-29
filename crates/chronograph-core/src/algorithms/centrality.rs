@@ -255,7 +255,8 @@ impl<'g> Brandes<'g> {
     /// those arcs form no cycle, all of them count, in a topological order of the counting
     /// arcs. Inside a strongly connected set of them (every zero-weight undirected edge is
     /// one) the number of simple paths is #P-hard to count, so there an arc counts only from
-    /// the endpoint the search settled first.
+    /// the endpoint the search settled first. Arcs into `s`, which no simple path takes, are left
+    /// out before the sets are found, so a cycle through `s` is none.
     fn count(&mut self, s: usize) {
         self.search(s);
         self.source = s;

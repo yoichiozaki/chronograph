@@ -14,7 +14,7 @@ use chronograph_core::algorithms::{
     negative_edge_cycle, single_source_bellman_ford, single_source_bellman_ford_path_length,
     single_source_dijkstra, single_source_dijkstra_path_length,
 };
-use chronograph_core::{Error, Graph, Snapshot, Value};
+use chronograph_core::{BigInt, Error, Graph, Snapshot, Value};
 use common::Rng;
 
 fn name(i: usize) -> String {
@@ -1162,6 +1162,29 @@ fn the_cheapest_parallel_edge_is_chosen_by_exact_cost() {
             w.add_parallel_edge(u, v, None, 1, [("cost", Value::Int(-n - 1))])
                 .unwrap();
             assert!(negative_edge_cycle(&w.commit("cheaper"), "cost").unwrap());
+        }
+    }
+}
+
+#[test]
+fn integer_cutoffs_are_not_rounded() {
+    // Units of 1 and of 1/2: 2^53 + 1 and 2^53 + 3 are no floats.
+    for last in [1.0, 0.5] {
+        let big = (1u64 << 53) + 1;
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        g.add_edge("a", "b", big).unwrap();
+        g.add_edge("b", "c", 1).unwrap();
+        g.set_edge_attr("b", "c", "cost", last).unwrap();
+        let s = g.commit("costs");
+        for (cutoff, reached) in [(-1, 1), (0, 1), (big as i64 - 1, 1), (big as i64, 2)] {
+            let cutoff = BigInt::from(cutoff);
+            let got = single_source_dijkstra_path_length(&s, "a", "cost", cutoff.clone()).unwrap();
+            assert_eq!(got.len(), reached, "{cutoff}");
+        }
+        for cutoff in [BigInt::from(big as i64 + 1), BigInt::from(i64::MAX)] {
+            let got = single_source_dijkstra_path_length(&s, "a", "cost", cutoff).unwrap();
+            assert_eq!(got.len(), 3);
         }
     }
 }

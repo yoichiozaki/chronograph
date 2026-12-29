@@ -445,9 +445,25 @@ fn check_probability(name: &str, x: f64) -> Result<()> {
 /// fails ends the process, so an algorithm whose tables grow with the square of its input asks before it
 /// starts.
 fn check_memory(bytes: u128, what: std::fmt::Arguments<'_>) -> Result<()> {
-    let fits = usize::try_from(bytes).is_ok_and(|bytes| {
+    check_more_memory(0, bytes, what)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes that [`check_more_memory`] takes for all the memory there is.
+    static MEMORY: std::cell::Cell<u128> = const { std::cell::Cell::new(u128::MAX) };
+}
+
+/// [`check_memory`] for `more` bytes of something that already holds `held`.
+fn check_more_memory(held: u128, more: u128, what: std::fmt::Arguments<'_>) -> Result<()> {
+    let bytes = held.saturating_add(more);
+    let fits = usize::try_from(more).is_ok_and(|more| {
+        #[cfg(test)]
+        if bytes > MEMORY.get() {
+            return false;
+        }
         let mut room: Vec<u8> = Vec::new();
-        let fits = room.try_reserve_exact(bytes).is_ok();
+        let fits = room.try_reserve_exact(more).is_ok();
         std::hint::black_box(room);
         fits
     });

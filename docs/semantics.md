@@ -1397,7 +1397,8 @@ An `int` parameter such as a size, a limit, a seed or a timestamp also takes an 
 takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do. The same
 holds for a bound in time, the position of a variable or constraint of a linear program (also as a key
 of a sparse row) and the estimates that a heuristic returns to A*. A `float` parameter takes one whose
-type has `__float__` or else `__index__`. An attribute of the object with such a name does not count.
+type has `__float__` or else `__index__`; the `cutoff` of real costs asks for `__index__` first, because
+it compares an int exactly. An attribute of the object with such a name does not count.
 The annotations tell these parameters apart: `SupportsIndex`, `chronograph.typing.FloatInput`, and `int`
 or `float` for a number that must be one itself.
 The numbers in a graph, a query or a Datalog program (weights, attribute

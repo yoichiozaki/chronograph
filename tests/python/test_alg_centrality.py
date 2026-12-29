@@ -97,6 +97,23 @@ class Centrality(OracleCase):
                     nx.betweenness_centrality_subset(g, sources, targets, normalized=normalized, weight=w),
                 )
 
+    def test_zero_cost_cycles_through_the_source_are_none(self) -> None:
+        arcs = [("s", "a", 0), ("s", "b", 0), ("b", "a", 0)]
+
+        def between(edges: list[tuple[str, str, int]]) -> dict[str, float]:
+            g = cg.Graph(directed=True)
+            g.add_nodes(["s", "a", "b"])
+            g.add_edges(edges)
+            return alg.betweenness_centrality_subset(g.commit(), ["s"], ["a"])
+
+        # Every simple path costs 0. The arc back into the source is on none of them.
+        for edges in (arcs, [*arcs, ("a", "s", 0)]):
+            paths = list(nx.all_simple_paths(nx.DiGraph([(u, v) for u, v, _ in edges]), "s", "a"))
+            self.assertEqual(sorted(paths), [["s", "a"], ["s", "b", "a"]])
+            self.assertEqual(between(edges), {"a": 0.0, "b": sum("b" in p for p in paths) / len(paths), "s": 0.0})
+        # A cycle beside the source: b -> a does not count, for a settles before b.
+        self.assertEqual(between([*arcs, ("a", "b", 0)]), {"a": 0.0, "b": 0.0, "s": 0.0})
+
     def test_parallel_searches_match_networkx_and_any_thread_count(self) -> None:
         # n * (n + adjacency entries) exceeds 2**16, so these run on several threads.
         s, g = random_pair(11, 300, 900, directed=False)
