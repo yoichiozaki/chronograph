@@ -4,6 +4,7 @@
 
 use super::components::weak_components;
 use super::determinant::{Arcs, arborescences};
+use super::disjoint::Dsu;
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search};
 use super::{require_directed, require_nodes, require_undirected, square};
@@ -40,29 +41,6 @@ pub fn is_branching(snapshot: &Snapshot) -> Result<bool> {
     let g = snapshot.frozen();
     require_directed(&g)?;
     Ok(is_forest(snapshot)? && (0..g.n()).all(|v| g.inc(v).len() <= 1))
-}
-
-struct Dsu(Vec<usize>);
-
-impl Dsu {
-    fn new(n: usize) -> Self {
-        Dsu((0..n).collect())
-    }
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.0[x] != x {
-            self.0[x] = self.0[self.0[x]];
-            x = self.0[x];
-        }
-        x
-    }
-    fn union(&mut self, a: usize, b: usize) -> bool {
-        let (a, b) = (self.find(a), self.find(b));
-        if a == b {
-            return false;
-        }
-        self.0[a.max(b)] = a.min(b);
-        true
-    }
 }
 
 fn to_weighted(g: &Frozen, edges: Vec<(usize, usize, u64)>) -> Vec<WeightedEdge> {

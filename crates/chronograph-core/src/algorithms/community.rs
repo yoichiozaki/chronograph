@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use super::cliques::{simple_adj, visit_maximal_cliques};
 use super::coloring::{greedy, smallest_last};
+use super::disjoint::Dsu;
 use super::frozen::Frozen;
 use super::rng::Rng;
 use super::{Halves, NotPartition, block_labels, require_undirected, to_groups};
@@ -922,14 +923,7 @@ pub fn k_clique_communities(snapshot: &Snapshot, k: usize) -> Result<Groups> {
         Ok(())
     })?;
     // Two maximal cliques percolate when they share at least k - 1 nodes.
-    let mut parent: Vec<usize> = (0..cliques.len()).collect();
-    fn find(p: &mut [usize], mut x: usize) -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
-        }
-        x
-    }
+    let mut joined = Dsu::new(cliques.len());
     let mut by_node: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (i, c) in cliques.iter().enumerate() {
         for &v in c {
@@ -944,11 +938,10 @@ pub fn k_clique_communities(snapshot: &Snapshot, k: usize) -> Result<Groups> {
         for (x, &i) in list.iter().enumerate() {
             for &j in &list[x + 1..] {
                 g.tick();
-                if find(&mut parent, i) != find(&mut parent, j)
+                if joined.find(i) != joined.find(j)
                     && sets[i].intersection(&sets[j]).count() >= k - 1
                 {
-                    let (a, b) = (find(&mut parent, i), find(&mut parent, j));
-                    parent[a.max(b)] = a.min(b);
+                    joined.union(i, j);
                 }
             }
         }
@@ -956,7 +949,7 @@ pub fn k_clique_communities(snapshot: &Snapshot, k: usize) -> Result<Groups> {
     let mut groups: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for (i, c) in cliques.iter().enumerate() {
         g.tick();
-        let r = find(&mut parent, i);
+        let r = joined.find(i);
         groups.entry(r).or_default().extend(c.iter().copied());
     }
     Ok(to_groups(

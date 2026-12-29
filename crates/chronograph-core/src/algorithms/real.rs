@@ -29,6 +29,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use super::components::{check_pairs, path_ids};
+use super::disjoint::Dsu;
 use super::fixed::{Exact, Scale, with_exact};
 use super::frozen::{Frozen, NONE};
 use super::{
@@ -1071,20 +1072,11 @@ fn spanning(snapshot: &Snapshot, weight: &str, maximum: bool) -> Result<Vec<Real
             .expect("costs are not NaN")
             .then((a.0, a.1).cmp(&(b.0, b.1)))
     });
-    let mut parent: Vec<usize> = (0..g.n()).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
+    let mut sets = Dsu::new(g.n());
     let mut chosen = Vec::new();
     for (u, v, c) in edges {
         g.tick();
-        let (a, b) = (find(&mut parent, u), find(&mut parent, v));
-        if a != b {
-            parent[a.max(b)] = a.min(b);
+        if sets.union(u, v) {
             chosen.push((u, v, c.float + 0.0)); // Not -0.0.
         }
     }

@@ -84,6 +84,7 @@ mod cuts;
 mod cycles;
 mod dag;
 mod determinant;
+mod disjoint;
 mod distance;
 mod feedback;
 mod flow_check;
