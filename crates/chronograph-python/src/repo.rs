@@ -4,7 +4,7 @@
 //! ``RepositoryServer``). File-system and network work runs with the interpreter detached.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use chronograph_core as core;
@@ -12,7 +12,7 @@ use core::Remote;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
-use pyo3::types::{PyBool, PyDict, PyList, PyString};
+use pyo3::types::{PyDict, PyList, PyString};
 
 use crate::arg::{self, Items};
 use crate::cancel::{self, Compute, Failure, list, program};
@@ -511,7 +511,7 @@ impl PyRepository {
             multigraph,
             implied_nodes,
             resolve: Resolve::read(resolve)?,
-            state: TxState::Ready,
+            state: Mutex::new(TxState::Ready),
         })
     }
 
@@ -1003,9 +1003,9 @@ impl Check {
         program(|py| {
             let version = PySnapshot::from(version.clone());
             let answer = function.bind(py).call1((version,))?;
-            match answer.cast::<PyBool>() {
-                Ok(answer) if answer.is_true() => Ok(()),
-                Ok(_) => Err(exc::InvalidValueError::new_err((format!(
+            match answer.extract::<bool>() {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(exc::InvalidValueError::new_err((format!(
                     "the check refuses the version for ref {:?}",
                     self.name
                 ),))),
@@ -1025,6 +1025,8 @@ enum TxState {
         base: Option<core::Snapshot>,
         graph: Py<PyGraph>,
     },
+    /// The block has ended, and its version is on the way to the ref.
+    Publishing,
     /// After a normal exit: the published version, or the unchanged tip (`None` if the ref
     /// does not exist and the block changed nothing).
     Committed(Option<core::Snapshot>),
@@ -1033,7 +1035,7 @@ enum TxState {
 }
 
 /// One change of a repository ref as a context manager (see ``Repository.transaction``).
-#[pyclass(name = "Transaction", module = "chronograph", weakref)]
+#[pyclass(name = "Transaction", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyTransaction {
     repo: Py<PyRepository>,
     name: String,
@@ -1044,10 +1046,52 @@ pub(crate) struct PyTransaction {
     implied_nodes: bool,
     resolve: Resolve,
     check: Check,
-    state: TxState,
+    /// Locked only to read or to replace it, never while other code runs: the check, a resolver and
+    /// other threads may look at the transaction.
+    state: Mutex<TxState>,
 }
 
 impl PyTransaction {
+    fn state(&self) -> MutexGuard<'_, TxState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Begins the block with what `open` makes. There is one block, however many threads try.
+    fn enter(
+        &self,
+        py: Python<'_>,
+        open: impl FnOnce() -> PyResult<(Option<core::Snapshot>, Py<PyGraph>)>,
+    ) -> PyResult<Py<PyGraph>> {
+        let only_once = || PyRuntimeError::new_err("a Transaction can be entered only once");
+        if !matches!(*self.state(), TxState::Ready) {
+            return Err(only_once());
+        }
+        let (base, graph) = open()?;
+        let entered = graph.clone_ref(py);
+        let mut state = self.state();
+        if !matches!(*state, TxState::Ready) {
+            return Err(only_once());
+        }
+        *state = TxState::Open { base, graph };
+        Ok(entered)
+    }
+
+    /// Ends the block: what it began with, and its graph.
+    fn leave(&self) -> PyResult<(Option<core::Snapshot>, Py<PyGraph>)> {
+        let mut state = self.state();
+        match std::mem::replace(&mut *state, TxState::Publishing) {
+            TxState::Open { base, graph } => Ok((base, graph)),
+            other => {
+                *state = other;
+                Err(PyRuntimeError::new_err("the Transaction is not active"))
+            }
+        }
+    }
+
+    fn finish(&self, end: TxState) {
+        *self.state() = end;
+    }
+
     /// `InvalidArgument` if the tip is a graph of another kind than the one asked for.
     fn check_kind(&self, tip: &core::Snapshot) -> core::Result<()> {
         let kinds = [
@@ -1078,46 +1122,35 @@ impl PyTransaction {
 
 #[pymethods]
 impl PyTransaction {
-    fn __enter__(&mut self, py: Python<'_>) -> PyResult<Py<PyGraph>> {
-        if !matches!(self.state, TxState::Ready) {
-            return Err(PyRuntimeError::new_err(
-                "a Transaction can be entered only once",
-            ));
-        }
-        let base = self.repo.get().tip(py, &self.name)?;
-        let graph = match &base {
-            Some(tip) => {
-                self.check_kind(tip).py()?;
-                tip.branch()
-            }
-            None if self.multigraph == Some(true) => {
-                core::Graph::new_multi(self.directed.unwrap_or(true))
-            }
-            None => core::Graph::new(self.directed.unwrap_or(true)),
-        };
-        let graph = Py::new(py, PyGraph::wrap(graph))?;
-        self.state = TxState::Open {
-            base,
-            graph: graph.clone_ref(py),
-        };
-        Ok(graph)
+    fn __enter__(&self, py: Python<'_>) -> PyResult<Py<PyGraph>> {
+        self.enter(py, || {
+            let base = self.repo.get().tip(py, &self.name)?;
+            let graph = match &base {
+                Some(tip) => {
+                    self.check_kind(tip).py()?;
+                    tip.branch()
+                }
+                None if self.multigraph == Some(true) => {
+                    core::Graph::new_multi(self.directed.unwrap_or(true))
+                }
+                None => core::Graph::new(self.directed.unwrap_or(true)),
+            };
+            Ok((base, Py::new(py, PyGraph::wrap(graph))?))
+        })
     }
 
     #[pyo3(signature = (exc_type, exc_value, traceback))]
     fn __exit__(
-        &mut self,
+        &self,
         py: Python<'_>,
         exc_type: &Bound<'_, PyAny>,
         exc_value: &Bound<'_, PyAny>,
         traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
         let _ = (exc_value, traceback);
-        let state = std::mem::replace(&mut self.state, TxState::Aborted);
-        let TxState::Open { base, graph } = state else {
-            self.state = state;
-            return Err(PyRuntimeError::new_err("the Transaction is not active"));
-        };
+        let (base, graph) = self.leave()?;
         if !exc_type.is_none() {
+            self.finish(TxState::Aborted);
             return Ok(false);
         }
         let repo = &self.repo.get().inner;
@@ -1148,8 +1181,12 @@ impl PyTransaction {
                 Ok(Some(published))
             })
         };
-        self.state = TxState::Committed(graph.get().taken(py, publish)?);
-        Ok(false)
+        let published = graph.get().taken(py, publish);
+        self.finish(match &published {
+            Ok(version) => TxState::Committed(version.clone()),
+            Err(_) => TxState::Aborted,
+        });
+        published.map(|_| false)
     }
 
     /// The published version after a successful ``with`` block. If the block neither edited nor
@@ -1157,7 +1194,7 @@ impl PyTransaction {
     /// exist. None before the end of the block, too, and if it raised.
     #[getter]
     fn snapshot(&self) -> Option<PySnapshot> {
-        match &self.state {
+        match &*self.state() {
             TxState::Committed(Some(s)) => Some(PySnapshot::from(s.clone())),
             _ => None,
         }
@@ -1169,22 +1206,18 @@ impl PyTransaction {
         &self.name
     }
 
+    /// Without a ``__clear__``: a cycle through ``check`` or ``resolve`` is broken at the other objects
+    /// in it.
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.repo)?;
         visit.call(&self.check.function)?;
         if let Resolve::Ask(function) = &self.resolve {
             visit.call(function)?;
         }
-        match &self.state {
-            TxState::Open { graph, .. } => visit.call(graph),
+        match self.state.try_lock().as_deref() {
+            Ok(TxState::Open { graph, .. }) => visit.call(graph),
             _ => Ok(()),
         }
-    }
-
-    fn __clear__(&mut self) {
-        self.check.function = None;
-        self.resolve = Resolve::Always(core::Resolution::Unresolved);
-        self.state = TxState::Aborted;
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
@@ -1192,9 +1225,10 @@ impl PyTransaction {
     }
 
     fn __repr__(&self) -> String {
-        let state = match self.state {
+        let state = match *self.state() {
             TxState::Ready => "ready",
             TxState::Open { .. } => "open",
+            TxState::Publishing => "publishing",
             TxState::Committed(_) => "committed",
             TxState::Aborted => "aborted",
         };
