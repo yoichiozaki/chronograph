@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use super::frozen::Frozen;
-use super::operators::complement_edges;
+use super::operators::{complement_edges, missing_pairs};
 use super::portable::ln;
 use super::search::INF;
 use super::{NodeMap, check_memory, check_probability, require_undirected, square, to_ids, to_map};
@@ -38,37 +38,34 @@ fn pairs_of(
                 format_args!("a score for each of the {count} pairs without an edge"),
             )?;
             let mut out = Vec::with_capacity(count as usize);
-            for u in 0..g.n() {
-                for v in u + 1..g.n() {
-                    if !g.has_edge(u, v) {
-                        out.push((u, v));
-                    }
-                }
-            }
+            out.extend(missing_pairs(g));
             Ok(out)
         }
     }
 }
 
-fn common_list(g: &Frozen, u: usize, v: usize) -> Vec<usize> {
+fn intersection(g: &Frozen, u: usize, v: usize) -> impl Iterator<Item = usize> + '_ {
     let (a, b) = (g.out(u), g.out(v));
     let (mut i, mut j) = (0, 0);
-    let mut out = Vec::new();
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                let w = a[i] as usize;
-                if w != u && w != v {
-                    out.push(w);
+    std::iter::from_fn(move || {
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    let w = a[i] as usize;
+                    i += 1;
+                    j += 1;
+                    return Some(w);
                 }
-                i += 1;
-                j += 1;
             }
         }
-    }
-    out
+        None
+    })
+}
+
+fn common_list(g: &Frozen, u: usize, v: usize) -> impl Iterator<Item = usize> + '_ {
+    intersection(g, u, v).filter(move |&w| w != u && w != v)
 }
 
 fn score_pairs(
@@ -101,9 +98,12 @@ pub fn jaccard_coefficient(
 ) -> Result<Vec<ScoredPair>> {
     score_pairs(snapshot, pairs, |g, u, v| {
         let (a, b) = (g.out(u), g.out(v));
-        let inter = a.iter().filter(|x| b.binary_search(x).is_ok()).count();
-        let union = a.len() + b.len() - inter;
-        let common = common_list(g, u, v).len();
+        let mut union = a.len() + b.len();
+        let mut common = 0;
+        for w in intersection(g, u, v) {
+            union -= 1;
+            common += usize::from(w != u && w != v);
+        }
         if union == 0 {
             0.0
         } else {
@@ -119,7 +119,6 @@ pub fn adamic_adar_index(
 ) -> Result<Vec<ScoredPair>> {
     score_pairs(snapshot, pairs, |g, u, v| {
         common_list(g, u, v)
-            .into_iter()
             .map(|w| 1.0 / ln(g.degree(w) as f64))
             .sum()
     })
@@ -131,10 +130,7 @@ pub fn resource_allocation_index(
     pairs: Option<&[(&str, &str)]>,
 ) -> Result<Vec<ScoredPair>> {
     score_pairs(snapshot, pairs, |g, u, v| {
-        common_list(g, u, v)
-            .into_iter()
-            .map(|w| 1.0 / g.degree(w) as f64)
-            .sum()
+        common_list(g, u, v).map(|w| 1.0 / g.degree(w) as f64).sum()
     })
 }
 
@@ -144,8 +140,19 @@ pub fn preferential_attachment(
     pairs: Option<&[(&str, &str)]>,
 ) -> Result<Vec<ScoredPair>> {
     score_pairs(snapshot, pairs, |g, u, v| {
-        (g.degree(u) * g.degree(v)) as f64
+        degree_product(g.degree(u), g.degree(v))
     })
+}
+
+fn degree_product(a: usize, b: usize) -> f64 {
+    (a as u128 * b as u128) as f64
+}
+
+#[test]
+fn degree_products_are_not_limited_to_one_machine_word() {
+    assert_eq!(degree_product(65536, 65536), 4294967296.0);
+    let high = 1usize << (usize::BITS / 2);
+    assert_eq!(degree_product(high, high), 2f64.powi(usize::BITS as i32));
 }
 
 /// Common-neighbor and centrality based parameterized algorithm (CCPA, Ahmad et al.):
@@ -214,7 +221,7 @@ pub fn common_neighbor_centrality(
         }
     }
     let scored = pairs.iter().zip(&dist_of).map(|(&(u, v), &d)| {
-        let cn = common_list(&g, u, v).len() as f64;
+        let cn = common_list(&g, u, v).count() as f64;
         let score = if d == INF {
             alpha * cn
         } else {

@@ -523,6 +523,24 @@ fn edge_ids(g: &Frozen) -> (Vec<usize>, Vec<(usize, usize, u64)>) {
     (id, edges)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PARITY_WORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn short_cycles_probe_only_their_own_edges() {
+    for n in [24, 32] {
+        let graph = super::generators::complete_graph(n, false).unwrap();
+        PARITY_WORDS.set(0);
+        let basis = minimum_cycle_basis(&graph, false).unwrap();
+        let rank = (n - 1) * (n - 2) / 2;
+        assert_eq!(basis.len(), rank);
+        assert!(basis.iter().all(|cycle| cycle.len() == 3));
+        assert_eq!(PARITY_WORDS.get(), 3 * rank * (rank - 1) / 2);
+    }
+}
+
 /// A minimum-weight cycle basis of an undirected graph (de Pina's algorithm, as in NetworkX):
 /// `m - n + c` cycles of least total weight (hops when unweighted) that form a basis. Cycles
 /// start at their smallest node; the basis is sorted by cycle length, then nodes.
@@ -627,20 +645,15 @@ pub fn minimum_cycle_basis(snapshot: &Snapshot, weighted: bool) -> Result<Vec<Ve
         let cycle_edges: Vec<usize> = (0..m).filter(|&e| count[e] == 1).collect();
         let cost: u128 = cycle_edges.iter().map(|&e| wt(e)).sum();
         basis.push((cost, cycle_order(&edges, &cycle_edges)));
-        let mut cycle_vec = vec![0u64; words];
-        for &e in &cycle_edges {
-            cycle_vec[e / 64] |= 1 << (e % 64);
-        }
         for o in orth.iter_mut() {
-            g.tick_by(1 + words / 32);
-            let odd = o
+            g.tick_by(1 + cycle_edges.len() / 32);
+            #[cfg(test)]
+            PARITY_WORDS.set(PARITY_WORDS.get() + cycle_edges.len());
+            let odd = cycle_edges
                 .iter()
-                .zip(&cycle_vec)
-                .map(|(a, b)| (a & b).count_ones())
-                .sum::<u32>()
-                % 2
-                == 1;
+                .fold(false, |parity, &e| parity ^ bit(o, e));
             if odd {
+                g.tick_by(1 + words / 32);
                 for (a, b) in o.iter_mut().zip(&base) {
                     *a ^= b;
                 }

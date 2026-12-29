@@ -218,15 +218,29 @@ pub fn complement(snapshot: &Snapshot) -> Result<Snapshot> {
     let g = snapshot.frozen();
     edges_fit(complement_edges(&g))?;
     let mut edges: Large<Edges> = Large::new(Vec::new());
-    for u in 0..g.n() {
-        let start = if g.directed { 0 } else { u + 1 };
-        for v in start..g.n() {
-            if u != v && !g.has_edge(u, v) {
-                edges.push((g.id(u), g.id(v), 1));
-            }
-        }
+    for (u, v) in missing_pairs(&g) {
+        edges.push((g.id(u), g.id(v), 1));
     }
     new_snapshot(g.directed, &g.ids, &edges, "complement")
+}
+
+/// Walk the gaps between successive neighbors in each sorted row.
+pub(super) fn missing_pairs(g: &Frozen) -> impl Iterator<Item = (usize, usize)> + '_ {
+    (0..g.n()).flat_map(move |u| {
+        let mut start = if g.directed { 0 } else { u + 1 };
+        g.out(u)
+            .iter()
+            .map(|&v| v as usize)
+            .chain([g.n()])
+            .flat_map(move |end| {
+                let gap = start..end;
+                start = start.max(end.saturating_add(1));
+                gap.filter(move |&v| u != v).map(move |v| {
+                    g.tick();
+                    (u, v)
+                })
+            })
+    })
 }
 
 /// The number of edges that are not self-loops.
