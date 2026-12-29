@@ -7,7 +7,7 @@ use chronograph_core::datalog::DatalogOptions;
 use chronograph_core::ontology::{
     AlignOptions, Correspondence, Entailments, EntityKind, Explanation, Inconsistency,
     IntegrateOptions, PairOptions, Profile, Reasoner, Relation, Repair, RepairMethod,
-    RepairOptions, Vocabulary, align, evaluate, generate_pair, integrate, repair, rule_table,
+    RepairOptions, Vocabulary, align_on, evaluate, generate_pair, integrate, repair_on, rule_table,
 };
 use chronograph_core::rdf::{self, Format, Prefixes};
 use chronograph_core::{Snapshot, UpdatePolicy};
@@ -423,7 +423,11 @@ pub(crate) fn run(
                 .with_structural(a.bool_or("structural", d.structural)?)
                 .with_properties(a.bool_or("properties", d.properties)?)
                 .with_subsumptions(a.bool_or("subsumptions", d.subsumptions)?);
-            Output::Value(correspondences_json(&align(&x, &y, &options)?))
+            Output::Value(correspondences_json(&align_on(
+                (&x, &a.graphs("left_graph")?),
+                (&y, &a.graphs("right_graph")?),
+                &options,
+            )?))
         }
         "ontology_evaluate" => {
             let e = evaluate(
@@ -443,9 +447,9 @@ pub(crate) fn run(
         "ontology_repair" => {
             let (x, y) = (snapshot("a")?, snapshot("b")?);
             let alignment = read_alignment(a, "alignment")?;
-            Output::Value(repair_json(&repair(
-                &x,
-                &y,
+            Output::Value(repair_json(&repair_on(
+                (&x, &a.graphs("left_graph")?),
+                (&y, &a.graphs("right_graph")?),
                 &alignment,
                 &repair_options(a)?,
             )?))
@@ -460,12 +464,19 @@ pub(crate) fn run(
                     a.field("vocabulary")
                 ))
             })?;
-            let options = IntegrateOptions::new()
+            let mut options = IntegrateOptions::new()
                 .with_repair(a.bool_or("repair", true)?)
                 .with_repair_options(repair_options(a)?)
                 .with_vocabulary(vocabulary)
                 .with_provenance(a.str_or("provenance", "chronograph.ontology")?)
-                .with_message(a.str_or("message", "integrate")?);
+                .with_message(a.str_or("message", "integrate")?)
+                .with_left_graphs(a.graphs("left_graph")?);
+            if let Some(graphs) = a.opt_graphs("right_graph")? {
+                options = options.with_right_graphs(graphs);
+            }
+            if let Some(graph) = a.nullable_str("graph")? {
+                options = options.with_graph(graph);
+            }
             let out = integrate(&x, &y, &alignment, &options)?;
             let r = &out.report;
             let u = |x: usize| uint(x as u128);
@@ -735,6 +746,76 @@ mod tests {
                 "<http://ex/tom> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> {line}\n"
             );
             assert!(nquads.contains(&inferred), "{nquads}");
+        }
+    }
+
+    #[test]
+    fn two_ontologies_in_the_graphs_of_a_dataset() {
+        let mut s = Session::new();
+        let owl = "http://www.w3.org/2002/07/owl#";
+        let zoo = format!(
+            "<http://a/Cat> a <{owl}Class> . <http://a/Dog> a <{owl}Class> ; <{owl}disjointWith> <http://a/Cat> ."
+        );
+        let vet = format!(
+            "<http://b/Cat> a <{owl}Class> . <http://b/Dog> a <{owl}Class> ; <{owl}equivalentClass> <http://b/Cat> ."
+        );
+        let dataset = format!("<urn:zoo> {{ {zoo} }} <urn:vet> {{ {vet} }}");
+        for doc in [&dataset, &zoo, &vet] {
+            ok(
+                &mut s,
+                &format!(r#"{{"op":"rdf_parse","data":"{doc}","format":"trig"}}"#),
+            );
+        }
+        // The first snapshot has both ontologies, the other two have one each.
+        let one = r#""a":1,"b":1,"left_graph":"urn:zoo","right_graph":["urn:vet"]"#;
+        let two = r#""a":2,"b":3"#;
+        let mut both = |op: &str, more: &str| {
+            [one, two].map(|sides| {
+                let request = format!(r#"{{"op":"{op}",{sides}{more}}}"#);
+                ok(&mut s, &request)
+            })
+        };
+        let [found, expected] = both("ontology_align", "");
+        assert_eq!(found, expected);
+        assert!(found.to_text().contains("http://b/Dog"));
+        let alignment = format!(r#","alignment":{}"#, found.to_text());
+        let [found, expected] = both("ontology_repair", &alignment);
+        assert_eq!(found, expected);
+        assert_ne!(found.at("removed"), &Json::Arr(vec![]));
+        let [found, expected] = both("ontology_integrate", &alignment);
+        for field in ["taxonomy", "correspondences", "repair"] {
+            assert_eq!(found.at(field), expected.at(field), "{field}");
+        }
+
+        let mut graphs = |request: &str| {
+            let request = format!(r#"{{"op":"ontology_integrate"{alignment},{request}}}"#);
+            let made = ok(&mut s, &request).at("snapshot").to_text();
+            let request = format!(r#"{{"op":"rdf_serialize","snapshot":{made},"format":"nq"}}"#);
+            let Json::Str(nquads) = ok(&mut s, &request).at("data").clone() else {
+                panic!("N-Quads")
+            };
+            ["<urn:zoo> .", "<urn:vet> .", "<urn:new> .", "Class> ."]
+                .map(|end| nquads.lines().any(|line| line.ends_with(end)))
+        };
+        // Into the graph that is read, into another one, and into the default graph.
+        assert_eq!(graphs(one), [true, true, false, false]);
+        let into = |graph: &str| format!(r#"{one},"graph":{graph}"#);
+        assert_eq!(graphs(&into(r#""urn:new""#)), [true, true, true, false]);
+        assert_eq!(graphs(&into("null")), [true, true, false, true]);
+        // Without the field the named graphs of `b` come along, with null they do not.
+        assert_eq!(graphs(r#""a":2,"b":1"#), [true, true, false, true]);
+        let alone = r#""a":2,"b":1,"right_graph":null"#;
+        assert_eq!(graphs(alone), [false, false, false, true]);
+
+        for (request, name) in [
+            (r#""left_graph":["urn:zoo","urn:vet"]"#, "InvalidValueError"),
+            (r#""right_graph":[]"#, "InvalidValueError"),
+            (r#""left_graph":1"#, "RequestError"),
+            (r#""graph":["urn:new"]"#, "RequestError"),
+        ] {
+            let request =
+                format!(r#"{{"op":"ontology_integrate","a":1,"b":1,"alignment":[],{request}}}"#);
+            assert_eq!(err(&mut s, &request).at("name"), &Json::Str(name.into()));
         }
     }
 

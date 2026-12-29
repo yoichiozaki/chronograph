@@ -7,7 +7,7 @@ use core::datalog::DatalogOptions;
 use core::ontology::{
     AlignOptions, Correspondence, Entailments, EntityKind, Explanation, Inconsistency,
     IntegrateOptions, PairOptions, Profile, Reasoner, Relation, Repair, RepairMethod,
-    RepairOptions, Vocabulary, align, evaluate, generate_pair, integrate, repair, rule_table,
+    RepairOptions, Vocabulary, align_on, evaluate, generate_pair, integrate, repair_on, rule_table,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -321,7 +321,8 @@ fn alignment_arg(items: &Bound<'_, PyAny>) -> PyResult<Vec<Correspondence>> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (a, b, threshold, structural, properties, subsumptions))]
+#[pyo3(signature = (a, b, threshold, structural, properties, subsumptions, left_graphs, right_graphs))]
+#[allow(clippy::too_many_arguments)]
 fn _ontology_align(
     py: Python<'_>,
     a: PyRef<'_, PySnapshot>,
@@ -330,14 +331,19 @@ fn _ontology_align(
     structural: bool,
     properties: bool,
     subsumptions: bool,
+    left_graphs: GraphNames,
+    right_graphs: GraphNames,
 ) -> PyResult<Vec<CorrespondenceTuple>> {
+    let (left, right) = (graphs_arg(&left_graphs)?, graphs_arg(&right_graphs)?);
     let (a, b) = (a.inner.clone(), b.inner.clone());
     let options = AlignOptions::new()
         .with_threshold(threshold)
         .with_structural(structural)
         .with_properties(properties)
         .with_subsumptions(subsumptions);
-    let found = py.compute(move || align(&a, &b, &options)).py()?;
+    let found = py
+        .compute(move || align_on((&a, &left), (&b, &right), &options))
+        .py()?;
     Ok(found.iter().map(correspondence_tuple).collect())
 }
 
@@ -422,7 +428,7 @@ fn repair_options(
 }
 
 #[pyfunction]
-#[pyo3(signature = (a, b, alignment, method, profile, exact_limit, max_nodes))]
+#[pyo3(signature = (a, b, alignment, method, profile, exact_limit, max_nodes, left_graphs, right_graphs))]
 #[allow(clippy::too_many_arguments)]
 fn _ontology_repair(
     py: Python<'_>,
@@ -433,12 +439,15 @@ fn _ontology_repair(
     profile: &str,
     #[pyo3(from_py_with = arg::exact_limit)] exact_limit: usize,
     #[pyo3(from_py_with = arg::max_nodes)] max_nodes: u64,
+    left_graphs: GraphNames,
+    right_graphs: GraphNames,
 ) -> PyResult<RepairTuple> {
+    let (left, right) = (graphs_arg(&left_graphs)?, graphs_arg(&right_graphs)?);
     let (a, b) = (a.inner.clone(), b.inner.clone());
     let alignment = alignment_arg(alignment)?;
     let options = repair_options(method, profile, exact_limit, max_nodes)?;
     let r = py
-        .compute(move || repair(&a, &b, &alignment, &options))
+        .compute(move || repair_on((&a, &left), (&b, &right), &alignment, &options))
         .py()?;
     Ok(repair_tuple(r))
 }
@@ -452,8 +461,10 @@ type IntegrationTuple<'py> = (
     Bound<'py, PyDict>,
 );
 
+/// `right_graphs` is `None` for the default graph with the named graphs beside it, and `graph` holds one
+/// name, or none for the graph of `a` that is read.
 #[pyfunction]
-#[pyo3(signature = (a, b, alignment, repair, method, profile, exact_limit, max_nodes, vocabulary, provenance, message))]
+#[pyo3(signature = (a, b, alignment, repair, method, profile, exact_limit, max_nodes, vocabulary, provenance, message, left_graphs, right_graphs, graph))]
 #[allow(clippy::too_many_arguments)]
 fn _ontology_integrate<'py>(
     py: Python<'py>,
@@ -468,6 +479,9 @@ fn _ontology_integrate<'py>(
     vocabulary: &str,
     provenance: String,
     message: String,
+    left_graphs: GraphNames,
+    right_graphs: Option<GraphNames>,
+    graph: GraphNames,
 ) -> PyResult<IntegrationTuple<'py>> {
     let (a, b) = (a.inner.clone(), b.inner.clone());
     let alignment = alignment_arg(alignment)?;
@@ -476,12 +490,19 @@ fn _ontology_integrate<'py>(
             "vocabulary must be 'owl' or 'skos', not '{vocabulary}'"
         ))
     })?;
-    let options = IntegrateOptions::new()
+    let mut options = IntegrateOptions::new()
         .with_repair(repair)
         .with_repair_options(repair_options(method, profile, exact_limit, max_nodes)?)
         .with_vocabulary(vocabulary)
         .with_provenance(provenance)
-        .with_message(message);
+        .with_message(message)
+        .with_left_graphs(graphs_arg(&left_graphs)?);
+    if let Some(right) = &right_graphs {
+        options = options.with_right_graphs(graphs_arg(right)?);
+    }
+    if let Some(graph) = graph.first() {
+        options = options.with_graph(graph.as_deref());
+    }
     let out = py
         .compute(move || integrate(&a, &b, &alignment, &options))
         .py()?;
