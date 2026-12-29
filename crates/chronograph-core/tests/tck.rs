@@ -1133,6 +1133,10 @@ const EXCLUDED_FOR: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "conversions",
+        &["expected InvalidArgumentValue, got the rows [["],
+    ),
+    (
         "deleted elements",
         &[
             "no row matches [Str(\"T\")] in [[null]]",
@@ -1147,13 +1151,8 @@ const EXCLUDED_FOR: &[(&str, &[&str])] = &[
             "an expression in WITH needs a name",
         ],
     ),
-    ("named paths", &["named paths (p = ...) are not supported"]),
     ("nondeterminism", &["unknown function rand()"]),
     ("parallel edges", &[" already exists"]),
-    (
-        "pattern comprehensions",
-        &["a pattern can be used as a predicate only in WHERE"],
-    ),
     (
         "repeated relationships",
         &["expected RelationshipUniquenessViolation, got the rows []"],
@@ -1174,6 +1173,7 @@ const EXCLUDED_FOR: &[(&str, &[&str])] = &[
             "InvalidArgumentType is raised only when a row reaches it, not at compile time",
             "VariableTypeConflict is raised only when a row reaches it, not at compile time",
             // No row reaches it in the graph of the scenario.
+            "expected InvalidArgumentType, got the rows []",
             "expected VariableTypeConflict, got the rows []",
         ],
     ),
@@ -1481,7 +1481,7 @@ fn single_faults_are_reported_in_their_phase() {
             "VariableAlreadyBound",
             Phase::Compile,
         ),
-        // `nodes()` is not a function here.
+        // The scenario calls `nodes()` with the pattern, which no other function takes either.
         (
             "Pattern1 [24]",
             "MATCH (n) SET n.prop = (n)-[:REL]->()",
@@ -1494,7 +1494,7 @@ fn single_faults_are_reported_in_their_phase() {
             "UnexpectedSyntax",
             Phase::Compile,
         ),
-        // The pattern has a name, or is a comprehension.
+        // Without the comprehension and the named path of the scenarios.
         (
             "Aggregation6 [5]",
             "MATCH (n) RETURN percentileDisc(0.90, degree(n) + 1)",
@@ -1513,15 +1513,15 @@ fn single_faults_are_reported_in_their_phase() {
             panic!("{origin}: {query}: {why}");
         }
     }
-    // TypeConversion1 [5] and 4 [10], whose pattern has a name for the case of a path. (`toInteger` and
-    // `toFloat` give null, and `toString` the ID of a node, as documented.)
+    // TypeConversion1 [5] and what holds of 4 [10]. (`toInteger` and `toFloat` give null, and `toString`
+    // the ID of a node, as documented.)
     for (function, invalid) in [
-        ("toBoolean", "[], {}, 1.0, n, r"),
-        ("toString", "[], {}, r"),
+        ("toBoolean", "[], {}, 1.0, n, r, p"),
+        ("toString", "[], {}, r, p"),
     ] {
         for value in invalid.split(", ") {
             let query =
-                format!("MATCH (n)-[r]->() RETURN [x IN [null, {value}] | {function}(x)] AS list");
+                format!("MATCH p = (n)-[r]->() RETURN [x IN [null, {value}] | {function}(x)] AS list");
             let expected = Expected {
                 detail: "InvalidArgumentValue",
                 phase: Phase::Run,

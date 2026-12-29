@@ -357,7 +357,16 @@ const NAMED_PATH: &str = "named path";
 impl Segment {
     /// What `e` gives, if the statement says so. (Any expression can also give null.)
     fn holds(&self, e: &Expr) -> Option<Held> {
+        self.holds_in(e, &[])
+    }
+
+    /// The same inside of comprehensions, with what their variables hold, the innermost one last.
+    fn holds_in(&self, e: &Expr, locals: &[(&str, Option<Held>)]) -> Option<Held> {
+        let holds = |x: &Expr| self.holds_in(x, locals);
         match e {
+            Expr::Var(v) if locals.iter().any(|(local, _)| local == v) => {
+                locals.iter().rfind(|(local, _)| local == v)?.1
+            }
             Expr::Var(v) if self.given.contains(v) => self.held.get(v).copied(),
             Expr::Var(v) => Some(match (*self.kinds.get(v)?)? {
                 "node" => Held::Node,
@@ -365,37 +374,71 @@ impl Segment {
                 // (A path is a list of relationships.)
                 _ => Held::Relationship,
             }),
-            Expr::List(items) => self.all_hold(items).map(Held::listed),
+            Expr::List(items) => self.all_hold(items, locals).map(Held::listed),
             Expr::Case { whens, default, .. } => {
-                self.all_hold(whens.iter().map(|(_, x)| x).chain(default.as_deref()))
+                self.all_hold(whens.iter().map(|(_, x)| x).chain(default.as_deref()), locals)
             }
             // (With a text in the brackets, it can be a property.)
             Expr::Index(x, i) if matches!(**i, Expr::Lit(Value::Int(_))) => {
-                self.holds(x)?.element()
+                holds(x)?.element()
             }
-            Expr::Slice(x, ..) => self.holds(x)?.part(),
+            Expr::Slice(x, ..) => holds(x)?.part(),
             Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
                 ("startnode" | "endnode" | "nodes", _) => Some(Held::Node),
                 ("relationships", _) => Some(Held::Relationship),
-                ("id", [x]) => Some(match self.holds(x)? {
+                ("id", [x]) => Some(match holds(x)? {
                     Held::Node => Held::Node,
                     _ => Held::Ends(Some(0)),
                 }),
-                ("collect", [x]) => self.holds(x).map(Held::listed),
-                ("min" | "max", [x]) => self.holds(x),
-                ("head" | "last", [x]) => self.holds(x)?.element(),
-                ("tail", [x]) => self.holds(x)?.part(),
-                ("coalesce", _) => self.all_hold(args),
+                ("collect", [x]) => holds(x).map(Held::listed),
+                ("min" | "max", [x]) => holds(x),
+                ("head" | "last", [x]) => holds(x)?.element(),
+                ("tail", [x]) => holds(x)?.part(),
+                ("coalesce", _) => self.all_hold(args, locals),
                 _ => None,
             },
+            Expr::ListComp { var, list, map, .. } => {
+                let list = holds(list);
+                match map {
+                    None => list?.part(),
+                    Some(map) => {
+                        let local = (&**var, list.and_then(Held::element));
+                        let inner = [locals, &[local]].concat();
+                        self.holds_in(map, &inner).map(Held::listed)
+                    }
+                }
+            }
+            Expr::Collect(_, query) => {
+                let [
+                    Clause { kind: ClauseKind::Match { patterns, .. }, .. },
+                    Clause { kind: ClauseKind::Return(p), .. },
+                ] = &query.clauses[..]
+                else {
+                    return None;
+                };
+                let mut inner = locals.to_vec();
+                for p in patterns {
+                    let nodes = [&p.start].into_iter().chain(p.steps.iter().map(|(_, n)| n));
+                    let nodes = nodes.filter_map(|n| n.var.as_deref());
+                    inner.extend(nodes.map(|v| (v, Some(Held::Node))));
+                    let rels = p.steps.iter().filter_map(|(r, _)| r.var.as_deref());
+                    inner.extend(rels.map(|v| (v, Some(Held::Relationship))));
+                    inner.extend(p.path.as_deref().map(|v| (v, None)));
+                }
+                self.holds_in(&p.items[0].0, &inner).map(Held::listed)
+            }
             _ => None,
         }
     }
 
     /// What every one of `exprs` gives, if they agree. (`null` does with all.)
-    fn all_hold<'e>(&self, exprs: impl IntoIterator<Item = &'e Expr>) -> Option<Held> {
+    fn all_hold<'e>(
+        &self,
+        exprs: impl IntoIterator<Item = &'e Expr>,
+        locals: &[(&str, Option<Held>)],
+    ) -> Option<Held> {
         let exprs = exprs.into_iter().filter(|e| !matches!(e, Expr::Null));
-        let held = exprs.map(|e| self.holds(e));
+        let held = exprs.map(|e| self.holds_in(e, locals));
         held.reduce(|a, b| a?.or(b?)).flatten()
     }
 }
