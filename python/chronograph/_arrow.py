@@ -686,7 +686,7 @@ def from_arrow(
     id: str = "id",
     directed: bool = True,
     multigraph: bool = False,
-    default_weight: int = 1,
+    default_weight: SupportsIndex = 1,
     message: str = "",
     timestamp: SupportsIndex | None = None,
 ) -> Snapshot:

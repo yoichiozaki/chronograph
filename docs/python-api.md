@@ -127,7 +127,9 @@ except cg.AttributeNotFoundError as exc:
 ```
 
 Removing a node or edge removes its attributes. Weights stay separate from attributes: they are
-the exact integers the indexes use, while attributes hold free-form data.
+the exact integers the indexes use, while attributes hold free-form data. Weights, including
+`default_weight`, accept objects with `__index__` such as `numpy.int64` in `0..=2**64 - 1`.
+Neither `bool` nor a float (even `3.0`) is a weight.
 
 ## Multigraphs: parallel edges
 
@@ -1197,8 +1199,8 @@ annotations need: the literal types of arguments and results (`Policy`, `Directi
 `ColoringStrategy`, `TspMethod`, ...), a `TypedDict` for the `stats` of every index and exact solver
 (`PathsStats`, `FlowStats`, `DatalogStats`, ...), the steps of an explanation (`DatalogStep`) and the
 tables that `from_arrow` reads (`ArrowStream`). The annotation of a number says what can stand for it: an
-object with `__index__` where it is `SupportsIndex`, as for sizes, seeds and positions, one with
-`__float__` as well where it is `FloatInput`, and nothing else where it is `int`, as for weights. So the
+object with `__index__` where it is `SupportsIndex`, as for sizes, seeds, positions and weights, one with
+`__float__` as well where it is `FloatInput`, and nothing else where it is `int`. So the
 numbers of NumPy pass a type checker wherever the library takes them. What it returns is an
 `int`, a `float` or a `Fraction`.
 `import chronograph` does not import it. `cg.AttrValue` / `cg.AttrInput` describe attribute values as
