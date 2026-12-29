@@ -136,9 +136,7 @@ class Timeouts(unittest.TestCase):
 
     def test_alignment_stops_during_one_name_comparison(self) -> None:
         def labelled(side: str, label: str) -> cg.Snapshot:
-            return rdf.parse(
-                f'<http://{side}/x> a <{rdf.OWL}Class> ; <{rdf.RDFS}label> "{label}" .', "turtle"
-            )
+            return rdf.parse(f'<http://{side}/x> a <{rdf.OWL}Class> ; <{rdf.RDFS}label> "{label}" .', "turtle")
 
         def words(prefix: str) -> str:
             return " ".join(prefix + "".join(w) for w in itertools.product("abcdefghijklmnop", repeat=3)) + " z"
