@@ -675,11 +675,7 @@ fn max_weight_clique<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let weights: Option<Vec<(String, u64)>> = weights
-        .map(|w| {
-            node_mapping(w, "weights", |_, v| {
-                crate::check_weight(crate::arg::to_int(&v, &"weight", "an int")?.as_any())
-            })
-        })
+        .map(|w| node_mapping(w, "weights", |_, v| crate::check_weight(&v)))
         .transpose()?;
     py.compute(move || {
         let weights = weights.as_deref().map(pair_refs);

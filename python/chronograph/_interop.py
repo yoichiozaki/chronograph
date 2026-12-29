@@ -12,7 +12,7 @@ import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, SupportsIndex, TypeVar, cast, runtime_checkable
 
 from chronograph._errors import (
     ComputationCancelledError,
@@ -43,12 +43,10 @@ class _NetworkXGraph(Protocol[_Node_co]):
 
 if TYPE_CHECKING:
     import networkx as nx
-    import numpy as np
 else:
-    # What the annotations mean at run time (typing.get_type_hints): NetworkX and NumPy are optional,
+    # What the annotations mean at run time (typing.get_type_hints): NetworkX is optional,
     # and only the stubs of NetworkX have generic classes.
     nx = types.SimpleNamespace(Graph=_NetworkXGraph)
-    np = types.SimpleNamespace(integer={Any: int})
 
 #: What the items of an edge list are.
 _EDGES = "edges must be (u, v) pairs, (u, v, weight) triples or (u, v, weight, attrs) quadruples"
@@ -252,9 +250,8 @@ def _message(message: object) -> str:
     return text
 
 
-def _default_weight(value: Any) -> int:
-    """The weight of edges that have none, which an importer checks before it reads anything, whether
-    an edge needs it or not."""
+def _weight(value: SupportsIndex) -> int:
+    """Check a default before reading any edges, or capture a weight before its producer reuses it."""
     return _arrow_arguments(value, None)[0]
 
 
@@ -281,7 +278,7 @@ def from_edges(
     *,
     directed: bool = True,
     nodes: Iterable[str] = (),
-    default_weight: int = 1,
+    default_weight: SupportsIndex = 1,
     message: str = "",
     multigraph: bool = False,
 ) -> Snapshot:
@@ -293,7 +290,8 @@ def from_edges(
     sequence, also a row of a NumPy array, but no text, ``set`` or mapping (``TypeError``).
     Every endpoint becomes a node; ``nodes`` adds further (for example isolated) nodes. Node IDs
     must be strings and weights integers in ``0..=2**64 - 1``, ``default_weight`` even if no edge
-    uses it. A repeated edge raises
+    uses it. Weights accept ``__index__`` (including NumPy integers), not bool or float.
+    A repeated edge raises
     :class:`~chronograph.DuplicateEdgeError` (for undirected graphs in either orientation), unless
     ``multigraph=True``: then every item becomes a parallel edge with an automatic key.
 
@@ -308,7 +306,7 @@ def from_edges(
         snap = cg.from_edges([("a", "b", 2), ("b", "c")], directed=False, message="import")
     """
     graph = _draft(directed, multigraph)
-    message, default_weight = _message(message), _default_weight(default_weight)
+    message, default_weight = _message(message), _weight(default_weight)
     size = _CHUNK
     known: set[str] = set()
     # The staged chunk: the nodes it introduces, its edges (multigraphs: with their attributes, the
@@ -389,6 +387,8 @@ def from_edges(
                     attrs = _captured_attrs(attrs)
             else:
                 raise TypeError(f"{_EDGES}, got length {len(edge)}")
+            if type(w) is not int:
+                w = _weight(w)
         except Exception:
             flush()  # an earlier item that is wrong comes first
             raise
@@ -411,7 +411,7 @@ def from_networkx(
     graph: nx.Graph[_Node],
     *,
     weight: str | None = "weight",
-    default_weight: int | np.integer[Any] = 1,
+    default_weight: SupportsIndex = 1,
     node_id: Callable[[_Node], str] | None = None,
     attributes: bool = False,
     message: str = "",
@@ -436,7 +436,7 @@ def from_networkx(
     weight, attributes = _text_or_none("weight", weight), _switch("attributes", attributes)
     if not (node_id is None or callable(node_id)):
         raise TypeError(f"node_id must be callable, not {type(node_id).__name__}")
-    message, default = _message(message), _default_weight(_plain(default_weight))
+    message, default = _message(message), _weight(_plain(default_weight))
     convert: Callable[[_Node], Any] = node_id if node_id is not None else (lambda node: node)
     ids: dict[_Node, Any] = {}
     seen: dict[Any, _Node] = {}
@@ -476,7 +476,7 @@ def from_networkx(
     def triples() -> Iterable[tuple[Any, Any, Any]]:
         for u, v, data in _watched(graph.edges(data=True)):
             w = default if weight is None else _plain(data.get(weight, default))
-            yield (ids[u], ids[v], w)
+            yield (ids[u], ids[v], w if type(w) is int else _weight(w))
 
     for chunk in _chunks(triples()):
         snapshot_graph.add_edges(chunk)

@@ -15,9 +15,7 @@ use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
-use pyo3::types::{
-    PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyMemoryView, PyString, PyTuple,
-};
+use pyo3::types::{PyBytes, PyDict, PyInt, PyIterator, PyList, PyMemoryView, PyString, PyTuple};
 
 mod algorithms;
 mod arg;
@@ -313,8 +311,7 @@ impl<T> IntoPyResult<T> for PyResult<core::Result<T>> {
     }
 }
 
-/// Validated edge weight: an `int` (not `bool`) in `0..=2**64-1`. Validation happens on the
-/// Python object before any numeric extraction.
+/// Validated edge weight: `operator.index` in `0..=2**64-1`, excluding `bool`.
 struct Weight(u64);
 
 impl<'a, 'py> FromPyObject<'a, 'py> for Weight {
@@ -343,13 +340,13 @@ fn cannot_pickle<T>(obj: &Bound<'_, T>) -> PyErr {
 }
 
 fn check_weight(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
-    if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
-        return Err(PyTypeError::new_err(format!(
-            "weight must be an int, not {}",
-            type_name(obj)
-        )));
-    }
-    let int = arg::index(obj)?;
+    let converted;
+    let int = if let Ok(int) = obj.cast_exact::<PyInt>() {
+        int
+    } else {
+        converted = arg::to_int(obj, &"weight", "an int")?;
+        &converted
+    };
     if let Ok(weight) = int.extract::<u64>() {
         return Ok(weight);
     }
@@ -992,6 +989,7 @@ impl PyGraph {
     }
 
     /// Adds an edge (default weight 1), optionally with attributes, atomically.
+    /// Weights accept ``__index__`` (including NumPy integers), not bool or float.
     /// NodeNotFoundError for missing endpoints, EdgeExistsError if it exists (either
     /// orientation if undirected).
     #[pyo3(

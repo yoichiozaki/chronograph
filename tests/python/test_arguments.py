@@ -415,8 +415,6 @@ class Arguments(unittest.TestCase):
             if not leaf:
                 yield nx.Graph([("a", "b")])
             return
-        if ast.unparse(node.value) == "np.integer":  # stands beside int, which the values are of
-            return
         if name == leaf:
             yield wrong
         if name == "Literal":
@@ -444,7 +442,10 @@ class Arguments(unittest.TestCase):
             for i, item in enumerate(items) if leaf else ():
                 for bad in self.values(item, leaf, wrong):
                     yield tuple(bad if i == j else self.make(other) for j, other in enumerate(items))
-        elif ast.unparse(node) in ("list[str | int]", "list[str | int | Mapping[str, AttrInput] | None]"):
+        elif ast.unparse(node) in (
+            "list[str | SupportsIndex]",
+            "list[str | SupportsIndex | Mapping[str, AttrInput] | None]",
+        ):
             return  # an edge as a list, which a tuple stands for as well
         elif name in ("Iterable", "Sequence", "list", "tuple", "Iterator"):
             yield from ([item] for item in self.values(items[0], leaf, wrong))
@@ -478,6 +479,8 @@ class Arguments(unittest.TestCase):
             if call.owner is None
             else self.objects.get(f"{call.module}.{call.owner}", self.objects[call.owner])
         )
+        if call.owner == "Graph":
+            owner = self.snapshot.branch()  # comparing two edits needs the same starting state
         function = getattr(owner, call.label.rpartition(".")[2])
         return lambda: function(*positional, **keywords)
 
@@ -639,6 +642,30 @@ class Arguments(unittest.TestCase):
             with self.subTest(message), self.assertRaises(TypeError) as wrong:
                 call()
             self.assertEqual(str(wrong.exception), message)
+
+    def test_weights_are_read_with_index_as_each_edge_arrives(self) -> None:
+        weight = Number()
+        expected: list[tuple[str, str, int]] = []
+
+        def edges() -> Iterator[tuple[str, str, Number]]:
+            for node, value in (("b", 3), ("c", 2**64 - 1)):
+                weight.value = value
+                expected.append(("a", node, operator.index(weight)))
+                yield "a", node, weight
+
+        self.assertEqual(cg.from_edges(edges()).edges(), expected)
+        if np is not None:
+            graph = cg.Graph()
+            graph.add_nodes(["a", "b"])
+            graph.add_edge("a", "b", np.int64(3))
+            self.assertEqual(graph.weight("a", "b"), 3)
+        for value, error in ((-1, cg.InvalidWeightError), (2**64, cg.LimitExceededError)):
+            weight.value = value
+            with self.assertRaises(error) as plain:
+                cg.from_edges([], default_weight=value)
+            with self.assertRaises(error) as indexed:
+                cg.from_edges([], default_weight=weight)
+            self.assertEqual(str(indexed.exception), str(plain.exception))
 
     def test_objects_that_stand_for_an_int_are_read_as_python_reads_them(self) -> None:
         """``operator.index`` is the oracle: ``__index__`` is a method of the type, not of the object."""
@@ -830,8 +857,7 @@ class Arguments(unittest.TestCase):
                 algorithms.circular_layout(single, center=shape)  # type: ignore[arg-type]
 
     def test_the_annotation_says_which_objects_stand_for_a_number(self) -> None:
-        """``SupportsIndex`` where ``__index__`` is asked, ``FloatInput`` where ``__float__`` is, too, and ``int``
-        for the weights of a graph, which are plain numbers."""
+        """``SupportsIndex`` where ``__index__`` is asked, ``FloatInput`` where ``__float__`` is, too."""
 
         class Index:
             def __index__(self) -> int:
@@ -871,7 +897,8 @@ class Arguments(unittest.TestCase):
                             self.assertEqual(outcome(run), outcome(expected))
                         else:
                             self.assertRaises(TypeError, run)
-        self.assertEqual(len(found), 15)
+        # No public integer argument is restricted to plain ints any more.
+        self.assertEqual(set(found), set(itertools.product(stand_for.keys() - {"int"}, (Index, Float, Int))))
         self.assertGreater(min(found["SupportsIndex", Index], 2 * found["FloatInput", Index]), 200)
 
     def test_exceptions_of_the_callers_code_come_through(self) -> None:
@@ -1172,6 +1199,7 @@ class Arguments(unittest.TestCase):
                         run()
                     with self.subTest(call.label, parameter=parameter.name):
                         self.assertEqual(called, [])
+        self.assertEqual(found.pop("int"), 0)
         self.assertGreater(min(found.values()), 0, found)
 
         def outcome(call: Callable[[Any], object], x: object) -> object:

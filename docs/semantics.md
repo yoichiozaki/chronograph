@@ -1549,16 +1549,17 @@ and exceptions raised by your own code that Chronograph runs (an iterable being 
 of a mapping, `__index__` or `__float__` of a number, `__arrow_c_stream__` of a table, the function of
 `local_index`, the `edit` function of `Repository.update`) propagate unchanged.
 
-An `int` parameter such as a size, a limit, a seed or a timestamp also takes an object that Python
-takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do. The same
+An `int` parameter such as a size, a limit, a seed, a timestamp or an edge weight also takes an object
+that Python takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do.
+Weights exclude `bool` and floats, even `3.0`. The same rule for integers
 holds for a bound in time, the position of a variable or constraint of a linear program (also as a key
 of a sparse row) and the estimates that a heuristic returns to A*. A `float` parameter takes one whose
 type has `__float__` or else `__index__`; the `cutoff` of real costs asks for `__index__` first, because
 it compares an int exactly. An attribute of the object with such a name does not count.
 The annotations tell these parameters apart: `SupportsIndex`, `chronograph.typing.FloatInput`, and `int`
 or `float` for a number that must be one itself.
-The numbers in a graph, a query or a Datalog program (weights, attribute
-values, parameters, facts) must be `int` or `float` objects themselves; those of a [linear
+Numbers in attribute values, query parameters or Datalog facts must be `int` or `float`
+objects themselves; those of a [linear
 program](linear-programming.md) may also be what Python takes for an int, alone or as the parts of a
 `Fraction`. An instance of a subclass of
 `int` or `float` is the number it stores; methods such as `__int__` or `__lt__` that the subclass
