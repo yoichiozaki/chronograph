@@ -949,7 +949,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a stored merge does not name the version it merged (nobody can revert that after a reload)",
-        REPO,
+        "crates/chronograph-core/src/repo/object.rs",
         "        merged: meta.merged.as_deref().map(known_id),",
         "        merged: None,",
         "what_a_merge_brought_in_can_be_reverted_after_a_reload",
@@ -960,7 +960,7 @@ MUTATIONS = [
         REPO,
         "        let ready = || links.iter().try_for_each(|link| self.require(link));\n",
         "        let ready = || links.parent.map_or(Ok(()), |link| self.require(link));\n",
-        "repo::tests::malformed_merges_are_rejected",
+        "repo::object::tests::malformed_merges_are_rejected",
         target="lib",
     ),
     Mutation(

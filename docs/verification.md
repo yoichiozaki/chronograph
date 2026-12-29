@@ -465,7 +465,7 @@ the tests of deep nesting, which make do with a stack of 1 MiB otherwise, have 1
 | a garbage collection does not look at the refs again (a ref loses its commit) | `repo::gc::tests::a_ref_can_be_pointed_at_an_unreachable_commit_during_a_collection` (core unit) |
 | a garbage collection does not check the commits that stay | `garbage_collection_deletes_nothing_when_something_that_stays_is_damaged` (repository) |
 | a stored merge does not name the version it merged (nobody can revert that after a reload) | `what_a_merge_brought_in_can_be_reverted_after_a_reload` (repository) |
-| a repository stores a merge without the version it merged | `repo::tests::malformed_merges_are_rejected` (core unit) |
+| a repository stores a merge without the version it merged | `repo::object::tests::malformed_merges_are_rejected` (core unit) |
 | a garbage collection deletes what was merged | `merges_match_a_model_of_histories` (repository) |
 | a ref cannot move to a merge that has its commit on the merged side | `a_ref_can_move_to_a_merge_of_its_commit` (repository) |
 | a history asks for the name of a node that a transaction has taken back (it panics) | `tests::a_history_does_not_need_the_name_of_what_a_transaction_has_taken_back` (core unit) |
