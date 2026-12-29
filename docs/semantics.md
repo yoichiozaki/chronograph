@@ -1710,8 +1710,9 @@ an [extension](extension.md), call `cancel::poll`.
 The [algorithm library](library.md) runs on a compressed adjacency view of a snapshot: node `i` is
 the `i`-th ID in UTF-8 byte order and every neighbor list is sorted the same way, which is what
 makes its tie-breaking deterministic. The view is built on the first library call on a snapshot
-(`O(n log n + m)` time; about `24(n + m)` bytes: 12 per adjacency entry, of which an undirected
-edge and a directed arc each have two, and about 28 per node), stored in the snapshot and shared
+(`O(n log n + m)` time; 12 bytes per adjacency entry, of which an undirected edge and a directed arc
+each have two, 28 per node of an undirected and 36 of a directed graph on a 64-bit machine, and the
+index described below), stored in the snapshot and shared
 by every later call and thread; it is never rebuilt, because a snapshot never changes, and it is
 freed with the snapshot. `copy.copy` and `copy.deepcopy` of a snapshot share it; a new version
 (even `branch().commit()` without edits) and a deserialized snapshot build their own, and
@@ -1723,9 +1724,10 @@ the lineage. The order comes from a table of ID ranks that the lineage caches (4
 handle), extended to the version's largest handle by sorting the missing ones only; a version of
 which fewer than a quarter of the handles up to there are nodes, such as a small branch after
 another branch brought in many IDs, sorts its own nodes instead. The index is an array over the
-same handles while that is at most 16 slots per node and edge, and a sorted list with binary
-search beyond, so building a view takes `O((n + m) log n)` time and at most about `64(n + m)`
-bytes of transient memory whatever other branches did.
+same handles (4 bytes each) while that is at most 16 slots per node and edge, and a sorted list with
+binary search beyond (8 bytes per node), so building a view takes `O((n + m) log n)` time whatever
+other branches did. The index stays with the view, because queries look nodes up in it: 4 bytes per
+node if every handle is a node, and at most `64(n + m)` bytes.
 
 ## Exact linear programs
 

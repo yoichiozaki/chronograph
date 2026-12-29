@@ -641,7 +641,8 @@ binary!(
     symmetric_difference
 );
 
-/// Line graph: a node ``u<separator>v`` per edge.
+/// Line graph: a node ``u<separator>v`` per edge. InvalidValueError if two edges would get the same
+/// ID: choose another ``separator``. A character that is in no ID is always safe.
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, separator = "|"))]
 fn line_graph(
@@ -667,19 +668,20 @@ fn power(
 }
 
 product!(
-    /// Cartesian product; product nodes are ``a<separator>b``.
+    /// Cartesian product; product nodes are ``a<separator>b``. InvalidValueError if two of them would
+    /// get the same ID: choose another ``separator``. A character that is in no ID is always safe.
     cartesian_product
 );
 product!(
-    /// Tensor (categorical) product.
+    /// Tensor (categorical) product (see ``cartesian_product`` for the IDs).
     tensor_product
 );
 product!(
-    /// Strong product.
+    /// Strong product (see ``cartesian_product`` for the IDs).
     strong_product
 );
 product!(
-    /// Lexicographic product.
+    /// Lexicographic product (see ``cartesian_product`` for the IDs).
     lexicographic_product
 );
 
@@ -721,6 +723,7 @@ fn quotient_graph(
 }
 
 /// Nodes renamed by a mapping ``{old: new}`` or a callable ``old -> new`` (attributes kept).
+/// NodeNotFoundError if the mapping names an unknown node.
 #[pyfunction]
 fn relabel_nodes(
     py: Python<'_>,
@@ -736,11 +739,10 @@ fn relabel_nodes(
             map.insert(id.to_string(), check_id(&new, "new label")?);
         }
     } else {
-        let entries = cancel::entries(mapping)?
+        let mut entries = cancel::entries(mapping)?
             .ok_or_else(|| PyTypeError::new_err("mapping must be a mapping or a callable"))?;
         let objects = Objects::default();
-        for entry in entries {
-            objects.next(py)?;
+        while let Some(entry) = objects.read(py, &mut entries)? {
             let (old, new) = entry?;
             map.insert(check_id(&old, "old label")?, check_id(&new, "new label")?);
         }

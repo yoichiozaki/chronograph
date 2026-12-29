@@ -93,8 +93,10 @@ assert width >= alg.clique_number(club) - 1
   ([semantics](semantics.md#incremental-pagerank-and-local-measures)).
 - **Cost.** The first call on a snapshot builds a compressed adjacency view in ID order
   (`O(n log n + m)` time, `O((n + m) log n)` on a version that uses few of its lineage's IDs;
-  about `24(n + m)` bytes kept), cached in the snapshot and freed with it
-  ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL, except for
+  about 32 to 44 bytes per node and 24 per edge kept, and more on a version that uses few of those
+  IDs), cached in the snapshot and freed with it
+  ([semantics](semantics.md#algorithm-library-cache)). [A few functions](#compressed-adjacency-rust)
+  that the package also has outside of this module do without the view. Native work runs without the GIL, except for
   a search that calls a Python [heuristic](#heuristic-estimates), and Ctrl+C
   or a [`cancellation`](python-api.md#stopping-long-calls) with a timeout stops it.
 - **Threads.** Closeness, harmonic and betweenness centralities (and the edge betweenness behind
@@ -112,14 +114,14 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 |---|---|---|
 | `bfs`, `dfs` | Versioned-API traversals (also `chronograph.bfs`/`dfs`) on the persistent adjacency, not the compressed view | `O(N + n h + m)` ([dense marks and trie walks](algorithms.md#traversals)) |
 | `bfs_edges`, `bfs_layers`, `bfs_predecessors`, `bfs_successors` | Breadth-first search with NetworkX's `depth_limit`, `reverse` and multi-source semantics | `O(n + m)` |
-| `dfs_edges`, `dfs_preorder_nodes`, `dfs_postorder_nodes`, `dfs_predecessors`, `dfs_successors` | Iterative depth-first search (NetworkX depth semantics) | `O(n + m)` |
+| `dfs_edges`, `dfs_preorder_nodes`, `dfs_postorder_nodes`, `dfs_predecessors`, `dfs_successors` | Iterative depth-first search (NetworkX depth semantics: a start node is always expanded, so `depth_limit=0` gives what 1 gives) | `O(n + m)` |
 | `descendants`, `ancestors`, `has_path`, `node_connected_component` | Reachability | `O(n + m)` |
 
 ## Shortest paths
 
 | Function | Method | Cost |
 |---|---|---|
-| `shortest_path`, `shortest_path_length` | Dijkstra on a binary heap with a push per strict improvement (`weighted=False`: BFS), early exit at the target | `O((n + m) log n)`; BFS `O(n + m)` |
+| `shortest_path`, `shortest_path_length` | Dijkstra on a binary heap with a push per strict improvement (`weighted=False`: BFS), early exit at the target. A weighted `shortest_path` reads the [persistent adjacency](#compressed-adjacency-rust) | `O((n + m) log n)`, for a weighted `shortest_path` `O(bound)` more; BFS `O(n + m)` |
 | `single_source_shortest_path_length`, `single_target_shortest_path_length`, `multi_source_shortest_path_length` | One search, with `cutoff` | `O((n + m) log n)`; BFS `O(n + m)` |
 | `single_source_shortest_path` | One search, then every path built from the tree | the search + the total path length `L` (`Θ(n^2)` on a path graph) |
 | `bidirectional_dijkstra` | Bidirectional Dijkstra | `O((n + m) log n)` |
@@ -505,7 +507,7 @@ their attributes, its edges do not.
 |---|---|---|
 | `subgraph`, `edge_subgraph`, `ego_graph`, `complement`, `reverse`, `to_directed`, `to_undirected` | New snapshots | `O(n + m)` (`complement` `O(n^2)`) |
 | `union`, `disjoint_union`, `compose`, `intersection`, `difference`, `symmetric_difference` | Set operations on node and edge sets | `O((n + m) log(n + m))` |
-| `cartesian_product`, `tensor_product`, `strong_product`, `lexicographic_product`, `line_graph` | Products with `a<separator>b` node IDs; line graphs | output-sized |
+| `cartesian_product`, `tensor_product`, `strong_product`, `lexicographic_product`, `line_graph` | Products with `a<separator>b` node IDs; line graphs. Two equal IDs raise `InvalidValueError`: choose another `separator` (one character that is in no node ID is always safe) | output-sized |
 | `power` | `k`-th power: a breadth-first search from every node, no farther than `k` hops | the edges at the nodes within `k - 1` hops of every node: `O(n + m)` for `k = 1`, `O(Σ d(v)^2)` for `k = 2` |
 | `contracted_nodes`, `quotient_graph`, `relabel_nodes` | Contraction, block graphs, renaming (mapping or callable) | `O(n + m)` |
 | `double_edge_swap`, `connected_double_edge_swap`, `directed_edge_swap` | Degree-preserving swaps (connectivity kept by Gkantsidis et al.'s window) | `O(nswap · Δ)` (+ connectivity checks) |
@@ -555,10 +557,18 @@ assert alg.sigma(a, niter=2, nrand=2, seed=1) > 1               # a small world
 ## Compressed adjacency (Rust)
 
 Every function above that takes a snapshot runs on a compressed sparse row (CSR) view of it,
-except the versioned-API ones (`bfs`, `dfs`, `dominator_tree`), which read the persistent
-adjacency; `linear_sum_assignment` and the generators take no snapshot. The view is built once
-per snapshot ([cost](semantics.md#algorithm-library-cache)) and cached. Rust code can read it
-without copying through
+except those of the versioned API; `linear_sum_assignment` and the generators take no snapshot.
+
+- `bfs`, `dfs`, a weighted `shortest_path`, `strongly_connected_components`, `topological_sort`,
+  `minimum_spanning_forest`, `bridges`, `articulation_points` and `dominator_tree` read the
+  persistent adjacency. A single query on a new version so costs no view, but every call fills arrays
+  with a slot for each handle below the version's [`bound`](algorithms.md), which is larger than `n`
+  if the version uses few of its lineage's IDs: `O(bound)` time and memory on top of the costs above.
+- `pagerank` and `label_propagation` make arrays of their own in ID order on every call, in the time
+  that building the view takes.
+
+The view is built once per snapshot ([cost](semantics.md#algorithm-library-cache)) and cached. Rust
+code can read it without copying through
 `chronograph_core::algorithms::compressed_adjacency(&snapshot)`: `ids()` (node `i` is the `i`-th
 ID in UTF-8 byte order), `node_index(id)`, `out_offsets()`, `out_targets()` and `out_weights()`
 for the outgoing arcs, and `in_offsets()`, `in_sources()` and `in_weights()` for the incoming

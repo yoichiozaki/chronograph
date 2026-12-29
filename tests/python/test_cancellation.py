@@ -23,7 +23,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from unittest import mock
 
 import chronograph as cg
@@ -417,6 +417,38 @@ class Timeouts(unittest.TestCase):
         with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
             cg.from_edges([], nodes=repeated())
         self.assertLess(read, 5_000)
+
+    def test_no_item_is_asked_for_once_a_call_has_to_stop(self) -> None:
+        version = cg.from_edges([("a", "b")])
+        calls: dict[str, Callable[[Iterator[Any]], object]] = {
+            "subgraph": lambda items: alg.subgraph(version, items),
+            "path_weight": lambda items: alg.path_weight(version, items),
+            "bfs_layers": lambda items: alg.bfs_layers(version, items),
+            "multi_source": lambda items: alg.multi_source_shortest_path_length(version, items),
+            "add_nodes": lambda items: version.branch().add_nodes(items),
+            "from_edges": lambda items: cg.from_edges([], nodes=items),
+        }
+        for name, call in calls.items():
+            token = cg.CancellationToken()
+            read: list[int] = []
+
+            def selected(token: cg.CancellationToken = token, read: list[int] = read) -> Iterator[str]:
+                for i in range(21):
+                    read.append(i)
+                    token.cancel()
+                    yield "a"
+
+            def broken() -> Iterator[str]:
+                raise RuntimeError("asked for an item")
+                yield
+
+            with self.subTest(name):
+                with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
+                    call(selected())
+                self.assertEqual(read, [0])
+                with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+                    call(broken())
+                self.assertRaisesRegex(RuntimeError, "asked for an item", call, broken())
 
     def test_reading_a_large_attribute_can_be_stopped(self) -> None:
         g = cg.Graph(multigraph=True)

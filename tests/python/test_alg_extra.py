@@ -506,6 +506,14 @@ class HashingTests(OracleCase):
                     )
                     self.assertEqual(got, want)
 
+    def test_labels_name_exactly_the_nodes(self) -> None:
+        s = cg.from_edges([], nodes=["a", "b"])
+        for function in (alg.weisfeiler_lehman_graph_hash, alg.weisfeiler_lehman_subgraph_hashes):
+            with self.assertRaisesRegex(cg.NodeNotFoundError, "'c'"):
+                function(s, node_labels={"a": 1, "b": 1, "d": 2, "c": 2})
+            with self.assertRaisesRegex(cg.InvalidValueError, "has no label"):
+                function(s, node_labels={"a": 1})
+
     def test_isomorphic_graphs_hash_equally(self) -> None:
         s = gen.random_regular_graph(3, 12, seed=2)
         t = alg.relabel_nodes(s, lambda v: f"x{v}")
@@ -988,6 +996,23 @@ class OperatorTests(OracleCase):
             alg.is_isomorphic(alg.cartesian_product(gen.path_graph(3), gen.path_graph(4)), gen.grid_2d_graph(3, 4))
         )
 
+    def test_equal_ids_need_another_separator(self) -> None:
+        products = (alg.cartesian_product, alg.tensor_product, alg.strong_product, alg.lexicographic_product)
+        s = cg.from_edges([("a", "a,a")], directed=False)
+        for product in products:
+            with self.subTest(product.__name__):
+                with self.assertRaisesRegex(cg.InvalidValueError, 'separator "," .* "a,a,a"'):
+                    product(s, s)
+                self.assertEqual(product(s, s, separator="/").nodes(), ["a,a/a", "a,a/a,a", "a/a", "a/a,a"])
+        arcs = cg.from_edges([("a", "a|a"), ("a|a", "a")])
+        with self.assertRaisesRegex(cg.InvalidValueError, r'separator "\|" .* "a\|a\|a"'):
+            alg.line_graph(arcs)
+        line = alg.line_graph(arcs, separator="/")
+        self.assertEqual(edge_set(line), {("a/a|a", "a|a/a"), ("a|a/a", "a/a|a")})
+        # No ID contains this separator, but it overlaps with them.
+        first, second = (cg.from_edges([], nodes=nodes) for nodes in (["b", "ba"], ["ay", "y"]))
+        self.assertRaises(cg.InvalidValueError, alg.cartesian_product, first, second, separator="aa")
+
     def test_impossible_products_raise_size_errors(self) -> None:
         # More pairs of nodes than a version holds, or more edges than any memory.
         many = gen.empty_graph(70_000)
@@ -1034,6 +1059,8 @@ class OperatorTests(OracleCase):
                 alg.relabel_nodes(s, {nodes[0]: nodes[1]})
             with self.assertRaises(TypeError):
                 alg.relabel_nodes(s, {nodes[0]: 3})  # type: ignore[dict-item]
+            with self.assertRaisesRegex(cg.NodeNotFoundError, "'missing'"):
+                alg.relabel_nodes(s, {nodes[0]: "x", "missing": "y"})
 
     def test_quotient_names_the_empty_block(self) -> None:
         one, none = gen.empty_graph(1), gen.empty_graph(0)

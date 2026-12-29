@@ -1561,6 +1561,53 @@ fn a_small_branch_with_a_late_id_ranks_and_indexes_its_own_nodes_only() {
     assert_eq!((take(&RANK_SLOTS), take(&INDEX_SLOTS)), (3, 3));
 }
 
+#[test]
+fn hashing_an_empty_graph_takes_no_time_for_the_iterations() {
+    use crate::algorithms::{weisfeiler_lehman_graph_hash, weisfeiler_lehman_subgraph_hashes};
+    let hashes = |iterations| {
+        let s = Graph::directed().commit("empty");
+        let graph = weisfeiler_lehman_graph_hash(&s, iterations, 16, false, None).unwrap();
+        let nodes = weisfeiler_lehman_subgraph_hashes(&s, iterations, 16, false, None, false);
+        (graph, nodes.unwrap().len())
+    };
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(hashes(usize::MAX)));
+    let many = receive.recv_timeout(std::time::Duration::from_secs(60));
+    assert_eq!(many, Ok(hashes(1)));
+}
+
+#[test]
+fn the_index_by_handle_has_at_most_16_slots_per_node_and_edge() {
+    use crate::algorithms::frozen::HandleIndex;
+    for (edges, bound, array) in [(0, 16, true), (0, 17, false), (0, 31, false), (1, 32, true)] {
+        match HandleIndex::new(&[15], edges, bound) {
+            HandleIndex::Array(slots) => assert_eq!((array, slots.len()), (true, bound)),
+            HandleIndex::Sorted(nodes) => assert_eq!((array, nodes.len()), (false, 1)),
+        }
+    }
+}
+
+#[test]
+fn a_weighted_shortest_path_builds_no_view_but_labels_every_handle() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let base = g.commit("one node");
+    intern_elsewhere(&base, 300);
+    let mut w = base.branch();
+    w.add_node("b").unwrap();
+    w.add_edges([("a", "b", 1)]).unwrap();
+    let s = w.commit("a sparse branch");
+    assert_eq!(
+        shortest_path(&s, "a", "b").unwrap(),
+        Some(vec!["a".into(), "b".into()])
+    );
+    assert!(s.frozen_if_built().is_none());
+    let labels = algo::dijkstra_dense(&s, 0, None, false, false, &mut Default::default());
+    assert_eq!((s.node_count(), labels.unwrap().len()), (2, 302));
+    algorithms::shortest_path_length(&s, "a", "b", true).unwrap();
+    assert_eq!(s.frozen_if_built().unwrap().n(), 2);
+}
+
 /// Results on a version that uses few of the handles below its bound equal those on a compacted
 /// copy, whether ties and neighbors are ordered by ranks or by comparing IDs.
 #[test]
