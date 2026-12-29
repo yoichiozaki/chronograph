@@ -81,6 +81,7 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, ParallelEdgeExistsError);
     pyo3::import_exception!(chronograph._errors, ParallelEdgeNotFoundError);
     pyo3::import_exception!(chronograph._errors, QuerySyntaxError);
+    pyo3::import_exception!(chronograph._errors, RdfSyntaxError);
     pyo3::import_exception!(chronograph._errors, ComputationCancelledError);
     pyo3::import_exception!(chronograph._errors, ComputationTimeoutError);
 }
@@ -118,6 +119,12 @@ fn to_py_err(e: core::Error) -> PyErr {
             format!("query syntax error at byte {position}: {message}"),
             position,
         )),
+        E::RdfSyntax {
+            line,
+            column,
+            offset,
+            ..
+        } => exc::RdfSyntaxError::new_err((msg, line, column, offset)),
         E::RequiresUndirected
         | E::RequiresDirected
         | E::DirectednessMismatch
