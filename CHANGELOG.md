@@ -1143,6 +1143,13 @@ Versioned knowledge graphs, live queries and exact optimization
   `examples/constellation.py` a city has a distance to itself and to its antipode, and storms count the cities that were cut
   off before. The playground does not animate if reduced motion is asked for (#775). On the page *Side by side*, a slider goes
   through the roads by keyboard, and nothing moves before somebody asks for it if reduced motion is wanted (#834).
+- **SPARQL updates take parameters**: `sparql.update(graph, text, params)` binds them in every operation, also in `INSERT DATA`
+  and `DELETE DATA` and as names of graphs, so nobody has to quote values. In Rust `UpdateOptions::bindings` (#841). `YEAR`,
+  `MONTH`, `DAY`, `TZ` and `TIMEZONE` answer for an `xsd:date`, too, and dates and times can be cast into each other; the
+  standard has an error there (#841).
+- **Ontology Studio**: the engine runs in a worker, so a long computation can be stopped, and the history is restored. SPARQL
+  queries can be watched like those in Cypher, *Over time* shows since when and until when each row of an answer was there, and
+  documents in all six formats can be imported and exported (#833).
 - **SPARQL, second check**: `DELETE WHERE` keeps the condition of an empty `GRAPH` block. A long string ends at the first three
   quotes. A named graph exists if it has a triple, not if some edge has its name. The arguments of an unknown function are
   checked for variables that are not grouped, and the variables of a `SERVICE SILENT` stay in scope. `EXISTS` makes no triple

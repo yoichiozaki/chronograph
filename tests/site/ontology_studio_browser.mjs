@@ -156,11 +156,10 @@ await browserChecks(page, async (t) => {
   // A SPARQL text is run or committed as what it is, whichever example was chosen before.
   await language("sparql");
   const commits = await evaluate(`studio.order.length`);
-  await fill("query-text", `INSERT DATA { <http://clinic.example/onto#Lung> <urn:note> "ok" }`);
-  await fill("query-params", '{"x": 1}');
+  await fill("query-text", `INSERT DATA { <http://clinic.example/onto#Lung> <urn:note> ?note }`);
   await click("run-update");
-  check("an update with parameters is refused", (await alert()).startsWith("an update takes no parameters") && (await evaluate(`studio.order.length`)) === commits, await alert());
-  await fill("query-params", "{}");
+  check("a variable without a value is refused in INSERT DATA", (await alert()).includes("variables are not allowed") && (await evaluate(`studio.order.length`)) === commits, await alert());
+  await fill("query-params", '{"note": "\\"ok\\""}');
   await click("run-update");
   check("an update can be written in the place of a query", (await alert()) === "" && (await status()).includes("1 operation, 0 quads deleted, 1 inserted"), `${await status()} ${await alert()}`);
   await choose("query-example", "3");

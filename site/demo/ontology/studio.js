@@ -534,8 +534,8 @@ export const QUERY_BACKENDS = [
       const value = (solution, name) => (Object.hasOwn(solution, name) ? termOfBinding(solution[name]) : null);
       return { columns: vars, rows: (out.results?.bindings ?? []).map((solution) => vars.map((name) => value(solution, name))) };
     },
-    update(cg, parent, text, message) {
-      return cg.call("sparql_update", { parent, update: text, message });
+    update(cg, parent, text, message, params) {
+      return cg.call("sparql_update", { parent, update: text, message, params });
     },
   },
 ];
@@ -1320,14 +1320,14 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     this.result = null;
   }
 
-  /** Applies an update request (SPARQL Update) to the head of `branch` as one commit: the new
-   * version with the request's `operations`, `deleted` and `inserted` quads. Nothing changes when
+  /** Applies an update request (SPARQL Update) with its parameters to the head of `branch` as one commit: the
+   * new version with the request's `operations`, `deleted` and `inserted` quads. Nothing changes when
    * the request fails. */
-  update(backendId, branch, text, message = "SPARQL update") {
+  update(backendId, branch, text, message = "SPARQL update", params = {}) {
     const backend = QUERY_BACKENDS.find((b) => b.id === backendId);
     if (!backend?.update) throw new Error(`${backendId} has no updates here`);
     const parent = this.head(branch);
-    const [summary, ms] = timed(() => backend.update(this.cg, parent.snapshot, text, message), this.now);
+    const [summary, ms] = timed(() => backend.update(this.cg, parent.snapshot, text, message, params), this.now);
     const rec = this.adopt(summary, parent, { branch, kind: "update" });
     rec.update = { operations: summary.operations, deleted: summary.deleted, inserted: summary.inserted, ms };
     return rec;

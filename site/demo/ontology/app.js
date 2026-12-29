@@ -1076,9 +1076,8 @@ function renderQuery(panel) {
         backend.id === "sparql"
           ? button(`Commit the update on ${S.branch}`, () => act(async () => {
             const { text, params } = typed();
-            if (Object.keys(params).length) throw new Error("an update takes no parameters: write the values into its text");
             const example = examples[q.example];
-            const out = await request("update", "sparql", S.branch, text, text === example.text ? example.title.replace(/^Update: /, "") : "SPARQL update");
+            const out = await request("update", "sparql", S.branch, text, text === example.text ? example.title.replace(/^Update: /, "") : "SPARQL update", params);
             studio.forget();
             return `${committed(out)} · ${plural(out.update.operations, "operation")}, ${plural(out.update.deleted, "quad")} deleted, ${fmt(out.update.inserted)} inserted in ${ms(out.update.ms)}`;
           }), { id: "run-update" })
