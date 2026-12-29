@@ -10,7 +10,9 @@ import json
 import os
 import signal
 import socket
+import stat
 import sys
+import traceback
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
@@ -18,6 +20,7 @@ from typing import NoReturn
 
 import chronograph as cg
 from chronograph import _files, rdf, shacl
+from chronograph._interop import _write_atomically
 
 #: Seconds an interrupted server waits for the requests it is executing (ref updates included).
 DRAIN_SECONDS = 30.0
@@ -174,8 +177,12 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-class _Refused(Exception):
-    """The command line asks for something unsafe or contradictory; nothing was started."""
+class _Failed(Exception):
+    """The command ends with this message and this exit status."""
+
+    def __init__(self, message: object, status: int = 2) -> None:
+        super().__init__(str(message))
+        self.status = status
 
 
 def _secret(option: str, name: str | None, default: str | None = None) -> str | None:
@@ -192,7 +199,7 @@ def _secret(option: str, name: str | None, default: str | None = None) -> str | 
         return None
     where = f"{option} {variable}" if name is not None else variable
     state = "not set" if value is None else "empty"
-    raise _Refused(f"{where}: the environment variable is {state}, so there is no token to require")
+    raise _Failed(f"{where}: the environment variable is {state}, so there is no token to require")
 
 
 def _only_local(host: str) -> bool:
@@ -201,7 +208,7 @@ def _only_local(host: str) -> bool:
         found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
         return all(ipaddress.ip_address(str(info[4][0]).partition("%")[0]).is_loopback for info in found)
     except (OSError, ValueError) as exc:
-        raise _Refused(f"cannot resolve --host {host!r}: {exc}") from exc
+        raise _Failed(f"cannot resolve --host {host!r}: {exc}") from exc
 
 
 def _tokens(args: argparse.Namespace) -> tuple[str | None, str | None]:
@@ -211,7 +218,7 @@ def _tokens(args: argparse.Namespace) -> tuple[str | None, str | None]:
         return os.environ.get(TOKEN_VARIABLE) or None, read_token
     token = _secret("--token-env", args.token_env, TOKEN_VARIABLE)
     if token is None and read_token is None and not _only_local(args.host):
-        raise _Refused(
+        raise _Failed(
             f"--host {args.host} lets other machines connect, which needs a token: set {TOKEN_VARIABLE} (or name "
             "another variable with --token-env), or pass --allow-no-token to let whoever connects read and write "
             "the repository"
@@ -228,8 +235,7 @@ def _gc(args: argparse.Namespace) -> int:
         repo = cg.Repository(args.path)
         report = repo.gc(keep_commits=args.keep, min_age_seconds=args.min_age, dry_run=args.dry_run)
     except cg.ChronographError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2 if isinstance(exc, cg.InvalidValueError) else 1
+        raise _Failed(exc, 2 if isinstance(exc, cg.InvalidValueError) else 1) from exc
     if args.json:
         fields = ("reachable", "recent", "removed", "freed_bytes", "temporary_files", "dry_run")
         print(json.dumps({field: getattr(report, field) for field in fields}))
@@ -294,23 +300,34 @@ def _merge(args: argparse.Namespace) -> int:
     if args.stdout:
         _print(merged.data)
     else:
-        Path(args.current).write_bytes(merged.data)
+        target = Path(os.path.realpath(args.current))
+        _write_atomically(target, merged.data, stat.S_IMODE(target.stat().st_mode))
     return min(len(merged.conflicts), 127)
 
 
 def _with_files(args: argparse.Namespace) -> int:
+    status = MERGE_FAILED if args.command == "merge" else 2
     try:
         return {"text": _text, "diff": _diff, "merge": _merge}[args.command](args)
     except (cg.ChronographError, OSError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return MERGE_FAILED if args.command == "merge" else 2
+        raise _Failed(exc, status) from exc
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # a panic of the engine is no Exception
+        # Python would exit with 1, which means one conflict, or a difference.
+        traceback.print_exc()
+        raise _Failed(f"unexpected {type(exc).__name__}: {exc}", status) from exc
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    if args.command in ("text", "diff", "merge"):
-        return _with_files(args)
-    return _gc(args) if args.command == "gc" else _serve(args)
+    try:
+        if args.command in ("text", "diff", "merge"):
+            return _with_files(args)
+        return _gc(args) if args.command == "gc" else _serve(args)
+    except _Failed as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.status
 
 
 def _shutdown_handlers(stack: ExitStack) -> Callable[[], bool]:
@@ -355,16 +372,10 @@ def _shutdown_handlers(stack: ExitStack) -> Callable[[], bool]:
 
 def _serve(args: argparse.Namespace) -> int:
     if not args.host:
-        print("error: --host must not be empty", file=sys.stderr)
-        return 2
+        raise _Failed("--host must not be empty")
     if not 0 <= args.port <= 65535:
-        print(f"error: --port must be between 0 and 65535, not {args.port}", file=sys.stderr)
-        return 2
-    try:
-        token, read_token = _tokens(args)
-    except _Refused as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        raise _Failed(f"--port must be between 0 and 65535, not {args.port}")
+    token, read_token = _tokens(args)
     if token is None and read_token is None:
         note = f"no token (set {TOKEN_VARIABLE} to require one)"
     else:
@@ -377,8 +388,7 @@ def _serve(args: argparse.Namespace) -> int:
             stopping = _shutdown_handlers(stack)
             server = repo.serve(args.host, args.port, token=token, read_token=read_token)
         except (cg.ChronographError, OSError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
+            raise _Failed(exc, 1) from exc
         try:
             print(server.url, flush=True)
             print(f"serving {repo.path} ({note}); press Ctrl+C to stop", file=sys.stderr, flush=True)
@@ -390,11 +400,7 @@ def _serve(args: argparse.Namespace) -> int:
         finally:
             drained = server.drain(DRAIN_SECONDS)
     if not drained:
-        print(
-            f"error: requests still in progress after {DRAIN_SECONDS:g} seconds were abandoned",
-            file=sys.stderr,
-        )
-        return 1
+        raise _Failed(f"requests still in progress after {DRAIN_SECONDS:g} seconds were abandoned", 1)
     return 0
 
 
