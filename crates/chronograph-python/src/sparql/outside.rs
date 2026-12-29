@@ -140,7 +140,7 @@ pub(super) fn loader(outside: &Arc<Outside>) -> Loader {
         };
         dataset.map(Document::Dataset).inspect_err(|e| {
             if matches!(e, core::Error::RdfSyntax { .. }) {
-                outside.kept.keep(e.clone(), crate::rdf::rdf_err(e.clone()));
+                outside.kept.keep(e.clone(), crate::to_py_err(e.clone()));
             }
         })
     })

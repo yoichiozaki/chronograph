@@ -116,10 +116,15 @@ pub(crate) fn map_value(
 
 /// An attribute key: any `str`.
 pub(crate) fn check_key(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    key_of(obj, "attribute keys")
+}
+
+/// Any `str`, the empty one included, as one of `what`, which the error names.
+pub(crate) fn key_of(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
     match obj.cast::<PyString>() {
         Ok(s) => Ok(s.to_str()?.to_owned()),
         Err(_) => Err(PyTypeError::new_err(format!(
-            "attribute keys must be str, not {}",
+            "{what} must be str, not {}",
             type_name(obj)
         ))),
     }
@@ -253,13 +258,17 @@ pub(crate) fn _float_from_bits(bits: u64) -> f64 {
     f64::from_bits(bits)
 }
 
-/// An optional value as a Python object (`None` for "not set"), with a check now and then.
+/// [`value_to_py`] or [`value_to_pickle`].
+pub(crate) type ValueToPy<'py> = fn(Python<'py>, &core::Value) -> PyResult<Bound<'py, PyAny>>;
+
+/// An optional value as a Python object, as `convert` makes it (`None` for "not set").
 pub(crate) fn option_to_py<'py>(
     py: Python<'py>,
     value: &Option<core::Value>,
+    convert: ValueToPy<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
     match value {
-        Some(v) => value_to_py(py, v),
+        Some(v) => convert(py, v),
         None => Ok(py.None().into_bound(py)),
     }
 }

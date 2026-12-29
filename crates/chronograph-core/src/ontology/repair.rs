@@ -7,7 +7,7 @@ use crate::cancel;
 use crate::datalog::DatalogOptions;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rdf::RdfView;
+use crate::rdf::{Graphs, RdfView};
 use crate::sssp::UpdatePolicy;
 
 use super::Profile;
@@ -61,6 +61,9 @@ pub struct RepairOptions {
     pub exact_limit: usize,
     /// Nodes the exact search may visit (over all its rounds).
     pub max_nodes: u64,
+    /// Reasoner updates the exact search may take, counted as in [`Repair::updates`]. The greedy
+    /// repair is not bound by it.
+    pub max_updates: u64,
     /// Limits of each reasoning (see [`DatalogOptions`]).
     pub max_facts: u64,
     /// Work units of each reasoning.
@@ -75,6 +78,7 @@ impl Default for RepairOptions {
             method: RepairMethod::Auto,
             exact_limit: 40,
             max_nodes: 1_000_000,
+            max_updates: 10_000,
             max_facts: d.max_facts,
             max_work: d.max_work,
         }
@@ -83,7 +87,7 @@ impl Default for RepairOptions {
 
 impl RepairOptions {
     /// The defaults: OWL 2 RL, exact when the conflicts involve at most 40 correspondences and
-    /// the search visits at most 1,000,000 nodes.
+    /// the search visits at most 1,000,000 nodes and takes at most 1,000 reasoner updates.
     pub fn new() -> Self {
         Self::default()
     }
@@ -103,6 +107,12 @@ impl RepairOptions {
     /// Sets the node budget of the exact search.
     pub fn with_max_nodes(mut self, nodes: u64) -> Self {
         self.max_nodes = nodes;
+        self
+    }
+
+    /// Sets the limit of reasoner updates of the exact search.
+    pub fn with_max_updates(mut self, updates: u64) -> Self {
+        self.max_updates = updates;
         self
     }
 
@@ -215,6 +225,10 @@ struct Session {
     owner: HashMap<TripleIds, usize>,
     removable: Vec<usize>,
     updates: u64,
+    /// The number of updates after which the next one fails.
+    max_updates: u64,
+    /// Whether an update failed because of `max_updates`.
+    exhausted: bool,
 }
 
 impl Session {
@@ -226,6 +240,13 @@ impl Session {
 
     /// The reasoner of `from`'s snapshot plus the triples of `add` (an incremental update).
     fn extend(&mut self, from: &Reasoner, add: &[usize]) -> Result<Reasoner> {
+        if self.updates >= self.max_updates {
+            self.exhausted = true;
+            return Err(Error::LimitExceeded(format!(
+                "the exact search exceeded max_updates ({})",
+                self.max_updates
+            )));
+        }
         let mut g = from.snapshot().branch().draft();
         for &i in add {
             cancel::poll_by(8);
@@ -456,16 +477,30 @@ pub(crate) fn check_alignment(alignment: &[Correspondence]) -> Result<Vec<Corres
 ///   over; new unsatisfiable classes give new conflicts, which that hitting set misses, until
 ///   none is left. The result is a minimum-weight repair: every repair hits every conflict, so
 ///   it weighs at least as much. It runs when the conflicts involve at most `exact_limit`
-///   correspondences and the search stays within `max_nodes`; otherwise [`RepairMethod::Auto`]
-///   returns the greedy repair with the reason.
+///   correspondences and the search stays within `max_nodes` and `max_updates`; otherwise
+///   [`RepairMethod::Auto`] returns the greedy repair with the reason.
 ///
 /// `InvalidArgument` for confidences outside `[0, 1]`, ends that are not absolute IRIs, two
 /// correspondences with the same axiom, or a parallel edge of a default graph that is no triple
 /// ([`crate::rdf::RdfQuad::check`]); `LimitExceeded` when `method` is `Exact` and the exact search is
-/// out of reach, or when reasoning exceeds its limits.
+/// out of reach, or when reasoning exceeds its limits. The ontologies are the default graphs;
+/// [`repair_on`] reads others.
 pub fn repair(
     a: &Snapshot,
     b: &Snapshot,
+    alignment: &[Correspondence],
+    options: &RepairOptions,
+) -> Result<Repair> {
+    let default = Graphs::default();
+    repair_on((a, &default), (b, &default), alignment, options)
+}
+
+/// [`repair`] for ontologies that are other graphs of their snapshots, each a graph or the union of
+/// several. Both can be graphs of one snapshot, and then a blank node in both is one node. A graph
+/// that a snapshot does not hold is empty.
+pub fn repair_on(
+    a: (&Snapshot, &Graphs),
+    b: (&Snapshot, &Graphs),
     alignment: &[Correspondence],
     options: &RepairOptions,
 ) -> Result<Repair> {
@@ -494,6 +529,8 @@ pub fn repair(
         owner,
         removable,
         updates: 0,
+        max_updates: u64::MAX,
+        exhausted: false,
     };
     let all: Vec<usize> = (0..alignment.len()).collect();
     let full = s.state(&all)?;
@@ -517,7 +554,13 @@ pub fn repair(
         return Ok(out);
     }
     if options.method != RepairMethod::Greedy {
-        match exact(&mut s, &full, &unsatisfiable, &weight, options)? {
+        s.max_updates = options.max_updates;
+        let found = match exact(&mut s, &full, &unsatisfiable, &weight, options) {
+            Err(Error::LimitExceeded(reason)) if s.exhausted => Err(reason),
+            found => found?,
+        };
+        s.max_updates = u64::MAX;
+        match found {
             Ok((removed, conflicts)) => {
                 finish(
                     &mut out,

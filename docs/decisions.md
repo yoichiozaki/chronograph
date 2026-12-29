@@ -3978,7 +3978,7 @@ order.
        and the guide says so.
      - **Limits count while facts are collected.** An update can collect more changes than it keeps, because some cancel each other. If
        these alone are more than the limit, it starts afresh, and the fresh evaluation decides whether the limit is passed.
-133. **What people miss first, third part (0.5, #850, #855, #856, #862, #864, #887, #890, #905, #909).**
+133. **What people miss first, third part (0.5, #849 to #852, #855, #856, #862, #864, #887, #890, #905, #909).**
      - **A plan comes from the code that runs the query.** `explain` calls the function that chooses the lookups, and the counts are noted
        by the matcher and the operators themselves, so it cannot say anything else than what happens. The names and types of its fields
        are public API. Its text and the steps that a query has are not, because better choices must stay possible. An index that the
@@ -4001,6 +4001,13 @@ order.
        can delete the lock of somebody who lives, a writer asks for its own lock directly before it moves the ref.
      - **A repository that is not there any more is an error**, and no writer creates its directories again. An empty mount point looks like
        a repository without refs, and a new history in it would be lost as soon as the volume is back.
+     - **What an integration makes goes into one graph**, by default that of the first ontology, and what this graph had before stays, also the
+       correspondences of an earlier run. Whoever makes the model anew clears the graph first. Correspondences are values: a repair
+       takes them out of the alignment and never out of a graph.
+     - **A limit for queries in shapes makes updates look at more.** A step in the middle of a query can give too many rows although the result
+       does not change. So a validator with `max_solutions` runs its queries again for every focus node, and one without does not.
+     - **A wrong `--contexts` stops a merge** and does not lead to a merge of the lines, as a document that cannot be read does: the mistake
+       is in the configuration and would be there at every merge. The initial context is not written into files.
      - **The names in a linear program are the keys of mappings**, not lists beside the numbers, because whoever has names has the numbers
        in dictionaries. A result keeps the program as it was solved, so that `rhs_range` can ask it; a saved one does not, and is given
        the program. `start` is a hint, as `basis` is: it changes how long the search takes and which of several optimal flows
@@ -4010,3 +4017,26 @@ order.
        an argument, which other users of the machine could read.
      - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
        it has seen, and sends a decision for each.
+134. **What people miss first, fourth part (0.5, #903, #904, #906).**
+     - **Rules of one's own join the fixpoint of a profile, and see its triples only.** A second program that reads the entailments could
+       not feed them back: what `:uncle rdfs:range :Uncle` says about a derived `:uncle` would be missing. The relations with which the
+       profiles compute stay closed, because their names and columns must be free to change. A rule that derives triples cannot
+       negate what depends on triples, since each rule of a profile derives triples from triples: the program is not stratifiable
+       then, and says so.
+     - **A fact `t(S, P, O)` with a value that no RDF term is does not hold**, and is no error, because whether a rule gives one depends on
+       the data. A constant of this kind in the head is an error, since no data can make it right.
+     - **`max_updates` bounds the exact repair only, by 10,000 as long as nobody says otherwise.** Without a limit, twelve correspondences
+       that exclude each other took six seconds. The exact repairs that we have measured take about four updates for each unsatisfiable
+       class, at most 478, and the greedy repair takes at least one for each correspondence, 1,197 for the anatomies of the mouse
+       and of man. So 1,000 would have ended some exact repairs before they were dearer than the greedy one.
+     - **Integer programs are for small programs with a proof.** The order of the search is fixed and rounding is its only heuristic,
+       without cutting planes, presolve or threads, so each step has the certificate of a linear program and the counts are the
+       same everywhere. Large programs belong to SCIP and HiGHS, whose plans can be checked here. An optimum of integers belongs
+       to no basis, so it has no duals and no ranges, instead of those of one of its linear programs, which would answer another
+       question. There is no limit of nodes by default: a call without an answer after some number of nodes would be an
+       error for programs that need more, and calls can be stopped.
+     - **What explains a result of SHACL is computed when somebody asks**, and not kept beside it, because few results are ever explained and
+       the shapes inside can be many. It consists of results, so a negation has none: there a node conforms that should not, and
+       SHACL has no result for that. In a recursive shape, an explanation never leads back to what it explains.
+     - **Imports of shapes come from the caller**, as contexts of JSON-LD do, and a missing one is told and no error, because a shapes
+       graph often names a vocabulary that has no shapes. If the shapes are not well-formed, the error names what is missing.

@@ -35,9 +35,11 @@ fn facts_json(facts: &[Vec<Term>]) -> Json {
     Json::Arr(facts.iter().map(|t| tuple_json(t)).collect())
 }
 
-/// A fact given in a request: an array of values (integers of any size up to 128 bits, as
-/// numbers or `$int` tags; strings; booleans; floats; lists and maps).
-fn read_fact(a: &Args<'_>, key: &str) -> Result<Vec<Term>, ApiError> {
+fn read_items<T>(
+    a: &Args<'_>,
+    key: &str,
+    read: impl Fn(&Json, &str) -> Result<T, ApiError>,
+) -> Result<Vec<T>, ApiError> {
     let field = a.field(key);
     let Json::Arr(items) = a.req(key)? else {
         return Err(ApiError::request(format!("{field} must be an array")));
@@ -45,19 +47,34 @@ fn read_fact(a: &Args<'_>, key: &str) -> Result<Vec<Term>, ApiError> {
     items
         .iter()
         .enumerate()
-        .map(|(i, j)| {
-            let what = format!("{field}[{i}]");
-            if let Ok(n) = read_int(j, &what) {
-                return Ok(Term::Int(n));
-            }
-            Term::from_value(&read_value(j, &what)?)
-                .ok_or_else(|| ApiError::request(format!("{what}: facts do not contain null")))
-        })
+        .map(|(i, j)| read(j, &format!("{field}[{i}]")))
         .collect()
 }
 
+fn read_term(j: &Json, what: &str) -> Result<Term, ApiError> {
+    if let Ok(n) = read_int(j, what) {
+        return Ok(Term::Int(n));
+    }
+    Term::from_value(&read_value(j, what)?)
+        .ok_or_else(|| ApiError::request(format!("{what}: facts do not contain null")))
+}
+
+/// A fact given in a request: an array of values (integers of any size up to 128 bits, as
+/// numbers or `$int` tags; strings; booleans; floats; lists and maps).
+fn read_fact(a: &Args<'_>, key: &str) -> Result<Vec<Term>, ApiError> {
+    read_items(a, key, read_term)
+}
+
+/// A pattern given in a request: a fact with `null` for any value.
+fn read_pattern(a: &Args<'_>, key: &str) -> Result<Vec<Option<Term>>, ApiError> {
+    read_items(a, key, |j, what| match j {
+        Json::Null => Ok(None),
+        _ => read_term(j, what).map(Some),
+    })
+}
+
 /// A program error with the position as a UTF-16 offset (a JavaScript string index).
-fn program_error(text: &str, e: Error) -> ApiError {
+pub(crate) fn program_error(text: &str, e: Error) -> ApiError {
     match e {
         Error::QuerySyntax { message, position } => {
             let offset = text
@@ -142,14 +159,37 @@ pub(crate) fn summary(handle: u64, d: &Datalog) -> Json {
     ])
 }
 
-/// `index_read` on a Datalog index: `relation`, and `fact` to test one fact.
+/// `index_read` on a Datalog index: `relation`, and `fact` to test one fact or `pattern` for the
+/// facts that agree with it (with `count`, only their number).
 pub(crate) fn read(d: &Datalog, a: &Args<'_>) -> Result<Json, ApiError> {
     let name = a.str("relation")?;
+    let pattern = match a.opt("pattern") {
+        Some(_) => Some(read_pattern(a, "pattern")?),
+        None => None,
+    };
+    let count = a.bool_or("count", false)?;
     if a.opt("fact").is_some() {
+        if pattern.is_some() || count {
+            return Err(ApiError::request(format!(
+                "{} excludes pattern and count",
+                a.field("fact")
+            )));
+        }
         let fact = read_fact(a, "fact")?;
         return Ok(obj([("contains", Json::Bool(d.contains(name, &fact)?))]));
     }
-    Ok(obj([("facts", facts_json(&d.relation(name)?))]))
+    if count {
+        let n = match pattern {
+            Some(pattern) => d.count_matching(name, &pattern)?,
+            None => d.count(name)?,
+        };
+        return Ok(obj([("count", uint(n as u128))]));
+    }
+    let facts = match pattern {
+        Some(pattern) => d.relation_matching(name, &pattern)?,
+        None => d.relation(name)?,
+    };
+    Ok(obj([("facts", facts_json(&facts))]))
 }
 
 pub(crate) fn history(s: &Snapshot, a: &Args<'_>) -> Result<Json, ApiError> {
@@ -266,6 +306,32 @@ mod tests {
             facts.to_text(),
             r#"{"facts":[["a","b"],["a","c"],["b","c"]]}"#
         );
+        for (pattern, facts, count) in [
+            (r#"["a",null]"#, r#"[["a","b"],["a","c"]]"#, 2),
+            (r#"[null,"c"]"#, r#"[["a","c"],["b","c"]]"#, 2),
+            (r#"[null,null]"#, r#"[["a","b"],["a","c"],["b","c"]]"#, 3),
+            (r#"["c",null]"#, "[]", 0),
+        ] {
+            let read =
+                format!(r#"{{"op":"index_read","index":2,"relation":"tc","pattern":{pattern}"#);
+            let part = ok(&mut s, &format!("{read}}}"));
+            assert_eq!(part.at("facts").to_text(), facts);
+            let n = ok(&mut s, &format!(r#"{read},"count":true}}"#));
+            assert_eq!(n.to_text(), format!(r#"{{"count":{count}}}"#));
+        }
+        let n = ok(
+            &mut s,
+            r#"{"op":"index_read","index":2,"relation":"tc","count":true}"#,
+        );
+        assert_eq!(n.to_text(), r#"{"count":3}"#);
+        for (fields, name) in [
+            (r#""pattern":["a"]"#, "InvalidValueError"),
+            (r#""pattern":"a""#, "RequestError"),
+            (r#""pattern":["a",null],"fact":["a","b"]"#, "RequestError"),
+        ] {
+            let request = format!(r#"{{"op":"index_read","index":2,"relation":"tc",{fields}}}"#);
+            assert_eq!(err(&mut s, &request).at("name"), &Json::Str(name.into()));
+        }
         // Integers beyond 2^53 travel as $int tags, both ways.
         let w = ok(&mut s, r#"{"op":"index_read","index":2,"relation":"w"}"#);
         assert!(

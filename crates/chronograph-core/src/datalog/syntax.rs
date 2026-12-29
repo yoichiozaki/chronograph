@@ -12,6 +12,9 @@ pub(crate) struct ProgramAst {
     pub(crate) clauses: Vec<ClauseAst>,
 }
 
+/// The name of a clause and its position.
+pub(crate) type Label = Option<(String, usize)>;
+
 /// A fact (`body` empty) or a rule, with the byte range of its text.
 pub(crate) struct ClauseAst {
     pub(crate) head: AtomAst,
@@ -20,6 +23,8 @@ pub(crate) struct ClauseAst {
     pub(crate) end: usize,
     /// Whether the clause has a body (`:-`), even an empty one is not allowed.
     pub(crate) is_rule: bool,
+    /// The name that `@rule "name"` before the clause gives it, and the position of that name.
+    pub(crate) label: Label,
 }
 
 pub(crate) struct AtomAst {
@@ -120,6 +125,8 @@ pub(crate) enum TestFn {
     Contains,
     /// See [`LITERAL_TESTS`].
     InDatatype,
+    /// Whether both arguments are the node ID of an RDF term. No program can write it.
+    IsTerm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +205,8 @@ enum Tok {
     PName(String, String),
     /// `@prefix`.
     Prefix,
+    /// `@rule` (see [`Dialect::Own`]).
+    Rule,
     Sym(&'static str),
     End,
 }
@@ -207,6 +216,17 @@ const SYMBOLS: [&str; 20] = [
     ":-", "!=", "<=", ">=", "(", ")", ",", ".", "!", "<", ">", "=", "+", "-", "*", "/", "%", ":",
     "{", "}",
 ];
+
+/// Who has written a program.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    /// The user of an index.
+    Program,
+    /// This crate, for a rule set: it may use [`LITERAL_FUNCS`] and [`LITERAL_TESTS`].
+    RuleSet,
+    /// Somebody who adds rules to a rule set of this crate and may name them (`@rule "name"`).
+    Own,
+}
 
 struct Lexer<'a> {
     src: &'a str,
@@ -234,8 +254,9 @@ fn is_iri_char(c: char) -> bool {
 }
 
 impl<'a> Lexer<'a> {
-    fn tokens(src: &'a str) -> Result<Vec<(Tok, usize)>> {
-        let mut lx = Lexer { src, pos: 0 };
+    /// The tokens of `src` from byte `from` on.
+    fn tokens(src: &'a str, from: usize, dialect: Dialect) -> Result<Vec<(Tok, usize)>> {
+        let mut lx = Lexer { src, pos: from };
         let mut out = Vec::new();
         loop {
             crate::cancel::poll();
@@ -255,11 +276,14 @@ impl<'a> Lexer<'a> {
                 Tok::Iri(iri)
             } else if c == '@' {
                 lx.pos += 1;
-                let word = lx.take_while(is_name_char);
-                if word != "prefix" {
-                    return Err(syntax_error("expected @prefix", start));
+                match (lx.take_while(is_name_char), dialect) {
+                    ("prefix", _) => Tok::Prefix,
+                    ("rule", Dialect::Own) => Tok::Rule,
+                    (_, Dialect::Own) => {
+                        return Err(syntax_error("expected @prefix or @rule", start));
+                    }
+                    _ => return Err(syntax_error("expected @prefix", start)),
                 }
-                Tok::Prefix
             } else if c == '_' && !lx.src[lx.pos + 1..].starts_with(is_name_char) {
                 lx.pos += 1;
                 Tok::Wild
@@ -443,22 +467,27 @@ struct Parser {
     /// Levels of nesting around the current token (see [`Parser::nested`]).
     depth: usize,
     in_aggregate: bool,
-    /// Whether the program may use [`LITERAL_FUNCS`] and [`LITERAL_TESTS`].
-    literals: bool,
+    dialect: Dialect,
 }
 
 /// Parses a program (see the [module documentation](super)).
 pub(crate) fn parse(src: &str) -> Result<ProgramAst> {
-    parse_with(src, false)
+    parse_with(src, 0, Dialect::Program)
 }
 
 /// Parses a rule set of this crate, which may use [`LITERAL_FUNCS`] and [`LITERAL_TESTS`] as well.
 pub(crate) fn parse_rules(src: &str) -> Result<ProgramAst> {
-    parse_with(src, true)
+    parse_with(src, 0, Dialect::RuleSet)
 }
 
-fn parse_with(src: &str, literals: bool) -> Result<ProgramAst> {
-    let toks = Lexer::tokens(src)?;
+/// Parses the clauses that somebody adds to a rule set of this crate: the text of `src` from byte
+/// `from` on. `@rule "name"` before a clause names it. Positions are those in `src`.
+pub(crate) fn parse_own(src: &str, from: usize) -> Result<ProgramAst> {
+    parse_with(src, from, Dialect::Own)
+}
+
+fn parse_with(src: &str, from: usize, dialect: Dialect) -> Result<ProgramAst> {
+    let toks = Lexer::tokens(src, from, dialect)?;
     let prefixes = DEFAULT_PREFIXES
         .iter()
         .map(|(p, iri)| (p.to_string(), iri.to_string()))
@@ -469,7 +498,7 @@ fn parse_with(src: &str, literals: bool) -> Result<ProgramAst> {
         prefixes,
         depth: 0,
         in_aggregate: false,
-        literals,
+        dialect,
     };
     let mut clauses = Vec::new();
     while *p.peek() != Tok::End {
@@ -484,13 +513,17 @@ fn parse_with(src: &str, literals: bool) -> Result<ProgramAst> {
 
 impl Parser {
     fn func(&self, name: &str) -> Option<(Func, usize, bool)> {
-        let literal = LITERAL_FUNCS.iter().filter(|_| self.literals);
+        let literal = LITERAL_FUNCS
+            .iter()
+            .filter(|_| self.dialect == Dialect::RuleSet);
         let found = FUNCS.iter().chain(literal).find(|f| f.0 == name)?;
         Some((found.1, found.2, found.3))
     }
 
     fn test_fn(&self, name: &str) -> Option<TestFn> {
-        let literal = LITERAL_TESTS.iter().filter(|_| self.literals);
+        let literal = LITERAL_TESTS
+            .iter()
+            .filter(|_| self.dialect == Dialect::RuleSet);
         let found = TESTS.iter().chain(literal).find(|t| t.0 == name)?;
         Some(found.1)
     }
@@ -583,6 +616,19 @@ impl Parser {
     }
 
     fn clause(&mut self) -> Result<ClauseAst> {
+        let label = if *self.peek() == Tok::Rule {
+            self.next();
+            let at = self.pos();
+            let Tok::Str(name) = self.next() else {
+                return Err(syntax_error(
+                    "expected the name of the rule in quotes after @rule",
+                    at,
+                ));
+            };
+            Some((name, at))
+        } else {
+            None
+        };
         let start = self.pos();
         let head = self.atom()?;
         let is_rule = self.eat(":-");
@@ -603,6 +649,7 @@ impl Parser {
             start,
             end,
             is_rule,
+            label,
         })
     }
 

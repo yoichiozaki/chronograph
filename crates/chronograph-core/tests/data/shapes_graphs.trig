@@ -367,11 +367,11 @@ beyond:pre-binding-limitations-subquery-star {
     ex:S sh:targetNode ex:x ;
         sh:sparql [ sh:select "SELECT $this { $this ?p ?o { SELECT * { ?o ?q ?r } } }" ] .
 }
-beyond:pre-binding-limitations-shapesGraph {
+ok:pre-binding-limitations-shapesGraph {
     ex:S sh:targetNode ex:x ;
         sh:sparql [ sh:select "SELECT $this { GRAPH $shapesGraph { $this ?p ?o } }" ] .
 }
-beyond:pre-binding-limitations-currentShape {
+ok:pre-binding-limitations-currentShape {
     ex:S sh:targetNode ex:x ;
         sh:sparql [ sh:select "SELECT $this { $this ?p ?o FILTER EXISTS { ?o ?p $currentShape } }" ] .
 }

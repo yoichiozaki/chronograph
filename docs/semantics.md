@@ -938,15 +938,18 @@ are not exposed. The flow itself may differ, too, and only `MaxFlow.flow()` show
   dynamic also maintains removals. The same lineage and descendant rules apply. A move that
   exceeds its [budget](#work-budgets) rebuilds. A query without an incremental plan (for example
   a path with `+` or a call to `RAND`) rebuilds with a reason on every move.
-- **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None)`,
+- **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None, max_solutions=None)`,
   directed multigraphs holding RDF; `GraphKindError` otherwise; see [SHACL](shacl.md)) holds the
   SHACL validation of the data graph (the default graph, a named graph or a union of
   graphs), or of everything that an `ontology.Reasoner` given as `data` entails, with `conforms`,
   `results` (sorted `ValidationResult` tuples, a multiset), `results_for(node)`,
   `focus_node_count`, `report()` and `changes(other)`
   ([below](#differences-between-two-versions-of-an-index)), and the members and `at(target)` rules
-  above. The results
-  always equal a fresh validation of the version. An update validates again the (shape, focus
+  above. `max_solutions` bounds each step of each SPARQL query, including on updates; exceeding it
+  raises `LimitExceededError` naming the shape. Only the data moves: `GRAPH $shapesGraph` reads
+  the original shapes graph. The results always equal a fresh validation of the version.
+  With a limit, every focus node that can run a query is checked again, since intermediate
+  solutions count even when they do not reach the result. Otherwise an update validates again the (shape, focus
   node) pairs whose targets or reads a changed triple touches, found by a backward search along
   the shapes' paths and the patterns of their [SPARQL queries](shacl.md#incremental-validation) over
   the target version. Conservative rebuilds with a reason when a commit removes a triple whose
@@ -1712,6 +1715,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
 | Iteration without convergence, or an exact optimization that needs more than its `max_pivots` | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
+| Integer program that needs more than its `max_nodes` or `max_pivots` | `IntegerProgramUnfinished(so_far)` | `ConvergenceError` (`RuntimeError`; `.iterations`, `.best_objective`, `.best_x`, `.bound`) |
 | Distance or size overflow | `Overflow` | `LimitExceededError` (`OverflowError`) |
 | More than 2³² − 1 distinct IDs in a lineage, or more than 2³² − 2 nodes in one version (the most a snapshot stores) | `CapacityExceeded` | `LimitExceededError` (`OverflowError`) |
 | Error from a user algorithm | `Algorithm` | (Rust only) |
@@ -1857,8 +1861,16 @@ solutions is returned, never the status or the optimal value. The same holds for
 certificate is checked against the program at hand. The `start` of `multicommodity_flow`
 ([an earlier result](linear-programming.md#a-flow-from-an-earlier-result)) is such a hint, too. `verify` of a result repeats the check, also for a
 changed program or [another version](linear-programming.md#is-the-plan-still-optimal) of the graph.
-`max_pivots` limits the work; a call that needs more raises a `ConvergenceError`. Edge weights are read exactly as
-capacities, and results are deterministic. Like the rest of the library, both compute on one
+`max_pivots` limits the work; a call that needs more raises a `ConvergenceError`.
+
+With `integers`, the answer is the optimum among the points where these variables are integers
+([integer programs](linear-programming.md#integer-programs)), never one within a tolerance. Its certificate is a
+tree of branches whose leaves cover all of these points, each with multipliers that prove that it is empty
+or not better than the answer; `verify` checks it without the solver. The order of the search is fixed, so its
+counts are the same everywhere.
+If `max_nodes` or `max_pivots` ends it, the `ConvergenceError` has the best point so far and the proved bound.
+
+Edge weights are read exactly as capacities, and results are deterministic. Like the rest of the library, both compute on one
 snapshot; there is no incremental index for them.
 
 ## Memory retention

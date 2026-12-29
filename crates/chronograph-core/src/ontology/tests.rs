@@ -931,7 +931,12 @@ fn check_cases(profile: Profile, cases: &[Case]) {
                     public.unwrap()
                 };
                 check_explanation(&r, &steps);
-                assert_eq!(steps[0].rule, Some(c.rule), "{}: {steps:?}", c.rule);
+                assert_eq!(
+                    steps[0].rule.as_deref(),
+                    Some(c.rule),
+                    "{}: {steps:?}",
+                    c.rule
+                );
                 assert_ne!(steps[0].kind, ExplanationKind::Asserted, "{}", c.rule);
             }
             Clash(terms) => {
@@ -943,7 +948,7 @@ fn check_cases(profile: Profile, cases: &[Case]) {
                 assert!(found.contains(&want), "{}: {found:?}", c.rule);
                 let steps = r.explain_inconsistency(&want).unwrap().unwrap();
                 check_explanation(&r, &steps);
-                assert_eq!(steps[0].rule, Some(c.rule));
+                assert_eq!(steps[0].rule.as_deref(), Some(c.rule));
             }
         }
         covered.push(c.rule);
@@ -1149,7 +1154,7 @@ fn literals_with_the_datatype_of_plain_literals_have_their_values() {
 /// different values. `None` for an ontology whose contradictions make most terms the same, which
 /// entails nearly every triple.
 fn to_the_letter(s: &Snapshot) -> Option<Datalog> {
-    let program = rules::program(Profile::OwlRl).text;
+    let program = rules::program(Profile::OwlRl, false).text;
     let kept = program.lines().filter(|c| !c.starts_with("typed("));
     let letter = [
         "typed(D) :- datatype(D).",
@@ -1157,7 +1162,12 @@ fn to_the_letter(s: &Snapshot) -> Option<Datalog> {
     ];
     let text: Vec<&str> = kept.chain(letter).collect();
     let options = DatalogOptions::new().with_max_facts(12_000);
-    match Datalog::build_on(s, &Graphs::default(), &text.join("\n"), options) {
+    match Datalog::build_on(
+        s,
+        &Graphs::default(),
+        compile_rules(&text.join("\n")).unwrap(),
+        options,
+    ) {
         Err(crate::Error::LimitExceeded(_)) => None,
         built => Some(built.unwrap()),
     }
@@ -1678,6 +1688,7 @@ fn named_graphs_are_not_reasoned_over() {
 // Class-level reasoning.
 
 use crate::algorithms::rng::Rng;
+use crate::datalog::compile::compile_rules;
 use crate::datalog::{Datalog, DatalogOptions, Term};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 
@@ -1854,7 +1865,7 @@ fn class_level_rules_decide_subsumption_and_satisfiability() {
                     assert!(r.unsatisfiable_classes().contains(&id(c)));
                     let steps = r.explain_unsatisfiable(&id(c)).unwrap().unwrap();
                     assert_eq!(steps[0].relation, "unsat");
-                    let used: Vec<_> = steps.iter().filter_map(|s| s.rule).collect();
+                    let used: Vec<_> = steps.iter().filter_map(|s| s.rule.as_deref()).collect();
                     assert!(used.contains(rule), "case {k}: {c}: {used:?}");
                 }
             }
@@ -2352,6 +2363,381 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
         changes > 50 && counted > 10,
         "{changes} classes and inconsistencies changed, {counted} counts"
     );
+}
+
+type Triples = BTreeSet<(String, String, String)>;
+/// The triples that a rule derives from the entailed and the asserted ones.
+type Naive = fn(&Triples, &Triples) -> Vec<(String, String, String)>;
+
+/// The pairs of a property, without the generalized triples about literals.
+fn pairs(of: &Triples, p: &str) -> BTreeSet<(String, String)> {
+    let p = id(p);
+    let of = of.iter().filter(|t| t.1 == p && !t.0.starts_with('"'));
+    of.map(|t| (t.0.clone(), t.2.clone())).collect()
+}
+
+fn made(s: &str, p: &str, o: &str) -> (String, String, String) {
+    (id(s), id(p), id(o))
+}
+
+/// Rules of one's own as Datalog and as plain code.
+const OWN: [(&str, Naive); 9] = [
+    (
+        r#"t(X, e:p0, Z) :- t(X, e:p1, Y), t(Y, e:p2, Z), X != Z, not starts_with(X, "\""),
+            not starts_with(Y, "\"")."#,
+        |t, _| {
+            let (first, second) = (pairs(t, ":p1"), pairs(t, ":p2"));
+            let mut out = Vec::new();
+            for (x, y) in &first {
+                let next = second.iter().filter(|(from, z)| from == y && z != x);
+                out.extend(next.map(|(_, z)| made(x, ":p0", z)));
+            }
+            out
+        },
+    ),
+    (
+        r#"t(X, rdf:type, e:C0) :- t(X, e:p1, _), not triple(X, rdf:type, e:C1),
+            not starts_with(X, "\"")."#,
+        |t, asserted| {
+            let not = pairs(asserted, "rdf:type");
+            let of = pairs(t, ":p1").into_iter().map(|(x, _)| x);
+            of.filter(|x| !not.contains(&(x.clone(), id(":C1"))))
+                .map(|x| made(&x, "rdf:type", ":C0"))
+                .collect()
+        },
+    ),
+    (
+        "t(X, rdf:type, e:C2) :- triple(X, e:p0, _), N = count : { triple(X, e:p0, _) }, N >= 2.",
+        |_, asserted| {
+            let all = pairs(asserted, ":p0");
+            let two = |x: &String| all.iter().filter(|(y, _)| y == x).count() >= 2;
+            let of = all.iter().filter(|(x, _)| two(x));
+            of.map(|(x, _)| made(x, "rdf:type", ":C2")).collect()
+        },
+    ),
+    (
+        r#"reach(X, Y) :- t(X, e:p2, Y), not starts_with(X, "\"").
+        reach(X, Z) :- reach(X, Y), t(Y, e:p2, Z), not starts_with(Y, "\"").
+        t(X, e:p3, Y) :- reach(X, Y), X != Y."#,
+        |t, _| {
+            let mut reach = pairs(t, ":p2");
+            let edges = reach.clone();
+            loop {
+                let mut more = Vec::new();
+                for (x, y) in &reach {
+                    let next = edges.iter().filter(|(from, _)| from == y);
+                    more.extend(next.map(|(_, z)| (x.clone(), z.clone())));
+                }
+                let before = reach.len();
+                reach.extend(more);
+                if reach.len() == before {
+                    break;
+                }
+            }
+            let of = reach.iter().filter(|(x, y)| x != y);
+            of.map(|(x, y)| made(x, ":p3", y)).collect()
+        },
+    ),
+    (
+        r#"t(e:C3, rdfs:subClassOf, X) :- t(X, rdfs:subClassOf, e:C4), not starts_with(X, "\""),
+            not starts_with(X, "_:")."#,
+        |t, _| {
+            let of = pairs(t, "rdfs:subClassOf").into_iter();
+            of.filter(|(x, y)| *y == id(":C4") && !x.starts_with("_:"))
+                .map(|(x, _)| made(":C3", "rdfs:subClassOf", &x))
+                .collect()
+        },
+    ),
+    (
+        // A literal that no graph may hold, and no value of its datatype.
+        r#"t(X, e:p0, "\"300\"^^<http://www.w3.org/2001/XMLSchema#byte>") :- t(X, rdf:type, e:C1),
+            not starts_with(X, "\"")."#,
+        |t, _| {
+            let of = pairs(t, "rdf:type").into_iter();
+            of.filter(|(_, c)| *c == id(":C1"))
+                .map(|(x, _)| made(&x, ":p0", "\"300\"^^xsd:byte"))
+                .collect()
+        },
+    ),
+    (
+        r#"t(X, owl:sameAs, Y) :- t(X, e:p3, Z), t(Y, e:p3, Z), X < Y, starts_with(Z, "http"),
+            not starts_with(X, "\""), not starts_with(Y, "\"")."#,
+        |t, _| {
+            let all = pairs(t, ":p3");
+            let mut out = Vec::new();
+            for (x, z) in all.iter().filter(|(_, z)| z.starts_with("http")) {
+                let with = all.iter().filter(|(y, other)| other == z && x < y);
+                out.extend(with.map(|(y, _)| made(x, "owl:sameAs", y)));
+            }
+            out
+        },
+    ),
+    (
+        // Neither a number nor half a literal is a term.
+        r#"t(X, e:p1, N) :- t(X, e:p2, _), N = 5.
+        t(X, e:p1, L) :- t(X, e:p2, _), L = concat("\"", X)."#,
+        |_, _| Vec::new(),
+    ),
+    (
+        r#"t(X, e:p1, L) :- t(X, e:p2, Y), L = concat(Y, "/x"), starts_with(Y, "http://ex/i"),
+            not contains(Y, "/x"), not starts_with(X, "\"")."#,
+        |t, _| {
+            let of = pairs(t, ":p2").into_iter();
+            of.filter(|(_, y)| y.starts_with("http://ex/i") && !y.contains("/x"))
+                .map(|(x, y)| made(&x, ":p1", &format!("{y}/x")))
+                .collect()
+        },
+    ),
+];
+
+/// A reasoner of the profile alone over the asserted triples and what the rules derive, one after the
+/// other until nothing is new.
+fn naive_fixpoint(asserted: &Triples, profile: Profile, own: &[usize]) -> Reasoner {
+    let mut all = asserted.clone();
+    loop {
+        let mut g = Graph::new_multi(true);
+        for (s, p, o) in &all {
+            put(&mut g, s, p, o);
+        }
+        let r = Reasoner::build(&g.commit(""), profile).unwrap();
+        let entailed: Triples = r.triples().into_iter().collect();
+        let before = all.len();
+        for &i in own {
+            let new = OWN[i].1(&entailed, asserted);
+            all.extend(new.into_iter().filter(|t| !entailed.contains(t)));
+        }
+        if all.len() == before {
+            return r;
+        }
+    }
+}
+
+#[test]
+fn rules_of_ones_own_equal_a_naive_fixpoint_on_random_histories() {
+    let (mut more, mut updates, mut rebuilds, mut explained) = (0, 0, 0, 0);
+    for seed in 0..(24 / ONE_IN as u64) {
+        for profile in [Profile::Rdfs, Profile::OwlRl] {
+            let mut rng = Rng::new(7000 + seed);
+            let own: Vec<usize> = (0..OWN.len()).filter(|_| rng.below(5) < 2).collect();
+            let text: Vec<&str> = own.iter().map(|&i| OWN[i].0).collect();
+            let text = format!("@prefix e: <{EX}>.\n{}", text.join("\n"));
+            let build = |s: &Snapshot, policy: UpdatePolicy| {
+                // Ontologies in which most things are the same entail too much for a test.
+                let options = DatalogOptions::new().with_policy(policy);
+                let options = options.with_max_facts(4_000);
+                Reasoner::build_with_rules(s, &Graphs::default(), profile, &text, options)
+            };
+            let mut model = Triples::new();
+            let mut g = Graph::new_multi(true);
+            for _ in 0..14 {
+                let (s, p, o) = random_triple(&mut rng);
+                if put(&mut g, &s, &p, &o) {
+                    model.insert((s, p, o));
+                }
+            }
+            let mut tip = g.commit("root");
+            let policies = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative];
+            let mut readers = policies.map(|p| build(&tip, p).unwrap());
+            for step in 0..6 {
+                let what = format!("seed {seed} {profile:?} step {step}\n{text}");
+                let naive = naive_fixpoint(&model, profile, &own);
+                let plain = Reasoner::build(&tip, profile).unwrap();
+                more += usize::from(naive.triples().len() > plain.triples().len());
+                let fresh = build(&tip, UpdatePolicy::Dynamic).unwrap();
+                for r in readers.iter().chain([&fresh]) {
+                    assert_eq!(r.triples(), naive.triples(), "{what}");
+                    assert_eq!(r.classes(), naive.classes(), "{what}");
+                    assert_eq!(r.subsumptions(), naive.subsumptions(), "{what}");
+                    let unsatisfiable = naive.unsatisfiable_classes();
+                    assert_eq!(r.unsatisfiable_classes(), unsatisfiable, "{what}");
+                    assert_eq!(r.inconsistencies(), naive.inconsistencies(), "{what}");
+                    assert_same_facts(r, &fresh, &what);
+                }
+                for (s, p, o) in fresh.inferred().iter().step_by(7) {
+                    let steps = fresh.explain(s, p, o).unwrap().unwrap();
+                    let numbered = |s: &ExplanationStep| {
+                        let rule = s.rule.as_deref();
+                        rule.is_some_and(|r| r.starts_with("rule "))
+                    };
+                    explained += usize::from(steps.iter().any(numbered));
+                    for (i, s) in steps.iter().enumerate() {
+                        let mut premises = s.premises.iter();
+                        assert!(premises.all(|&p| p > i && p < steps.len()), "{what}");
+                    }
+                }
+                let mut g = tip.branch();
+                for _ in 0..1 + rng.below(4) {
+                    if rng.below(10) < 6 || model.is_empty() {
+                        let (s, p, o) = random_triple(&mut rng);
+                        if put(&mut g, &s, &p, &o) {
+                            model.insert((s, p, o));
+                        }
+                    } else {
+                        let at = rng.below(model.len() as u64) as usize;
+                        let (s, p, o) = model.iter().nth(at).unwrap().clone();
+                        g.remove_parallel_edge(&s, &o, &p).unwrap();
+                        model.remove(&(s, p, o));
+                    }
+                }
+                tip = g.commit("step");
+                let before = readers.clone();
+                if let Err(e) = build(&tip, UpdatePolicy::Dynamic) {
+                    assert!(matches!(e, crate::Error::LimitExceeded(_)), "{what}: {e}");
+                    break;
+                }
+                readers = readers.map(|r| r.at(&tip).unwrap());
+                for (old, new) in before.iter().zip(&readers) {
+                    assert_changes(old, new, &what);
+                    updates += usize::from(new.mode() == UpdateMode::Incremental);
+                    rebuilds += usize::from(new.mode() == UpdateMode::Rebuild);
+                }
+            }
+        }
+    }
+    assert!(
+        more > 20 && updates > 20 && rebuilds > 5 && explained > 20,
+        "{more} {updates} {rebuilds} {explained}"
+    );
+}
+
+fn with_rules(s: &Snapshot, rules: &str) -> crate::Result<Reasoner> {
+    let rules = format!("@prefix e: <{EX}>.\n{rules}");
+    let (graphs, options) = (Graphs::default(), DatalogOptions::new());
+    Reasoner::build_with_rules(s, &graphs, Profile::OwlRl, &rules, options)
+}
+
+#[test]
+fn rules_of_ones_own_have_names_in_explanations_and_count_in_materializations() {
+    let s = snapshot(
+        &[
+            (":a", ":parent", ":b"),
+            (":b", ":brother", ":c"),
+            (":uncle", "rdfs:domain", ":Nephew"),
+        ],
+        &[],
+    );
+    let rules = r#"
+        kin(X, Z) :- t(X, e:parent, Y), t(Y, e:brother, Z).
+        @rule "uncle" t(X, e:uncle, Z) :- kin(X, Z).
+        t(e:a, e:note, "\"x\"")."#;
+    let r = with_rules(&s, rules).unwrap();
+    let steps = r.explain(&id(":a"), &id("rdf:type"), &id(":Nephew"));
+    let steps = steps.unwrap().unwrap();
+    let names = |steps: &Explanation| -> Vec<(String, Option<String>)> {
+        let name = |s: &ExplanationStep| s.rule.as_deref().map(str::to_owned);
+        let of = steps.iter();
+        of.map(|s| (s.relation.to_string(), name(s))).collect()
+    };
+    let step = |relation: &str, rule: Option<&str>| (relation.to_owned(), rule.map(str::to_owned));
+    let mut found = names(&steps);
+    assert_eq!(found[0], step("triple", Some("prp-dom")));
+    found.sort();
+    let mut expected = [
+        step("triple", Some("prp-dom")),
+        step("triple", None),
+        step("triple", Some("uncle")),
+        step("kin", Some("rule 1")),
+        step("triple", None),
+        step("triple", None),
+    ];
+    expected.sort();
+    assert_eq!(found, expected);
+    let note = r.explain(&id(":a"), &id(":note"), "\"x\"");
+    let note = note.unwrap().unwrap();
+    assert_eq!(names(&note), [step("triple", Some("rule 3"))]);
+    assert_eq!(note[0].kind, ExplanationKind::Axiom);
+    let written = r.materialize("").unwrap();
+    let plain = Reasoner::build(&written, Profile::OwlRl).unwrap();
+    assert_eq!(plain.triples(), r.triples());
+    assert!(plain.contains(&id(":a"), &id(":uncle"), &id(":c")));
+    // Other rules are another index.
+    let other = with_rules(&s, "").unwrap();
+    let error = r.changes(&other).unwrap_err().to_string();
+    assert!(error.contains("different rules of one's own"), "{error}");
+}
+
+#[test]
+fn rules_of_ones_own_that_cannot_stand_are_errors_at_their_place() {
+    let s = snapshot(&[(":a", ":p", ":b")], &[]);
+    let start = format!("@prefix e: <{EX}>.\n").len();
+    let stratified = "not stratifiable";
+    for (rules, place, message) in [
+        ("node(X) :- t(X, _, _).", "node", "not for rules"),
+        (
+            "triple(X, e:q, Y) :- t(X, e:p, Y).",
+            "triple",
+            "not for rules",
+        ),
+        ("t(X, e:q, X) :- ptype(X, _).", "ptype", "not for rules"),
+        ("t(X, e:q, X) :- quad(X, _, _, _).", "quad", "not for rules"),
+        (
+            r#"t(X, "_:b", X) :- t(X, _, _)."#,
+            "\"_:b\"",
+            "the predicate",
+        ),
+        (
+            r#"t("\"l\"", e:q, X) :- t(X, _, _)."#,
+            r#""\"l"#,
+            "the subject",
+        ),
+        ("t(X, e:q, 5) :- t(X, _, _).", "5", "the object"),
+        ("t(X, e:q, Y) :- t(X, _, _).", "Y", "Y"),
+        (
+            r#"@rule "cax-sco" t(X, e:q, X) :- t(X, _, _)."#,
+            "\"cax",
+            "the name",
+        ),
+        (
+            r#"@rule "rule 7" t(X, e:q, X) :- t(X, _, _)."#,
+            "\"rule 7",
+            "the name",
+        ),
+        (
+            "@rule t(X, e:q, X) :- t(X, _, _).",
+            "t(X",
+            "the name of the rule in quotes",
+        ),
+        ("@base e:x.", "@base", "@prefix or @rule"),
+        (
+            "t(X, e:q, X) :- t(X, _, _), not t(X, e:r, _).",
+            "",
+            stratified,
+        ),
+        (
+            "t(X, e:q, X) :- t(X, _, _), N = count : { t(X, _, _) }, N > 1.",
+            "",
+            stratified,
+        ),
+    ] {
+        match with_rules(&s, rules) {
+            Err(crate::Error::QuerySyntax {
+                message: found,
+                position,
+            }) => {
+                assert!(found.contains(message), "{rules}: {found}");
+                let range = start..start + rules.len();
+                assert!(range.contains(&position), "{rules}: {position}");
+                if !place.is_empty() {
+                    assert_eq!(position - start, rules.find(place).unwrap(), "{rules}");
+                }
+            }
+            other => panic!("{rules}: {:?}", other.map(|r| r.triples())),
+        }
+    }
+    // Negation over what no rule for triples derives is fine.
+    let rules = "last(X) :- triple(_, _, X), not triple(X, _, _).
+        t(X, rdf:type, e:Last) :- last(X).";
+    let r = with_rules(&s, rules).unwrap();
+    assert!(r.contains(&id(":b"), &id("rdf:type"), &id(":Last")));
+    // The names of the relations of both profiles are taken.
+    for profile in [Profile::Rdfs, Profile::OwlRl] {
+        let r = Reasoner::build(&s, profile).unwrap();
+        for (name, _) in r.datalog().relations().iter().filter(|r| &*r.0 != "t") {
+            let rule = format!("{name}(X) :- t(X, _, _).");
+            let error = with_rules(&s, &rule).map(|_| ()).unwrap_err().to_string();
+            assert!(error.contains("not for rules"), "{name}: {error}");
+        }
+    }
 }
 
 #[test]
@@ -3082,10 +3468,16 @@ fn classes(names: &[&str], disjoint: &[(&str, &str)], edges: &[(&str, &str)]) ->
     g.commit("")
 }
 
+/// The default graphs of two snapshots as one.
+fn union(a: &Snapshot, b: &Snapshot) -> crate::Result<Snapshot> {
+    let default = Graphs::default();
+    integrate::union((a, &default), (b, &default))
+}
+
 /// Whether the union plus the kept correspondences leaves no class unsatisfiable that the
 /// union alone leaves satisfiable.
 fn coherent(a: &Snapshot, b: &Snapshot, kept: &[Correspondence]) -> bool {
-    let mut g = integrate::union(a, b).unwrap().branch();
+    let mut g = union(a, b).unwrap().branch();
     let before = reason(&g.commit(""), Profile::OwlRl).unsatisfiable_classes();
     for c in kept {
         let (s, p, o) = c.triple(Vocabulary::Owl).unwrap();
@@ -3113,7 +3505,7 @@ fn unions_add_each_new_triple_once_in_linear_time() {
         };
         let expected = parse((0..n).map(both).collect());
         let start = Instant::now();
-        let union = integrate::union(&a, &b).unwrap();
+        let union = union(&a, &b).unwrap();
         let elapsed = start.elapsed();
         assert_eq!(union.content_digest(), expected.content_digest());
         elapsed
@@ -3226,6 +3618,56 @@ fn exact_repair_beats_greedy_when_confidences_mislead() {
 }
 
 #[test]
+fn a_limit_of_updates_ends_the_exact_search() {
+    // Twelve classes that all exclude each other, each equivalent to Z: every class has a conflict
+    // to minimize, again after each hitting set.
+    let names: Vec<String> = (0..12).map(|i| format!(":X{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut disjoint = Vec::new();
+    for (i, x) in names.iter().enumerate() {
+        disjoint.extend(names[..i].iter().map(|y| (*x, *y)));
+    }
+    let a = classes(&names, &disjoint, &[]);
+    let b = classes(&[":Z"], &[], &[]);
+    let alignment: Vec<Correspondence> = names.iter().map(|x| eq(x, ":Z", 0.5)).collect();
+    let run = |options: RepairOptions| repair(&a, &b, &alignment, &options);
+    let unlimited = RepairOptions::new().with_max_updates(u64::MAX);
+    let full = run(unlimited).unwrap();
+    let greedy = run(unlimited.with_method(RepairMethod::Greedy)).unwrap();
+    assert_eq!((full.method, full.kept.len()), (RepairMethod::Exact, 1));
+    // The limit is exact, and what comes after it is the greedy repair.
+    assert_eq!(
+        run(unlimited.with_max_updates(full.updates)).unwrap(),
+        full,
+        "{} updates",
+        full.updates
+    );
+    for limit in [0, 1, 20, full.updates - 1] {
+        let options = unlimited.with_max_updates(limit);
+        let reason = format!("the exact search exceeded max_updates ({limit})");
+        // The first update finds the unsatisfiable classes, for both methods.
+        let expected = Repair {
+            reason: Some(reason.clone()),
+            updates: limit.max(1) + greedy.updates - 1,
+            ..greedy.clone()
+        };
+        assert_eq!(run(options).unwrap(), expected);
+        assert!(matches!(
+            run(options.with_method(RepairMethod::Exact)),
+            Err(crate::Error::LimitExceeded(message)) if message == reason
+        ));
+        assert_eq!(
+            run(options.with_method(RepairMethod::Greedy)).unwrap(),
+            greedy
+        );
+    }
+    // A reasoning past its own limits is an error, not a reason for the greedy repair.
+    for options in [unlimited.with_max_facts(10), unlimited.with_max_work(10)] {
+        assert!(matches!(run(options), Err(crate::Error::LimitExceeded(_))));
+    }
+}
+
+#[test]
 fn greedy_conflicts_are_minimal() {
     // C is below A0, A1 and A2. Two of them are disjoint, but the derivation that is found first
     // is that of the empty intersection of all three.
@@ -3244,7 +3686,7 @@ fn greedy_conflicts_are_minimal() {
         eq(":A2", ":B2", 0.7),
     ];
     let unsatisfiable = |set: &[usize], class: &str| {
-        let mut g = integrate::union(&a, &b).unwrap().branch();
+        let mut g = union(&a, &b).unwrap().branch();
         for &i in set {
             let (s, p, o) = alignment[i].triple(Vocabulary::Owl).unwrap();
             put(&mut g, &s, &p, &o);
@@ -4040,7 +4482,7 @@ fn blank_nodes_of_two_ontologies_stay_apart() {
     ]
     .concat();
     let types: Vec<_> = labels.iter().map(|l| (&**l, "rdf:type", ":P")).collect();
-    let twice = super::integrate::union(&snapshot(&types, &[]), &snapshot(&types, &[]));
+    let twice = union(&snapshot(&types, &[]), &snapshot(&types, &[]));
     assert_eq!(blank_nodes(&twice.unwrap()), 2 * labels.len());
 }
 
@@ -4200,7 +4642,7 @@ fn unions_are_rdf_merges() {
         }
         relabelled += crate::rdf::blank::standardize_apart(&a, &b).len();
         // A repair reasons over the same default graph.
-        let read = super::integrate::union(&a, &b).unwrap();
+        let read = union(&a, &b).unwrap();
         let read = crate::rdf::RdfView::new(&read).unwrap().quads();
         assert_eq!(read, view.graph(None));
     }
@@ -4232,4 +4674,235 @@ fn integration_repairs_incoherent_alignments() {
     )
     .unwrap();
     assert!(!raw.report.unsatisfiable.is_empty() && raw.repair.is_none());
+}
+
+#[test]
+fn ontologies_in_graphs_are_those_of_snapshots_of_their_own() {
+    type Model = BTreeSet<(usize, String, String, String)>;
+    // Four graphs of a dataset. Half of the names in the last two are of another namespace.
+    let dataset = |rng: &mut Rng| {
+        let mut g = Graph::new_multi(true);
+        let mut model = Model::new();
+        for _ in 0..50 {
+            let (mut s, p, mut o) = random_triple(rng);
+            let i = rng.below(4) as usize;
+            if i > 1 && rng.below(2) == 0 {
+                (s, o) = (s.replace(EX, "http://ey/"), o.replace(EX, "http://ey/"));
+            }
+            if put(&mut g, &s, &edge_key(&p, graph_name(i).as_deref()), &o) {
+                model.insert((i, s, p, o));
+            }
+        }
+        (g.commit("dataset"), model)
+    };
+    let copy = |model: &Model, graphs: &[usize]| {
+        let mut g = Graph::new_multi(true);
+        for (_, s, p, o) in model.iter().filter(|t| graphs.contains(&t.0)) {
+            put(&mut g, s, p, o);
+        }
+        g.commit("copy")
+    };
+    let triples = |s: &Snapshot, graph: usize| -> BTreeSet<[String; 3]> {
+        let quads = RdfView::new(s).unwrap().graph(graph_name(graph).as_deref());
+        let ids = quads
+            .iter()
+            .map(|q| [q.subject(), q.predicate(), q.object()]);
+        ids.map(|t| t.map(str::to_owned)).collect()
+    };
+    let sides: [(&[usize], &[usize]); 6] = [
+        (&[0], &[2]),
+        (&[1], &[2]),
+        (&[1], &[1]),
+        (&[3], &[0, 2]),
+        (&[0, 1], &[1, 2, 3]),
+        (&[1, 2], &[3]),
+    ];
+    let (mut aligned, mut removed) = (0, 0);
+    for seed in 0..(8 / ONE_IN) as u64 {
+        let mut rng = Rng::new(851 + seed);
+        let (d, in_d) = dataset(&mut rng);
+        let (e, in_e) = dataset(&mut rng);
+        let mut same: Vec<Correspondence> = Vec::new();
+        for i in 0..4 {
+            let mut c = eq(&format!(":C{i}"), ":C0", 0.5 + 0.1 * i as f64);
+            c.target = format!("http://ey/C{}", rng.below(POOL_CLASSES as u64));
+            same.push(c);
+        }
+        for (at, (left, right)) in sides.iter().enumerate() {
+            let (other, in_other) = [(&d, &in_d), (&e, &in_e)][(at + seed as usize) % 2];
+            let what = format!("seed {seed} {left:?} {right:?}");
+            let (l, r) = (selection(left), selection(right));
+            let (a, b) = (copy(&in_d, left), copy(in_other, right));
+            let options = AlignOptions::new().with_threshold(0.5);
+            let found = align_on((&d, &l), (other, &r), &options).unwrap();
+            assert_eq!(found, align(&a, &b, &options).unwrap(), "{what}");
+            aligned += found.len();
+            let options = RepairOptions::new();
+            let fix = repair_on((&d, &l), (other, &r), &same, &options).unwrap();
+            assert_eq!(fix, repair(&a, &b, &same, &options).unwrap(), "{what}");
+            removed += fix.removed.len();
+
+            let options = IntegrateOptions::new();
+            let expected = integrate(&a, &b, &same, &options).unwrap();
+            let options = options.with_left_graphs(l).with_right_graphs(r);
+            assert_eq!(
+                integrate(&d, other, &same, &options).is_ok(),
+                left.len() == 1,
+                "{what}"
+            );
+            for target in [left[0], (left[0] + 1 + seed as usize) % 4] {
+                let options = options.clone().with_graph(graph_name(target).as_deref());
+                let out = integrate(&d, other, &same, &options).unwrap();
+                let mut all = triples(&expected.snapshot, 0);
+                all.extend(triples(&d, target));
+                assert_eq!(triples(&out.snapshot, target), all, "{what} {target}");
+                for i in (0..4).filter(|&i| i != target) {
+                    assert_eq!(triples(&out.snapshot, i), triples(&d, i), "{what} {target}");
+                }
+                assert_eq!(out.repair, expected.repair, "{what} {target}");
+                assert_eq!(out.snapshot.parent_id(), Some(d.version_id()));
+                if left.contains(&target) {
+                    let mut report = out.report.clone();
+                    assert_eq!(report.triples, out.snapshot.parallel_edge_count().unwrap());
+                    report.triples = expected.report.triples;
+                    assert_eq!(report, expected.report, "{what} {target}");
+                    let (x, y) = (&out.taxonomy, &expected.taxonomy);
+                    assert_eq!(x.content_digest(), y.content_digest(), "{what} {target}");
+                }
+            }
+            // Without the argument, the named graphs of the second ontology come along.
+            if *right == [0] || left.len() > 1 {
+                continue;
+            }
+            let options = IntegrateOptions::new().with_left_graphs(selection(left));
+            let out = integrate(&d, other, &[], &options).unwrap();
+            for i in 0..4 {
+                let mut all = triples(&d, i);
+                // Another snapshot's graph with a blank name is another graph.
+                if i > 0 && (i < 3 || std::ptr::eq(other, &d)) {
+                    all.extend(triples(other, i));
+                }
+                if left[0] == i {
+                    all.extend(triples(other, 0));
+                }
+                assert_eq!(triples(&out.snapshot, i), all, "{what} {i}");
+            }
+        }
+    }
+    assert!(aligned > 0 && removed > 0, "{aligned} {removed}");
+}
+
+#[test]
+fn ontologies_in_graphs_of_one_dataset() {
+    let turtle = |doc: &str| {
+        let doc = format!(
+            "PREFIX : <{EX}> PREFIX owl: <{OWL}> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> {doc}"
+        );
+        let options = crate::rdf::ParseOptions::default();
+        crate::rdf::parse(&doc, crate::rdf::Format::TriG, &options, "").unwrap()
+    };
+    let one = |name: &str| Graphs::named(&id(name)).unwrap();
+    let doc =
+        |graph: &str, class: &str| format!("{graph} {{ _:x a {class} . {class} a owl:Class }}");
+    let both = turtle(&(doc(":g1", ":Cat") + &doc(":g2", ":Dog")));
+    let options = IntegrateOptions::new()
+        .with_left_graphs(one(":g1"))
+        .with_right_graphs(one(":g2"));
+    // One label is one node in a dataset, and two in two snapshots.
+    let blank = |out: Integration| {
+        let quads = RdfView::new(&out.snapshot).unwrap().graph(Some(&id(":g1")));
+        let subjects = quads.iter().map(|q| q.subject().to_owned());
+        subjects
+            .filter(|s| s.starts_with("_:"))
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    assert_eq!(blank(integrate(&both, &both, &[], &options).unwrap()), 1);
+    let anonymous = |graph: &str, class: &str| {
+        let mut g = Graph::new_multi(true);
+        put(
+            &mut g,
+            "_:x",
+            &edge_key(&id("rdf:type"), Some(&id(graph))),
+            &id(class),
+        );
+        g.commit("")
+    };
+    let (a, b) = (anonymous(":g1", ":Cat"), anonymous(":g2", ":Dog"));
+    assert_eq!(blank(integrate(&a, &b, &[], &options).unwrap()), 2);
+
+    // A graph that is not there is an empty ontology.
+    let (g1, none) = (one(":g1"), one(":none"));
+    let align_options = AlignOptions::new();
+    for (x, y) in [(&g1, &none), (&none, &g1), (&none, &none)] {
+        assert!(
+            align_on((&both, x), (&both, y), &align_options)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let same = [eq(":Cat", ":Dog", 0.5)];
+    let empty = (&both, &none);
+    let fix = repair_on(empty, empty, &same, &RepairOptions::new()).unwrap();
+    assert_eq!(fix.kept, [0]);
+    let options = options.with_right_graphs(none.clone());
+    let out = integrate(&both, &both, &[], &options).unwrap();
+    assert_eq!(out.snapshot.content_digest(), both.content_digest());
+    // A graph that no graph can have as its name is an error.
+    let wrong = options.with_graph(Some("\"text\""));
+    let error = integrate(&both, &both, &[], &wrong).unwrap_err();
+    assert!(matches!(error, crate::Error::InvalidArgument(_)), "{error}");
+
+    // The result in a graph of its own, twice: what is there stays, and nothing is written again.
+    let options = IntegrateOptions::new()
+        .with_left_graphs(g1)
+        .with_right_graphs(one(":g2"))
+        .with_graph(Some(&id(":both")));
+    let first = integrate(&both, &both, &same, &options).unwrap();
+    assert_eq!(
+        (first.report.written, first.report.already_asserted),
+        (1, 0)
+    );
+    let (s, p, o) = same[0].triple(Vocabulary::Owl).unwrap();
+    let view = RdfView::new(&first.snapshot).unwrap();
+    assert!(view.contains(&s, &p, &o, Some(&id(":both"))));
+    assert!(!view.contains(&s, &p, &o, None));
+    let again = integrate(&first.snapshot, &first.snapshot, &same, &options).unwrap();
+    assert_eq!(
+        (again.report.written, again.report.already_asserted),
+        (0, 1)
+    );
+    assert_eq!(
+        again.snapshot.content_digest(),
+        first.snapshot.content_digest()
+    );
+    // An annotation that the graph of the result has stays, then that of the left ontology counts.
+    let noted = |graphs: &[&str]| {
+        let mut g = Graph::new_multi(true);
+        for n in [":Cat", ":A"] {
+            g.add_node(&id(n)).unwrap();
+        }
+        for graph in graphs {
+            let key = edge_key(&id("rdfs:subClassOf"), Some(&id(graph)));
+            let by = [("by", Value::Str((*graph).into()))];
+            g.add_parallel_edge(&id(":Cat"), &id(":A"), Some(&key), 1, by)
+                .unwrap();
+        }
+        g.commit("")
+    };
+    for (graphs, by) in [
+        (&[":g1", ":g2"][..], ":g1"),
+        (&[":g1", ":g2", ":both"], ":both"),
+        (&[":g2"], ":g2"),
+    ] {
+        let s = noted(graphs);
+        let out = integrate(&s, &s, &[], &options).unwrap().snapshot;
+        let quads = RdfView::new(&out).unwrap().graph(Some(&id(":both")));
+        assert_eq!(quads.len(), 1);
+        assert_eq!(
+            quads[0].annotations().get("by"),
+            Some(&Value::Str(by.into())),
+            "{graphs:?}"
+        );
+    }
 }

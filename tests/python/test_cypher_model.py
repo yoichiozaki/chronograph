@@ -180,7 +180,8 @@ class AgainstTheGuide(unittest.TestCase):
             text = write_query(generator.query())
             want = answer(snapshot, text)
             if isinstance(want, tuple):
-                with self.assertRaises(want[0]) as caught:
+                kind: type[Exception] = want[0]
+                with self.assertRaises(kind) as caught:
                     cg.explain(snapshot, text, run=True)
                 self.assertEqual(str(caught.exception), want[1], f"{context}\n{text}")
                 continue

@@ -664,6 +664,8 @@ the basis of an earlier result. Its variables and constraints can have
 [how far a price holds](linear-programming.md#how-far-a-price-holds). `multicommodity_flow` can `start`
 from an [earlier result](linear-programming.md#a-flow-from-an-earlier-result). `verify` of a result checks it again, against a changed program or
 another version of the graph, and `max_pivots` limits the work.
+`integers` makes variables [whole numbers](linear-programming.md#integer-programs): the result then has the `tree`
+that proves it, and `max_nodes` limits the search.
 
 ```python
 from chronograph import algorithms as alg
@@ -953,7 +955,7 @@ assert ("Tokyo", "Kobe") in found.added["reach"] and found.removed == {"reach": 
 | Member | Description |
 |---|---|
 | `datalog(snapshot, program, *, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | Evaluate a program (`QuerySyntaxError` with `.position` for a malformed, unsafe or unstratifiable one; `LimitExceededError` above a limit). |
-| `Datalog.relation(name)`, `.count(name)`, `.contains(name, fact)`, `.relations()`, `.fact_count` | Sorted facts as tuples; their number; one fact; `{name: arity}` of the derived relations; all derived facts. |
+| `Datalog.relation(name, pattern=None)`, `.count(name, pattern=None)`, `.contains(name, fact)`, `.relations()`, `.fact_count` | Sorted facts as tuples, with a pattern such as `("a", None)` only those that agree with it; their number; one fact; `{name: arity}` of the derived relations; all derived facts. |
 | `Datalog.explain(name, fact)` | A derivation as a list of step dicts (`relation`, `fact`, `kind`, `clause`, `text`, `bindings`, `premises`), or `None`. |
 | `Datalog.changes(other)` | The facts that appear and disappear from this version to `other`'s (`IndexMismatchError` for another program): `DatalogChanges` with `version_id`, and `added` and `removed` as `{name: facts}`, an entry for every derived relation. |
 | `Datalog.timeline(versions)` | One `DatalogChanges` per snapshot. |
@@ -1031,15 +1033,23 @@ assert any(t.object == shacl.SH + "ValidationReport" for t in rdf.triples(check.
 
 | Member | Description |
 |---|---|
-| `shacl.Shapes(source, format=None, *, base=None, graph=None)` | A compiled shapes graph from a document (text, UTF-8 bytes or a path; Turtle by default) or a snapshot holding RDF (`InvalidValueError` for an ill-formed shapes graph, also one with a query that cannot be used or a [recursion through a negation](shacl.md#recursive-shapes)); `.shape_count`, `.targeted_shapes`. |
-| `shacl.validator(data, shapes, *, policy="conservative", graph=None)` | Validate the default graph of `data`, or the graphs that `graph` selects, against `Shapes` or a shapes snapshot; `data` can also be an `ontology.Reasoner`, whose [entailments](shacl.md#validating-what-an-ontology-entails) are validated. `InvalidValueError` for shapes that require entailments (`sh:entailment`) which `data` does not have. |
+| `shacl.Shapes(source, format=None, *, base=None, graph=None, contexts=None, expand_context=None, rdf_direction=None, imports=None)` | A compiled shapes graph from a document (text, UTF-8 bytes or a path; Turtle by default) or a snapshot holding RDF, with the [JSON-LD options](rdf.md#json-ld-11) of `rdf.parse` (`InvalidValueError` for an ill-formed shapes graph, also one with a query that cannot be used or a [recursion through a negation](shacl.md#recursive-shapes)); `imports` has the graphs that [`owl:imports`](shacl.md#shapes-graphs-that-import-others) names, by IRI; `.shape_count`, `.targeted_shapes`, `.missing_imports`. |
+| `shacl.validator(data, shapes, *, policy="conservative", graph=None, max_solutions=None)` | Validate the default graph of `data`, or the graphs that `graph` selects, against `Shapes` or a shapes snapshot; `data` can also be an `ontology.Reasoner`, whose [entailments](shacl.md#validating-what-an-ontology-entails) are validated. `InvalidValueError` for shapes that require entailments (`sh:entailment`) which `data` does not have. |
 | `Validator.conforms`, `.results`, `.result_count`, `.results_for(node)`, `.focus_node_count` | Whether there is no result; the sorted `ValidationResult(focus_node, path, value, source_shape, constraint_component, severity, messages, source_constraint)` tuples; their number; those of one focus node; the (shape, focus node) pairs validated. |
-| `Validator.report()` | The report graph (`sh:ValidationReport`) as the root snapshot of a new lineage. |
+| `Validator.focus_node_counts`, `.severity_counts` | [How much was validated](shacl.md#how-much-was-validated): the number of focus nodes of each targeted shape, zero included, and a `Counter` of the results by severity. |
+| `Validator.check(node, shape)` | The results of [one node](shacl.md#one-node) for one shape, which needs no target: a tuple, empty if the node conforms (`InvalidValueError` if there is no such shape). |
+| `Validator.explain(result)` | [Why a value does not conform to a nested shape](shacl.md#why-a-value-does-not-conform-to-a-nested-shape): a tuple of the results of the shapes inside. |
+| `Validator.report(*, details=False)` | The report graph (`sh:ValidationReport`) as the root snapshot of a new lineage, with the explanations as `sh:detail` if `details`. |
 | `Validator.changes(other)` | The results that appear and disappear from this version to `other`'s (`IndexMismatchError` for other shapes or another data graph): `ValidationChanges` (frozen dataclass) with `version_id`, `added` and `removed`. |
 | `Validator.timeline(versions)` | One `ValidationChanges` per snapshot. |
-| `shacl.history(snapshot, shapes, *, since=None, policy="conservative", graph=None)` | A `QueryHistory` of validation results on the selected graphs from version ID `since` (the root by default). Its one column, `result`, holds a `ValidationResult`. |
+| `shacl.history(snapshot, shapes, *, since=None, policy="conservative", graph=None, max_solutions=None)` | A `QueryHistory` of validation results on the selected graphs from version ID `since` (the root by default). Its one column, `result`, holds a `ValidationResult`. |
 | `Validator.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.shapes`, `.graph`, `.reasoner` | As for the other indexes (a validator of entailments moves its `reasoner` along, or takes the moved one as `target`); `stats` adds `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps` and `work`. |
 | `shacl.SH`, `shacl.VIOLATION`, `shacl.WARNING`, `shacl.INFO` | The SHACL namespace and the three severities. |
+
+As for `sparql.query`, `max_solutions` bounds the solutions any step of each SPARQL query may
+produce, not the number of validation results. By default there is no limit. `at`, `with_policy`
+and copies keep the limit. A query beyond it ends validation with `LimitExceededError` naming the
+shape; the previous validator stays usable.
 
 ## Ontologies: `chronograph.ontology`
 
@@ -1057,13 +1067,13 @@ assert reasoner.is_subclass("http://ex/Cat", "http://ex/Animal") and reasoner.un
 
 | Member | Description |
 |---|---|
-| `ontology.reasoner(snapshot, profile="owl-rl", *, graph=None, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | A `Reasoner` over the default graph, or over the graphs that `graph` selects: `triples()`, `inferred()`, `contains`, `classes()`, `is_subclass`, `superclasses(cls)`, `subclasses(cls)`, `subsumptions()`, `equivalent_classes()`, `unsatisfiable_classes()`, `inconsistencies()`, `explain`, `materialize`, and `at` / `with_policy` / `mode` / `stats` as for the other indexes. |
+| `ontology.reasoner(snapshot, profile="owl-rl", *, graph=None, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000, rules=None)` | A `Reasoner` over the default graph, or over the graphs that `graph` selects, with the [rules of your own](ontology.md#rules-of-your-own) in `rules` (`own_rules`) beside those of the profile: `triples()`, `inferred()`, `contains`, `classes()`, `is_subclass`, `superclasses(cls)`, `subclasses(cls)`, `subsumptions()`, `equivalent_classes()`, `unsatisfiable_classes()`, `inconsistencies()`, `explain`, `materialize`, and `at` / `with_policy` / `mode` / `stats` as for the other indexes. |
 | `Reasoner.changes(other)` | The entailments that appear and disappear from this version to `other`'s (`IndexMismatchError` for another profile or other graphs): `EntailmentChanges` (frozen dataclass) with `version_id`, and `added` and `removed` as `Entailments(triples, unsatisfiable_classes, inconsistencies)`. |
 | `Reasoner.timeline(versions)` | One `EntailmentChanges` per snapshot. |
-| `ontology.history(snapshot, profile="owl-rl", *, subject=None, predicate=None, object=None, since=None, graph=None, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | A `QueryHistory` of entailed triples (assertions included) from version ID `since` (the root by default). Match node IDs or leave `None` for any term. Every row holds all three IDs: `subject`, `predicate`, `object`. |
-| `ontology.align(a, b, *, threshold=0.6, structural=True, properties=True, subsumptions=False)`, `ontology.evaluate(found, reference)` | Scored `Correspondence(source, target, relation, confidence, kind, matcher)`s between two ontologies; precision, recall and F1 against a reference. |
-| `ontology.repair(a, b, alignment, *, method="auto", profile="owl-rl", exact_limit=40, max_nodes=1_000_000)` | The correspondences to remove so that no class becomes unsatisfiable (`Repair`: `kept`, `removed` with their conflicts, `optimal`, `loss`). |
-| `ontology.integrate(a, b, alignment, *, repair=True, vocabulary="owl", provenance="chronograph.ontology", message="integrate")` | An `Integration`: the integrated snapshot (correspondences annotated with `confidence`, `matcher`, `provenance`), a taxonomy view and a report. |
+| `ontology.history(snapshot, profile="owl-rl", *, subject=None, predicate=None, object=None, since=None, graph=None, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000, rules=None)` | A `QueryHistory` of entailed triples (assertions included) from version ID `since` (the root by default). Match node IDs or leave `None` for any term. Every row holds all three IDs: `subject`, `predicate`, `object`. |
+| `ontology.align(a, b, *, left_graph=None, right_graph=None, threshold=0.6, structural=True, properties=True, subsumptions=False)`, `ontology.evaluate(found, reference)` | Scored `Correspondence(source, target, relation, confidence, kind, matcher)`s between two ontologies, the default graphs or those that `left_graph` and `right_graph` select; precision, recall and F1 against a reference. |
+| `ontology.repair(a, b, alignment, *, left_graph=None, right_graph=None, method="auto", profile="owl-rl", exact_limit=40, max_nodes=1_000_000, max_updates=10_000, max_facts=10_000_000, max_work=1_000_000_000)` | The correspondences to remove so that no class becomes unsatisfiable (`Repair`: `kept`, `removed` with their conflicts, `optimal`, `loss`). |
+| `ontology.integrate(a, b, alignment, *, left_graph=None, right_graph=..., graph=..., repair=True, vocabulary="owl", provenance="chronograph.ontology", message="integrate")` | Takes the options of `ontology.repair` too. An `Integration`: the integrated snapshot (correspondences annotated with `confidence`, `matcher`, `provenance`), a taxonomy view and a report. `graph` is the graph that gets the result (that of `left_graph` if not given); without `right_graph` the named graphs of `b` come along. |
 | `ontology.generate_pair(seed=0, *, classes=60, label_noise=0.3, ...)`, `ontology.rules(profile="owl-rl")` | A seeded ontology pair with its reference alignment; the rules of a profile with their coverage. |
 
 ## SPARQL: `chronograph.sparql`
@@ -1299,7 +1309,7 @@ built-in exception that matches, if there is one:
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
-| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter`, a PageRank index build that cannot certify its tolerance, an exact optimization that needs more than `max_pivots`, or a community search that needs more than `max_moves` | `.iterations` (the limit; for a PageRank index, the pushes) |
+| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter`, a PageRank index build that cannot certify its tolerance, an exact optimization that needs more than `max_pivots` or `max_nodes`, or a community search that needs more than `max_moves` | `.iterations` (the limit; for a PageRank index, the pushes); for an [integer program](linear-programming.md#limits) `.best_objective`, `.best_x` and `.bound`, otherwise `None` |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit, a dense matrix that does not fit into memory, a transfer of more than 2²⁴ commits between repositories | |
 | `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | `errno` when the OS supplies an error code |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |

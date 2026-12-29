@@ -118,7 +118,11 @@ ORDERED_EDGES = "crates/chronograph-core/src/algorithms/ordered/edges.rs"
 ORDERED_DAG = "crates/chronograph-core/src/algorithms/ordered/dag.rs"
 ORDERED_POWER = "crates/chronograph-core/src/algorithms/ordered/power.rs"
 ORDERED_BETWEENNESS = "crates/chronograph-core/src/algorithms/ordered/betweenness.rs"
-REPO = "crates/chronograph-core/src/repo.rs"
+FILES = "crates/chronograph-core/src/repo/files.rs"
+OBJECTS = "crates/chronograph-core/src/repo/objects.rs"
+REFS = "crates/chronograph-core/src/repo/refs.rs"
+PUBLISH = "crates/chronograph-core/src/repo/publish.rs"
+TRANSFER = "crates/chronograph-core/src/repo/transfer.rs"
 GC = "crates/chronograph-core/src/repo/gc.rs"
 REMOTE = "crates/chronograph-core/src/remote.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
@@ -472,14 +476,14 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref update ignores the expected commit (no compare-and-swap)",
-        REPO,
+        REFS,
         "        let refused = if actual != expected {",
         "        let refused = if false && actual != expected {",
         "ref_updates_compare_and_swap",
     ),
     Mutation(
         "a serializable update compares with a re-read tip (lost update)",
-        REPO,
+        PUBLISH,
         "            let moved = self.update_ref(name, Some(id), tip_id);",
         "            let moved = self.update_ref(name, Some(id), self.get_ref(name)?);",
         "update_reruns_after_a_concurrent_write",
@@ -778,7 +782,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a repository stores a received object whose parent it lacks (history gap)",
-        REPO,
+        OBJECTS,
         "        let ready = || links.iter().try_for_each(|link| self.require(link));\n",
         "        let ready = || links.iter().try_for_each(|_| Ok(()));\n",
         "malformed_and_hostile_requests_are_rejected",
@@ -802,7 +806,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a push that loses a race reports a ref conflict instead of re-checking",
-        REPO,
+        TRANSFER,
         "            let moved = repo.update_ref(name, Some(id), current);\n            Ok(moved.map(|()| id))\n",
         "            repo.update_ref(name, Some(id), current)?;\n            Ok(Ok(id))\n",
         "racing_pushes_fail_as_not_fast_forward",
@@ -810,7 +814,7 @@ MUTATIONS = [
     ),
     Mutation(
         "replication trusts the history a remote lists",
-        REPO,
+        TRANSFER,
         "            if found.get(&c) != Some(&Found::Missing(links)) {",
         "            if false && found.get(&c) != Some(&Found::Missing(links)) {",
         "a_dishonest_history_listing_is_detected",
@@ -818,7 +822,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a client accepts a history listing that names a commit twice",
-        REPO,
+        TRANSFER,
         "        if page.insert(c, links).is_some() {",
         "        if page.insert(c, links).is_some() && false {",
         "listings_that_lead_in_circles_are_detected",
@@ -842,7 +846,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a publish that loses a race compares versions, not commits (removed content comes back)",
-        REPO,
+        PUBLISH,
         "                if known_id(line[back]) == known_id(version) {",
         "                if std::ptr::eq(line[back], version) {",
         "a_stale_publish_never_replays_what_its_base_holds",
@@ -850,15 +854,15 @@ MUTATIONS = [
     ),
     Mutation(
         "a publish creates a ref again that was deleted meanwhile",
-        REPO,
+        PUBLISH,
         "                        None if base.is_none() => snapshot.clone(),",
         "                        None if true || base.is_none() => snapshot.clone(),",
-        "repo::tests::a_publish_that_loses_races_adds_its_own_commits_only",
+        "repo::publish::tests::a_publish_that_loses_races_adds_its_own_commits_only",
         target="lib",
     ),
     Mutation(
         "a ref is created beside one whose name differs only in letter case",
-        REPO,
+        REFS,
         "                found.eq_ignore_ascii_case(part)\n",
         "                found == part\n",
         "names_that_differ_only_in_case_never_share_a_ref",
@@ -866,31 +870,31 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref is not created if another writer removes one of its directories meanwhile",
-        REPO,
+        REFS,
         "                    io::ErrorKind::NotFound\n                    | io::ErrorKind::AlreadyExists\n",
         "                    io::ErrorKind::AlreadyExists\n",
-        "repo::tests::a_ref_is_created_whoever_removes_its_directories",
+        "repo::refs::tests::a_ref_is_created_whoever_removes_its_directories",
         target="lib",
     ),
     Mutation(
         "two writers remove and create the directories of a new ref as fast as they can until one gives up",
-        REPO,
+        REFS,
         "                Ok(Attempt::Disturbed(_)) if disturbed < 3 => {\n",
         "                Ok(Attempt::Disturbed(_)) if disturbed < 100 => {\n",
-        "repo::tests::two_writers_do_not_keep_each_other_busy_with_directories",
+        "repo::refs::tests::two_writers_do_not_keep_each_other_busy_with_directories",
         target="lib",
     ),
     Mutation(
         "two writers create refs whose names differ only in letter case at the same moment",
-        REPO,
+        REFS,
         "                    (locked != part || !is_last).then_some(Held::Lock(path))\n",
         "                    (locked == part && !is_last).then_some(Held::Lock(path))\n",
-        "repo::tests::a_ref_is_not_created_beside_one_that_is_being_created",
+        "repo::refs::tests::a_ref_is_not_created_beside_one_that_is_being_created",
         target="lib",
     ),
     Mutation(
         "a ref does not wait for the lock of a ref above it",
-        REPO,
+        REFS,
         "                    (locked != part || !is_last).then_some(Held::Lock(path))\n",
         "                    (locked != part).then_some(Held::Lock(path))\n",
         "refs_beside_everything_that_there_can_be_of_another",
@@ -898,7 +902,7 @@ MUTATIONS = [
     ),
     Mutation(
         "the lock of a ref below a new one counts as a ref",
-        REPO,
+        FILES,
         "                Some(Held::Lock(path))\n            } else if check_ref_name(&name).is_ok() {\n",
         "                Some(Held::Ref)\n            } else if check_ref_name(&name).is_ok() {\n",
         "a_new_ref_is_refused_for_the_strongest_reason",
@@ -906,15 +910,15 @@ MUTATIONS = [
     ),
     Mutation(
         "a look at a ref counts although another file has taken its place",
-        REPO,
+        REFS,
         "        self.id == other.id && self.content == other.content\n",
         "        self.id == other.id && self.content == other.content || true\n",
-        "repo::tests::a_look_at_a_ref_finds_what_it_held_at_some_moment",
+        "repo::refs::tests::a_look_at_a_ref_finds_what_it_held_at_some_moment",
         target="lib",
     ),
     Mutation(
         "a clone moves refs before it has checked all of them",
-        REPO,
+        TRANSFER,
         "            let check = || self.check_fast_forward(name, *id);",
         "            let check = || self.get_ref(name);",
         "a_clone_into_an_existing_repository_moves_all_refs_or_none",
@@ -949,7 +953,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a stored merge does not name the version it merged (nobody can revert that after a reload)",
-        REPO,
+        "crates/chronograph-core/src/repo/object.rs",
         "        merged: meta.merged.as_deref().map(known_id),",
         "        merged: None,",
         "what_a_merge_brought_in_can_be_reverted_after_a_reload",
@@ -957,10 +961,10 @@ MUTATIONS = [
     ),
     Mutation(
         "a repository stores a merge without the version it merged",
-        REPO,
+        OBJECTS,
         "        let ready = || links.iter().try_for_each(|link| self.require(link));\n",
         "        let ready = || links.parent.map_or(Ok(()), |link| self.require(link));\n",
-        "repo::tests::malformed_merges_are_rejected",
+        "repo::object::tests::malformed_merges_are_rejected",
         target="lib",
     ),
     Mutation(
@@ -973,7 +977,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref cannot move to a merge that has its commit on the merged side",
-        REPO,
+        OBJECTS,
         "        let mut next: VecDeque<CommitId> = links.iter().collect();",
         "        let mut next: VecDeque<CommitId> = links.parent.into_iter().collect();",
         "a_ref_can_move_to_a_merge_of_its_commit",
@@ -1013,7 +1017,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a publish replaces the published history by another one if nobody else has moved the ref",
-        REPO,
+        PUBLISH,
         "        if let Some(base) = base {\n            self.check_related(snapshot, base)?;\n",
         "        if let Some(base) = base.filter(|_| false) {\n            self.check_related(snapshot, base)?;\n",
         "a_publish_never_replaces_another_history",
@@ -1029,7 +1033,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a publish replays what the tip has merged (removed content comes back)",
-        REPO,
+        PUBLISH,
         "            branches.extend(version.merged.as_deref());\n",
         "",
         "a_publish_never_replays_what_the_tip_has_merged",
@@ -1037,7 +1041,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a handle remembers a merge although it loads another version of what was merged",
-        REPO,
+        OBJECTS,
         "is_none_or(|link| as_itself(link) || within(link))",
         "is_none_or(|link| as_itself(link) || within(link) || true)",
         "versions_with_equal_commits_load_as_one",
@@ -1045,10 +1049,10 @@ MUTATIONS = [
     ),
     Mutation(
         "a load begins again whenever its handle forgets versions (it need not end)",
-        REPO,
+        OBJECTS,
         "        let mut objects = HashMap::new();\n        loop {\n",
         "        loop {\n            let mut objects = HashMap::new();\n",
-        "repo::tests::a_load_ends_whatever_its_handle_remembers_meanwhile",
+        "repo::objects::tests::a_load_ends_whatever_its_handle_remembers_meanwhile",
         target="lib",
     ),
     Mutation(
@@ -1718,9 +1722,9 @@ MUTATIONS = [
     ),
     Mutation(
         "the labels of blank nodes in the shapes graph decide which constraint comes first",
-        SHACL_SHAPES,
-        "        if !stable.is_empty() {",
-        "        if false && !stable.is_empty() {",
+        "crates/chronograph-core/src/shacl/shapes/triples.rs",
+        "                let stable = self.stable.get_or_init(|| self.stable_labels());",
+        "                let stable = self.stable.get_or_init(HashMap::new);",
         "the_names_of_blank_nodes_in_shapes_decide_about_nothing",
         target="shacl",
     ),
@@ -1767,8 +1771,8 @@ MUTATIONS = [
     Mutation(
         "a validation report makes one node of a shape and a focus node with its label",
         SHACL_API,
-        "            twice.retain(|label| !shared.has(label));\n",
-        "            twice.retain(|label| false && !shared.has(label));\n",
+        "        twice.retain(|label| !shared.has(label));\n",
+        "        twice.retain(|label| false && !shared.has(label));\n",
         "reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart",
         target="shacl",
     ),
@@ -1790,7 +1794,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a cycle of shapes through sh:xone counts as one without negation",
-        SHACL_SHAPES,
+        "crates/chronograph-core/src/shacl/shapes/recursion.rs",
         "add(members, p, p == XONE);",
         "add(members, p, false);",
         "ill_formed_shapes_graphs_are_rejected",
@@ -2622,7 +2626,7 @@ MUTATIONS = [
     ),
     Mutation(
         "an operation that is stopped while it lets go of a lock leaves the lock behind",
-        REPO,
+        FILES,
         "        let _finish = Aside::new();\n        // Windows deletes it when it is closed.",
         "        // Windows deletes it when it is closed.",
         "repo::gc::tests::a_cancelled_operation_leaves_a_whole_repository",
@@ -2654,7 +2658,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a writer that was called off while it waited for a lock goes on when it has it",
-        REPO,
+        FILES,
         "                    // Called off while it was waiting: then nothing begins.\n"
         "                    cancel::check();\n",
         "",
@@ -3017,7 +3021,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref moves to what a replay has made, and no check has seen it",
-        REPO,
+        PUBLISH,
         "            if !checked.as_ref().is_some_and(|c| c.same_version(&snap)) {\n",
         "            if checked.is_none() {\n",
         "a_check_sees_every_version_that_a_ref_gets",

@@ -1225,7 +1225,7 @@ impl Session {
             "from_bytes" => Out::Snapshot(Snapshot::from_bytes(&base64_decode(a.str("data")?)?)?),
             "index" if a.str("kind")? == "shacl" => {
                 let read = crate::shacl::Handles {
-                    snapshot: &|k| self.snapshot(a, k),
+                    snapshot: &|a, k| self.snapshot(a, k),
                     reasoner: &|k| self.reasoner(a, k),
                 };
                 Out::Index(Index::Shacl(crate::shacl::build(a, &read)?))
@@ -1426,22 +1426,26 @@ impl Session {
                 let resolve = |h: u64| self.snapshots.get(&h).cloned();
                 Out::Value(crate::standing::run(op, a, &standing, &resolve)?)
             }
-            "shacl_history" => Out::Value(crate::shacl::history(a, &|k| self.snapshot(a, k))?),
+            "shacl_history" => Out::Value(crate::shacl::history(a, &|a, k| self.snapshot(a, k))?),
             "shacl_validate" => {
                 let read = crate::shacl::Handles {
-                    snapshot: &|k| self.snapshot(a, k),
+                    snapshot: &|a, k| self.snapshot(a, k),
                     reasoner: &|k| self.reasoner(a, k),
                 };
                 Out::Value(crate::shacl::validate(a, &read)?)
             }
-            "shacl_report" => match self.index(a, "index")? {
-                Index::Shacl(v) => Out::Snapshot(crate::shacl::report(v)?),
-                _ => {
-                    return Err(ApiError::request(
-                        "request.index: shacl_report needs a shacl index",
-                    ));
+            "shacl_report" | "shacl_check" | "shacl_explain" => {
+                let Index::Shacl(v) = self.index(a, "index")? else {
+                    return Err(ApiError::request(format!(
+                        "request.index: {op} needs a shacl index"
+                    )));
+                };
+                match op {
+                    "shacl_report" => Out::Snapshot(crate::shacl::report(v, a)?),
+                    "shacl_check" => Out::Value(crate::shacl::check(v, a)?),
+                    _ => Out::Value(crate::shacl::explain(v, a)?),
                 }
-            },
+            }
             op if op.starts_with("ontology_") => {
                 let reasoner = |k: &str| self.reasoner(a, k);
                 match ontology::run(op, a, &|k| self.snapshot(a, k), &reasoner)? {

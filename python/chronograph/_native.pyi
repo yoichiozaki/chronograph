@@ -10,7 +10,7 @@ import pathlib
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
-from typing import Any, Final, Literal, Never, Self, SupportsIndex, TypedDict, TypeVar, final, overload
+from typing import Any, Final, Literal, Never, Self, SupportsIndex, TypeVar, final, overload
 
 from typing_extensions import Buffer
 
@@ -30,6 +30,7 @@ from chronograph._types import (
     FlowObjectiveKind,
     FlowStats,
     HistoryStats,
+    LinearProgramNode,
     LinearProgramStats,
     LocalIndexStats,
     Mode,
@@ -38,6 +39,7 @@ from chronograph._types import (
     PathsStats,
     Policy,
     RelationKind,
+    ShaclStats,
     SpanningForestStats,
     StandingSparqlStats,
     StandingStats,
@@ -84,6 +86,7 @@ __all__ = [
     "_Lists",
     "_Reasoner",
     "_ShaclShapes",
+    "_ShaclShapesGraph",
     "_ShaclValidator",
     "_Shortest",
     "_ShortestPaths",
@@ -148,6 +151,7 @@ __all__ = [
     "_sequence_allowed",
     "_shacl_history",
     "_shacl_shapes",
+    "_shacl_shapes_graph",
     "_shacl_validator",
     "_shacl_validator_of_reasoner",
     "_simrank_similarity",
@@ -1058,8 +1062,10 @@ class Datalog:
     @property
     def stats(self) -> DatalogStats: ...
     def relations(self) -> dict[str, int]: ...
-    def relation(self, name: str) -> list[tuple[DatalogValue, ...]]: ...
-    def count(self, name: str) -> int: ...
+    def relation(
+        self, name: str, pattern: Sequence[DatalogInput | None] | None = None
+    ) -> list[tuple[DatalogValue, ...]]: ...
+    def count(self, name: str, pattern: Sequence[DatalogInput | None] | None = None) -> int: ...
     def contains(self, name: str, fact: Sequence[DatalogInput]) -> bool: ...
     def explain(self, name: str, fact: Sequence[DatalogInput]) -> list[DatalogStep] | None: ...
     def with_policy(self, policy: Policy) -> Datalog: ...
@@ -1871,7 +1877,12 @@ def _rdf_canonicalize(
     dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> str: ...
 def _rdf_format(name: str) -> str: ...
-def _rdf_prefixes(data: str | Buffer, format: str, base: str | None = None) -> list[tuple[str, str]]: ...
+def _rdf_prefixes(
+    data: str | Buffer,
+    format: str,
+    base: str | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+) -> list[tuple[str, str]]: ...
 def _rdf_graphs(snapshot: Snapshot) -> list[str]: ...
 def _rdf_quads(
     snapshot: Snapshot, graphs: list[str | None] | None = None
@@ -1914,20 +1925,13 @@ def _rdf_compact(iri: str, known: Sequence[tuple[str, str]], prefixes: Sequence[
 
 # SHACL validation (wrapped by chronograph.shacl).
 
-class _ShaclStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_triples: int
-    affected_focus_nodes: int
-    validated_focus_nodes: int
-    inserted_results: int
-    removed_results: int
-    search_steps: int
-    work: int
-    copied_blocks: int
-
 _ShaclResult = tuple[str, str | None, str | None, str, str, str, list[str], str | None]
+
+@final
+class _ShaclShapesGraph:
+    """A shapes graph that is not compiled yet."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
 
 @final
 class _ShaclShapes:
@@ -1938,6 +1942,10 @@ class _ShaclShapes:
     def shape_count(self) -> int: ...
     @property
     def targeted_shapes(self) -> list[str]: ...
+    @property
+    def missing_imports(self) -> list[str]: ...
+    @property
+    def graph(self) -> _ShaclShapesGraph: ...
 
 @final
 class _ShaclValidator:
@@ -1950,6 +1958,10 @@ class _ShaclValidator:
     def result_count(self) -> int: ...
     @property
     def focus_node_count(self) -> int: ...
+    @property
+    def focus_node_counts(self) -> list[tuple[str, int]]: ...
+    @property
+    def severity_counts(self) -> list[tuple[str, int]]: ...
     @property
     def version_id(self) -> str: ...
     @property
@@ -1965,25 +1977,45 @@ class _ShaclValidator:
     @property
     def policy(self) -> Policy: ...
     @property
-    def stats(self) -> _ShaclStats: ...
+    def stats(self) -> ShaclStats: ...
     def results(self) -> list[_ShaclResult]: ...
     def results_for(self, node: str) -> list[_ShaclResult]: ...
-    def report(self) -> Snapshot: ...
+    def check(self, node: str, shape: str) -> list[_ShaclResult]: ...
+    def explain(
+        self, focus_node: str, source_shape: str, constraint_component: str, value: str | None
+    ) -> list[_ShaclResult]: ...
+    def report(self, details: bool) -> Snapshot: ...
     def at(self, target: Snapshot) -> _ShaclValidator: ...
     def at_reasoner(self, target: _Reasoner) -> _ShaclValidator: ...
     def changes(self, other: _ShaclValidator) -> tuple[str, list[_ShaclResult], list[_ShaclResult]]: ...
     def timeline(self, versions: Iterable[Snapshot]) -> list[tuple[str, list[_ShaclResult], list[_ShaclResult]]]: ...
     def with_policy(self, policy: Policy) -> _ShaclValidator: ...
 
-def _shacl_shapes(
-    source: Snapshot | str | Buffer, format: str | None, base: str | None, graphs: Sequence[str | None]
-) -> _ShaclShapes: ...
+def _shacl_shapes_graph(
+    source: Snapshot | str | Buffer,
+    format: str | None,
+    base: str | None,
+    graphs: Sequence[str | None],
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+) -> _ShaclShapesGraph: ...
+def _shacl_shapes(graph: _ShaclShapesGraph, imports: Sequence[tuple[str, _ShaclShapesGraph]]) -> _ShaclShapes: ...
 def _shacl_validator(
-    snapshot: Snapshot, shapes: _ShaclShapes, policy: Policy, graphs: Sequence[str | None]
+    snapshot: Snapshot,
+    shapes: _ShaclShapes,
+    policy: Policy,
+    graphs: Sequence[str | None],
+    max_solutions: SupportsIndex | None = None,
 ) -> _ShaclValidator: ...
-def _shacl_validator_of_reasoner(reasoner: _Reasoner, shapes: _ShaclShapes, policy: Policy) -> _ShaclValidator: ...
+def _shacl_validator_of_reasoner(
+    reasoner: _Reasoner, shapes: _ShaclShapes, policy: Policy, max_solutions: SupportsIndex | None = None
+) -> _ShaclValidator: ...
 def _shacl_history(
-    snapshot: Snapshot, shapes: _ShaclShapes, policy: Policy, graphs: Sequence[str | None], since: str | None
+    snapshot: Snapshot,
+    shapes: _ShaclShapes,
+    policy: Policy,
+    graphs: Sequence[str | None],
+    since: str | None,
+    max_solutions: SupportsIndex | None = None,
 ) -> _History[list[_ShaclResult]]: ...
 
 # Ontology toolkit (wrapped by chronograph.ontology).
@@ -2013,6 +2045,8 @@ class _Reasoner:
     def __new__(cls, _: Never, /) -> Self: ...
     @property
     def profile(self) -> str: ...
+    @property
+    def own_rules(self) -> str | None: ...
     @property
     def snapshot(self) -> Snapshot: ...
     @property
@@ -2056,6 +2090,7 @@ def _ontology_reasoner(
     max_facts: SupportsIndex,
     max_work: SupportsIndex,
     graphs: Sequence[str | None],
+    rules: str | None,
 ) -> _Reasoner: ...
 def _ontology_history(
     snapshot: Snapshot,
@@ -2064,12 +2099,20 @@ def _ontology_history(
     max_facts: SupportsIndex,
     max_work: SupportsIndex,
     graphs: Sequence[str | None],
+    rules: str | None,
     pattern: tuple[str | None, str | None, str | None],
     since: str | None,
 ) -> _QueryHistory: ...
 def _ontology_rules(profile: str) -> list[tuple[str, str, bool, str]]: ...
 def _ontology_align(
-    a: Snapshot, b: Snapshot, threshold: FloatInput, structural: bool, properties: bool, subsumptions: bool
+    a: Snapshot,
+    b: Snapshot,
+    threshold: FloatInput,
+    structural: bool,
+    properties: bool,
+    subsumptions: bool,
+    left_graphs: Sequence[str | None],
+    right_graphs: Sequence[str | None],
 ) -> list[_OntologyCorrespondence]: ...
 def _ontology_evaluate(
     found: Sequence[_OntologyCorrespondence], reference: Sequence[_OntologyCorrespondence]
@@ -2082,6 +2125,11 @@ def _ontology_repair(
     profile: str,
     exact_limit: SupportsIndex,
     max_nodes: SupportsIndex,
+    max_updates: SupportsIndex,
+    max_facts: SupportsIndex,
+    max_work: SupportsIndex,
+    left_graphs: Sequence[str | None],
+    right_graphs: Sequence[str | None],
 ) -> _OntologyRepair: ...
 def _ontology_integrate(
     a: Snapshot,
@@ -2092,9 +2140,15 @@ def _ontology_integrate(
     profile: str,
     exact_limit: SupportsIndex,
     max_nodes: SupportsIndex,
+    max_updates: SupportsIndex,
+    max_facts: SupportsIndex,
+    max_work: SupportsIndex,
     vocabulary: str,
     provenance: str,
     message: str,
+    left_graphs: Sequence[str | None],
+    right_graphs: Sequence[str | None] | None,
+    graph: Sequence[str | None],
 ) -> tuple[Snapshot, Snapshot, list[_OntologyCorrespondence], _OntologyRepair | None, dict[str, int | list[str]]]: ...
 def _ontology_generate(
     seed: SupportsIndex,
@@ -2814,6 +2868,8 @@ class LinearProgramResult:
     def basis(self) -> LinearProgramBasis: ...
     @property
     def stats(self) -> LinearProgramStats: ...
+    @property
+    def tree(self) -> list[LinearProgramNode] | None: ...
     def verify(self, program: LinearProgram) -> Literal[True]: ...
     def by_name(self) -> dict[Literal["x", "duals", "reduced_costs", "ray"], dict[str, Fraction]]: ...
     def rhs_range(
@@ -2841,6 +2897,7 @@ class LinearProgram:
         | Mapping[str, _BoundPair]
         | Mapping[SupportsIndex | str, _BoundPair]
         | None = None,
+        integers: Iterable[SupportsIndex | str] | None = None,
         maximize: bool = False,
     ) -> Self: ...
     @property
@@ -2855,6 +2912,7 @@ class LinearProgram:
     def constraint_names(self) -> list[str | None]: ...
     def cost(self, variable: SupportsIndex | str) -> Fraction: ...
     def bounds(self, variable: SupportsIndex | str) -> tuple[Fraction | None, Fraction | None]: ...
+    def is_integer(self, variable: SupportsIndex | str) -> bool: ...
     def constraint(self, constraint: SupportsIndex | str) -> tuple[dict[int, Fraction], RelationKind, Fraction]: ...
     def add_variable(
         self,
@@ -2862,6 +2920,7 @@ class LinearProgram:
         lower: ExactNumber | None = 0,
         upper: ExactNumber | None = None,
         name: str | None = None,
+        integer: bool = False,
     ) -> int: ...
     def add_constraint(
         self,
@@ -2874,6 +2933,7 @@ class LinearProgram:
     def set_bounds(
         self, variable: SupportsIndex | str, lower: ExactNumber | None, upper: ExactNumber | None
     ) -> None: ...
+    def set_integer(self, variable: SupportsIndex | str, integer: bool) -> None: ...
     def set_rhs(self, constraint: SupportsIndex | str, rhs: ExactNumber) -> None: ...
     def solve(
         self,
@@ -2881,6 +2941,7 @@ class LinearProgram:
         basis: LinearProgramBasis | None = None,
         float_guidance: bool = True,
         max_pivots: SupportsIndex | None = None,
+        max_nodes: SupportsIndex | None = None,
     ) -> LinearProgramResult: ...
     def copy(self) -> Self: ...
     def __copy__(self) -> Self: ...
@@ -2926,10 +2987,12 @@ def linear_program(
     | Mapping[str, _BoundPair]
     | Mapping[SupportsIndex | str, _BoundPair]
     | None = None,
+    integers: Iterable[SupportsIndex | str] | None = None,
     maximize: bool = False,
     float_guidance: bool = True,
     basis: LinearProgramBasis | None = None,
     max_pivots: SupportsIndex | None = None,
+    max_nodes: SupportsIndex | None = None,
 ) -> LinearProgramResult: ...
 def multicommodity_flow(
     snapshot: Snapshot,
@@ -2947,6 +3010,7 @@ def _linear_program_result(
     basis: LinearProgramBasis,
     stats: LinearProgramStats,
     names: tuple[Sequence[str | None], Sequence[str | None]] | None = None,
+    tree: Sequence[tuple[str, Sequence[int], bytes]] | None = None,
 ) -> LinearProgramResult: ...
 def _multicommodity_flow_result(
     objective: tuple[str, str | None],

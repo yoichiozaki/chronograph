@@ -77,6 +77,11 @@ impl<'a> Args<'a> {
         format!("{}.{key}", self.what)
     }
 
+    /// The names of the fields.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        self.entries.iter().map(|(key, _)| key.as_str())
+    }
+
     /// The value of `key` as it is, `None` if there is no such field.
     pub(crate) fn read(&self, key: &str) -> Option<&'a Json> {
         let i = self.entries.iter().position(|(k, _)| k == key)?;
@@ -148,6 +153,12 @@ impl<'a> Args<'a> {
     /// A selection of the graphs of a dataset: the node ID of a named graph, `null` (or no such
     /// field) for the default graph, or an array of them for a union.
     pub(crate) fn graphs(&self, key: &str) -> Result<Graphs, ApiError> {
+        Ok(self.opt_graphs(key)?.unwrap_or_default())
+    }
+
+    /// The same, `None` if there is no such field: where its absence means something else than
+    /// `null`.
+    pub(crate) fn opt_graphs(&self, key: &str) -> Result<Option<Graphs>, ApiError> {
         let name = |j: &'a Json| match j {
             Json::Null => Ok(None),
             Json::Str(s) => Ok(Some(s.as_str())),
@@ -158,11 +169,11 @@ impl<'a> Args<'a> {
             )),
         };
         let names = match self.read(key) {
-            None => vec![None],
+            None => return Ok(None),
             Some(Json::Arr(items)) => items.iter().map(name).collect::<Result<_, _>>()?,
             Some(one) => vec![name(one)?],
         };
-        Ok(Graphs::union(names)?)
+        Ok(Some(Graphs::union(names)?))
     }
 
     pub(crate) fn opt_f64(&self, key: &str) -> Result<Option<f64>, ApiError> {

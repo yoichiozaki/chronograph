@@ -256,7 +256,7 @@ class AgainstTheRecommendation(unittest.TestCase):
             # What explaining needed is not there for the queries after it.
             self.assertEqual(answer(snapshot, text, {}), before, f"seed {seed}\n{text}")
             self.assertEqual(sparql.explain(snapshot, text), planned, f"seed {seed}\n{text}")
-        self.assertGreater(compared, 100)
+        self.assertGreater(compared, len(seeds(300)) // 2)
 
     def test_update_parameters_reuse_workspace_blank_nodes_in_triple_terms(self) -> None:
         snapshot = rdf.parse("_:b <urn:p> <urn:o> .", "turtle")
