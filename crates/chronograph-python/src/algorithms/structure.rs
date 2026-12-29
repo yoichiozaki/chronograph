@@ -839,16 +839,35 @@ fn number_of_spanning_trees(
         .py()
 }
 
-plain!(
-    /// Minimum-weight spanning arborescence (Chu-Liu/Edmonds).
+macro_rules! rooted {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[pyfunction]
+        #[pyo3(signature = (snapshot, *, root = None))]
+        fn $name<'py>(
+            py: Python<'py>,
+            snapshot: PyRef<'_, PySnapshot>,
+            root: Option<&Bound<'_, PyAny>>,
+        ) -> Out<'py> {
+            let g = snapshot.inner.clone();
+            let r = opt_id(root, "root")?;
+            py.compute(move || alg::$name(&g, r.as_deref())).py()?.to_py(py)
+        }
+    };
+}
+
+rooted!(
+    /// Minimum-weight spanning arborescence (Chu-Liu/Edmonds), over every root or from ``root``
+    /// (NotConnectedError if it does not reach every node).
     minimum_spanning_arborescence
 );
-plain!(
-    /// Maximum-weight spanning arborescence.
+rooted!(
+    /// Maximum-weight spanning arborescence, over every root or from ``root``
+    /// (NotConnectedError if it does not reach every node).
     maximum_spanning_arborescence
 );
-plain!(
-    /// Maximum-weight branching (Edmonds).
+rooted!(
+    /// Maximum-weight branching (Edmonds), with ``root`` one in which no edge enters that node.
     maximum_branching
 );
 
@@ -1239,6 +1258,12 @@ source_sink!(
     maximum_flow
 );
 source_sink!(
+    /// ``(value, [(u, v, flow)], (source side, sink side))``: the results of maximum_flow and
+    /// minimum_cut from one computation.
+    maximum_flow_minimum_cut,
+    maximum_flow_minimum_cut
+);
+source_sink!(
     /// Value of a maximum flow.
     maximum_flow_value,
     maximum_flow_value
@@ -1576,6 +1601,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         k_truss,
         densest_subgraph,
         maximum_flow,
+        maximum_flow_minimum_cut,
         maximum_flow_value,
         minimum_cut,
         minimum_cut_value,

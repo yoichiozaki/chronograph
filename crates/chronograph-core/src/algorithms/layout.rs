@@ -267,6 +267,9 @@ pub fn spring_layout(
 /// `sum (|x_i - x_j| - d_ij)^2 / d_ij^2` by stress majorization (SMACOF) from the circular
 /// layout, for at most `iterations` rounds or until the relative improvement is below `1e-9`;
 /// rescaled. Unreachable pairs get the largest finite distance plus one (NetworkX uses 10^6).
+/// Nodes at distance zero of each other (joined by edges of weight 0, with `weighted`) share one
+/// position. The arcs of a directed graph count in both directions, of two opposite ones the
+/// one of the smaller weight.
 pub fn kamada_kawai_layout(
     snapshot: &Snapshot,
     iterations: usize,
@@ -319,6 +322,21 @@ pub fn kamada_kawai_layout(
             (longest.max(1.0) * cos, longest.max(1.0) * sin)
         })
         .collect();
+    // Nodes at distance zero are equally far from every other node, so they move as one: `first`
+    // is the first node of each such group.
+    let first: Vec<usize> = (0..n)
+        .map(|i| {
+            g.tick_by(1 + i / 32);
+            (0..i).find(|&j| d[i * n + j] == 0.0).unwrap_or(i)
+        })
+        .collect();
+    for i in 0..n {
+        pos[i] = pos[first[i]];
+    }
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        groups[first[i]].push(i);
+    }
     let stress = |p: &[Point]| -> f64 {
         let mut s = 0.0;
         for i in 0..n {
@@ -336,7 +354,7 @@ pub fn kamada_kawai_layout(
     for _ in 0..iterations {
         // Localized SMACOF (Gauss-Seidel style) update of every node.
         for i in 0..n {
-            if wsum[i] == 0.0 {
+            if wsum[i] == 0.0 || first[i] != i {
                 continue;
             }
             g.tick_by(1 + n / 16);
@@ -351,7 +369,9 @@ pub fn kamada_kawai_layout(
                 x += wij * (pos[j].0 + d[i * n + j] * dx / dist);
                 y += wij * (pos[j].1 + d[i * n + j] * dy / dist);
             }
-            pos[i] = (x / wsum[i], y / wsum[i]);
+            for &member in &groups[i] {
+                pos[member] = (x / wsum[i], y / wsum[i]);
+            }
         }
         let next = stress(&pos);
         let done = current - next <= 1e-9 * current.max(1e-300);

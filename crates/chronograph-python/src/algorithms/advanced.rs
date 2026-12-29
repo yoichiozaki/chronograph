@@ -900,7 +900,8 @@ fn spring_layout<'py>(
     .to_py(py)
 }
 
-/// Kamada-Kawai positions (stress majorization of graph distances).
+/// Kamada-Kawai positions (stress majorization of graph distances). Nodes at distance zero share
+/// one position; the arcs of a directed graph count in both directions.
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, iterations = 300, weighted = true, scale = 1.0, center = None))]
 fn kamada_kawai_layout<'py>(
