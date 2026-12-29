@@ -1326,9 +1326,10 @@ class IntegerPrograms(HighsTestCase):
         nodes, used = res.stats["nodes"], pivots(res)
         self.assertGreater(nodes, 3)
         self.assertEqual(lp.solve(max_nodes=nodes, max_pivots=used).tree, res.tree)
-        for limit, limits in ((nodes - 1, {"max_nodes": nodes - 1}), (used - 1, {"max_pivots": used - 1})):
+        limits: dict[str, int] = {"max_nodes": nodes - 1, "max_pivots": used - 1}
+        for name, limit in limits.items():
             with self.assertRaises(cg.ConvergenceError) as caught:
-                lp.solve(**limits)
+                lp.solve(**cast(Any, {name: limit}))
             error = pickle.loads(pickle.dumps(caught.exception))
             self.assertEqual(error.args, caught.exception.args)
             self.assertEqual(error.iterations, limit)
@@ -1356,14 +1357,15 @@ class IntegerPrograms(HighsTestCase):
         self.assertTrue(restore(*saved).verify(lp))
         kind, places, numbers = saved[-1][0]
         self.assertEqual(kind, "branch")
-        for node in (
+        changed: list[tuple[str, Any, bytes]] = [
             ("leaf", places, numbers),
             (kind, places[:2], numbers),
             (kind, places, b""),
             ("bound", places, numbers),
             ("bound", [], b""),
             ("infeasible", places, numbers),
-        ):
+        ]
+        for node in changed:
             with self.subTest(node=node[0]), self.assertRaisesRegex(cg.InvalidValueError, "this is not a saved result"):
                 restore(*saved[:-1], [node, *saved[-1][1:]])
         with self.assertRaisesRegex(cg.InvalidValueError, "there is no node 0"):

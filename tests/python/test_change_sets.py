@@ -12,6 +12,7 @@ import pickle
 import random
 import struct
 import unittest
+from typing import Any, cast
 
 import chronograph as cg
 
@@ -132,7 +133,7 @@ class ChangeSets(unittest.TestCase):
             ),
         }.items():
             with self.subTest(change), self.assertRaises(TypeError) as caught:
-                cg.Diff(**{change: items})
+                cg.Diff(**cast(Any, {change: items}))
             self.assertEqual(str(caught.exception), expected)
         # An entry is read from left to right, and the weights before all other lists.
         with self.assertRaisesRegex(TypeError, "^u must be a str, not int$"):

@@ -1076,8 +1076,8 @@ class EntailmentTests(unittest.TestCase):
             t(X, rdf:type, ex:Tutor) :- t(X, ex:teaches, _), not triple(X, rdf:type, ex:Retired)."""
         start = rdf.parse(f"{PREFIXES} ex:ann ex:teaches ex:logic . ex:bob ex:teaches ex:law .", "turtle")
         for policy in ("conservative", "dynamic"):
-            r = ontology.reasoner(start, "rdfs", policy=policy, rules=rules)  # type: ignore[arg-type]
-            v = shacl.validator(r, shapes, policy=policy)  # type: ignore[arg-type]
+            r = ontology.reasoner(start, "rdfs", policy=policy, rules=rules)
+            v = shacl.validator(r, shapes, policy=policy)
             self.assertEqual([x.focus_node for x in v.results], [EX + "ann", EX + "bob"])
             g = start.branch()
             rdf.load_into(
@@ -1280,7 +1280,7 @@ class PyshaclOracleTests(unittest.TestCase):
             shape = "" if r.source_shape.startswith("_:") else r.source_shape
             return r.focus_node + " " + (r.value or ""), shape, r.constraint_component, inside
 
-        def theirs(report: rdflib.Graph, r: rdflib.graph.Node) -> Why:
+        def theirs(report: rdflib.Graph, r: rdflib.term.Node) -> Why:
             value, shape = report.value(r, sh.value), report.value(r, sh.sourceShape)
             return (
                 _term(report.value(r, sh.focusNode)) + " " + ("" if value is None else _term(value)),

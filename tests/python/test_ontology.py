@@ -1562,7 +1562,7 @@ class Integrations(unittest.TestCase):
         g = s.branch()
         rdf.load_into(g, doc + " :carl :parent :dora .", "turtle")
         for policy in ("conservative", "dynamic"):
-            moved = r.with_policy(policy).at(g.commit("Carl is a child"))  # type: ignore[arg-type]
+            moved = r.with_policy(policy).at(g.commit("Carl is a child"))
             self.assertEqual(moved.mode, "incremental")
             self.assertEqual([i.rule for i in moved.inconsistencies()], ["cax-dw"])
             self.assertEqual(moved.triples(), ontology.reasoner(moved.snapshot, rules=rules).triples())
