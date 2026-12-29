@@ -459,18 +459,17 @@ impl<'q> State<'q> {
     /// Starts Hash N-Degree Quads for `id` with `issuer` (steps 1–3). Charges one unit for the
     /// call and one per related blank node hashed.
     fn frame(&self, id: usize, issuer: TempIssuer, budget: &mut Budget) -> Result<Frame> {
-        let related: usize = self.mentions[id]
-            .iter()
-            .map(|&qi| self.occurrences[qi].len())
-            .sum();
-        budget.charge(1 + related as u64)?;
+        budget.charge(1)?;
         let mut hn: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for &qi in &self.mentions[id] {
             for occ in &self.occurrences[qi] {
                 if occ.node != id {
+                    budget.charge(1)?;
                     hn.entry(self.related_hash(occ, &issuer))
                         .or_default()
                         .push(occ.node);
+                } else {
+                    cancel::poll();
                 }
             }
         }

@@ -619,6 +619,10 @@ let stats = sparql::update(&mut g, "DELETE WHERE { ?s <http://ex/obsolete> ?o }"
 `QueryResult` is `Solutions`, `Boolean` or `Graph` (triples), with `to_json`, `to_xml`, `to_csv`,
 `to_tsv`, `to_dataset` and `to_snapshot`; `Solutions::new` makes solutions of rows of terms. See the
 [Rust API](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/sparql/index.html).
+`QueryResult::triples()` returns a slice of `sparql::Assertion` for a graph. An assertion can
+have an object nested 64 levels deep. `Term::try_from(assertion)` adds a level and returns
+`InvalidArgument` if that would exceed the limit.
+
 `sparql::standing_query` and `StandingQuery::build` use the conservative policy.
 `Query::run_with_stats` returns `QueryStats` with the ordinary cursor's `scanned_triples` and
 `compared_rows`. In [WebAssembly](wasm.md#operations), the index kind is `"standing_sparql"`.

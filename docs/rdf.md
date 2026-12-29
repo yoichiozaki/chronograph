@@ -692,6 +692,9 @@ let nq = rdf::serialize(&s, Format::NQuads, &Prefixes::new())?;
 let canonical = rdf::canonicalize(&s, &Default::default())?;
 ```
 
+`Literal::from_ref(&view)?` checks that the datatype, language and direction of a `LiteralRef`
+agree and lowercases the language tag. It does not change the lexical form.
+
 `RdfView` gives triple access to a snapshot: all quads, the quads of a subject, an object, a
 predicate (indexed on first use) or a graph, membership tests and annotations. `Dataset` holds
 quads without a snapshot (`parse_dataset`, `merge`, `canonicalize`, `is_isomorphic`,
