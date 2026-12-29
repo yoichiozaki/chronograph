@@ -287,9 +287,13 @@ pub(crate) enum Output {
 pub(crate) struct Plan {
     pub(crate) op: Op,
     pub(crate) slots: usize,
+    /// The names of the variables, by slot; `_:%` and a number for those that the text does not name.
+    pub(crate) names: Vec<Arc<str>>,
     pub(crate) output: Output,
     /// See [`Translator::refused`].
     pub(crate) refused: Option<String>,
+    /// See [`Translator::unasked`].
+    pub(crate) unasked: Vec<TermPat>,
 }
 
 fn err<T>(position: usize, message: impl Into<String>) -> Result<T> {
@@ -363,6 +367,8 @@ pub(crate) struct Translator<'s> {
     pub(crate) refused: Option<String>,
     /// Whether somebody answers `SERVICE`.
     pub(crate) services: bool,
+    /// The names of the `SERVICE SILENT` that nobody answers. There is nothing to do for them.
+    pub(crate) unasked: Vec<TermPat>,
 }
 
 impl<'s> Translator<'s> {
@@ -377,6 +383,7 @@ impl<'s> Translator<'s> {
             exists: Vec::new(),
             refused: None,
             services: false,
+            unasked: Vec::new(),
         }
     }
 
@@ -578,6 +585,8 @@ impl<'s> Translator<'s> {
             let vars = vars.collect();
             let call = Call::new(self.name(name), silent, vars, prologue, text);
             g.then(Step::Service(Box::new(call)));
+        } else {
+            self.unasked.push(name.clone());
         }
     }
 
@@ -1395,7 +1404,9 @@ pub(crate) fn compile_with(t: &mut Translator<'_>, q: &ast::Query) -> Result<Pla
     Ok(Plan {
         op,
         slots: t.names.len(),
+        names: t.names.clone(),
         output,
         refused: t.refused.take(),
+        unasked: std::mem::take(&mut t.unasked),
     })
 }

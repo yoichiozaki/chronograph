@@ -5,7 +5,9 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chronograph_core::query::{ColumnKind, column_kinds};
+use chronograph_core::query::{
+    ColumnKind, ExplainOptions, StandingOptions, StandingQuery, column_kinds, explain, explain_with,
+};
 use chronograph_core::{
     BigInt, Error, Graph, QueryResult, Rational, Snapshot, Value, execute, query,
 };
@@ -3226,6 +3228,315 @@ fn types_of_relationships_are_tested_like_labels() {
         e.to_string()
             .contains("needs a node or a relationship, got a integer")
     );
+}
+
+/// Cities with every tenth one a port, in a ring with chords.
+fn cities() -> Snapshot {
+    let mut g = Graph::directed();
+    let id = |i: i64| format!("c{:02}", i % 100);
+    for i in 0..100 {
+        let label = if i % 10 == 0 { "Port" } else { "City" };
+        let name = s(&format!("N{i}"));
+        g.add_node_with_attrs(
+            &id(i),
+            [("label", s(label)), ("pop", Value::Int(i)), ("name", name)],
+        )
+        .unwrap();
+    }
+    for i in 0..100 {
+        g.add_edge(&id(i), &id(i + 1), 1).unwrap();
+        g.add_edge(&id(i), &id(i + 7), 1).unwrap();
+    }
+    g.commit("cities")
+}
+
+#[test]
+fn plans_show_every_kind_of_lookup() {
+    let snap = cities();
+    let params = BTreeMap::from([("ids".to_string(), Value::from(vec![s("c03"), s("c04")]))]);
+    // (statement, access of the last start, what it says, candidates)
+    for (text, access, lookup, estimate) in [
+        ("MATCH (a) RETURN a", "all nodes", "all nodes", Some(100)),
+        (
+            "MATCH (a) WHERE id(a) = 'c05' RETURN a",
+            "id",
+            "id = \"c05\"",
+            Some(1),
+        ),
+        (
+            "MATCH (a) WHERE id(a) IN $ids RETURN a",
+            "id",
+            "id IN [\"c03\", \"c04\"]",
+            Some(2),
+        ),
+        ("MATCH (a:Port) RETURN a", "label", "label Port", Some(10)),
+        (
+            "MATCH (a) WHERE a:Port RETURN a",
+            "label",
+            "label Port",
+            Some(10),
+        ),
+        (
+            "MATCH (a {name: 'N7'}) RETURN a",
+            "attribute",
+            "attribute name = \"N7\"",
+            Some(1),
+        ),
+        (
+            "MATCH (a) WHERE a.pop IN [2, 3] RETURN a",
+            "attribute",
+            "attribute pop IN [2, 3]",
+            Some(2),
+        ),
+        (
+            "MATCH (a) WHERE 10 <= a.pop < 20 RETURN a",
+            "attribute",
+            "attribute pop >= 10 and attribute pop < 20",
+            Some(10),
+        ),
+        (
+            "MATCH (a) WHERE a.name STARTS WITH 'N1' RETURN a",
+            "attribute",
+            "attribute name STARTS WITH \"N1\"",
+            Some(11),
+        ),
+        // The check that leaves the fewest nodes counts.
+        (
+            "MATCH (a:Port {pop: 20}) RETURN a",
+            "attribute",
+            "attribute pop = 20",
+            Some(1),
+        ),
+        (
+            "MATCH (a:Port) WHERE a.pop > 20 RETURN a",
+            "label",
+            "label Port",
+            Some(10),
+        ),
+        (
+            "MATCH (a) WHERE a.pop > 10 RETURN a",
+            "all nodes",
+            "all nodes (attribute pop > 10 leaves 89)",
+            Some(100),
+        ),
+        (
+            "MATCH (a)-->(b {name: 'N7'}) RETURN a",
+            "neighbors",
+            "neighbors of b, found by attribute name = \"N7\"",
+            Some(2),
+        ),
+        (
+            "MATCH (a)-[*1..2]->(b {name: 'N7'}) RETURN a",
+            "neighbors",
+            "nodes that lead to b, found by attribute name = \"N7\"",
+            Some(5),
+        ),
+        (
+            "MATCH (b:Port) MATCH (b)-->(c) RETURN c",
+            "bound",
+            "b, bound before",
+            None,
+        ),
+        (
+            "MATCH (b:Port) MATCH (c {pop: b.pop + 1}) RETURN c",
+            "attribute",
+            "attribute pop = b.pop + 1",
+            None,
+        ),
+        (
+            "MATCH (b:Port) MATCH (a)-->(b) RETURN a",
+            "per row",
+            "neighbors of b or all nodes, chosen for each row",
+            None,
+        ),
+    ] {
+        let plan = explain(&snap, text, &params).unwrap();
+        let clause = plan
+            .steps
+            .iter()
+            .rfind(|step| step.kind == "match")
+            .unwrap();
+        let start = &clause.steps[0];
+        assert_eq!(
+            (start.kind, start.access, &*start.lookup, start.estimate),
+            ("start", Some(access), lookup, estimate),
+            "{text}"
+        );
+        assert!(plan.steps.iter().all(|step| step.rows.is_none()), "{text}");
+        assert!(plan.maintained, "{text}");
+    }
+}
+
+#[test]
+fn plans_of_a_run_count_rows_and_candidates() {
+    for seed in 0..40 {
+        let snap = random_graph(seed);
+        let ids: Vec<String> = snap.nodes().iter().map(|n| n.to_string()).collect();
+        let arcs = arcs(&snap);
+        let out = |of: &str| arcs.iter().filter(|(u, _, _)| u == of).count();
+        let nodes = ids.len() as u64;
+        let text = "MATCH (a)-->(b)-->(c) WHERE id(b) <> 'n0' RETURN DISTINCT id(a) AS a \
+                    UNION ALL RETURN 'x' AS a";
+        let options = ExplainOptions {
+            run: true,
+            max_rows: None,
+        };
+        let plan = explain_with(&snap, text, &BTreeMap::new(), &options).unwrap();
+        let steps = &plan.steps[0].steps;
+        let counts = |i: usize| (steps[i].rows.unwrap(), steps[i].tried.unwrap());
+        assert_eq!(counts(0), (nodes, nodes));
+        let first: Vec<_> = arcs.iter().filter(|(_, v, _)| v != "n0").collect();
+        assert_eq!(counts(1), (first.len() as u64, arcs.len() as u64));
+        let tried: usize = first.iter().map(|(_, v, _)| out(v)).sum();
+        let mut starts = BTreeSet::new();
+        let mut rows = 0;
+        for (u, v, _) in &first {
+            for (_, w, _) in arcs.iter().filter(|(x, _, _)| x == v) {
+                if edge_key(&snap, u, v) != edge_key(&snap, v, w) {
+                    rows += 1;
+                    starts.insert(u);
+                }
+            }
+        }
+        assert_eq!(counts(2), (rows, tried as u64), "seed {seed}");
+        assert_eq!(plan.steps[0].rows, Some(rows));
+        assert_eq!(plan.steps[1].rows, Some(starts.len() as u64));
+        let result = run(&snap, text).rows.len() as u64;
+        assert_eq!(plan.steps.last().unwrap().rows, Some(result));
+    }
+}
+
+#[test]
+fn plans_nest_subqueries_and_say_what_standing_queries_do() {
+    let snap = cities();
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let text =
+        "MATCH (a:Port) // the ports\n WHERE EXISTS { (a)-->(:Port) } OR a.pop = 0 RETURN a.pop";
+    let none = BTreeMap::new();
+    let plan = explain_with(&snap, text, &none, &options).unwrap();
+    assert_eq!(
+        plan.to_string(),
+        "\
+MATCH (a:Port) WHERE EXISTS { (a)-->(:Port) } OR a.pop = 0  [1 row]
+  (a:Port)  <- label Port, 10 candidates  [1 row from 10]
+  EXISTS { (a)-->(:Port) }  [0 rows from 10]
+    (a)  <- a, bound before  [10 rows from 10]
+    -->(:Port)  <- neighbors of a  [0 rows from 20]
+RETURN a.pop  [1 row]
+standing query: not maintained, the query uses a pattern predicate or an EXISTS subquery, which \
+standing queries evaluate from scratch on every version"
+    );
+    // The reason is the one that the standing query itself gives, and `max_rows` is none.
+    for text in [
+        text,
+        "MATCH (a) RETURN a",
+        "MATCH (a:Port) RETURN [(a)-->(b) | b.pop] AS near",
+        "MATCH p = (:Port)-->() RETURN p",
+        "MATCH p = shortestPath((:Port {pop: 0})-[*]->({pop: 5})) RETURN p",
+        "MATCH (:Port {pop: 0})-[*1..2]->(b) RETURN b",
+        "MATCH (a:Port) RETURN a LIMIT 3",
+    ] {
+        for max_rows in [None, Some(1000)] {
+            let options = ExplainOptions {
+                run: false,
+                max_rows,
+            };
+            let plan = explain_with(&snap, text, &none, &options).unwrap();
+            let standing = StandingOptions::new().with_max_rows(max_rows);
+            let first = StandingQuery::build_with(&snap, text, &none, standing).unwrap();
+            let next = first.at(&snap.branch().commit("next")).unwrap();
+            assert_eq!(plan.maintained, first.is_maintained(), "{text}");
+            assert_eq!(plan.reason, next.stats().reason, "{text}");
+        }
+    }
+    // It fails where the query fails.
+    for text in ["MATCH (a", "CREATE (a)", "RETURN x", "RETURN $x"] {
+        let expected = query(&snap, text, &none).unwrap_err().to_string();
+        assert_eq!(
+            explain(&snap, text, &none).unwrap_err().to_string(),
+            expected
+        );
+    }
+    let few = ExplainOptions {
+        run: true,
+        max_rows: Some(5),
+    };
+    let e = explain_with(&snap, "MATCH (a) RETURN a", &none, &few).unwrap_err();
+    assert!(matches!(e, Error::LimitExceeded(_)));
+}
+
+#[test]
+fn plans_show_paths_and_comprehensions() {
+    let snap = cities();
+    let none = BTreeMap::new();
+    let text = "MATCH p = shortestPath((a:Port)-[*]->(b {pop: 5})) \
+                MATCH q = allShortestPaths((a)-[*..3]->(b)), (b)-->(c) \
+                RETURN [r = (c)-->(d) WHERE d.pop > 0 | d.pop + 1] AS near";
+    let plan = explain(&snap, text, &none).unwrap();
+    assert_eq!(
+        plan.to_string(),
+        "\
+MATCH p = shortestPath((a:Port)-[*]->(b {pop: 5}))
+  (a:Port)  <- label Port, 10 candidates
+  -[*]->(b {pop: 5})  <- a shortest path from a to every node
+MATCH q = allShortestPaths((a)-[*..3]->(b)), (b)-->(c)
+  (a)  <- a, bound before
+  -[*..3]->(b)  <- all shortest paths from a to b
+  (b)  <- b, bound before
+  -->(c)  <- neighbors of b
+RETURN [r = (c)-->(d) WHERE d.pop > 0 | d.pop + 1] AS near
+  [r = (c)-->(d) WHERE d.pop > 0 | d.pop + 1]
+    (c)  <- c, bound before
+    -->(d)  <- neighbors of c
+standing query: not maintained, the query uses a pattern comprehension, which standing queries \
+evaluate from scratch on every version"
+    );
+    assert_eq!(plan.steps[0].steps[1].binds, ["b", "p"]);
+    assert_eq!(plan.steps[2].steps[0].steps[1].binds, ["d", "r"]);
+    for seed in 0..40 {
+        let snap = random_graph(seed);
+        let arcs = arcs(&snap);
+        let options = ExplainOptions {
+            run: true,
+            max_rows: None,
+        };
+        let text = "MATCH (a) RETURN [(a)-->(b) WHERE id(b) <> 'n0' | id(b)] AS near";
+        let plan = explain_with(&snap, text, &none, &options).unwrap();
+        let of_return = &plan.steps[1].steps[0];
+        let nodes = snap.node_count() as u64;
+        let found = arcs.iter().filter(|(_, v, _)| v != "n0").count() as u64;
+        assert_eq!(of_return.kind, "collect");
+        assert_eq!(
+            (of_return.rows, of_return.tried),
+            (Some(found), Some(nodes))
+        );
+        let hop = of_return.steps.last().unwrap();
+        assert_eq!(
+            (hop.rows, hop.tried),
+            (Some(found), Some(arcs.len() as u64))
+        );
+
+        let text = "MATCH p = allShortestPaths((a)-[*]->(b)) WHERE id(a) = 'n0' RETURN p";
+        let plan = explain_with(&snap, text, &none, &options).unwrap();
+        let rows = run(&snap, text).rows.len() as u64;
+        let hop = &plan.steps[0].steps[1];
+        // Every relationship of a node that can be reached is looked at once.
+        let mut reached = vec!["n0"];
+        let mut tried = 0;
+        for i in 0.. {
+            let Some(&from) = reached.get(i) else { break };
+            for (_, to, _) in arcs.iter().filter(|(u, _, _)| u == from) {
+                tried += 1;
+                if !reached.contains(&to.as_str()) {
+                    reached.push(to);
+                }
+            }
+        }
+        assert_eq!((hop.rows, hop.tried), (Some(rows), Some(tried)), "{seed}");
+    }
 }
 
 #[test]

@@ -185,6 +185,16 @@ pub(crate) fn parse_query(text: &str, base: Option<&str>) -> error::Result<Query
         .map_err(|e| *e)
 }
 
+/// The namespaces that the prologue of a query declares, by prefix.
+pub(super) fn prefixes(text: &str, base: Option<&str>) -> error::Result<HashMap<String, String>> {
+    Parser::new(text, base)
+        .and_then(|mut p| {
+            p.prologue()?;
+            Ok(p.prefixes)
+        })
+        .map_err(|e| *e)
+}
+
 #[cfg(test)]
 pub(crate) fn parse_update(text: &str, base: Option<&str>) -> error::Result<Vec<Operation>> {
     Ok(parse_update_with(text, base, &[])?.ops)

@@ -175,9 +175,14 @@ impl Rows {
 
     /// The dense rows of `state`, which may be the working state of a workspace of `lineage`.
     pub(crate) fn build_state(state: &GraphState, lineage: &Lineage) -> Rows {
+        let order = state.sorted_nodes(&lineage.symbols, &lineage.symbols.view());
+        Rows::build_ordered(state, lineage, order)
+    }
+
+    /// [`Rows::build_state`] for the nodes of `state` in ID order.
+    pub(crate) fn build_ordered(state: &GraphState, lineage: &Lineage, order: Vec<Handle>) -> Rows {
         let directed = lineage.directed;
         let names = lineage.symbols.view();
-        let order = state.sorted_nodes(&lineage.symbols, &names);
         let index = HandleIndex::new(&order, state.edge_count, state.bound);
         let ticker = Ticker::new();
         let rows = |incoming: bool| -> Direction {

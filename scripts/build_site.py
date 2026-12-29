@@ -82,6 +82,7 @@ GROUPS = [
         [
             ("docs/query.md", "Cypher"),
             ("docs/standing-queries.md", "Standing queries"),
+            ("docs/slow-queries.md", "Slow queries"),
             ("docs/datalog.md", "Datalog"),
         ],
     ),
@@ -149,6 +150,7 @@ PAGES = {
     "docs/linear-programming.md": "docs/linear-programming.html",
     "docs/query.md": "docs/query.html",
     "docs/standing-queries.md": "docs/standing-queries.html",
+    "docs/slow-queries.md": "docs/slow-queries.html",
     "docs/rdf.md": "docs/rdf.html",
     "docs/sparql.md": "docs/sparql.html",
     "docs/datalog.md": "docs/datalog.html",

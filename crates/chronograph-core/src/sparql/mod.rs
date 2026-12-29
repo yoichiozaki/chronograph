@@ -76,6 +76,7 @@ mod ast;
 mod change;
 mod constants;
 mod eval;
+mod explain;
 mod expr;
 mod formats;
 mod hash;
@@ -107,6 +108,7 @@ use eval::{Dataset, Eval, Random, Row, Settings};
 use store::{GraphSel, Store, Tid};
 
 pub(crate) use change::append;
+pub use explain::explain;
 pub use read::{ResultsFormat, read_results};
 pub use results::{Assertion, QueryResult, Solutions};
 pub use service::{Document, Loader, Service};

@@ -18,6 +18,7 @@ use super::analysis::{
     missing_param, no_aggregates, parts, to_columns, ungrouped,
 };
 use super::eval::{Cx, Members, Scope};
+use super::explain::Trace;
 use super::lists::{Lists, Recent};
 use super::matcher::{ClausePlan, Condition, Matcher, NamedPath, Step};
 use super::seek;
@@ -161,6 +162,8 @@ pub(crate) struct Program<'q> {
     pub(crate) recent: Recent,
     /// How many candidate nodes and edges its matchers examined.
     pub(crate) work: Cell<u64>,
+    /// What each step does, if the statement is explained.
+    pub(crate) trace: Option<Box<Trace>>,
 }
 
 /// A planned subquery: the outer variables it reads, with their slots in its first segment.
@@ -509,7 +512,7 @@ impl GraphView for EmptyView {
 }
 
 /// Every expression of `clauses`, recursively (patterns, conditions, projections, updates).
-fn clause_exprs<'q>(clauses: &'q [Clause], out: &mut Vec<&'q Expr>) {
+pub(crate) fn clause_exprs<'q>(clauses: &'q [Clause], out: &mut Vec<&'q Expr>) {
     fn pattern<'q>(p: &'q Pattern, out: &mut Vec<&'q Expr>) {
         out.extend(p.start.props.iter().map(|(_, e)| e));
         for (rel, node) in &p.steps {
@@ -699,6 +702,7 @@ pub(crate) fn plan<'q>(
         lists: Arc::new(Lists::new(stmt.lists, params)),
         recent: Recent::new(stmt.lists),
         work: Cell::new(0),
+        trace: None,
     })
 }
 
@@ -1254,6 +1258,7 @@ struct Stream<'s, 'a, 'q, G> {
     /// Stop at the first row that reaches the end of the plan (for `EXISTS`).
     first_only: bool,
     ticker: Ticker,
+    trace: Option<&'s Trace>,
 }
 
 impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
@@ -1289,6 +1294,11 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
                 let stage = &mut stages[i];
                 let page = &mut self.pages[i];
                 if stage.next(&mut row, &mut page.paths)? {
+                    if let Some(trace) = self.trace
+                        && !matches!(stage, Stage::Project { .. })
+                    {
+                        trace.note_row(self.plan, self.start + i);
+                    }
                     // Projections already count their page in open_project.
                     if self.options.max_rows.is_some() && !matches!(stage, Stage::Project { .. }) {
                         page.taken += 1;
@@ -1384,6 +1394,9 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
         let Some(values) = projected(self.cx, p, slots, row)? else {
             return Ok(done);
         };
+        if let Some(trace) = self.trace {
+            trace.note_row(self.plan, i);
+        }
         let Some(next) = p.next else {
             self.options
                 .check(self.results.len() as u64 + 1, self.result_clause)?;
@@ -1453,7 +1466,8 @@ pub(crate) fn run_reads<G: GraphView>(
     first_only: bool,
 ) -> Result<(usize, Vec<Row>)> {
     let ticker = Ticker::new();
-    let options = cx.program.expect("planned statement").options;
+    let program = cx.program.expect("planned statement");
+    let (options, trace) = (program.options, program.trace.as_deref());
     let result_clause = if results.is_empty() {
         "RETURN"
     } else {
@@ -1490,6 +1504,7 @@ pub(crate) fn run_reads<G: GraphView>(
             results,
             first_only,
             ticker: Ticker::new(),
+            trace,
         };
         if !empty_page {
             for row in rows {
@@ -1520,6 +1535,9 @@ pub(crate) fn run_reads<G: GraphView>(
                 };
                 options.check(reached.len() as u64, clause)?;
                 let values = finish_projection(cx, plan, p, reached, options)?;
+                if let Some(trace) = trace {
+                    trace.note_rows(plan, end, values.len() as u64);
+                }
                 match p.next {
                     None => {
                         options.check((results.len() + values.len()) as u64, result_clause)?;
@@ -1768,6 +1786,11 @@ fn run_subquery<G: GraphView>(
         row[*slot] = Some(scope.value(name)?.clone());
     }
     let (_, reached) = run_reads(cx, &sub.plan, 0, vec![row], results, first)?;
+    if let Some(trace) = &program.trace {
+        let found = results.len() + reached.len();
+        let found = if first { found.min(1) } else { found };
+        trace.note_asked(&sub.plan, found as u64);
+    }
     Ok(reached)
 }
 
@@ -1816,7 +1839,7 @@ pub(crate) fn run_counted_with(
 }
 
 /// The rows of a planned read-only statement on `view`.
-fn read(
+pub(crate) fn read(
     program: &Program<'_>,
     view: &StateView,
     params: &BTreeMap<String, Value>,

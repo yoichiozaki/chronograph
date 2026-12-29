@@ -33,6 +33,7 @@ from chronograph._native import (
     Graph,
     Snapshot,
     _sparql_boolean,
+    _sparql_explain,
     _sparql_query,
     _sparql_query_history,
     _sparql_read_results,
@@ -42,7 +43,7 @@ from chronograph._native import (
     _StandingSparql,
     _watched,
 )
-from chronograph._query import _index
+from chronograph._query import QueryPlan, _index, _plan
 from chronograph._standing import QueryHistory, _history
 from chronograph._types import Mode, Policy, StandingSparqlStats
 
@@ -56,6 +57,7 @@ __all__ = [
     "UpdateResult",
     "ask",
     "construct",
+    "explain",
     "query",
     "query_history",
     "read_results",
@@ -318,6 +320,34 @@ def construct(
     result = _query(snapshot, text, params, base, now, seed, max_solutions, service, "CONSTRUCT")
     assert isinstance(result, Triples)
     return result
+
+
+def explain(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None = None,
+    *,
+    run: bool = False,
+    base: str | None = None,
+    now: datetime.datetime | str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+    service: Callable[[str, str], Solutions] | None = None,
+) -> QueryPlan:
+    """How :func:`query` answers ``text`` on ``snapshot``: the order of the triple patterns, how
+    each finds its triples and how many there are. ``print`` the plan to read it. The query itself
+    does not run, unless ``run`` is true: then every step also has the number of solutions that it
+    gave and of triples that it read. Neither way changes or keeps anything that a later query sees.
+
+    The other parameters are those of :func:`query`, and so are the errors; without ``run`` only
+    those for a query that is refused before it runs. ``service`` too is called only if ``run`` is
+    true. See ``docs/slow-queries.md``.
+    """
+    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
+    if isinstance(now, datetime.datetime):
+        now = now.isoformat()
+    _callable("service", service)
+    return _plan(_sparql_explain(snapshot, text, bindings, run, base, now, seed, max_solutions, service))
 
 
 @dataclass(frozen=True)

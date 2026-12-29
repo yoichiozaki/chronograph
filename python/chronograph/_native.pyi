@@ -101,6 +101,7 @@ __all__ = [
     "_draft",
     "_exact_arithmetic",
     "_execute",
+    "_explain",
     "_float_from_bits",
     "_greedy_modularity_communities",
     "_is_networkx_graph_of",
@@ -149,6 +150,7 @@ __all__ = [
     "_simrank_similarity",
     "_snapshot_from_bytes",
     "_sparql_boolean",
+    "_sparql_explain",
     "_sparql_query",
     "_sparql_query_history",
     "_sparql_read_results",
@@ -1401,6 +1403,13 @@ def _query(
     params: Mapping[str, AttrInput | None] | None = None,
     max_rows: SupportsIndex | None = None,
 ) -> tuple[list[str], list[tuple[AttrValue | None, ...]]]: ...
+def _explain(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, AttrInput | None] | None = None,
+    run: bool = False,
+    max_rows: SupportsIndex | None = None,
+) -> tuple[tuple[tuple[Any, ...], ...], bool, str | None, str]: ...
 def _execute(
     graph: Graph,
     text: str,
@@ -2138,6 +2147,17 @@ def _sparql_query(
     service: Callable[[str, str], object] | None = None,
     form: str | None = None,
 ) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
+def _sparql_explain(
+    snapshot: Snapshot,
+    text: str,
+    bindings: Sequence[tuple[str, str]] = ...,
+    run: bool = False,
+    base: str | None = None,
+    now: str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+    service: Callable[[str, str], object] | None = None,
+) -> tuple[tuple[tuple[Any, ...], ...], bool, str | None, str]: ...
 def _sparql_boolean(value: bool, format: str) -> str: ...
 def _sparql_read_results(data: str | Buffer, format: str) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
 def _sparql_solutions(variables: Sequence[str], rows: Sequence[Sequence[str | None]], format: str) -> str: ...

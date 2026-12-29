@@ -270,8 +270,13 @@ impl GraphState {
     /// The nodes in ID order. `O(n log n)` comparisons on every call, of integer ranks
     /// instead of IDs when a rank table is available.
     pub(crate) fn sorted_nodes(&self, symbols: &SymbolTable, names: &NamesView) -> Vec<Handle> {
+        self.sorted_by(self.ranks(symbols, true), names)
+    }
+
+    /// [`GraphState::sorted_nodes`] with the rank table `ranks`, if there is one.
+    pub(crate) fn sorted_by(&self, ranks: Option<Arc<[u32]>>, names: &NamesView) -> Vec<Handle> {
         let mut nodes: Vec<Handle> = self.nodes.iter().map(|(h, _)| h as Handle).collect();
-        match self.ranks(symbols, true) {
+        match ranks {
             Some(ranks) => {
                 cancel::sort_by(&mut nodes, |&a, &b| {
                     #[cfg(test)]
@@ -2617,6 +2622,16 @@ impl Snapshot {
             lookup::lock(&inner.lookups).join(&own);
             state.lookups = own;
         }
+        state
+    }
+
+    /// The content of this version with the indexes of `kinds`. Those that it has not are built for
+    /// the caller alone: neither the version nor its lineage keeps anything.
+    pub(crate) fn with_own_lookups(&self, kinds: &[Kind]) -> GraphState {
+        let mut state = self.content();
+        let mut own = state.lookups.clone();
+        lookup::apart(&mut own, kinds, &state, &self.inner.lineage);
+        state.lookups = own;
         state
     }
 

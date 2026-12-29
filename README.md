@@ -126,7 +126,7 @@ follow every version incrementally —
 [interactive page](https://yoichiozaki.github.io/chronograph/demo/ontology/).
 
 Read next: [Compared with other tools](docs/alternatives.md) · [Python API](docs/python-api.md) · [algorithm library](docs/library.md) ·
-[query language](docs/query.md) · [standing queries](docs/standing-queries.md) ·
+[query language](docs/query.md) · [standing queries](docs/standing-queries.md) · [slow queries](docs/slow-queries.md) ·
 [RDF](docs/rdf.md) · [SPARQL](docs/sparql.md) · [Datalog](docs/datalog.md) ·
 [ontologies](docs/ontology.md) · [SHACL](docs/shacl.md) · [graphs in Git](docs/git.md) ·
 [linear programs](docs/linear-programming.md) · [Constellation](docs/constellation.md) ·

@@ -535,6 +535,16 @@ fn fresh(query: &Compiled, snapshot: &Snapshot) -> Result<(Vec<Values>, u64)> {
     Ok((rows.collect(), work))
 }
 
+/// Why a query with the construct `what` is not maintained.
+fn recomputed(what: &str) -> String {
+    format!("the query uses {what}, which standing queries evaluate from scratch on every version")
+}
+
+/// The reason why a standing query for `stmt` is not maintained, if it is not.
+pub(super) fn why_recomputed(stmt: &Statement) -> Option<String> {
+    shape::unsupported(stmt).map(recomputed)
+}
+
 /// The evaluation of a version on which a step of the query gives more rows than the limit. A fresh
 /// query can have a result all the same, as it stops at a `LIMIT`.
 fn over_the_limit(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> {
@@ -551,9 +561,7 @@ fn over_the_limit(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> 
 /// with the reason. Returns the data and the matching work.
 fn evaluate(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> {
     if let Some(what) = query.unsupported {
-        let reason = format!(
-            "the query uses {what}, which standing queries evaluate from scratch on every version"
-        );
+        let reason = recomputed(what);
         let (rows, work) = fresh(query, snapshot)?;
         return Ok((Data::Recomputed { rows, reason }, work));
     }

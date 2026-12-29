@@ -1152,6 +1152,53 @@ fn query_syntax_errors_report_utf16_offsets() {
 }
 
 #[test]
+fn explain_gives_the_plan_of_a_query() {
+    let mut s = Session::new();
+    let h = create(&mut s, true, &DAG);
+    let snapshot = core_graph(true, &DAG);
+    let query = "MATCH (a)-->(b) WHERE id(a) = $id RETURN b";
+    let request = |rest: &str| {
+        format!(
+            r#"{{"op":"query_explain","snapshot":{h},"query":"{query}","params":{{"id":"a"}}{rest}}}"#
+        )
+    };
+    let plan = ok(&mut s, &request(""));
+    let params = [("id".to_owned(), "a".into())].into();
+    let expected = chronograph_core::query::explain(&snapshot, query, &params).unwrap();
+    assert_eq!(plan.at("text"), &Json::Str(expected.to_string()));
+    let start = |plan: &Json| match plan.at("steps") {
+        Json::Arr(steps) => match steps[0].at("steps") {
+            Json::Arr(inner) => inner[0].to_text(),
+            _ => panic!(),
+        },
+        _ => panic!(),
+    };
+    assert_eq!(
+        start(&plan),
+        r#"{"kind":"start","part":"(a)","binds":["a"],"access":"id","lookup":"id = \"a\"","estimate":1,"rows":null,"tried":null,"steps":[]}"#
+    );
+    let counted = start(&ok(&mut s, &request(r#","run":true"#)));
+    assert!(counted.contains(r#""rows":1,"tried":1"#), "{counted}");
+    let e = err(&mut s, &request(r#","run":true,"max_rows":0"#));
+    assert_eq!(name(&e), "LimitExceededError");
+
+    let data = "<http://ex/a> <http://ex/p> <http://ex/b> .";
+    let h = handle(&ok(
+        &mut s,
+        &format!(r#"{{"op":"rdf_parse","data":"{data}","format":"nt"}}"#),
+    ));
+    let text = "SELECT ?o { ?s <http://ex/p>+ ?o }";
+    let request =
+        format!(r#"{{"op":"sparql_explain","snapshot":{h},"query":"{text}","run":true}}"#);
+    let plan = ok(&mut s, &request);
+    assert_eq!(plan.at("maintained"), &Json::Bool(false));
+    let reason = "a repeated, optional or negated property path";
+    assert_eq!(plan.at("reason"), &Json::Str(reason.into()));
+    let e = err(&mut s, &request.replace("SELECT", "SELEKT"));
+    assert_eq!(name(&e), "QuerySyntaxError");
+}
+
+#[test]
 fn execute_commits_the_statement_on_a_branch() {
     let mut s = Session::new();
     let base = create(&mut s, true, &DAG);

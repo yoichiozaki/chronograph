@@ -39,10 +39,25 @@ pub(crate) struct SingleQuery {
     pub(crate) clauses: Vec<Clause>,
 }
 
+/// Where a part of a statement stands in its text, in bytes. Parts that differ in nothing else are
+/// equal.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Span {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+impl PartialEq for Span {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// One clause with the byte offset of its first keyword.
 #[derive(Debug)]
 pub(crate) struct Clause {
     pub(crate) at: usize,
+    pub(crate) span: Span,
     pub(crate) kind: ClauseKind,
 }
 
@@ -135,6 +150,7 @@ pub(crate) struct NodePat {
     pub(crate) props: Vec<(String, Expr)>,
     /// Whether a property map was written, even an empty one (`(n {})`).
     pub(crate) has_props: bool,
+    pub(crate) span: Span,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +170,7 @@ pub(crate) struct RelPat {
     /// Variable length: minimum and optional maximum number of edges (64-bit on every target,
     /// so that bounds never wrap where `usize` is narrower).
     pub(crate) hops: Option<(u64, Option<u64>)>,
+    pub(crate) span: Span,
 }
 
 /// The body of `WITH` and `RETURN`.
@@ -328,6 +345,21 @@ const SYMBOLS: [&str; 25] = [
     "<>", "!=", "<=", ">=", "+=", "..", "<", ">", "(", ")", "[", "]", "{", "}", ",", ":", ".", "|",
     "*", "+", "-", "/", "%", "=", "^",
 ];
+
+/// The part `span` of a statement in one line and without comments.
+pub(crate) fn one_line(text: &str, span: Span) -> String {
+    let text = &text[span.start..span.end];
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (_, start, end) in Lexer::tokens(text).into_iter().flatten() {
+        if start > last && start < end {
+            out.push(' ');
+        }
+        out.push_str(&text[start..end]);
+        last = end;
+    }
+    out
+}
 
 struct Lexer<'a> {
     src: &'a str,
@@ -663,6 +695,14 @@ impl Parser<'_> {
         self.i.checked_sub(1).map_or(0, |last| self.toks[last].2)
     }
 
+    /// What was consumed from byte `start` on.
+    fn since(&self, start: usize) -> Span {
+        Span {
+            start,
+            end: self.end_of_last(),
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn error<T>(&self, expected: &str) -> Result<T> {
@@ -929,7 +969,8 @@ impl Parser<'_> {
             "detach" => self.detach_delete(),
             _ => self.foreach(context),
         }?;
-        clauses.push(Clause { at, kind });
+        let span = self.since(at);
+        clauses.push(Clause { at, span, kind });
         Ok(true)
     }
 
@@ -1327,6 +1368,7 @@ impl Parser<'_> {
     }
 
     fn node(&mut self) -> Result<NodePat> {
+        let start = self.pos();
         self.expect("(")?;
         let var = if matches!(self.tok(), Tok::Ident(_) | Tok::Quoted(_)) {
             Some(self.name("a variable")?)
@@ -1345,10 +1387,12 @@ impl Parser<'_> {
             labels,
             props,
             has_props,
+            span: self.since(start),
         })
     }
 
     fn rel(&mut self) -> Result<RelPat> {
+        let start = self.pos();
         let left = self.eat("<");
         self.expect("-")?;
         let (mut var, mut types, mut props, mut hops) = (None, Vec::new(), Vec::new(), None);
@@ -1398,6 +1442,7 @@ impl Parser<'_> {
             props,
             dir,
             hops,
+            span: self.since(start),
         })
     }
 
@@ -1542,26 +1587,38 @@ impl Parser<'_> {
         let at = self.pos();
         let pattern = self.pattern()?;
         let filter = self.where_condition()?;
+        let matched = self.since(at);
         self.expect("|")?;
+        let start = self.pos();
         let item = (self.expr()?, "value".to_owned());
+        let returned = self.since(start);
         self.expect("]")?;
-        let kinds = [
-            ClauseKind::Match {
-                optional: false,
-                patterns: vec![pattern],
-                filter,
-            },
-            ClauseKind::Return(Box::new(Projection {
-                distinct: false,
-                star: false,
-                items: vec![item],
-                order: Vec::new(),
-                skip: None,
-                limit: None,
-                filter: None,
-            })),
+        let clauses = [
+            (
+                matched,
+                ClauseKind::Match {
+                    optional: false,
+                    patterns: vec![pattern],
+                    filter,
+                },
+            ),
+            (
+                returned,
+                ClauseKind::Return(Box::new(Projection {
+                    distinct: false,
+                    star: false,
+                    items: vec![item],
+                    order: Vec::new(),
+                    skip: None,
+                    limit: None,
+                    filter: None,
+                })),
+            ),
         ];
-        let clauses = kinds.into_iter().map(|kind| Clause { at, kind }).collect();
+        let clauses = clauses
+            .into_iter()
+            .map(|(span, kind)| Clause { at, span, kind })
+            .collect();
         let query = SingleQuery { clauses };
         Ok(Some(self.subquery(query, SubqueryKind::Comprehension)))
     }
@@ -1571,6 +1628,7 @@ impl Parser<'_> {
         let query = SingleQuery {
             clauses: vec![Clause {
                 at: self.pos(),
+                span: self.since(pattern.start.span.start),
                 kind: ClauseKind::Match {
                     optional: false,
                     patterns: vec![pattern],
@@ -1591,7 +1649,11 @@ impl Parser<'_> {
             let at = self.pos();
             let kind = self.match_clause(false)?;
             SingleQuery {
-                clauses: vec![Clause { at, kind }],
+                clauses: vec![Clause {
+                    at,
+                    span: self.since(at),
+                    kind,
+                }],
             }
         };
         self.expect("}")?;

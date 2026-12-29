@@ -136,7 +136,7 @@ from chronograph._native import (
     topological_sort,
     triangles,
 )
-from chronograph._query import QueryResult, query
+from chronograph._query import PlanStep, QueryPlan, QueryResult, explain, query
 from chronograph._standing import (
     QueryChanges,
     QueryHistory,
@@ -199,8 +199,10 @@ __all__ = [
     "ParallelEdgeExistsError",
     "ParallelEdgeNotFoundError",
     "Paths",
+    "PlanStep",
     "QueryChanges",
     "QueryHistory",
+    "QueryPlan",
     "QueryResult",
     "QuerySyntaxError",
     "RdfSyntaxError",
@@ -241,6 +243,7 @@ __all__ = [
     "dominator_tree",
     "dominators",
     "execute",
+    "explain",
     "from_arrow",
     "from_edges",
     "from_networkx",

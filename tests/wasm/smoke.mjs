@@ -589,6 +589,9 @@ check("Cypher row limits apply before aggregation but respect early stops", () =
   assert.throws(() => cg.execute(snapshot, query, {}, "", undefined, 1), limit);
   assert.throws(() => cg.call("index", { snapshot, kind: "standing_query", query, max_rows: 1 }), limit);
   assert.deepEqual(cg.query(snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1).rows, [["x"]]);
+  assert.throws(() => cg.explain(snapshot, query, {}, true, 1), limit);
+  const [match] = cg.explain(snapshot, "MATCH (n) WHERE id(n) = $id RETURN n", { id: "x" }, true).steps;
+  assert.deepEqual([match.steps[0].access, match.steps[0].rows, match.steps[0].tried], ["id", 1, 1]);
   cg.release([snapshot]);
 });
 

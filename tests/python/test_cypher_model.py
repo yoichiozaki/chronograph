@@ -161,6 +161,36 @@ class AgainstTheGuide(unittest.TestCase):
                 kinds["rows" if rows else "none"] += 1
         self.assertGreater(kinds["rows"], kinds["none"] // 3, kinds)
 
+    def test_plans_count_what_the_model_counts(self) -> None:
+        for seed in seeds(300):
+            generator = Generator(random.Random(seed))
+            graph = generator.graph()
+            snapshot = stored(graph).commit()
+            context = f"seed {seed}, directed={graph.directed}\n{graph.nodes}\n{graph.edges}"
+            nodes = len(graph.nodes)
+            plan = cg.explain(snapshot, "MATCH (a)-->(b)-->(c) RETURN a, b, c", run=True)
+            match, _ = plan.steps
+            hops = [(a, b, key) for a in graph.nodes for b, key in graph.neighbors(a, "out")]
+            ends = [len(graph.neighbors(b, "out")) for _, b, _ in hops]
+            paths = sum(key != other for _, b, key in hops for _, other in graph.neighbors(b, "out"))
+            counts = [(step.rows, step.tried) for step in match.steps]
+            self.assertEqual(counts, [(nodes, nodes), (len(hops), len(hops)), (paths, sum(ends))], context)
+            self.assertEqual(match.rows, paths, context)
+
+            text = write_query(generator.query())
+            want = answer(snapshot, text)
+            if isinstance(want, tuple):
+                with self.assertRaises(want[0]) as caught:
+                    cg.explain(snapshot, text, run=True)
+                self.assertEqual(str(caught.exception), want[1], f"{context}\n{text}")
+                continue
+            planned = cg.explain(snapshot, text)
+            self.assertIsNone(planned.steps[-1].rows)
+            self.assertEqual(cg.explain(snapshot, text, run=True).steps[-1].rows, len(want), f"{context}\n{text}")
+            # What explaining needed is not there for the queries after it.
+            self.assertEqual(answer(snapshot, text), want, f"{context}\n{text}")
+            self.assertEqual(cg.explain(snapshot, text), planned, f"{context}\n{text}")
+
     def follow(self, cases: int, *, failing: bool, limited: bool = False) -> collections.Counter[str]:
         """Moves standing queries through random histories, and counts how they got to the answers.
 
