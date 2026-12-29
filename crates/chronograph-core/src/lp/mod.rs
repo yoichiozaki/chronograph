@@ -36,7 +36,13 @@
 //! s.verify(&lp)?; // already checked by solve; repeatable by the caller
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
+//!
+//! Variables can be integer ones ([`LinearProgram::set_integer`]). Such a program is solved by branch
+//! and bound over the same solver, and its certificate is a tree ([`LpSolution::tree`]): each branch
+//! splits the integers of one variable, and each leaf has multipliers that prove a bound for its part
+//! or that nothing is in it.
 
+mod branch;
 pub(crate) mod form;
 pub(crate) mod lift;
 mod lu;
@@ -168,6 +174,8 @@ pub struct LinearProgram {
     costs: Vec<Rational>,
     lower: Vec<Option<Rational>>,
     upper: Vec<Option<Rational>>,
+    /// Which variables have to be integers.
+    integer: Vec<bool>,
     rows: Vec<Constraint>,
     /// The number of coefficients in all of them.
     nonzeros: usize,
@@ -278,6 +286,7 @@ impl LpBasis {
 pub struct LpOptions {
     float_guidance: bool,
     max_pivots: Option<u32>,
+    max_nodes: Option<u32>,
 }
 
 impl Default for LpOptions {
@@ -285,12 +294,13 @@ impl Default for LpOptions {
         LpOptions {
             float_guidance: true,
             max_pivots: None,
+            max_nodes: None,
         }
     }
 }
 
 impl LpOptions {
-    /// The defaults: floating-point guidance on, no budget of pivots.
+    /// The defaults: floating-point guidance on, no budget of pivots or nodes.
     pub fn new() -> Self {
         Self::default()
     }
@@ -311,7 +321,8 @@ impl LpOptions {
 
     /// The most pivots that a solve may take, those in floating point and the exact ones together
     /// (default `None`: no limit). One that needs more ends with [`Error::NoConvergence`]. As long as
-    /// it does not, a budget changes nothing about the answer.
+    /// it does not, a budget changes nothing about the answer. All nodes of an integer program share
+    /// it, and that ends with [`Error::IntegerProgramUnfinished`].
     pub fn with_max_pivots(mut self, max: Option<u32>) -> Self {
         self.max_pivots = max;
         self
@@ -320,6 +331,19 @@ impl LpOptions {
     /// The budget of pivots.
     pub fn max_pivots(&self) -> Option<u32> {
         self.max_pivots
+    }
+
+    /// The most nodes of an integer program whose relaxation may be solved (default `None`: no limit).
+    /// One that needs more ends with [`Error::IntegerProgramUnfinished`]. As long as it does not, the
+    /// limit changes nothing about the answer. A program without integer variables has no nodes.
+    pub fn with_max_nodes(mut self, max: Option<u32>) -> Self {
+        self.max_nodes = max;
+        self
+    }
+
+    /// The limit of nodes.
+    pub fn max_nodes(&self) -> Option<u32> {
+        self.max_nodes
     }
 }
 
@@ -372,6 +396,87 @@ pub struct LpStats {
     /// Runs of the exact simplex: 0 if the exact check proved the basis from floating point, 1 if the
     /// exact simplex had to finish the solve, with or without a pivot.
     pub exact_solves: u64,
+    /// Nodes of an integer program whose relaxation was solved, 0 for a program without integer
+    /// variables. The other counters are then the sums over all of them.
+    pub nodes: u64,
+}
+
+impl LpStats {
+    fn add(&mut self, more: &LpStats) {
+        self.float_pivots += more.float_pivots;
+        self.exact_pivots += more.exact_pivots;
+        self.bland_pivots += more.bland_pivots;
+        self.factorizations += more.factorizations;
+        self.basis_repairs += more.basis_repairs;
+        self.refinements += more.refinements;
+        self.exact_solves += more.exact_solves;
+        self.nodes += more.nodes;
+    }
+}
+
+/// A node of the tree that proves the answer to an integer program ([`LpSolution::tree`]). It stands
+/// for a part of the points: at the root for all of them, with the bounds of the integer variables
+/// rounded to the integers within.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LpNode {
+    /// The points of this part with `x[variable] <= at` are those of the first child, the points with
+    /// `x[variable] >= at + 1` those of the second one. The children come later in the list.
+    Branch {
+        /// The integer variable.
+        variable: usize,
+        /// The integer that it is split at.
+        at: BigInt,
+        /// The positions of the two nodes.
+        children: [usize; 2],
+    },
+    /// No point of this part has a better objective than `bound`.
+    Bound {
+        /// The optimum of the part if no variable had to be an integer.
+        bound: Rational,
+        /// Its [dual values](LpSolution::duals) by constraint, without those that are zero.
+        duals: Vec<(usize, Rational)>,
+    },
+    /// This part is empty.
+    Infeasible {
+        /// [Farkas multipliers](LpSolution::duals) by constraint, without those that are zero.
+        duals: Vec<(usize, Rational)>,
+    },
+}
+
+/// How far the search of an integer program came when it reached a limit
+/// ([`Error::IntegerProgramUnfinished`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LpUnfinished {
+    /// The limit that was reached.
+    pub limit: u32,
+    /// What it limits: `"nodes"` or `"pivots"`.
+    pub what: &'static str,
+    /// The best feasible point so far, after its objective.
+    pub best: Option<(Rational, Vec<Rational>)>,
+    /// No feasible point has a better objective than this one. `None` if the relaxation of the whole
+    /// program was not solved yet, or is unbounded.
+    pub bound: Option<Rational>,
+}
+
+impl fmt::Display for LpUnfinished {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (limit, what) = (self.limit, self.what);
+        write!(
+            f,
+            "the integer program is not solved within {limit} {what}: "
+        )?;
+        match &self.best {
+            Some((objective, _)) => {
+                write!(f, "the best answer so far has the objective {objective}")?
+            }
+            None => write!(f, "there is no answer so far")?,
+        }
+        match &self.bound {
+            Some(bound) => write!(f, ", and none is better than {bound}"),
+            None => write!(f, ", and no bound"),
+        }
+    }
 }
 
 /// The exact answer to a [`LinearProgram`] with its certificate (see the module
@@ -386,6 +491,7 @@ pub struct LpSolution {
     ray: Vec<Rational>,
     basis: LpBasis,
     stats: LpStats,
+    tree: Option<Vec<LpNode>>,
 }
 
 /// What an [`LpSolution`] consists of, to save it and to make it again ([`LpSolution::from_parts`]).
@@ -401,6 +507,7 @@ pub struct LpParts {
     pub ray: Vec<Rational>,
     pub basis: LpBasis,
     pub stats: LpStats,
+    pub tree: Option<Vec<LpNode>>,
 }
 
 impl LinearProgram {
@@ -411,6 +518,7 @@ impl LinearProgram {
             costs: Vec::new(),
             lower: Vec::new(),
             upper: Vec::new(),
+            integer: Vec::new(),
             rows: Vec::new(),
             nonzeros: 0,
             variable_names: Arc::default(),
@@ -442,6 +550,7 @@ impl LinearProgram {
         self.costs.push(cost);
         self.lower.push(lower);
         self.upper.push(upper);
+        self.integer.push(false);
         Ok(self.costs.len() - 1)
     }
 
@@ -558,6 +667,36 @@ impl LinearProgram {
         Ok(())
     }
 
+    /// Whether variable `j` has to be an integer. A new variable does not. With one that does, the
+    /// program is an integer program: [`LinearProgram::solve`] then searches for the best point among
+    /// those with integers there, and [`LpSolution::tree`] proves it.
+    ///
+    /// ```
+    /// use chronograph_core::Rational;
+    /// use chronograph_core::lp::{LinearProgram, Relation};
+    ///
+    /// // maximize 5x + 4y subject to 6x + 5y <= 9, x and y integers >= 0
+    /// let r = |v: i64| Rational::from(v);
+    /// let mut lp = LinearProgram::maximize();
+    /// let x = lp.add_variable(r(5), Some(r(0)), None)?;
+    /// let y = lp.add_variable(r(4), Some(r(0)), None)?;
+    /// lp.add_constraint([(x, r(6)), (y, r(5))], Relation::LessEqual, r(9))?;
+    /// assert_eq!(lp.solve()?.objective(), Some(&Rational::new(15, 2)?)); // x = 3/2
+    ///
+    /// lp.set_integer(x, true)?;
+    /// lp.set_integer(y, true)?;
+    /// let s = lp.solve()?;
+    /// assert_eq!(s.objective(), Some(&r(5)));
+    /// assert_eq!(s.values(), &[r(1), r(0)]);
+    /// s.verify(&lp)?; // checks the tree of the search, without the solver
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn set_integer(&mut self, j: usize, integer: bool) -> Result<()> {
+        self.check_variable(j)?;
+        self.integer[j] = integer;
+        Ok(())
+    }
+
     /// Changes the right-hand side of constraint `i`; [`Error::InvalidArgument`] for an unknown
     /// constraint.
     pub fn set_rhs(&mut self, i: usize, rhs: Rational) -> Result<()> {
@@ -609,6 +748,11 @@ impl LinearProgram {
     /// The bounds of variable `j` (panics if out of range).
     pub fn bounds(&self, j: usize) -> (Option<&Rational>, Option<&Rational>) {
         (self.lower[j].as_ref(), self.upper[j].as_ref())
+    }
+
+    /// Whether variable `j` has to be an integer (panics if out of range).
+    pub fn is_integer(&self, j: usize) -> bool {
+        self.integer[j]
     }
 
     /// Constraint `i` as its nonzero coefficients (by variable), relation and right-hand side
@@ -681,8 +825,14 @@ impl LinearProgram {
     }
 
     fn solve_starting(&self, start: Option<&LpBasis>, options: LpOptions) -> Result<LpSolution> {
-        let (outcome, basis, stats) = solve_form(self.form(), start, options)?;
-        let solution = self.translate(outcome, basis, stats);
+        let solution = if self.integer.contains(&true) {
+            branch::solve(self, start, options)?
+        } else {
+            let mut budget = Budget::new(options.max_pivots);
+            let (outcome, basis, stats) =
+                solve_form(self.form(), start, options.float_guidance, &mut budget)?;
+            self.translate(outcome, basis, stats)
+        };
         solution.verify(self)?;
         Ok(solution)
     }
@@ -730,6 +880,7 @@ impl LinearProgram {
                 ray: Vec::new(),
                 basis,
                 stats,
+                tree: None,
             },
             Outcome::Infeasible { y } => LpSolution {
                 status: LpStatus::Infeasible,
@@ -740,6 +891,7 @@ impl LinearProgram {
                 ray: Vec::new(),
                 basis,
                 stats,
+                tree: None,
             },
             Outcome::Unbounded { x, ray } => LpSolution {
                 status: LpStatus::Unbounded,
@@ -750,6 +902,7 @@ impl LinearProgram {
                 ray,
                 basis,
                 stats,
+                tree: None,
             },
         }
     }
@@ -758,6 +911,36 @@ impl LinearProgram {
     fn value_at(&self, x: &Fractions) -> Rational {
         let sum: Sum = self.costs.iter().zip(&x.numerators).collect();
         &sum.total() / &Rational::from(x.denominator.clone())
+    }
+
+    /// Whether the values, which `x` has over one denominator, are feasible: how the left-hand sides
+    /// compare with the right-hand sides, or what is violated.
+    fn check_values(&self, values: &[Rational], x: &Fractions) -> Checked<Vec<Ordering>> {
+        let ticker = Ticker::new();
+        for (j, v) in values.iter().enumerate() {
+            ticker.tick();
+            if self.lower[j].as_ref().is_some_and(|l| v < l)
+                || self.upper[j].as_ref().is_some_and(|u| v > u)
+            {
+                return Err(format!("variable {j} = {v} violates its bounds"));
+            }
+            if self.integer[j] && !v.is_integer() {
+                return Err(format!("variable {j} = {v} is not an integer"));
+            }
+        }
+        let unit = Rational::from(x.denominator.clone());
+        let mut orders = Vec::with_capacity(self.rows.len());
+        for (i, row) in self.rows.iter().enumerate() {
+            ticker.tick();
+            let a = row.dot(&x.numerators);
+            let order = a.cmp(&(&row.rhs * &unit));
+            if !row.relation.holds(order) {
+                let (a, relation) = (&a / &unit, row.relation.as_str());
+                return Err(format!("constraint {i}: {a} {relation} {} fails", row.rhs));
+            }
+            orders.push(order);
+        }
+        Ok(orders)
     }
 
     /// `Aᵀ y` and `b · y`.
@@ -826,16 +1009,16 @@ pub(crate) enum Outcome {
 fn solve_form(
     form: Form<Rational>,
     start: Option<&LpBasis>,
-    options: LpOptions,
+    float_guidance: bool,
+    budget: &mut Budget,
 ) -> Result<(Outcome, LpBasis, LpStats)> {
-    let mut budget = Budget::new(options.max_pivots);
-    let mut found = if options.float_guidance {
-        guide(&form, start, &mut budget)?
+    let mut found = if float_guidance {
+        guide(&form, start, budget)?
     } else {
         Default::default()
     };
     let proved = match (&mut found.basis, &mut found.claim) {
-        (Some(basis), Some(claim)) => prove(&form, basis, claim, &mut found.work, &mut budget)?,
+        (Some(basis), Some(claim)) => prove(&form, basis, claim, &mut found.work, budget)?,
         _ => None,
     };
     let mut stats = LpStats {
@@ -853,7 +1036,7 @@ fn solve_form(
         Some(Claim::Infeasible { basic: v, .. } | Claim::Unbounded { entering: v, .. }) => Some(v),
         _ => None,
     };
-    let outcome = exact_outcome(&mut exact, &mut budget)?;
+    let outcome = exact_outcome(&mut exact, budget)?;
     stats.exact_solves = 1;
     stats.exact_pivots = exact.work.pivots;
     stats.bland_pivots = exact.work.bland;
@@ -963,6 +1146,86 @@ pub(crate) fn exact_outcome(exact: &mut Simplex<Rational>, budget: &mut Budget) 
 /// What a part of a certificate shows, or the first condition that it violates.
 type Checked<T> = std::result::Result<T, String>;
 
+/// The multipliers combine the constraints to one that no point within these bounds satisfies.
+fn check_farkas(
+    lp: &LinearProgram,
+    duals: &[Rational],
+    lower: &[Option<Rational>],
+    upper: &[Option<Rational>],
+) -> Checked<()> {
+    let ticker = Ticker::new();
+    for (i, y) in duals.iter().enumerate() {
+        ticker.tick();
+        if !lp.rows[i].relation.allows_dual(y.signum()) {
+            return Err(format!("Farkas multiplier {i} has the wrong sign"));
+        }
+    }
+    let y = Fractions::new(duals.iter());
+    let (g, rhs) = lp.combined(&y.numerators);
+    let mut best = Rational::zero();
+    for (j, g) in g.into_iter().map(Sum::total).enumerate() {
+        ticker.tick();
+        let bound = match g.signum() {
+            Ordering::Greater => &upper[j],
+            Ordering::Less => &lower[j],
+            Ordering::Equal => continue,
+        };
+        let Some(bound) = bound else {
+            return Err(format!("variable {j} is unbounded in the Farkas direction"));
+        };
+        best = &best + &(&g * bound);
+    }
+    if best >= rhs {
+        let unit = Rational::from(y.denominator);
+        let (best, rhs) = (&best / &unit, &rhs / &unit);
+        return Err(format!(
+            "the combination reaches {best} within the bounds, not below {rhs}"
+        ));
+    }
+    Ok(())
+}
+
+/// The best objective that the duals leave possible within these bounds: every feasible point there
+/// has this one or a worse one.
+fn reaches(
+    lp: &LinearProgram,
+    duals: &[Rational],
+    lower: &[Option<Rational>],
+    upper: &[Option<Rational>],
+) -> Checked<Rational> {
+    // The signs in a minimization.
+    let sense = |sign: Ordering| match lp.goal {
+        Goal::Minimize => sign,
+        Goal::Maximize => sign.reverse(),
+    };
+    let ticker = Ticker::new();
+    for (i, y) in duals.iter().enumerate() {
+        ticker.tick();
+        if !lp.rows[i].relation.allows_dual(sense(y.signum())) {
+            return Err(format!("dual {i} has the wrong sign"));
+        }
+    }
+    let y = Fractions::new(duals.iter());
+    let unit = Rational::from(y.denominator.clone());
+    let (g, mut best) = lp.combined(&y.numerators);
+    for (j, g) in g.into_iter().enumerate() {
+        ticker.tick();
+        let d = &(&lp.costs[j] * &unit) - &g.total();
+        let bound = match sense(d.signum()) {
+            Ordering::Greater => &lower[j],
+            Ordering::Less => &upper[j],
+            Ordering::Equal => continue,
+        };
+        let Some(bound) = bound else {
+            return Err(format!(
+                "variable {j} is unbounded in the direction of its reduced cost"
+            ));
+        };
+        best = &best + &(&d * bound);
+    }
+    Ok(&best / &unit)
+}
+
 impl LpSolution {
     /// The solution with these parts, as [`LpSolution::into_parts`] returned them.
     /// [`Error::InvalidArgument`] if there are some that a solution of this status does not have.
@@ -977,6 +1240,7 @@ impl LpSolution {
             ray,
             basis,
             stats,
+            tree,
         } = parts;
         let unexpected = match status {
             LpStatus::Optimal => objective.is_none() || !ray.is_empty(),
@@ -985,10 +1249,14 @@ impl LpSolution {
                     || !(values.is_empty() && reduced_costs.is_empty() && ray.is_empty())
             }
             LpStatus::Unbounded => {
-                objective.is_some() || !(duals.is_empty() && reduced_costs.is_empty())
+                objective.is_some()
+                    || !(duals.is_empty() && reduced_costs.is_empty())
+                    || tree.is_some()
             }
         };
-        if unexpected {
+        // The prices of a tree are those of its leaves.
+        let twice = tree.is_some() && !(duals.is_empty() && reduced_costs.is_empty());
+        if unexpected || twice {
             return Err(Error::InvalidArgument(format!(
                 "these are not the parts of an {status} solution"
             )));
@@ -1002,6 +1270,7 @@ impl LpSolution {
             ray,
             basis,
             stats,
+            tree,
         })
     }
 
@@ -1016,6 +1285,7 @@ impl LpSolution {
             ray: self.ray,
             basis: self.basis,
             stats: self.stats,
+            tree: self.tree,
         }
     }
 
@@ -1041,28 +1311,41 @@ impl LpSolution {
     /// the reverse); for an infeasible program Farkas multipliers `y`: with them, the largest
     /// value of `(Aᵀy) · x` over the bounds is below `b · y`, while every point satisfying the
     /// constraints would reach `b · y` (`y <= 0` on `<=` rows, `y >= 0` on `>=` rows); empty if
-    /// unbounded.
+    /// unbounded, and for an integer program, where each leaf of the [tree](LpSolution::tree) has its own.
     pub fn duals(&self) -> &[Rational] {
         &self.duals
     }
 
     /// Per variable, for an optimal program: `cost - Aᵀ duals`, the rate at which the optimal
     /// objective changes with the variable's active bound (0 for variables strictly between
-    /// their bounds); empty otherwise.
+    /// their bounds); empty otherwise, and for an integer program.
     pub fn reduced_costs(&self) -> &[Rational] {
         &self.reduced_costs
     }
 
     /// For an unbounded program, a direction `r` such that `values + t · r` is feasible for
-    /// every `t >= 0` and improves the objective with `t`; empty otherwise.
+    /// every `t >= 0` and improves the objective with `t`; empty otherwise. In an integer program it
+    /// has integers for the integer variables, so every integer `t` gives a feasible point.
     pub fn ray(&self) -> &[Rational] {
         &self.ray
     }
 
     /// The basis that the solve ended with, whatever the status: the start for
-    /// [`LinearProgram::solve_from`] when the program has changed.
+    /// [`LinearProgram::solve_from`] when the program has changed. For an integer program it is the
+    /// one of its relaxation, the program without the integers.
     pub fn basis(&self) -> &LpBasis {
         &self.basis
+    }
+
+    /// The tree that proves the answer to an integer program, its root first: the leaves hold every
+    /// feasible point, and each has a bound that is not better than the [objective](LpSolution::objective),
+    /// or proves that it is empty. `None` for a program without integer variables, and for an unbounded
+    /// one, which the values and the [ray](LpSolution::ray) prove.
+    ///
+    /// Nodes that the search split although their own bound is not better than the optimum are leaves
+    /// here. So it has at most as many nodes as [`LpStats::nodes`], or the root alone.
+    pub fn tree(&self) -> Option<&[LpNode]> {
+        self.tree.as_deref()
     }
 
     /// Work counters of the solve.
@@ -1130,6 +1413,11 @@ impl LpSolution {
                 self.status
             )));
         }
+        if self.tree.is_some() || lp.integer.contains(&true) {
+            return Err(Error::InvalidArgument(
+                "an integer program has no ranges: its optimum belongs to no basis".into(),
+            ));
+        }
         let form = lp.form();
         let optimum = Optimum::new(&form, &self.basis).ok_or_else(|| {
             Error::InvalidArgument(
@@ -1149,41 +1437,16 @@ impl LpSolution {
     pub fn verify(&self, lp: &LinearProgram) -> Result<()> {
         // Vectors are taken over one denominator, and conditions times that, so that the sums are sums
         // of integers.
-        let checked = match self.status {
-            LpStatus::Optimal => self.check_optimal(lp),
-            LpStatus::Infeasible => self.check_infeasible(lp),
-            LpStatus::Unbounded => self.check_unbounded(lp),
+        let checked = match (self.status, &self.tree) {
+            (LpStatus::Optimal, None) => self.check_optimal(lp),
+            (LpStatus::Infeasible, None) => self.check_infeasible(lp),
+            (LpStatus::Unbounded, _) => self.check_unbounded(lp),
+            (LpStatus::Optimal, Some(tree)) => self.check_integer_optimal(lp, tree),
+            (LpStatus::Infeasible, Some(tree)) => branch::check_tree(lp, tree, None),
         };
         checked.map_err(|what| {
             Error::InvalidArgument(format!("linear program certificate rejected: {what}"))
         })
-    }
-
-    /// Whether the values, which `x` has over one denominator, are feasible: how the left-hand sides
-    /// compare with the right-hand sides, or what is violated.
-    fn check_values(&self, lp: &LinearProgram, x: &Fractions) -> Checked<Vec<Ordering>> {
-        let ticker = Ticker::new();
-        for (j, v) in self.values.iter().enumerate() {
-            ticker.tick();
-            if lp.lower[j].as_ref().is_some_and(|l| v < l)
-                || lp.upper[j].as_ref().is_some_and(|u| v > u)
-            {
-                return Err(format!("variable {j} = {v} violates its bounds"));
-            }
-        }
-        let unit = Rational::from(x.denominator.clone());
-        let mut orders = Vec::with_capacity(lp.rows.len());
-        for (i, row) in lp.rows.iter().enumerate() {
-            ticker.tick();
-            let a = row.dot(&x.numerators);
-            let order = a.cmp(&(&row.rhs * &unit));
-            if !row.relation.holds(order) {
-                let (a, relation) = (&a / &unit, row.relation.as_str());
-                return Err(format!("constraint {i}: {a} {relation} {} fails", row.rhs));
-            }
-            orders.push(order);
-        }
-        Ok(orders)
     }
 
     /// The values are feasible, the duals too, and both have the same objective value.
@@ -1193,7 +1456,7 @@ impl LpSolution {
             return Err("wrong number of values".into());
         }
         let x = Fractions::new(self.values.iter());
-        let orders = self.check_values(lp, &x)?;
+        let orders = lp.check_values(&self.values, &x)?;
         // The signs in a minimization: those of a maximization are the opposite ones.
         let sense = |sign: Ordering| match lp.goal {
             Goal::Minimize => sign,
@@ -1250,41 +1513,26 @@ impl LpSolution {
         Ok(())
     }
 
+    /// The values are feasible integers, and no leaf of the tree has better ones.
+    fn check_integer_optimal(&self, lp: &LinearProgram, tree: &[LpNode]) -> Checked<()> {
+        if self.values.len() != lp.costs.len() {
+            return Err("wrong number of values".into());
+        }
+        let x = Fractions::new(self.values.iter());
+        lp.check_values(&self.values, &x)?;
+        let objective = lp.value_at(&x);
+        if self.objective.as_ref() != Some(&objective) {
+            return Err("the objective value does not match the values".into());
+        }
+        branch::check_tree(lp, tree, Some(&objective))
+    }
+
     /// The Farkas multipliers combine the constraints to one that no point within the bounds satisfies.
     fn check_infeasible(&self, lp: &LinearProgram) -> Checked<()> {
         if self.duals.len() != lp.rows.len() {
             return Err("wrong number of Farkas multipliers".into());
         }
-        let ticker = Ticker::new();
-        for (i, y) in self.duals.iter().enumerate() {
-            ticker.tick();
-            if !lp.rows[i].relation.allows_dual(y.signum()) {
-                return Err(format!("Farkas multiplier {i} has the wrong sign"));
-            }
-        }
-        let y = Fractions::new(self.duals.iter());
-        let (g, rhs) = lp.combined(&y.numerators);
-        let mut best = Rational::zero();
-        for (j, g) in g.into_iter().map(Sum::total).enumerate() {
-            ticker.tick();
-            let bound = match g.signum() {
-                Ordering::Greater => &lp.upper[j],
-                Ordering::Less => &lp.lower[j],
-                Ordering::Equal => continue,
-            };
-            let Some(bound) = bound else {
-                return Err(format!("variable {j} is unbounded in the Farkas direction"));
-            };
-            best = &best + &(&g * bound);
-        }
-        if best >= rhs {
-            let unit = Rational::from(y.denominator);
-            let (best, rhs) = (&best / &unit, &rhs / &unit);
-            return Err(format!(
-                "the combination reaches {best} within the bounds, not below {rhs}"
-            ));
-        }
-        Ok(())
+        check_farkas(lp, &self.duals, &lp.lower, &lp.upper)
     }
 
     /// The values are feasible, and the ray improves the objective without an end.
@@ -1293,7 +1541,7 @@ impl LpSolution {
         if self.values.len() != n || self.ray.len() != n {
             return Err("wrong number of values".into());
         }
-        self.check_values(lp, &Fractions::new(self.values.iter()))?;
+        lp.check_values(&self.values, &Fractions::new(self.values.iter()))?;
         let ticker = Ticker::new();
         for (j, r) in self.ray.iter().enumerate() {
             ticker.tick();
