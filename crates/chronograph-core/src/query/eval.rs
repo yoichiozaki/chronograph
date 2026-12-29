@@ -925,7 +925,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 V::Float(match name {
                     "ceil" => f.ceil(),
                     "floor" => f.floor(),
-                    "round" => f.round(),
+                    "round" => portable::round(f),
                     "sqrt" => f.sqrt(),
                     "exp" => portable::exp(f),
                     _ => portable::ln(f),

@@ -417,10 +417,13 @@ impl<'a> Lexer<'a> {
                 }
                 self.take_while(|c| c.is_ascii_digit());
             }
-            return self.src[start..self.pos]
+            let value: f64 = self.src[start..self.pos]
                 .parse()
-                .map(Tok::Float)
-                .map_err(|_| syntax_error("malformed number", start));
+                .map_err(|_| syntax_error("malformed number", start))?;
+            if !value.is_finite() {
+                return Err(syntax_error("floating-point literal out of range", start));
+            }
+            return Ok(Tok::Float(value));
         }
         if self.peek().is_some_and(|c| c.is_alphabetic() || c == '_') {
             return Err(syntax_error("malformed number", start));
