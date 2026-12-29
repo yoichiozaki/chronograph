@@ -834,7 +834,8 @@ assert [*zip(csr.rows, csr.indices)][0] == (1, 2)                    # the coord
 
 `cg.query(snapshot, text, params=None, *, max_rows=None)` runs a read-only query in a subset of openCypher
 (`MATCH`, `OPTIONAL MATCH`, `WHERE`, `WITH`, `UNWIND`, `RETURN`, `UNION`, `ORDER BY`, `SKIP`,
-`LIMIT`, aggregation, `CASE`, list comprehensions, pattern predicates, variable-length patterns;
+`LIMIT`, aggregation, `CASE`, list and pattern comprehensions, pattern predicates, variable-length patterns,
+named and shortest paths;
 see the [query language](query.md)) and returns a `QueryResult`.
 `cg.execute(graph, text, params=None, *, max_rows=None)` runs a statement on a `Graph` workspace that may also
 change it (`CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `FOREACH`), atomically and
@@ -849,6 +850,15 @@ assert cg.query(base, "MATCH (a)-->(b)-->(c) RETURN count(*)").value() == 3
 work = base.branch()
 done = cg.execute(work, "MATCH (o) WHERE id(o) = 'Osaka' CREATE (o)-[:ROAD {weight: 1}]->(k {name: 'Kyoto'}) RETURN id(k)")
 assert done.value() == "4" and done.counters.edges_created == 1 and work.weight("Osaka", "4") == 1
+```
+
+A [path](query.md#paths) is a dict with its nodes and its relationships, and a pattern comprehension gives a list:
+
+```python
+way = cg.query(base, "MATCH p = shortestPath((a)-[*]->(b)) WHERE length(p) = 2 RETURN p ORDER BY p LIMIT 1").value()
+assert len(way["nodes"]) == 3 and way["relationships"] == [list(hop) for hop in zip(way["nodes"], way["nodes"][1:])]
+nexts = cg.query(base, "MATCH (a) WHERE id(a) = $a RETURN [(a)-->(b) | id(b)]", {"a": way["nodes"][0]}).value()
+assert way["nodes"][1] in nexts
 ```
 
 For both functions, `max_rows` bounds the rows of each step, including intermediate results

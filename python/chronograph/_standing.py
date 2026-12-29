@@ -84,9 +84,9 @@ class StandingQuery:
     @property
     def maintained(self) -> bool:
         """Whether :meth:`at` maintains the result incrementally: ``False`` for a query that
-        standing queries evaluate from scratch on every version (one with a pattern predicate or
-        ``EXISTS``, or with more than 128 steps in a part: the start of
-        each pattern, each hop, each ``UNWIND`` and each ``WITH``), while a step has more than
+        standing queries evaluate from scratch on every version (one with a pattern predicate, ``EXISTS``,
+        a named or shortest path or a pattern comprehension, or with more than 128 steps in a part: the
+        start of each pattern, each hop, each ``UNWIND`` and each ``WITH``), while a step has more than
         ``max_rows`` complete rows, and while a full evaluation raises an error that
         :func:`~chronograph.query` skips (in a row after its ``SKIP`` and ``LIMIT`` page)."""
         return self._native.maintained
@@ -189,9 +189,10 @@ def standing_query(
     the matches that involve changed elements. Its :attr:`~StandingQuery.result` always equals
     :func:`~chronograph.query` on the version, and :meth:`~StandingQuery.changes` and
     :meth:`~StandingQuery.timeline` list the rows that appeared and disappeared. Every clause that
-    reads is maintained; a query with a pattern predicate or an ``EXISTS`` subquery is evaluated from
-    scratch on every version (:attr:`~StandingQuery.maintained` is ``False``), and so are the versions
-    on which a step has more than ``max_rows`` complete rows. Errors like
+    reads is maintained; a query with a pattern predicate, an ``EXISTS`` subquery, a named or shortest
+    path or a pattern comprehension is evaluated from scratch on every version
+    (:attr:`~StandingQuery.maintained` is ``False``), and so are the versions on which a step has more
+    than ``max_rows`` complete rows. Errors like
     :func:`~chronograph.query`, with the same ``max_rows`` on every version.
 
     Example::
@@ -254,8 +255,8 @@ def query_history(
     matter, and with ``SKIP`` and ``LIMIT`` the rows are those of the page.
 
     One standing query moves along the history, so the cost follows what the commits have changed. A query
-    that standing queries evaluate from scratch (with a pattern predicate or ``EXISTS``) is run on every
-    version, and with ``max_rows`` any query on those where a step has more complete rows;
+    that standing queries evaluate from scratch (with a pattern predicate, ``EXISTS``, a named or
+    shortest path or a pattern comprehension) is run on every version, and with ``max_rows`` any query on those where a step has more complete rows;
     ``stats["evaluated"]`` counts these.
 
     ``max_rows`` applies separately to each version. Errors like :func:`~chronograph.query`,

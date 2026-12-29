@@ -25,13 +25,10 @@ pub(crate) struct Statement {
     /// Whether the parts are combined with `UNION ALL` (duplicates kept); `false` for `UNION`
     /// and for a single part.
     pub(crate) union_all: bool,
-    /// The bodies of `EXISTS { ... }` subqueries and pattern predicates, referenced by
-    /// [`Expr::Exists`].
+    /// The subqueries of the expressions, referenced by [`Expr::Exists`] and [`Expr::Collect`].
     pub(crate) subqueries: Vec<Arc<SingleQuery>>,
-    /// For each subquery, whether it is a pattern predicate (`(a)-->(b)` in `WHERE`, or
-    /// `exists((a)-->(b))`), which can only test a pattern of bound variables, rather than
-    /// `EXISTS { ... }`.
-    pub(crate) predicates: Vec<bool>,
+    /// What each subquery is.
+    pub(crate) kinds: Vec<SubqueryKind>,
     /// How many [`BinOp::In`] there are.
     pub(crate) lists: usize,
 }
@@ -104,8 +101,30 @@ impl ClauseKind {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Pattern {
+    /// `p = ...`: the variable of the path.
+    pub(crate) path: Option<String>,
+    /// `shortestPath(...)` or `allShortestPaths(...)`: a pattern of one relationship.
+    pub(crate) shortest: Option<Shortest>,
     pub(crate) start: NodePat,
     pub(crate) steps: Vec<(RelPat, NodePat)>,
+}
+
+/// Which of the shortest paths between two nodes a pattern matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shortest {
+    One,
+    All,
+}
+
+/// What a subquery of an expression is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubqueryKind {
+    /// `EXISTS { ... }`.
+    Exists,
+    /// A pattern as a condition, which cannot introduce variables.
+    Predicate,
+    /// `[(a)-->(b) WHERE ... | b.name]`: a `MATCH` and a `RETURN` of one value.
+    Comprehension,
 }
 
 #[derive(Debug, PartialEq)]
@@ -274,6 +293,8 @@ pub(crate) enum Expr {
     /// Whether subquery `n` of the statement has a result (`EXISTS { ... }`, a pattern
     /// predicate or `exists(pattern)`).
     Exists(Nth, Arc<SingleQuery>),
+    /// The list of what subquery `n` of the statement returns (a pattern comprehension).
+    Collect(Nth, Arc<SingleQuery>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -529,7 +550,7 @@ pub(crate) fn parse(text: &str, read_only: bool) -> Result<Statement> {
         depth: 0,
         deepest: 0,
         subqueries: Vec::new(),
-        predicates: Vec::new(),
+        kinds: Vec::new(),
         lists: 0,
     }
     .statement()
@@ -571,7 +592,7 @@ struct Parser<'a> {
     /// The deepest level within the operand being parsed, or parsed last.
     deepest: usize,
     subqueries: Vec<Arc<SingleQuery>>,
-    predicates: Vec<bool>,
+    kinds: Vec<SubqueryKind>,
     lists: usize,
 }
 
@@ -806,7 +827,7 @@ impl Parser<'_> {
             parts,
             union_all: union_all.unwrap_or(false),
             subqueries: std::mem::take(&mut self.subqueries),
-            predicates: std::mem::take(&mut self.predicates),
+            kinds: std::mem::take(&mut self.kinds),
             lists: self.lists,
         })
     }
@@ -962,12 +983,16 @@ impl Parser<'_> {
 
     #[inline(never)]
     fn create(&mut self) -> Result<ClauseKind> {
-        self.patterns().map(ClauseKind::Create)
+        let mut patterns = vec![self.pattern_to_create()?];
+        while self.eat(",") {
+            patterns.push(self.pattern_to_create()?);
+        }
+        Ok(ClauseKind::Create(patterns))
     }
 
     #[inline(never)]
     fn merge(&mut self) -> Result<ClauseKind> {
-        let pattern = self.pattern()?;
+        let pattern = self.pattern_to_create()?;
         let (mut on_create, mut on_match) = (Vec::new(), Vec::new());
         while self.eat_keyword("on") {
             let items = if self.eat_keyword("create") {
@@ -1220,19 +1245,61 @@ impl Parser<'_> {
     }
 
     fn pattern(&mut self) -> Result<Pattern> {
-        if self.name_then(&["="]) {
-            return Err(syntax_error(
-                "named paths (p = ...) are not supported",
-                self.pos(),
-            ));
-        }
+        let path = self.path_name()?;
+        let at = self.pos();
+        let shortest = self.shortest();
         let start = self.node()?;
         let mut steps = Vec::new();
         while self.sym("-") || self.sym("<") {
             let rel = self.rel()?;
             steps.push((rel, self.node()?));
         }
-        Ok(Pattern { start, steps })
+        if let Some(shortest) = shortest {
+            self.expect(")")?;
+            check_shortest(shortest, &steps, at)?;
+        }
+        Ok(Pattern {
+            path,
+            shortest,
+            start,
+            steps,
+        })
+    }
+
+    /// A pattern of `CREATE` or `MERGE`.
+    fn pattern_to_create(&mut self) -> Result<Pattern> {
+        let at = self.pos();
+        let pattern = self.pattern()?;
+        match pattern.shortest {
+            None => Ok(pattern),
+            Some(shortest) => Err(syntax_error(
+                format!("{}() can only stand in MATCH", shortest.name()),
+                at,
+            )),
+        }
+    }
+
+    /// `name =` before a pattern.
+    fn path_name(&mut self) -> Result<Option<String>> {
+        if !self.name_then(&["="]) {
+            return Ok(None);
+        }
+        let name = self.name("a variable")?;
+        self.expect("=")?;
+        Ok(Some(name))
+    }
+
+    /// `shortestPath(` or `allShortestPaths(`.
+    fn shortest(&mut self) -> Option<Shortest> {
+        let Tok::Ident(name) = self.tok() else {
+            return None;
+        };
+        let shortest = Shortest::named(name)?;
+        if !self.sym_at(self.i + 1, "(") {
+            return None;
+        }
+        self.i += 2;
+        Some(shortest)
     }
 
     /// The property map of a pattern. Its values are not conditions, even if the pattern is.
@@ -1418,26 +1485,85 @@ impl Parser<'_> {
     /// from a parenthesized expression. It is decided by looking ahead: parsing a pattern first
     /// and an expression after it failed would take twice as long at every level of nesting.
     fn relationship_pattern(&mut self) -> Result<Option<Pattern>> {
-        let step = |p: &Self, i: usize| p.after_rel(i).and_then(|i| p.after_node(i)).is_some();
-        if !self.after_node(self.i).is_some_and(|i| step(self, i)) {
+        if self.after_relationship_pattern(self.i).is_none() {
             return Ok(None);
         }
         let start = self.node()?;
         let mut steps = Vec::new();
-        while step(self, self.i) {
+        while self.after_step(self.i).is_some() {
             let rel = self.rel()?;
             steps.push((rel, self.node()?));
         }
-        Ok(Some(Pattern { start, steps }))
+        Ok(Some(Pattern {
+            path: None,
+            shortest: None,
+            start,
+            steps,
+        }))
     }
 
-    /// Registers a subquery (`pattern`: see [`Statement::predicates`]) and returns the
-    /// expression that tests it.
-    fn subquery(&mut self, query: SingleQuery, pattern: bool) -> Expr {
+    /// The token after the relationship and the node at token `i`, if they are there.
+    fn after_step(&self, i: usize) -> Option<usize> {
+        self.after_rel(i).and_then(|i| self.after_node(i))
+    }
+
+    /// The token after the pattern of at least one relationship at token `i`, if it is one.
+    fn after_relationship_pattern(&self, i: usize) -> Option<usize> {
+        let mut end = self.after_step(self.after_node(i)?)?;
+        while let Some(next) = self.after_step(end) {
+            end = next;
+        }
+        Some(end)
+    }
+
+    /// Registers a subquery and returns the expression that evaluates it.
+    fn subquery(&mut self, query: SingleQuery, kind: SubqueryKind) -> Expr {
         let query = Arc::new(query);
         self.subqueries.push(query.clone());
-        self.predicates.push(pattern);
-        Expr::Exists(Nth(self.subqueries.len() - 1), query)
+        self.kinds.push(kind);
+        let n = Nth(self.subqueries.len() - 1);
+        match kind {
+            SubqueryKind::Comprehension => Expr::Collect(n, query),
+            _ => Expr::Exists(n, query),
+        }
+    }
+
+    /// The pattern comprehension after the opening bracket, or `None` (consuming nothing) if there
+    /// is none: a pattern is only one before `WHERE` or `|`, as a list may also start with a
+    /// pattern predicate.
+    #[inline(never)]
+    fn pattern_comprehension(&mut self) -> Result<Option<Expr>> {
+        let name = if self.name_then(&["="]) { 2 } else { 0 };
+        let end = self.after_relationship_pattern(self.i + name);
+        let follows = |end| self.sym_at(end, "|") || self.keyword_at(end - self.i, "where");
+        if !end.is_some_and(follows) {
+            return Ok(None);
+        }
+        let at = self.pos();
+        let pattern = self.pattern()?;
+        let filter = self.where_condition()?;
+        self.expect("|")?;
+        let item = (self.expr()?, "value".to_owned());
+        self.expect("]")?;
+        let kinds = [
+            ClauseKind::Match {
+                optional: false,
+                patterns: vec![pattern],
+                filter,
+            },
+            ClauseKind::Return(Box::new(Projection {
+                distinct: false,
+                star: false,
+                items: vec![item],
+                order: Vec::new(),
+                skip: None,
+                limit: None,
+                filter: None,
+            })),
+        ];
+        let clauses = kinds.into_iter().map(|kind| Clause { at, kind }).collect();
+        let query = SingleQuery { clauses };
+        Ok(Some(self.subquery(query, SubqueryKind::Comprehension)))
     }
 
     /// The predicate that tests `pattern`.
@@ -1452,7 +1578,7 @@ impl Parser<'_> {
                 },
             }],
         };
-        self.subquery(query, true)
+        self.subquery(query, SubqueryKind::Predicate)
     }
 
     /// The body of `EXISTS { ... }` after the opening brace, up to and including the closing
@@ -1470,7 +1596,7 @@ impl Parser<'_> {
         };
         self.expect("}")?;
         self.in_where = outer;
-        Ok(self.subquery(query, false))
+        Ok(self.subquery(query, SubqueryKind::Exists))
     }
 
     /// An expression, one level of nesting deeper than what surrounds it.
@@ -1784,6 +1910,9 @@ impl Parser<'_> {
                 map,
             });
         }
+        if let Some(comprehension) = self.pattern_comprehension()? {
+            return Ok(comprehension);
+        }
         let mut items = Vec::new();
         if self.eat("]") {
             return Ok(Expr::List(items));
@@ -1815,6 +1944,15 @@ impl Parser<'_> {
         let Tok::Ident(name) = self.tok() else {
             return self.error("a function name");
         };
+        if let Some(shortest) = Shortest::named(name) {
+            return Err(syntax_error(
+                format!(
+                    "{0}() is a pattern of MATCH, not an expression: MATCH p = {0}((a)-[*]-(b))",
+                    shortest.name()
+                ),
+                self.pos(),
+            ));
+        }
         let name = name.to_ascii_lowercase();
         self.i += 2;
         if name == "exists" {
@@ -1944,6 +2082,39 @@ impl Open {
             Open::Chain(chain) => chain.level,
         }
     }
+}
+
+impl Shortest {
+    fn name(self) -> &'static str {
+        match self {
+            Shortest::One => "shortestPath",
+            Shortest::All => "allShortestPaths",
+        }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        let mut all = [Shortest::One, Shortest::All].into_iter();
+        all.find(|s| name.eq_ignore_ascii_case(s.name()))
+    }
+}
+
+/// Refuses the pattern `steps` in the call `shortest` at the offset `at`, unless it is one
+/// relationship of any length from 0 or from 1.
+fn check_shortest(shortest: Shortest, steps: &[(RelPat, NodePat)], at: usize) -> Result<()> {
+    let name = shortest.name();
+    let [(rel, _)] = steps else {
+        return Err(syntax_error(
+            format!("{name}() needs a pattern of exactly one relationship, like (a)-[*]-(b)"),
+            at,
+        ));
+    };
+    if rel.hops.is_some_and(|(min, _)| min > 1) {
+        return Err(syntax_error(
+            format!("{name}() needs a minimal length of 0 or 1"),
+            at,
+        ));
+    }
+    Ok(())
 }
 
 fn quantifier(name: &str) -> Option<Quantifier> {

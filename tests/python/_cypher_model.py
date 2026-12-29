@@ -14,7 +14,11 @@ Values are those of Python; a node is a :class:`Node` and an edge an :class:`Edg
   ``bin op a b``, ``not e``, ``neg e``, ``isnull e negated``, ``label e [label]``, ``list [e]``, ``index e e``,
   ``slice e low high``, ``case [(e, e)] e``, ``fn name [e]``, ``agg name e distinct`` (``None`` for ``*``;
   a percentile has its second argument last),
-  ``comprehension name e where map``, ``quantifier which name e where``, ``exists [clause]`` and ``pattern pattern``.
+  ``comprehension name e where map``, ``quantifier which name e where``, ``exists [clause]``, ``pattern pattern`` and
+  ``gather pattern where e`` (a pattern comprehension).
+
+The dictionary of the first node of a pattern can also have the name of its ``path`` and be ``shortest``:
+``shortestPath`` or ``allShortestPaths``.
 """
 
 from __future__ import annotations
@@ -46,6 +50,12 @@ class Node:
 class Edge:
     u: str
     v: str
+
+
+@dataclass(frozen=True, slots=True)
+class Path:
+    nodes: tuple[Node, ...]
+    edges: tuple[Edge, ...]
 
 
 class PropertyGraph:
@@ -165,6 +175,8 @@ def total(a: Any, b: Any) -> int:
         return sign(a.id, b.id)
     if isinstance(a, Edge):
         return sign((a.u, a.v), (b.u, b.v))
+    if isinstance(a, Path):
+        return sign(along(a), along(b))
     if a is None:
         return 0
     if is_number(a):
@@ -172,9 +184,17 @@ def total(a: Any, b: Any) -> int:
     return sign(a, b)
 
 
+def along(path: Path) -> list[Key]:
+    """What two paths are compared by: the first node, then every relationship with the node after it."""
+    out = [(path.nodes[0].id, "")]
+    for edge, node in zip(path.edges, path.nodes[1:], strict=True):
+        out += [(edge.u, edge.v), (node.id, "")]
+    return out
+
+
 def rank(value: Any) -> int:
-    kinds = [dict, Node, Edge, list, str, bool]
-    return next((i for i, kind in enumerate(kinds) if isinstance(value, kind)), 7 if value is None else 6)
+    kinds = [dict, Node, Edge, list, Path, str, bool]
+    return next((i for i, kind in enumerate(kinds) if isinstance(value, kind)), 8 if value is None else 7)
 
 
 def same_row(a: Sequence[Any], b: Sequence[Any]) -> bool:
@@ -195,6 +215,8 @@ def returned(value: Any) -> Any:
         return value.id
     if isinstance(value, Edge):
         return [value.u, value.v]
+    if isinstance(value, Path):
+        return {"nodes": [returned(x) for x in value.nodes], "relationships": [returned(x) for x in value.edges]}
     if isinstance(value, list):
         return [returned(x) for x in value]
     if isinstance(value, dict):
@@ -310,6 +332,10 @@ class Model:
                 return bool(self.rows(clauses, [dict(row)]))
             case ("pattern", pattern):
                 return any(True for _ in self.matches([pattern], dict(row), frozenset()))
+            case ("gather", pattern, where, result):
+                found = self.matches([pattern], dict(row), frozenset())
+                kept = [r for r in found if where is None or checked(self.evaluate(where, r))]
+                return [self.evaluate(result, r) for r in kept]
             case ("agg", name, operand, only_distinct, *second):
                 assert group is not None
                 if operand is None:
@@ -331,6 +357,8 @@ class Model:
         if name in FUNCTIONS:
             return FUNCTIONS[name](*arguments)
         x = arguments[0]
+        if isinstance(x, Path):
+            return {"nodes": [*x.nodes], "relationships": [*x.edges], "length": len(x.edges)}[name]
         if name in ("size", "head", "last"):
             return len(x) if name == "size" else None if not x else x[0] if name == "head" else x[-1]
         if name == "id":
@@ -379,26 +407,57 @@ class Model:
         for start in starts:
             begun = self.node(first, start, row)
             if begun is not None:
-                yield from self.follow(steps, start, begun, used, rest)
+                yield from self.follow(first, steps, Path((Node(start),), ()), begun, used, rest)
 
     def follow(
         self,
+        first: dict[str, Any],
         steps: list[tuple[dict[str, Any], dict[str, Any]]],
-        at: str,
+        path: Path,
         row: Row,
         used: frozenset[Key],
         rest: list[Pattern],
     ) -> Iterator[Row]:
+        """The rows of all ways to go on from the end of ``path``, which is what the pattern has matched so far."""
         if not steps:
-            yield from self.matches(rest, row, used)
+            name = first.get("path")
+            yield from self.matches(rest, {**row, name: path} if name else row, used)
             return
         (relationship, end), *others = steps
-        for node, trail in self.trails(relationship, at, row, used, []):
+        at = path.nodes[-1].id
+        if which := first.get("shortest"):
+            ways = (way for way in self.shortest(which, relationship, at, row) if not used & {*way[1]})
+        else:
+            ways = self.trails(relationship, at, row, used, [])
+        for node, trail in ways:
             edges = [Edge(*key) for key in trail]
             joined = self.bound(row, relationship["name"], edges if relationship["hops"] else edges[0])
             joined = None if joined is None else self.node(end, node, joined)
             if joined is not None:
-                yield from self.follow(others, node, joined, used | {*trail}, rest)
+                nodes = tuple(map(Node, visited(at, trail)))
+                longer = Path(path.nodes[:-1] + nodes, path.edges + tuple(edges))
+                yield from self.follow(first, others, longer, joined, used | {*trail}, rest)
+
+    def shortest(self, which: str, relationship: dict[str, Any], at: str, row: Row) -> Iterator[tuple[str, list[Key]]]:
+        """The shortest of all trails to each node, the nearest nodes first."""
+        low, high = relationship["hops"] or (1, 1)
+        trails = [*self.trails({**relationship, "hops": (0, None)}, at, row, frozenset(), [])]
+        trails.sort(key=lambda way: len(way[1]))
+        place: dict[str, int] = {}
+        for i, (node, _) in enumerate(trails):
+            place.setdefault(node, i)
+
+        def backwards(trail: list[Key]) -> list[tuple[int, bool]]:
+            """Of several ways to a node, those come first whose node before it does."""
+            nodes = visited(at, trail)
+            return [(place[u], key != (u, v)) for u, v, key in zip(nodes, nodes[1:], trail, strict=False)][::-1]
+
+        for node, i in place.items():
+            least = len(trails[i][1])
+            if low <= least and (high is None or least <= high):
+                ways = [trail for end, trail in trails if end == node and len(trail) == least]
+                ways.sort(key=backwards)
+                yield from ((node, trail) for trail in (ways[:1] if which == "shortestPath" else ways))
 
     def trails(
         self, relationship: dict[str, Any], at: str, row: Row, used: frozenset[Key], trail: list[Key]
@@ -487,7 +546,9 @@ class Model:
                 return self.evaluate(e, {**members[0], **named})
             hidden = {name for item, name in items if item != ("var", name)}
             known = [(item, x) for (item, _), x in zip(items, values, strict=True) if not hidden & reads(item)]
-            return self.evaluate(substitute(e, known), named, members)
+            # Patterns also know the variables that are items.
+            variables = {item[1]: x for item, x in known if item[0] == "var"}
+            return self.evaluate(substitute(e, known), {**variables, **named}, members)
 
         for e, descending in reversed(projection["order"]):
             order = functools.cmp_to_key(total)
@@ -496,6 +557,13 @@ class Model:
         out = out[first:] if projection["limit"] is None else out[first : first + projection["limit"]]
         where = projection["where"]
         return [values for values, members in out if where is None or checked(afterwards(where, values, members))]
+
+
+def visited(start: str, trail: list[Key]) -> list[str]:
+    nodes = [start]
+    for u, v in trail:
+        nodes.append(v if u == nodes[-1] else u)
+    return nodes
 
 
 def substitute(e: Any, known: list[tuple[Tree, Any]]) -> Any:
@@ -507,7 +575,7 @@ def substitute(e: Any, known: list[tuple[Tree, Any]]) -> Any:
     for item, value in known:
         if repr(item) == repr(e):  # 2 and 2.0 are equal, but not the same literal.
             return ("lit", value)
-    if e[0] in ("lit", "var", "exists", "pattern"):
+    if e[0] in ("lit", "var", "exists", "pattern", "gather"):
         return e
     if e[0] in ("comprehension", "quantifier"):
         index = 2 if e[0] == "comprehension" else 3
@@ -520,7 +588,7 @@ def substitute(e: Any, known: list[tuple[Tree, Any]]) -> Any:
 def reads(e: Any) -> set[str]:
     """Free names except inside aggregates, including all names in patterns."""
     if isinstance(e, dict):
-        return reads([*e.values()]) | ({e["name"]} if e.get("name") else set())
+        return reads([*e.values()]) | {e[key] for key in ("name", "path") if e.get(key)}
     if not isinstance(e, (tuple, list)):
         return set()
     if e[:1] == ("agg",):
@@ -540,7 +608,8 @@ def columns(projection: dict[str, Any]) -> list[tuple[Tree, str]]:
 
 def names_of(pattern: Pattern) -> list[str]:
     first, steps = pattern
-    return [part["name"] for part in [first, *(p for step in steps for p in step)] if part["name"] is not None]
+    names = [part["name"] for part in [first, *(p for step in steps for p in step)]] + [first.get("path")]
+    return [name for name in names if name is not None]
 
 
 def binary(operator: str, a: Any, b: Any) -> Any:
@@ -664,6 +733,8 @@ class Generator:
         self.rng = rng
         self.failing = failing
         self.exhaustive = exhaustive
+        # The variables that a grouped or distinct projection returns. Its ORDER BY and WHERE see them still.
+        self.projected: set[str] = set()
 
     def pick(self, **weights: float) -> str:
         return self.rng.choices(list(weights), list(weights.values()))[0]
@@ -720,12 +791,13 @@ class Generator:
 
     def integer(self, scope: Scope, depth: int = 2) -> Tree:
         rng = self.rng
-        name, node, edge = (self.known(scope, kind) for kind in ("int", "node", "edge"))
+        name, node, edge, path = (self.known(scope, kind) for kind in ("int", "node", "edge", "path"))
         what = "constant"
         if depth > 0:
             what = self.pick(
                 constant=20, name=20 * bool(name), property=25 * bool(node), edge=7 * bool(edge), degree=4 * bool(node),
                 calculate=6, coalesce=4, size=4, choose=3, element=4, negate=3, divide=3 * self.failing, sign=2, text=2,
+                path=15 * bool(path), gather=4 * (depth > 1 and not self.exhaustive),
             )  # fmt: skip
         match what:
             case "name":
@@ -740,6 +812,11 @@ class Generator:
             case "degree":
                 assert node is not None
                 return ("fn", rng.choice(["degree", "out_degree", "in_degree"]), [node])
+            case "path":
+                assert path is not None
+                return ("fn", "length", [path])
+            case "gather":
+                return ("fn", "size", [self.gather(scope, depth - 1)])
             case "calculate":
                 return ("bin", rng.choice("+-*"), self.integer(scope, depth - 1), self.integer(scope, depth - 1))
             case "coalesce":
@@ -765,12 +842,23 @@ class Generator:
                 return ("fn", "size", [self.string(scope) if self.chance(0.5) else self.parts(scope)])
         return ("lit", rng.choice([0, 1, 2, 3, None if self.chance(0.3) else -1]))
 
+    def gather(self, scope: Scope, depth: int) -> Tree:
+        """A pattern comprehension of integers."""
+        within = dict(scope)
+        pattern = self.pattern(within, steps=(1, 1, 2))
+        where = self.boolean(within, depth, where=True) if self.chance(0.4) else None
+        if self.chance(0.2):
+            inner = self.pattern(names := dict(within), steps=(1,))
+            return ("gather", pattern, where, ("fn", "size", [("gather", inner, None, self.integer(names, 0))]))
+        return ("gather", pattern, where, self.integer(within, depth))
+
     def integers(self, scope: Scope, depth: int = 1) -> Tree:
         rng = self.rng
         name, node = self.known(scope, "ints"), self.known(scope, "node")
         what = self.pick(
             constant=20, name=50 * bool(name), property=15 * bool(node), range=5,
-            comprehension=15 * (depth > 0), slice=8 * (depth > 0), reverse=4 * (depth > 0),
+            gather=10 * (depth > 0 and not self.exhaustive), comprehension=15 * (depth > 0),
+            slice=8 * (depth > 0), reverse=4 * (depth > 0),
         )  # fmt: skip
         match what:
             case "name":
@@ -786,6 +874,8 @@ class Generator:
                 where = self.boolean(inner, depth - 1) if self.chance(0.6) else None
                 result = self.integer(inner, depth - 1) if self.chance(0.6) else None
                 return ("comprehension", local, self.integers(scope, depth - 1), where, result)
+            case "gather":
+                return self.gather(scope, depth - 1)
             case "slice":
                 bounds = [("lit", rng.choice([0, 1, 2, -1, -2])) if self.chance(0.7) else None for _ in range(2)]
                 return ("slice", self.integers(scope, depth - 1), *bounds)
@@ -867,7 +957,8 @@ class Generator:
         node, nodes, edge = (self.known(scope, kind) for kind in ("node", "nodes", "edge"))
         inner = depth > 0
         what = self.pick(
-            numbers=25, strings=5, text=4, label=5 * bool(node), type=3 * bool(edge), convert=2, nodes=4 * bool(node), null=2,
+            numbers=25, strings=5, text=4, label=5 * bool(node), type=3 * bool(edge), convert=2, nodes=4 * bool(node),
+            null=2,
             connect=20 * inner, negate=5 * inner, member=8 * inner, node_in=2 * bool(inner and node and nodes),
             quantifier=5 * inner, joined=7 * bool(inner and node and not self.exhaustive),
             exists=5 * (inner and not self.exhaustive), guard=5 * inner,
@@ -923,7 +1014,14 @@ class Generator:
 
     # Patterns
 
-    def pattern(self, scope: Scope, *, new: bool = True, steps: Sequence[int] = (0, 1, 1, 2, 2, 3)) -> Pattern:
+    def pattern(
+        self,
+        scope: Scope,
+        *,
+        new: bool = True,
+        steps: Sequence[int] = (0, 1, 1, 2, 2, 3),
+        shortest: str | None = None,
+    ) -> Pattern:
         """A pattern, whose new variables are added to the scope. Its properties can only use those before it."""
         rng = self.rng
         before = dict(scope)
@@ -967,7 +1065,11 @@ class Generator:
             lengths = [(1, 2), (0, 1), (2, 2), (0, 2), (1, None), (2, 3), (0, 0)]
             if self.failing:
                 lengths += [(2, 2), (2, 3), (3, 3)]
-            variable = not self.exhaustive and self.chance(0.4 if self.failing else 0.2)
+            if shortest:
+                lengths = [(1, None), (1, None), (0, None), (1, 2), (0, 2), (1, 3), (0, 0)]
+            variable = (
+                self.chance(0.9) if shortest else not self.exhaustive and self.chance(0.4 if self.failing else 0.2)
+            )
             hops = rng.choice(lengths) if variable else None
             kind = "trail" if hops else "edge"
             # An edge of another type can make a graph large enough for a trail that fails at the edges before it.
@@ -990,14 +1092,21 @@ class Generator:
 
         first = node()
         length = rng.choice(steps if new else (1, 1, 2))
-        return (first, [(relationship(), node()) for _ in range(length)])
+        others = [(relationship(), node()) for _ in range(length)]
+        if shortest:
+            first["shortest"] = shortest
+        if new and self.chance(0.6 if shortest else 0.12):
+            first["path"] = self.fresh({*scope, *self.projected})
+            scope[first["path"]] = "path"
+        return (first, others)
 
     # Clauses
 
     def item(self, scope: Scope) -> tuple[Tree, str]:
         """An expression and the kind of its values."""
-        node = self.known(scope, "node")
+        node, path = self.known(scope, "node"), self.known(scope, "path")
         what = self.pick(
+            along=15 * bool(path),
             name=50 * bool(scope),
             int=20,
             str=8,
@@ -1012,6 +1121,9 @@ class Generator:
             case "name":
                 name = self.rng.choice([*scope])
                 return ("var", name), scope[name]
+            case "along":
+                which, kind = self.rng.choice([("nodes", "nodes"), ("relationships", "trail")])
+                return ("fn", which, [path]), kind
             case "labels":
                 return ("fn", "labels", [node]), "any"
             case "pair":
@@ -1122,6 +1234,8 @@ class Generator:
         # After grouping or DISTINCT only the columns are left.
         visible = after if grouped or only_distinct else {**scope, **after}
         hidden = {name for e, name in items if e != ("var", name)}
+        if grouped or only_distinct:
+            self.projected = {e[1] for e, _ in items if e[0] == "var"}
         order = []
         for _ in range(rng.randint(1, 2) if self.chance(0.5) else 0):
             what = self.pick(column=60, special=20, other=20)
@@ -1149,6 +1263,7 @@ class Generator:
                     projection["where"] = self.over_item(item, alias, predicate=True)
                 else:
                     order.append((self.over_item(item, alias, predicate=self.chance(0.35)), self.chance(0.4)))
+        self.projected = set()
         return projection, after
 
     def query(self, width: int | None = None) -> list[Tree]:
@@ -1160,7 +1275,12 @@ class Generator:
             what = self.pick(match=85 if i == 0 else 50, unwind=5 if i == 0 else 15, project=10 if i == 0 else 35)
             if what == "match":
                 optional = self.chance(0.3 if i else 0.1)
-                patterns = [self.pattern(scope) for _ in range(1 if self.chance(0.75) else 2)]
+                patterns = [
+                    self.pattern(scope, steps=(1,), shortest=rng.choice(["shortestPath", "allShortestPaths"]))
+                    if not self.exhaustive and self.chance(0.1)
+                    else self.pattern(scope)
+                    for _ in range(1 if self.chance(0.75) else 2)
+                ]
                 condition = self.boolean(scope, where=True) if self.chance(0.5) else None
                 clauses.append(("match", optional, patterns, condition))
             elif what == "unwind":
@@ -1235,6 +1355,9 @@ def write_expression(e: Tree) -> str:
             return f"EXISTS {{ {write_query(clauses)} }}"
         case ("pattern", pattern):
             return write_pattern(pattern)
+        case ("gather", pattern, where, result):
+            condition = "" if where is None else f" WHERE {text(where)}"
+            return f"[{write_pattern(pattern)}{condition} | {text(result)}]"
     raise AssertionError(e)
 
 
@@ -1248,7 +1371,7 @@ def write_pattern(pattern: Pattern) -> str:
 
     def hops(low: int, high: int | None) -> str:
         if low == high or high is None:
-            return f"*{low}" if low == high else "*"
+            return f"*{low}" if low == high else "*0.." if low == 0 else "*"
         return f"*{low if low != 1 else ''}..{high}"
 
     first, steps = pattern
@@ -1258,7 +1381,9 @@ def write_pattern(pattern: Pattern) -> str:
         inner += (hops(*part["hops"]) if part["hops"] else "") + properties(part)
         body = f"-[{inner}]-" if inner else "--"
         out += {"out": f"{body}>", "in": f"<{body}", "both": body}[part["direction"]] + node(end)
-    return out
+    if shortest := first.get("shortest"):
+        out = f"{shortest}({out})"
+    return f"{path} = {out}" if (path := first.get("path")) else out
 
 
 def write_projection(projection: dict[str, Any]) -> str:

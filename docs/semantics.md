@@ -913,7 +913,7 @@ fresh build's and are not exposed.
   the other aggregates recomputed for the groups whose matches changed. Conservative maintains
   insertions and rebuilds, with the first such change as the reason, on any removal or change of
   a weight or attribute the query reads; dynamic maintains every change. Queries with pattern
-  predicates or `EXISTS` are evaluated from scratch on every version (`maintained` is `False`,
+  predicates, `EXISTS`, named or shortest paths or pattern comprehensions are evaluated from scratch on every version (`maintained` is `False`,
   every `at` a rebuild with the reason), and so are the versions on which a step has more complete
   rows than the [row limit](standing-queries.md#row-limits) (`max_rows`). An update raises an error exactly when `query` does on
   the target.

@@ -158,6 +158,7 @@ impl Planner<'_> {
                 node,
                 rel_slot,
                 node_slot,
+                ..
             } = step
             else {
                 break;
