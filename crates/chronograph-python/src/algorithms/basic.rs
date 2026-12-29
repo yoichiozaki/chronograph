@@ -202,10 +202,25 @@ pair_binding!(
     /// ``(length, path)`` of a shortest path by bidirectional search, None if unreachable.
     bidirectional_dijkstra
 );
-pair_binding!(
-    /// Every shortest simple path from ``source`` to ``target``, sorted.
-    all_shortest_paths
-);
+
+/// Shortest simple paths from ``source`` to ``target`` in lexicographic ID order,
+/// stopping after ``limit`` paths (default: all).
+#[pyfunction]
+#[pyo3(signature = (snapshot, source, target, *, weighted = true, limit = None))]
+fn all_shortest_paths<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    source: &Bound<'_, PyAny>,
+    target: &Bound<'_, PyAny>,
+    weighted: bool,
+    #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let (s, t) = (check_id(source, "source")?, check_id(target, "target")?);
+    py.compute(move || alg::all_shortest_paths_with_limit(&g, &s, &t, weighted, limit))
+        .py()?
+        .to_py(py)
+}
 
 macro_rules! from_one_binding {
     ($(#[$doc:meta])* $name:ident, $arg:literal) => {
@@ -381,33 +396,48 @@ fn astar_path_length<'py>(
 }
 
 /// ``{source: {target: distance}}`` for every connected ordered pair, up to ``cutoff``.
+/// Supply ``sources`` to compute only those rows, once per distinct source in ID order.
 #[pyfunction]
-#[pyo3(signature = (snapshot, *, weighted = true, cutoff = None))]
+#[pyo3(signature = (snapshot, *, weighted = true, cutoff = None, sources = None))]
 fn all_pairs_shortest_path_length<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     weighted: bool,
     #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<u128>,
+    sources: Option<&Bound<'_, PyAny>>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.compute(move || alg::all_pairs_shortest_path_length(&g, weighted, cutoff))
-        .py()?
-        .to_py(py)
+    let sources = sources.map(|s| ids(s, "sources")).transpose()?;
+    py.compute(move || match sources {
+        Some(s) => alg::all_pairs_shortest_path_length_rows(&g, weighted, cutoff)
+            .collect_sources(&refs(&s)),
+        None => alg::all_pairs_shortest_path_length(&g, weighted, cutoff),
+    })
+    .py()?
+    .to_py(py)
 }
 
 /// ``{source: {target: path}}`` for every connected ordered pair, up to ``cutoff``.
+/// Supply ``sources`` to compute only those rows, once per distinct source in ID order.
 #[pyfunction]
-#[pyo3(signature = (snapshot, *, weighted = true, cutoff = None))]
+#[pyo3(signature = (snapshot, *, weighted = true, cutoff = None, sources = None))]
 fn all_pairs_shortest_path<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     weighted: bool,
     #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<u128>,
+    sources: Option<&Bound<'_, PyAny>>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.compute(move || alg::all_pairs_shortest_path(&g, weighted, cutoff))
-        .py()?
-        .to_py(py)
+    let sources = sources.map(|s| ids(s, "sources")).transpose()?;
+    py.compute(move || match sources {
+        Some(s) => {
+            alg::all_pairs_shortest_path_rows(&g, weighted, cutoff).collect_sources(&refs(&s))
+        }
+        None => alg::all_pairs_shortest_path(&g, weighted, cutoff),
+    })
+    .py()?
+    .to_py(py)
 }
 
 /// All-pairs distances by the Floyd–Warshall recurrence (O(n^3); for small dense graphs).

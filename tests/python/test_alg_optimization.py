@@ -153,6 +153,14 @@ class Bipartite(OracleCase):
 
 @needs_networkx
 class Cliques(OracleCase):
+    def test_clique_prefixes(self) -> None:
+        for seed in SEEDS:
+            s, g = random_pair(seed, 15, 52, directed=False, loops=True)
+            expected = groups(nx.find_cliques(nx.Graph(g)))
+            self.assertEqual(alg.find_cliques(s), expected)
+            for limit in (0, 1, 10, len(expected), len(expected) + 1):
+                self.assertEqual(alg.find_cliques(s, limit=limit), expected[:limit])
+
     def test_cliques(self) -> None:
         for seed in SEEDS:
             s, g = random_pair(seed, 18, 70, directed=False, loops=True)

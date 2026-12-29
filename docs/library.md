@@ -68,6 +68,19 @@ assert width >= alg.clique_number(club) - 1
   and lists of groups are sorted by their sorted members. Functions that build graphs
   (operators, generators, reference graphs, closures) return a new `Snapshot` that starts its
   own lineage.
+- **First answers.** `all_simple_paths`, `all_shortest_paths`, `find_cliques` and
+  `all_topological_sorts` stop after `limit` answers in lexicographic ID order (`None` for
+  all, `0` for none). A path comes before its extensions; a clique's members are sorted.
+  The limit bounds answers, not the work needed to find the next one. The Rust path and
+  clique functions have `_with_limit` variants; the original functions still return all.
+- **Source blocks.** `all_pairs_shortest_path_length`, `all_pairs_shortest_path`,
+  `all_pairs_dijkstra_path_length`, `all_pairs_bellman_ford_path_length` and `johnson` take
+  `sources` (default `None`: all nodes). Only the selected rows are built, once per distinct
+  source in ID order; targets are unrestricted. An empty block gives an empty dict.
+  Costs are checked for the whole graph. Bellman–Ford detects negative cycles reachable
+  from a selected source; Johnson computes potentials for the whole graph on each call.
+  In Rust, append `_rows` to iterate over fallible `(source, row)` results without keeping
+  previous rows. A single row must still fit. `floyd_warshall` needs its full matrix.
 - **Errors.** `NodeNotFoundError` for unknown IDs, `GraphKindError` for the wrong graph kind,
   `NotConnectedError` (a `ValueError`) when a measure needs a connected graph,
   `ConvergenceError` (a `RuntimeError`) when an iteration does not converge within its budget or an
@@ -81,7 +94,7 @@ assert width >= alg.clique_number(club) - 1
   Kamada–Kawai and spectral layouts. So do `non_edges` and link prediction scores for all pairs.
   How much the distances and paths between all pairs take is known only as they are found: these
   functions raise the error before they start if the nodes that reach each other both ways are too
-  many already (without a `cutoff`), and otherwise before the first row, with all of its paths, that
+  many already (without a `cutoff` or `sources`), and otherwise before the first row, with all of its paths, that
   there is no memory for. `all_simple_paths`, `all_shortest_paths` and `find_cliques`, whose lists can
   grow exponentially, raise it before the first path or clique that there is no memory for. Some systems promise more memory than they have, by a page file that grows
   or as macOS does, so look at `n` yourself before you call them.
@@ -131,7 +144,7 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 | `astar_path`, `astar_path_length` | A* with a Python heuristic (called at most once per node; the search keeps the GIL) | `n` heuristic calls and, with a [consistent](#heuristic-estimates) estimate, `O((n + m) log n)`; exponential in the worst case with one that is only admissible |
 | `all_pairs_shortest_path_length`, `all_pairs_shortest_path` | One search per source; the path form builds every path | `O(n (n + m) log n)`; paths add their total length (`Θ(n^3)` on a path graph) |
 | `floyd_warshall` | Floyd–Warshall | `O(n^3)` |
-| `all_shortest_paths` | All equal-cost simple paths, backwards through the tight predecessor arcs (zero-cost arcs can make them cyclic); a predecessor is taken only if the source stays reachable without revisiting the path, as a reachability search kept while it stays valid shows | one shortest-path search plus at most `O(n + m)` per node of each path |
+| `all_shortest_paths` | All equal-cost simple paths, forwards through tight arcs after a reverse search from the target (zero-cost arcs can make them cyclic); a successor is taken only if the target stays reachable without revisiting the path, as a reachability search kept while it stays valid shows | one shortest-path search plus at most `O(n + m)` per node of each path |
 | `k_shortest_paths` | Yen's algorithm (loopless): one search per node of each path but the last | `O(k n (n + m) log n)`, plus `O(k^2 n)` to compare the paths; a search through cycles of zero-weight arcs can take `O(n (n + m))` |
 | `voronoi_cells` | Multi-source Dijkstra, ties to the smaller center | `O((n + m) log n)` |
 | `path_weight` | Total weight of a given path | `O(len · log Δ)` |
@@ -374,7 +387,7 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 
 | Function | Method | Cost |
 |---|---|---|
-| `find_cliques`, `node_clique_number` | Bron–Kerbosch with Tomita pivoting over a degeneracy order | `O(3^{n/3})` worst case |
+| `find_cliques`, `node_clique_number` | Iterative Bron–Kerbosch with Tomita pivoting over a degeneracy order; `find_cliques` with a limit branches in ID order instead | `O(3^{n/3})` worst case with pivoting; the ordered search can visit exponentially many partial cliques |
 | `max_clique`, `clique_number` | Branch and bound with coloring bounds | exponential worst case |
 | `max_weight_clique` | NetworkX's branch and bound with greedy independent-set bounds | exponential worst case |
 | `greedy_color`, `is_proper_coloring` | Greedy with NetworkX's strategies (largest first, smallest last, DSatur, independent set, connected sequential, random); self-loops are ignored | `O(n + m)`–`O(n^2)`; `independent_set` `O(n^2 + k m)` for `k` sets, on a complete graph `O(n^2)` |
@@ -415,6 +428,12 @@ arithmetic before they return, and which `verify` of the result checks again; se
 | `greedy_modularity_communities` | Clauset–Newman–Moore with lazy heaps, merge for merge equal to NetworkX (`cutoff`, `best_n`) | `O(m d log n)` |
 | `label_propagation_communities`, `asyn_lpa_communities`, `fast_label_propagation_communities`, `label_propagation` | Semi-synchronous (deterministic, equal to NetworkX), asynchronous and fast label propagation (seeded); LDBC CDLP. The first two raise `ConvergenceError` instead of returning labels that are not all most frequent after `10 n + 100` rounds or `100 n + 100` sweeps | `O(iterations · m)` |
 | `k_clique_communities`, `girvan_newman`, `kernighan_lin_bisection` | Clique percolation (every maximal clique is enumerated and those of at least `k` nodes are held, unless a greedy coloring with fewer than `k` colors rules them out); edge-betweenness removal hierarchy; Kernighan–Lin with NetworkX's heap tie-breaking | `O(3^{n/3})` cliques in the worst case, also for an empty result, and a comparison of every two held cliques that share a node; `O(m^2 n)`; `O(iterations · m log n)` |
+
+`louvain_communities` and `leiden_communities` accept `max_moves` (0 through `2**32 - 1`;
+default `None`, no bound). In Rust use the `_with_max_moves` variants.
+Each node that changes community during local moving counts once per move, across all levels.
+Visits without a move and Leiden refinement do not count. Exactly that many moves may succeed;
+if another is needed, `ConvergenceError.iterations` gives the number made.
 
 A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError` in
 `modularity`, `louvain_communities`, `greedy_modularity_communities` and

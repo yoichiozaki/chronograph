@@ -734,6 +734,8 @@ fn effective_diameter<'py>(
 }
 
 /// Leiden communities (``metric``: ``"cpm"`` or ``"modularity"``).
+/// ConvergenceError if more than ``max_moves`` local changes of community are needed
+/// across all levels (unlimited by default). Refinement does not count.
 #[pyfunction]
 #[pyo3(signature = (
     snapshot,
@@ -743,7 +745,8 @@ fn effective_diameter<'py>(
     theta = 0.01,
     max_level = None,
     seed = 0,
-    weighted = false
+    weighted = false,
+    max_moves = None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn leiden_communities<'py>(
@@ -755,11 +758,14 @@ fn leiden_communities<'py>(
     #[pyo3(from_py_with = arg::max_level)] max_level: Option<usize>,
     #[pyo3(from_py_with = arg::seed)] seed: u64,
     weighted: bool,
+    #[pyo3(from_py_with = arg::max_moves)] max_moves: Option<u32>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let metric = metric.to_owned();
     py.compute(move || {
-        alg::leiden_communities(&g, resolution, &metric, theta, max_level, seed, weighted)
+        alg::leiden_communities_with_max_moves(
+            &g, resolution, &metric, theta, max_level, seed, weighted, max_moves,
+        )
     })
     .py()?
     .to_py(py)

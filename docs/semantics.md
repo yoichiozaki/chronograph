@@ -1751,6 +1751,12 @@ freed with the snapshot. `copy.copy` and `copy.deepcopy` of a snapshot share it;
 (even `branch().commit()` without edits) and a deserialized snapshot build their own, and
 serialization never stores it.
 
+On that same snapshot, a `limit` on simple paths, shortest paths, maximal cliques or
+topological orders returns a prefix of the unlimited answer. Selecting `sources` for
+all-pairs searches restricts only the rows, not the graph searched. A community move
+budget changes neither the moves nor their order: the search returns the same partition
+or reports non-convergence. See the [algorithm library](library.md) for the bounds.
+
 Building the view needs two things per node: its place in ID order and, for the adjacency, its
 index by handle (the number that stands for an ID in the lineage). Both follow the version, not
 the lineage. The order comes from a table of ID ranks that the lineage caches (4 bytes per

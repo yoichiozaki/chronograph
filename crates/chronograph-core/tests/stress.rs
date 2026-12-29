@@ -99,6 +99,31 @@ fn child_deep_history_drop() {
 }
 
 #[test]
+fn deep_cliques_in_subprocess() {
+    run_child("child_deep_cliques_on_small_stack");
+}
+
+#[test]
+#[ignore = "executed as a child process by deep_cliques_in_subprocess"]
+fn child_deep_cliques_on_small_stack() {
+    if std::env::var(CHILD).is_err() {
+        return;
+    }
+    let graph = chronograph_core::algorithms::generators::complete_graph(320, false).unwrap();
+    thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let cliques = chronograph_core::algorithms::find_cliques(&graph).unwrap();
+            assert_eq!(cliques.len(), 1);
+            assert_eq!(cliques[0].len(), 320);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    println!("CHILD OK");
+}
+
+#[test]
 fn chain_traversals_in_subprocess() {
     run_child("child_chain_traversals_on_small_stack");
 }
