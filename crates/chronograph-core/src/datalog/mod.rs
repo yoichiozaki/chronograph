@@ -91,7 +91,7 @@
 //! ```
 
 mod changes;
-mod compile;
+pub(crate) mod compile;
 mod edb;
 mod eval;
 mod forecast;
@@ -109,6 +109,8 @@ use crate::graph::Snapshot;
 use crate::rdf::Graphs;
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::{VersionId, descendant_path};
+
+pub(crate) use syntax::Label;
 
 use compile::{Program, RelId, RelInfo};
 use eval::{Counters, Env, Limits, RawKind, Rel, Stop, Store};
@@ -373,15 +375,15 @@ impl Datalog {
         Self::build_compiled(snapshot, compile::compile(program)?, options)
     }
 
-    /// [`Datalog::build_with`] for a rule set of this crate whose `triple/3` is one RDF graph, the
-    /// union of the selected graphs: their triples alone, with predicates instead of edge keys.
+    /// [`Datalog::build_with`] for a compiled rule set of this crate whose `triple/3` is one RDF
+    /// graph, the union of the selected graphs: their triples alone, with predicates instead of edge
+    /// keys.
     pub(crate) fn build_on(
         snapshot: &Snapshot,
         graphs: &Graphs,
-        program: &str,
+        mut program: Program,
         options: DatalogOptions,
     ) -> Result<Self> {
-        let mut program = compile::compile_rules(program)?;
         program.graphs = Some(graphs.clone());
         Self::build_compiled(snapshot, program, options)
     }

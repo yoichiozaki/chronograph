@@ -14,6 +14,7 @@ use chronograph_core::{Snapshot, UpdatePolicy};
 
 use crate::args::Args;
 use crate::convert::{ApiError, float, uint, value_json};
+use crate::datalog::program_error;
 use crate::json::{Json, obj};
 use crate::rdf::graphs_json;
 
@@ -56,7 +57,8 @@ fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
 }
 
 /// The `reasoner` kind of `index`: `snapshot`, `profile` ("owl-rl"), `graph` (what it reads, see
-/// [`Args::graphs`]), `policy` ("conservative"), `max_facts`, `max_work`.
+/// [`Args::graphs`]), `policy` ("conservative"), `max_facts`, `max_work`, `rules` (more
+/// clauses beside those of the profile).
 pub(crate) fn build(s: &Snapshot, a: &Args) -> Result<Reasoner, ApiError> {
     let d = DatalogOptions::new();
     let options = DatalogOptions::new()
@@ -64,7 +66,12 @@ pub(crate) fn build(s: &Snapshot, a: &Args) -> Result<Reasoner, ApiError> {
         .with_max_facts(a.u64_or("max_facts", d.max_facts)?)
         .with_max_work(a.u64_or("max_work", d.max_work)?);
     let graphs = a.graphs("graph")?;
-    Ok(Reasoner::build_on(s, &graphs, profile(a)?, options)?)
+    let profile = profile(a)?;
+    match a.opt_str("rules")? {
+        None => Ok(Reasoner::build_on(s, &graphs, profile, options)?),
+        Some(text) => Reasoner::build_with_rules(s, &graphs, profile, text, options)
+            .map_err(|e| program_error(text, e)),
+    }
 }
 
 /// The index summary of a reasoner.
@@ -78,6 +85,7 @@ pub(crate) fn summary(handle: u64, r: &Reasoner) -> Json {
         ("mode", Json::Str(r.mode().as_str().into())),
         ("policy", Json::Str(r.policy().as_str().into())),
         ("profile", Json::Str(r.profile().as_str().into())),
+        ("rules", opt_json(r.own_rules())),
         ("graph", graphs_json(r.graphs())),
         ("facts", n(r.fact_count())),
         ("triples", n(counts.triples)),
@@ -209,15 +217,19 @@ pub(crate) fn read(r: &Reasoner, a: &Args) -> Result<Json, ApiError> {
     })
 }
 
+fn opt_json(text: Option<&str>) -> Json {
+    text.map_or(Json::Null, |t| Json::Str(t.to_owned()))
+}
+
 fn steps_json(steps: &Explanation) -> Json {
     Json::Arr(
         steps
             .iter()
             .map(|s| {
                 obj([
-                    ("relation", Json::Str(s.relation.into())),
+                    ("relation", Json::Str(s.relation.to_string())),
                     ("fact", strs(&s.fact)),
-                    ("rule", s.rule.map_or(Json::Null, |r| Json::Str(r.into()))),
+                    ("rule", opt_json(s.rule.as_deref())),
                     ("kind", Json::Str(s.kind.as_str().into())),
                     (
                         "premises",
@@ -535,6 +547,38 @@ mod tests {
     use crate::testing::{err, ok};
 
     const DOC: &str = r#"PREFIX : <http://ex/>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n:Cat rdfs:subClassOf :Animal ; owl:disjointWith :Dog .\n:CatDog rdfs:subClassOf :Cat, :Dog .\n:tom a :Cat ."#;
+
+    #[test]
+    fn reasoners_take_rules_of_ones_own() {
+        let mut s = Session::new();
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"rdf_parse","data":"{DOC}","format":"turtle"}}"#),
+        );
+        let build = |rules: &str| {
+            format!(r#"{{"op":"index","snapshot":1,"kind":"reasoner","rules":"{rules}"}}"#)
+        };
+        let rule = r#"@rule \"tame\" t(X, rdf:type, <http://ex/Tame>) :- t(X, rdf:type, <http://ex/Animal>)."#;
+        let idx = ok(&mut s, &build(rule));
+        assert_eq!(idx.at("rules"), &Json::Str(rule.replace('\\', "")));
+        let steps = ok(
+            &mut s,
+            r#"{"op":"explain","index":2,"triple":["http://ex/tom","http://www.w3.org/1999/02/22-rdf-syntax-ns#type","http://ex/Tame"]}"#,
+        );
+        let Json::Arr(steps) = steps else {
+            panic!("steps")
+        };
+        assert_eq!(steps[0].at("rule"), &Json::Str("tame".into()));
+        // The position is an index of the string in JavaScript.
+        let e = err(&mut s, &build("//\u{1F408}\\n node(X) :- t(X, _, _)."));
+        assert_eq!(e.at("name"), &Json::Str("QuerySyntaxError".into()));
+        assert_eq!(e.at("position"), &Json::Int(6));
+        let e = err(
+            &mut s,
+            r#"{"op":"index","snapshot":1,"kind":"reasoner","rules":7}"#,
+        );
+        assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
+    }
 
     #[test]
     fn reasoners_build_move_read_explain_and_materialize() {

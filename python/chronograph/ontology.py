@@ -147,11 +147,13 @@ class ExplanationStep:
 
     relation: str
     """``"triple"`` for an asserted or entailed triple; otherwise one of the reasoner's own
-    relations (``"ptype"``, ``"unsat"``, ``"lmember"``, ...; see ``docs/ontology.md``)."""
+    relations (``"ptype"``, ``"unsat"``, ``"lmember"``, ...; see ``docs/ontology.md``) or one that
+    your ``rules`` define."""
     fact: tuple[str, ...]
     """The fact: ``(subject, predicate, object)`` for a triple."""
     rule: str | None
-    """The rule that derives it, ``None`` for an asserted triple."""
+    """The rule that derives it, ``None`` for an asserted triple. One of your ``rules`` has the name
+    that ``@rule "name"`` gives it, or its number: ``"rule 2"`` is the second clause."""
     kind: Literal["asserted", "axiom", "inferred"]
     """How it holds: a triple of the snapshot, a fact of the rule set, or derived by ``rule``."""
     premises: tuple[int, ...]
@@ -195,6 +197,11 @@ class Reasoner:
     def profile(self) -> Profile:
         """The rule set: ``"rdfs"`` or ``"owl-rl"``."""
         return "rdfs" if self._native.profile == "rdfs" else "owl-rl"
+
+    @property
+    def own_rules(self) -> str | None:
+        """The text of the ``rules`` beside those of the profile, ``None`` without any."""
+        return self._native.own_rules
 
     @property
     def snapshot(self) -> Snapshot:
@@ -373,6 +380,7 @@ def reasoner(
     policy: Literal["conservative", "dynamic"] = "conservative",
     max_facts: SupportsIndex = 10_000_000,
     max_work: SupportsIndex = 1_000_000_000,
+    rules: str | None = None,
 ) -> Reasoner:
     """The entailments of a snapshot that holds RDF under ``profile``: ``"owl-rl"`` (the OWL 2
     RL/RDF rules, for which literals of the same data value are the same) or ``"rdfs"`` (RDFS
@@ -381,12 +389,18 @@ def reasoner(
     graph), for example an ontology together with the data of another graph. ``policy``,
     ``max_facts`` and ``max_work`` are those of :func:`chronograph.datalog`.
 
+    ``rules`` is the text of more Datalog clauses, which take part in the same fixpoint. They read the
+    entailed triples ``t(S, P, O)`` and the asserted ones ``triple(S, P, O)``, and derive ``t`` and
+    relations of their own. ``@rule "name"`` before a clause names it in explanations.
+
     :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown profile or policy, a ``graph`` that is
     neither an IRI nor a blank node, no graph at all, or a parallel edge in its graphs that is no
-    triple, :class:`~chronograph.LimitExceededError` past the limits."""
+    triple, :class:`~chronograph.QuerySyntaxError` for ``rules`` that are malformed, unsafe or not
+    stratified or that define what belongs to the profile, :class:`~chronograph.LimitExceededError`
+    past the limits."""
     graphs = _graph_names(graph)
-    return Reasoner(_ontology_reasoner(snapshot, profile, policy, max_facts, max_work, graphs))
+    return Reasoner(_ontology_reasoner(snapshot, profile, policy, max_facts, max_work, graphs, rules))
 
 
 def rules(profile: Profile = "owl-rl") -> list[RuleInfo]:

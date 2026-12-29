@@ -11,6 +11,7 @@ use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::ontology::datatypes;
+use crate::rdf::check::is_term;
 use crate::symbols::{Handle, NamesView};
 
 use super::compile::{
@@ -404,6 +405,7 @@ fn test(t: TestFn, a: &Term, b: &Term) -> Option<bool> {
         TestFn::EndsWith => a.ends_with(b),
         TestFn::Contains => a.contains(b),
         TestFn::InDatatype => datatypes::in_datatype(a, b)?,
+        TestFn::IsTerm => is_term(a) && is_term(b),
     })
 }
 

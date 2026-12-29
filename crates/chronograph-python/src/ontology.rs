@@ -11,9 +11,10 @@ use core::ontology::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use std::borrow::Cow;
 
 use crate::cancel::{self, Compute, list};
-use crate::datalog::datalog_stats;
+use crate::datalog::{datalog_stats, program_err};
 use crate::rdf::{GraphNames, graph_names, graphs_arg};
 use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy, to_py_err};
 
@@ -28,9 +29,9 @@ fn profile_arg(name: &str) -> PyResult<Profile> {
 type Triple = (String, String, String);
 /// `(relation, fact, rule, kind, premises)`.
 type StepTuple = (
-    &'static str,
+    Cow<'static, str>,
     Vec<String>,
-    Option<&'static str>,
+    Option<Cow<'static, str>>,
     &'static str,
     Vec<usize>,
 );
@@ -67,6 +68,11 @@ impl PyReasoner {
     #[getter]
     fn profile(&self) -> &'static str {
         self.inner.profile().as_str()
+    }
+
+    #[getter]
+    fn own_rules(&self) -> Option<&str> {
+        self.inner.own_rules()
     }
 
     #[getter]
@@ -249,7 +255,8 @@ impl PyReasoner {
 }
 
 #[pyfunction]
-#[pyo3(signature = (snapshot, profile, policy, max_facts, max_work, graphs))]
+#[pyo3(signature = (snapshot, profile, policy, max_facts, max_work, graphs, rules))]
+#[allow(clippy::too_many_arguments)]
 fn _ontology_reasoner(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
@@ -258,6 +265,7 @@ fn _ontology_reasoner(
     #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
     #[pyo3(from_py_with = arg::max_work)] max_work: u64,
     graphs: GraphNames,
+    rules: Option<String>,
 ) -> PyResult<PyReasoner> {
     let profile = profile_arg(profile)?;
     let graphs = graphs_arg(&graphs)?;
@@ -266,9 +274,16 @@ fn _ontology_reasoner(
         .with_max_facts(max_facts)
         .with_max_work(max_work);
     let snap = snapshot.inner.clone();
-    let inner = py
-        .compute(move || Reasoner::build_on(&snap, &graphs, profile, options))?
-        .map_err(to_py_err)?;
+    let inner = match rules {
+        None => py
+            .compute(move || Reasoner::build_on(&snap, &graphs, profile, options))?
+            .map_err(to_py_err)?,
+        Some(text) => {
+            let own = text.clone();
+            py.compute(move || Reasoner::build_with_rules(&snap, &graphs, profile, &own, options))?
+                .map_err(|e| program_err(&text, e))?
+        }
+    };
     Ok(PyReasoner { inner })
 }
 

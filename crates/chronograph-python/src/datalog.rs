@@ -115,7 +115,7 @@ fn to_pattern(pattern: &Bound<'_, PyAny>) -> PyResult<Vec<Option<Term>>> {
 
 /// Program errors are QuerySyntaxError with the position as a character index into the
 /// program (like query errors), named as Datalog errors.
-fn program_err(text: &str, e: core::Error) -> PyErr {
+pub(crate) fn program_err(text: &str, e: core::Error) -> PyErr {
     match e {
         core::Error::QuerySyntax { message, position } => {
             let at = text[..position.min(text.len())].chars().count();

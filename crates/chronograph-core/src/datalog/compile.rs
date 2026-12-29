@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::rdf::Graphs;
+use crate::rdf::check::is_triple;
 
 use super::edb::Used;
 use super::syntax::{
-    self, AggFn, ArgAst, AtomAst, BinOp, CmpOp, ExprAst, Func, LitAst, TestFn, syntax_error,
+    self, AggFn, ArgAst, AtomAst, BinOp, CmpOp, ExprAst, Func, Label, LitAst, TestFn, syntax_error,
 };
 use super::term::{Id, Term};
 
@@ -400,6 +401,114 @@ pub(crate) fn compile(text: &str) -> Result<Program> {
 /// [`compile`] for a rule set of this crate, which may use the functions of [`syntax::parse_rules`].
 pub(crate) fn compile_rules(text: &str) -> Result<Program> {
     compile_ast(text, &syntax::parse_rules(text)?)
+}
+
+/// [`compile_rules`] with the clauses of `own` after those of the rule set `rules`, in one fixpoint,
+/// and the names that `own` gives to its clauses, with their positions. Both derive the triples
+/// `t/3`. The clauses of `own` may read them and those of the snapshot (`triple/3`), and define
+/// relations with names that are not `reserved`, the names of the rule set. A fact `t(S, P, O)` that
+/// they derive from other values than RDF terms does not hold. Positions of errors are those in
+/// `own`.
+pub(crate) fn compile_with_own(
+    rules: &str,
+    own: &str,
+    reserved: &[&str],
+) -> Result<(Program, Vec<Label>)> {
+    let text = format!("{rules}{own}");
+    let compiled = || {
+        let mut ast = syntax::parse_rules(rules)?;
+        let mut added = syntax::parse_own(&text, rules.len())?.clauses;
+        for clause in &mut added {
+            check_own(clause, reserved)?;
+        }
+        let labels = added.iter_mut().map(|c| c.label.take()).collect();
+        ast.clauses.append(&mut added);
+        Ok((compile_ast(&text, &ast)?, labels))
+    };
+    let (program, mut labels): (_, Vec<Label>) = compiled().map_err(|e| match e {
+        Error::QuerySyntax { message, position } => {
+            syntax_error(message, position.saturating_sub(rules.len()))
+        }
+        e => e,
+    })?;
+    for (_, at) in labels.iter_mut().flatten() {
+        *at -= rules.len();
+    }
+    Ok((program, labels))
+}
+
+/// Checks the relations and the terms of a clause for [`compile_with_own`], and makes it derive
+/// triples of RDF terms only.
+fn check_own(clause: &mut syntax::ClauseAst, reserved: &[&str]) -> Result<()> {
+    let relation = |atom: &AtomAst, head: bool| {
+        let taken = Builtin::arities(&atom.name).is_some() || reserved.contains(&&*atom.name);
+        if taken && (head || atom.name != "triple") {
+            return Err(syntax_error(
+                format!(
+                    "the relation {:?} is not for rules of one's own: they read t(S, P, O) and \
+                     triple(S, P, O), and derive t(S, P, O) and relations with other names",
+                    atom.name
+                ),
+                atom.pos,
+            ));
+        }
+        Ok(())
+    };
+    relation(&clause.head, true)?;
+    let mut lits: Vec<&LitAst> = clause.body.iter().collect();
+    while let Some(lit) = lits.pop() {
+        match lit {
+            LitAst::Atom(a) | LitAst::Neg(a) => relation(a, false)?,
+            LitAst::Agg { body, .. } => lits.extend(body),
+            LitAst::Test { .. } | LitAst::Cmp { .. } => {}
+        }
+    }
+    if clause.head.name != "t" || clause.head.args.len() != 3 {
+        return Ok(());
+    }
+    // What a triple in the body has bound is a term already, and what the body does not mention is
+    // an error of its own.
+    let mut mentioned = Vec::new();
+    clause
+        .body
+        .iter()
+        .for_each(|lit| outer_vars(lit, &mut mentioned));
+    let mut terms: Vec<&str> = Vec::new();
+    for lit in &clause.body {
+        if let LitAst::Atom(a) = lit
+            && matches!(&*a.name, "t" | "triple")
+        {
+            outer_vars(lit, &mut terms);
+        }
+    }
+    let mut tests = Vec::new();
+    for (i, arg) in clause.head.args.iter().enumerate() {
+        match arg {
+            ArgAst::Const(value, pos) => {
+                let mut triple = ["_:s", "urn:p", "_:o"];
+                triple[i] = value.as_str().unwrap_or("");
+                if !is_triple(triple[0], triple[1], triple[2]) {
+                    let what = ["subject", "predicate", "object"][i];
+                    return Err(syntax_error(
+                        format!("{value} is not the node ID of an RDF term that can be the {what}"),
+                        *pos,
+                    ));
+                }
+            }
+            ArgAst::Var(v, pos) if mentioned.contains(&&**v) && !terms.contains(&&**v) => {
+                let var = || ExprAst::Var(v.clone(), *pos);
+                tests.push(LitAst::Test {
+                    neg: false,
+                    test: TestFn::IsTerm,
+                    args: vec![var(), var()],
+                    pos: *pos,
+                });
+            }
+            _ => {}
+        }
+    }
+    clause.body.append(&mut tests);
+    Ok(())
 }
 
 fn compile_ast(text: &str, ast: &syntax::ProgramAst) -> Result<Program> {

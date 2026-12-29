@@ -1,12 +1,16 @@
 //! The reasoner: a Datalog index of a profile's rules over the RDF view of a snapshot.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Ticker};
-use crate::datalog::{Comparison, Datalog, DatalogOptions, DatalogStats, Facts, StepKind, Term};
+use crate::datalog::compile::{compile_rules, compile_with_own};
+use crate::datalog::{
+    Comparison, Datalog, DatalogOptions, DatalogStats, Facts, Label, StepKind, Term,
+};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::multi::record;
@@ -117,12 +121,14 @@ impl ExplanationKind {
 pub struct ExplanationStep {
     /// The relation: `"triple"` for a triple (asserted or entailed), otherwise one of the
     /// reasoner's own relations (`"ptype"`, `"unsat"`, `"lmember"`, ...; see the documentation
-    /// of the rule sets).
-    pub relation: &'static str,
+    /// of the rule sets) or one that the [rules of one's own](Reasoner::build_with_rules) define.
+    pub relation: Cow<'static, str>,
     /// The fact: subject, predicate and object for a triple, node IDs otherwise.
     pub fact: Vec<String>,
-    /// The rule that derived it (`None` for asserted triples).
-    pub rule: Option<&'static str>,
+    /// The rule that derived it (`None` for asserted triples). A [rule of one's
+    /// own](Reasoner::build_with_rules) has the name that its text gives it, or its number:
+    /// `"rule 2"` is the second clause.
+    pub rule: Option<Cow<'static, str>>,
     /// How it holds.
     pub kind: ExplanationKind,
     /// The steps of the premises (indexes into the explanation), all later than this one: a fact
@@ -133,8 +139,8 @@ pub struct ExplanationStep {
 /// A derivation, the explained fact first, down to asserted triples and axioms.
 pub type Explanation = Vec<ExplanationStep>;
 
-/// The relation names the reasoner's programs define (so that explanations can return
-/// `&'static str`).
+/// The relation names that explanations use for what the programs of the profiles define. Rules of
+/// one's own cannot define them.
 const RELATIONS: &[&str] = &[
     "triple",
     "inconsistent",
@@ -165,21 +171,46 @@ const RELATIONS: &[&str] = &[
     "clash",
 ];
 
-fn relation_name(name: &str) -> &'static str {
+fn relation_name(name: &str) -> Cow<'static, str> {
     if name == "t" {
-        return "triple";
+        return Cow::Borrowed("triple");
     }
-    RELATIONS
-        .iter()
-        .find(|r| **r == name)
-        .copied()
-        .unwrap_or("other")
+    match RELATIONS.iter().find(|r| **r == name) {
+        Some(r) => Cow::Borrowed(r),
+        None => Cow::Owned(name.to_owned()),
+    }
+}
+
+/// The names of the clauses of rules of one's own: what the text calls them, or their numbers.
+/// `QuerySyntax` for a name that explanations use for something else.
+fn own_names(labels: Vec<Label>) -> impl Iterator<Item = Result<Cow<'static, str>>> {
+    labels.into_iter().enumerate().map(|(i, label)| {
+        let Some((name, position)) = label else {
+            return Ok(Cow::Owned(format!("rule {}", i + 1)));
+        };
+        let is_number = |n: &str| n.bytes().all(|b| b.is_ascii_digit());
+        if name.is_empty()
+            || rules::is_rule_name(&name)
+            || name.strip_prefix("rule ").is_some_and(is_number)
+        {
+            return Err(Error::QuerySyntax {
+                message: format!(
+                    "a rule cannot have the name {name:?}: it is empty, the number of a rule or the \
+                     name of a rule of a profile"
+                ),
+                position,
+            });
+        }
+        Ok(Cow::Owned(name))
+    })
 }
 
 struct Shared {
     profile: Profile,
     graphs: Graphs,
-    clause_rules: Vec<&'static str>,
+    /// The text of the rules beside those of the profile.
+    own_rules: Option<String>,
+    clause_rules: Vec<Cow<'static, str>>,
 }
 
 /// RDFS or OWL 2 RL/RDF reasoning over one version of a snapshot that holds RDF.
@@ -307,16 +338,78 @@ impl Reasoner {
         profile: Profile,
         options: DatalogOptions,
     ) -> Result<Self> {
+        Self::build_rules(snapshot, graphs, profile, None, options)
+    }
+
+    /// [`Reasoner::build_on`] with rules of one's own beside those of the profile: `rules` is the
+    /// text of [Datalog](crate::datalog) clauses over the triples `t(S, P, O)` (node IDs), which
+    /// take part in the same fixpoint. They read `t`, which holds every entailed triple, and
+    /// `triple(S, P, O)`, which holds the asserted ones, and derive facts of `t` and of relations of
+    /// their own. `@rule "name"` before a clause names it for [`Reasoner::explain`].
+    ///
+    /// `QuerySyntax`, with a position in `rules`, for a malformed or unsafe text, for a relation or
+    /// a name that belongs to the rule sets, and for negation or an aggregate within a recursive
+    /// cycle: over `t` in a rule that derives `t`. A fact `t(S, P, O)` whose values are not RDF terms
+    /// does not hold.
+    ///
+    /// ```
+    /// use chronograph_core::datalog::DatalogOptions;
+    /// use chronograph_core::ontology::{Profile, Reasoner};
+    /// use chronograph_core::rdf::{self, Format, Graphs, ParseOptions};
+    ///
+    /// let kb = rdf::parse(r#"
+    ///     PREFIX : <http://ex/>
+    ///     :ann :parent :bob . :bob :brother :carl .
+    /// "#, Format::Turtle, &ParseOptions::default(), "")?;
+    /// let rules = r#"
+    ///     @prefix ex: <http://ex/>.
+    ///     @rule "uncle" t(X, ex:uncle, Z) :- t(X, ex:parent, Y), t(Y, ex:brother, Z).
+    /// "#;
+    /// let (graphs, options) = (Graphs::default(), DatalogOptions::new());
+    /// let r = Reasoner::build_with_rules(&kb, &graphs, Profile::OwlRl, rules, options)?;
+    /// let steps = r.explain("http://ex/ann", "http://ex/uncle", "http://ex/carl")?.unwrap();
+    /// assert_eq!(steps[0].rule.as_deref(), Some("uncle"));
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn build_with_rules(
+        snapshot: &Snapshot,
+        graphs: &Graphs,
+        profile: Profile,
+        rules: &str,
+        options: DatalogOptions,
+    ) -> Result<Self> {
+        Self::build_rules(snapshot, graphs, profile, Some(rules), options)
+    }
+
+    fn build_rules(
+        snapshot: &Snapshot,
+        graphs: &Graphs,
+        profile: Profile,
+        own: Option<&str>,
+        options: DatalogOptions,
+    ) -> Result<Self> {
         RdfView::new(snapshot)?;
         check_graphs(snapshot, graphs, None)?;
-        let program = rules::program(profile);
-        let index = Datalog::build_on(snapshot, graphs, &program.text, options)?;
+        let program = rules::program(profile, own.is_some());
+        let mut clause_rules: Vec<_> = program.clause_rules.into_iter().map(Cow::from).collect();
+        let compiled = match own {
+            None => compile_rules(&program.text)?,
+            Some(own) => {
+                let (compiled, labels) = compile_with_own(&program.text, own, RELATIONS)?;
+                for name in own_names(labels) {
+                    clause_rules.push(name?);
+                }
+                compiled
+            }
+        };
+        let index = Datalog::build_on(snapshot, graphs, compiled, options)?;
         Ok(Reasoner {
             index,
             shared: Arc::new(Shared {
                 profile,
                 graphs: graphs.clone(),
-                clause_rules: program.clause_rules,
+                own_rules: own.map(str::to_owned),
+                clause_rules,
             }),
             generalized: Arc::default(),
         })
@@ -368,6 +461,11 @@ impl Reasoner {
     /// The graphs of the snapshot that it reads.
     pub fn graphs(&self) -> &Graphs {
         &self.shared.graphs
+    }
+
+    /// The text of the rules beside those of the profile (see [`Reasoner::build_with_rules`]).
+    pub fn own_rules(&self) -> Option<&str> {
+        self.shared.own_rules.as_deref()
     }
 
     /// The rules of the profile and their coverage.
@@ -607,7 +705,7 @@ impl Reasoner {
 
     /// The entailments that appeared (`added`) and disappeared (`removed`) from this version to
     /// `other`: triples, unsatisfiable classes and inconsistencies, as the methods of these names
-    /// list them. `other` must be a reasoner with the same profile over the same graphs
+    /// list them. `other` must be a reasoner with the same profile and rules over the same graphs
     /// (`IndexMismatch` otherwise; policies and limits may differ) in the same lineage
     /// (`UnrelatedLineage`): any version, sibling or ancestor. The cost is that of
     /// [`Datalog::changes`]: it follows the changed facts between a version and one that
@@ -674,6 +772,9 @@ impl Reasoner {
     /// The comparison of the facts of two versions of this reasoner.
     fn compared<'a>(&'a self, other: &'a Reasoner) -> Result<Comparison<'a>> {
         self.index.compared(&other.index).map_err(|e| match e {
+            Error::IndexMismatch(_) if self.own_rules() != other.own_rules() => {
+                Error::IndexMismatch("the reasoners have different rules of one's own".into())
+            }
             Error::IndexMismatch(_) => Error::IndexMismatch(
                 "the reasoners have different profiles or read different graphs".into(),
             ),
@@ -684,44 +785,48 @@ impl Reasoner {
     fn convert(&self, raw: Vec<crate::datalog::Step>) -> Explanation {
         // Asserted triples are `t` facts derived from the snapshot relation `triple`: one step. So
         // the steps of `triple` are left out, except those that another rule reads itself. What a
-        // literal means does not depend on a triple.
+        // literal means does not depend on a triple, so what derives one that only holds a literal
+        // is left out too. Premises come after the steps that read them.
         let rules = &self.shared.clause_rules;
         let mut read = vec![false; raw.len()];
-        for s in &raw {
+        read[0] = true;
+        for (i, s) in raw.iter().enumerate() {
             if let StepKind::Rule {
                 clause, premises, ..
             } = &s.kind
-                && ![ASSERTED, LITERAL].contains(&rules[*clause])
+                && read[i]
+                && ![ASSERTED, LITERAL].contains(&&*rules[*clause])
             {
                 premises.iter().for_each(|p| read[*p] = true);
             }
         }
         let mut keep = Vec::with_capacity(raw.len());
         let mut index = vec![usize::MAX; raw.len()];
-        for (i, s) in raw.iter().enumerate() {
-            if matches!(s.kind, StepKind::Snapshot) && !read[i] {
-                continue;
+        for i in 0..raw.len() {
+            if read[i] {
+                index[i] = keep.len();
+                keep.push(i);
             }
-            index[i] = keep.len();
-            keep.push(i);
         }
         keep.iter()
             .map(|&i| {
                 let s = &raw[i];
                 let (rule, kind, premises) = match &s.kind {
-                    StepKind::Fact { clause } => {
-                        (Some(rules[*clause]), ExplanationKind::Axiom, Vec::new())
-                    }
+                    StepKind::Fact { clause } => (
+                        Some(rules[*clause].clone()),
+                        ExplanationKind::Axiom,
+                        Vec::new(),
+                    ),
                     StepKind::Rule { clause, .. } if rules[*clause] == ASSERTED => {
                         (None, ExplanationKind::Asserted, Vec::new())
                     }
                     StepKind::Rule { clause, .. } if rules[*clause] == LITERAL => {
-                        (Some(LITERAL), ExplanationKind::Axiom, Vec::new())
+                        (Some(LITERAL.into()), ExplanationKind::Axiom, Vec::new())
                     }
                     StepKind::Rule {
                         clause, premises, ..
                     } => (
-                        Some(rules[*clause]),
+                        Some(rules[*clause].clone()),
                         ExplanationKind::Inferred,
                         premises.iter().map(|p| index[*p]).collect(),
                     ),

@@ -73,7 +73,7 @@ fn read_pattern(a: &Args<'_>, key: &str) -> Result<Vec<Option<Term>>, ApiError> 
 }
 
 /// A program error with the position as a UTF-16 offset (a JavaScript string index).
-fn program_error(text: &str, e: Error) -> ApiError {
+pub(crate) fn program_error(text: &str, e: Error) -> ApiError {
     match e {
         Error::QuerySyntax { message, position } => {
             let offset = text
