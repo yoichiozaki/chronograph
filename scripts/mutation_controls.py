@@ -347,8 +347,8 @@ MUTATIONS = [
     Mutation(
         "triangle insertions see edges of the same batch not processed yet",
         TRIANGLES,
-        "            let common = common_neighbors(state, &names, &pending, u, v, &mut stats.scanned_edges);",
-        "            let common = common_neighbors(state, &names, &HashSet::new(), u, v, &mut stats.scanned_edges);",
+        "            let Some(common) = common_neighbors(state, &names, &pending, u, v, scanned, budget)",
+        "            let Some(common) = common_neighbors(state, &names, &HashSet::new(), u, v, scanned, budget)",
         "triangle_formed_in_one_commit_counts_once",
     ),
     Mutation(
@@ -1070,15 +1070,15 @@ MUTATIONS = [
     Mutation(
         "a back arc moves its origin's component without checking that no arc enters it",
         STRONG,
-        "        if ey.span >= 2 && self.has_outside(rx, false) == Some(false) {",
-        "        if ey.span >= 2 && self.has_outside(rx, false).is_some() {",
+        "        if ey.span >= 2 && self.has_outside(rx, false)? == Some(false) {",
+        "        if ey.span >= 2 && self.has_outside(rx, false)?.is_some() {",
         "only_sources_and_sinks_move_without_a_search",
     ),
     Mutation(
         "a back arc moves its target's component without checking that no arc leaves it",
         STRONG,
-        "        if ex.span >= 2 && self.has_outside(ry, true) == Some(false) {",
-        "        if ex.span >= 2 && self.has_outside(ry, true).is_some() {",
+        "        if ex.span >= 2 && self.has_outside(ry, true)? == Some(false) {",
+        "        if ex.span >= 2 && self.has_outside(ry, true)?.is_some() {",
         "only_sources_and_sinks_move_without_a_search",
     ),
     Mutation(

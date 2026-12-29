@@ -15,8 +15,8 @@
 //!   residual graph, so the previous source side `S` can only grow. The index first searches only
 //!   from the new residual arcs that leave `S` (the idea of reusing the previous solution's search
 //!   trees in dynamic graph cuts, Kohli and Torr): if that search misses the sink, the previous
-//!   flow is still maximum and `S` grows by the nodes it reached, at a cost proportional to the
-//!   growth instead of a search over the whole source side ([`FlowStats::reused_cut`]); growing
+//!   flow is still maximum and `S` grows by the nodes it reached. That reads the adjacency lists of
+//!   these nodes instead of those of the whole source side ([`FlowStats::reused_cut`]); growing
 //!   the set path-copies only the trie paths to the new members and shares every other block.
 //!   Otherwise Dinic continues from the previous flow (often a few augmenting paths plus one
 //!   residual search proving maximality);
@@ -28,8 +28,8 @@
 //!   remaining deficits are filled from a terminal, and Dinic restores maximality;
 //! * a flow of value 0 leaves nothing to continue from, so an update that would run Dinic on one
 //!   rebuilds, that is solves from zero, with a reason: when the previous flow was 0 and the
-//!   search from the new arcs reaches the sink, or spends its budget (an eighth of the entries a
-//!   level search over the old source side would examine, at least 4,096), or `S` may have
+//!   search from the new arcs reaches the sink, or spends its budget (an estimated eighth of the entries
+//!   a level search over the old source side would examine, at least 4,096), or `S` may have
 //!   shrunk; and when the repairs leave a flow of 0 and the sink can still be reached.
 //!
 //! The flow value and the cut are unique, so every incremental result equals a fresh build. The
@@ -116,7 +116,7 @@ struct FlowInner {
     /// Source side of the minimal minimum cut: a persistent set of handles, so that versions
     /// whose cut grew share every untouched block.
     side: PVec<Option<()>>,
-    stats: FlowStats,
+    stats: Arc<FlowStats>,
 }
 
 /// Immutable maximum-flow index of one version, from one source to one sink. Cloning is
@@ -720,7 +720,7 @@ impl MaxFlow {
                 flows,
                 value,
                 side,
-                stats,
+                stats: Arc::new(stats),
             }),
         }
     }
@@ -819,7 +819,8 @@ impl MaxFlow {
     /// Budget of the cut-reuse search when the previous flow is 0: an eighth of the entries a
     /// level search over the old source side (`side_len` nodes) is expected to examine, at least
     /// 4096. A level search reads and tests both adjacency lists of each node it reaches: about
-    /// `4m / n` entries per node.
+    /// `4m / n` entries per node. This is an estimate from the average degree: the next level
+    /// search can be smaller.
     fn zero_flow_budget(side_len: usize, state: &GraphState) -> u64 {
         let nodes = state.node_count().max(1) as u128;
         let estimate = side_len as u128 * state.edge_count as u128 / (2 * nodes);
@@ -916,8 +917,8 @@ impl MaxFlow {
         // solve from zero, and so is computing the source side anew.
         let zero = inner.value == 0;
         if solver.keeps_cut(&inner.side, &reductions) {
-            // The search of a zero flow gets a budget small against that solve (an eighth of a
-            // level search over the old source side), and the index rebuilds as soon as the search
+            // The search of a zero flow gets a budget small against that solve (an estimated
+            // eighth of a level search over the old source side), and the index rebuilds as soon as the search
             // reaches the sink or spends the budget.
             if zero {
                 let limit = Self::zero_flow_budget(inner.side.len(), state);
@@ -948,7 +949,7 @@ impl MaxFlow {
                             flows: inner.flows.clone(),
                             value: inner.value,
                             side,
-                            stats,
+                            stats: Arc::new(stats),
                         }),
                     });
                 }

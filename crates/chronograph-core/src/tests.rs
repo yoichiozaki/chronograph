@@ -4009,7 +4009,7 @@ fn components_with_several_nodes_move_as_sources_and_sinks() {
             s.relabelled_components,
             s.merged_components
         ),
-        (2, 4, 0),
+        (2, 3, 0),
         "{s:?}"
     );
     assert_eq!(moved.components(), strongly_connected_components(&target));
@@ -4063,6 +4063,31 @@ fn core_numbers_keep_a_valid_k_order_across_updates() {
         incremental > 300 && candidates > 100 && promoted > 50 && demoted > 50,
         "{totals:?}"
     );
+}
+
+#[test]
+fn a_move_inside_a_level_copies_it_only_if_its_ends_change() {
+    // Both edges leave every node at core 1. a - c takes a, the first node of the level, from its
+    // place; b - c moves nothing.
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("c", "d", 1)]).unwrap();
+    let base = g.commit("two edges");
+    let index = CoreNumbers::build(&base).unwrap();
+    for (x, shared, copied) in [("a", false, 4), ("b", true, 2)] {
+        let mut w = base.branch();
+        w.add_edge(x, "c", 1).unwrap();
+        let target = w.commit("joined");
+        let moved = index.at(&target).unwrap();
+        let s = moved.stats();
+        assert_eq!((s.mode, s.promoted), (UpdateMode::Incremental, 0), "{s:?}");
+        assert_eq!(s.copied_blocks, copied, "{x}");
+        assert_eq!(moved.shares_levels_with(&index), shared, "{x}");
+        moved.check_invariants().unwrap();
+        let fresh = CoreNumbers::build(&target).unwrap();
+        assert_eq!(moved.core_numbers(), fresh.core_numbers());
+        assert_eq!(moved.core_numbers(), index.core_numbers());
+    }
 }
 
 #[test]
@@ -4454,4 +4479,28 @@ fn attributed_content_diff_has_logarithmic_bucket_cost_per_edge() {
         let per_edge = n.ilog2() as usize + 2;
         assert!(take(&COMPARED) <= 2 * n * n * per_edge);
     }
+}
+
+#[test]
+fn a_path_across_a_history_cut_visits_every_commit_after_the_cut() {
+    use crate::graph::work::{PATH_ENTRIES, take};
+    let mut g = Graph::directed();
+    g.add_node("s").unwrap();
+    let mut base = g.commit("node");
+    for _ in 0..64 {
+        base = g.commit("before the cut");
+    }
+    let mut w = base.without_history().branch();
+    let mut target = base.clone();
+    for _ in 0..64 {
+        target = w.commit("after the cut");
+    }
+    assert_eq!((base.depth(), target.depth()), (64, 64));
+    let index = ShortestPaths::build(&base, "s").unwrap();
+    take(&PATH_ENTRIES);
+    let moved = index.at(&target).unwrap();
+    assert_eq!(take(&PATH_ENTRIES), 64);
+    let s = moved.stats();
+    assert_eq!((s.version_steps, s.changed_edges), (64, 0));
+    assert_eq!(moved.distances(), index.distances());
 }

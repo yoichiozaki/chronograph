@@ -473,7 +473,7 @@ fn only_sources_and_sinks_move_without_a_search() {
     g.add_edge("b", "d", 1).unwrap();
     let moved = index.at(&g.commit("sink")).unwrap();
     let s = moved.stats();
-    assert_eq!((s.searched_insertions, s.relabelled_components), (1, 2));
+    assert_eq!((s.searched_insertions, s.relabelled_components), (1, 1));
     assert!(moved.reaches("b", "d").unwrap());
     assert!(moved.reaches("a", "d").unwrap());
     assert!(moved.reaches("c", "d").unwrap());

@@ -460,3 +460,59 @@ fn random_histories_match_the_definitions_under_both_policies() {
     }
     assert!(totals.iter().all(|&x| x > 50), "{totals:?}");
 }
+
+#[test]
+fn triangle_updates_leave_a_list_beyond_the_budget_unread() {
+    // A clique on 21 isolated nodes: every insertion walks a list of 20 entries, and 204 of them
+    // fit in the budget of 4096.
+    let ids: Vec<String> = (0..21).map(|i| i.to_string()).collect();
+    let mut g = Graph::undirected();
+    g.add_nodes(&ids).unwrap();
+    let index = triangles(&g.commit("isolated")).unwrap();
+    for (i, u) in ids.iter().enumerate() {
+        for v in &ids[i + 1..] {
+            g.add_edge(u, v, 1).unwrap();
+        }
+    }
+    let target = g.commit("clique");
+    let moved = index.at(&target).unwrap();
+    let attempt = |moved: &Triangles, target: &Snapshot| {
+        moved.stats().scanned_edges - triangles(target).unwrap().stats().scanned_edges
+    };
+    assert_eq!(
+        (moved.mode(), moved.triangle_count()),
+        (UpdateMode::Rebuild, 1330)
+    );
+    assert_eq!(
+        (moved.stats().inserted_edges, attempt(&moved, &target)),
+        (204, 4080)
+    );
+
+    // Two hubs that share 4,100 leaves, then nothing: the first removed edge joins the hubs,
+    // whose lists are longer than the budget of the empty target.
+    let leaves: Vec<String> = (0..4_100).map(|i| format!("n{i:04}")).collect();
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_nodes(&leaves).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    g.add_edges(
+        leaves
+            .iter()
+            .flat_map(|x| [("a", x.as_str(), 1), ("b", x.as_str(), 1)]),
+    )
+    .unwrap();
+    let index = Triangles::build_with(&g.commit("hubs"), UpdatePolicy::Dynamic).unwrap();
+    assert_eq!(index.triangle_count(), 4_100);
+    g.remove_nodes(["a", "b"]).unwrap();
+    g.remove_nodes(&leaves).unwrap();
+    let target = g.commit("empty");
+    let moved = index.at(&target).unwrap();
+    assert_eq!(
+        (moved.mode(), moved.triangle_count()),
+        (UpdateMode::Rebuild, 0)
+    );
+    assert_eq!(
+        (moved.stats().removed_edges, attempt(&moved, &target)),
+        (0, 0)
+    );
+}

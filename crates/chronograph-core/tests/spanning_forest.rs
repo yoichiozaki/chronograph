@@ -600,3 +600,22 @@ fn indexes_are_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<SpanningForest>();
 }
+
+#[test]
+fn hanging_up_a_tree_is_not_counted_as_a_step() {
+    // A star from isolated nodes. The first join reads two root links, every later one the link
+    // of the center twice and that of the new leaf. Each sets one link without reversing any.
+    for (n, steps) in [(2, 2), (1_026, 3_074)] {
+        let ids: Vec<String> = (0..n).map(|i| format!("{i:04}")).collect();
+        let mut g = Graph::undirected();
+        g.add_nodes(&ids).unwrap();
+        let index = spanning_forest(&g.commit("isolated")).unwrap();
+        g.add_edges(ids[1..].iter().map(|y| (ids[0].as_str(), y.as_str(), 1)))
+            .unwrap();
+        let star = g.commit("star");
+        let moved = index.at(&star).unwrap();
+        let s = moved.stats();
+        assert_eq!((s.mode, s.tree_steps), (UpdateMode::Incremental, steps));
+        assert_eq!(moved.edges(), minimum_spanning_forest(&star).unwrap());
+    }
+}

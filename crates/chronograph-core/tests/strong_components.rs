@@ -222,10 +222,10 @@ fn searches_count_only_the_entries_they_examine() {
     let s = moved.stats();
     assert_eq!((s.mode, s.verified_removals), (UpdateMode::Incremental, 1));
     assert_eq!(s.scanned_edges, 3, "{s:?}");
-    // Closing a 3,000-node chain: neither end is a source or a sink (one entry each shows it),
-    // and the arc spans the whole topological order, so its ordered search may examine at most
-    // max(1024, (n + m) / 64) = 1,024 entries; it walks the chain until they are spent, and
-    // the list it could not reserve is not counted.
+    // Closing a 3,000-node chain: the arc spans the whole topological order, so it may examine at
+    // most max(1024, (n + m) / 64) = 1,024 entries. One entry each shows that neither end is a
+    // source or a sink; the search walks the chain until the others are spent, and the list it
+    // could not reserve is not counted.
     let names: Vec<String> = (0..3_000).map(|i| format!("c{i:04}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut g = chain(&refs, 0);
@@ -237,7 +237,7 @@ fn searches_count_only_the_entries_they_examine() {
     assert_eq!(moved.mode(), UpdateMode::Rebuild);
     assert_eq!(
         moved.stats().scanned_edges,
-        2 + 1_024 + fresh.stats().scanned_edges,
+        1_024 + fresh.stats().scanned_edges,
         "{:?}",
         moved.stats()
     );
@@ -423,7 +423,7 @@ fn arcs_out_of_sources_and_into_sinks_need_no_search() {
             s.relabelled_components,
             s.scanned_edges
         ),
-        (2, 4, 1),
+        (2, 3, 1),
         "{s:?}"
     );
     assert_eq!(moved.components(), strongly_connected_components(&target));
@@ -643,4 +643,76 @@ fn random_histories_match_mutual_reachability_under_both_policies() {
     }
     // The incremental machinery was exercised, not bypassed by rebuilds.
     assert!(totals.iter().all(|&t| t > 20), "{totals:?}");
+}
+
+#[test]
+fn the_checks_of_a_wide_arcs_ends_use_its_own_budget() {
+    // The build orders the clique a, then b, c and the clique z: a0 -> b spans one of four label
+    // intervals. Once c -> a is gone nothing enters a, but finding that out reads 33 * 32 entries,
+    // more than the 1,024 of a wide arc.
+    let a: Vec<String> = (0..33).map(|i| format!("a{i}")).collect();
+    let z: Vec<String> = (0..56).map(|i| format!("z{i}")).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(&a).unwrap();
+    g.add_nodes(["b", "c"]).unwrap();
+    g.add_nodes(&z).unwrap();
+    for group in [&a, &z] {
+        for u in group {
+            for v in group.iter().filter(|v| *v != u) {
+                g.add_edge(u, v, 1).unwrap();
+            }
+        }
+    }
+    g.add_edges(a.iter().map(|v| ("c", v.as_str(), 1))).unwrap();
+    let index = StrongComponents::build_with(&g.commit(""), UpdatePolicy::Dynamic).unwrap();
+    g.remove_edges(a.iter().map(|v| ("c", v.as_str()))).unwrap();
+    g.add_edge("a0", "b", 1).unwrap();
+    let target = g.commit("wide arc");
+    let moved = index.at(&target).unwrap();
+    let s = moved.stats();
+    assert_eq!(
+        (s.mode, s.searched_insertions),
+        (UpdateMode::Rebuild, 1),
+        "{s:?}"
+    );
+    assert!(
+        s.reason.as_deref().unwrap().contains("a sixty-fourth"),
+        "{s:?}"
+    );
+    let fresh = strong_components(&target).unwrap();
+    assert_eq!(s.scanned_edges - fresh.stats().scanned_edges, 1_024);
+    assert_eq!(moved.components(), fresh.components());
+}
+
+#[test]
+fn a_component_that_keeps_its_label_is_not_relabelled() {
+    // c is a sink: it moves into the upper half of the interval of b, which has a predecessor.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("b", "c", 1).unwrap();
+    let moved = index.at(&g.commit("sink")).unwrap();
+    assert_eq!(
+        moved.stats().relabelled_components,
+        1,
+        "{:?}",
+        moved.stats()
+    );
+    assert_eq!(ids(&moved), [["a"], ["b"], ["c"]]);
+    // x is a source, and the build orders y < x < w: x takes the lower half of the interval of y,
+    // and y the upper half.
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "w", "y"]).unwrap();
+    g.add_edge("x", "w", 1).unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let moved = index.at(&g.commit("source")).unwrap();
+    assert_eq!(
+        moved.stats().relabelled_components,
+        2,
+        "{:?}",
+        moved.stats()
+    );
+    assert!(moved.reaches("x", "y").unwrap());
 }
