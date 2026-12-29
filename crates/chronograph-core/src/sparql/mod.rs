@@ -16,7 +16,11 @@
 //! `GROUP_CONCAT`; `ORDER BY`, `DISTINCT`, `REDUCED`, `LIMIT` and `OFFSET`; `FROM`,
 //! `FROM NAMED` and `GRAPH`; the built-in functions of section 17.4 (`REGEX` and `REPLACE` on
 //! the XPath regular expressions of [`crate::regex`]) and the XSD casts. Not supported:
-//! `SERVICE` (federation), `LOAD` and entailment regimes.
+//! entailment regimes.
+//!
+//! This library opens no connection. `SERVICE` (federation) and `LOAD` are answered by functions of the
+//! caller, [`Service`] and [`Loader`] in the options; without them they are errors. [`read_results`] reads
+//! what an endpoint sends. Standing queries, [`query_history`] and SHACL have no `SERVICE`.
 //!
 //! From SPARQL 1.2 (the working draft of 22 December 2026) come triple terms `<<( s p o )>>`,
 //! reified triples `<< s p o ~ r >>` and annotations `s p o {| p o |}` in patterns and templates,
@@ -81,8 +85,10 @@ mod paths;
 mod pipeline;
 pub(crate) mod places;
 pub(crate) mod prebound;
+mod read;
 mod regex;
 mod results;
+mod service;
 mod standing;
 pub(crate) mod store;
 mod update;
@@ -101,7 +107,9 @@ use eval::{Dataset, Eval, Random, Row, Settings};
 use store::{GraphSel, Store, Tid};
 
 pub(crate) use change::append;
+pub use read::{ResultsFormat, read_results};
 pub use results::{Assertion, QueryResult, Solutions};
+pub use service::{Document, Loader, Service};
 pub use standing::{QueryChanges, StandingQuery, StandingStats, query_history, standing_query};
 pub use update::UpdateStats;
 
@@ -133,6 +141,10 @@ pub struct QueryOptions {
     /// `LimitExceeded` beyond it. A step whose solutions are not all needed (because of `LIMIT`, `ASK`
     /// or `EXISTS`) stops before.
     pub max_solutions: Option<u64>,
+    /// Who answers the `SERVICE` patterns, for example by a request over the network, which Chronograph does
+    /// not make itself. Without it, `SERVICE` is an error, and one solution that binds nothing if it is
+    /// `SILENT`. Standing queries and [`query_history`] do not use it.
+    pub service: Option<Service>,
 }
 
 /// Options of [`update`].
@@ -150,6 +162,12 @@ pub struct UpdateOptions {
     pub seed: u64,
     /// The most solutions any step may produce (see [`QueryOptions::max_solutions`]).
     pub max_solutions: Option<u64>,
+    /// Who fetches the documents of `LOAD`. Without it, `LOAD` is an error, and does nothing if it is
+    /// `SILENT`.
+    pub load: Option<Loader>,
+    /// Who answers the `SERVICE` patterns of `WHERE` (see [`QueryOptions::service`]). An operation asks when its
+    /// turn comes, with values of the workspace as the operations before it left it.
+    pub service: Option<Service>,
 }
 
 fn settings(
@@ -179,6 +197,8 @@ fn settings(
         max_solutions: max,
         update: false,
         exact_order: false,
+        service: None,
+        load: None,
     })
 }
 
@@ -228,7 +248,10 @@ type Bindings = Vec<(ast::Var, Term)>;
 
 fn inputs(q: &ast::Query, options: &QueryOptions) -> Result<(Bindings, Settings)> {
     let base = q.base.clone().or_else(|| options.base.clone());
-    let settings = settings(&base, &options.now, options.seed, options.max_solutions)?;
+    let settings = Settings {
+        service: options.service.clone(),
+        ..settings(&base, &options.now, options.seed, options.max_solutions)?
+    };
     Ok((bindings(&options.bindings)?, settings))
 }
 
@@ -331,12 +354,16 @@ impl Update {
                 });
             }
         }
-        let settings = settings(
-            &options.base,
-            &options.now,
-            options.seed,
-            options.max_solutions,
-        )?;
+        let settings = Settings {
+            load: options.load.clone(),
+            service: options.service.clone(),
+            ..settings(
+                &options.base,
+                &options.now,
+                options.seed,
+                options.max_solutions,
+            )?
+        };
         update::run(graph, &self.ops, &settings, bindings)
     }
 }
@@ -347,7 +374,7 @@ fn run_query(
     bindings: &[(ast::Var, Term)],
     settings: Settings,
 ) -> Result<QueryResult> {
-    let (plan, dataset) = translate(store, q, bindings)?;
+    let (plan, dataset) = translate(store, q, bindings, settings.service.is_some())?;
     evaluate(store, &plan, dataset, settings)
 }
 
@@ -355,9 +382,11 @@ fn translate(
     store: &mut Store,
     q: &ast::Query,
     bindings: &[(ast::Var, Term)],
+    services: bool,
 ) -> Result<(algebra::Plan, Dataset)> {
     let plan = {
         let mut t = algebra::Translator::new(store);
+        t.services = services;
         t.set_initial(bindings);
         algebra::compile_with(&mut t, q).map_err(unbox)?
     };
@@ -515,8 +544,8 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Ass
 /// Runs a SPARQL Update request on a workspace that holds RDF (a directed multigraph),
 /// all or nothing: on error the workspace and its pending changes are unchanged. Supported:
 /// `INSERT DATA`, `DELETE DATA`, `DELETE WHERE`, `DELETE` / `INSERT ... WHERE` (with `WITH`
-/// and `USING`), `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY`; `LOAD` is refused (it
-/// would fetch a document), except with `SILENT`. Empty graphs are not represented, so
+/// and `USING`), `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY`, and `LOAD` with a
+/// [`Loader`] in the options (without one it is an error, or does nothing if it is `SILENT`). Empty graphs are not represented, so
 /// `CREATE` changes nothing and `CLEAR` / `DROP` of a graph without triples is an error
 /// unless `SILENT`. Errors as for [`query`].
 ///

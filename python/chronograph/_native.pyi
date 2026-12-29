@@ -146,6 +146,7 @@ __all__ = [
     "_sparql_boolean",
     "_sparql_query",
     "_sparql_query_history",
+    "_sparql_read_results",
     "_sparql_solutions",
     "_sparql_update",
     "_square_clustering",
@@ -2123,8 +2124,10 @@ def _sparql_query(
     now: str | None = None,
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
+    service: Callable[[str, str], object] | None = None,
 ) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
 def _sparql_boolean(value: bool, format: str) -> str: ...
+def _sparql_read_results(data: str | Buffer, format: str) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
 def _sparql_solutions(variables: Sequence[str], rows: Sequence[Sequence[str | None]], format: str) -> str: ...
 def _sparql_update(
     graph: Graph,
@@ -2134,6 +2137,8 @@ def _sparql_update(
     now: str | None = None,
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
+    load: Callable[[str], object] | None = None,
+    service: Callable[[str, str], object] | None = None,
 ) -> tuple[int, int, int]: ...
 
 # Algorithm library (re-exported by chronograph.algorithms).

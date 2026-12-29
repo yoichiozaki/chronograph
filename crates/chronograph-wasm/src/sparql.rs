@@ -1,14 +1,15 @@
-//! The SPARQL operations of the protocol (see `docs/wasm.md`): `sparql_query` and
-//! `sparql_update`.
+//! The SPARQL operations of the protocol (see `docs/wasm.md`): `sparql_query`,
+//! `sparql_read_results` and `sparql_update`.
 
 use chronograph_core::rdf::Term;
-use chronograph_core::sparql::{self, QueryOptions, QueryResult, UpdateOptions};
+use chronograph_core::sparql::{self, QueryOptions, QueryResult, ResultsFormat, UpdateOptions};
 use chronograph_core::{Error, Snapshot};
 
 use crate::args::Args;
 use crate::convert::{ApiError, uint};
 use crate::json::{self, Json};
 use crate::library::Output;
+use crate::rdf::rdf_error;
 
 /// Converts an engine error, given the request text (for the position of a syntax error).
 pub(crate) type ErrorOf<'e> = &'e dyn Fn(&str, Error) -> ApiError;
@@ -49,6 +50,7 @@ pub(crate) fn query_options(a: &Args) -> Result<QueryOptions, ApiError> {
         now: owned(a.opt_str("now")?),
         seed: seed(a)?,
         max_solutions: max_solutions(a)?,
+        service: None,
     })
 }
 
@@ -104,6 +106,16 @@ pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output
     Ok(Output::Value(json::obj([("text", Json::Str(document))])))
 }
 
+/// Runs `sparql_read_results`: a `SELECT` or `ASK` result that another program has written, as
+/// `sparql_query` gives one.
+pub(crate) fn read_results(a: &Args) -> Result<Json, ApiError> {
+    let format = ResultsFormat::from_name(a.str("format")?)
+        .map_err(|e| ApiError::request(format!("{}: {e}", a.field("format"))))?;
+    let data = a.str("data")?;
+    let result = sparql::read_results(data, format).map_err(|e| rdf_error(data, e))?;
+    Ok(Json::Written(result.to_json()?))
+}
+
 fn node_ids(t: &sparql::Assertion) -> Json {
     Json::Arr(vec![
         Json::Str(t.subject().to_node_id()),
@@ -129,6 +141,8 @@ pub(crate) fn update(parent: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<
         now: owned(a.opt_str("now")?),
         seed: seed(a)?,
         max_solutions: max_solutions(a)?,
+        load: None,
+        service: None,
     };
     let (message, timestamp) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
     let mut g = parent.branch();
@@ -346,6 +360,31 @@ mod tests {
             ok(&mut s, &format!(r#"{{"op":"info","snapshot":{h}}}"#)).at("digest")
         );
         assert_eq!(s.live_handles(), (3, 0));
+    }
+
+    #[test]
+    fn results_of_other_endpoints_are_read() {
+        let mut s = Session::new();
+        let r = ok(
+            &mut s,
+            r#"{"op":"sparql_read_results","format":"tsv","data":"?a\t?b\n<http://ex/a>\t\n"}"#,
+        );
+        let rows = r.at("results").at("bindings");
+        let Json::Arr(rows) = rows else {
+            panic!("{r:?}")
+        };
+        assert_eq!(text(rows[0].at("a").at("value")), "http://ex/a");
+        let e = err(
+            &mut s,
+            r#"{"op":"sparql_read_results","format":"tsv","data":"?a\n\"\ud83d\ude00\"x"}"#,
+        );
+        assert_eq!(text(e.at("name")), "RdfSyntaxError");
+        assert_eq!((int(e.at("line")), int(e.at("column"))), (2, 5));
+        let e = err(
+            &mut s,
+            r#"{"op":"sparql_read_results","format":"csv","data":"a"}"#,
+        );
+        assert!(text(e.at("message")).contains("no types"), "{e:?}");
     }
 
     #[test]

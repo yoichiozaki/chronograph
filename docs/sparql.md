@@ -67,7 +67,7 @@ assert list(since) == [{"who": EX + "carol", "year": rdf.literal(2019)}]
 
 ## Queries
 
-`sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)`
+`sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None, service=None)`
 runs a query on a snapshot that holds RDF (a directed multigraph, as `rdf.parse` and
 `rdf.load_into` make) and returns:
 
@@ -141,6 +141,117 @@ Every method writes what the Rust library writes, also for `sparql.Solutions` th
 itself (`InvalidValueError` for a name that no variable can have, a row of another length or a string that is
 no node ID). CSV writes values as they are, as the Recommendation asks. A spreadsheet runs a cell that starts
 with `=`, `+`, `-` or `@` as a formula: do not open results from data you do not trust in one.
+
+#### Reading results
+
+`sparql.read_results(data, format)` reads what another program has written, for example the answer of an
+endpoint, and gives what `sparql.query` gives: `Solutions`, or a `bool` for the answer of an `ASK`.
+
+```python
+assert sparql.read_results(said.to_tsv(), "tsv") == said
+answer = b'{"head": {}, "boolean": true}'
+assert sparql.read_results(answer, "application/sparql-results+json") is True
+```
+
+- The format is `"json"`, `"xml"` or `"tsv"`, or its media type. CSV cannot be read (`InvalidValueError`):
+  its values have no types, so nothing tells an IRI from a string. TSV has no form for the answer of an `ASK`.
+- The data is text, or bytes in UTF-8 (XML also in UTF-16 with a byte order mark).
+- Terms are checked as in an [RDF document](rdf.md): IRIs are absolute, language tags are well-formed and become
+  lower case, triple terms nest up to 64 levels. In JSON, members that the format does not define are ignored.
+- Blank nodes keep their labels. A label that no RDF syntax can write, such as `nodeID://b1`, becomes one
+  that the document does not use.
+- Malformed data is an `RdfSyntaxError` with `line`, `column` and `offset`. A table that is mostly unbound
+  variables, which the formats leave out, and much larger than its document is a `LimitExceededError`.
+
+### Other endpoints: `SERVICE`
+
+Chronograph opens no connection. A query with `SERVICE` needs a function that asks for it:
+`sparql.query(..., service=function)`. The function gets the IRI of the service and the text of a `SELECT`
+query, and returns `Solutions`. Where they come from is its own business: an endpoint, a cache, or another
+snapshot, as here.
+
+```python
+offices = rdf.parse("@prefix : <http://ex/> . :ann :office 'B 12' . :bob :office 'C 3' .", "turtle")
+asked = []
+
+def ask(service, query):
+    asked.append((service, query))
+    return sparql.query(offices, query)
+
+text = """PREFIX : <http://ex/>
+SELECT ?who ?room { ?who :age ?age SERVICE <http://far/sparql> { ?who :office ?room } }"""
+found = sparql.query(people, text, service=ask)
+assert found.rows == (("http://ex/ann", '"B 12"'),)
+assert asked == [("http://far/sparql", """PREFIX : <http://ex/>
+SELECT ?who ?room WHERE { ?who :office ?room }
+VALUES (?who) {
+  (<http://ex/ann>)
+}""")]
+```
+
+With an endpoint, the function makes the request and `sparql.read_results` reads the answer. This one uses the
+standard library (it is shown here and not run by the tests). The IRI comes from the query, so check it before
+a request goes out ([security](https://github.com/yoichiozaki/chronograph/blob/main/SECURITY.md)):
+
+```text
+import urllib.parse
+import urllib.request
+
+ENDPOINTS = {"https://query.wikidata.org/sparql"}
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None  # an HTTPError: the other address is not in the list
+
+opener = urllib.request.build_opener(NoRedirects)
+
+def ask(service, query):
+    if service not in ENDPOINTS:
+        raise PermissionError(f"not a known endpoint: {service}")
+    request = urllib.request.Request(
+        service,
+        data=urllib.parse.urlencode({"query": query}).encode(),
+        headers={"Accept": "application/sparql-results+json", "User-Agent": "my-program/1.0"},
+    )
+    with opener.open(request, timeout=30) as answer:
+        return sparql.read_results(answer.read(), "json")
+
+sparql.query(snapshot, text, service=ask)
+```
+
+**What is asked.** The service is asked with the values that are bound already, not for everything it has and
+not once per solution. The solutions of what stands before the `SERVICE` in its group are gathered in blocks of
+100. Each block makes one request for each service (`SERVICE ?s` can name several) and each set of variables with
+a value, and lists every combination of values once. If there are no solutions, nobody is asked. The requests and
+their order follow from the query and the data alone. So write the patterns that are answered here, and that bind
+what the service needs, before the `SERVICE`. A `LIMIT` ends the query early, but a block is always gathered first.
+
+**Values that follow the pattern.** The values stand in a `VALUES` behind the pattern, which joins them with its
+solutions. A `FILTER` or `BIND` inside the `SERVICE` does not see them, as the standard has it for a group: in
+`?a :age ?x SERVICE <...> { ?b :age ?y FILTER(?y > ?x) }`, `?x` is unbound in the filter. Put such a filter
+behind the `SERVICE`.
+
+**Where the values do not go along:**
+
+- on the right side of `MINUS`, and in a nested group that has other elements beside the `SERVICE`: these are
+  evaluated for themselves, so the service is asked for all solutions of its pattern. (`OPTIONAL { SERVICE ... }`,
+  with or without a `FILTER`, and `{ SERVICE ... }` do get the values.)
+- in `EXISTS` and `NOT EXISTS`, which are evaluated for one solution at a time: there is one request for each.
+
+**Blank nodes** mean nothing elsewhere. One that is bound here is not sent, so the service may answer more than
+needed, and the join sorts that out: no blank node of an answer is one of the snapshot. Those of an answer get new
+labels, and two answers share none.
+
+**Errors.** An exception of the function ends the query and comes out as it is, the same object. With
+`SERVICE SILENT` it counts as one solution without bindings, as the standard says. `SILENT` does not hide a
+`KeyboardInterrupt`, a [cancelled computation](python-api.md#stopping-long-calls) or a function that
+returns something other than `Solutions` (`TypeError`). `max_solutions` holds for an answer too. A service that is
+no IRI, or a variable without a value, is an `InvalidValueError`. Without a function, `SERVICE` is an
+`InvalidValueError` from the start, and `SERVICE SILENT` one solution without bindings.
+
+The function runs in the thread of the query and may run other queries. [Updates](#updates) take the same
+parameter. [Standing queries](#standing-queries) and `query_history` do not, because they would have to ask again
+for every version, and the queries in [SHACL](shacl.md) shapes cannot contain `SERVICE` at all.
 
 ### Datasets
 
@@ -505,8 +616,8 @@ assert [(span.since_time, span.until_time) for span in held.spans] == [(2024, 20
 
 ## Updates
 
-`sparql.update(graph, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` applies an
-update request to a workspace (a directed multigraph) and returns an `UpdateResult` with the
+`sparql.update(graph, text, params=None, *, base=None, now=None, seed=0, max_solutions=None, load=None,
+service=None)` applies an update request to a workspace (a directed multigraph) and returns an `UpdateResult` with the
 number of `operations` and the quads (triples in a graph) `deleted` and `inserted`: those that
 each operation removed from the dataset and added to it, summed over the operations. A quad that
 one operation deletes and inserts again counts as neither. The request is all or nothing: if any
@@ -554,9 +665,8 @@ Supported: `INSERT DATA`, `DELETE DATA`, `DELETE WHERE`, `DELETE` / `INSERT ... 
 `WITH`, `USING` and `USING NAMED`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY`, each with
 `SILENT` where the grammar allows it. Because the mapping has no empty graphs, `CREATE` of a new
 graph changes nothing (and fails for a graph that exists, unless `SILENT`), and `CLEAR`, `DROP`,
-`ADD`, `MOVE` and `COPY` fail for a named graph without triples unless `SILENT`. `LOAD` fails,
-because Chronograph does not fetch documents (`LOAD SILENT` does nothing); fetch them yourself and
-use [`rdf.append_into`](rdf.md#the-mapping).
+`ADD`, `MOVE` and `COPY` fail for a named graph without triples unless `SILENT`. `LOAD` needs
+a [function that fetches the document](#loading-documents-load).
 
 The workspace stays under the [RDF mapping](rdf.md#the-mapping): every blank node gets the
 label loading the resulting dataset would give it, so equal content has equal snapshots, and
@@ -606,6 +716,56 @@ triples. The size of the workspace does not matter, except for two indexes:
   The workspace, its versions and their branches keep the index, and later updates read only what has
   changed.
 
+### Loading documents: `LOAD`
+
+`LOAD <iri>` needs a function too: `sparql.update(..., load=function)`. It gets the IRI and returns the document
+and its format, `(data, format)` as for `rdf.parse`, or a snapshot that holds RDF.
+
+```python
+documents = {EX + "team/list": "<> :lists <ann>, [ :name 'a guest' ] .", EX + "old": "<bob> :age 30 ."}
+
+def fetch(iri):
+    return f"@prefix : <{EX}> . " + documents[iri], "turtle"
+
+team = cg.Graph(directed=True, multigraph=True)
+request = f"LOAD <{EX}team/list> INTO GRAPH <{EX}team> ; LOAD <{EX}old>"
+assert sparql.update(team, request, load=fetch) == sparql.UpdateResult(operations=2, deleted=0, inserted=4)
+loaded = team.commit("two documents")
+listed = sparql.query(loaded, f"ASK {{ GRAPH <{EX}team> {{ <{EX}team/list> <{EX}lists> <{EX}team/ann> }} }}")
+assert listed is True
+
+# The third document is missing, so nothing of the request is there.
+try:
+    sparql.update(team, f"CLEAR ALL ; {request} ; LOAD <{EX}missing>", load=fetch)
+except KeyError:
+    pass
+assert not team.uncommitted
+```
+
+- Relative IRIs in the document are resolved against the IRI of `LOAD`, and its blank nodes are new ones, also if
+  the same document is loaded twice, as with [`rdf.append_into`](rdf.md#the-mapping).
+- `INTO GRAPH` is where the triples of the document's default graph go. Those in its named graphs stay in them.
+- An exception of the function ends the request and comes out as it is, and malformed data is an `RdfSyntaxError`;
+  the workspace is unchanged. With `LOAD SILENT`, both count as an empty document. What `SILENT` does not hide is
+  the same as for [`SERVICE`](#other-endpoints-service).
+- Without a function, `LOAD` is an `InvalidValueError`, and `LOAD SILENT` does nothing.
+
+### Data from another endpoint
+
+`sparql.update(..., service=function)` answers `SERVICE` in the `WHERE` of an update, in the same way as in a
+[query](#other-endpoints-service). This is how data comes from another endpoint:
+
+```python
+staff = people.branch()
+pull = """PREFIX : <http://ex/>
+INSERT { ?who :office ?room } WHERE { ?who :age ?age SERVICE <http://far/sparql> { ?who :office ?room } }"""
+assert sparql.update(staff, pull, service=ask).inserted == 1
+```
+
+An operation asks when its turn comes, with values of the workspace as the operations before it left it. If a
+service fails, nothing of the request is applied. Neither function may use the workspace itself, which the request
+holds: that is a `RuntimeError`.
+
 ## What is supported
 
 | Feature | Status |
@@ -620,9 +780,10 @@ triples. The size of the workspace does not matter, except for two indexes:
 | Functions: term tests and accessors, `sameTerm`, `IN`, comparisons, arithmetic, string functions, `ENCODE_FOR_URI`, `langMatches`, numeric, date and hash functions, `IRI`, `BNODE`, `STRDT`, `STRLANG`, `UUID`, `STRUUID`, `RAND`, `NOW`, `IF`, `COALESCE`, `BOUND`, XSD casts | supported |
 | `REGEX`, `REPLACE` | supported: XPath's `fn:matches` and `fn:replace` (see [regular expressions](#regular-expressions)) |
 | SPARQL 1.2: triple terms, reified triples and annotations in patterns, templates and expressions; `TRIPLE`, `SUBJECT`, `PREDICATE`, `OBJECT`, `isTRIPLE`, `LANGDIR`, `STRLANGDIR`, `hasLANG`, `hasLANGDIR` | supported, after the [working draft of 22 December 2026](#sparql-12-and-sparql-11) |
-| Results: typed rows, the JSON, XML, CSV and TSV results formats, triples and snapshots | supported |
-| Update: every operation but `LOAD` | supported (see above) |
-| `SERVICE` (federation), `LOAD`, entailment regimes, the protocol | not supported |
+| Results: typed rows, the JSON, XML, CSV and TSV results formats (CSV is only written), triples and snapshots | supported |
+| Update: every operation | supported (see above); `LOAD` with a [function of the caller](#loading-documents-load) that fetches the document |
+| `SERVICE` (federation) | supported in queries and updates with a [function of the caller](#other-endpoints-service) that asks the service; not in standing queries, `query_history` and SHACL, nor in WebAssembly |
+| Entailment regimes, the protocol | not supported |
 
 ## Rust
 
@@ -653,8 +814,23 @@ let mut g = snapshot.branch();
 let stats = sparql::update(&mut g, "DELETE WHERE { ?s <http://ex/obsolete> ?o }", &UpdateOptions::default())?;
 ```
 
+`QueryOptions::service` and `UpdateOptions::service` take a `sparql::Service`, `UpdateOptions::load` a
+`sparql::Loader`. Both are made of a closure:
+
+```rust
+use chronograph_core::rdf::Format;
+use chronograph_core::sparql::{Document, Loader, Service};
+
+let options = UpdateOptions {
+    service: Some(Service::new(|iri, query| ask(iri.as_str(), query))), // Result<Solutions>
+    load: Some(Loader::new(|iri| Ok(Document::Text(fetch(iri.as_str())?, Format::Turtle)))),
+    ..UpdateOptions::default()
+};
+```
+
 `QueryResult` is `Solutions`, `Boolean` or `Graph` (triples), with `to_json`, `to_xml`, `to_csv`,
-`to_tsv`, `to_dataset` and `to_snapshot`; `Solutions::new` makes solutions of rows of terms. See the
+`to_tsv`, `to_dataset` and `to_snapshot`; `Solutions::new` makes solutions of rows of terms, and
+`sparql::read_results` reads a document with a `ResultsFormat`. See the
 [Rust API](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/sparql/index.html).
 `QueryResult::triples()` returns a slice of `sparql::Assertion` for a graph. An assertion can
 have an object nested 64 levels deep. `Term::try_from(assertion)` adds a level and returns

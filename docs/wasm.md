@@ -248,6 +248,7 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}) | `{data}`: the document |
 | `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
 | `sparql_query` | `snapshot`, `query` ([SPARQL](sparql.md) 1.1 with the triple terms of 1.2), `params` ({variable: node ID}), `base`, `now`, `seed` (0), `max_solutions`, `format` ("json", "csv", "tsv" or "xml"); `graph` ("triples" or "snapshot") and `message` ("") for `CONSTRUCT` and `DESCRIBE` | `SELECT` and `ASK`: the SPARQL 1.1 Query Results JSON Format (`{head, results}`, `{head, boolean}`), or `{text}` with the document in another [results format](sparql.md#results-formats) (`InvalidValueError` for CSV or TSV of an `ASK`, and for any of them of a graph); `CONSTRUCT` and `DESCRIBE`: `{triples: [[s, p, o]]}` (node IDs), or with `graph: "snapshot"` the root snapshot of a new lineage holding them |
+| `sparql_read_results` | `data` (a document as text), `format` ("json", "xml" or "tsv") | the `SELECT` or `ASK` result that [another program](sparql.md#reading-results) has written, as `sparql_query` gives one; `RdfSyntaxError` for malformed data |
 | `sparql_update` | `parent`, `update` (a [SPARQL 1.1 Update](sparql.md#updates) request), `params` ({variable: node ID}, for every operation), `base`, `now`, `seed` (0), `max_solutions`, `message` (""), `timestamp` | child snapshot of `parent` with the request applied: the summary plus `operations`, `deleted` and `inserted` (quads); nothing is registered when it fails |
 | `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `policy` for `strong_components`, `triangles`, `core_numbers` and `spanning_forest`, with `source` and `sink` for `max_flow` and with `root` for `dominators` ([below](#indexes-of-the-structure)); `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)); `shapes` (a snapshot) or `shapes_data`, `shapes_format` ("turtle") and `shapes_base`, `shapes_graph`, `policy`, `graph` for `shacl`, which takes `reasoner` (an index) instead of `snapshot` and `graph` to validate its entailments ([SHACL](shacl.md#webassembly)); `profile` ("owl-rl" or "rdfs"), `graph`, `policy`, `max_facts`, `max_work` for `reasoner` ([ontologies](ontology.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
 | `index_at` | `index`, `snapshot` (or `reasoner`, the moved index, for a `shacl` index that validates its entailments) | the index moved to a descendant version (`mode` = `incremental` or `rebuild`, with work counters) |
@@ -291,6 +292,12 @@ and `expand_context` (an initial context). The module makes no requests. `rdf_se
 writes expanded JSON-LD and accepts `use_native_types` and `use_rdf_type` (both false by
 default). Readers and writer accept `rdf_direction` (`"i18n-datatype"` or `"compound-literal"`).
 Pass the document itself as a string to keep its number tokens and syntax error positions.
+
+SPARQL's `SERVICE` and `LOAD` are errors here (with `SILENT`, one solution without bindings and nothing). In
+Rust and Python the caller hands over [functions that answer them](sparql.md#other-endpoints-service), but a call
+of this module cannot wait in the middle for an answer that JavaScript gets with `fetch`, which comes later. Make
+the request before the call: `sparql_read_results` reads what an endpoint sends, and `rdf_append` adds a document
+to a snapshot.
 
 Version IDs are strings (`"3:7"`), valid within the module instance.
 

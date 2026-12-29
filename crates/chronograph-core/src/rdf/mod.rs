@@ -93,7 +93,7 @@ mod term;
 mod turtle;
 mod view;
 mod writer;
-mod xml;
+pub(crate) mod xml;
 pub mod xsd;
 
 use std::sync::{Arc, Mutex};

@@ -396,6 +396,30 @@ fn standing_sparql_fallbacks_and_errors_are_atomic() {
             sparql::query(&v, text, &options).unwrap_err()
         );
     }
+    // They would have to ask again for every version, so nobody is asked, also if somebody could be.
+    let answered = QueryOptions {
+        service: Some(sparql::Service::new(|_, _| panic!("a service was asked"))),
+        ..QueryOptions::default()
+    };
+    for text in [
+        "SELECT ?o { ?s ?p ?o SERVICE <urn:remote> { ?o ?q ?x } }",
+        "ASK { ?s ?p ?o FILTER EXISTS { SERVICE ?o {} } }",
+    ] {
+        let refused = sparql::query(&v, text, &options).unwrap_err();
+        assert!(refused.to_string().contains("SERVICE"), "{refused}");
+        for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+            let built = StandingQuery::build_with(&v, text, &answered, policy);
+            assert_eq!(built.unwrap_err(), refused);
+        }
+        let history = sparql::query_history(&two, text, &answered, None);
+        assert_eq!(history.unwrap_err(), refused);
+    }
+    let silent = "SELECT ?s ?x { ?s ?p ?o SERVICE SILENT <urn:remote> { ?o ?q ?x } }";
+    let standing = StandingQuery::build(&v, silent, &answered).unwrap();
+    assert_eq!(
+        standing.result(),
+        sparql::query(&v, silent, &options).unwrap()
+    );
     assert!(StandingQuery::build(&v, "CONSTRUCT {} WHERE {}", &options).is_err());
     assert!(StandingQuery::build(&Graph::directed().commit("simple"), "ASK {}", &options).is_err());
 }

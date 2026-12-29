@@ -483,8 +483,9 @@ Neither makes this hard.
 | rdflib | 194 | 177 | 42 | 26 |
 <!-- ALTERNATIVES rdf:END -->
 
-**Take the other tool** if that is all you do, if the data do not fit into memory, or if you need `SERVICE`, GeoSPARQL or
-full-text search. From the second version on, the next sections begin.
+**Take the other tool** if that is all you do, if the data do not fit into memory, or if you need GeoSPARQL or
+full-text search. (For `SERVICE`, Chronograph calls [a function of yours](sparql.md#other-endpoints-service), which
+makes the request.) From the second version on, the next sections begin.
 [`rdf.from_rdflib` and `rdf.to_rdflib`](rdf.md#rdflib-graphs) lead there and back.
 
 ## Answers that stay up to date

@@ -12,6 +12,7 @@ use super::ast::{
     self, AggFunc, ArithOp, Builtin, CmpOp, Elem, Expr, Form, Group, Path, Pred, TermPat, Var,
 };
 use super::constants::Constants;
+use super::service::Call;
 use super::store::{Store, Tid, UNBOUND};
 use crate::error::Error;
 use crate::rdf::{Term, xsd};
@@ -200,6 +201,8 @@ pub(crate) enum Step {
     Minus(Op),
     /// Assigns the expressions to their slots in order, in each solution.
     Extend(Vec<(Slot, CExpr)>),
+    /// `SERVICE`, also as all that an `OPTIONAL` has.
+    Service(Box<Call>),
 }
 
 /// Whether the evaluation of an operator calls a function whose value depends on the calls before
@@ -213,6 +216,7 @@ pub(crate) fn stateful(op: &Op) -> bool {
                     Step::Join(b) | Step::Minus(b) => stateful(b),
                     Step::LeftJoin(b, f) => stateful(b) || f.as_ref().is_some_and(CExpr::stateful),
                     Step::Extend(items) => items.iter().any(|(_, e)| e.stateful()),
+                    Step::Service(call) => call.condition.as_ref().is_some_and(CExpr::stateful),
                 })
         }
         Op::Filter(fs, a) => fs.iter().any(CExpr::stateful) || stateful(a),
@@ -357,6 +361,8 @@ pub(crate) struct Translator<'s> {
     exists: Vec<Given>,
     /// Why the query cannot run, whatever the data is: it has a `SERVICE` without `SILENT`.
     pub(crate) refused: Option<String>,
+    /// Whether somebody answers `SERVICE`.
+    pub(crate) services: bool,
 }
 
 impl<'s> Translator<'s> {
@@ -370,6 +376,7 @@ impl<'s> Translator<'s> {
             params: Vec::new(),
             exists: Vec::new(),
             refused: None,
+            services: false,
         }
     }
 
@@ -501,7 +508,14 @@ impl<'s> Translator<'s> {
                 // Only the filters of the group itself see the solutions before it (section 18.2.2.6).
                 let (a, filters) = self.parts(p)?;
                 let condition = (!filters.is_empty()).then_some(CExpr::And(filters));
-                g.then(Step::LeftJoin(a, condition));
+                g.then(match only_service(a) {
+                    // So the values before it narrow the request.
+                    Ok(mut call) => {
+                        (call.optional, call.condition) = (true, condition);
+                        Step::Service(call)
+                    }
+                    Err(a) => Step::LeftJoin(a, condition),
+                });
             }
             Elem::Minus(p) => {
                 let a = self.group(p)?;
@@ -518,11 +532,28 @@ impl<'s> Translator<'s> {
                 let inner = Box::new(self.group(p)?);
                 g.join(Op::Graph(name, inner));
             }
+            Elem::Service {
+                silent,
+                name,
+                group,
+                prologue,
+                text,
+            } if self.services => {
+                let mut vars = scope_vars_group(group);
+                g.in_scope.extend(name.var().cloned());
+                g.in_scope.extend(vars.iter().cloned());
+                vars.retain(|v| !v.starts_with("_:"));
+                let vars = vars.into_iter().map(|v| (v.clone(), self.slot(&v)));
+                let vars = vars.collect();
+                let call = Call::new(self.name(name), *silent, vars, prologue, text);
+                g.then(Step::Service(Box::new(call)));
+            }
             // `SILENT` makes a service that cannot be called one solution that binds nothing.
             Elem::Service {
                 silent: true,
                 name,
                 group,
+                ..
             } => {
                 g.in_scope.extend(name.var().cloned());
                 g.in_scope.extend(scope_vars_group(group));
@@ -561,7 +592,10 @@ impl<'s> Translator<'s> {
             other => unreachable!("a service is a variable or an IRI, not {other:?}"),
         };
         self.refused.get_or_insert_with(|| {
-            format!("SERVICE {service} is not supported (federated queries need a network)")
+            format!(
+                "SERVICE {service} is not supported here: Chronograph opens no connection (queries and \
+                 updates take a function that asks the service)"
+            )
         });
     }
 
@@ -1182,7 +1216,23 @@ fn join(a: Op, b: Op) -> Op {
     match (a, b) {
         (Op::Unit, b) => b,
         (a, Op::Unit) => a,
-        (a, b) => then(a, Step::Join(b)),
+        (a, b) => match only_service(b) {
+            Ok(call) => then(a, Step::Service(call)),
+            Err(b) => then(a, Step::Join(b)),
+        },
+    }
+}
+
+/// The call of a service if that is all that the operator does, or else the operator.
+fn only_service(op: Op) -> std::result::Result<Box<Call>, Op> {
+    match op {
+        Op::Steps(first, mut steps) if matches!((&*first, &steps[..]), (Op::Unit, [Step::Service(c)]) if !c.optional) => {
+            match steps.pop() {
+                Some(Step::Service(call)) => Ok(call),
+                _ => unreachable!("it is the only step"),
+            }
+        }
+        op => Err(op),
     }
 }
 

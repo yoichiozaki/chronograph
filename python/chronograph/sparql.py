@@ -22,9 +22,9 @@ from __future__ import annotations
 
 import datetime
 import decimal
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import NoReturn, SupportsIndex, TypeAlias
+from typing import Any, NoReturn, SupportsIndex, TypeAlias
 
 from chronograph import rdf
 from chronograph._errors import InvalidValueError
@@ -35,6 +35,7 @@ from chronograph._native import (
     _sparql_boolean,
     _sparql_query,
     _sparql_query_history,
+    _sparql_read_results,
     _sparql_solutions,
     _sparql_update,
     _standing_sparql,
@@ -55,6 +56,7 @@ __all__ = [
     "UpdateResult",
     "query",
     "query_history",
+    "read_results",
     "standing_query",
     "to_json",
     "to_xml",
@@ -198,6 +200,7 @@ def query(
     now: datetime.datetime | str | None = None,
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
+    service: Callable[[str, str], Solutions] | None = None,
 ) -> QueryResult:
     """Runs a SPARQL query on a snapshot that holds RDF (a directed multigraph, see
     :mod:`chronograph.rdf`).
@@ -212,23 +215,38 @@ def query(
     (:class:`~chronograph.LimitExceededError` beyond it); a step stops when ``LIMIT``, ``ASK`` or
     ``EXISTS`` needs no more.
 
+    ``service(iri, query)`` answers the ``SERVICE`` patterns: it gets the IRI of the service and the text
+    of a ``SELECT`` query, and returns its :class:`Solutions` (:func:`read_results` reads what an
+    endpoint sends). The query has the values that are bound already as ``VALUES``, for at most 100
+    solutions at a time. An exception of the function ends the query and comes out as it is; for
+    ``SERVICE SILENT`` it counts as one solution without bindings. Without a function ``SERVICE`` is an
+    error, or with ``SILENT`` such a solution.
+
     Returns :class:`Solutions` (``SELECT``), ``bool`` (``ASK``) or :class:`Triples`
     (``CONSTRUCT``, ``DESCRIBE``). :class:`~chronograph.QuerySyntaxError` (with ``.position``,
     a character index) for malformed or invalid queries, :class:`~chronograph.GraphKindError`
     for a snapshot that is not a directed multigraph, :class:`~chronograph.InvalidValueError`
-    for unsupported features (``SERVICE``), names in ``params`` that no query can write, and where a
+    for ``SERVICE`` without ``service``, names in ``params`` that no query can write, and where a
     pattern reads a parallel edge that is no triple or attributes that are no annotation, whatever
     the query returns.
     """
     bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
     if isinstance(now, datetime.datetime):
         now = now.isoformat()
-    kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions)
-    if kind == "select":
-        return Solutions(tuple(a), tuple(b))
-    if kind == "ask":
-        return bool(a)
-    return Triples(tuple(rdf.Triple(*t) for t in _watched(a)))
+    _callable("service", service)
+    kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions, service)
+    if kind == "graph":
+        return Triples(tuple(rdf.Triple(*t) for t in _watched(a)))
+    return _result(kind, a, b)
+
+
+def _callable(name: str, function: object) -> None:
+    if function is not None and not callable(function):
+        raise TypeError(f"{name} must be callable, not {type(function).__name__}")
+
+
+def _result(kind: str, a: Any, b: Any) -> Solutions | bool:
+    return bool(a) if kind == "ask" else Solutions(tuple(a), tuple(b))
 
 
 @dataclass(frozen=True)
@@ -435,6 +453,24 @@ def to_xml(result: Solutions | bool) -> str:
     raise _no_result_set(result)
 
 
+def read_results(data: str | bytes | bytearray | memoryview, format: str) -> Solutions | bool:
+    """Reads the result of a ``SELECT`` or ``ASK`` query that another program has written, for example
+    the answer of a SPARQL endpoint, into what :func:`query` returns.
+
+    ``data`` is text, or bytes in UTF-8 (XML also in UTF-16 with a byte order mark). ``format`` is
+    ``"json"``, ``"xml"`` or ``"tsv"``, or the media type of one of them, such as
+    ``"application/sparql-results+json"``. CSV cannot be read
+    (:class:`~chronograph.InvalidValueError`): it has no types, so an IRI and a string look the same.
+    TSV has no form for the answer of an ``ASK``.
+
+    Blank nodes keep their labels, except for a label that no RDF syntax can write
+    (``nodeID://b1``), which becomes one that the document does not use.
+    :class:`~chronograph.RdfSyntaxError` with ``line``, ``column`` and ``offset`` for malformed data,
+    also for triple terms nested more than 64 levels deep. :class:`~chronograph.LimitExceededError`
+    for a table that is mostly unbound variables and much larger than its document."""
+    return _result(*_sparql_read_results(data, _text("format", format)))
+
+
 def _no_result_set(result: object) -> Exception:
     if isinstance(result, Triples):
         return InvalidValueError("CONSTRUCT and DESCRIBE results are graphs, not result sets: use Triples.serialize")
@@ -450,17 +486,32 @@ def update(
     now: datetime.datetime | str | None = None,
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
+    load: Callable[[str], tuple[str | bytes | bytearray | memoryview, str] | Snapshot] | None = None,
+    service: Callable[[str, str], Solutions] | None = None,
 ) -> UpdateResult:
     """Runs a SPARQL Update request on a workspace that holds RDF (a directed multigraph),
     all or nothing: on error ``graph`` and its pending changes are unchanged. Each operation
     reads the workspace as the operations before it left it. Supported: ``INSERT DATA``,
     ``DELETE DATA``, ``DELETE WHERE``, ``DELETE`` / ``INSERT ... WHERE`` (with ``WITH`` and
-    ``USING``), ``CLEAR``, ``DROP``, ``CREATE``, ``ADD``, ``MOVE`` and ``COPY``; ``LOAD`` is
-    refused (it would fetch a document) unless ``SILENT``. The triples of the workspace stay under
-    the RDF mapping: blank nodes get the labels loading the resulting dataset would give, and
-    annotations fold into edge attributes where they can. Everything that RDF does not see stays as
-    it is: weights, attributes of nodes, nodes without triples and edges that are no triples; a
-    blank node with such data, or connected to one that has some, keeps its label.
+    ``USING``), ``CLEAR``, ``DROP``, ``CREATE``, ``ADD``, ``MOVE``, ``COPY`` and, with ``load``,
+    ``LOAD``. The triples of the workspace stay under the RDF mapping: blank nodes get the labels
+    loading the resulting dataset would give, and annotations fold into edge attributes where they
+    can. Everything that RDF does not see stays as it is: weights, attributes of nodes, nodes without
+    triples and edges that are no triples; a blank node with such data, or connected to one that has
+    some, keeps its label.
+
+    ``load(iri)`` fetches the documents of ``LOAD``: it returns ``(data, format)`` as for
+    :func:`chronograph.rdf.parse`, or a snapshot that holds RDF. Relative IRIs in the document are
+    resolved against ``iri``, and its blank nodes are new ones, as in
+    :func:`chronograph.rdf.append_into`. ``INTO GRAPH`` holds for the triples of its default graph; those
+    in named graphs stay there. The function must not use ``graph``, which the request has.
+    An exception of the function ends the request and comes out as it is; for ``LOAD SILENT`` it
+    counts as an empty document, and so does malformed data. Without a function ``LOAD`` is an error, and
+    ``LOAD SILENT`` does nothing.
+
+    ``service(iri, query)`` answers the ``SERVICE`` patterns of ``WHERE`` as for :func:`query`. An operation
+    asks when its turn comes, with values of the workspace as the operations before it left it. This
+    function must not use ``graph`` either.
 
     ``params`` takes the same values as :func:`query` and binds variables in every operation,
     including ``INSERT DATA`` and ``DELETE DATA``. A parameter naming a graph must be an IRI. Blank nodes in
@@ -468,5 +519,7 @@ def update(
     bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
     if isinstance(now, datetime.datetime):
         now = now.isoformat()
-    operations, deleted, inserted = _sparql_update(graph, text, bindings, base, now, seed, max_solutions)
+    _callable("load", load)
+    _callable("service", service)
+    operations, deleted, inserted = _sparql_update(graph, text, bindings, base, now, seed, max_solutions, load, service)
     return UpdateResult(operations, deleted, inserted)
