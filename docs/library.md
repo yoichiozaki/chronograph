@@ -70,8 +70,8 @@ assert width >= alg.clique_number(club) - 1
   own lineage.
 - **Errors.** `NodeNotFoundError` for unknown IDs, `GraphKindError` for the wrong graph kind,
   `NotConnectedError` (a `ValueError`) when a measure needs a connected graph,
-  `ConvergenceError` (a `RuntimeError`) when an iteration does not converge within its budget,
-  and `InvalidValueError` for invalid parameters or a graph without nodes where the result is
+  `ConvergenceError` (a `RuntimeError`) when an iteration does not converge within its budget or an
+  exact optimization needs more than `max_pivots`, and `InvalidValueError` for invalid parameters or a graph without nodes where the result is
   undefined. Exact exponential algorithms refuse inputs beyond their documented size limit with
   `InvalidValueError` instead of running for hours. Functions that work on a dense matrix (`n^2`
   numbers, 80 GB for 100,000 nodes) raise `LimitExceededError` before they start if the system has no
@@ -396,7 +396,8 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 ## Linear programs and multicommodity flows
 
 These return exact rationals (`fractions.Fraction`) with a certificate checked in rational
-arithmetic before they return; see [linear programs](linear-programming.md).
+arithmetic before they return, and which `verify` of the result checks again; see
+[linear programs](linear-programming.md).
 
 | Function | Method | Cost |
 |---|---|---|

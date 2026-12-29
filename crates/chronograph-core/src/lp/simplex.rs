@@ -34,6 +34,7 @@ use super::num::Num;
 use super::{BasisState as State, LpBasis};
 use crate::algorithms::rng::Rng;
 use crate::cancel;
+use crate::error::{Error, Result};
 use crate::rational::Rational;
 
 /// Consecutive degenerate pivots after which pricing switches to Bland's rule.
@@ -73,6 +74,37 @@ pub(crate) struct Work {
     pub(crate) bland: u64,
     pub(crate) refactors: u64,
     pub(crate) repairs: u64,
+    /// Floating-point solves that looked again at what the exact solution at a basis refuted.
+    pub(crate) refinements: u64,
+}
+
+/// The pivots that a call may take, of both engines together.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Budget {
+    max: Option<u32>,
+    used: u64,
+}
+
+impl Budget {
+    pub(crate) fn new(max: Option<u32>) -> Self {
+        Budget { max, used: 0 }
+    }
+
+    /// The limit of the next solve, which has one of its `own` or none. It is one pivot more than what
+    /// is left: a solve that ends with the last pivot has to be told from one that needs another.
+    pub(crate) fn limit(&self, own: Option<u64>) -> Option<u64> {
+        let left = self.max.map(|max| u64::from(max) - self.used + 1);
+        own.into_iter().chain(left).min()
+    }
+
+    /// Counts the pivots of a solve; [`Error::NoConvergence`] if these are more than were left.
+    pub(crate) fn spend(&mut self, pivots: u64) -> Result<()> {
+        self.used += pivots;
+        match self.max {
+            Some(max) if self.used > u64::from(max) => Err(Error::NoConvergence(max)),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Work {
@@ -81,6 +113,7 @@ impl Work {
         self.bland += more.bland;
         self.refactors += more.refactors;
         self.repairs += more.repairs;
+        self.refinements += more.refinements;
     }
 }
 
@@ -1282,18 +1315,23 @@ pub(crate) struct Guide {
 }
 
 /// Solves `form` in floating point, from the basis `start` or that of the logicals.
-pub(crate) fn guide(form: &Form<Rational>, start: Option<&LpBasis>) -> Guide {
+pub(crate) fn guide(
+    form: &Form<Rational>,
+    start: Option<&LpBasis>,
+    budget: &mut Budget,
+) -> Result<Guide> {
     let Some(mut float) = form.to_f64() else {
-        return Guide::default();
+        return Ok(Guide::default());
     };
     float.balance(None);
     let mut s = Simplex::new(float, start);
-    let end = s.solve(Some(pivot_limit(form.sizes())));
-    Guide {
+    let end = s.solve(budget.limit(Some(pivot_limit(form.sizes()))));
+    budget.spend(s.work.pivots)?;
+    Ok(Guide {
         basis: (end != End::Overflow).then(|| s.basis()),
         claim: s.claim(end),
         work: s.work,
-    }
+    })
 }
 
 /// Pivots of a floating-point solve: far beyond what programs need, unless rounding keeps the

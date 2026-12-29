@@ -67,6 +67,12 @@ def content(value: Any) -> Any:
     if isinstance(value, algorithms.LinearProgram):
         variables = [(value.cost(j), value.bounds(j)) for j in range(value.variable_count)]
         return value.maximize, variables, [value.constraint(i) for i in range(value.constraint_count)]
+    if isinstance(value, algorithms.LinearProgramResult):
+        numbers = value.objective, value.x, value.duals, value.reduced_costs, value.ray
+        return value.status, numbers, value.basis, value.stats
+    if isinstance(value, algorithms.MulticommodityFlowResult):
+        certificate = value.lengths, value.potentials, value.bound
+        return value.objective, value.status, value.value, value.routed, value.flows, certificate, value.stats
     if isinstance(value, BaseException):
         return type(value), content(value.args)
     if dataclasses.is_dataclass(value):
@@ -261,8 +267,7 @@ class Pickling(unittest.TestCase):
         return {type(index) for index in self.indexes()} | {
             *(cg.Graph, cg.DatalogChanges, cg.CommitInfo, cg.GcReport, cg.RepositoryServer, cg.Transaction),
             *(cg.CancellationToken, cg.cancellation),
-            *(algorithms.LinearProgram, algorithms.LinearProgramResult, algorithms.MulticommodityFlowResult),
-            shacl.Shapes,
+            *(algorithms.LinearProgram, shacl.Shapes),
             *(c for c in classes() if c.__module__ == "chronograph._native"),
         }
 
@@ -354,7 +359,10 @@ class Pickling(unittest.TestCase):
 
         copiers: list[Callable[[Any], Any]] = [copy.copy, copy.deepcopy, contained]
         handles = {cg.Graph, cg.RepositoryServer, cg.Transaction, cg.CancellationToken, cg.cancellation}
-        immutable = {cg.Snapshot, cg.Diff, algorithms.LinearProgramBasis}
+        immutable = {
+            *(cg.Snapshot, cg.Diff, algorithms.LinearProgramBasis),
+            *(algorithms.LinearProgramResult, algorithms.MulticommodityFlowResult),
+        }
         themselves = self.unpicklable() - handles - {algorithms.LinearProgram} | immutable
         for obj in self.objects():
             name = type(obj).__name__
