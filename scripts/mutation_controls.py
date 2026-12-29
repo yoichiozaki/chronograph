@@ -122,6 +122,7 @@ REPO = "crates/chronograph-core/src/repo.rs"
 FILES = "crates/chronograph-core/src/repo/files.rs"
 OBJECTS = "crates/chronograph-core/src/repo/objects.rs"
 REFS = "crates/chronograph-core/src/repo/refs.rs"
+PUBLISH = "crates/chronograph-core/src/repo/publish.rs"
 GC = "crates/chronograph-core/src/repo/gc.rs"
 REMOTE = "crates/chronograph-core/src/remote.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
@@ -482,7 +483,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a serializable update compares with a re-read tip (lost update)",
-        REPO,
+        PUBLISH,
         "            let moved = self.update_ref(name, Some(id), tip_id);",
         "            let moved = self.update_ref(name, Some(id), self.get_ref(name)?);",
         "update_reruns_after_a_concurrent_write",
@@ -845,7 +846,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a publish that loses a race compares versions, not commits (removed content comes back)",
-        REPO,
+        PUBLISH,
         "                if known_id(line[back]) == known_id(version) {",
         "                if std::ptr::eq(line[back], version) {",
         "a_stale_publish_never_replays_what_its_base_holds",
@@ -853,10 +854,10 @@ MUTATIONS = [
     ),
     Mutation(
         "a publish creates a ref again that was deleted meanwhile",
-        REPO,
+        PUBLISH,
         "                        None if base.is_none() => snapshot.clone(),",
         "                        None if true || base.is_none() => snapshot.clone(),",
-        "repo::tests::a_publish_that_loses_races_adds_its_own_commits_only",
+        "repo::publish::tests::a_publish_that_loses_races_adds_its_own_commits_only",
         target="lib",
     ),
     Mutation(
@@ -1016,7 +1017,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a publish replaces the published history by another one if nobody else has moved the ref",
-        REPO,
+        PUBLISH,
         "        if let Some(base) = base {\n            self.check_related(snapshot, base)?;\n",
         "        if let Some(base) = base.filter(|_| false) {\n            self.check_related(snapshot, base)?;\n",
         "a_publish_never_replaces_another_history",
@@ -1032,7 +1033,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a publish replays what the tip has merged (removed content comes back)",
-        REPO,
+        PUBLISH,
         "            branches.extend(version.merged.as_deref());\n",
         "",
         "a_publish_never_replays_what_the_tip_has_merged",
@@ -3020,7 +3021,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref moves to what a replay has made, and no check has seen it",
-        REPO,
+        PUBLISH,
         "            if !checked.as_ref().is_some_and(|c| c.same_version(&snap)) {\n",
         "            if checked.is_none() {\n",
         "a_check_sees_every_version_that_a_ref_gets",

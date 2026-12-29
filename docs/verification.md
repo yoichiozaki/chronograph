@@ -452,7 +452,7 @@ the tests of deep nesting, which make do with a stack of 1 MiB otherwise, have 1
 | every read of an answer gets the whole waiting time (a server that trickles holds its client) | `servers_that_stall_are_given_up` (remote) |
 | the host of a remote URL may hold any character (header injection) | `remote::tests::urls_parse_strictly` (core unit) |
 | a publish that loses a race compares versions, not commits (removed content comes back) | `a_stale_publish_never_replays_what_its_base_holds` (repository) |
-| a publish creates a ref again that was deleted meanwhile | `repo::tests::a_publish_that_loses_races_adds_its_own_commits_only` (core unit) |
+| a publish creates a ref again that was deleted meanwhile | `repo::publish::tests::a_publish_that_loses_races_adds_its_own_commits_only` (core unit) |
 | a ref is created beside one whose name differs only in letter case | `names_that_differ_only_in_case_never_share_a_ref` (repository) |
 | a ref is not created if another writer removes one of its directories meanwhile | `repo::refs::tests::a_ref_is_created_whoever_removes_its_directories` (core unit) |
 | two writers remove and create the directories of a new ref as fast as they can until one gives up | `repo::refs::tests::two_writers_do_not_keep_each_other_busy_with_directories` (core unit) |
