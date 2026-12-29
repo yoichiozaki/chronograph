@@ -163,6 +163,8 @@ as an answer. `verify` repeats the check [at any time](#checking-an-answer-again
 | infeasible | the multipliers `y` have the signs of a minimization's duals; the largest value of `(Aᵀy) · x` over the bounds is below `b · y`, which every point satisfying the constraints would reach |
 | unbounded | `x` is feasible; `x + t · ray` stays within the bounds and the constraints for every `t >= 0`; the objective improves along the ray |
 
+An [integer program](#integer-programs) has a tree of such certificates instead: [what is checked](#the-tree).
+
 ```python
 bad = alg.linear_program([1, 1], [([1, 1], "<=", 1), ([1, 1], ">=", 2)])
 assert bad.status == "infeasible" and bad.objective is None and bad.x == []
@@ -270,7 +272,8 @@ result gives the size of a number of more than 256 bits, not its digits.
 exact_pivots`). A call that needs more ends with a `ConvergenceError`, whose `iterations` is the limit,
 and returns no unproved answer. By default there is no limit. With 0, only a program whose first basis
 is optimal already is solved. The number of pivots is the same on every machine, unlike a time: to limit
-that, see [stopping long calls](python-api.md#stopping-long-calls).
+that, see [stopping long calls](python-api.md#stopping-long-calls). For an [integer program](#limits) it limits
+the pivots of the whole search.
 
 ```python
 try:

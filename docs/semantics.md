@@ -1862,12 +1862,12 @@ changed program or [another version](linear-programming.md#is-the-plan-still-opt
 
 With `integers`, the answer is the optimum among the points where these variables are integers
 ([integer programs](linear-programming.md#integer-programs)), never one within a tolerance. Its certificate is a
-tree of branches whose leaves cover all of these points, each with multipliers that prove that it is empty or not better than the
-answer; `verify` checks it without the solver. The order of the search is fixed, so its counts are the same everywhere.
+tree of branches whose leaves cover all of these points, each with multipliers that prove that it is empty
+or not better than the answer; `verify` checks it without the solver. The order of the search is fixed, so its
+counts are the same everywhere.
 If `max_nodes` or `max_pivots` ends it, the `ConvergenceError` has the best point so far and the proved bound.
 
-Edge weights are read exactly as
-capacities, and results are deterministic. Like the rest of the library, both compute on one
+Edge weights are read exactly as capacities, and results are deterministic. Like the rest of the library, both compute on one
 snapshot; there is no incremental index for them.
 
 ## Memory retention
