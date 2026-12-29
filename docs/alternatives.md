@@ -788,7 +788,8 @@ found = algorithms.linear_program([1], [([1], "<=", 1 - 1e-9), ([1], ">=", 1)])
 assert found.status == "infeasible" and found.duals == [-1, 1]
 ```
 
-**Take the other tool** for large programs (HiGHS) and for integer variables (SCIP, HiGHS).
+**Take the other tool** for large programs (HiGHS) and for more than some dozens of integer variables (SCIP, HiGHS):
+those here are for [small programs](linear-programming.md#where-it-ends) whose answer has to be exact and proved.
 
 ## A computation that takes too long
 
@@ -912,7 +913,7 @@ again, removals included** – in your process, and under a permissive licence. 
 - **Speed on one graph**, see [above](#one-graph-that-does-not-change), and NVIDIA's cuGraph
   [on several GPUs](#on-a-graphics-card).
 - **Reach.** SQL (Dolt, DuckDB), full-text and vector search (Fluree, Ladybug), GeoSPARQL (GraphDB, Jena), statistical
-  models of networks (graph-tool), OWL 2 DL (HermiT, Pellet), integer programs (SCIP, HiGHS), drawing.
+  models of networks (graph-tool), OWL 2 DL (HermiT, Pellet), integer programs with hundreds or thousands of variables (SCIP, HiGHS), drawing.
 - **Working together** on a hosted service, with reviews: GitHub, DoltHub.
 
 ## The tools

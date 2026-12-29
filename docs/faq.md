@@ -8,7 +8,7 @@ does instead, and what you gain, measured with the tools themselves. If your gra
 Chronograph.
 
 **What are other tools better at?** Graphs larger than memory, clusters, SQL, full-text and vector search, OWL 2 DL,
-integer programs, drawing, and age: [a list with names](alternatives.md#what-others-do-better).
+large integer programs, drawing, and age: [a list with names](alternatives.md#what-others-do-better).
 
 **Is a path computed across snapshots a time-respecting path?** No. Every query and algorithm runs
 inside one version, and commit order is version history, not event time. Chronograph has two

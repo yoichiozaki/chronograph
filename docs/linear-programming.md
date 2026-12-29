@@ -35,7 +35,7 @@ assert alg.linear_program([0.1], [([1], ">=", 3)]).objective == 3 * Fraction(0.1
 ## Linear programs
 
 `linear_program(objective, constraints=None, *, bounds=None, maximize=False,
-float_guidance=True, basis=None, max_pivots=None)` minimizes `objective · x` (or maximizes it with
+float_guidance=True, basis=None, max_pivots=None, integers=None, max_nodes=None)` minimizes `objective · x` (or maximizes it with
 `maximize=True`) subject to:
 
 - **`constraints`**: `(coefficients, relation, rhs)` triples. The coefficients are a sequence
@@ -44,6 +44,7 @@ float_guidance=True, basis=None, max_pivots=None)` minimizes `objective · x` (o
 - **`bounds`**: one `(lower, upper)` pair for every variable, a list with one pair per variable, or a
   mapping `{index: (lower, upper)}` for some of them. `None` means no bound. The default, also for
   variables that a mapping leaves out, is `(0, None)`, as in SciPy's `linprog`.
+- **`integers`**: the variables that have to be integers, by position or name ([integer programs](#integer-programs)).
 
 Numbers are `int`s of any size (or what Python [takes for one](semantics.md#errors), such as NumPy's
 integers), finite `float`s (their exact binary value) or `Fraction`s.
@@ -64,7 +65,8 @@ The result is a `LinearProgramResult`:
 | `reduced_costs` | one per variable | `[]` | `[]` |
 | `ray` | `[]` | `[]` | a direction of unbounded improvement |
 | `basis` | the basis that the solve ended with, to start from after a [change](#scenarios) | the same | the same |
-| `stats` | work counters: `float_pivots`, `exact_pivots`, `bland_pivots`, `factorizations`, `basis_repairs`, `refinements`, `exact_solves` ([what they count](#method)) | | |
+| `stats` | work counters: `float_pivots`, `exact_pivots`, `bland_pivots`, `factorizations`, `basis_repairs`, `refinements`, `exact_solves` ([what they count](#method)), `nodes` ([of a search](#integer-programs)) | | |
+| `tree` | `None`, or for an [integer program](#the-tree) its proof, in place of the duals | the same | `None` |
 
 Every number is a `Fraction`. The lists are new on every access, so changing one never changes the
 result; keep one in a variable when a loop reads it. The `Fraction`s of a list are made on the first
@@ -309,11 +311,12 @@ assert costs == {10: 375, 15: 385, 20: None}            # 70 units cannot serve 
 
 | Member | |
 |---|---|
-| `LinearProgram(objective, constraints=None, *, bounds=None, maximize=False)` | the program, described as for `linear_program` |
+| `LinearProgram(objective, constraints=None, *, bounds=None, maximize=False, integers=None)` | the program, described as for `linear_program` |
 | `set_cost(variable, cost)`, `set_bounds(variable, lower, upper)`, `set_rhs(constraint, rhs)` | change numbers of it, by position or [name](#names) |
-| `add_variable(cost, lower=0, upper=None, *, name=None)`, `add_constraint(coefficients, relation, rhs, *, name=None)` | extend it and return the position of what is new |
-| `solve(*, basis=None, float_guidance=True, max_pivots=None)` | a `LinearProgramResult` for the program as it is now |
-| `cost(variable)`, `bounds(variable)`, `constraint(constraint)`, `variable_count`, `constraint_count`, `variable_names`, `constraint_names`, `maximize` | read it; `constraint` gives the coefficients by position |
+| `set_integer(variable, integer)` | say whether a variable has to be an [integer](#integer-programs) |
+| `add_variable(cost, lower=0, upper=None, *, name=None, integer=False)`, `add_constraint(coefficients, relation, rhs, *, name=None)` | extend it and return the position of what is new |
+| `solve(*, basis=None, float_guidance=True, max_pivots=None, max_nodes=None)` | a `LinearProgramResult` for the program as it is now |
+| `cost(variable)`, `bounds(variable)`, `is_integer(variable)`, `constraint(constraint)`, `variable_count`, `constraint_count`, `variable_names`, `constraint_names`, `maximize` | read it; `constraint` gives the coefficients by position |
 | `copy()` | an independent program with the same contents, in constant time |
 
 Variables and constraints are numbered from 0 in the order in which they were given. A change that
@@ -347,6 +350,158 @@ and can be pickled, so it can be stored with a scenario or sent to another proce
 ```python
 assert today.basis == alg.LinearProgramBasis("BLBLBB", "BULLL")
 ```
+
+## Integer programs
+
+Vehicles, pallets and roads that are open or closed come in whole numbers. `integers` lists the variables,
+by position or [name](#names), that have to be integers. The others stay continuous. The answer is the
+optimum among these points, exactly, or `"infeasible"` or `"unbounded"`:
+
+```python
+# maximize 5x + 4y subject to 6x + 5y <= 9
+cargo = [([6, 5], "<=", 9)]
+assert alg.linear_program([5, 4], cargo, maximize=True).objective == Fraction(15, 2)   # x = 3/2
+whole = alg.linear_program([5, 4], cargo, integers=[0, 1], maximize=True)
+assert (whole.objective, whole.x) == (5, [1, 0])
+```
+
+Which roads should be opened, at a fixed cost each, so that all demands can be routed? One integer
+variable between 0 and 1 for each road, and a flow through the open ones for each demand:
+
+```python
+roads = cg.from_edges(
+    [
+        ("mill", "a", 6, {"cost": 40}), ("mill", "b", 9, {"cost": 60}), ("a", "b", 4, {"cost": 10}),
+        ("a", "farm", 5, {"cost": 30}), ("b", "farm", 5, {"cost": 25}), ("b", "port", 6, {"cost": 35}),
+        ("farm", "port", 4, {"cost": 15}),
+    ],
+    directed=False,
+)
+demands = {("mill", "farm"): 3, ("mill", "port"): 4}
+
+network = alg.LinearProgram([])
+is_open, sent = {}, {}
+for u, v, capacity, attrs in roads.edges(data=True):
+    is_open[u, v] = network.add_variable(attrs["cost"], upper=1, integer=True)
+    both_ways = [(demand, arc) for demand in demands for arc in ((u, v), (v, u))]
+    sent |= {key: network.add_variable(0) for key in both_ways}
+    # Nothing goes through a closed road, and no more than its capacity through an open one.
+    network.add_constraint({is_open[u, v]: -capacity} | {sent[key]: 1 for key in both_ways}, "<=", 0)
+for (source, sink), amount in demands.items():
+    for node in roads.nodes():
+        balance = {}
+        for other, _ in roads.neighbors(node):
+            balance[sent[(source, sink), (node, other)]] = 1
+            balance[sent[(source, sink), (other, node)]] = -1
+        network.add_constraint(balance, "==", amount * ((node == source) - (node == sink)))
+
+cheapest = network.solve()
+opened = {road for road, variable in is_open.items() if cheapest.x[variable] == 1}
+assert cheapest.objective == 120 and opened == {("b", "mill"), ("b", "farm"), ("b", "port")}
+assert cheapest.verify(network)
+```
+
+Without the condition, the same program opens parts of roads, for 85. That is a bound, but not a plan.
+
+The condition is part of a `LinearProgram`: `integers=` of the constructor, `add_variable(...,
+integer=True)`, `set_integer(variable, integer)` and `is_integer(variable)`. The bounds of an integer
+variable can be fractions; they count as the integers within.
+
+**What is different in the result.** An optimum has no dual values and no ranges, because it belongs to no
+basis: `duals` and `reduced_costs` are empty, and `rhs_range` and `cost_range` raise an
+`InvalidValueError`. The proof is `tree` instead, below. `basis` is that of the program without the
+condition, from which a later solve starts well. The counters of `stats` are sums, and `nodes` is the
+number of linear programs that were solved (0 without integer variables).
+
+### The search
+
+It is branch and bound (Land and Doig 1960) on the exact solver. The program without the condition gives a
+bound. Where a variable is a fraction in its optimum, one part of the search gets `x <= k` and the other
+`x >= k + 1`, and each starts from the basis of the program that it comes from. Nothing depends on time or
+threads, so the same program has the same answer and the same counts everywhere:
+
+- The next part is the one with the best bound, among equal ones the newest, and there the one with
+  `x >= k + 1` first.
+- The variable is the one that is farthest from an integer, among equal ones the first.
+- The only heuristic is rounding: each fraction goes to the side where fewer constraints stand in the way,
+  or to the nearest integer. The point counts if it fulfils every constraint exactly.
+
+There are no cutting planes and no presolve.
+
+**Unbounded programs.** If the program without the condition is unbounded, the numbers of the program being
+rational, the integer program is unbounded too, or it has no point at all. A second search, without the
+objective, finds out: `"unbounded"` with a feasible point in `x` and a `ray` that keeps the integers, or
+`"infeasible"` with a tree. A search over integer variables without bounds need not end: nothing divides
+`2x - 2y == 1` into parts that are all empty. Give bounds if you know some, and otherwise a limit or a
+[time](python-api.md#stopping-long-calls).
+
+### Limits
+
+`max_nodes` limits the linear programs of a search, and [`max_pivots`](#a-budget-of-pivots) the pivots of all
+of them together. By default there is no limit. A call that needs more ends with a `ConvergenceError` that says
+how far it came: `best_objective` and `best_x` for the best point so far, and `bound`, which no point can
+beat. Each is `None` if there is none yet. `iterations` is the limit.
+
+```python
+try:
+    alg.linear_program([5, 4], cargo, integers=[0, 1], maximize=True, max_nodes=1)
+except cg.ConvergenceError as error:
+    assert (error.best_objective, error.best_x) == (5, [1, 0])
+    assert error.bound == Fraction(15, 2)
+else:
+    raise AssertionError
+```
+
+The optimum is between the two. Here it is a whole number, because the costs are, so it is at most 7.
+
+### The tree
+
+`tree` is the proof, a list of `dict`s that starts with the root. It is `None` without integer variables and
+for an unbounded program. Each node stands for a part of the points, the root for all of them:
+
+| `kind` | Keys | Says |
+|---|---|---|
+| `"branch"` | `variable`, `at`, `children` | the points with `x[variable] <= at` are those of the first child, those with `x[variable] >= at + 1` those of the second one; the children are positions in the list, behind their parent |
+| `"bound"` | `bound`, `duals` | no point of this part is better than `bound`, by these dual values |
+| `"infeasible"` | `duals` | this part is empty, by these [Farkas multipliers](#certificates) |
+
+`duals` is `{constraint: multiplier}` without zeros.
+
+```python
+assert whole.tree[0] == {"kind": "branch", "variable": 0, "at": 1, "children": [1, 8]}
+assert whole.tree[8] == {"kind": "infeasible", "duals": {0: Fraction(-1, 6)}}   # 6x + 5y <= 9 and x >= 2
+assert {node["kind"] for node in whole.tree} == {"branch", "bound", "infeasible"}
+assert all(node["bound"] <= whole.objective for node in whole.tree if node["kind"] == "bound")
+```
+
+`verify` checks it [without the solver](#checking-an-answer-again), as every call does before it returns: the answer
+is feasible and has its integers; each node but the root is the child of one branch, so the leaves cover all
+points; and in each leaf the multipliers prove, over the bounds that the branches above leave, that
+the part is empty or its bound no better than the answer.
+
+The tree has at most `stats["nodes"]` nodes: what lies below a node whose own bound is enough is left out. A
+node keeps the multipliers that are not zero, at most one for each constraint, and no solution. So
+the size is at most that of `nodes` times the number of constraints; the numbers can be long.
+
+### Where it ends
+
+This is for dozens of integer variables, not for thousands. The number of nodes can double with every
+variable, and what decides is the program, not only its size:
+
+| Program | Integer variables | Nodes |
+|---|---|---|
+| three random capacities on a choice of items | 40 | 265 to 521 (five programs) |
+| the same | 120 | 1,431 and 1,455 |
+| roads to open from one source on a 4 × 4 grid | 24 | 3,653 |
+| the same on a 5 × 5 grid | 40 | not done after 20,000 |
+| `2x₁ + … + 2xₙ == n` with `n` odd, no solution | 9, 13, 17 | 503, 6,863, 97,239 |
+
+Fixed costs are hard where the capacity of a road is much larger than what goes through it: a small part of
+the road is then enough for the linear program, and its bound is weak. Give each road the smallest
+capacity that is right. SCIP and HiGHS have presolve, cutting planes and heuristics, solve programs with
+thousands of integer variables, and are the tools for these. They answer within tolerances (SCIP has an
+exact mode as well). A plan of theirs can be checked here: fix the integer variables with
+`set_bounds`, and `solve` says exactly whether the rest works.
 
 ## Multicommodity flows
 
@@ -531,7 +686,7 @@ because its costs are edge attributes.
   - a constraint of the wrong length, an unknown variable or constraint, by position or by name, an
     unknown relation or objective;
   - a name that is there already, and a variable that one mapping has by position and by name;
-  - a range of a result that is not optimal, or for a program for which its basis is not;
+  - a range of a result that is not optimal, or of an integer program, or for a program for which its basis is not;
   - a basis with more variables or constraints than the program, or with another letter;
   - a commodity whose source is its sink, a negative demand, or a missing demand where the
     objective needs one;
@@ -540,8 +695,9 @@ because its costs are edge attributes.
 - `NodeNotFoundError` for an unknown commodity endpoint.
 - `LimitExceededError` for the number of a variable or constraint, as an argument of its own, that is
   negative or beyond 64 bits. In a mapping of coefficients, such a number is an unknown variable
-  (`InvalidValueError`). `max_pivots` must be below 2³².
-- `ConvergenceError` if the call needs more than [`max_pivots`](#a-budget-of-pivots) pivots.
+  (`InvalidValueError`), and so it is in `integers`. `max_pivots` and `max_nodes` must be below 2³².
+- `ConvergenceError` if the call needs more than [`max_pivots`](#a-budget-of-pivots) pivots or, for an
+  integer program, more than [`max_nodes`](#limits) nodes.
 - `InvalidValueError` from `verify` for a certificate that does not hold.
 
 Both functions and `LinearProgram.solve` release the GIL while they work, and a program that takes too
@@ -580,10 +736,12 @@ both.verify(&ring, &pair)?;                // here or in another version
 ```
 
 The Rust types are `lp::{LinearProgram, Goal, Relation, LpOptions, LpStatus, LpStats,
-LpSolution, LpParts, LpBasis, BasisState}` and `algorithms::{multicommodity_flow,
+LpSolution, LpNode, LpUnfinished, LpParts, LpBasis, BasisState}` and `algorithms::{multicommodity_flow,
 multicommodity_flow_with, multicommodity_flow_from, Commodity, FlowObjective, FlowOptions, MulticommodityFlow, FlowParts,
 MulticommodityStats, RationalEdge}`, with `BigInt` and `Rational` at the crate root. `max_pivots` is
-`LpOptions::with_max_pivots` and `FlowOptions::with_max_pivots`. `into_parts` and `from_parts` of
+`LpOptions::with_max_pivots` and `FlowOptions::with_max_pivots`, `max_nodes` is `LpOptions::with_max_nodes`. `set_integer`
+makes a variable an integer, `LpSolution::tree` has the proof, and `Error::IntegerProgramUnfinished` what a
+limit leaves. `into_parts` and `from_parts` of
 both results are for saving them; `verify` tells whether what was loaded holds. Names come from
 `add_named_variable` and `add_named_constraint`; `variable_named` and `constraint_named` find the
 position, which everything else takes. `LpSolution::rhs_range` and `cost_range` get the program and
@@ -601,7 +759,7 @@ const { program } = cg.call("lp_create", {
   maximize: true,
 });
 const today = cg.call("lp_solve", { program });       // objective "11/1", basis {variables: "UB", ...}
-cg.call("lp_update", { program, rhs: { 0: 5 } });     // costs, bounds, add_variables, add_constraints
+cg.call("lp_update", { program, rhs: { 0: 5 } });     // costs, bounds, integers, add_variables, add_constraints
 const then = cg.call("lp_solve", { program, basis: today.basis });     // objective "13/1"
 cg.release([], [], [program]);
 ```
@@ -636,7 +794,7 @@ problem are in `stats`. The largest concurrent flow of 100 commodities on a 30 �
 and that of 300 commodities on a 50 × 50 grid some seconds
 ([performance](performance.md#exact-linear-programs-and-multicommodity-flows-05)).
 
-The solver has no presolve, no interior-point method and no integer variables.
+The solver has no presolve and no interior-point method. For integer variables see [where it ends](#where-it-ends).
 
 ## Verification
 
@@ -665,6 +823,11 @@ The solver has no presolve, no interior-point method and no integer variables.
   against HiGHS. Bases of random letters, of dependent columns and of the wrong size give the right
   answer or are refused. One change to a transportation problem takes less than a quarter of the
   pivots of a solve from scratch, and no change takes none.
+- **Integer programs.** Random programs with bounded integers, equalities and free continuous variables beside
+  them against every choice of the integers, in Rust and 400 in Python, and every tree checked again there from
+  its definition; 60 programs of 6 to 12 variables against HiGHS (`milp`). Knapsacks and fixed charges with known
+  answers, infeasible and unbounded programs, trees with one number changed, which are refused, and
+  budgets of exactly the nodes and pivots of a search and of one less.
 - **Ranges.** On random programs, every right-hand side and every cost is moved to both ends of its range
   and just beyond, and the program solved there from scratch, in exact arithmetic: within the range, the
   optimum is what the price or the plan says; beyond an end, the basis is no longer optimal.
