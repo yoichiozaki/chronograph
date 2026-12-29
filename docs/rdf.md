@@ -647,9 +647,10 @@ An invalid one is an error. Two options:
   optional `@type` of `rdf:List`.
 
 **Limits.** At most 64 levels of JSON arrays and objects and 32 recursive steps of
-expansion, context processing and term dependencies together. Cyclic term mappings and ordinary
+expansion or compaction, context processing and term dependencies together. Cyclic term mappings and ordinary
 recursive context inclusions are errors. A separate work limit (4,000,000 units plus 64 per
-input byte) charges context processing, term table copies, repeated IRI expansion and quad
+input byte, using the expanded document for dataset output) charges context processing,
+term table copies, inverse context creation, IRI expansion and compaction, and quad
 generation before small inputs can multiply their size without bound. Exceeding it raises
 `LimitExceededError`. In Python, converting one context supplied as objects to JSON has its
 own limit of 4,000,000 units (16 per value plus string and key lengths); pass text for a

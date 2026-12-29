@@ -329,6 +329,15 @@ impl Active {
                 p.spend(nest.len())?;
                 target = target.field(nest.to_owned());
             }
+            // Under these terms the whole array means one value. A second
+            // list or JSON literal must not turn into part of the first.
+            if (has("@list") || def.and_then(|d| d.ty.as_deref()) == Some("@json"))
+                && target.fields.contains_key(&key)
+                && let Some(item) = item
+            {
+                target.field(iri.to_owned()).add(item.clone(), true);
+                continue;
+            }
             let target = target.field(key.clone());
             let Some(item) = item else { continue };
             let Some(map) = item.object() else { continue };

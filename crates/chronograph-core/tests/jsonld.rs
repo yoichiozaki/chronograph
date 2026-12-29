@@ -31,6 +31,26 @@ fn compaction_preserves_unmatched_values_and_list_indexes() {
 }
 
 #[test]
+fn protected_list_terms_do_not_combine_separate_lists() {
+    let data = dataset(r#"{"@id":"urn:s","urn:items":[{"@list":[1]},{"@list":[2]}],"urn:p":"x"}"#);
+    let ld = Options {
+        context: Some(
+            r#"{"@protected":true,"items":{"@id":"urn:items","@container":"@list"},"p":"urn:p"}"#
+                .into(),
+        ),
+        ..Options::default()
+    };
+    let written = ld.write(&data).unwrap();
+    assert!(written.contains(r#""p":"x""#), "{written}");
+    assert!(written.contains(r#""urn:items":["#), "{written}");
+    assert!(
+        dataset(&written)
+            .is_isomorphic(&data, &Default::default())
+            .unwrap()
+    );
+}
+
+#[test]
 fn dropped_statements_point_to_the_key_or_value_that_failed() {
     use rdf::DropReason::*;
     for (line, token, value, reason) in [
@@ -699,6 +719,11 @@ fn context_cycles_and_explosive_contexts_are_bounded() {
     );
     assert!(matches!(
         ld.parse_dataset(r#"{"@context":"urn:c0"}"#, None),
+        Err(Error::LimitExceeded(_))
+    ));
+    ld.context = Some("urn:c0".into());
+    assert!(matches!(
+        ld.write(&dataset("[]")),
         Err(Error::LimitExceeded(_))
     ));
     let repeat = format!(

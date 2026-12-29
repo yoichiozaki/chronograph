@@ -643,6 +643,8 @@ check("JSON-LD uses only supplied contexts and expands named graphs", () => {
   });
   assert.deepEqual(cg.call("rdf_parse_dataset", { format, contexts, data: compact.data }).quads, [expected]);
   assert.throws(() => cg.call("rdf_serialize", options), (e) => e.name === "RdfSyntaxError");
+  assert.throws(() => cg.call("rdf_serialize", { ...options, context: '{"😀":0,\n"x":]}' }), (e) =>
+    e.name === "RdfSyntaxError" && e.details.line === 2 && e.details.column === 5 && e.details.offset === 13);
   for (const context of [{ count: "urn:count" }, '{"count":"urn:count"}']) {
     const arrays = cg.call("rdf_serialize", { ...options, context, compact_arrays: false });
     assert.deepEqual(JSON.parse(arrays.data)["@graph"][0]["@graph"], [{ "@id": base + "x", count: [5] }]);
