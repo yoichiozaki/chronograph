@@ -217,7 +217,7 @@ Versioned knowledge graphs, live queries and exact optimization
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
 - Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0,
   `crates/chronograph-core/tests/data/tck`, run by `cargo test -p chronograph-core --test tck`) passes
-  535 of its 637 scenarios and lists the 102 others with reasons; a scenario that expects an error
+  1165 of its 1337 scenarios and lists the 172 others with reasons; a scenario that expects an error
   passes only with that error, in the phase the TCK names. A reference interpreter on map models checks
   random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
@@ -1162,8 +1162,11 @@ Versioned knowledge graphs, live queries and exact optimization
   sizes and seeds already. `True` and `3.0` are none (#854).
 - **More of Cypher**: the functions `substring`, `left`, `right`, `replace`, `split`, `ltrim`, `rtrim`, `toBoolean`, `log10`, the
   trigonometric functions, `pi` and `e`, the aggregates `stDev`, `stDevP`, `percentileDisc` and `percentileCont`, the operator
-  `^`, the numbers `.5`, `0x1F` and `0o17`, and `r:TYPE` as a test. The vendored part of the openCypher TCK has 1,337 scenarios now
-  instead of 637; 1,165 pass, and each of the others has its reason in a list (#839).
+  `^`, the numbers `.5`, `0x1F` and `0o17`, and `r:TYPE` as a test. The vendored part of the openCypher TCK is twice as large as
+  before (#839).
+- **SPARQL asks other endpoints, through you**: `sparql.query(..., service=function)` and `sparql.update(..., service=, load=)` call your
+  function for `SERVICE` and `LOAD`. Chronograph still opens no connection. A service gets the values that are bound already, a
+  hundred solutions at a time. `sparql.read_results` reads what an endpoint sends, in JSON, XML or TSV (#842).
 - **A limit for the rows of a query**: `max_rows=` of `query`, `execute`, `standing_query` and `query_history` ends a query with
   `LimitExceededError` once a step gives more rows, at the same point on every machine (#840).
 - **Readers of RDF say what they leave out**: JSON-LD and RDF/XML give no triple for some of what a document says, for example for a
