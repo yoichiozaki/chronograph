@@ -56,15 +56,20 @@ WINDOWS_RUSTDOC = {
 }
 
 
+def site_directory(tmp: Path) -> Path:
+    out = tmp / "site"
+    for data in ("demo/data.json", "demo/resilience/data.json"):
+        (out / data).parent.mkdir(parents=True, exist_ok=True)
+        (out / data).write_text("{}", encoding="utf-8")
+    return out
+
+
 class SiteBuild(unittest.TestCase):
     def setUp(self) -> None:
         (ROOT / "build").mkdir(exist_ok=True)
         self.tmp = Path(tempfile.mkdtemp(prefix="test-site-", dir=ROOT / "build"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.out = self.tmp / "site"
-        for data in ("demo/data.json", "demo/resilience/data.json"):
-            (self.out / data).parent.mkdir(parents=True, exist_ok=True)
-            (self.out / data).write_text("{}", encoding="utf-8")
+        self.out = site_directory(self.tmp)
         self.stale = self.out / "playground" / "chronograph.wasm"
         self.stale.parent.mkdir(parents=True)
         self.stale.write_bytes(b"\0asm\x01\0\0\0 engine of an earlier build")
@@ -290,10 +295,7 @@ class Pages(unittest.TestCase):
         (ROOT / "build").mkdir(exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix="test-pages-", dir=ROOT / "build"))
         cls.addClassCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        cls.out = tmp / "site"
-        for data in ("demo/data.json", "demo/resilience/data.json"):
-            (cls.out / data).parent.mkdir(parents=True, exist_ok=True)
-            (cls.out / data).write_text("{}", encoding="utf-8")
+        cls.out = site_directory(tmp)
         engine = tmp / "chronograph_wasm.wasm"
         engine.write_bytes(ENGINE)
         icon = f'<img src="{build_site.SITE}/assets/icon.svg">'

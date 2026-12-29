@@ -14,17 +14,12 @@ import { PRECISION, STEP } from "../../site/demo/constellation/orbits.js";
 import * as constellation from "../../scripts/bench_constellation.mjs";
 import * as studio from "../../scripts/bench_ontology_studio.mjs";
 import { UsageError } from "../../scripts/demo_bench.mjs";
+import { checks, wasm } from "./checks.mjs";
 
-const wasm = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const module = await WebAssembly.compile(await readFile(wasm));
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const out = `${root}build/test-demo-benchmarks`;
-let checks = 0;
-const check = async (label, fn) => {
-  await fn();
-  checks += 1;
-  console.log(`ok - benchmarks of the demos: ${label}`);
-};
+const { check, count } = checks("benchmarks of the demos");
 
 /** An engine whose answers pass through `change(op, fields, answer)`, which may return another. */
 async function engine(change = () => undefined) {
@@ -318,4 +313,4 @@ await check("a run of the scripts writes what it measured", async () => {
 });
 
 await rm(out, { recursive: true, force: true });
-console.log(`all ${checks} checks passed`);
+console.log(`all ${count()} checks passed`);

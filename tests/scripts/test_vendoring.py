@@ -10,7 +10,6 @@ import io
 import os
 import subprocess
 import sys
-import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -23,6 +22,7 @@ import vendor_w3c_rdf
 import vendor_w3c_shacl
 import vendor_w3c_sparql
 import vendoring
+from _helpers import temporary_directory
 
 REAL_ROOT = Path(__file__).resolve().parents[2]
 CRLF = b"<s> <p> <o> .\r\n"
@@ -110,13 +110,10 @@ class Refresh(unittest.TestCase):
     )
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # git's objects are read-only
-        self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name)
+        self.tmp = temporary_directory(self, ignore_cleanup_errors=True)  # git's objects are read-only
         # Reading a clone starts git twice; the runs with one clone share what it said.
         patcher = mock.patch.object(vendoring, "Clone", functools.cache(vendoring.Clone))
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.enterContext(patcher)
 
     def clone(self, name: str, files: dict[str, bytes]) -> Path:
         root = self.tmp / name
@@ -138,8 +135,7 @@ class Refresh(unittest.TestCase):
             (self.dest / file).parent.mkdir(parents=True, exist_ok=True)
             (self.dest / file).write_bytes(data)
         patcher = mock.patch.object(module, "DEST", self.dest)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.enterContext(patcher)
         return old
 
     def content(self) -> dict[str, bytes]:

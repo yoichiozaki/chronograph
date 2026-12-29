@@ -35,6 +35,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import dev_python
 import verify
+from _helpers import temporary_directory
 
 REAL_ROOT = Path(__file__).resolve().parents[2]
 CARGO_ZERO = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out\n"
@@ -541,9 +542,7 @@ class ArtifactMetadata(unittest.TestCase):
                 *verify.LICENSE_FILES,
             )
         }
-        patcher = mock.patch.object(verify, "repository_files", self.at)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.enterContext(mock.patch.object(verify, "repository_files", self.at))
 
     def at(self, *places: str) -> dict[str, bytes]:
         below = tuple(f"{place}/" for place in places)
@@ -1064,9 +1063,7 @@ class Fingerprint(unittest.TestCase):
     those, wherever the checkout lies."""
 
     def checkout(self, *above: str) -> Path:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name, *above)
+        root = temporary_directory(self).joinpath(*above)
         for name, text in {**INPUTS, **dict.fromkeys(NO_INPUTS, "generated\n")}.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_bytes(text.encode())
@@ -1162,13 +1159,9 @@ class RunnerGate(unittest.TestCase):
     profile."""
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
+        root = temporary_directory(self)
         for name, value in (("ROOT", root), ("EVIDENCE_ROOT", root / "evidence")):
-            patcher = mock.patch.object(verify, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+            self.enterContext(mock.patch.object(verify, name, value))
         self.runner = verify.Runner("selftest", dict(os.environ), "fixture")
 
     def run_step(self, output: str, **kwargs: object) -> verify.StepResult:
@@ -1416,14 +1409,10 @@ class SiteTests(unittest.TestCase):
     """The quick profile runs tests/site with the tool environment, gated like every unittest suite."""
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
+        root = temporary_directory(self)
         self.tests = root / "tests" / "site" / "test_build_site.py"
         for name, value in (("ROOT", root), ("EVIDENCE_ROOT", root / "evidence"), ("SITE_TESTS", self.tests)):
-            patcher = mock.patch.object(verify, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+            self.enterContext(mock.patch.object(verify, name, value))
         self.runner = verify.Runner("selftest", dict(os.environ), "fixture")
 
     def site_tests(self, body: str | None = None) -> verify.StepResult:
@@ -1453,12 +1442,8 @@ class DependencyChecks(unittest.TestCase):
     """Advisories and the license inventory cover every Cargo workspace, with attribution."""
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        patcher = mock.patch.object(verify, "ROOT", self.root)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.root = temporary_directory(self)
+        self.enterContext(mock.patch.object(verify, "ROOT", self.root))
         self.workspaces: list[tuple[str, Path]] = []
         for workspace, directory in (("root", "."), ("benchmark", "crates/bench"), ("GPU", "crates/gpu")):
             path = self.root / directory

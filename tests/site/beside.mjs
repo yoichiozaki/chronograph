@@ -8,14 +8,10 @@ import { load } from "../../site/playground/chronograph.js";
 import { ByHand } from "../../site/demo/beside/by_hand.js";
 import { town } from "../../site/demo/beside/town.js";
 import { WithChronograph } from "../../site/demo/beside/with_chronograph.js";
+import { checks, wasm as engine } from "./checks.mjs";
 
-const wasm = await readFile(process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm");
-let checks = 0;
-const check = async (label, fn) => {
-  await fn();
-  checks += 1;
-  console.log(`ok - beside: ${label}`);
-};
+const wasm = await readFile(engine);
+const { check, count } = checks("beside");
 
 /** The times from the station, by going over all roads until nothing changes any more. */
 function relaxed({ places, roads, station }, closed) {
@@ -146,5 +142,5 @@ for (const which of ["hand", "chronograph"]) {
   });
 }
 
-console.log(`${checks} checks passed`);
+console.log(`${count()} checks passed`);
 process.exit(0); // the channel of the worker stays open
