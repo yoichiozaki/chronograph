@@ -35,7 +35,7 @@
 //! let rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 //! assert!(r.contains("http://ex/tom", rdf_type, "http://ex/Animal"));
 //! let steps = r.explain("http://ex/tom", rdf_type, "http://ex/Animal")?.unwrap();
-//! assert_eq!(steps[0].rule, Some("cax-sco"));
+//! assert_eq!(steps[0].rule.as_deref(), Some("cax-sco"));
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 
@@ -48,8 +48,8 @@ mod repair;
 mod rules;
 
 pub use align::{
-    AlignOptions, Correspondence, EntityKind, Evaluation, Relation, Vocabulary, align, evaluate,
-    isub, normalize,
+    AlignOptions, Correspondence, EntityKind, Evaluation, Relation, Vocabulary, align, align_on,
+    evaluate, isub, normalize,
 };
 pub use generate::{NAMESPACE_A, NAMESPACE_B, PairOptions, SyntheticPair, generate_pair};
 pub use integrate::{
@@ -60,7 +60,7 @@ pub use reasoner::{
     EntailmentChanges, EntailmentCounts, Entailments, Explanation, ExplanationKind,
     ExplanationStep, INFERRED_ATTRIBUTE, Inconsistency, Reasoner, history,
 };
-pub use repair::{Conflict, Removal, Repair, RepairMethod, RepairOptions, repair};
+pub use repair::{Conflict, Removal, Repair, RepairMethod, RepairOptions, repair, repair_on};
 pub use rules::{RuleInfo, RuleTable, rule_table};
 
 /// The `rdf:type` IRI.

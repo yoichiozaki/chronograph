@@ -21,7 +21,7 @@ fn seed(a: &Args) -> Result<u64, ApiError> {
     })
 }
 
-fn max_solutions(a: &Args) -> Result<Option<u64>, ApiError> {
+pub(crate) fn max_solutions(a: &Args) -> Result<Option<u64>, ApiError> {
     Ok(match a.opt("max_solutions") {
         Some(_) => Some(a.u64("max_solutions")?),
         None => None,

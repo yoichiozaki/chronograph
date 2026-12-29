@@ -3411,6 +3411,72 @@ fn exact_results_are_rational_strings() {
     assert_eq!(name(&e), "InvalidValueError");
 }
 
+#[test]
+fn integer_programs_are_solved_with_their_tree() {
+    let mut s = Session::new();
+    // maximize 5x + 4y subject to 6x + 5y <= 9: 15/2 with x = 3/2, and 5 in integers.
+    let program =
+        r#""objective":{"x":5,"y":4},"constraints":[[{"x":6,"y":5},"<=",9]],"maximize":true"#;
+    let solve = |more: &str| format!(r#"{{"op":"linear_program",{program}{more}}}"#);
+    let relaxed = ok(&mut s, &solve(""));
+    assert_eq!(text(relaxed.at("objective")), "15/2");
+    assert_eq!(relaxed.at("tree"), &Json::Null);
+    let whole = ok(&mut s, &solve(r#","integers":["x",1]"#));
+    assert_eq!(text(whole.at("objective")), "5/1");
+    assert_eq!(
+        whole.at("by_name").at("x").to_text(),
+        r#"{"x":"1/1","y":"0/1"}"#
+    );
+    let tree = whole.at("tree").to_text();
+    let root = r#"[{"kind":"branch","variable":0,"at":"1/1","children":[1,"#;
+    assert!(tree.starts_with(root), "{tree}");
+    assert!(
+        tree.contains(r#"{"kind":"infeasible","duals":{"0":""#),
+        "{tree}"
+    );
+    let nodes = int(whole.at("stats").at("nodes"));
+    let budget = |max: i128| solve(&format!(r#","integers":[0,1],"max_nodes":{max}"#));
+    assert_eq!(ok(&mut s, &budget(nodes)), whole);
+    let e = err(&mut s, &budget(1));
+    assert_eq!(name(&e), "ConvergenceError");
+    assert_eq!(int(e.at("iterations")), 1);
+    assert_eq!(text(e.at("bound")), "15/2");
+    assert_eq!(text(e.at("best_objective")), "5/1");
+    assert_eq!(e.at("best_x").to_text(), r#"["1/1","0/1"]"#);
+    let e = err(&mut s, &budget(0));
+    for key in ["best_objective", "best_x", "bound"] {
+        assert_eq!(e.at(key), &Json::Null);
+    }
+
+    // The same under a handle, with integers that are declared later.
+    let made = ok(&mut s, &format!(r#"{{"op":"lp_create",{program}}}"#));
+    let handle = int(made.at("program"));
+    let update = |more: &str| format!(r#"{{"op":"lp_update","program":{handle},{more}}}"#);
+    ok(&mut s, &update(r#""integers":{"x":true,"1":true}"#));
+    let run = format!(r#"{{"op":"lp_solve","program":{handle}}}"#);
+    assert_eq!(ok(&mut s, &run), whole);
+    ok(
+        &mut s,
+        &update(r#""add_variables":{"z":[3,0,"5/2"]},"integers":{"x":false,"y":false,"z":true}"#),
+    );
+    assert_eq!(text(ok(&mut s, &run).at("objective")), "27/2");
+    for (bad, class) in [
+        (update(r#""integers":{"x":1}"#), "RequestError"),
+        (update(r#""integers":["x"]"#), "RequestError"),
+        (update(r#""integers":{"w":true}"#), "RequestError"),
+        (update(r#""integers":{"3":true}"#), "InvalidValueError"),
+        (solve(r#","integers":[2]"#), "InvalidValueError"),
+        (solve(r#","integers":["w"]"#), "RequestError"),
+        (solve(r#","integers":[true]"#), "RequestError"),
+        (
+            solve(r#","integers":["x"],"cost_ranges":["x"]"#),
+            "InvalidValueError",
+        ),
+    ] {
+        assert_eq!(name(&err(&mut s, &bad)), class, "{bad}");
+    }
+}
+
 /// The basis of a result, as the field of a request.
 fn basis(result: &Json) -> String {
     result.at("basis").to_text()

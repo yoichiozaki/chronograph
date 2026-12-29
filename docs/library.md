@@ -84,7 +84,7 @@ assert width >= alg.clique_number(club) - 1
 - **Errors.** `NodeNotFoundError` for unknown IDs, `GraphKindError` for the wrong graph kind,
   `NotConnectedError` (a `ValueError`) when a measure needs a connected graph,
   `ConvergenceError` (a `RuntimeError`) when an iteration does not converge within its budget or an
-  exact optimization needs more than `max_pivots`, and `InvalidValueError` for invalid parameters or a graph without nodes where the result is
+  exact optimization needs more than `max_pivots` or `max_nodes`, and `InvalidValueError` for invalid parameters or a graph without nodes where the result is
   undefined. Exact exponential algorithms refuse inputs beyond their documented size limit with
   `InvalidValueError` instead of running for hours. Functions that work on a dense matrix (`n^2`
   numbers, 80 GB for 100,000 nodes) raise `LimitExceededError` before they start if the system has no
@@ -418,8 +418,8 @@ arithmetic before they return, and which `verify` of the result checks again; se
 
 | Function | Method | Cost |
 |---|---|---|
-| `LinearProgram`, `LinearProgramBasis` | A program to change (`set_cost`, `set_bounds`, `set_rhs`, `add_variable`, `add_constraint`) and to solve again from the basis of an earlier result ([scenarios](linear-programming.md#scenarios)); variables and constraints can have [names](linear-programming.md#names); the answers are those of `linear_program` | the pivots from that basis to an optimal one, and the exact check |
-| `linear_program` | Dual and primal simplex in floating point for a basis, whose exact solution proves the answer or leads to another one; the exact simplex continues where that gets stuck (Bland's rule after degenerate runs); returns a `LinearProgramResult` with duals, Farkas multipliers or an unbounded ray, and with [`rhs_range` and `cost_range`](linear-programming.md#how-far-a-price-holds) on request | simplex pivots on a sparse LU; exact work grows with the size of the numbers |
+| `LinearProgram`, `LinearProgramBasis` | A program to change (`set_cost`, `set_bounds`, `set_integer`, `set_rhs`, `add_variable`, `add_constraint`) and to solve again from the basis of an earlier result ([scenarios](linear-programming.md#scenarios)); variables and constraints can have [names](linear-programming.md#names); the answers are those of `linear_program` | the pivots from that basis to an optimal one, and the exact check |
+| `linear_program` | Dual and primal simplex in floating point for a basis, whose exact solution proves the answer or leads to another one; the exact simplex continues where that gets stuck (Bland's rule after degenerate runs); returns a `LinearProgramResult` with duals, Farkas multipliers or an unbounded ray, and with [`rhs_range` and `cost_range`](linear-programming.md#how-far-a-price-holds) on request. With `integers`, [branch and bound](linear-programming.md#integer-programs) on it, with a tree of certificates | simplex pivots on a sparse LU; exact work grows with the size of the numbers. With integers, that for each node, whose number can grow exponentially |
 | `multicommodity_flow` | Maximum total, maximum concurrent or minimum-cost flow of several commodities through shared capacities (the weights), by path column generation from the paths of a multiplicative-weights method, with exact pricing at the end; returns a `MulticommodityFlowResult` with edge lengths and potentials as certificate. One commodity gives `maximum_flow_value` exactly. `start` takes the paths of an [earlier result](linear-programming.md#a-flow-from-an-earlier-result) | one master problem and one Dijkstra search per source and round |
 
 ## Communities

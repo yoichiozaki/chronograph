@@ -1237,6 +1237,15 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Small versions of a long history**: indexes and searches on a small version take time and memory for its own nodes and edges, no
   longer for every name that the history has had. In a branch of ten nodes after an import of 100,000, `triangles` took
   749 microseconds and takes 1.8 (#856).
+- **Ontologies that are graphs of one dataset**: `ontology.align`, `repair` and `integrate` take `left_graph` and `right_graph`: the default
+  graph, a named graph, or several that are read as one, also of one snapshot. `integrate` takes `graph`, the graph that gets the
+  result ([guide](docs/ontology.md#two-ontologies-in-one-dataset), #851).
+- **Limits for shapes, and two more variables**: `max_solutions=` of `shacl.validator` and `shacl.history` bounds what each step of a
+  SPARQL constraint may give, also when the validator follows a version; the error names the shape. Constraints may use
+  `$currentShape` and `GRAPH $shapesGraph`, so all 23 tests of the W3C for SHACL-SPARQL pass (#852).
+- **JSON-LD whose context is somewhere else**: `shacl.Shapes` takes `contexts`, `expand_context` and `rdf_direction`, and `text`, `diff` and
+  `merge` on the command line take `--contexts URL=FILE` and `--expand-context FILE`. `merge --shapes` checks snapshot files that hold
+  RDF, too, and is an error for others; before, it ignored the option (#849).
 - **Since when does this follow, and which release broke that shape?** `timeline(versions)` of `Datalog`, `ontology.Reasoner` and
   `shacl.Validator` gives what came and went with each version. `cg.datalog_history`, `ontology.history` and `shacl.history` say from
   which version to which each fact, triple or result was there, as `query_history` does for queries (#850).
@@ -1259,6 +1268,23 @@ Versioned knowledge graphs, live queries and exact optimization
   candidates and how many there are, with `run=True` also how many each step looked at and gave, and whether a standing query of the
   text is maintained. The plan comes from the code that runs the query. [Slow queries](docs/slow-queries.md) reads three plans and
   makes the queries fast. In Rust `query::explain` and `sparql::explain`, in WebAssembly `query_explain` and `sparql_explain` (#862).
+- **Rules of your own for the reasoner**: `ontology.reasoner` and `ontology.history` take `rules=`, Datalog clauses that join the fixpoint of the
+  profile. What they derive counts for every question, for `explain`, `materialize` and a SHACL validator on the reasoner, and
+  `at` keeps it up to date ([guide](docs/ontology.md#rules-of-your-own)). `Datalog.relation` and `count` take a pattern and read only
+  the facts that agree with it: `d.relation("reach", ("a", None))`. `ontology.repair` and `integrate` take `max_updates`, `max_facts` and
+  `max_work`; an exact repair that needs more than 10,000 updates of the reasoner ends as a greedy one with its reason. In Rust,
+  `relation` and `rule` of an `ExplanationStep` are `Cow<'static, str>` (#904).
+- **Exact integer programs**: variables of `linear_program` and `LinearProgram` can be integers (`integers=`, `add_variable(..., integer=True)`,
+  `set_integer`). The answer is the exact optimum, `infeasible` or `unbounded`. `result.tree` proves an optimum or that there is none,
+  and `verify` checks it without the solver. `max_nodes` and `max_pivots` limit the search, and the `ConvergenceError` then has the best
+  point so far and a bound that no point can beat. This is for dozens of integer variables, not for thousands
+  ([guide](docs/linear-programming.md#integer-programs), #906).
+- **SHACL answers more**: `Validator.focus_node_counts` says how many nodes each shape has looked at, zero included, so a misspelled
+  target shows. `severity_counts` counts the results. `check(node, shape)` validates one node against any shape, `explain(result)`
+  gives the results of the shapes inside that made a value fail, and `report(details=True)` has them as `sh:detail`.
+  `shacl.Shapes` takes `imports=`, the graphs that `owl:imports` can name; nothing is fetched, and `missing_imports` has the others.
+  Reports say `sh:shapesGraphWellFormed true`. Compiled shapes keep the snapshot or the triples that they come from
+  ([guide](docs/shacl.md), #903).
 - **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as
   before then. The six formats of RDF can be opened and saved (#832). Every index of the library and standing queries can follow a
   branch, the conflicts of a merge can be settled one by one, by a side or a value of your own, and half characters are refused where

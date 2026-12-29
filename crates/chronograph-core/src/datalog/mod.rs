@@ -91,7 +91,7 @@
 //! ```
 
 mod changes;
-mod compile;
+pub(crate) mod compile;
 mod edb;
 mod eval;
 mod forecast;
@@ -110,6 +110,8 @@ use crate::rdf::Graphs;
 use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::VersionId;
+
+pub(crate) use syntax::Label;
 
 use compile::{Program, RelId, RelInfo};
 use eval::{Counters, Env, Limits, RawKind, Rel, Stop, Store};
@@ -374,15 +376,15 @@ impl Datalog {
         Self::build_compiled(snapshot, compile::compile(program)?, options)
     }
 
-    /// [`Datalog::build_with`] for a rule set of this crate whose `triple/3` is one RDF graph, the
-    /// union of the selected graphs: their triples alone, with predicates instead of edge keys.
+    /// [`Datalog::build_with`] for a compiled rule set of this crate whose `triple/3` is one RDF
+    /// graph, the union of the selected graphs: their triples alone, with predicates instead of edge
+    /// keys.
     pub(crate) fn build_on(
         snapshot: &Snapshot,
         graphs: &Graphs,
-        program: &str,
+        mut program: Program,
         options: DatalogOptions,
     ) -> Result<Self> {
-        let mut program = compile::compile_rules(program)?;
         program.graphs = Some(graphs.clone());
         Self::build_compiled(snapshot, program, options)
     }
@@ -673,19 +675,54 @@ impl Datalog {
         }
     }
 
-    fn ids(&self, rel: RelId, tuple: &[Term]) -> Result<Option<Vec<u32>>> {
-        let arity = self.inner.program.rels[rel].arity;
-        if tuple.len() != arity {
+    fn check_arity(&self, rel: RelId, columns: usize) -> Result<()> {
+        let info = &self.inner.program.rels[rel];
+        if columns != info.arity {
             return Err(Error::InvalidArgument(format!(
-                "relation {:?} has {arity} column(s), not {}",
-                &*self.inner.program.rels[rel].name,
-                tuple.len()
+                "relation {:?} has {} column(s), not {columns}",
+                &*info.name, info.arity
             )));
         }
+        Ok(())
+    }
+
+    fn ids(&self, rel: RelId, tuple: &[Term]) -> Result<Option<Vec<u32>>> {
+        self.check_arity(rel, tuple.len())?;
         Ok(tuple
             .iter()
             .map(|t| self.inner.store.dict.lookup(t))
             .collect())
+    }
+
+    /// Calls `f` for every stored fact that agrees with `pattern`: the range of the tree that
+    /// starts with the leading values, filtered by the values after the first gap.
+    fn matching(
+        &self,
+        rel: RelId,
+        pattern: &[Option<Term>],
+        mut f: impl FnMut(&[u32]),
+    ) -> Result<()> {
+        self.check_arity(rel, pattern.len())?;
+        let mut prefix = Vec::new();
+        let mut rest = Vec::new();
+        for (column, value) in pattern.iter().enumerate() {
+            let Some(value) = value else { continue };
+            let Some(id) = self.inner.store.dict.lookup(value) else {
+                return Ok(());
+            };
+            if prefix.len() == column {
+                prefix.push(id);
+            } else {
+                rest.push((column, id));
+            }
+        }
+        self.inner.store.rels[rel].facts.scan(&prefix, &mut |t, _| {
+            if rest.iter().all(|(column, id)| t[*column] == *id) {
+                f(t);
+            }
+            true
+        });
+        Ok(())
     }
 
     /// The facts of a relation the program defines, sorted (in the order of [`Term`], column
@@ -713,6 +750,34 @@ impl Datalog {
     pub fn count(&self, name: &str) -> Result<usize> {
         let rel = self.defined(name)?;
         Ok(self.inner.store.rels[rel].len())
+    }
+
+    /// The facts of [`Datalog::relation`] that agree with `pattern`, in the same order: a value
+    /// for each column, `None` for any. Reads the facts that start with the leading values and
+    /// goes through them for the values after the first `None`, so `[Some(a), None]` costs what
+    /// `a` has and `[None, Some(b)]` a pass over the relation. `InvalidArgument` for an unknown
+    /// relation or a wrong arity.
+    pub fn relation_matching(
+        &self,
+        name: &str,
+        pattern: &[Option<Term>],
+    ) -> Result<Vec<Vec<Term>>> {
+        let rel = self.defined(name)?;
+        let dict = &self.inner.store.dict;
+        let mut out: Vec<Vec<Term>> = Vec::new();
+        self.matching(rel, pattern, |t| {
+            out.push(t.iter().map(|id| dict.term(*id).clone()).collect());
+        })?;
+        cancel::stable_sort_by(&mut out, Ord::cmp);
+        Ok(out)
+    }
+
+    /// Number of facts of [`Datalog::relation_matching`], counted without building them.
+    pub fn count_matching(&self, name: &str, pattern: &[Option<Term>]) -> Result<usize> {
+        let rel = self.defined(name)?;
+        let mut n = 0;
+        self.matching(rel, pattern, |_| n += 1)?;
+        Ok(n)
     }
 
     /// Whether the fact holds. `InvalidArgument` for an unknown relation or a wrong arity.

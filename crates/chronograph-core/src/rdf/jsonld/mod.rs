@@ -117,6 +117,14 @@ impl Options {
         to_rdf::convert(&processor, nodes)
     }
 
+    /// The prefixes that a document declares, as in [`declared_prefixes`](super::declared_prefixes), with those of
+    /// the contexts that these options supply.
+    pub fn declared_prefixes(&self, text: &str, base: Option<&str>) -> Result<Prefixes> {
+        let mut found = Prefixes::new();
+        self.read_dataset(text, base, None, Some(&mut found))?;
+        Ok(found)
+    }
+
     fn processor<'a>(
         &'a self,
         text: &'a str,

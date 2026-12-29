@@ -11,7 +11,7 @@ use chronograph_core::algorithms::{
     RationalEdge, multicommodity_flow_from, multicommodity_flow_with,
 };
 use chronograph_core::lp::{
-    Goal, LinearProgram, LpBasis, LpOptions, LpSolution, LpStatus, Relation,
+    Goal, LinearProgram, LpBasis, LpNode, LpOptions, LpSolution, LpStatus, Relation,
 };
 use chronograph_core::{BigInt, Error, Rational, Snapshot};
 
@@ -26,7 +26,7 @@ pub(crate) fn rational_json(r: &Rational) -> Json {
     Json::Str(format!("{}/{}", r.numer(), r.denom()))
 }
 
-fn rationals(values: &[Rational]) -> Json {
+pub(crate) fn rationals(values: &[Rational]) -> Json {
     Json::Arr(values.iter().map(rational_json).collect())
 }
 
@@ -362,8 +362,8 @@ fn add_constraints(a: &Args, key: &str, lp: &mut LinearProgram) -> Result<(), Ap
     Ok(())
 }
 
-/// The program of `linear_program` and `lp_create`: `objective`, `constraints`, `bounds` and
-/// `maximize`, as in Python.
+/// The program of `linear_program` and `lp_create`: `objective`, `constraints`, `bounds`, `integers`
+/// and `maximize`, as in Python.
 pub(crate) fn read_program(a: &Args) -> Result<LinearProgram, ApiError> {
     let costs = items(a.req("objective")?, &a.field("objective"))?
         .into_iter()
@@ -413,6 +413,12 @@ pub(crate) fn read_program(a: &Args) -> Result<LinearProgram, ApiError> {
     for ((name, cost), pair) in costs.into_iter().zip(pairs) {
         add_variable(&mut lp, name, cost, pair)?;
     }
+    let integers = asked(a, "integers", ("variable", n), &|name| {
+        lp.variable_named(name)
+    })?;
+    for j in integers.into_iter().flatten() {
+        lp.set_integer(j, true)?;
+    }
     add_constraints(a, "constraints", &mut lp)?;
     Ok(lp)
 }
@@ -431,7 +437,8 @@ pub(crate) fn program_json(handle: u64, lp: &LinearProgram) -> Json {
 }
 
 /// `old` with the changes of an `lp_update` request: `costs`, `bounds` and `rhs` by position or name,
-/// then the new variables (`[cost, lower, upper]`) and constraints, in lists or by name.
+/// then the new variables (`[cost, lower, upper]`) in a list or by name, `integers` (a bool for each
+/// variable, also a new one) and the new constraints, in a list or by name.
 pub(crate) fn update_program(a: &Args, old: &LinearProgram) -> Result<LinearProgram, ApiError> {
     let mut lp = old.clone();
     let variable = |name: &str| old.variable_named(name);
@@ -457,6 +464,17 @@ pub(crate) fn update_program(a: &Args, old: &LinearProgram) -> Result<LinearProg
             let upper = optional_rational(upper, &format!("{what}[2]"))?;
             add_variable(&mut lp, name, cost, (lower, upper))?;
         }
+    }
+    let named = |name: &str| lp.variable_named(name);
+    let flag = |x: &Json, what: &str| match x {
+        Json::Bool(b) => Ok(*b),
+        other => Err(ApiError::request(format!(
+            "{what} must be a boolean, not {}",
+            type_name(other)
+        ))),
+    };
+    for (j, integer) in by_key(a, "integers", &named, flag)? {
+        lp.set_integer(j, integer)?;
     }
     add_constraints(a, "add_constraints", &mut lp)?;
     Ok(lp)
@@ -523,7 +541,40 @@ fn named_json<'a>(values: &[Rational], name: impl Fn(usize) -> Option<&'a str>) 
     )
 }
 
-/// Solves `lp` with the request's `float_guidance` and `max_pivots`, from its `basis` if it has
+/// The tree of an integer program ([`LpNode`]), with the constraints of `duals` by position.
+fn tree_json(tree: &[LpNode]) -> Json {
+    let sparse = |duals: &[(usize, Rational)]| {
+        let entries = duals.iter().map(|(i, y)| (i.to_string(), rational_json(y)));
+        Json::Obj(entries.collect())
+    };
+    let nodes = tree.iter().map(|node| match node {
+        LpNode::Branch {
+            variable,
+            at,
+            children,
+        } => obj([
+            ("kind", Json::Str("branch".into())),
+            ("variable", uint(*variable as u128)),
+            ("at", Json::Str(format!("{at}/1"))),
+            (
+                "children",
+                Json::Arr(children.iter().map(|&i| uint(i as u128)).collect()),
+            ),
+        ]),
+        LpNode::Bound { bound, duals } => obj([
+            ("kind", Json::Str("bound".into())),
+            ("bound", rational_json(bound)),
+            ("duals", sparse(duals)),
+        ]),
+        LpNode::Infeasible { duals } => obj([
+            ("kind", Json::Str("infeasible".into())),
+            ("duals", sparse(duals)),
+        ]),
+    });
+    Json::Arr(nodes.collect())
+}
+
+/// Solves `lp` with the request's `float_guidance`, `max_pivots` and `max_nodes`, from its `basis` if it has
 /// one. The answer has the ranges that `rhs_ranges` and `cost_ranges` ask for, and `by_name` if the
 /// program has names.
 pub(crate) fn solve_program(a: &Args, lp: &LinearProgram) -> Result<Json, ApiError> {
@@ -538,7 +589,8 @@ pub(crate) fn solve_program(a: &Args, lp: &LinearProgram) -> Result<Json, ApiErr
     })?;
     let options = LpOptions::new()
         .with_float_guidance(a.bool_or("float_guidance", true)?)
-        .with_max_pivots(a.opt_u32("max_pivots")?);
+        .with_max_pivots(a.opt_u32("max_pivots")?)
+        .with_max_nodes(a.opt_u32("max_nodes")?);
     let s = match a.opt("basis") {
         None => lp.solve_with(options)?,
         Some(basis) => {
@@ -574,8 +626,10 @@ pub(crate) fn solve_program(a: &Args, lp: &LinearProgram) -> Result<Json, ApiErr
                 ("basis_repairs", uint(u128::from(stats.basis_repairs))),
                 ("refinements", uint(u128::from(stats.refinements))),
                 ("exact_solves", uint(u128::from(stats.exact_solves))),
+                ("nodes", uint(u128::from(stats.nodes))),
             ]),
         ),
+        ("tree", s.tree().map_or(Json::Null, tree_json)),
     ];
     if let Some(rhs) = rhs {
         let ranges = ranges_json(&s, &rhs, |i| s.rhs_range(lp, i))?;

@@ -300,6 +300,14 @@ class TestRequirements(unittest.TestCase):
             allowed = verify.python_suite_skips(version, numpy=version == verify.NUMPY_PYTHON)
             self.assertEqual(skips, allowed, version)
 
+    def test_nothing_follows_the_end_of_a_test_file(self) -> None:
+        """What stands behind the call of ``main`` belongs to the ``if`` or comes too late, and never runs."""
+        guard = 'if __name__ == "__main__":'
+        for path in sorted((verify.ROOT / "tests").glob("*/test_*.py")):
+            _, found, rest = path.read_text(encoding="utf-8").partition(f"\n{guard}\n")
+            with self.subTest(path.name):
+                self.assertEqual(rest, "    unittest.main()\n" if found else "")
+
     def test_the_python_tests_skip_for_no_other_reason(self) -> None:
         reasons = set()
         for file in (REAL_ROOT / "tests" / "python").glob("*.py"):

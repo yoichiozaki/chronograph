@@ -1250,8 +1250,15 @@ pub(crate) struct ProgramText {
     pub(crate) clause_rules: Vec<&'static str>,
 }
 
-/// The Datalog program of a profile.
-pub(crate) fn program(profile: Profile) -> ProgramText {
+/// Whether a rule of a profile, or one of their helpers, has this name.
+pub(crate) fn is_rule_name(name: &str) -> bool {
+    let mut all = [Profile::Rdfs, Profile::OwlRl].into_iter().flat_map(rules);
+    all.any(|r| r.name == name)
+}
+
+/// The Datalog program of a profile. `own`: whether other rules follow, which can derive triples
+/// with literals that no graph holds. Then the literals are those of the entailed triples.
+pub(crate) fn program(profile: Profile, own: bool) -> ProgramText {
     let mut text = String::new();
     let mut clause_rules = Vec::new();
     for r in rules(profile) {
@@ -1260,6 +1267,9 @@ pub(crate) fn program(profile: Profile) -> ProgramText {
             text.push('\n');
             clause_rules.push(r.name);
         }
+    }
+    if own {
+        text = text.replace("triple(_, _, X)", "t(_, _, X)");
     }
     ProgramText { text, clause_rules }
 }

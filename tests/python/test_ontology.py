@@ -1333,6 +1333,26 @@ class Repairs(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             ontology.repair(self.a, self.b, self.alignment, method="optimal")  # type: ignore[arg-type]
 
+    def test_limits_of_the_reasoner_and_of_its_updates(self) -> None:
+        def integrated(*args: Any, **limits: Any) -> Any:
+            return ontology.integrate(*args, **limits).repair
+
+        updates = ontology.repair(self.a, self.b, self.alignment).updates
+        for run in (ontology.repair, integrated):
+            enough = run(self.a, self.b, self.alignment, max_updates=updates)
+            self.assertEqual((enough.method, enough.updates, enough.reason), ("exact", updates, None))
+            fewer = run(self.a, self.b, self.alignment, max_updates=updates - 1)
+            self.assertEqual((fewer.method, fewer.loss), ("greedy", 1.0))
+            self.assertEqual(fewer.reason, f"the exact search exceeded max_updates ({updates - 1})")
+            refused: tuple[dict[str, Any], ...] = (
+                {"max_facts": 1},
+                {"max_work": 1},
+                {"max_updates": updates - 1, "method": "exact"},
+            )
+            for limits in refused:
+                with self.subTest(limits), self.assertRaises(cg.LimitExceededError):
+                    run(self.a, self.b, self.alignment, **limits)
+
     def test_exact_repairs_are_minimal_against_enumeration(self) -> None:
         rnd = random.Random(2)
         repaired = 0
@@ -1372,6 +1392,57 @@ class Repairs(unittest.TestCase):
 
 
 class Integrations(unittest.TestCase):
+    def test_two_ontologies_in_the_graphs_of_a_dataset(self) -> None:
+        pair = ontology.generate_pair(4, classes=30, disjointness=0.8)
+        a, b = (rdf.serialize(s, "ntriples") for s in (pair.a, pair.b))
+        rest = "<urn:x> <urn:p> <urn:y> ."
+        s = rdf.parse(f"<urn:a> {{ {a} }} <urn:b> {{ {b} }} <urn:other> {{ {rest} }} {rest}", "trig")
+        graphs: dict[str, Any] = {"left_graph": "urn:a", "right_graph": "urn:b"}
+        found = ontology.align(s, s, threshold=0.4, **graphs)
+        self.assertEqual(found, ontology.align(pair.a, pair.b, threshold=0.4))
+        self.assertEqual(ontology.align(s, s), [])
+        self.assertEqual(ontology.align(s, s, left_graph="urn:a", right_graph="urn:none"), [])
+        several = ontology.align(s, s, left_graph=[None, "urn:a"], right_graph=("urn:b", "urn:other"), threshold=0.4)
+        self.assertEqual(several, found)
+        fix = ontology.repair(s, s, found, **graphs)
+        self.assertEqual(fix, ontology.repair(pair.a, pair.b, found))
+        self.assertTrue(fix.removed)
+
+        expected = ontology.integrate(pair.a, pair.b, found)
+        everything = set(rdf.triples(expected.snapshot))
+        for graph, held in (("urn:a", set(rdf.triples(pair.a))), ("urn:new", set()), (None, set(rdf.triples(s)))):
+            out = ontology.integrate(s, s, found, graph=graph, **graphs)
+            self.assertEqual(set(rdf.triples(out.snapshot, graph)), everything | held)
+            self.assertEqual(out.snapshot.parent_id, s.version_id)
+            self.assertEqual((out.repair, out.correspondences), (expected.repair, expected.correspondences))
+            for other in {None, "urn:a", "urn:b", "urn:other"} - {graph}:
+                self.assertEqual(rdf.triples(out.snapshot, other), rdf.triples(s, other))
+            if graph is not None:
+                self.assertEqual(out.taxonomy.content_digest(), expected.taxonomy.content_digest())
+                self.assertEqual({**out.report, "triples": 0}, {**expected.report, "triples": 0})
+        # The graph of the first ontology is the default.
+        self.assertEqual(
+            ontology.integrate(s, s, found, **graphs).snapshot.content_digest(),
+            ontology.integrate(s, s, found, graph="urn:a", **graphs).snapshot.content_digest(),
+        )
+        with self.assertRaisesRegex(cg.InvalidValueError, "several graphs"):
+            ontology.integrate(s, s, found, left_graph=[None, "urn:a"], right_graph="urn:b")
+        # Without right_graph, the named graphs of b come along; with None, they do not.
+        for options, others in ((dict[str, Any](), {"urn:a", "urn:b", "urn:other"}), ({"right_graph": None}, set())):
+            both = ontology.integrate(pair.a, s, [], **options).snapshot
+            self.assertEqual({q.graph for q in rdf.quads(both)}, {None} | others)
+        wrong: Any
+        for wrong, message in (("", "a graph name must be"), ([], "at least one graph")):
+            for name in ("left_graph", "right_graph"):
+                with self.assertRaisesRegex(cg.InvalidValueError, message):
+                    ontology.align(s, s, **{name: wrong})
+                with self.assertRaisesRegex(cg.InvalidValueError, message):
+                    ontology.repair(s, s, [], **{name: wrong})
+                with self.assertRaisesRegex(cg.InvalidValueError, message):
+                    ontology.integrate(s, s, [], **{name: wrong})
+        with self.assertRaisesRegex(cg.InvalidValueError, "a graph name must be"):
+            ontology.integrate(s, s, [], graph='"text"')
+
     def test_integration_keeps_provenance_through_rdf(self) -> None:
         pair = ontology.generate_pair(4, classes=30)
         found = ontology.align(pair.a, pair.b)
@@ -1467,6 +1538,44 @@ class Integrations(unittest.TestCase):
         self.assertEqual(ontology.integrate(a, b, [cls, reviewed]).report["written"], 2)
         with self.assertRaisesRegex(cg.InvalidValueError, "different evidence.*0.700, manual"):
             ontology.integrate(a, b, [cls, reviewed], vocabulary="skos")
+
+    def test_rules_of_ones_own_take_part_in_the_fixpoint(self) -> None:
+        doc = f"""PREFIX : <{EX}> PREFIX owl: <{OWL}> PREFIX rdfs: <{RDFS}>
+            :ann :parent :bob . :bob :brother :carl . :uncle rdfs:range :Uncle .
+            :Uncle owl:disjointWith :Child ."""
+        rules = f"""@prefix e: <{EX}>.
+            @rule "uncle" t(X, e:uncle, Z) :- t(X, e:parent, Y), t(Y, e:brother, Z).
+            t(X, rdf:type, e:Child) :- triple(X, e:parent, _)."""
+        s = rdf.parse(doc, "turtle")
+        r = ontology.reasoner(s, rules=rules)
+        self.assertEqual((r.own_rules, ontology.reasoner(s).own_rules), (rules, None))
+        self.assertIn((EX + "carl", TYPE, EX + "Uncle"), r)
+        steps = r.explain((EX + "carl", TYPE, EX + "Uncle"))
+        assert steps is not None
+        self.assertEqual(steps[0].rule, "prp-rng")
+        self.assertIn("uncle", [x.rule for x in steps])
+        child = r.explain((EX + "ann", TYPE, EX + "Child"))
+        assert child is not None
+        self.assertEqual((child[0].relation, child[0].rule), ("triple", "rule 2"))
+        self.assertEqual(ontology.reasoner(r.materialize()).triples(), r.triples())
+        # A violation of the profile that only the rules together with it make.
+        g = s.branch()
+        rdf.load_into(g, doc + " :carl :parent :dora .", "turtle")
+        for policy in ("conservative", "dynamic"):
+            moved = r.with_policy(policy).at(g.commit("Carl is a child"))
+            self.assertEqual(moved.mode, "incremental")
+            self.assertEqual([i.rule for i in moved.inconsistencies()], ["cax-dw"])
+            self.assertEqual(moved.triples(), ontology.reasoner(moved.snapshot, rules=rules).triples())
+        with self.assertRaisesRegex(cg.IndexMismatchError, "different rules of one's own"):
+            r.changes(ontology.reasoner(s))
+        # Positions are characters of the rules.
+        with self.assertRaisesRegex(cg.QuerySyntaxError, 'Datalog syntax error at position 5: .*"node"') as e:
+            ontology.reasoner(s, rules="//é\n node(X) :- t(X, _, _).")
+        self.assertEqual(e.exception.position, 5)
+        with self.assertRaisesRegex(cg.QuerySyntaxError, "not stratifiable"):
+            ontology.reasoner(s, rules="t(X, <urn:q>, X) :- t(X, _, _), not t(X, <urn:q>, _).")
+        with self.assertRaises(TypeError):
+            ontology.reasoner(s, rules=["t(X, X, X) :- t(X, _, _)."])  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

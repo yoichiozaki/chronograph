@@ -867,6 +867,38 @@ class Plans(unittest.TestCase):
             sparql.explain(cg.Graph().commit(), "SELECT * { ?s ?p ?o }")
         self.assertIsInstance(plan, cg.QueryPlan)
 
+    def test_explain_asks_a_service_only_in_a_run(self) -> None:
+        near = rdf.parse("<urn:a> <urn:p> <urn:b>, <urn:c> .", "turtle")
+        far = rdf.parse("<urn:b> <urn:q> 1, 2 .", "turtle")
+        asked: list[str] = []
+
+        def service(iri: str, text: str) -> sparql.Solutions:
+            asked.append(iri)
+            return sparql.select(far, text)
+
+        text = "SELECT ?o ?x { ?s <urn:p> ?o SERVICE <urn:far> { ?o <urn:q> ?x } }"
+        step = sparql.explain(near, text, service=service).steps[1]
+        self.assertEqual(asked, [])
+        self.assertEqual((step.kind, step.access, step.binds, step.tried), ("service", "service", ("x",), None))
+        self.assertEqual(step.lookup, "asked for ?o ?x, with the values of ?o")
+        step = sparql.explain(near, text, run=True, service=service).steps[1]
+        self.assertEqual((asked, step.rows, step.tried), (["urn:far"], 2, 1))
+        with self.assertRaisesRegex(cg.InvalidValueError, "SERVICE <urn:far>"):
+            sparql.explain(near, text)
+        silent = sparql.explain(near, text.replace("SERVICE", "SERVICE SILENT"), run=True)
+        self.assertEqual([step.rows for step in silent.steps if step.kind == "service"], [1])
+
+        error = LookupError("no route")
+
+        def failing(iri: str, text: str) -> sparql.Solutions:
+            raise error
+
+        with self.assertRaises(LookupError) as caught:
+            sparql.explain(near, text, run=True, service=failing)
+        self.assertIs(caught.exception, error)
+        with self.assertRaisesRegex(TypeError, "service must be callable, not str"):
+            sparql.explain(near, text, service="urn:far")  # type: ignore[arg-type]
+
 
 class Updates(unittest.TestCase):
     def test_update_operations(self) -> None:
@@ -934,6 +966,15 @@ class Updates(unittest.TestCase):
         rdf.append_into(expected, DATA, "turtle")
         before = g.commit()
         self.assertEqual(before.content_digest(), expected.commit().content_digest())
+        # The function reads what needs more than a format, such as JSON-LD whose context is somewhere else.
+        remote = {"http://far/context": {"@context": {"p": EX + "p"}}}
+        named = '{"@context": "http://far/context", "@id": "", "p": 1}'
+        far = cg.Graph(directed=True, multigraph=True)
+        sparql.update(far, f"LOAD <{EX}far>", load=lambda iri: rdf.parse(named, "jsonld", base=iri, contexts=remote))
+        plain = rdf.parse(f"<{EX}far> <{EX}p> 1 .", "turtle")
+        self.assertEqual(far.commit().content_digest(), plain.content_digest())
+        with self.assertRaises(cg.RdfSyntaxError):
+            sparql.update(far, f"LOAD <{EX}far>", load=lambda _: (named, "jsonld"))
         for name, error in [("bad", cg.RdfSyntaxError), ("missing", KeyError), ("wrong", TypeError)]:
             request = f"CLEAR ALL ; LOAD <{EX}dir/a> ; LOAD <{EX}{name}>"
             with self.subTest(name), self.assertRaises(error):
@@ -2091,35 +2132,3 @@ class W3CSuite(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-    def test_explain_asks_a_service_only_in_a_run(self) -> None:
-        near = rdf.parse("<urn:a> <urn:p> <urn:b>, <urn:c> .", "turtle")
-        far = rdf.parse("<urn:b> <urn:q> 1, 2 .", "turtle")
-        asked = []
-
-        def service(iri: str, text: str) -> sparql.Solutions:
-            asked.append(iri)
-            return _solutions(sparql.query(far, text))
-
-        text = "SELECT ?o ?x { ?s <urn:p> ?o SERVICE <urn:far> { ?o <urn:q> ?x } }"
-        step = sparql.explain(near, text, service=service).steps[1]
-        self.assertEqual(asked, [])
-        self.assertEqual((step.kind, step.access, step.binds, step.tried), ("service", "service", ("x",), None))
-        self.assertEqual(step.lookup, "asked for ?o ?x, with the values of ?o")
-        step = sparql.explain(near, text, run=True, service=service).steps[1]
-        self.assertEqual((asked, step.rows, step.tried), (["urn:far"], 2, 1))
-        with self.assertRaisesRegex(cg.InvalidValueError, "SERVICE <urn:far>"):
-            sparql.explain(near, text)
-        silent = sparql.explain(near, text.replace("SERVICE", "SERVICE SILENT"), run=True)
-        self.assertEqual([step.rows for step in silent.steps if step.kind == "service"], [1])
-
-        error = LookupError("no route")
-
-        def failing(iri: str, text: str) -> sparql.Solutions:
-            raise error
-
-        with self.assertRaises(LookupError) as caught:
-            sparql.explain(near, text, run=True, service=failing)
-        self.assertIs(caught.exception, error)
-        with self.assertRaisesRegex(TypeError, "service must be callable, not str"):
-            sparql.explain(near, text, service="urn:far")  # type: ignore[arg-type]

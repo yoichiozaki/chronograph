@@ -2,28 +2,27 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
-## Checks of the whole library (in progress, 2026-12-29)
+## Checks of the whole library (in progress, 2026-12-30)
 
-The owner asked for a hunt for mistakes by three models (gpt-6.3-astra, Claude Opus 5.6, Gemini 4 Carbon), and for all of them
-to be corrected. Each reviewer has a part of the library: the engine, the query languages, knowledge graphs, algorithms, and the
-browser with the tools. They only read and run small examples. What they find becomes an issue of the milestone "Checks of the
-whole library", grouped by files, so that several people and cloud agents can correct at the same time.
+The owner asked for a hunt for mistakes by three models (gpt-6.3-astra, Claude Opus 5.6, Gemini 4 Carbon), for what is missing and
+what could be simpler, and for all of it to be done. Each reviewer had a part of the library and later that of another one: the
+engine, the query languages, knowledge graphs, algorithms, the bindings, and the browser with the tools. They only read and ran
+small examples. What they found became issues of the milestone "Checks of the whole library", grouped by files, so that several
+people and cloud agents can work at the same time.
 
-- The first round had 158 findings, in 29 issues: #750 to #764, #768, #773 to #783, #786 and #787.
-- Corrected first: wrong answers of SPARQL (#750), a publish that could replace a history (#758), names that a discarded
-  edit leaves behind (#759), and statements that got lost in the new formats (#786). The harness for the W3C suites had
-  skipped manifests without a name, and therefore all of SPARQL 1.0. Its 484 tests are vendored and pass now.
-- Corrected by cloud agents (Claude Opus 5.6 and gpt-6.3-astra), each in a pull request of its own: all others. Their changes
-  have been read, some have been corrected, and they are merged into one branch, so that one run of the CI sees all of them
-  together. Pull requests into such a branch start no CI.
-- What came out of reading them: a check of both operands of `AND` had broken the usual guard of a division (#787, decision
-  126), and `from_edges` had refused the rows of a NumPy array (#757).
-- Two naive interpreters, for SPARQL and for Cypher, came out of the first round and are tests now (decision 127). Before
-  that, they agreed with the engine in 260,000 random cases.
-- In the second round the reviewers have exchanged their parts. The query languages and formats had 49 findings (#807 to #814,
-  #823 and #824), most of them small. All are corrected (decision 128). The algorithms had 14 (#827 and #828, agents
-  work on them). The engine, the bindings and the knowledge graphs are being read, and the browser comes next.
-- Then: what the reviewers think is missing, and what they would simplify.
+- **First round:** 158 findings in 29 issues (#750 to #764, #768, #773 to #783, #786 and #787), all corrected in #727. The harness for
+  the W3C suites had skipped manifests without a name, and therefore all of SPARQL 1.0; its 484 tests are vendored and pass now.
+- **Second and third round,** with exchanged parts: #807 to #814, #823, #824, #827, #828, #864 to #866, #887 to #889, #897 to #899 and #907 to
+  #909. Fewer and smaller ones: most of them concern limits, arguments of the wrong kind and unusual directories.
+- **What is missing, and what could be simpler:** #831 to #834, #839 to #843, #849 to #863, #870, #903 to #906, and the refactorings #880 to #886
+  and #891. Decisions 130 to 133 say which way was taken where a choice was open.
+- **How it is done:** a cloud agent (Claude Opus 5.6 or gpt-6.3-astra) works on each issue. The changes are read, some are corrected, and
+  they are merged into the branch `more-checks`, whose pull requests start no CI. From time to time a branch with all of them goes
+  through the whole CI into `main`.
+- Two naive interpreters, for SPARQL and for Cypher, came out of the first round and are tests now (decision 127).
+
+**First batch into `main`:** the issues #827, #828, #831 to #834, #839 to #843, #849 to #852, #854 to #866, #870, #884, #886 to #890, #897 to #899,
+#905 and #907 to #909.
 
 ## Beside other tools (2026-12-29)
 

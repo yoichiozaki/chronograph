@@ -8,7 +8,8 @@ use pyo3::types::{PyMapping, PyString};
 
 use crate::attrs::{map_value, to_value};
 use crate::cancel::{Compute, Failure, Objects, program};
-use crate::{IntoPyResult, check_weight, conflict_tuple, exc, quoted, rule, type_name};
+use crate::diff::rule;
+use crate::{IntoPyResult, check_weight, conflict_tuple, exc, quoted, type_name};
 
 /// What the argument says.
 pub(crate) enum Resolve {

@@ -4,15 +4,14 @@
 use std::collections::BTreeMap;
 
 use chronograph_core as core;
-use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::PySnapshot;
 
-use crate::attrs::{entries_of, to_value, value_to_py_each};
+use crate::attrs::{entries_of, key_of, to_value, value_to_py_each};
 use crate::cancel::{Compute, Failure, Objects, program};
-use crate::{PyGraph, exc, to_py_err, type_name};
+use crate::{PyGraph, exc, to_py_err};
 
 /// Query parameters from a mapping of `str` names to attribute values (or None).
 pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<String, core::Value>> {
@@ -24,17 +23,9 @@ pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<Str
     let mut entries = entries_of(params, "params must be a mapping of str names to values")?;
     while let Some(entry) = objects.read(params.py(), &mut entries)? {
         let (k, v) = entry?;
-        let Ok(name) = k.cast::<PyString>() else {
-            return Err(PyTypeError::new_err(format!(
-                "parameter names must be str, not {}",
-                type_name(&k)
-            )));
-        };
-        let name = name.to_str()?;
-        if values
-            .insert(name.to_owned(), to_value(&v, 0, &objects)?)
-            .is_some()
-        {
+        let name = key_of(&k, "parameter names")?;
+        let value = to_value(&v, 0, &objects)?;
+        if values.insert(name.clone(), value).is_some() {
             return Err(exc::InvalidValueError::new_err(format!(
                 "parameter {name:?} is bound twice"
             )));
@@ -43,14 +34,19 @@ pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<Str
     Ok(values)
 }
 
-/// The Python exception for an error of a statement: a syntax error reports the character
-/// position in ``text`` (the core reports a byte offset).
+/// The Python exception for an error of a statement.
 pub(crate) fn error(text: &str, e: core::Error) -> PyErr {
+    error_in("query", text, e)
+}
+
+/// The Python exception for an error of a text in ``language``: a syntax error reports the character
+/// position in ``text`` (the core reports a byte offset).
+pub(crate) fn error_in(language: &str, text: &str, e: core::Error) -> PyErr {
     match e {
         core::Error::QuerySyntax { message, position } => {
             let at = text[..position.min(text.len())].chars().count();
             exc::QuerySyntaxError::new_err((
-                format!("query syntax error at position {at}: {message}"),
+                format!("{language} syntax error at position {at}: {message}"),
                 at,
             ))
         }

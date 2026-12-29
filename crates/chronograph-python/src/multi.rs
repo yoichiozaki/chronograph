@@ -2,23 +2,16 @@
 //! live with the other methods of those classes.
 
 use chronograph_core as core;
-use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PyTuple};
 
-use crate::attrs::{attrs_to_dict, extract_attrs};
+use crate::attrs::{attrs_to_dict, extract_attrs, key_of};
 use crate::cancel::Objects;
-use crate::{check_arities, check_id, check_weight, type_name};
+use crate::{check_arities, check_id, check_weight};
 
 /// A parallel edge key: any `str` (the empty string included).
 pub(crate) fn key(obj: &Bound<'_, PyAny>) -> PyResult<String> {
-    match obj.cast::<PyString>() {
-        Ok(s) => Ok(s.to_str()?.to_owned()),
-        Err(_) => Err(PyTypeError::new_err(format!(
-            "parallel edge keys must be str, not {}",
-            type_name(obj)
-        ))),
-    }
+    key_of(obj, "parallel edge keys")
 }
 
 /// A parallel edge of a batch: `(u, v, key, weight, attributes)`, without a key for an automatic

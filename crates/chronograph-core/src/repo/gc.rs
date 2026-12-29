@@ -36,10 +36,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{
-    CommitId, LockFile, MARKER, Repository, cyclic, deleting, entries_in, io_error, links_in,
-    no_directory, oldest_first, parent_dir, read_header, retrying, sync_dir,
+use super::files::{
+    LockFile, deleting, entries_in, io_error, no_directory, parent_dir, retrying, sync_dir,
 };
+use super::object::{links_in, read_header};
+use super::objects::{cyclic, oldest_first};
+use super::{CommitId, MARKER, Repository};
 use crate::error::Result;
 
 /// What [`Repository::gc`] keeps besides the commits that refs reach, and whether it deletes
@@ -511,7 +513,7 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-    use super::super::encode_object;
+    use super::super::object::encode_object;
     use super::super::tests::{Event, TempDir, interleaved, traced};
     use super::*;
     use crate::cancel::{self, CancelToken, run_until};
@@ -1137,7 +1139,7 @@ mod tests {
         let moving = fs::OpenOptions::new().access_mode(0x0001_0000).open(&from);
         let moving = moving.unwrap();
         let refused = delete_unfinished(&from).unwrap_err();
-        assert!(super::super::transient(&refused), "{refused:?}");
+        assert!(super::super::files::transient(&refused), "{refused:?}");
         assert!(from.is_file());
         drop(moving);
         // Somebody who only reads it does not matter.

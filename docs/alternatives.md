@@ -723,6 +723,33 @@ updated = cg.merge(both.snapshot, release.commit("zoo 2.0"), implied_nodes=True)
 assert ontology.reasoner(updated).is_subclass("http://zoo.example/Penguin", "http://vet.example/Bird")
 ```
 
+Most RDF stores suggest a graph for each source. Then both ontologies are
+[graphs of one dataset](ontology.md#two-ontologies-in-one-dataset), and the model is a third one:
+
+```python
+sources = rdf.parse(f"""
+<urn:zoo> {{ {rdf.serialize(zoo, "ntriples")} }}
+<urn:vet> {{ {rdf.serialize(vet, "ntriples")} }}
+""", "trig")
+
+def model(dataset):
+    graphs = {"left_graph": "urn:zoo", "right_graph": "urn:vet"}
+    found = ontology.align(dataset, dataset, **graphs)
+    return ontology.integrate(dataset, dataset, found, graph="urn:model", **graphs)
+
+first = model(sources)
+assert first.repair.removed[0].correspondence == dropped.correspondence
+assert set(rdf.triples(first.snapshot, "urn:model")) == set(rdf.triples(both.snapshot))
+
+release = first.snapshot.branch()                      # a new release: make the model anew
+sparql.update(release, names + """
+INSERT DATA { GRAPH <urn:zoo> { zoo:Penguin a owl:Class ; rdfs:subClassOf zoo:Bird } } ;
+CLEAR GRAPH <urn:model>""")
+second = model(release.commit("zoo 2.0"))
+assert ontology.reasoner(second.snapshot, graph="urn:model").is_subclass(
+    "http://zoo.example/Penguin", "http://vet.example/Bird")
+```
+
 **Take the other tool** when the matches themselves decide. LogMap finds more: F1 0.88 against our
 [0.86](ontology.md#alignment) on the [anatomy track](https://oaei.ontologymatching.org/2025/results/anatomy/index.html) of
 the yearly evaluation of such systems, and the best ones reach 0.95. It also handles hundreds of thousands of classes.
@@ -788,7 +815,8 @@ found = algorithms.linear_program([1], [([1], "<=", 1 - 1e-9), ([1], ">=", 1)])
 assert found.status == "infeasible" and found.duals == [-1, 1]
 ```
 
-**Take the other tool** for large programs (HiGHS) and for integer variables (SCIP, HiGHS).
+**Take the other tool** for large programs (HiGHS) and for more than some dozens of integer variables (SCIP, HiGHS):
+those here are for [small programs](linear-programming.md#where-it-ends) whose answer has to be exact and proved.
 
 ## A computation that takes too long
 
@@ -912,7 +940,7 @@ again, removals included** – in your process, and under a permissive licence. 
 - **Speed on one graph**, see [above](#one-graph-that-does-not-change), and NVIDIA's cuGraph
   [on several GPUs](#on-a-graphics-card).
 - **Reach.** SQL (Dolt, DuckDB), full-text and vector search (Fluree, Ladybug), GeoSPARQL (GraphDB, Jena), statistical
-  models of networks (graph-tool), OWL 2 DL (HermiT, Pellet), integer programs (SCIP, HiGHS), drawing.
+  models of networks (graph-tool), OWL 2 DL (HermiT, Pellet), integer programs with hundreds or thousands of variables (SCIP, HiGHS), drawing.
 - **Working together** on a hosted service, with reviews: GitHub, DoltHub.
 
 ## The tools

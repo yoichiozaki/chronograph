@@ -332,13 +332,6 @@ fn run(t: &Test) -> Result<(), String> {
 /// A proposed test that no manifest of the suite names.
 const PROPOSED: &str = "sparql/component/nodeValidator-001.ttl";
 
-/// The tests of optional features that are not supported, with the feature. The Recommendation asks
-/// for a failure, which they must report.
-const UNSUPPORTED: &[(&str, &str)] = &[(
-    "sparql/pre-binding/shapesGraph-001",
-    "the pre-bound variables $shapesGraph and $currentShape",
-)];
-
 /// Runs the tests of one part of the suite, which must have these numbers of tests in its
 /// directories.
 fn suite(part: &str, expected: &[(&str, usize)]) {
@@ -349,19 +342,13 @@ fn suite(part: &str, expected: &[(&str, usize)]) {
     }
     let mut by_dir: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut failures = Vec::new();
-    let mut unsupported = 0;
     let mut ids = BTreeSet::new();
-    for t in &mut tests {
+    for t in &tests {
         assert!(ids.insert(t.id.clone()), "duplicate test {}", t.id);
         let dir = t.id[BASE.len()..]
             .rsplit_once('/')
             .map_or("", |(d, _)| d)
             .to_string();
-        if let Some((_, what)) = UNSUPPORTED.iter().find(|(id, _)| t.id.ends_with(id)) {
-            println!("{}: {what}, which must fail", t.id);
-            t.expected = None;
-            unsupported += 1;
-        }
         let entry = by_dir.entry(dir).or_default();
         entry.0 += 1;
         match run(t) {
@@ -372,7 +359,7 @@ fn suite(part: &str, expected: &[(&str, usize)]) {
     for (dir, (ran, passed)) in &by_dir {
         println!("{dir}: {passed}/{ran} passed");
     }
-    println!("{} tests, {unsupported} unsupported", tests.len());
+    println!("{} tests", tests.len());
     assert!(
         failures.is_empty(),
         "{} failures:\n{}",
