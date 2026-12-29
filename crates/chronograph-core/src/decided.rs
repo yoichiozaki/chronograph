@@ -20,7 +20,7 @@
 //!
 //! Every other conflict is a new one, and the caller has to decide.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -374,16 +374,25 @@ pub(crate) struct Decisions<'p> {
     nodes: Nodes,
     /// Whether they also count for the commits before a merge.
     looks_ahead: bool,
+    /// How many commits may still be made again to find out about those before a merge.
+    budget: Cell<usize>,
     /// In the order of the commits.
     merges: Vec<Merge<'p>>,
 }
 
 impl<'p> Decisions<'p> {
-    pub(crate) fn new(snapshot: &'p Snapshot, nodes: Nodes, looks_ahead: bool) -> Self {
+    /// For `commits` commits.
+    pub(crate) fn new(
+        snapshot: &'p Snapshot,
+        commits: usize,
+        nodes: Nodes,
+        looks_ahead: bool,
+    ) -> Self {
         Decisions {
             snapshot,
             nodes,
             looks_ahead,
+            budget: Cell::new(4 * commits + 100),
             merges: Vec::new(),
         }
     }
@@ -411,15 +420,30 @@ impl<'p> Decisions<'p> {
     fn find(&self, at: usize, conflict: &Conflict) -> Option<&Resolution> {
         let about = about(conflict, self.snapshot.is_directed());
         let from = self.merges.partition_point(|merge| merge.at < at);
-        self.merges[from..].iter().find_map(|merge| {
+        for merge in &self.merges[from..] {
             poll();
-            let table = match merge.at == at {
-                true => &merge.decisions,
-                false if self.looks_ahead => merge.before(self.snapshot, self.nodes),
-                false => return None,
+            let table = if merge.at == at {
+                &merge.decisions
+            } else if self.looks_ahead && self.can_try(merge) {
+                merge.before(self.snapshot, self.nodes)
+            } else {
+                break;
             };
-            table.get(&about, conflict)
-        })
+            if let Some(made) = table.get(&about, conflict) {
+                return Some(made);
+            }
+        }
+        None
+    }
+
+    /// Whether there is enough left to look at the commits before the merge, or this has been done.
+    fn can_try(&self, merge: &Merge<'_>) -> bool {
+        let (left, needed) = (self.budget.get(), merge.at + 1);
+        let is_known = merge.before.get().is_some();
+        if !is_known && needed <= left {
+            self.budget.set(left - needed);
+        }
+        is_known || needed <= left
     }
 
     /// `options` for the commit number `at`. They are asked where nothing is decided.

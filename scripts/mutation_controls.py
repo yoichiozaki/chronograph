@@ -2414,8 +2414,8 @@ MUTATIONS = [
     Mutation(
         "a merge whose nodes follow from their edges is made again as if they did not",
         "crates/chronograph-core/src/rewrite.rs",
-        "                if made_with == Nodes::Implied {",
-        "                if made_with != made_with {",
+        "            if made_with == Nodes::Implied {",
+        "            if made_with != made_with {",
         "a_merge_is_made_again_with_the_rule_that_made_it",
         target="implied_nodes",
     ),
@@ -2643,8 +2643,8 @@ MUTATIONS = [
     Mutation(
         "a merge that is made again decides about its conflicts anew",
         DECIDED,
-        "                true => &merge.decisions,\n",
-        "                true => return None,\n",
+        "            if let Some(made) = table.get(&about, conflict) {\n",
+        "            if let Some(made) = table.get(&about, conflict).filter(|_| merge.at != at) {\n",
         "a_merge_is_made_again_with_what_it_has_decided",
         target="merge_rules",
     ),
@@ -2659,8 +2659,8 @@ MUTATIONS = [
     Mutation(
         "what a merge has decided does not count for the commits before it",
         DECIDED,
-        "                false if self.looks_ahead => merge.before(self.snapshot, self.nodes),\n",
-        "                false if self.looks_ahead && merge.at == 0 => merge.before(self.snapshot, self.nodes),\n",
+        "            } else if self.looks_ahead && self.can_try(merge) {\n",
+        "            } else if self.looks_ahead && self.can_try(merge) && merge.at == 0 {\n",
         "a_merge_is_made_again_with_what_it_has_decided",
         target="merge_rules",
     ),

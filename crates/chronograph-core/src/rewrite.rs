@@ -102,48 +102,50 @@ pub(crate) fn replay_by(
     find: impl Fn(&Arc<VersionMeta>) -> Result<(Snapshot, Arc<VersionMeta>)>,
     looks_ahead: bool,
 ) -> Result<Snapshot> {
-    // The merges among them, and how each was made.
-    let mut decisions = Decisions::new(snapshot, options.nodes, looks_ahead);
-    let mut merges = Vec::with_capacity(path.len());
+    // How the merges among them were made.
+    let mut decisions = Decisions::new(snapshot, path.len(), options.nodes, looks_ahead);
+    let mut made_with = Vec::with_capacity(path.len());
     for (at, meta) in path.iter().enumerate() {
         let (Some(parent), Some(merged)) = (&meta.parent, &meta.merged) else {
-            merges.push(None);
+            made_with.push(None);
             continue;
         };
-        let (on, first) = find(parent)?;
-        let (from, theirs) = find(merged)?;
-        let theirs = from.rewind(&theirs);
-        let mut decided = Vec::new();
-        let nodes = meta.made_with().or_else(|| {
-            let parent = on.rewind(&first);
-            if let Some((_, nodes)) = merge_again(snapshot, meta, &parent, &theirs) {
-                return Some(nodes);
+        let (mut nodes, mut decided) = (meta.made_with(), Vec::new());
+        if nodes.is_none() {
+            let [(on, parent), (from, merged)] = [find(parent)?, find(merged)?];
+            let (parent, theirs) = (on.rewind(&parent), from.rewind(&merged));
+            nodes = merge_again(snapshot, meta, &parent, &theirs).map(|(_, nodes)| nodes);
+            if nodes.is_none()
+                && let Some(settled) = Decided::by(snapshot, meta, &parent, &theirs)
+            {
+                (nodes, decided) = (Some(settled.nodes), settled.decisions);
             }
-            let settled = Decided::by(snapshot, meta, &parent, &theirs)?;
-            decided = settled.decisions;
-            Some(settled.nodes)
-        });
+        }
         decisions.add(at, meta, decided);
-        merges.push(Some((first, theirs, nodes)));
+        made_with.push(nodes);
     }
 
     let mut tip = onto.clone();
-    for (at, (meta, merge)) in path.iter().zip(merges).enumerate() {
-        let again = |options: &mut MergeOptions<'_>| match merge {
+    for (at, (meta, made_with)) in path.iter().zip(made_with).enumerate() {
+        let again = |options: &mut MergeOptions<'_>| {
+            let (Some(parent), Some(merged)) = (&meta.parent, &meta.merged) else {
+                return replay_commit(snapshot, meta, &tip, None, options);
+            };
+            let [(_, first), (from, merged)] = [find(parent)?, find(merged)?];
+            let theirs = from.rewind(&merged);
+            let Some(made_with) = made_with else {
+                return replay_commit(snapshot, meta, &tip, Some(&theirs), options);
+            };
             // What it applies depends on what the new base has of the merged version. A merge whose
             // nodes follow from their edges stays one.
-            Some((first, theirs, Some(made_with))) => {
-                if made_with == Nodes::Implied {
-                    options.nodes = Nodes::Implied;
-                }
-                let own = |w: &mut Graph, options: &mut MergeOptions<'_>| {
-                    decisions.make_own(at, w, onto, &theirs, options)
-                };
-                let commit = |w: &mut Graph| commit_like(w, meta);
-                make_merge_and(&tip, Some(&first), &theirs, options, own, commit)
+            if made_with == Nodes::Implied {
+                options.nodes = Nodes::Implied;
             }
-            Some((_, theirs, None)) => replay_commit(snapshot, meta, &tip, Some(&theirs), options),
-            None => replay_commit(snapshot, meta, &tip, None, options),
+            let own = |w: &mut Graph, options: &mut MergeOptions<'_>| {
+                decisions.make_own(at, w, onto, &theirs, options)
+            };
+            let commit = |w: &mut Graph| commit_like(w, meta);
+            make_merge_and(&tip, Some(&first), &theirs, options, own, commit)
         };
         let nodes = options.nodes;
         let replayed = if decisions.is_empty() {
