@@ -4628,6 +4628,70 @@ fn delete_and_insert_clauses_are_read_the_same_with_and_without_with() {
 }
 
 #[test]
+fn select_star_has_its_columns_in_order_of_appearance() {
+    let s = parse("", Format::Turtle);
+    let columns = |text: &str, bindings: Vec<(&str, Term)>| {
+        let options = QueryOptions {
+            bindings: bindings.into_iter().map(|(v, t)| (v.into(), t)).collect(),
+            ..Default::default()
+        };
+        let json = sparql::query(&s, text, &options)
+            .unwrap()
+            .to_json()
+            .unwrap();
+        let (_, rest) = json.split_once("\"vars\":[").unwrap();
+        rest.split_once(']').unwrap().0.replace('"', "")
+    };
+    for (text, expected) in [
+        (
+            "SELECT * { ?b ?a _:x OPTIONAL { ?c ?a ?d } ?d ?e ?b }",
+            "b,a,c,d,e",
+        ),
+        (
+            "SELECT * { { ?z ?y 1 } UNION { ?x ?y ?w } FILTER(?no) MINUS { ?z ?q ?r } VALUES (?w ?v) { (1 2) } }",
+            "z,y,x,w,v",
+        ),
+        (
+            "SELECT * { GRAPH ?g { ?a ?g ?b } SERVICE SILENT <urn:none> { ?a ?t ?b OPTIONAL { ?u ?s 1 } } BIND(1 AS ?i) }",
+            "g,a,b,t,u,s,i",
+        ),
+        (
+            "SELECT * { ?m ?l ?k { SELECT ?k (1 AS ?j) ?l { ?k ?l ?hidden } } { SELECT * { ?q ?m _:y } VALUES (?p ?q) { (1 2) } } }",
+            "m,l,k,j,q,p",
+        ),
+        (
+            "SELECT * { { { { ?d ?c 1 } ?b ?c 1 } ?a ?b ?d } }",
+            "d,c,b,a",
+        ),
+    ] {
+        assert_eq!(columns(text, vec![]), expected, "{text}");
+    }
+    let one = || Term::from_node_id("urn:one").unwrap();
+    let text = "SELECT * { ?b ?a ?c }";
+    assert_eq!(columns(text, vec![("z", one()), ("a", one())]), "b,a,c,z");
+    let bound = |v: &str| {
+        let options = QueryOptions {
+            bindings: vec![("z".into(), one())],
+            ..Default::default()
+        };
+        sparql::query(
+            &s,
+            &format!("SELECT * {{ {{ ?a ?b ?c }} BIND(1 AS ?{v}) }}"),
+            &options,
+        )
+    };
+    for v in ["z", "c"] {
+        match bound(v) {
+            Err(Error::QuerySyntax { message, .. }) => {
+                assert!(message.contains("already in scope"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(bound("d").is_ok());
+}
+
+#[test]
 fn results_have_a_json_form() {
     let s = parse(
         "<http://example.org/a> <http://example.org/p> \"q\\\"uote\"@en , _:b1 , \"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .",
