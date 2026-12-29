@@ -2218,29 +2218,29 @@ type DiffLists<'py> = (
     Bound<'py, PyList>,
 );
 
-fn extract_names(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Arc<str>>> {
+/// The entries of one list of a change set, each made by `read` before the next is asked for.
+fn extract_entries<'py, T>(
+    entries: Items<'py>,
+    read: impl Fn(&Bound<'py, PyAny>, &Objects) -> PyResult<T>,
+) -> PyResult<Vec<T>> {
     let mut out = Vec::new();
-    if let Some(items) = items {
+    if let Some(entries) = entries.given() {
         let objects = Objects::default();
-        let mut iter = items.try_iter()?;
-        while let Some(item) = objects.read(items.py(), &mut iter)? {
-            out.push(check_id(&item?, "node id")?.into());
+        let mut iter = entries.try_iter()?;
+        while let Some(entry) = objects.read(entries.py(), &mut iter)? {
+            out.push(read(&entry?, &objects)?);
         }
     }
     Ok(out)
 }
 
-fn extract_weighted(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<core::WeightedEdge>> {
-    let mut out = Vec::new();
-    if let Some(items) = items {
-        let objects = Objects::default();
-        let mut iter = items.try_iter()?;
-        while let Some(item) = objects.read(items.py(), &mut iter)? {
-            let (u, v, w) = extract_triple(&item?)?;
-            out.push((u.into(), v.into(), w));
-        }
-    }
-    Ok(out)
+fn extract_name(entry: &Bound<'_, PyAny>, _: &Objects) -> PyResult<Arc<str>> {
+    Ok(check_id(entry, "node id")?.into())
+}
+
+fn extract_weighted(entry: &Bound<'_, PyAny>, _: &Objects) -> PyResult<core::WeightedEdge> {
+    let (u, v, w) = extract_triple(entry)?;
+    Ok((u.into(), v.into(), w))
 }
 
 /// An attribute value of a change entry: None means "not set".
@@ -2250,57 +2250,6 @@ fn extract_slot(obj: &Bound<'_, PyAny>, objects: &Objects) -> PyResult<Option<co
     } else {
         to_value(obj, 0, objects).map(Some)
     }
-}
-
-fn extract_node_attr_changes(
-    items: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Vec<core::NodeAttrDiff>> {
-    let mut out = Vec::new();
-    if let Some(items) = items {
-        let objects = Objects::default();
-        let mut iter = items.try_iter()?;
-        while let Some(item) = objects.read(items.py(), &mut iter)? {
-            let item = item?;
-            check_arity(
-                &item,
-                4,
-                "node attribute changes must be (node, key, old, new)",
-            )?;
-            out.push((
-                check_id(&item.get_item(0)?, "node id")?.into(),
-                check_key(&item.get_item(1)?)?.into(),
-                extract_slot(&item.get_item(2)?, &objects)?,
-                extract_slot(&item.get_item(3)?, &objects)?,
-            ));
-        }
-    }
-    Ok(out)
-}
-
-fn extract_edge_attr_changes(
-    items: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Vec<core::EdgeAttrDiff>> {
-    let mut out = Vec::new();
-    if let Some(items) = items {
-        let objects = Objects::default();
-        let mut iter = items.try_iter()?;
-        while let Some(item) = objects.read(items.py(), &mut iter)? {
-            let item = item?;
-            check_arity(
-                &item,
-                5,
-                "edge attribute changes must be (u, v, key, old, new)",
-            )?;
-            out.push((
-                check_id(&item.get_item(0)?, "u")?.into(),
-                check_id(&item.get_item(1)?, "v")?.into(),
-                check_key(&item.get_item(2)?)?.into(),
-                extract_slot(&item.get_item(3)?, &objects)?,
-                extract_slot(&item.get_item(4)?, &objects)?,
-            ));
-        }
-    }
-    Ok(out)
 }
 
 /// Converts an attribute value to Python (`attrs::value_to_py`, or `attrs::value_to_pickle`).
@@ -2362,31 +2311,52 @@ impl PyDiff {
         node_attr_changes: Items<'_>,
         edge_attr_changes: Items<'_>,
     ) -> PyResult<Self> {
-        let mut changes = Vec::new();
-        if let Some(items) = weight_changes.given() {
-            for item in cancel::items(items)? {
-                let item = item?;
-                check_arity(
-                    &item,
-                    4,
-                    "weight changes must be (u, v, old_weight, new_weight)",
-                )?;
-                changes.push((
-                    check_id(&item.get_item(0)?, "u")?.into(),
-                    check_id(&item.get_item(1)?, "v")?.into(),
-                    check_weight(&item.get_item(2)?)?,
-                    check_weight(&item.get_item(3)?)?,
-                ));
-            }
-        }
+        let weight_changes = extract_entries(weight_changes, |entry, _| {
+            check_arity(
+                entry,
+                4,
+                "weight changes must be (u, v, old_weight, new_weight)",
+            )?;
+            Ok((
+                check_id(&entry.get_item(0)?, "u")?.into(),
+                check_id(&entry.get_item(1)?, "v")?.into(),
+                check_weight(&entry.get_item(2)?)?,
+                check_weight(&entry.get_item(3)?)?,
+            ))
+        })?;
         Ok(PyDiff::from(core::GraphDiff {
-            added_nodes: extract_names(added_nodes.given())?,
-            removed_nodes: extract_names(removed_nodes.given())?,
-            added_edges: extract_weighted(added_edges.given())?,
-            removed_edges: extract_weighted(removed_edges.given())?,
-            weight_changes: changes,
-            node_attr_changes: extract_node_attr_changes(node_attr_changes.given())?,
-            edge_attr_changes: extract_edge_attr_changes(edge_attr_changes.given())?,
+            added_nodes: extract_entries(added_nodes, extract_name)?,
+            removed_nodes: extract_entries(removed_nodes, extract_name)?,
+            added_edges: extract_entries(added_edges, extract_weighted)?,
+            removed_edges: extract_entries(removed_edges, extract_weighted)?,
+            weight_changes,
+            node_attr_changes: extract_entries(node_attr_changes, |entry, objects| {
+                check_arity(
+                    entry,
+                    4,
+                    "node attribute changes must be (node, key, old, new)",
+                )?;
+                Ok((
+                    check_id(&entry.get_item(0)?, "node id")?.into(),
+                    check_key(&entry.get_item(1)?)?.into(),
+                    extract_slot(&entry.get_item(2)?, objects)?,
+                    extract_slot(&entry.get_item(3)?, objects)?,
+                ))
+            })?,
+            edge_attr_changes: extract_entries(edge_attr_changes, |entry, objects| {
+                check_arity(
+                    entry,
+                    5,
+                    "edge attribute changes must be (u, v, key, old, new)",
+                )?;
+                Ok((
+                    check_id(&entry.get_item(0)?, "u")?.into(),
+                    check_id(&entry.get_item(1)?, "v")?.into(),
+                    check_key(&entry.get_item(2)?)?.into(),
+                    extract_slot(&entry.get_item(3)?, objects)?,
+                    extract_slot(&entry.get_item(4)?, objects)?,
+                ))
+            })?,
         }))
     }
 

@@ -112,6 +112,30 @@ class ChangeSets(unittest.TestCase):
             link.then(reweight)  # type: ignore[call-arg]
         self.assertEqual(pickle.loads(pickle.dumps(link.inverse())), cg.Diff(removed_edges=[("a", "b", 3)]))
 
+    def test_the_lists_of_a_change_set_name_what_is_wrong_in_them(self) -> None:
+        for change, (items, expected) in {
+            "added_nodes": ([1], "node id must be a str, not int"),
+            "removed_nodes": (["a", None], "node id must be a str, not NoneType"),
+            "added_edges": ([("a", "b")], "edges must be (u, v, weight) triples, got a tuple of length 2"),
+            "removed_edges": ([("a", 2, 3)], "v must be a str, not int"),
+            "weight_changes": ([("a", "b", 1)], "weight changes must be (u, v, old_weight, new_weight), got a tuple of length 3"),
+            "node_attr_changes": ([("a", "k", 1)], "node attribute changes must be (node, key, old, new), got a tuple of length 3"),
+            "edge_attr_changes": (
+                [("a", "b", "k", 1)],
+                "edge attribute changes must be (u, v, key, old, new), got a tuple of length 4",
+            ),
+        }.items():
+            with self.subTest(change), self.assertRaises(TypeError) as caught:
+                cg.Diff(**{change: items})
+            self.assertEqual(str(caught.exception), expected)
+        # An entry is read from left to right, and the weights before all other lists.
+        with self.assertRaisesRegex(TypeError, "^u must be a str, not int$"):
+            cg.Diff(edge_attr_changes=[(1, 2, 3, object(), object())])  # type: ignore[list-item]
+        with self.assertRaisesRegex(TypeError, "^attribute keys must be str, not int$"):
+            cg.Diff(node_attr_changes=[("a", 3, object(), object())])  # type: ignore[list-item]
+        with self.assertRaisesRegex(TypeError, "^weight changes must be"):
+            cg.Diff(added_nodes=[1], weight_changes=[()])  # type: ignore[list-item]
+
     def test_content_diffs_and_digests_work_across_lineages(self) -> None:
         for directed in (True, False):
             tree = random_tree(21 + int(directed), directed, 20)
