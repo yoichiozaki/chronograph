@@ -611,6 +611,45 @@ fn same_value_writes_keep_the_stored_maps() {
 }
 
 #[test]
+fn a_comparison_by_content_goes_by_type_and_bits_and_knows_a_nested_null() {
+    let null = || Value::from(vec![Value::Null]);
+    let pairs = [
+        ("bits", Some(Value::Float(-0.0)), Some(Value::Float(0.0))),
+        ("gone", Some(null()), None),
+        ("new", None, Some(null())),
+        ("type", Some(Value::Int(1)), Some(Value::Float(1.0))),
+        (
+            "same",
+            Some(Value::Float(f64::NAN)),
+            Some(Value::Float(f64::NAN)),
+        ),
+        ("same null", Some(null()), Some(null())),
+    ];
+    let graph = |side: fn(&(&'static str, Option<Value>, Option<Value>)) -> Option<Value>| {
+        let mut g = Graph::directed();
+        g.add_nodes(["x", "y"]).unwrap();
+        g.add_edge("x", "y", 1).unwrap();
+        for pair in &pairs {
+            if let Some(value) = side(pair) {
+                g.set_node_attrs([("y", pair.0, value.clone())]).unwrap();
+                g.set_edge_attrs([("x", "y", pair.0, value)]).unwrap();
+            }
+        }
+        g.commit("one")
+    };
+    let d = diff_by_content(&graph(|p| p.1.clone()), &graph(|p| p.2.clone())).unwrap();
+    let changed = || pairs[..4].iter().cloned();
+    let nodes: Vec<_> = changed()
+        .map(|(k, x, y)| ("y".into(), k.into(), x, y))
+        .collect();
+    let edges: Vec<_> = changed()
+        .map(|(k, x, y)| ("x".into(), "y".into(), k.into(), x, y))
+        .collect();
+    assert_eq!((d.len(), d.node_attr_changes), (8, nodes));
+    assert_eq!(d.edge_attr_changes, edges);
+}
+
+#[test]
 fn apply_diff_and_merge_follow_the_three_way_rule_for_attributes() {
     let mut g = Graph::undirected();
     g.add_nodes(["a", "b", "c"]).unwrap();

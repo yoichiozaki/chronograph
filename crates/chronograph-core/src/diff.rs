@@ -6,6 +6,7 @@
 //! never touched the key. Cost: `O(P + K log K)` where `P` is the number of delta entries on
 //! both paths and `K` the number of reported changes (output sorting). No graph is scanned.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
@@ -263,6 +264,35 @@ pub(crate) fn changed_values<S: Slot, T: PartialEq>(
     Ok(out)
 }
 
+/// An element of two sorted lists, see [`join`].
+enum Joined<A, B> {
+    Left(A),
+    Right(B),
+    Both(A, B),
+}
+
+/// Walks two lists once that are sorted by `order` and without duplicates, and pairs up what is
+/// equal. Compares once for each step.
+fn join<A, B>(
+    a: impl IntoIterator<Item = A>,
+    b: impl IntoIterator<Item = B>,
+    order: impl Fn(&A, &B) -> Ordering,
+) -> impl Iterator<Item = Joined<A, B>> {
+    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
+    std::iter::from_fn(move || {
+        let order = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) => order(x, y),
+            (_, None) => Ordering::Less,
+            (None, _) => Ordering::Greater,
+        };
+        match order {
+            Ordering::Less => a.next().map(Joined::Left),
+            Ordering::Greater => b.next().map(Joined::Right),
+            Ordering::Equal => a.next().zip(b.next()).map(|(x, y)| Joined::Both(x, y)),
+        }
+    })
+}
+
 /// Walks both change sets once, in the order of their keys, and hands on what is left of them together.
 fn merge_entries<K: Ord, V: PartialEq>(
     first: BTreeMap<K, (V, V)>,
@@ -270,24 +300,12 @@ fn merge_entries<K: Ord, V: PartialEq>(
     mismatch: impl Fn(&K, &V, &V) -> String,
     mut emit: impl FnMut(K, (V, V)),
 ) -> Result<()> {
-    use std::cmp::Ordering;
     let ticker = Ticker::new();
-    let mut a = first.into_iter().peekable();
-    let mut b = second.into_iter().peekable();
-    loop {
-        let order = match (a.peek(), b.peek()) {
-            (Some(x), Some(y)) => x.0.cmp(&y.0),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => break,
-        };
+    for entry in join(first, second, |x, y| x.0.cmp(&y.0)) {
         ticker.tick();
-        let (key, span) = match order {
-            Ordering::Less => a.next().unwrap(),
-            Ordering::Greater => b.next().unwrap(),
-            Ordering::Equal => {
-                let (key, (start, held)) = a.next().unwrap();
-                let (_, (expected, end)) = b.next().unwrap();
+        let (key, span) = match entry {
+            Joined::Left(change) | Joined::Right(change) => change,
+            Joined::Both((key, (start, held)), (_, (expected, end))) => {
                 if held != expected {
                     return Err(Error::IncompatibleDiffs(mismatch(&key, &held, &expected)));
                 }
@@ -715,113 +733,46 @@ pub fn diff_by_content(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
         });
     }
     let mut d = GraphDiff::default();
-    let (a, b) = (old.nodes(), new.nodes());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
+    for node in join(old.nodes(), new.nodes(), Ord::cmp) {
         ticker.tick();
-        match (a.get(i), b.get(j)) {
-            (Some(x), Some(y)) if x == y => {
-                i += 1;
-                j += 1;
-            }
-            (Some(x), Some(y)) if x < y => {
-                d.removed_nodes.push(x.clone());
-                i += 1;
-            }
-            (Some(x), None) => {
-                d.removed_nodes.push(x.clone());
-                i += 1;
-            }
-            (_, Some(y)) => {
-                d.added_nodes.push(y.clone());
-                j += 1;
-            }
-            (None, None) => unreachable!("loop condition"),
+        match node {
+            Joined::Left(x) => d.removed_nodes.push(x),
+            Joined::Right(y) => d.added_nodes.push(y),
+            Joined::Both(..) => {}
         }
     }
-    let (a, b) = (old.edges(), new.edges());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
+    for edge in join(old.edges(), new.edges(), |x, y| {
+        (&x.0, &x.1).cmp(&(&y.0, &y.1))
+    }) {
         ticker.tick();
-        let key = |e: &(Arc<str>, Arc<str>, u64)| (e.0.clone(), e.1.clone());
-        match (a.get(i), b.get(j)) {
-            (Some(x), Some(y)) if key(x) == key(y) => {
-                if x.2 != y.2 {
-                    d.weight_changes.push((x.0.clone(), x.1.clone(), x.2, y.2));
-                }
-                i += 1;
-                j += 1;
-            }
-            (Some(x), Some(y)) if key(x) < key(y) => {
-                d.removed_edges.push(x.clone());
-                i += 1;
-            }
-            (Some(x), None) => {
-                d.removed_edges.push(x.clone());
-                i += 1;
-            }
-            (_, Some(y)) => {
-                d.added_edges.push(y.clone());
-                j += 1;
-            }
-            (None, None) => unreachable!("loop condition"),
+        match edge {
+            Joined::Left(x) => d.removed_edges.push(x),
+            Joined::Right(y) => d.added_edges.push(y),
+            Joined::Both(x, y) if x.2 != y.2 => d.weight_changes.push((x.0, x.1, x.2, y.2)),
+            Joined::Both(..) => {}
         }
     }
     if old.has_attributes() || new.has_attributes() {
-        // Both lists are sorted by node, so a merge walk pairs them up.
-        let (a, b) = (old.nodes_with_attrs(), new.nodes_with_attrs());
         let empty = Attrs::new();
-        let (mut i, mut j) = (0, 0);
-        while i < a.len() || j < b.len() {
+        let (a, b) = (old.nodes_with_attrs(), new.nodes_with_attrs());
+        for node in join(&a, &b, |x, y| x.0.cmp(&y.0)) {
             ticker.tick();
-            let (node, before, after) = match (a.get(i), b.get(j)) {
-                (Some(x), Some(y)) if x.0 == y.0 => {
-                    i += 1;
-                    j += 1;
-                    (&x.0, &*x.1, &*y.1)
-                }
-                (Some(x), Some(y)) if x.0 < y.0 => {
-                    i += 1;
-                    (&x.0, &*x.1, &empty)
-                }
-                (Some(x), None) => {
-                    i += 1;
-                    (&x.0, &*x.1, &empty)
-                }
-                (_, Some(y)) => {
-                    j += 1;
-                    (&y.0, &empty, &*y.1)
-                }
-                (None, None) => unreachable!("loop condition"),
+            let (node, before, after) = match node {
+                Joined::Left(x) => (&x.0, &*x.1, &empty),
+                Joined::Right(y) => (&y.0, &empty, &*y.1),
+                Joined::Both(x, y) => (&x.0, &*x.1, &*y.1),
             };
             for (k, x, y) in map_changes(before, after) {
                 d.node_attr_changes.push((node.clone(), k, x, y));
             }
         }
         let (a, b) = (old.edges_with_attrs(), new.edges_with_attrs());
-        let (mut i, mut j) = (0, 0);
-        while i < a.len() || j < b.len() {
+        for edge in join(&a, &b, |x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1))) {
             ticker.tick();
-            let key = |e: &crate::graph::AttributedEdge| (e.0.clone(), e.1.clone());
-            let (edge, before, after) = match (a.get(i), b.get(j)) {
-                (Some(x), Some(y)) if key(x) == key(y) => {
-                    i += 1;
-                    j += 1;
-                    (key(x), &*x.3, &*y.3)
-                }
-                (Some(x), Some(y)) if key(x) < key(y) => {
-                    i += 1;
-                    (key(x), &*x.3, &empty)
-                }
-                (Some(x), None) => {
-                    i += 1;
-                    (key(x), &*x.3, &empty)
-                }
-                (_, Some(y)) => {
-                    j += 1;
-                    (key(y), &empty, &*y.3)
-                }
-                (None, None) => unreachable!("loop condition"),
+            let (edge, before, after) = match edge {
+                Joined::Left(x) => (x, &*x.3, &empty),
+                Joined::Right(y) => (y, &empty, &*y.3),
+                Joined::Both(x, y) => (x, &*x.3, &*y.3),
             };
             for (k, x, y) in map_changes(before, after) {
                 d.edge_attr_changes
@@ -835,31 +786,17 @@ pub fn diff_by_content(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
 /// The keys whose values differ between two attribute maps, in key order.
 fn map_changes(a: &Attrs, b: &Attrs) -> Vec<(Arc<str>, Option<Value>, Option<Value>)> {
     let mut out = Vec::new();
-    let (mut x, mut y) = (a.iter().peekable(), b.iter().peekable());
-    loop {
-        match (x.peek(), y.peek()) {
-            (Some((ka, va)), Some((kb, vb))) if ka == kb => {
-                if va != vb {
-                    out.push(((*ka).clone(), Some((*va).clone()), Some((*vb).clone())));
-                }
-                x.next();
-                y.next();
+    for entry in join(a, b, |x, y| x.0.cmp(y.0)) {
+        match entry {
+            Joined::Left((k, x)) => out.push((k.clone(), Some(x.clone()), None)),
+            Joined::Right((k, y)) => out.push((k.clone(), None, Some(y.clone()))),
+            Joined::Both((k, x), (_, y)) if x != y => {
+                out.push((k.clone(), Some(x.clone()), Some(y.clone())));
             }
-            (Some((ka, va)), Some((kb, _))) if ka < kb => {
-                out.push(((*ka).clone(), Some((*va).clone()), None));
-                x.next();
-            }
-            (Some((ka, va)), None) => {
-                out.push(((*ka).clone(), Some((*va).clone()), None));
-                x.next();
-            }
-            (_, Some((kb, vb))) => {
-                out.push(((*kb).clone(), None, Some((*vb).clone())));
-                y.next();
-            }
-            (None, None) => return out,
+            Joined::Both(..) => {}
         }
     }
+    out
 }
 
 /// Net changes made on the `theirs` side since its lowest common ancestor with `ours`
@@ -1020,7 +957,6 @@ mod tests {
     #[test]
     fn sorted_inverse_merge_is_linear() {
         use std::cell::Cell;
-        use std::cmp::Ordering;
 
         #[derive(Eq, PartialEq)]
         struct Key(usize);
