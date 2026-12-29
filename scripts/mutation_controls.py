@@ -1517,8 +1517,8 @@ MUTATIONS = [
     Mutation(
         "a standing query looks for the matches an update loses in the target version",
         STANDING_API,
-        "                let mut sides = [&old_cx, &new_cx].map(|cx| Side {",
-        "                let mut sides = [&new_cx, &new_cx].map(|cx| Side {",
+        "                let mut sides = [side(&old_cx, lost_rows), side(&new_cx, gained_rows)];",
+        "                let mut sides = [side(&new_cx, lost_rows), side(&new_cx, gained_rows)];",
         "standing_lost_matches_are_found_on_the_previous_version",
     ),
     Mutation(

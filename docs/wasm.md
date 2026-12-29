@@ -194,8 +194,9 @@ digest, as the content is the same.
 For `query`, `execute`, `query_history` and `standing_query` indexes, `max_rows` (an unsigned
 64-bit integer, omitted for no limit) bounds the rows of each step, including intermediate
 results. Exceeding it raises `LimitExceededError`. A `LIMIT` that stops the search early
-counts only the matches needed. With `max_rows`, [standing queries and histories](standing-queries.md#row-limits)
-evaluate each version from scratch. For example:
+counts only the matches needed. [Standing queries and histories](standing-queries.md#row-limits) are
+maintained while no step has more complete rows than that, and evaluate the other versions from
+scratch. For example:
 
 ```js
 cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);

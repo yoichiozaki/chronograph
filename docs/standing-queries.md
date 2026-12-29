@@ -124,11 +124,33 @@ else:
     raise AssertionError("the count needs all three matches")
 ```
 
-With a limit, the query runs from scratch on each new version. Delta queries would visit different
-rows, including matches beyond a `LIMIT`. So `maintained` is `False`, and `at` reports `"rebuild"`
-with `max_rows` in the reason under either policy. Copies and `with_policy` keep the limit. If an
-update exceeds it, the previous version stays usable. `changes` can compare results even when the
-limits differ.
+A standing query counts the complete rows of every step, also those that a fresh query does not
+reach because a `LIMIT` stops it. As long as no step has more than `max_rows`, a fresh query cannot
+fail, and the result is maintained like any other. Once a step has more, the version is evaluated as
+a fresh query, which may succeed or raise `LimitExceededError`. If it succeeds, `maintained` is
+`False` and `stats["reason"]` names `max_rows`. Later versions try again, and the result is
+maintained once every step fits:
+
+```python
+counted = cg.standing_query(v1, "MATCH (n:City) RETURN n LIMIT 1", policy="dynamic", max_rows=3)
+assert counted.maintained
+more = counted.snapshot.branch()
+more.add_node("Sapporo", {"label": "City"})
+beyond = counted.at(more.commit("a fourth city"))
+assert not beyond.maintained and "max_rows" in beyond.stats["reason"]
+assert len(beyond.result.rows) == 1
+more.remove_node("Sapporo")
+again = beyond.at(more.commit("three cities again"))
+assert again.maintained and again.result == counted.result
+```
+
+An update stops as soon as a step has gained more rows than the limit allows. For a relationship of
+variable length, every trail counts, before the node at its end is tested. A fresh query may count
+fewer, because it can start at nodes from which such an end is within reach, so a pattern of this
+kind can be beyond its limit here and within it there: the result is the same.
+
+Copies and `with_policy` keep the limit. If an update raises an error, the previous version stays
+usable. `changes` can compare results even when the limits differ.
 
 ## Moving to a version: `at`
 
@@ -229,8 +251,8 @@ assert history.stats["versions"] == 3 and history.stats["incremental"] == 2
   them the result was moved (`incremental`) or `evaluated` from scratch, and says the `reason` of the first
   such evaluation after the first version. A query that is not [maintained](#what-is-maintained) runs on every
   version.
-- With `max_rows`, every version in the requested history is [evaluated from scratch](#row-limits)
-  with its own allowance. The limit does not bound the total number of spans. If the query fails
+- `max_rows` applies to every version in the requested history separately, and those on which a step
+  has more rows are [evaluated from scratch](#row-limits). The limit does not bound the total number of spans. If the query fails
   on one of the versions, the call raises its error.
 
 ## How it works

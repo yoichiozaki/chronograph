@@ -17,13 +17,18 @@
 //!   through counts; `min`, `max`, `avg`, `collect`, `stDev` and `stDevP`, the percentiles,
 //!   `DISTINCT` aggregates and `sum` of floats are recomputed for the groups whose matches
 //!   changed. `SKIP` and `LIMIT` are applied when the rows are read.
-//! * **Recomputed**: queries with a [`StandingOptions::max_rows`] limit, pattern predicates and
+//! * **Recomputed**: queries with pattern predicates and
 //!   `EXISTS` subqueries, and a part of a query with more than 128 steps in its patterns: the start
 //!   of a pattern and each hop (a relationship with the node after it) count one, and so does an
 //!   `UNWIND` or a `WITH`.
 //!   Such a query is evaluated from scratch on every version: [`StandingQuery::at`] reports
 //!   [`UpdateMode::Rebuild`] with the construct as the reason, and
 //!   [`StandingQuery::is_maintained`] is `false`.
+//!
+//! With a [`StandingOptions::max_rows`] limit, the state also has the number of complete rows of
+//! every step. A fresh query gives at most as many, so while none is above the limit it cannot
+//! fail and the result is maintained. Otherwise the version is evaluated as a fresh query, with
+//! that reason, and the next one tries again.
 //!
 //! The rows of a query are kept wherever a projection needs all of them (`ORDER BY`, `DISTINCT`,
 //! aggregates, a page), and an update goes from one such *stage* to the next: each takes the
@@ -120,8 +125,8 @@ impl StandingOptions {
         self
     }
 
-    /// Sets the row limit. With a limit each version is evaluated from scratch, so the
-    /// same rows count as in a fresh query, even when a `LIMIT` stops it early.
+    /// Sets the row limit. The result is maintained while no step has more complete rows; the
+    /// other versions are evaluated as fresh queries, which a `LIMIT` can stop early enough.
     pub fn with_max_rows(mut self, max_rows: Option<u64>) -> Self {
         self.max_rows = max_rows;
         self
@@ -769,7 +774,8 @@ impl StandingQuery {
     /// delta queries seeded at the changed elements. One whose work exceeds the work of the
     /// last full evaluation in this query's history (at least 4096 units) stops and rebuilds
     /// with the reason; a query that standing queries do not maintain is evaluated from
-    /// scratch (mode `Rebuild`, the construct as the reason). Errors like [`super::query`] on
+    /// scratch (mode `Rebuild`, the construct as the reason), and so is a version on which a step
+    /// has more complete rows than [`StandingOptions::max_rows`]. Errors like [`super::query`] on
     /// the target, and the standing query is unchanged.
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let inner = &self.inner;
@@ -1148,8 +1154,8 @@ impl StandingQuery {
     }
 
     /// Whether [`StandingQuery::at`] maintains this result incrementally (`false` for a query
-    /// with a row limit or constructs evaluated from scratch on every version, and while a
-    /// maintained evaluation raises an error that the query skips).
+    /// with constructs evaluated from scratch on every version, while a step has more rows than
+    /// the row limit, and while a maintained evaluation raises an error that the query skips).
     pub fn is_maintained(&self) -> bool {
         matches!(self.inner.data, Data::Maintained(_))
     }
