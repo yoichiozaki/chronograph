@@ -11,6 +11,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
 use super::frozen::Frozen;
+use super::potentials::reduced;
 use super::{Edge, FlowEdge, Halves, require_nodes, require_undirected, to_edge, to_ids};
 use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
@@ -747,6 +748,7 @@ pub fn min_cost_flow(
             add(&mut arcs, &mut out, v, t, need[v].unsigned_abs(), 0);
         }
     }
+    // See `potentials.rs`.
     let mut pot = vec![0i128; n + 2];
     let mut sent = 0u128;
     while sent < supply {
@@ -765,7 +767,7 @@ pub fn min_cost_flow(
                 if arc.cap == 0 {
                     continue;
                 }
-                let nd = d + arc.cost + pot[x] - pot[arc.to];
+                let nd = d + reduced(arc.cost, pot[x], pot[arc.to]);
                 if nd < dist[arc.to] {
                     dist[arc.to] = nd;
                     via[arc.to] = a;

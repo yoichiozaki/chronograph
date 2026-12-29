@@ -105,6 +105,7 @@ pub mod ordered;
 mod paths;
 mod planarity;
 mod polynomials;
+mod potentials;
 mod real;
 mod social;
 mod spectral;

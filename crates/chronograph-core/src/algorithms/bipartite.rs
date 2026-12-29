@@ -11,6 +11,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
 use super::frozen::Frozen;
+use super::potentials::reduced;
 use super::{Edge, Halves, NodeMap, new_snapshot, require_undirected, to_ids, to_map};
 use crate::cancel::Large;
 use crate::error::{Error, Result};
@@ -324,6 +325,7 @@ pub fn minimum_weight_full_matching(
             1
         }
     };
+    // See `potentials.rs`.
     let mut pot = vec![0i128; n];
     let mut mate = vec![usize::MAX; n];
     for s in (0..n).filter(|&v| is_row(v)) {
@@ -348,7 +350,7 @@ pub fn minimum_weight_full_matching(
                     break;
                 }
                 let r = mate[x];
-                let nd = d + (-cost(r, x) + pot[x] - pot[r]);
+                let nd = d + reduced(-cost(r, x), pot[x], pot[r]);
                 if nd < dist[r] {
                     dist[r] = nd;
                     pred[r] = x;
@@ -361,7 +363,7 @@ pub fn minimum_weight_full_matching(
                 if y == x || mate[x] == y {
                     continue;
                 }
-                let nd = d + cost(x, y) + pot[x] - pot[y];
+                let nd = d + reduced(cost(x, y), pot[x], pot[y]);
                 if nd < dist[y] {
                     dist[y] = nd;
                     pred[y] = x;
