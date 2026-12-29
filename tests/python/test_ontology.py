@@ -1333,6 +1333,26 @@ class Repairs(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             ontology.repair(self.a, self.b, self.alignment, method="optimal")  # type: ignore[arg-type]
 
+    def test_limits_of_the_reasoner_and_of_its_updates(self) -> None:
+        def integrated(*args: Any, **limits: Any) -> Any:
+            return ontology.integrate(*args, **limits).repair
+
+        updates = ontology.repair(self.a, self.b, self.alignment).updates
+        for run in (ontology.repair, integrated):
+            enough = run(self.a, self.b, self.alignment, max_updates=updates)
+            self.assertEqual((enough.method, enough.updates, enough.reason), ("exact", updates, None))
+            fewer = run(self.a, self.b, self.alignment, max_updates=updates - 1)
+            self.assertEqual((fewer.method, fewer.loss), ("greedy", 1.0))
+            self.assertEqual(fewer.reason, f"the exact search exceeded max_updates ({updates - 1})")
+            refused: tuple[dict[str, Any], ...] = (
+                {"max_facts": 1},
+                {"max_work": 1},
+                {"max_updates": updates - 1, "method": "exact"},
+            )
+            for limits in refused:
+                with self.subTest(limits), self.assertRaises(cg.LimitExceededError):
+                    run(self.a, self.b, self.alignment, **limits)
+
     def test_exact_repairs_are_minimal_against_enumeration(self) -> None:
         rnd = random.Random(2)
         repaired = 0

@@ -745,8 +745,8 @@ and 0.657 (0.751, 0.584) on the 21 pairs of its conference track; systems of the
 ## Repair
 
 `ontology.repair(a, b, alignment, *, method="auto", profile="owl-rl", exact_limit=40,
-max_nodes=1_000_000)` reads every correspondence as its OWL axiom and reasons over the two
-ontologies, merged as by [`integrate`](#integration), with the alignment's axioms (class-level
+max_nodes=1_000_000, max_updates=1_000, max_facts=10_000_000, max_work=1_000_000_000)` reads
+every correspondence as its OWL axiom and reasons over the two ontologies, merged as by [`integrate`](#integration), with the alignment's axioms (class-level
 rules of the profile). The classes the alignment makes unsatisfiable, but the ontologies alone
 leave satisfiable, are `unsatisfiable`; the classes the ontologies alone make unsatisfiable are
 `preexisting`, and no repair changes them.
@@ -768,8 +768,15 @@ asserts is never removed: removing it changes nothing.
   bound, with weights the confidences in millionths (exact integers), removes it and reasons
   again; new unsatisfiable classes give new conflicts, until none is left (implicit hitting
   sets). It raises `LimitExceededError` when the conflicts involve more than `exact_limit`
-  correspondences or the search visits more than `max_nodes` nodes.
+  correspondences, the search visits more than `max_nodes` nodes or it takes more than
+  `max_updates` updates of the reasoner. Most of its time goes into those updates: one for each
+  correspondence that is tried in minimizing a conflict, and one for each hitting set.
 - `"auto"` is exact when it can be and greedy otherwise, with the `reason`.
+
+**Limits.** `max_updates` counts what `updates` counts. It does not bound the greedy repair, so
+`"auto"` may take up to `max_updates` updates and then those of the greedy repair. `max_facts` and
+`max_work` are those of [`ontology.reasoner`](#reasoning), for each reasoning; past them every
+method raises `LimitExceededError`.
 
 **Guarantees.** After any repair, no class is unsatisfiable except the `preexisting` ones: both
 methods end with a reasoner over the two ontologies and the kept correspondences that finds no
@@ -792,7 +799,8 @@ confidence and `updates` the reasoner updates performed.
 ## Integration
 
 `ontology.integrate(a, b, alignment, *, repair=True, method="auto", profile="owl-rl",
-exact_limit=40, max_nodes=1_000_000, vocabulary="owl", provenance="chronograph.ontology",
+exact_limit=40, max_nodes=1_000_000, max_updates=1_000, max_facts=10_000_000,
+max_work=1_000_000_000, vocabulary="owl", provenance="chronograph.ontology",
 message="integrate")` repairs the alignment (unless `repair=False`), then commits on a branch of
 `a` the triples of `b` and of the kept correspondences. IRIs, and so namespaces, stay as they
 are; a triple of both ontologies keeps the annotations of `a`. Blank nodes stay apart, as in an
@@ -846,8 +854,8 @@ The [WebAssembly protocol](wasm.md) has an index kind and eight operations. Snap
 | `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
 | `ontology_align` | `a`, `b`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences |
 | `ontology_evaluate` | `found`, `reference` | `{precision, recall, f1, true_positives, false_positives, false_negatives}` |
-| `ontology_repair` | `a`, `b`, `alignment`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes` | `{alignment, kept, removed: [{index, conflicts}], conflicts: [{class, correspondences, explanation}], method, optimal, loss, loss_millionths, unsatisfiable, preexisting, reason, updates}` (indexes into `alignment`) |
-| `ontology_integrate` | `a`, `b`, `alignment`, `repair` (true), `method`, `profile`, `exact_limit`, `max_nodes`, `vocabulary` ("owl"), `provenance`, `message` ("integrate") | the integrated snapshot's summary plus `taxonomy` (`{nodes: [{id, members, ontologies}], edges}`), `correspondences`, `repair` and `report` |
+| `ontology_repair` | `a`, `b`, `alignment`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes`, `max_updates` (1000), `max_facts`, `max_work` | `{alignment, kept, removed: [{index, conflicts}], conflicts: [{class, correspondences, explanation}], method, optimal, loss, loss_millionths, unsatisfiable, preexisting, reason, updates}` (indexes into `alignment`) |
+| `ontology_integrate` | `a`, `b`, `alignment`, `repair` (true), `method`, `profile`, `exact_limit`, `max_nodes`, `max_updates`, `max_facts`, `max_work`, `vocabulary` ("owl"), `provenance`, `message` ("integrate") | the integrated snapshot's summary plus `taxonomy` (`{nodes: [{id, members, ontologies}], edges}`), `correspondences`, `repair` and `report` |
 | `ontology_generate` | `seed` (0) and the options of `generate_pair` | `{a, b, reference}`: two Turtle documents and the reference alignment |
 
 ```js
@@ -938,5 +946,5 @@ let closure = of_graphs.materialize_into(Some("urn:inferred"), "closure")?;
   that they read or copy and that is [no triple](rdf.md#the-mapping) raises `InvalidValueError`.
 - Alignment compares names and the subclass structure; it does not use instances,
   definitions written as restrictions, or external background knowledge.
-- The exact repair is limited to conflicts over `exact_limit` correspondences; larger ones get
-  the greedy repair.
+- The exact repair is limited to conflicts over `exact_limit` correspondences and to `max_updates`
+  updates of the reasoner; past them `"auto"` gives the greedy repair.

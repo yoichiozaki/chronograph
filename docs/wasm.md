@@ -273,8 +273,8 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
 | `ontology_align` | `a`, `b`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences `[{source, target, relation, confidence, kind, matcher}]` |
 | `ontology_evaluate` | `found`, `reference` | `{precision, recall, f1, true_positives, false_positives, false_negatives}` |
-| `ontology_repair` | `a`, `b`, `alignment`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes` | `{alignment, kept, removed, conflicts, method, optimal, loss, ...}` |
-| `ontology_integrate` | `a`, `b`, `alignment`, `repair` (true), `method`, `profile`, `vocabulary` ("owl" or "skos"), `provenance`, `message` ("integrate") | the integrated snapshot's summary with `taxonomy`, `correspondences`, `repair` and `report` |
+| `ontology_repair` | `a`, `b`, `alignment`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes`, `max_updates` (1000), `max_facts`, `max_work` | `{alignment, kept, removed, conflicts, method, optimal, loss, ...}` |
+| `ontology_integrate` | `a`, `b`, `alignment`, `repair` (true) and the options of `ontology_repair`, `vocabulary` ("owl" or "skos"), `provenance`, `message` ("integrate") | the integrated snapshot's summary with `taxonomy`, `correspondences`, `repair` and `report` |
 | `ontology_generate` | `seed` (0), `classes`, `properties`, `synonyms`, `label_noise`, `structure_noise`, `drop`, `extra`, `disjointness` | `{a, b, reference}`: two Turtle documents and the reference alignment |
 | `release` | `snapshots` ([]), `indexes` ([]), `programs` ([]) | `{released}` |
 | `handles` | | `{snapshots, indexes}`, and `programs` if there are any |

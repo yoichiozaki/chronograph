@@ -3226,6 +3226,56 @@ fn exact_repair_beats_greedy_when_confidences_mislead() {
 }
 
 #[test]
+fn a_limit_of_updates_ends_the_exact_search() {
+    // Twelve classes that all exclude each other, each equivalent to Z: every class has a conflict
+    // to minimize, again after each hitting set.
+    let names: Vec<String> = (0..12).map(|i| format!(":X{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut disjoint = Vec::new();
+    for (i, x) in names.iter().enumerate() {
+        disjoint.extend(names[..i].iter().map(|y| (*x, *y)));
+    }
+    let a = classes(&names, &disjoint, &[]);
+    let b = classes(&[":Z"], &[], &[]);
+    let alignment: Vec<Correspondence> = names.iter().map(|x| eq(x, ":Z", 0.5)).collect();
+    let run = |options: RepairOptions| repair(&a, &b, &alignment, &options);
+    let unlimited = RepairOptions::new().with_max_updates(u64::MAX);
+    let full = run(unlimited).unwrap();
+    let greedy = run(unlimited.with_method(RepairMethod::Greedy)).unwrap();
+    assert_eq!((full.method, full.kept.len()), (RepairMethod::Exact, 1));
+    // The limit is exact, and what comes after it is the greedy repair.
+    assert_eq!(
+        run(unlimited.with_max_updates(full.updates)).unwrap(),
+        full,
+        "{} updates",
+        full.updates
+    );
+    for limit in [0, 1, 20, full.updates - 1] {
+        let options = unlimited.with_max_updates(limit);
+        let reason = format!("the exact search exceeded max_updates ({limit})");
+        // The first update finds the unsatisfiable classes, for both methods.
+        let expected = Repair {
+            reason: Some(reason.clone()),
+            updates: limit.max(1) + greedy.updates - 1,
+            ..greedy.clone()
+        };
+        assert_eq!(run(options).unwrap(), expected);
+        assert!(matches!(
+            run(options.with_method(RepairMethod::Exact)),
+            Err(crate::Error::LimitExceeded(message)) if message == reason
+        ));
+        assert_eq!(
+            run(options.with_method(RepairMethod::Greedy)).unwrap(),
+            greedy
+        );
+    }
+    // A reasoning past its own limits is an error, not a reason for the greedy repair.
+    for options in [unlimited.with_max_facts(10), unlimited.with_max_work(10)] {
+        assert!(matches!(run(options), Err(crate::Error::LimitExceeded(_))));
+    }
+}
+
+#[test]
 fn greedy_conflicts_are_minimal() {
     // C is below A0, A1 and A2. Two of them are disjoint, but the derivation that is found first
     // is that of the empty intersection of all three.

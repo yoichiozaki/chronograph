@@ -319,7 +319,10 @@ fn repair_options(a: &Args) -> Result<RepairOptions, ApiError> {
         .with_method(method)
         .with_profile(profile(a)?)
         .with_exact_limit(a.usize_or("exact_limit", d.exact_limit)?)
-        .with_max_nodes(a.u64_or("max_nodes", d.max_nodes)?))
+        .with_max_nodes(a.u64_or("max_nodes", d.max_nodes)?)
+        .with_max_updates(a.u64_or("max_updates", d.max_updates)?)
+        .with_max_facts(a.u64_or("max_facts", d.max_facts)?)
+        .with_max_work(a.u64_or("max_work", d.max_work)?))
 }
 
 fn repair_json(r: &Repair) -> Json {
@@ -801,6 +804,43 @@ mod tests {
             r.at("removed").to_text(),
             r#"[{"index":0,"conflicts":[0,1]}]"#
         );
+        let updates = r.at("updates").to_text();
+        for (limit, method, reason) in [
+            (updates.as_str(), "exact", "null"),
+            (
+                "2",
+                "greedy",
+                r#""the exact search exceeded max_updates (2)""#,
+            ),
+        ] {
+            for op in ["ontology_repair", "ontology_integrate"] {
+                let out = ok(
+                    &mut s,
+                    &format!(
+                        r#"{{"op":"{op}","a":3,"b":4,"alignment":{alignment},"max_updates":{limit}}}"#
+                    ),
+                );
+                let r = match op {
+                    "ontology_repair" => &out,
+                    _ => out.at("repair"),
+                };
+                assert_eq!(r.at("method"), &Json::Str(method.into()));
+                assert_eq!(r.at("reason").to_text(), reason);
+            }
+        }
+        for limits in [
+            r#""max_facts":1"#,
+            r#""max_work":1"#,
+            r#""max_updates":2,"method":"exact""#,
+        ] {
+            for op in ["ontology_repair", "ontology_integrate"] {
+                let e = err(
+                    &mut s,
+                    &format!(r#"{{"op":"{op}","a":3,"b":4,"alignment":{alignment},{limits}}}"#),
+                );
+                assert_eq!(e.at("name"), &Json::Str("LimitExceededError".into()));
+            }
+        }
         let integrated = ok(
             &mut s,
             &format!(

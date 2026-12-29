@@ -631,6 +631,9 @@ def repair(
     profile: Profile = "owl-rl",
     exact_limit: SupportsIndex = 40,
     max_nodes: SupportsIndex = 1_000_000,
+    max_updates: SupportsIndex = 1_000,
+    max_facts: SupportsIndex = 10_000_000,
+    max_work: SupportsIndex = 1_000_000_000,
 ) -> Repair:
     """The correspondences to remove so that the alignment makes no class unsatisfiable that
     ``a`` and ``b`` together leave satisfiable, read as OWL axioms (a correspondence whose axiom
@@ -643,13 +646,20 @@ def repair(
       weights being confidences in millionths: no repair removes less confidence, and among the
       lightest it removes the fewest correspondences, then the first in their sorted order.
       :class:`~chronograph.LimitExceededError` when the conflicts involve more than
-      ``exact_limit`` correspondences or the search visits more than ``max_nodes`` nodes.
-    * ``"auto"`` is exact when it can be and greedy otherwise, with the ``reason``.
+      ``exact_limit`` correspondences, the search visits more than ``max_nodes`` nodes or it takes
+      more than ``max_updates`` updates of the reasoner.
+    * ``"auto"`` is exact when it can be and greedy otherwise, with the ``reason``. ``max_updates``
+      does not bound the greedy repair.
+
+    ``max_facts`` and ``max_work`` are the limits of :func:`reasoner` for each reasoning; past them
+    every method raises :class:`~chronograph.LimitExceededError`.
 
     :class:`~chronograph.InvalidValueError` for a confidence outside ``[0, 1]``, a source or a
     target that is not an absolute IRI, two correspondences with the same axiom, or a parallel edge of
     a default graph that is no triple."""
-    raw = _ontology_repair(a, b, _raw(alignment), method, profile, exact_limit, max_nodes)
+    raw = _ontology_repair(
+        a, b, _raw(alignment), method, profile, exact_limit, max_nodes, max_updates, max_facts, max_work
+    )
     return _repair(raw)
 
 
@@ -685,6 +695,9 @@ def integrate(
     profile: Profile = "owl-rl",
     exact_limit: SupportsIndex = 40,
     max_nodes: SupportsIndex = 1_000_000,
+    max_updates: SupportsIndex = 1_000,
+    max_facts: SupportsIndex = 10_000_000,
+    max_work: SupportsIndex = 1_000_000_000,
     vocabulary: Literal["owl", "skos"] = "owl",
     provenance: str = "chronograph.ontology",
     message: str = "integrate",
@@ -712,6 +725,9 @@ def integrate(
         profile,
         exact_limit,
         max_nodes,
+        max_updates,
+        max_facts,
+        max_work,
         vocabulary,
         provenance,
         message,

@@ -2040,6 +2040,9 @@ def _ontology_repair(
     profile: str,
     exact_limit: SupportsIndex,
     max_nodes: SupportsIndex,
+    max_updates: SupportsIndex,
+    max_facts: SupportsIndex,
+    max_work: SupportsIndex,
 ) -> _OntologyRepair: ...
 def _ontology_integrate(
     a: Snapshot,
@@ -2050,6 +2053,9 @@ def _ontology_integrate(
     profile: str,
     exact_limit: SupportsIndex,
     max_nodes: SupportsIndex,
+    max_updates: SupportsIndex,
+    max_facts: SupportsIndex,
+    max_work: SupportsIndex,
     vocabulary: str,
     provenance: str,
     message: str,

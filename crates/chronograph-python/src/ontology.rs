@@ -408,6 +408,7 @@ fn repair_options(
     profile: &str,
     exact_limit: usize,
     max_nodes: u64,
+    (max_updates, max_facts, max_work): (u64, u64, u64),
 ) -> PyResult<RepairOptions> {
     let method = RepairMethod::from_name(method).ok_or_else(|| {
         invalid(format!(
@@ -418,11 +419,14 @@ fn repair_options(
         .with_method(method)
         .with_profile(profile_arg(profile)?)
         .with_exact_limit(exact_limit)
-        .with_max_nodes(max_nodes))
+        .with_max_nodes(max_nodes)
+        .with_max_updates(max_updates)
+        .with_max_facts(max_facts)
+        .with_max_work(max_work))
 }
 
 #[pyfunction]
-#[pyo3(signature = (a, b, alignment, method, profile, exact_limit, max_nodes))]
+#[pyo3(signature = (a, b, alignment, method, profile, exact_limit, max_nodes, max_updates, max_facts, max_work))]
 #[allow(clippy::too_many_arguments)]
 fn _ontology_repair(
     py: Python<'_>,
@@ -433,10 +437,19 @@ fn _ontology_repair(
     profile: &str,
     #[pyo3(from_py_with = arg::exact_limit)] exact_limit: usize,
     #[pyo3(from_py_with = arg::max_nodes)] max_nodes: u64,
+    #[pyo3(from_py_with = arg::max_updates)] max_updates: u64,
+    #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
+    #[pyo3(from_py_with = arg::max_work)] max_work: u64,
 ) -> PyResult<RepairTuple> {
     let (a, b) = (a.inner.clone(), b.inner.clone());
     let alignment = alignment_arg(alignment)?;
-    let options = repair_options(method, profile, exact_limit, max_nodes)?;
+    let options = repair_options(
+        method,
+        profile,
+        exact_limit,
+        max_nodes,
+        (max_updates, max_facts, max_work),
+    )?;
     let r = py
         .compute(move || repair(&a, &b, &alignment, &options))
         .py()?;
@@ -453,7 +466,7 @@ type IntegrationTuple<'py> = (
 );
 
 #[pyfunction]
-#[pyo3(signature = (a, b, alignment, repair, method, profile, exact_limit, max_nodes, vocabulary, provenance, message))]
+#[pyo3(signature = (a, b, alignment, repair, method, profile, exact_limit, max_nodes, max_updates, max_facts, max_work, vocabulary, provenance, message))]
 #[allow(clippy::too_many_arguments)]
 fn _ontology_integrate<'py>(
     py: Python<'py>,
@@ -465,6 +478,9 @@ fn _ontology_integrate<'py>(
     profile: &str,
     #[pyo3(from_py_with = arg::exact_limit)] exact_limit: usize,
     #[pyo3(from_py_with = arg::max_nodes)] max_nodes: u64,
+    #[pyo3(from_py_with = arg::max_updates)] max_updates: u64,
+    #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
+    #[pyo3(from_py_with = arg::max_work)] max_work: u64,
     vocabulary: &str,
     provenance: String,
     message: String,
@@ -478,7 +494,13 @@ fn _ontology_integrate<'py>(
     })?;
     let options = IntegrateOptions::new()
         .with_repair(repair)
-        .with_repair_options(repair_options(method, profile, exact_limit, max_nodes)?)
+        .with_repair_options(repair_options(
+            method,
+            profile,
+            exact_limit,
+            max_nodes,
+            (max_updates, max_facts, max_work),
+        )?)
         .with_vocabulary(vocabulary)
         .with_provenance(provenance)
         .with_message(message);
