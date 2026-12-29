@@ -44,7 +44,8 @@ enum Tv {
     Map(Vec<(String, Tv)>),
     Node(Vec<String>, Vec<(String, Tv)>),
     Rel(String, Vec<(String, Tv)>),
-    Path,
+    /// The first node, then each relationship, whether it points forwards, and the node after it.
+    Path(Box<Tv>, Vec<(Tv, bool, Tv)>),
 }
 
 struct Parser<'a> {
@@ -178,22 +179,20 @@ impl Parser<'_> {
                 Ok(Tv::Node(labels, props))
             }
             Some(b'<') => {
-                let mut depth = 0;
-                while self.i < self.s.len() {
-                    match self.s[self.i] {
-                        b'<' => depth += 1,
-                        b'>' if self.s.get(self.i.wrapping_sub(1)) != Some(&b'-') => {
-                            depth -= 1;
-                            if depth == 0 {
-                                self.i += 1;
-                                break;
-                            }
-                        }
-                        _ => {}
+                self.i += 1;
+                let start = Box::new(self.value()?);
+                let mut steps = Vec::new();
+                while !self.eat(b'>') {
+                    let backwards = self.eat(b'<');
+                    self.expect(b'-')?;
+                    let rel = self.value()?;
+                    self.expect(b'-')?;
+                    if !backwards {
+                        self.expect(b'>')?;
                     }
-                    self.i += 1;
+                    steps.push((rel, !backwards, self.value()?));
                 }
-                Ok(Tv::Path)
+                Ok(Tv::Path(start, steps))
             }
             Some(_) => {
                 let start = self.i;
@@ -335,6 +334,23 @@ fn matches(actual: &Value, expected: &Tv, s: &Snapshot, unordered: bool) -> bool
                 let found = (0..a.len()).find(|&i| !used[i] && matches(&a[i], y, s, unordered));
                 found.map(|i| used[i] = true).is_some()
             })
+        }
+        (Value::Map(path), Tv::Path(start, steps)) => {
+            let (Some(Value::List(nodes)), Some(Value::List(rels))) =
+                (path.get("nodes"), path.get("relationships"))
+            else {
+                return false;
+            };
+            nodes.len() == steps.len() + 1
+                && rels.len() == steps.len()
+                && matches(&nodes[0], start, s, unordered)
+                && steps.iter().enumerate().all(|(i, (rel, forwards, node))| {
+                    let (from, to) = (&nodes[i], &nodes[i + 1]);
+                    let ends = if *forwards { [from, to] } else { [to, from] };
+                    rels[i] == Value::from(ends.map(Value::clone).to_vec())
+                        && matches(&rels[i], rel, s, unordered)
+                        && matches(to, node, s, unordered)
+                })
         }
         (Value::Map(a), Tv::Map(b)) => {
             a.len() == b.len()

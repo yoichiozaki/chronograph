@@ -9,7 +9,9 @@ use super::super::analysis::{DEGREES, children, is_aggregate, parts};
 use super::super::exec::{Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp};
 use super::super::matcher::{Condition, Step};
 use super::super::seek::Access;
-use super::super::syntax::{ClauseKind, Dir, Expr, NodePat, RelPat, SingleQuery, Statement};
+use super::super::syntax::{
+    ClauseKind, Dir, Expr, NodePat, RelPat, SingleQuery, Statement, SubqueryKind,
+};
 use super::super::value::Slots;
 use super::keys::Part;
 use crate::attrs::Value;
@@ -22,6 +24,9 @@ const MAX_STEPS: usize = 128;
 /// The construct that makes a query unmaintainable, or `None` when standing queries maintain it:
 /// its expressions read only the elements that its patterns match.
 pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
+    if stmt.kinds.contains(&SubqueryKind::Comprehension) {
+        return Some("a pattern comprehension");
+    }
     if !stmt.subqueries.is_empty() {
         return Some("a pattern predicate or an EXISTS subquery");
     }
@@ -30,6 +35,12 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
         for clause in &part.clauses {
             match &clause.kind {
                 ClauseKind::Match { patterns, .. } => {
+                    if patterns.iter().any(|p| p.shortest.is_some()) {
+                        return Some("shortestPath or allShortestPaths");
+                    }
+                    if patterns.iter().any(|p| p.path.is_some()) {
+                        return Some("a named path");
+                    }
                     steps += patterns.iter().map(|p| 1 + p.steps.len()).sum::<usize>();
                 }
                 ClauseKind::Unwind { .. } | ClauseKind::With(_) => steps += 1,
@@ -267,7 +278,7 @@ impl Reads {
                 name if is_aggregate(name) => scope = rows,
                 _ => {}
             },
-            Expr::Exists(_, query) => self.query(query, scope.clone()),
+            Expr::Exists(_, query) | Expr::Collect(_, query) => self.query(query, scope.clone()),
             _ => {}
         }
         for (var, x) in parts(e) {
@@ -444,6 +455,7 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                             node,
                             rel_slot,
                             node_slot,
+                            ..
                         } => {
                             let rel = RelStep {
                                 pat: rel,

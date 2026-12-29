@@ -1107,6 +1107,13 @@ fn touches(v: &V, changed: &Changed, view: &HandleView<'_>) -> bool {
     match v {
         V::Node(n) => changed.node(*n),
         V::Edge(a, b) => changed.node(*a) || changed.node(*b) || changed.edge(view.key(*a, *b)),
+        V::Path(path) => {
+            path.nodes.iter().any(|&n| changed.node(n))
+                || path
+                    .edges
+                    .iter()
+                    .any(|&(a, b)| changed.edge(view.key(a, b)))
+        }
         V::List(items) => items.iter().any(|x| touches(x, changed, view)),
         V::Map(map) => map.values().any(|x| touches(x, changed, view)),
         _ => false,

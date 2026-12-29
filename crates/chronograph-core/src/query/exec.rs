@@ -19,11 +19,11 @@ use super::analysis::{
 };
 use super::eval::{Cx, Members, Scope};
 use super::lists::{Lists, Recent};
-use super::matcher::{ClausePlan, Condition, Matcher, Step};
+use super::matcher::{ClausePlan, Condition, Matcher, NamedPath, Step};
 use super::seek;
 use super::syntax::{
     self, BinOp, Clause, ClauseKind, Dir, Expr, Pattern, RemoveItem, SetItem, SingleQuery,
-    Statement,
+    Statement, SubqueryKind,
 };
 use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
@@ -350,6 +350,10 @@ impl Held {
     }
 }
 
+/// The kind of the variable of a whole pattern. (The variable of a variable-length relationship is
+/// called a path, too, and is the list of its relationships.)
+const NAMED_PATH: &str = "named path";
+
 impl Segment {
     /// What `e` gives, if the statement says so. (Any expression can also give null.)
     fn holds(&self, e: &Expr) -> Option<Held> {
@@ -357,6 +361,7 @@ impl Segment {
             Expr::Var(v) if self.given.contains(v) => self.held.get(v).copied(),
             Expr::Var(v) => Some(match (*self.kinds.get(v)?)? {
                 "node" => Held::Node,
+                NAMED_PATH => return None,
                 // (A path is a list of relationships.)
                 _ => Held::Relationship,
             }),
@@ -370,7 +375,8 @@ impl Segment {
             }
             Expr::Slice(x, ..) => self.holds(x)?.part(),
             Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
-                ("startnode" | "endnode", _) => Some(Held::Node),
+                ("startnode" | "endnode" | "nodes", _) => Some(Held::Node),
+                ("relationships", _) => Some(Held::Relationship),
                 ("id", [x]) => Some(match self.holds(x)? {
                     Held::Node => Held::Node,
                     _ => Held::Ends(Some(0)),
@@ -619,7 +625,7 @@ pub(crate) fn plan<'q>(
     let mut subs: Vec<Option<SubPlan>> = stmt.subqueries.iter().map(|_| None).collect();
     while let Some((k, names)) = planner.pending.pop_front() {
         let (mut plan, _) = planner.query(&stmt.subqueries[k], names)?;
-        plan.note_wanted(Some(1));
+        plan.note_wanted((stmt.kinds[k] != SubqueryKind::Comprehension).then_some(1));
         let imports = planner.imports[k].iter().cloned().zip(0..);
         subs[k] = Some(SubPlan {
             imports: imports.collect(),
@@ -769,6 +775,23 @@ impl<'q> Planner<'q, '_> {
         Ok(Some(plan.layouts[seg.layout].declare(v)))
     }
 
+    /// Declares the variable of the whole pattern `p`, which must be a new one.
+    pub(crate) fn declare_path(
+        &mut self,
+        plan: &mut Plan<'q>,
+        seg: &mut Segment,
+        p: &Pattern,
+    ) -> Result<Option<usize>> {
+        if let Some(v) = &p.path
+            && plan.layouts[seg.layout].has(v)
+        {
+            return Err(err(format!(
+                "variable `{v}` is already bound, so it cannot name a path"
+            )));
+        }
+        self.declare(plan, seg, &p.path, NAMED_PATH)
+    }
+
     /// Checks an expression outside a projection: it reads only the names `visible`, and has no
     /// aggregate, whether or not a row will reach it.
     pub(crate) fn check_expr(&mut self, e: &Expr, visible: Names<'_>) -> Result<()> {
@@ -792,7 +815,7 @@ impl<'q> Planner<'q, '_> {
         let known = |v: &str| locals.contains(&v) || visible.has(v);
         match e {
             Expr::Var(v) if !known(v) => Err(visible.unknown(v)),
-            Expr::Exists(k, _) => self.note_subquery(k.0, visible, locals),
+            Expr::Exists(k, _) | Expr::Collect(k, _) => self.note_subquery(k.0, visible, locals),
             _ => {
                 let aggregate = matches!(e, Expr::Call { name, .. } if is_aggregate(name));
                 let visible = Names {
@@ -815,7 +838,7 @@ impl<'q> Planner<'q, '_> {
     fn note_subquery(&mut self, k: usize, visible: Names<'_>, locals: &[&str]) -> Result<()> {
         let clauses = &self.stmt.subqueries[k].clauses;
         // Nested EXISTS can introduce names of their own, but still need outer imports.
-        if self.stmt.predicates[k]
+        if self.stmt.kinds[k] == SubqueryKind::Predicate
             && let Some(v) = mentioned_in(clauses, false)
                 .into_iter()
                 .find(|v| visible.outer(v, locals).is_none())
@@ -860,7 +883,9 @@ impl<'q> Planner<'q, '_> {
         let mut steps = Vec::new();
         // For each variable the clause binds, in the order of their slots, the step that does.
         let mut binding_step: Vec<usize> = Vec::new();
+        let mut paths = Vec::new();
         for p in patterns {
+            let first = steps.len();
             let slot = self.declare(plan, seg, &p.start.var, "node")?;
             binding_step.resize(plan.layouts[seg.layout].width() - bound, steps.len());
             steps.push(Step::Start {
@@ -882,8 +907,12 @@ impl<'q> Planner<'q, '_> {
                     node,
                     rel_slot,
                     node_slot,
+                    shortest: p.shortest,
                 });
             }
+            let slot = self.declare_path(plan, seg, p)?;
+            binding_step.resize(plan.layouts[seg.layout].width() - bound, steps.len() - 1);
+            paths.extend(NamedPath::of(slot, first, p));
         }
         let layout = &plan.layouts[seg.layout];
         let visible = Names::of(layout);
@@ -943,6 +972,7 @@ impl<'q> Planner<'q, '_> {
                 steps,
                 before,
                 after,
+                paths,
                 weights: false,
                 wanted: None,
             },
@@ -1655,9 +1685,33 @@ impl<G: GraphView> Projection<'_, '_, G> {
 /// Whether subquery `k` has a result on the row of `scope`.
 #[inline(never)]
 pub(crate) fn exists<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<bool> {
+    let mut results = Vec::new();
+    let reached = run_subquery(cx, k, scope, "EXISTS", &mut results, true)?;
+    Ok(!results.is_empty() || !reached.is_empty())
+}
+
+/// The list of what subquery `k`, a pattern comprehension, returns on the row of `scope`.
+#[inline(never)]
+pub(crate) fn collect<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<V> {
+    let mut results = Vec::new();
+    run_subquery(cx, k, scope, "a pattern comprehension", &mut results, false)?;
+    let values = results.into_iter().flatten().map(V::inner);
+    Ok(V::List(values.collect::<Result<Vec<V>>>()?.into()))
+}
+
+/// Runs subquery `k`, called `what`, on the row of `scope`: only up to its first result if `first`.
+/// Returns the rows that reached its end without a `RETURN`.
+fn run_subquery<G: GraphView>(
+    cx: &Cx<'_, G>,
+    k: usize,
+    scope: &Scope<'_>,
+    what: &str,
+    results: &mut Vec<Vec<V>>,
+    first: bool,
+) -> Result<Vec<Row>> {
     let program = cx
         .program
-        .ok_or_else(|| err("EXISTS is not allowed here"))?;
+        .ok_or_else(|| err(format!("{what} is not allowed here")))?;
     let sub = program.subs[k]
         .as_ref()
         .expect("subqueries are planned before anything runs");
@@ -1665,9 +1719,8 @@ pub(crate) fn exists<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) 
     for (name, slot) in &sub.imports {
         row[*slot] = Some(scope.value(name)?.clone());
     }
-    let mut results = Vec::new();
-    let (_, reached) = run_reads(cx, &sub.plan, 0, vec![row], &mut results, true)?;
-    Ok(!results.is_empty() || !reached.is_empty())
+    let (_, reached) = run_reads(cx, &sub.plan, 0, vec![row], results, first)?;
+    Ok(reached)
 }
 
 /// The first row of a part: one row of the first segment with nothing bound.
