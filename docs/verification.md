@@ -215,6 +215,21 @@ too, the report of the Resilience Lab that the tests examine is one of a smaller
 
 ## Test inventory
 
+For work limits, `src/tests.rs` counts the entries and writes implied by small random edits,
+not the counters of an earlier run. It tries every limit from zero through one above that count,
+checking the mode, reason and answer against a fresh build. For shortest paths the unit is
+an invalidated label. `src/savepoint.rs` interleaves readers and a sibling with a failed attempt
+on one thread and compares them with a lineage that never saw it.
+
+The consecutive-poll tests in `src/cancel/tests.rs` use small inputs to skip no stops while
+loading and exporting snapshots, composing diffs, constructing and checking linear programs,
+importing and exporting RDF and building indexes. They retry on the same inputs. Run the
+separate 200,000-element check for gaps above 50 ms alone on an idle machine:
+
+```text
+cargo test --locked -p chronograph-core --profile release-tests --lib -- cancel::watch::timing --ignored --nocapture --test-threads=1
+```
+
 | Layer | Location | What it proves |
 |---|---|---|
 | Internal unit tests | `crates/chronograph-core/src/{pvec,adjacency,symbols,graph,sha256,cores,tests}.rs` | trie path copying and dense conversion with sharing for every leaf width against a dense model; every adjacency operation against a sorted model across the flat limit and block boundaries (blocks split, drained blocks merge with a neighbour), lookups of present and absent neighbours, with exact counts of shared and rewritten blocks; hub-heavy version trees against a map model, one block copied per hub edit; storage footprints equal to the allocations an edit made; content digests, canonical bytes, commit IDs and index results equal to fingerprints from the previous storage layout; interning, radix-sort duplicate detection, sibling isolation, O(1) branching, drop of long histories, atomic failed edits and batches, dense-vs-sparse label equivalence (also with switches in the middle of an update, against Bellman-Ford), every error's class and message, SHA-256 against the FIPS 180-4 vectors, k-order relabeling and label exhaustion; after every step of random histories under both policies: the SCC label/interval, certificate and boundary-list invariants, the whole k-order (levels, links, labels, every `deg⁺`) and flow capacity, conservation and maximality, each against a fresh build |

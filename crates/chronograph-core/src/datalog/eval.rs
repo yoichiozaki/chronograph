@@ -988,6 +988,7 @@ fn round(
             let plan = rule.deltas[i].as_ref().expect("planned");
             let mut b = vec![0; rule.nvars];
             for t in delta {
+                ctx.ticker.tick();
                 if !bind(&plan.bind, t, &mut b) {
                     continue;
                 }

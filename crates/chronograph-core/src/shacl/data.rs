@@ -282,7 +282,7 @@ impl<'a> Asserted<'a> {
                 }
             }
         });
-        out.sort();
+        cancel::stable_sort_by(&mut out, Ord::cmp);
         out
     }
 
