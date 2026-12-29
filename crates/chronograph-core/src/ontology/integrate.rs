@@ -280,7 +280,7 @@ pub struct Integration {
 /// properties, so a pair of IRIs that denote both (punning) can have two correspondences with
 /// the same SKOS triple: `InvalidArgument` if their confidences or matchers differ and the repair
 /// removes neither. Also
-/// `InvalidArgument` for the alignments that [`repair`] rejects, for a parallel edge that is
+/// `InvalidArgument` for the alignments that [`repair`](super::repair) rejects, for a parallel edge that is
 /// read and no triple ([`RdfQuad::check`]), for several `left_graphs` without a graph for the result,
 /// and `LimitExceeded` when
 /// reasoning exceeds the limits of the repair options.
