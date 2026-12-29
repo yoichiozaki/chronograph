@@ -41,6 +41,7 @@ pub(crate) mod form;
 pub(crate) mod lift;
 mod lu;
 pub(crate) mod num;
+mod range;
 pub(crate) mod simplex;
 
 use std::cmp::Ordering;
@@ -52,6 +53,7 @@ use crate::error::{Error, Result};
 use crate::rational::{Fractions, Rational, Sum};
 use form::{Form, Var};
 use lift::{Check, Claim, check};
+use range::Optimum;
 use simplex::{Budget, End, PIVOT_TOL, Simplex, Work, guide, pivot_limit};
 
 /// Whether to minimize or maximize the objective.
@@ -464,14 +466,19 @@ impl LinearProgram {
     /// Changes the right-hand side of constraint `i`; [`Error::InvalidArgument`] for an unknown
     /// constraint.
     pub fn set_rhs(&mut self, i: usize, rhs: Rational) -> Result<()> {
-        let there = self.rows.len();
-        let Some(row) = self.rows.get_mut(i) else {
-            return Err(Error::InvalidArgument(format!(
-                "unknown constraint {i} (there are {there})"
-            )));
-        };
-        row.rhs = rhs;
+        self.check_constraint(i)?;
+        self.rows[i].rhs = rhs;
         Ok(())
+    }
+
+    fn check_constraint(&self, i: usize) -> Result<()> {
+        if i < self.rows.len() {
+            return Ok(());
+        }
+        Err(Error::InvalidArgument(format!(
+            "unknown constraint {i} (there are {})",
+            self.rows.len()
+        )))
     }
 
     fn check_variable(&self, j: usize) -> Result<()> {
@@ -963,6 +970,75 @@ impl LpSolution {
     /// Work counters of the solve.
     pub fn stats(&self) -> LpStats {
         self.stats
+    }
+
+    /// The lowest and the highest right-hand side of constraint `i` for which the basis of this
+    /// solution stays optimal, everything else in `lp` as it is; `None` where there is no end. Between
+    /// them the optimal objective moves by the [dual](LpSolution::duals) times the change.
+    ///
+    /// The range belongs to the basis. Where several bases are optimal, another one can have another
+    /// range, and that of a degenerate one can end at the present right-hand side, in one direction or
+    /// in both, although the optimum goes on in the same way. Each call factorizes the basis again.
+    ///
+    /// `lp` is the program that this is the solution of. It may have changed since, as long as the
+    /// basis is still optimal: [`Error::InvalidArgument`] if it is not, if the solution is none of an
+    /// optimal program, and for an unknown constraint.
+    ///
+    /// ```
+    /// use chronograph_core::Rational;
+    /// use chronograph_core::lp::{LinearProgram, Relation};
+    ///
+    /// // maximize 3x + 2y subject to x + y <= 4, x + 3y <= 9, 0 <= x <= 3, y >= 0
+    /// let r = |v: i64| Rational::from(v);
+    /// let mut lp = LinearProgram::maximize();
+    /// let x = lp.add_variable(r(3), Some(r(0)), Some(r(3)))?;
+    /// let y = lp.add_variable(r(2), Some(r(0)), None)?;
+    /// lp.add_constraint([(x, r(1)), (y, r(1))], Relation::LessEqual, r(4))?;
+    /// lp.add_constraint([(x, r(1)), (y, r(3))], Relation::LessEqual, r(9))?;
+    /// let s = lp.solve()?;
+    /// assert_eq!(s.rhs_range(&lp, 0)?, (Some(r(3)), Some(r(5)))); // the price 2 holds from 3 to 5
+    /// assert_eq!(s.rhs_range(&lp, 1)?, (Some(r(6)), None));
+    /// assert_eq!(s.cost_range(&lp, y)?, (Some(r(0)), Some(r(3))));
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn rhs_range(
+        &self,
+        lp: &LinearProgram,
+        i: usize,
+    ) -> Result<(Option<Rational>, Option<Rational>)> {
+        lp.check_constraint(i)?;
+        self.at_optimum(lp, |optimum| optimum.rhs(i))
+    }
+
+    /// The lowest and the highest cost of variable `j` for which the basis of this solution stays
+    /// optimal, and with it the [values](LpSolution::values). Otherwise like [`LpSolution::rhs_range`].
+    pub fn cost_range(
+        &self,
+        lp: &LinearProgram,
+        j: usize,
+    ) -> Result<(Option<Rational>, Option<Rational>)> {
+        lp.check_variable(j)?;
+        let (lower, upper) = self.at_optimum(lp, |optimum| optimum.cost(j))?;
+        Ok(match lp.goal {
+            Goal::Minimize => (lower, upper),
+            Goal::Maximize => (upper.map(|c| -c), lower.map(|c| -c)),
+        })
+    }
+
+    fn at_optimum<T>(&self, lp: &LinearProgram, f: impl FnOnce(Optimum<'_>) -> T) -> Result<T> {
+        if self.status != LpStatus::Optimal {
+            return Err(Error::InvalidArgument(format!(
+                "only an optimal solution has ranges, not an {} one",
+                self.status
+            )));
+        }
+        let form = lp.form();
+        let optimum = Optimum::new(&form, &self.basis).ok_or_else(|| {
+            Error::InvalidArgument(
+                "the basis of the solution is not optimal for this program: solve it again".into(),
+            )
+        })?;
+        Ok(f(optimum))
     }
 
     /// Checks the certificate against `lp` in exact arithmetic: `Ok(())` if it proves the

@@ -538,6 +538,146 @@ fn random_programs_match_vertex_enumeration() {
     assert!(seen.iter().all(|&k| k >= 20), "{seen:?}");
 }
 
+/// The basis is optimal exactly if a solve that may not pivot from it ends with the same one.
+fn stays_optimal(lp: &LinearProgram, basis: &LpBasis) -> Option<LpSolution> {
+    let options = LpOptions::new()
+        .with_float_guidance(false)
+        .with_max_pivots(Some(0));
+    match lp.solve_from(basis, options) {
+        Ok(s) => (s.status() == LpStatus::Optimal && s.basis() == basis).then_some(s),
+        Err(Error::NoConvergence { .. }) => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+fn ranges_end_where_the_basis_stops_being_optimal() {
+    let mut rng = Rng(905);
+    let tiny = Rational::new(1, 1_000_000).unwrap();
+    // Ends that were checked, sides without one, ends at the number as it is (degenerate bases), and
+    // beyond how many ends the optimum left the line that the price or the value gives.
+    let (mut ends, mut open, mut at_once, mut left) = (0, 0, 0, 0);
+    for case in 0..300 {
+        let lp = random_program(&mut rng);
+        let guided = LpOptions::new().with_float_guidance(case % 2 == 0);
+        let s = lp.solve_with(guided).unwrap();
+        if s.status() != LpStatus::Optimal {
+            let e = s.rhs_range(&lp, 0).or(s.cost_range(&lp, 0)).unwrap_err();
+            assert!(matches!(e, Error::InvalidArgument(_)));
+            continue;
+        }
+        let best = s.objective().unwrap();
+        let (n, m) = (lp.variable_count(), lp.constraint_count());
+        for k in 0..n + m {
+            let (now, rate, range) = if k < n {
+                (lp.cost(k), &s.values()[k], s.cost_range(&lp, k))
+            } else {
+                let i = k - n;
+                (lp.constraint(i).2, &s.duals()[i], s.rhs_range(&lp, i))
+            };
+            let with = |value: &Rational| {
+                let mut lp = lp.clone();
+                if k < n {
+                    lp.set_cost(k, value.clone()).unwrap();
+                } else {
+                    lp.set_rhs(k - n, value.clone()).unwrap();
+                }
+                lp
+            };
+            let line = |value: &Rational| best + &(rate * &(value - now));
+            let (lower, upper) = range.unwrap();
+            assert!(lower.as_ref().is_none_or(|l| l <= now), "case {case}: {k}");
+            assert!(upper.as_ref().is_none_or(|u| u >= now), "case {case}: {k}");
+            for (end, out) in [(lower, -&tiny), (upper, tiny.clone())] {
+                let Some(end) = end else {
+                    open += 1;
+                    let far = now + &(&out * &r(10i64.pow(15)));
+                    let t = stays_optimal(&with(&far), s.basis())
+                        .unwrap_or_else(|| panic!("case {case}: {k} at {far} of {lp:?}"));
+                    assert_eq!(t.objective(), Some(&line(&far)));
+                    continue;
+                };
+                ends += 1;
+                at_once += usize::from(end == *now);
+                let changed = with(&end);
+                let t = stays_optimal(&changed, s.basis())
+                    .unwrap_or_else(|| panic!("case {case}: {k} at {end} of {lp:?}"));
+                assert_eq!(t.objective(), Some(&line(&end)));
+                assert_eq!(enumerated(&changed), (LpStatus::Optimal, Some(line(&end))));
+                let beyond = &end + &out;
+                let changed = with(&beyond);
+                assert!(
+                    stays_optimal(&changed, s.basis()).is_none(),
+                    "case {case}: {k} at {beyond} of {lp:?}"
+                );
+                assert!(
+                    s.rhs_range(&changed, 0)
+                        .or(s.cost_range(&changed, 0))
+                        .is_err()
+                );
+                left += usize::from(enumerated(&changed).1 != Some(line(&beyond)));
+            }
+        }
+    }
+    let seen = [ends, open, at_once, left];
+    assert!(seen.iter().all(|&k| k >= 20), "{seen:?}");
+}
+
+#[test]
+fn ranges_of_programs_with_long_fractions() {
+    // Coefficients with denominators of their own, so that every row has a factor.
+    let mut rng = Rng(9050);
+    let mut number = |lo: i64, hi: i64| Rational::new(rng.int(lo, hi), rng.int(1, 97)).unwrap();
+    for case in 0..20 {
+        let mut lp = LinearProgram::maximize();
+        for _ in 0..12 {
+            lp.add_variable(number(1, 90), Some(r(0)), Some(number(100, 900)))
+                .unwrap();
+        }
+        for _ in 0..8 {
+            let row: Vec<_> = (0..12).map(|j| (j, number(0, 40))).collect();
+            lp.add_constraint(row, Relation::LessEqual, number(200, 9000))
+                .unwrap();
+        }
+        let s = lp.solve().unwrap();
+        for k in 0..20 {
+            let (lower, upper) = if k < 12 {
+                s.cost_range(&lp, k).unwrap()
+            } else {
+                s.rhs_range(&lp, k - 12).unwrap()
+            };
+            for (end, out) in [(lower, q("-1/1000000000")), (upper, q("1/1000000000"))] {
+                let Some(end) = end else { continue };
+                for (value, inside) in [(end.clone(), true), (&end + &out, false)] {
+                    let mut lp = lp.clone();
+                    if k < 12 {
+                        lp.set_cost(k, value).unwrap();
+                    } else {
+                        lp.set_rhs(k - 12, value).unwrap();
+                    }
+                    let there = stays_optimal(&lp, s.basis()).is_some();
+                    assert_eq!(there, inside, "case {case}: {k}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ranges_that_cannot_be_given_are_errors() {
+    let mut lp = beale();
+    let s = lp.solve().unwrap();
+    for (e, what) in [
+        (s.rhs_range(&lp, 3), "unknown constraint 3 (there are 3)"),
+        (s.cost_range(&lp, 4), "unknown variable 4 (there are 4)"),
+    ] {
+        assert!(e.unwrap_err().to_string().contains(what));
+    }
+    lp.add_variable(r(1), Some(r(0)), None).unwrap();
+    let e = s.cost_range(&lp, 0).unwrap_err().to_string();
+    assert!(e.contains("not optimal for this program"), "{e}");
+}
+
 /// `2^e` for any integer `e`.
 fn power_of_two(e: i64) -> Rational {
     let p = Rational::from_f64(2f64.powi((e % 1000) as i32)).unwrap();
