@@ -675,6 +675,22 @@ class Scenarios(HighsTestCase):
         self.assertEqual(len(seen), 6, seen)
         self.assertGreaterEqual(min(seen.values()), 10, seen)
 
+    def test_a_rejection_reports_the_original_reduced_cost_sign(self) -> None:
+        cases = ((False, 1, "lower"), (False, -1, "upper"), (True, 1, "upper"), (True, -1, "lower"))
+        for maximize, cost, bound in cases:
+            with self.subTest(maximize=maximize, cost=cost):
+                lp = alg.LinearProgram([cost], bounds=(0, 1), maximize=maximize)
+                result = lp.solve()
+                self.assertEqual(result.reduced_costs, [cost])
+                if bound == "lower":
+                    lp.set_bounds(0, -1, 1)
+                else:
+                    lp.set_bounds(0, 0, 2)
+                sign = "positive" if cost > 0 else "negative"
+                message = f"variable 0: {sign} reduced cost but not at its {bound} bound$"
+                with self.assertRaisesRegex(cg.InvalidValueError, message):
+                    result.verify(lp)
+
     def test_a_rejection_names_the_condition(self) -> None:
         lp = alg.LinearProgram([2], [([1], "<=", 3)], maximize=True)
         res = lp.solve()

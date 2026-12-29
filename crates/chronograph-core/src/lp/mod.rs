@@ -1485,20 +1485,24 @@ impl LpSolution {
             if !expected.is_integer() || expected.numer() != d {
                 return Err(format!("reduced cost {j} does not match the duals"));
             }
-            let (bound, what) = match sense(d.signum()) {
-                Ordering::Greater => (
-                    &lp.lower[j],
-                    "positive reduced cost but not at its lower bound",
-                ),
-                Ordering::Less => (
-                    &lp.upper[j],
-                    "negative reduced cost but not at its upper bound",
-                ),
+            let sign = d.signum();
+            let (bound, side) = match sense(sign) {
+                Ordering::Greater => (&lp.lower[j], "lower"),
+                Ordering::Less => (&lp.upper[j], "upper"),
                 Ordering::Equal => continue,
             };
             match bound {
                 Some(b) if self.values[j] == *b => from_bounds.add(b, d),
-                _ => return Err(format!("variable {j}: {what}")),
+                _ => {
+                    let sign = if sign == Ordering::Greater {
+                        "positive"
+                    } else {
+                        "negative"
+                    };
+                    return Err(format!(
+                        "variable {j}: {sign} reduced cost but not at its {side} bound"
+                    ));
+                }
             }
         }
         let objective = lp.value_at(&x);
