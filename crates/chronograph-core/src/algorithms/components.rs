@@ -523,6 +523,7 @@ mod tests {
             let mut path: Vec<_> = (0..n).map(|i| i * 71 % n).collect();
             let ids: Vec<_> = (0..n).map(|i| format!("{i:04}")).collect();
             let mut graph = crate::Graph::new(true);
+            graph.add_nodes(&ids).unwrap();
             graph
                 .add_edges(
                     path.windows(2)

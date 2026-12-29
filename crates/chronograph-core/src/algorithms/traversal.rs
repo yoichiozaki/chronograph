@@ -305,6 +305,7 @@ mod tests {
     #[test]
     fn tree_maps_keep_child_order_and_only_bfs_includes_empty_roots() {
         let mut graph = crate::Graph::new(true);
+        graph.add_nodes(["z", "d", "b", "a"]).unwrap();
         graph
             .add_edges([("z", "d", 1), ("z", "b", 1), ("b", "a", 1)])
             .unwrap();

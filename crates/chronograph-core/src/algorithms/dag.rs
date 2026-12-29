@@ -856,8 +856,10 @@ mod tests {
     fn dag_validation_uses_a_fifo_on_disjoint_arcs() {
         let names: Vec<String> = (0..1024).map(|i| format!("{i:04}")).collect();
         let arcs: Vec<_> = names
-            .chunks_exact(2)
-            .map(|p| (p[1].as_str(), p[0].as_str()))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[to, from]| (from.as_str(), to.as_str()))
             .collect();
         let s = snapshot(&[], &arcs);
         assert_eq!(

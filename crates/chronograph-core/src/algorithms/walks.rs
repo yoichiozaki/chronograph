@@ -355,6 +355,8 @@ pub fn node2vec_walks(
 /// Degrees for the lazy walk of [`approximate_personalized_pagerank`]: weighted (or edge)
 /// degree with a self-loop counted twice, and the adjacency rows with self-loops doubled.
 fn walk_rows(g: &Frozen, weighted: bool) -> (Vec<Vec<(usize, f64)>>, Vec<f64>) {
+    #[cfg(test)]
+    WALK_BUILDS.set(WALK_BUILDS.get() + 1);
     let rows: Vec<Vec<(usize, f64)>> = (0..g.n())
         .map(|v| {
             g.out(v)
@@ -395,7 +397,7 @@ pub fn approximate_personalized_pagerank(
 ) -> Result<NodeMap<f64>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let (p, _) = appr(&g, seeds, alpha, epsilon, weighted)?;
+    let (p, _, _) = appr(&g, seeds, alpha, epsilon, weighted)?;
     Ok(to_map(
         &g,
         p.into_iter().enumerate().filter(|&(_, x)| x > 0.0),
@@ -449,14 +451,14 @@ fn least_pushes(
     least
 }
 
-/// The scores and the number of pushes that they took.
+/// The scores, the number of pushes that they took and the degrees for normalization.
 fn appr(
     g: &Frozen,
     seeds: &[&str],
     alpha: f64,
     epsilon: f64,
     weighted: bool,
-) -> Result<(Vec<f64>, u64)> {
+) -> Result<(Vec<f64>, u64, Vec<f64>)> {
     // Each push moves the share `alpha` of a residual into the estimate, which needs
     // `1 - alpha < 1` in floating point; otherwise a residual can be pushed forever.
     if !(alpha > 0.0 && alpha <= 1.0 && 1.0 - alpha < 1.0) {
@@ -526,12 +528,13 @@ fn appr(
         }
     }
     p.iter_mut().for_each(|x| *x = (*x / UNIT).min(1.0));
-    Ok((p, pushes))
+    Ok((p, pushes, degree))
 }
 
 #[cfg(test)]
 thread_local! {
     static SWEEP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WALK_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The best prefix of `order` by conductance (volume with self-loops counted twice, as
@@ -632,8 +635,7 @@ pub fn pagerank_nibble(
 ) -> Result<(f64, Nodes)> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let (p, _) = appr(&g, seeds, alpha, epsilon, weighted)?;
-    let (_, degree) = walk_rows(&g, weighted);
+    let (p, _, degree) = appr(&g, seeds, alpha, epsilon, weighted)?;
     let mut order: Vec<usize> = (0..g.n())
         .filter(|&v| p[v] > 0.0 && degree[v] > 0.0)
         .collect();
@@ -760,6 +762,10 @@ mod tests {
             assert_eq!((phi, nodes), (1.0, vec![Arc::from("a")]));
             assert_eq!(SWEEP_READS.get(), 1);
             assert!(sweep_cut(&s, &[("a", 0.0)], false).is_err());
+            WALK_BUILDS.set(0);
+            let cluster = pagerank_nibble(&s, &["a"], 1.0, 1e-4, false).unwrap();
+            assert_eq!(cluster, (1.0, vec![Arc::from("a")]));
+            assert_eq!(WALK_BUILDS.get(), 1);
         }
     }
 
@@ -928,7 +934,7 @@ mod tests {
                     scores = next;
                 }
                 for epsilon in [5e-324, 1e-320, 1e-310, 1e-300] {
-                    let (p, pushes) = appr(&g, &["a"], alpha, epsilon, true).unwrap();
+                    let (p, pushes, _) = appr(&g, &["a"], alpha, epsilon, true).unwrap();
                     for (p, want) in p.iter().zip(&scores) {
                         assert!(
                             (p - want).abs() < 1e-12,
@@ -968,7 +974,7 @@ mod tests {
             let seeds = &nodes[..1 + rng.below(2) as usize];
             let alpha = [0.9, 0.15, 0.01][rng.below(3) as usize];
             let epsilon = [0.5, 1e-3, 1e-12, 1e-200][rng.below(4) as usize];
-            let (_, pushes) = appr(&g, seeds, alpha, epsilon, true).unwrap();
+            let (_, pushes, _) = appr(&g, seeds, alpha, epsilon, true).unwrap();
             let start = g.indexes(seeds).unwrap();
             let least = least_pushes(&rows, &degree, &start, alpha, epsilon);
             assert!(least <= pushes as f64 + 1e-9, "{least} {pushes}");
