@@ -327,8 +327,9 @@ own), which stays an individual of its own. What the rules say about a literal a
 RDF, so `triples()` leaves it out, and the closure holds the types of literals only where a rule can
 read them. The same goes for the pairs of literals that differ: they are in the closure when an axiom
 uses `owl:differentFrom` like any other property, in a property chain or a restriction, as a
-subproperty or an inverse. There is a pair for every two literals of the graph with different values,
-so the facts of such an ontology grow with the square of their number, up to `max_facts`.
+subproperty or an inverse, or gives it another name with `owl:sameAs`. There is a pair for every two
+literals of the graph with different values, so the facts of such an ontology grow with the square of
+their number, up to `max_facts`.
 When a contradiction makes two different literals the same, everything follows about both;
 the reasoner lists the pairs and not each datatype that one of them has only through the other.
 The RDFS profile compares literals by their node IDs.

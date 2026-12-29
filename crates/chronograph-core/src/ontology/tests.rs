@@ -1497,6 +1497,105 @@ fn axioms_about_different_from_read_the_pairs_of_literals() {
     }
 }
 
+/// Another name of `owl:differentFrom` can be one that rules read, and stands in what they report.
+#[test]
+fn other_names_of_different_from_have_the_pairs_of_literals() {
+    type Triple = (&'static str, &'static str, &'static str);
+    const DIFFERENT: &str = "owl:differentFrom";
+    const SAME: &str = "owl:sameAs";
+    const ONE: &str = "\"1\"^^xsd:integer";
+    const TWO: &str = "\"2\"^^xsd:integer";
+    const DISJOINT: &str = "owl:propertyDisjointWith";
+    const IRREFLEXIVE: Triple = (DIFFERENT, "rdf:type", "owl:IrreflexiveProperty");
+    // Two values of a property that has one: they are the same, and they differ.
+    const CLASH: [Triple; 2] = [
+        (":one", "rdf:type", "owl:FunctionalProperty"),
+        (":s", ":one", TWO),
+    ];
+    // Axioms, triples that they entail, and inconsistencies.
+    type Case<'a> = (
+        Vec<Triple>,
+        &'a [Triple],
+        &'a [(&'static str, &'a [&'a str])],
+    );
+    let cases: [Case; 6] = [
+        (
+            vec![(DIFFERENT, SAME, SAME)],
+            &[(":s", ":one", TWO), (":t", ":p", ONE)],
+            &[("eq-diff1", &[ONE, TWO])],
+        ),
+        (
+            vec![(SAME, SAME, DIFFERENT)],
+            &[(":s", ":one", TWO), (":t", ":p", ONE)],
+            &[("eq-diff1", &[ONE, TWO])],
+        ),
+        (
+            vec![
+                (DIFFERENT, SAME, "rdfs:subClassOf"),
+                (":s", "rdf:type", ONE),
+            ],
+            &[(":s", "rdf:type", TWO)],
+            &[],
+        ),
+        (
+            [&CLASH[..], &[IRREFLEXIVE, (DIFFERENT, SAME, ":q")]].concat(),
+            &[],
+            &[("prp-irp", &[ONE, ":q"]), ("prp-irp", &[TWO, DIFFERENT])],
+        ),
+        (
+            [
+                &CLASH[..],
+                &[(DIFFERENT, DISJOINT, SAME), (DIFFERENT, SAME, ":q")],
+            ]
+            .concat(),
+            &[],
+            &[("prp-pdw", &[ONE, ":q", SAME, TWO])],
+        ),
+        (
+            [
+                &CLASH[..],
+                &[(SAME, DISJOINT, DIFFERENT), (SAME, SAME, ":q")],
+            ]
+            .concat(),
+            &[],
+            &[("prp-pdw", &[ONE, ":q", DIFFERENT, TWO])],
+        ),
+    ];
+    for (axioms, entailed, found) in cases {
+        let what = format!("{axioms:?}");
+        let mut triples = axioms.clone();
+        triples.extend([(":s", ":one", ONE), (":t", ":p", TWO)]);
+        let s = snapshot(&triples, &[]);
+        let r = reason(&s, Profile::OwlRl);
+        for triple in entailed {
+            assert!(holds(&r, *triple), "{what}: {triple:?}");
+        }
+        for (rule, terms) in found {
+            let terms = terms.iter().map(|t| id(t)).collect();
+            let i = Inconsistency::new(*rule, terms);
+            assert!(r.inconsistencies().contains(&i), "{what}: {i:?}");
+        }
+        assert_like_the_letter(&r, &to_the_letter(&s).unwrap(), &what);
+        // Without an axiom most of the closure can go, so a step may be a rebuild.
+        let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+        let follower = Reasoner::build_with(&s, Profile::OwlRl, options).unwrap();
+        for (from, p, o) in &axioms {
+            let mut g = s.branch();
+            g.remove_parallel_edge(&id(from), &id(o), &id(p)).unwrap();
+            let without = g.commit("without");
+            let gone = follower.at(&without).unwrap();
+            let fresh = reason(&without, Profile::OwlRl);
+            assert_same(&gone, &fresh, &format!("{what} without {from} {p} {o}"));
+            let mut g = without.branch();
+            assert!(put(&mut g, &id(from), &id(p), &id(o)));
+            let again = g.commit("again");
+            let back = gone.at(&again).unwrap();
+            let fresh = reason(&again, Profile::OwlRl);
+            assert_same(&back, &fresh, &format!("{what} with {from} {p} {o} again"));
+        }
+    }
+}
+
 #[test]
 fn types_of_literals_are_derived_only_where_a_rule_can_read_them() {
     let mut triples = vec![
@@ -2015,7 +2114,7 @@ fn random_use(rng: &mut Rng) -> (String, String, String) {
         "rdf:first".to_string(),
         "owl:propertyChainAxiom".to_string(),
     );
-    match rng.below(10) {
+    match rng.below(11) {
         0 => (l, first, special),
         1 => (l, first, p),
         2 => (p, chain, l),
@@ -2030,6 +2129,10 @@ fn random_use(rng: &mut Rng) -> (String, String, String) {
             pair.rotate_left(rng.below(2) as usize);
             let [a, b] = pair;
             (a, "owl:propertyDisjointWith".into(), b)
+        }
+        9 => {
+            let other = [&p, "owl:sameAs"][rng.below(2) as usize].to_string();
+            ("owl:differentFrom".into(), "owl:sameAs".into(), other)
         }
         _ => {
             let kinds = ["Functional", "Asymmetric", "Transitive", "Irreflexive"];
