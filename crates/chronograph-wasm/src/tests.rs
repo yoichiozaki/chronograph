@@ -1777,6 +1777,61 @@ fn rejected_requests_leave_no_trace() {
     );
 }
 
+/// The number of the lineage that `request` starts.
+fn next_lineage(s: &mut Session, request: &str) -> u64 {
+    let summary = ok(s, request);
+    let version = summary.at("version").to_text();
+    let (lineage, _) = version.trim_matches('"').split_once(':').unwrap();
+    lineage.parse().unwrap()
+}
+
+#[test]
+fn answered_requests_that_leave_no_handle_leave_no_trace() {
+    let setup = [
+        r#"{"op":"create","directed":false,"edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},{"op":"add_node","id":"c"},{"op":"add_edge","u":"a","v":"b","weight":1},{"op":"add_edge","u":"b","v":"c","weight":1}]}"#,
+        r#"{"op":"rdf_parse","data":"<http://ex/a> <http://ex/p> 'x' .","format":"turtle"}"#,
+    ];
+    let later = [
+        r#"{"op":"commit","parent":1,"edits":[{"op":"add_node","id":"d"}]}"#,
+        r#"{"op":"rdf_commit","parent":2,"data":"<http://ex/b> <http://ex/p> 'y' .","format":"turtle"}"#,
+        r#"{"op":"create"}"#,
+        r#"{"op":"history","snapshot":3}"#,
+        r#"{"op":"handles"}"#,
+    ];
+    let replies = |between: Option<&str>| -> Vec<String> {
+        let mut s = Session::new();
+        let mut all: Vec<Json> = setup.iter().map(|r| ok(&mut s, r)).collect();
+        if let Some(request) = between {
+            ok(&mut s, request);
+        }
+        all.extend(later.iter().map(|r| ok(&mut s, r)));
+        let mut seen = Vec::new();
+        all.iter()
+            .map(|r| without_lineages(r, &mut seen).to_text())
+            .collect()
+    };
+    let expected = replies(None);
+    for request in [
+        // It takes copies of the graph apart, which are lineages of their own.
+        r#"{"op":"run","snapshot":1,"algorithm":"girvan_newman"}"#,
+        r#"{"op":"query","snapshot":1,"query":"MATCH (n) RETURN id(n) + ' is new' AS text"}"#,
+    ] {
+        assert_eq!(replies(Some(request)), expected, "{request}");
+        // The counter of lineages belongs to the process, whose other tests use it at the same time.
+        // They can only make the distance longer, so it is enough that it is 1 once.
+        let mut s = Session::new();
+        for r in setup {
+            ok(&mut s, r);
+        }
+        let follows = (0..10_000).any(|_| {
+            let before = next_lineage(&mut s, r#"{"op":"create"}"#);
+            ok(&mut s, request);
+            next_lineage(&mut s, r#"{"op":"create"}"#) == before + 1
+        });
+        assert!(follows, "{request} uses up version IDs");
+    }
+}
+
 #[test]
 fn rejected_rdf_and_ontology_requests_leave_no_trace() {
     let n = 600;
