@@ -525,7 +525,9 @@ use [`rdf.append_into`](rdf.md#the-mapping).
 
 The workspace stays under the [RDF mapping](rdf.md#the-mapping): every blank node gets the
 label loading the resulting dataset would give it, so equal content has equal snapshots, and
-reifier triples fold into annotations (edge attributes) where they can. Templates with a blank
+reifier triples fold into annotations (edge attributes) where they can. (Only a merge can leave
+[gaps in the labels](rdf.md#merging-versions) of equal blank nodes; an update closes those that concern
+the blank nodes it adds or removes.) Templates with a blank
 node create a new one for each solution, with a label that nothing in the workspace uses, also not
 inside a triple term or as the name of a graph.
 

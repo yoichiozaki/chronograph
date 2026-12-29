@@ -1,7 +1,9 @@
-//! Where blank nodes occur in a graph that holds RDF, apart from nodes.
+//! Where blank nodes occur in a graph that holds RDF, apart from nodes, and which copies of a component
+//! it has.
 
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::store::Source;
@@ -10,18 +12,20 @@ use crate::datalog::tree::Tree;
 use crate::graph::{EdgeAttrBucket, NodeTrie};
 use crate::pvec::PVec;
 use crate::rdf::Term;
+use crate::rdf::dataset::{parse_stable_label, stable_label};
 use crate::rdf::mapping::{mark_blanks, split_key};
 use crate::symbols::Handle;
 
 /// The occurrences of blank nodes that no adjacency list leads to: inside triple terms, which
-/// are nodes of their own, and as names of graphs, which are parts of edge keys.
+/// are nodes of their own, and as names of graphs, which are parts of edge keys. And the numbers of
+/// the copies that stable labels (`rdf::dataset::stable_labels`) speak of, wherever these labels occur.
 ///
 /// It describes one version of a graph, of which it shares the persistent storage, and moves to
 /// another one of the same lineage by what the two do not share. The first move reads every node
 /// ID and edge key; a later one costs what has changed since. An update leaves the index with the
 /// state it makes (`GraphState::places`), where the next update finds it.
 ///
-/// The keys begin with a hash of the label. Whether a place is one of this label is read from the
+/// The keys of places begin with a hash of the label. Whether a place is one of this label is read from the
 /// version that the index describes, which every method takes.
 #[derive(Clone)]
 pub(crate) struct Places {
@@ -31,6 +35,27 @@ pub(crate) struct Places {
     terms: Tree<()>,
     /// `[hash, subject, object]`: the edges with a triple in the graph that a blank node names.
     graphs: Tree<()>,
+    copies: Copies,
+}
+
+/// The copies of components that a graph has, by the labels of their blank nodes.
+#[derive(Clone)]
+struct Copies {
+    /// `[key, copy, node]`: how often a stable label occurs. The key of the component takes four words, and
+    /// the node is 0 if it is the only one, else one more than its canonical number.
+    labels: Tree<u32>,
+    /// `[key, copy]`: where a run of copies that are there begins, and the first number after it. So the
+    /// numbers of a component are found without a look at every copy.
+    bounds: Tree<()>,
+}
+
+impl Default for Copies {
+    fn default() -> Copies {
+        Copies {
+            labels: Tree::new(6),
+            bounds: Tree::new(5),
+        }
+    }
 }
 
 impl Default for Places {
@@ -40,6 +65,7 @@ impl Default for Places {
             edge_attrs: PVec::new(),
             terms: Tree::new(3),
             graphs: Tree::new(4),
+            copies: Copies::default(),
         }
     }
 }
@@ -77,7 +103,35 @@ impl Places {
         found
     }
 
-    /// The number of such occurrences.
+    /// The numbers of the copies that the graph has of the component with this key, in ascending order.
+    /// A copy is there as long as one of its blank nodes is.
+    pub(crate) fn copies(&self, key: &str) -> Vec<Range<usize>> {
+        let mut bounds = Vec::new();
+        if let Some(key) = words(key) {
+            self.copies.bounds.scan(&key, &mut |key, ()| {
+                bounds.push(key[4] as usize);
+                true
+            });
+        }
+        let runs = bounds.as_chunks().0.iter();
+        runs.map(|&[from, to]| from..to).collect()
+    }
+
+    /// The labels of the blank nodes that the graph has of one of these copies.
+    pub(crate) fn members(&self, key: &str, copy: usize) -> Vec<Arc<str>> {
+        let mut labels = Vec::new();
+        if let (Some([a, b, c, d]), Ok(number)) = (words(key), u32::try_from(copy)) {
+            let prefix = [a, b, c, d, number];
+            self.copies.labels.scan(&prefix, &mut |entry, _| {
+                let node = entry[5].checked_sub(1).map(|n| n as usize);
+                labels.push(stable_label(key, copy, node).into());
+                true
+            });
+        }
+        labels
+    }
+
+    /// The number of blank nodes in triple terms and as names of graphs.
     pub(crate) fn len(&self) -> usize {
         self.terms.len() + self.graphs.len()
     }
@@ -105,11 +159,16 @@ impl Places {
 
     /// Makes this the index of `src`, a version of the same lineage.
     pub(crate) fn move_to(&mut self, src: &Source) {
-        let terms = &mut self.terms;
+        let (terms, copies) = (&mut self.terms, &mut self.copies);
         self.nodes.diff_with(&src.state.nodes, |h, before, after| {
             if before.is_some() != after.is_some() {
-                for label in blanks_in(src.names.get(h as Handle)) {
+                let id = src.names.get(h as Handle);
+                if let Some(label) = id.strip_prefix("_:") {
+                    copies.note(label, after.is_some());
+                }
+                for label in blanks_in(id) {
                     note(terms, hash(&label), &[h as Handle], after.is_some());
+                    copies.note(&label, after.is_some());
                 }
             }
         });
@@ -119,6 +178,11 @@ impl Places {
             let slice = |b: Option<&Option<EdgeAttrBucket>>| b.and_then(Option::clone);
             let (before, after) = (slice(before), slice(after));
             each_change(before.as_deref(), after.as_deref(), |o, before, after| {
+                let labels = |r| -> BTreeSet<&str> { blank_graphs(r).collect() };
+                let (old, new) = (labels(before), labels(after));
+                for label in old.symmetric_difference(&new) {
+                    copies.note(label, new.contains(label));
+                }
                 let hashes = |r| -> BTreeSet<[u32; 2]> { blank_graphs(r).map(hash).collect() };
                 let (before, after) = (hashes(before), hashes(after));
                 for hash in before.symmetric_difference(&after) {
@@ -129,6 +193,50 @@ impl Places {
         self.nodes = src.state.nodes.clone();
         self.edge_attrs = src.state.edge_attrs.clone();
     }
+}
+
+impl Copies {
+    /// Counts one occurrence of a label more or less, if it is a stable one. (Labels that only somebody else
+    /// can have made, with a longer key or with larger numbers, are not here.)
+    fn note(&mut self, label: &str, there: bool) {
+        let Some((key, copy, node)) = parse_stable_label(label) else {
+            return;
+        };
+        let node = node.map_or(Some(0), |n| n.checked_add(1));
+        let (Some([a, b, c, d]), Ok(copy), Some(Ok(node))) =
+            (words(key), u32::try_from(copy), node.map(u32::try_from))
+        else {
+            return;
+        };
+        let Some(next) = copy.checked_add(1) else {
+            return;
+        };
+        let entry = [a, b, c, d, copy, node];
+        let count = self.labels.get(&entry).copied().unwrap_or(0);
+        let had = count > 0 || self.labels.has_prefix(&entry[..5]);
+        match if there { count + 1 } else { count - 1 } {
+            0 => self.labels.remove(&entry, &mut 0),
+            count => self.labels.insert(&entry, count, &mut 0),
+        };
+        if had != self.labels.has_prefix(&entry[..5]) {
+            for bound in [copy, next] {
+                let bound = [a, b, c, d, bound];
+                if self.bounds.remove(&bound, &mut 0).is_none() {
+                    self.bounds.insert(&bound, (), &mut 0);
+                }
+            }
+        }
+    }
+}
+
+/// The key of a component as four words; `None` if it does not have 32 hexadecimal digits.
+fn words(key: &str) -> Option<[u32; 4]> {
+    let digits = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+    if key.len() != 32 || !key.bytes().all(digits) {
+        return None;
+    }
+    let word = |i: usize| u32::from_str_radix(&key[8 * i..8 * (i + 1)], 16).ok();
+    Some([word(0)?, word(1)?, word(2)?, word(3)?])
 }
 
 fn hash(label: &str) -> [u32; 2] {
@@ -207,6 +315,17 @@ mod tests {
         keys
     }
 
+    /// The numbers of copies by the keys of their components, one by one, as the labels say it.
+    fn numbers(copies: &Copies) -> BTreeSet<Vec<u32>> {
+        let mut numbers = BTreeSet::new();
+        copies.labels.scan(&[], &mut |key, count| {
+            assert!(*count > 0);
+            numbers.insert(key[..5].to_vec());
+            true
+        });
+        numbers
+    }
+
     fn load(g: &mut Graph, doc: &str) {
         load_into(g, doc, Format::NQuads, &ParseOptions::default()).unwrap();
     }
@@ -231,7 +350,7 @@ mod tests {
         let graphs = ["", "_:x", "_:y", "<urn:g>"];
         let mut versions: Vec<Snapshot> = Vec::new();
         let mut g = Graph::new_multi(true);
-        let (mut last, mut changes) = ([Vec::new(), Vec::new()], 0);
+        let (mut last, mut changes) = (Vec::new(), 0);
         for step in 0..400 {
             versions.push(g.commit("version"));
             let s = &versions[step];
@@ -262,12 +381,29 @@ mod tests {
             let moved = Places::of(&src);
             let mut read = Places::default();
             read.move_to(&src);
-            let read = [keys(&read.terms), keys(&read.graphs)];
-            assert_eq!(
-                [keys(&moved.terms), keys(&moved.graphs)],
-                read,
-                "step {step}"
-            );
+            let all = |places: &Places| {
+                let mut all = vec![keys(&places.terms), keys(&places.graphs)];
+                all.push(keys(&places.copies.bounds));
+                let mut labels = Vec::new();
+                places.copies.labels.scan(&[], &mut |key, count| {
+                    labels.push([key, &[*count]].concat());
+                    true
+                });
+                all.push(labels);
+                all
+            };
+            // The runs are those of the numbers that are there.
+            let there = numbers(&moved.copies);
+            let runs = there.iter().map(|n| n[..4].to_vec());
+            let runs: BTreeSet<Vec<u32>> = runs.collect();
+            let runs = runs.iter().flat_map(|key| {
+                let text: String = key.iter().map(|word| format!("{word:08x}")).collect();
+                let copies = moved.copies(&text).into_iter().flatten();
+                copies.map(|n| [&key[..], &[n as u32]].concat())
+            });
+            assert!(runs.eq(there), "step {step}");
+            let read = all(&read);
+            assert_eq!(all(&moved), read, "step {step}");
             changes += usize::from(read != last);
             last = read;
             if below(4) == 0 {
