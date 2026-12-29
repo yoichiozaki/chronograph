@@ -542,6 +542,23 @@ fn values<T: Instant>(g: &Frozen, times: &[Option<T>]) -> NodeMap<Value> {
 /// One contact of a path: `(u, v, departure time)`.
 pub type TemporalStep = (Arc<str>, Arc<str>, Value);
 
+/// One contact of a path in detail ([`earliest_arrival_legs`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemporalLeg {
+    /// The node it leaves.
+    pub u: Arc<str>,
+    /// The node it reaches.
+    pub v: Arc<str>,
+    /// The key of the parallel edge, `None` if the graph is not a multigraph.
+    pub key: Option<Arc<str>>,
+    /// Which of the times of the edge it is, from 0 (0 also for a time that is not in a list).
+    pub position: usize,
+    /// When it leaves `u`.
+    pub departure: Value,
+    /// When it reaches `v`.
+    pub arrival: Value,
+}
+
 /// The earliest time each node can be reached from `source`, leaving no earlier than `start`
 /// and arriving no later than `end` (`None`: no limit), using the contacts in the edge attributes
 /// `time` and `duration` (see the module documentation). The source maps to `start`; nodes that
@@ -595,18 +612,120 @@ pub fn earliest_arrival_path(
             if arrival[y].is_none() {
                 return Ok(None);
             }
-            let mut steps = Vec::new();
-            let mut v = y;
-            while v != x {
-                g.tick();
-                let contact = c[last[v]];
-                steps.push((g.id(contact.u), g.id(contact.v), contact.t.value()));
-                v = contact.u;
-            }
-            steps.reverse();
+            let steps = back(&g, &c, &last, x, y)
+                .into_iter()
+                .map(|c| (g.id(c.u), g.id(c.v), c.t.value()))
+                .collect();
             Ok(Some(steps))
         }
     )
+}
+
+/// The path of [`earliest_arrival_path`] with what tells its contacts apart: which parallel edge
+/// each one belongs to, which of the times of that edge it is, and when it arrives. Of contacts
+/// that agree in ends, departure and arrival, it is the first one by key and position.
+pub fn earliest_arrival_legs(
+    snapshot: &Snapshot,
+    source: &str,
+    target: &str,
+    start: &Value,
+    end: Option<&Value>,
+    time: &str,
+    duration: &str,
+) -> Result<Option<Vec<TemporalLeg>>> {
+    let g = snapshot.frozen();
+    let (x, y) = (g.index(source)?, g.index(target)?);
+    with_contacts!(
+        snapshot,
+        &g,
+        time,
+        duration,
+        [(Some(start), "start"), (end, "end")],
+        |T, c| {
+            let (arrival, last) =
+                earliest::<T>(g.n(), groups(&c), x, T::of(start), bound(end, T::LATEST))?;
+            if arrival[y].is_none() {
+                return Ok(None);
+            }
+            let mut legs = Vec::new();
+            for contact in back(&g, &c, &last, x, y) {
+                let (u, v) = (g.id(contact.u), g.id(contact.v));
+                let (key, position) = origin(snapshot, &g, &u, &v, &contact, time, duration)?;
+                legs.push(TemporalLeg {
+                    u,
+                    v,
+                    key,
+                    position,
+                    departure: contact.t.value(),
+                    arrival: contact.arrive.value(),
+                });
+            }
+            Ok(Some(legs))
+        }
+    )
+}
+
+/// The contacts of the path from `x` to `y` that ends with the contact `last[y]`.
+fn back<T: Instant>(
+    g: &Frozen,
+    contacts: &[Contact<T>],
+    last: &[usize],
+    x: usize,
+    y: usize,
+) -> Vec<Contact<T>> {
+    let mut path = Vec::new();
+    let mut v = y;
+    while v != x {
+        g.tick();
+        let contact = contacts[last[v]];
+        path.push(contact);
+        v = contact.u;
+    }
+    path.reverse();
+    path
+}
+
+/// The key of the parallel edge (`None` unless in a multigraph) and the position among its times
+/// where `contact`, one from `u` to `v`, comes from: the first one that departs and arrives then.
+/// Only the edges of a path are asked for this, so the contacts need not carry it.
+fn origin<T: Instant>(
+    snapshot: &Snapshot,
+    g: &Frozen,
+    u: &str,
+    v: &str,
+    contact: &Contact<T>,
+    time: &str,
+    duration: &str,
+) -> Result<(Option<Arc<str>>, usize)> {
+    let edges: Vec<(Option<Arc<str>>, Arc<Attrs>)> = if snapshot.is_multigraph() {
+        snapshot
+            .parallel_edges_between(u, v)?
+            .into_iter()
+            .map(|e| (Some(e.key), e.attrs))
+            .collect()
+    } else {
+        vec![(None, snapshot.edge_attrs(u, v)?)]
+    };
+    for (key, attrs) in edges {
+        let times = match attrs.get(time) {
+            None => continue,
+            Some(Value::List(items)) => &items[..],
+            Some(one) => std::slice::from_ref(one),
+        };
+        for (i, t) in times.iter().enumerate() {
+            g.tick();
+            let len = match attrs.get(duration) {
+                None => T::ZERO,
+                Some(Value::List(items)) => T::of(&items[i]),
+                Some(one) => T::of(one),
+            };
+            let t = T::of(t);
+            if t == contact.t && t.plus(len)? == contact.arrive {
+                return Ok((key, i));
+            }
+        }
+    }
+    unreachable!("a contact comes from an edge")
 }
 
 /// The latest time each node can be left and still reach `target` by `end`, departing no earlier

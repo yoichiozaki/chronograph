@@ -196,6 +196,37 @@ class Timeouts(unittest.TestCase):
             self.assertEqual([f(version) for f in functions], expected)
         self.assertGreater(stopped, 12 * len(functions))
 
+    def test_a_stopped_call_leaves_the_view_of_a_version_to_a_second_thread(self) -> None:
+        """The first call on a version makes the view that all threads share."""
+        data = random_graph(3_000, 12_000).to_bytes()
+        expected = alg.connected_components(cg.Snapshot.from_bytes(data))
+        for round_ in range(16):
+            version = cg.Snapshot.from_bytes(data)
+            start = threading.Barrier(2)
+            ends: list[object] = []
+
+            def stopped(
+                version: cg.Snapshot = version,
+                start: threading.Barrier = start,
+                ends: list[object] = ends,
+                timeout: float = 0.00005 * 2 ** (round_ % 8),
+            ) -> None:
+                start.wait()
+                try:
+                    with cg.cancellation(timeout=timeout):
+                        while True:
+                            alg.connected_components(version)
+                except cg.ComputationTimeoutError as e:
+                    ends.append(e)
+
+            thread = threading.Thread(target=stopped)
+            thread.start()
+            start.wait()
+            self.assertEqual(alg.connected_components(version), expected)
+            thread.join()
+            self.assertEqual(len(ends), 1)
+            self.assertEqual(alg.connected_components(version), expected)
+
     def test_an_index_is_as_good_after_a_stopped_update(self) -> None:
         base = random_graph(2_000, 8_000, directed=True)
         workspace = base.branch()

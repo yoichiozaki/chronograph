@@ -525,7 +525,9 @@ assert (wider.mode, wider.value, wider.stats["reused_cut"]) == ("incremental", 5
 Insertions are incremental under both policies; with `policy="dynamic"` removals (and, for flows,
 capacity decreases) are repaired too. Weights are ignored except by `max_flow`, where they are
 capacities (an undirected edge carries flow either way). See
-[semantics](semantics.md#analytics-indexes) for the exact rules and rebuild conditions.
+[semantics](semantics.md#analytics-indexes) for the exact rules and rebuild conditions. On some inputs,
+such as loops or a graph without nodes, a function of the library and the index for the same measure
+[differ](library.md#functions-and-indexes-of-the-same-measure).
 
 ### Minimum spanning forests
 

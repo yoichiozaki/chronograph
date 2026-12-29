@@ -753,7 +753,9 @@ pub(crate) fn run(
             s,
             a.str_or("weight", "weight")?,
         )?),
-        "minimum_spanning_arborescence" => json(alg::minimum_spanning_arborescence(s)?),
+        "minimum_spanning_arborescence" => {
+            json(alg::minimum_spanning_arborescence(s, a.opt_str("root")?)?)
+        }
         "steiner_tree" => json(alg::steiner_tree(
             s,
             &a.strings("terminals")?,

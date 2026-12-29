@@ -136,8 +136,9 @@ pub use dag::*;
 pub use distance::*;
 pub use feedback::*;
 pub use flows::{
-    edge_connectivity, gomory_hu_tree, maximum_flow, maximum_flow_value, min_cost_flow,
-    minimum_cut, minimum_edge_cut, minimum_node_cut, node_connectivity, stoer_wagner,
+    edge_connectivity, gomory_hu_tree, maximum_flow, maximum_flow_minimum_cut, maximum_flow_value,
+    min_cost_flow, minimum_cut, minimum_edge_cut, minimum_node_cut, node_connectivity,
+    stoer_wagner,
 };
 pub use hashing::{weisfeiler_lehman_graph_hash, weisfeiler_lehman_subgraph_hashes};
 pub use isomorphism::*;

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chronograph_core::algorithms::{
-    earliest_arrival_path, earliest_arrival_times, fastest_temporal_durations,
-    latest_departure_times, shortest_temporal_distances, time_window,
+    TemporalLeg, earliest_arrival_legs, earliest_arrival_path, earliest_arrival_times,
+    fastest_temporal_durations, latest_departure_times, shortest_temporal_distances, time_window,
 };
 use chronograph_core::{Attrs, Error, Graph, Snapshot, Value};
 use common::Rng;
@@ -201,6 +201,43 @@ fn temporal_paths_match_brute_force() {
                         "duration",
                     )
                     .unwrap();
+                    let legs = earliest_arrival_legs(
+                        s,
+                        &id,
+                        &name(y),
+                        &number(case.float, start),
+                        end_value.as_ref(),
+                        "time",
+                        "duration",
+                    )
+                    .unwrap();
+                    let short = legs.as_ref().map(|legs| {
+                        let step =
+                            |l: &TemporalLeg| (l.u.clone(), l.v.clone(), l.departure.clone());
+                        legs.iter().map(step).collect::<Vec<_>>()
+                    });
+                    assert_eq!(short, path, "round {round}");
+                    if let Some(last) = legs.as_ref().and_then(|legs| legs.last()) {
+                        assert_eq!(last.arrival, number(case.float, best[&y]), "round {round}");
+                    }
+                    for l in legs.iter().flatten() {
+                        // The leg names a contact that the attributes of its edge hold.
+                        let attrs = s.edge_attrs(&l.u, &l.v).unwrap();
+                        let at = |name: &str| match attrs.get(name) {
+                            Some(Value::List(all)) => all[l.position].clone(),
+                            Some(one) => one.clone(),
+                            None => number(case.float, 0.0),
+                        };
+                        let float = |x: &Value| match x {
+                            Value::Int(i) => *i as f64,
+                            Value::Float(f) => *f,
+                            other => panic!("{other}"),
+                        };
+                        assert_eq!(l.key, None);
+                        assert_eq!(at("time"), l.departure);
+                        let arrival = float(&at("time")) + float(&at("duration"));
+                        assert_eq!(arrival, float(&l.arrival), "round {round}");
+                    }
                     match (path, best.get(&y)) {
                         (None, None) => {}
                         (Some(steps), Some(&arrive)) => {

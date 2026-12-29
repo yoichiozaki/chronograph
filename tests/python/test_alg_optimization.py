@@ -314,6 +314,20 @@ class Flows(OracleCase):
             s = cg.from_edges(order, directed=True)
             self.assertEqual(alg.maximum_flow(s, "s", "t"), (1, [("a", "c", 1), ("c", "t", 1), ("s", "a", 1)]))
 
+    def test_flow_and_cut_together_choose_as_the_two_alone(self) -> None:
+        # Unit capacities leave many maximum flows and minimum cuts to choose from.
+        for seed, directed in itertools.product(range(20), (False, True)):
+            s, g = random_pair(seed, 10, 22, directed=directed, wmax=1, loops=True)
+            for src, dst in itertools.permutations(("n00", "n04", "n09"), 2):
+                value, flows, cut = alg.maximum_flow_minimum_cut(s, src, dst)
+                self.assertEqual(value, nx.maximum_flow_value(g, src, dst, capacity="weight"))
+                self.assertEqual((value, flows), alg.maximum_flow(s, src, dst))
+                self.assertEqual((value, cut), alg.minimum_cut(s, src, dst))
+        with self.assertRaises(cg.InvalidValueError):
+            alg.maximum_flow_minimum_cut(s, "n00", "n00")
+        with self.assertRaises(cg.NodeNotFoundError):
+            alg.maximum_flow_minimum_cut(s, "n00", "zz")
+
     def test_capacity_keys_that_normalize_to_the_same_edge(self) -> None:
         class Name(str):
             def __eq__(self, other: object) -> bool:
@@ -356,6 +370,7 @@ class Flows(OracleCase):
                 )
                 self.assertEqual(crossing, want)
                 self.assertEqual(sorted(side + rest), sorted(g))
+                self.assertEqual(alg.maximum_flow_minimum_cut(s, src, dst), (value, flows, (side, rest)))
             self.assertEqual(alg.edge_connectivity(s), nx.edge_connectivity(g))
             self.assertEqual(alg.edge_connectivity(s, "n00", "n05"), nx.edge_connectivity(g, "n00", "n05"))
             self.assertEqual(len(alg.minimum_edge_cut(s, "n00", "n05")), nx.edge_connectivity(g, "n00", "n05"))

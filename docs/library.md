@@ -243,6 +243,7 @@ brute-force enumeration of journeys.
 | Function | Method | Cost |
 |---|---|---|
 | `earliest_arrival_times`, `earliest_arrival_path` | One pass over the contacts in time order; the path as `(u, v, departure)` contacts | `O(n + c log c)` for `c` contacts |
+| `earliest_arrival_legs` | The same path as `(u, v, key, position, departure, arrival)` contacts: the key of the parallel edge (`None` unless in a multigraph) and which of its times it was, from 0; of contacts that agree in all else, the first by key and position | the same |
 | `latest_departure_times` | One reverse pass towards a target | `O(n + c log c)` |
 | `fastest_temporal_durations` | Shortest duration (arrival minus departure), non-dominated `(start, arrival)` pairs per node | `O(n + (c + r)(log c + d))` |
 | `shortest_temporal_distances` | Smallest total duration, or with `hops=True` fewest contacts; non-dominated `(arrival, distance)` pairs | `O(n + (c + r)(log c + d))` |
@@ -264,6 +265,8 @@ flights.add_edge("CTS", "HND", 1, {"time": 420, "duration": 95})
 day = flights.commit("timetable")
 assert alg.earliest_arrival_times(day, "HND", 480) == {"FUK": 675, "HND": 480, "ITM": 550}
 assert alg.earliest_arrival_path(day, "HND", "FUK", 480) == [("HND", "ITM", 480), ("ITM", "FUK", 600)]
+# No parallel edges (None), the second of the times (1), and when the flight lands.
+assert alg.earliest_arrival_legs(day, "HND", "ITM", 490) == [("HND", "ITM", None, 1, 780, 850)]
 assert alg.fastest_temporal_durations(day, "HND") == {"FUK": 120, "HND": 0, "ITM": 70}
 assert alg.latest_departure_times(day, "FUK", 1000) == {"CTS": 420, "FUK": 1000, "HND": 840, "ITM": 900}
 morning = alg.time_window(day, 0, 720)
@@ -363,7 +366,7 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 | `minimum_spanning_forest`, `maximum_spanning_forest` | Kruskal (unique by ID tie-breaking); the incremental index `spanning_forest` keeps the minimum one current across versions ([semantics](semantics.md#analytics-indexes)) | `O(m log m)` |
 | `is_tree`, `is_forest`, `is_arborescence`, `is_branching` | Counts and reachability | `O(n + m)` |
 | `number_of_spanning_trees` | Matrix-tree theorem: exactly 0 without a spanning tree (arborescence), else the exact determinant, weighted or not, from its remainders modulo as many primes of 62 bits as an estimate without subtractions asks for, rounded to a float once (`LimitExceededError` beyond the float range) | `O(p n^3)` for `p` primes, at most 17 |
-| `minimum_spanning_arborescence`, `maximum_spanning_arborescence`, `maximum_branching` | Chu–Liu/Edmonds (iterative contraction) | `O(n m)` |
+| `minimum_spanning_arborescence`, `maximum_spanning_arborescence`, `maximum_branching` | Chu–Liu/Edmonds (iterative contraction). The best over all roots, `InvalidValueError` if no node reaches all; with `root`, the best arborescence from that node, `NotConnectedError` if it does not reach every node, and the heaviest branching in which no edge enters it, which need not reach every node | `O(n m)` |
 | `steiner_tree` | Mehlhorn or Kou approximation | `O((n + m) log n)` / `O(k (n + m) log n)` |
 | `is_chordal`, `chordal_graph_cliques`, `chordal_graph_treewidth` | Maximum cardinality search and the Tarjan–Yannakakis test | `O(n + m log n)` |
 | `complete_to_chordal_graph` | MCS-M minimal triangulation (minimax path searches) | `O(n m log n)` |
@@ -402,6 +405,7 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 | Function | Method | Cost |
 |---|---|---|
 | `maximum_flow`, `maximum_flow_value`, `minimum_cut`, `minimum_cut_value` | Dinic (iterative); the weights are the exact integer capacities | `O(n^2 m)` |
+| `maximum_flow_minimum_cut` | `(value, flows, partition)`: the results of `maximum_flow` and `minimum_cut` from one computation | `O(n^2 m)` |
 | `stoer_wagner`, `gomory_hu_tree` | Stoer–Wagner global minimum cut (`weighted=True` by default); Gusfield's cut tree on the weights as capacities (with the swap step) | `O(n (n + m) log n)`; `n - 1` flows |
 | `min_cost_flow` | Successive shortest paths with potentials; the weights are unit costs, capacities come from the `capacity` mapping (default unbounded); exact demands, flows and total cost (`LimitExceededError` when one does not fit 128 bits); every `capacity` key must name an edge, in either orientation if undirected (`NodeNotFoundError`, `EdgeNotFoundError`; `InvalidValueError` for two different capacities of one undirected edge) | `O(F · m log n)` |
 | `cut_size`, `volume`, `normalized_cut_size`, `conductance`, `edge_expansion`, `mixing_expansion`, `node_expansion`, `boundary_expansion`, `edge_boundary`, `node_boundary` | Cut measures | `O(n + m)` |
@@ -505,7 +509,7 @@ slightly above its exact value even for tiny `epsilon`; no score exceeds 1.
 | `is_planar`, `check_planarity` | Left-right planarity (port of NetworkX's non-recursive `LRPlanarity`): clockwise embedding equal to NetworkX's `get_data()`, or a Kuratowski subgraph equal to NetworkX's `get_counterexample` | `O(n + m)`; counterexample `O(m (n + m))` |
 | `circular_layout`, `shell_layout`, `random_layout`, `bipartite_layout`, `multipartite_layout`, `spiral_layout` | NetworkX's closed forms and `rescale_layout` | `O(n)` |
 | `spring_layout` | Fruchterman–Reingold (dense, seeded); in a directed graph each node is pulled along its outgoing arcs, as NetworkX's adjacency rows do | `O(iterations · n^2)` |
-| `kamada_kawai_layout` | Kamada–Kawai energy minimized by stress majorization | `O(n (n + m) log n + iterations · n^2)` |
+| `kamada_kawai_layout` | Kamada–Kawai energy minimized by stress majorization. Nodes at distance zero of each other (joined by edges of weight 0) share one position, which `weighted=False` avoids; the arcs of a directed graph count both ways, of two opposite ones the one of the smaller weight | `O(n (n + m) log n + iterations · n^2)` |
 | `spectral_layout` | Second and third Laplacian eigenvectors (chosen as the Fiedler vector); in a disconnected graph they separate the components | `O(n^3)` per sweep |
 
 Every coordinate returned is a finite number, up to the largest finite `scale`. Parameters that
@@ -622,6 +626,26 @@ assert alg.maximum_flow_value(supply, "s", "t") == 6
 cost, flow = alg.min_cost_flow(supply, {"s": -2, "t": 2}, {("s", "a"): 1, ("a", "t"): 1})
 assert cost == 7 and flow == [("a", "t", 1), ("s", "a", 1), ("s", "t", 1)]
 ```
+
+## Functions and indexes of the same measure
+
+An [index](semantics.md#analytics-indexes) answers for the versions of one graph what a function
+answers for one snapshot. On the inputs below the two differ; elsewhere the values are the same
+(scores of PageRank within the tolerances). `tests/python/test_indexes.py` checks every row.
+
+| Function | Index | Input | The function | The index |
+|---|---|---|---|---|
+| `core_number`, `k_core` | `core_numbers` | a graph with a self-loop | `InvalidValueError` | ignores the loop |
+| `core_number`, `k_core` | `core_numbers` | a directed graph | counts the arcs in both directions | `GraphKindError` |
+| `average_clustering` | `triangles` | a graph without nodes | `InvalidValueError` | `0.0` |
+| `clustering`, `average_clustering` | `triangles` | a directed graph | counts directed triangles | `GraphKindError` |
+| `is_connected` | `connectivity` | a graph without nodes | `InvalidValueError` | `component_count` is `0` |
+| `weakly_connected_components` | `connectivity` with `weak=True` | an undirected graph | `GraphKindError` | the connected components |
+| `strongly_connected_components` | `strong_components` | an undirected graph | the connected components | `GraphKindError` |
+| `is_strongly_connected` | `strong_components` | a directed graph without nodes | `InvalidValueError` | `component_count` is `0` |
+| `is_directed_acyclic_graph` | `strong_components` | an undirected graph | `False` | `GraphKindError` |
+| `pagerank` | `pagerank_index` | `damping=1` or `tolerance=0` | iterates | `InvalidValueError` |
+| `pagerank` | `pagerank_index` | too few iterations for the tolerance | the last scores, `converged` is `False` | has no limit to set; the scores are within `error_bound` |
 
 ## Deliberate differences from NetworkX
 

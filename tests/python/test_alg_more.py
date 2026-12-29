@@ -182,6 +182,35 @@ def tour_cost(s: cg.Snapshot, tour: list[str]) -> int:
     return alg.path_weight(s, tour)
 
 
+class ToursOfCloseCosts(unittest.TestCase):
+    def test_a_constant_on_every_cost_changes_no_seeded_tour(self) -> None:
+        # Every tour of n nodes costs n times the constant more, so that no comparison of two may
+        # change. Floats near 2**62 are 512 apart, far more than the costs differ by.
+        methods: tuple[TspMethod, ...]
+        methods = ("greedy", "two_opt", "simulated_annealing", "threshold_accepting", "exact")
+        tours = set()
+        for seed, directed in itertools.product(range(12), (False, True)):
+            rng = random.Random(seed)
+            nodes = [str(i) for i in range(7)]
+            pairs = itertools.permutations(nodes, 2) if directed else itertools.combinations(nodes, 2)
+            extra = [(u, v, rng.randrange(200)) for u, v in pairs]
+
+            def plus(
+                constant: int, extra: list[tuple[str, str, int]] = extra, directed: bool = directed
+            ) -> cg.Snapshot:
+                return cg.from_edges([(u, v, constant + w) for u, v, w in extra], directed=directed)
+
+            # With 200 or more, no way around is shorter than an edge.
+            near, far = plus(200), [plus(2**53 - 100), plus(2**62)]
+            for method in methods:
+                tour = alg.traveling_salesman_problem(near, method=method, seed=seed)
+                tours.add(tuple(tour))
+                for s in far:
+                    with self.subTest(seed=seed, directed=directed, method=method):
+                        self.assertEqual(alg.traveling_salesman_problem(s, method=method, seed=seed), tour)
+        self.assertGreater(len(tours), 24)
+
+
 @needs_networkx
 class TspTests(OracleCase):
     def test_exact_and_heuristics_on_complete_graphs(self) -> None:
@@ -936,6 +965,24 @@ class LayoutTests(unittest.TestCase):
         spectral = alg.spectral_layout(gen.path_graph(7))
         xs = [spectral[str(i)][0] for i in range(7)]
         self.assertTrue(xs == sorted(xs) or xs == sorted(xs, reverse=True))
+
+    def test_kamada_kawai_puts_nodes_at_distance_zero_in_one_place(self) -> None:
+        joined = [("a", "b", 0), ("b", "c", 0), ("c", "d", 3), ("d", "e", 4), ("d", "f", 0), ("e", "g", 0)]
+        s = cg.from_edges(joined, nodes="h", directed=False)
+        pos = alg.kamada_kawai_layout(s, iterations=1_000)
+        self.assertEqual(
+            [{v for v in pos if pos[v] == pos[u]} for u in "adeh"], [set("abc"), set("df"), set("eg"), {"h"}]
+        )
+        # Three places in a row, and h at the largest distance plus one from all of them.
+        self.assertAlmostEqual(math.dist(pos["a"], pos["d"]) / math.dist(pos["d"], pos["e"]), 3 / 4, delta=0.1)
+        self.assertEqual(len(set(alg.kamada_kawai_layout(s, weighted=False).values())), 8)
+        together = cg.from_edges([("a", "b", 0), ("b", "c", 0)], directed=False)
+        self.assertEqual(set(alg.kamada_kawai_layout(together, center=(2.0, 3.0)).values()), {(2.0, 3.0)})
+
+    def test_kamada_kawai_takes_arcs_in_both_directions(self) -> None:
+        arcs = cg.from_edges([("a", "b", 5), ("b", "a", 2), ("b", "c", 1), ("d", "c", 3), ("d", "a", 4)])
+        roads = cg.from_edges([("a", "b", 2), ("b", "c", 1), ("c", "d", 3), ("a", "d", 4)], directed=False)
+        self.assertEqual(alg.kamada_kawai_layout(arcs), alg.kamada_kawai_layout(roads))
 
 
 if __name__ == "__main__":
