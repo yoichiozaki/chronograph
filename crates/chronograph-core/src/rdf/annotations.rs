@@ -523,7 +523,7 @@ impl<'a> Reader<'a> {
         self.state.edge_attr_map((self.find(u)?, self.find(v)?))
     }
 
-    fn record(&self, [u, v, key]: [&str; 3]) -> Option<&'a Value> {
+    pub(crate) fn record(&self, [u, v, key]: [&str; 3]) -> Option<&'a Value> {
         self.records(u, v)?.get(key)
     }
 

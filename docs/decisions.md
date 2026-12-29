@@ -3559,7 +3559,8 @@ order.
        commit had undone another one. Now nobody needs the answers (`decided.rs`). The two versions are merged again with
        every conflict decided for the first one, and what the merge has instead holds wherever both sides have what they
        had. That is one rule for values, nodes, edges and triples. A test compares it with its definition, value by
-       value, for 6,000 merges that are made again on two random versions each.
+       value, for 7,000 merges that are made again on two random versions each. A run with fifty times as many found
+       three more mistakes.
      - Rejected: storing the decisions in the commit. Its ID would depend on how somebody has come to a content, and
        merges that other tools have made would have none.
      - Rejected: a version with conflicts in it, which Dolt keeps in tables. No index could move to it, and every reader

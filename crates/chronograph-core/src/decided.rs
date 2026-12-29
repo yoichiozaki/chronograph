@@ -507,7 +507,7 @@ impl Decisions {
         }
         retain_new(&mut own, &Content::of_graph(w));
         if !own.is_empty() {
-            w.combine(&own, Theirs::Changes(&own), options)?;
+            w.combine(&own, Theirs::Version(&|| merge.made.clone()), options)?;
         }
         Ok(!amended.is_empty() || !own.is_empty())
     }

@@ -2267,6 +2267,40 @@ fn a_merge_made_in_another_way_keeps_its_content() {
         ([false, true, true], true)
     );
 
+    // Linked nodes that it has removed itself go again. What others have made of them is a question for each.
+    let edited = |on: &Snapshot, edit: &dyn Fn(&mut Graph)| {
+        let mut w = on.branch();
+        edit(&mut w);
+        w.commit("")
+    };
+    let linked = edited(&root, &|w| {
+        w.add_edges([("a", "b", 1), ("a", "c", 1), ("b", "c", 1)])
+            .unwrap();
+    });
+    let removed = edited(&set(&linked, "a"), &|w| {
+        w.remove_nodes(["b", "c"]).unwrap();
+        w.merging = Some(Merging::unexplained(&set(&linked, "b")));
+    });
+    let nodes = |s: &Snapshot| s.nodes().len();
+    let elsewhere = edited(&linked, &|w| w.add_node("d").unwrap());
+    assert_eq!(nodes(&rebase(&removed, &elsewhere).unwrap()), 2);
+    let used = edited(&linked, &|w| {
+        w.set_weights([("a", "b", 5), ("a", "c", 5)]).unwrap();
+    });
+    let Err(Error::ReplayConflict { conflicts, .. }) = rebase(&removed, &used) else {
+        panic!("no question");
+    };
+    let expected = ["b", "c"].map(|node| Conflict::NodeInUse {
+        node: node.into(),
+        edges: vec![("a".into(), node.into())],
+    });
+    assert_eq!(conflicts, expected);
+    for (side, count) in [(Resolution::Ours, 3), (Resolution::Theirs, 1)] {
+        let options = MergeOptions::new().with_resolution(side);
+        let moved = rebase_with(&removed, &used, options).unwrap();
+        assert_eq!(nodes(&moved), count);
+    }
+
     // Its change of `a` is no commit's, but it counts as one.
     let later = merge(&merged, &set(&theirs, "c"), "merge theirs again").unwrap();
     assert_eq!(has(&later), [false, true, true]);
