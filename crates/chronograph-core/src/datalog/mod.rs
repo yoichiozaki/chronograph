@@ -302,14 +302,11 @@ impl<'a> Facts<'a> {
     }
 
     /// Visits the facts that begin with `prefix` when their columns are put in the order `order`,
-    /// sorted in that order. The program's plans must use the order.
-    pub(crate) fn scan(&self, order: &[usize], prefix: &[u32], mut f: impl FnMut(&[u32])) {
+    /// sorted in that order, until `f` returns `false`. The program's plans must use the order.
+    pub(crate) fn scan(&self, order: &[usize], prefix: &[u32], mut f: impl FnMut(&[u32]) -> bool) {
         let index = self.info.indexes.iter().position(|o| o == order);
         let index = index.expect("a column order of the program's plans");
-        self.rel.scan(index, prefix, &mut |fact, _| {
-            f(fact);
-            true
-        });
+        self.rel.scan(index, prefix, &mut |fact, _| f(fact));
     }
 }
 
@@ -466,6 +463,18 @@ impl Datalog {
             })?;
         let prog = &inner.program;
         let mut stats = DatalogStats::new(UpdateMode::Incremental);
+        if path.is_empty() {
+            return Ok(Datalog {
+                inner: Arc::new(Inner {
+                    program: prog.clone(),
+                    snapshot: target.clone(),
+                    options: inner.options,
+                    store: inner.store.clone(),
+                    stats: Arc::new(stats),
+                    full: inner.full,
+                }),
+            });
+        }
         stats.version_steps = path.len() as u64;
         let used = prog.used();
         let (deleted, inserted) = edb::changes(me, target, &path, used);

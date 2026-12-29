@@ -913,6 +913,48 @@ fn nested_shapes_are_followed_through_references() {
 }
 
 #[test]
+fn shapes_that_require_entailments_are_refused_without_them() {
+    let shape = "ex:S sh:targetClass ex:Person ; sh:property [ sh:path ex:name ; sh:minCount 1 ] .";
+    let requiring = |regimes: &str| shapes(&format!("ex:shapes sh:entailment {regimes} . {shape}"));
+    let mut g = Graph::new_multi(true);
+    load(
+        &mut g,
+        "ex:teaches rdfs:domain ex:Person . ex:ann ex:teaches ex:logic .",
+    );
+    let data = g.commit("v1");
+    let rdfs = "<http://www.w3.org/ns/entailment/RDFS>";
+    let direct = "<http://www.w3.org/ns/entailment/OWL-Direct>";
+    // What the shapes require, and whether a reasoner gives that.
+    for (regimes, given) in [
+        (rdfs.to_string(), true),
+        (direct.to_string(), false),
+        ("ex:unknown".to_string(), false),
+        (format!("{rdfs} , {direct}"), false),
+    ] {
+        let s = requiring(&regimes);
+        let e = Validator::build(&data, &s).unwrap_err().to_string();
+        assert!(e.contains("sh:entailment"), "{e}");
+        assert_eq!(e.contains("ontology.reasoner"), given, "{e}");
+        for profile in [Profile::Rdfs, Profile::OwlRl] {
+            let r = Reasoner::build_with(&data, profile, DatalogOptions::new()).unwrap();
+            match Validator::from_reasoner(&r, &s, UpdatePolicy::Dynamic) {
+                Ok(v) => {
+                    assert!(given, "{regimes}");
+                    let missing = (ex("ann"), "MinCountConstraintComponent".into(), None);
+                    assert_eq!(summary(&v), [missing]);
+                }
+                Err(Error::InvalidArgument(e)) => {
+                    assert!(!given && e.contains("sh:entailment"), "{regimes}: {e}");
+                }
+                Err(e) => panic!("{regimes}: {e}"),
+            }
+        }
+    }
+    // Shapes that require nothing read what they are given.
+    assert!(Validator::build(&data, &shapes(shape)).unwrap().conforms());
+}
+
+#[test]
 fn target_membership_follows_types_subjects_and_objects() {
     let s = shapes(
         "ex:ByClass a sh:NodeShape ; sh:targetClass ex:Person ;
@@ -947,6 +989,30 @@ fn target_membership_follows_types_subjects_and_objects() {
     assert_eq!(v3.focus_node_count(), 0);
     assert!(v3.conforms());
     assert_eq!(v3.stats().removed_results, 3);
+}
+
+#[test]
+fn only_declared_shapes_target_their_instances_as_classes() {
+    let constraint = "sh:property [ sh:path ex:name ; sh:minCount 1 ]";
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:x a ex:Person .");
+    let data = g.commit("v1");
+    let count = |ttl: &str| {
+        let v = Validator::build(&data, &shapes(ttl)).unwrap();
+        (v.conforms(), v.focus_node_count())
+    };
+    // Shapes because of their parameter: section 2.1.3.3 of the Recommendation gives them no target.
+    for node in ["ex:Person", "[]"] {
+        let found = count(&format!("{node} a rdfs:Class ; {constraint} ."));
+        assert_eq!(found, (true, 0), "{node}");
+    }
+    let declared = |node: &str| format!("{node} a rdfs:Class , sh:NodeShape ; {constraint} .");
+    assert_eq!(count(&declared("ex:Person")), (false, 1));
+    let property = "ex:Person a rdfs:Class , sh:PropertyShape ; sh:path ex:name ; sh:minCount 1 .";
+    assert_eq!(count(property), (false, 1));
+    let blank = format!("{PREFIXES}{}", declared("[]"));
+    let e = Shapes::parse(&blank, Format::Turtle, None).unwrap_err();
+    assert!(e.to_string().contains("so it must be an IRI"), "{e}");
 }
 
 #[test]
@@ -1019,6 +1085,31 @@ fn the_conservative_policy_rebuilds_after_removals_the_shapes_read() {
         .unwrap();
     assert_eq!(v3d.mode(), UpdateMode::Incremental);
     assert_eq!(v3d.results(), v3.results());
+}
+
+#[test]
+fn the_path_of_a_deactivated_property_shape_is_not_read() {
+    let s = shapes(
+        "ex:S sh:targetNode ex:a ;
+           sh:property [ sh:path ex:p ; sh:maxCount 1 ; sh:deactivated true ] .",
+    );
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a ex:p ex:b , ex:c .");
+    let before = g.commit("before");
+    load(&mut g, "ex:a ex:p ex:b .");
+    let after = g.commit("after");
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        let v = Validator::build_with(&before, &s, policy, None).unwrap();
+        assert!(v.conforms());
+        let moved = v.at(&after).unwrap();
+        let st = moved.stats();
+        assert_eq!(
+            (st.mode, st.affected_focus_nodes, st.work),
+            (UpdateMode::Incremental, 0, 0),
+            "{st:?}"
+        );
+        check_equal_to_fresh(&moved, "a deactivated shape");
+    }
 }
 
 #[test]
@@ -1120,6 +1211,56 @@ fn a_search_that_takes_longer_than_the_validation_rebuilds() {
     );
     assert_eq!(v.results().len(), 1);
     check_equal_to_fresh(&v, "long");
+}
+
+#[test]
+fn a_search_stops_within_the_neighbours_of_a_node() {
+    // The change is read at `ex:x`, to which `n` nodes lead over one of two predicates.
+    let s = shapes(
+        "ex:S sh:targetNode ex:z ; sh:minCount 1 ;
+           sh:path ( [ sh:alternativePath ( ex:p ex:r ) ] ex:q ) .",
+    );
+    let versions = |n: usize| -> [Snapshot; 2] {
+        let data: String = (0..n).map(|i| format!("ex:n{i} ex:p ex:x .\n")).collect();
+        let mut g = Graph::new_multi(true);
+        load(&mut g, &data);
+        let before = g.commit("before");
+        load(&mut g, &format!("{data} ex:x ex:q ex:y ."));
+        [before, g.commit("after")]
+    };
+    let policy = UpdatePolicy::Dynamic;
+    // The search takes one step at `ex:x`, looks at `n` edges for each predicate, and takes a step at
+    // each of the `n` nodes. 4096 = 1 + 3 * 1365.
+    let [before, after] = versions(1_365);
+    let v = Validator::build_with(&before, &s, policy, None).unwrap();
+    let st = v.at(&after).unwrap().stats().clone();
+    assert_eq!(
+        (st.mode, st.search_steps),
+        (UpdateMode::Incremental, 1_366),
+        "{st:?}"
+    );
+    // With more the search ends in its steps, in the second scan, or in the first one. (To validate
+    // `ex:z`, which is not there, takes no work.)
+    for (n, steps) in [(1_366, 1_365), (3_000, 1), (6_000, 1)] {
+        let [before, after] = versions(n);
+        let v = Validator::build_with(&before, &s, policy, None).unwrap();
+        let st = v.at(&after).unwrap().stats().clone();
+        assert_eq!(
+            (st.mode, st.search_steps, st.work),
+            (UpdateMode::Rebuild, steps, 4_097),
+            "{n}: {st:?}"
+        );
+    }
+    // The same for what a reasoner entails.
+    let [before, after] = versions(6_000);
+    let r = Reasoner::build_with(&before, Profile::Rdfs, DatalogOptions::new()).unwrap();
+    let v = Validator::from_reasoner(&r, &s, policy).unwrap();
+    let st = v.at(&after).unwrap().stats().clone();
+    assert_eq!(
+        (st.mode, st.search_steps, st.work),
+        (UpdateMode::Rebuild, 1, 4_097),
+        "{st:?}"
+    );
 }
 
 #[test]
@@ -1907,6 +2048,50 @@ fn a_validation_fails_where_it_reads_an_edge_that_is_no_triple() {
     check_equal_to_fresh(&next, "after an edge that nobody reads");
 }
 
+/// The subject, the object and the key of an edge.
+type Edge<'a> = [&'a str; 3];
+
+#[test]
+fn a_class_check_fails_where_it_walks_up_to_an_edge_that_is_no_triple() {
+    let shapes = shapes("ex:S sh:targetNode ex:x ; sh:not [ sh:class ex:B ] .");
+    let kind = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    let under = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
+    let [x, a, c, other] = ["x", "A", "C", "Other"].map(ex);
+    let build = |s: &Snapshot, policy| Validator::build_with(s, &shapes, policy, None);
+    // The wrong edges that are there before, the change, and whether a validation reads a wrong edge.
+    let cases: [(&[Edge], Edge, bool); 4] = [
+        (&[], [&a, "bad", under], true),
+        (&[[&c, "bad", under]], [&a, &c, under], true),
+        (&[], [&other, "bad", under], false),
+        (&[[&c, "bad", under]], [&other, &c, under], false),
+    ];
+    for policy in [UpdatePolicy::Dynamic, UpdatePolicy::Conservative] {
+        for (wrong, change, read) in cases {
+            let mut g = Graph::new_multi(true);
+            toggle(&mut g, [&x, &a, kind]);
+            wrong.iter().for_each(|edge| toggle(&mut g, *edge));
+            let v = build(&g.commit("before"), policy).unwrap();
+            toggle(&mut g, change);
+            let after = g.commit("after");
+            match (v.at(&after), build(&after, policy)) {
+                (Ok(moved), Ok(_)) => {
+                    assert!(!read, "{change:?}");
+                    check_equal_to_fresh(&moved, "a wrong edge that nothing reads");
+                    // It stays there, and costs later updates nothing.
+                    toggle(&mut g, [&x, &c, &ex("p")]);
+                    let next = moved.at(&g.commit("later")).unwrap();
+                    assert_eq!(next.mode(), UpdateMode::Incremental, "{:?}", next.stats());
+                }
+                (Err(moved), Err(new)) => {
+                    assert!(read, "{change:?}: {new}");
+                    assert_eq!(moved, new);
+                }
+                (moved, new) => panic!("{policy:?} {change:?}: {moved:?}, but a new one: {new:?}"),
+            }
+        }
+    }
+}
+
 /// Follows versions with random edges, some of them no triples, with a validator and a reasoner. Counts
 /// the versions on which each of them succeeds and fails.
 fn follow_versions(mut seed: u64, steps: usize) -> [[usize; 2]; 2] {
@@ -2606,6 +2791,10 @@ fn queries_may_have_the_syntax_of_sparql_1_2() {
         (
             "SELECT $this { BIND(TRIPLE($this, ex:p, 1) AS $this) }",
             "assigns the pre-bound",
+        ),
+        (
+            "SELECT $this { $this ex:p ?o SERVICE ex:s { ?s ?p ?o } }",
+            "SERVICE",
         ),
         (
             "SELECT $this { $this ex:p ?o SERVICE SILENT ex:s { ?s ?p ?o } }",
@@ -3408,6 +3597,42 @@ fn recursive_property_shapes_report_a_node_once() {
         }
     }
     assert!(found > 1000 && most > 15, "{found}, {most}");
+}
+
+#[test]
+fn results_for_a_node_are_those_that_name_it() {
+    // A property shape is reported for the values it validates, also below another root (`ex:S`), for
+    // several of them, and for the nodes that it leads to itself.
+    let s = shapes(
+        "ex:S sh:targetNode ex:a ; sh:path ex:p ; sh:property ex:P .
+         ex:T a sh:NodeShape ; sh:targetNode ex:a , ex:b ; sh:property ex:P ; sh:nodeKind sh:Literal .
+         ex:P sh:path ex:q ; sh:minCount 1 ; sh:property ex:P .",
+    );
+    let check = |v: &Validator| {
+        let all = v.results();
+        for local in ["a", "b", "c", "d", "none"] {
+            let node = ex(local);
+            let named = all.iter().filter(|r| r.focus_node() == node);
+            assert_eq!(
+                v.results_for(&node),
+                named.cloned().collect::<Vec<_>>(),
+                "{node}"
+            );
+        }
+    };
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a ex:p ex:b ; ex:q ex:c .");
+    let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
+    check(&v1);
+    // `ex:b` below both roots, as the value of `ex:a` and for itself, and as no literal.
+    assert_eq!(v1.results_for(&ex("b")).len(), 3);
+    assert_eq!(v1.results_for(&ex("c")).len(), 1);
+    load(&mut g, "ex:a ex:p ex:b ; ex:q ex:c . ex:b ex:q ex:d .");
+    let v2 = v1.at(&g.commit("v2")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Incremental);
+    check(&v2);
+    assert_eq!(v2.results_for(&ex("b")).len(), 1);
+    assert_eq!(v2.results_for(&ex("d")).len(), 2);
 }
 
 /// A constraint of the shapes that [`recursive_shapes_have_their_greatest_solution`] makes; numbers

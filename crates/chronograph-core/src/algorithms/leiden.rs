@@ -6,6 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use super::community::MoveBudget;
 use super::portable::exp;
 use super::rng::Rng;
 use super::{check_positive, require_undirected, to_groups};
@@ -28,8 +29,14 @@ impl Level {
 
 /// Moves nodes to the neighboring (or an empty) community of largest quality gain while some
 /// move helps, visiting nodes from a queue that starts in a random order and receives the
-/// neighbors of every moved node (Leiden's fast local moving). Returns whether a node moved.
-fn move_nodes(level: &Level, comm: &mut [usize], gamma: f64, rng: &mut Rng) -> bool {
+/// neighbors of every moved node (Leiden's fast local moving).
+fn move_nodes(
+    level: &Level,
+    comm: &mut [usize],
+    gamma: f64,
+    rng: &mut Rng,
+    budget: &mut MoveBudget,
+) -> Result<()> {
     let k = level.n();
     let mut csize = vec![0.0f64; k];
     let mut count = vec![0usize; k];
@@ -45,7 +52,6 @@ fn move_nodes(level: &Level, comm: &mut [usize], gamma: f64, rng: &mut Rng) -> b
     let mut to = vec![0.0f64; k];
     let mut mark = vec![false; k];
     let mut touched: Vec<usize> = Vec::new();
-    let mut moved = false;
     let ticker = Ticker::new();
     while let Some(v) = queue.pop_front() {
         ticker.tick_by(1 + level.adj[v].len() / 32);
@@ -83,14 +89,14 @@ fn move_nodes(level: &Level, comm: &mut [usize], gamma: f64, rng: &mut Rng) -> b
         }
         touched.clear();
         let b = best.1;
-        comm[v] = b;
         csize[b] += level.size[v];
         count[b] += 1;
-        if count[a] == 0 && a != b {
-            empty.push(a);
-        }
         if b != a {
-            moved = true;
+            budget.take()?;
+            comm[v] = b;
+            if count[a] == 0 {
+                empty.push(a);
+            }
             for &(u, _) in &level.adj[v] {
                 if comm[u] != b && !queued[u] {
                     queued[u] = true;
@@ -99,7 +105,7 @@ fn move_nodes(level: &Level, comm: &mut [usize], gamma: f64, rng: &mut Rng) -> b
             }
         }
     }
-    moved
+    Ok(())
 }
 
 /// Refines every community into subcommunities: nodes start alone, and each well-connected
@@ -276,6 +282,25 @@ pub fn leiden_communities(
     seed: u64,
     weighted: bool,
 ) -> Result<Vec<Vec<Arc<str>>>> {
+    leiden_communities_with_max_moves(
+        snapshot, resolution, quality, theta, max_level, seed, weighted, None,
+    )
+}
+
+/// Like [`leiden_communities`], but returns [`Error::NoConvergence`] if more than
+/// `max_moves` local changes of community are needed across all levels (`None`: unlimited).
+/// Refinement does not count.
+#[allow(clippy::too_many_arguments)]
+pub fn leiden_communities_with_max_moves(
+    snapshot: &Snapshot,
+    resolution: f64,
+    quality: &str,
+    theta: f64,
+    max_level: Option<usize>,
+    seed: u64,
+    weighted: bool,
+    max_moves: Option<u32>,
+) -> Result<Vec<Vec<Arc<str>>>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     check_positive("theta", theta)?;
@@ -335,8 +360,9 @@ pub fn leiden_communities(
     let mut assign: Vec<usize> = (0..n).collect();
     let mut rng = Rng::new(seed);
     let mut levels = 0;
+    let mut budget = MoveBudget::new(max_moves);
     loop {
-        move_nodes(&level, &mut comm, gamma, &mut rng);
+        move_nodes(&level, &mut comm, gamma, &mut rng, &mut budget)?;
         let distinct = {
             let mut seen = vec![false; level.n()];
             comm.iter()

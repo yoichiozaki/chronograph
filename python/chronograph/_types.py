@@ -341,6 +341,8 @@ class LinearProgramStats(TypedDict):
     bland_pivots: int
     factorizations: int
     basis_repairs: int
+    refinements: int
+    exact_solves: int
 
 
 class MulticommodityStats(TypedDict):
@@ -352,3 +354,5 @@ class MulticommodityStats(TypedDict):
     rows: int
     float_pivots: int
     exact_pivots: int
+    refinements: int
+    exact_solves: int

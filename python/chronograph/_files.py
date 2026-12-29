@@ -32,6 +32,7 @@ Favor = Literal["ours", "theirs", "union"]
 _MAGIC, _SNAPSHOT = b"CHRGRAPH", "snapshot"
 #: The formats in which a ``#`` starts a comment and a statement ends with a dot.
 _STATEMENTS = ("ntriples", "nquads", "turtle", "trig")
+_JSONLD = ("jsonld", "json-ld", "application/ld+json")
 _REIFIES = rdf.RDF + "reifies"
 
 
@@ -207,9 +208,28 @@ def _text(graph: cg.Snapshot, format: str, prefixes: Mapping[str, str]) -> list[
     return lines
 
 
-def text(document: Document, *, base: str | None = None, compact: bool = False) -> list[str]:
+def _jsonld(graph: cg.Snapshot, document: Document, base: str | None) -> str:
+    """Write with the context common to the document, never that of an individual node in an array."""
+    value = json.loads(document.data) if document.data.strip() else None
+    context = value.get("@context") if isinstance(value, dict) else None
+    try:
+        return rdf.serialize(graph, "jsonld", context=context)
+    except cg.RdfSyntaxError:
+        if base is None or context is None:
+            raise
+        # A relative @vocab or @base can need the document base that the reader had.
+        contexts = context if isinstance(context, list) else [context]
+        return rdf.serialize(graph, "jsonld", context=[{"@base": base}, *contexts])
+
+
+def text(document: Document, *, base: str | None = None, compact: bool = False, context: bool = False) -> list[str]:
     """What the graph says, a line per statement or element in a fixed order: equal for equal graphs. If
-    ``compact``, IRIs are written with the prefixes of the document, on which the lines depend then."""
+    ``compact``, IRIs are written with the prefixes of the document, on which the lines depend then.
+    ``context`` writes a JSON-LD document instead."""
+    if context:
+        if document.format.lower() not in _JSONLD:
+            raise cg.InvalidValueError("--context is for JSON-LD files")
+        return _jsonld(_graph(document, base), document, base).removesuffix("\n").split("\n")
     prefixes = _prefixes(document) if compact else rdf.PREFIXES
     return _text(_graph(document, base), document.format, prefixes)
 
@@ -442,6 +462,8 @@ def _document(
                 return data
         except (cg.ChronographError, UnicodeDecodeError):
             continue  # it is no document at all
+    if ours.format.lower() in _JSONLD:
+        return _jsonld(merged, ours, iri).encode()
     return rdf.serialize(merged, ours.format, prefixes=prefixes).encode()
 
 

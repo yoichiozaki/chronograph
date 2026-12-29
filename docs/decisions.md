@@ -3942,3 +3942,39 @@ order.
      - **A page that computes for long has its engine in a worker**, and to stop a call means to end the worker. The next one gets the
        same versions by the requests that made them. A snapshot file would not do: it has no history, so merges, differences and names
        of versions would be others.
+131. **What people miss first, second part (0.5, #842, #858 to #861, #863, #870, #889).**
+     - **`SERVICE` and `LOAD` call a function of the caller.** Chronograph opens no connection, so that the text of a query can never
+       make a server ask another one. The function gets the query for the service with the values that are bound already as `VALUES`,
+       for a hundred solutions at a time: one request for each solution would be slow, and one for all could be too long.
+     - **A standing query with `max_rows` counts every row of a step**, also those that a fresh query does not reach because a `LIMIT`
+       stops it. As long as none is beyond the limit, no fresh query can fail, and the result is maintained; otherwise a fresh query
+       decides. How many rows a fresh query sees depends on the order in which it searches, and an update does not know that order.
+     - **What checks a flow shares nothing with what finds it**, and it looks at the flow before the certificate. So the error tells
+       "no longer possible" from "no longer proved to be the best".
+     - **Budgets count steps and not time**: pivots (`max_pivots`) and moves (`max_moves`). Their number is the same on every machine.
+     - **`limit` gives the first answers in the order of the IDs.** The search for all cliques begins with a pivot and does not find
+       them in that order. With a limit it goes through the nodes in their order and leaves out a branch only if a node that was
+       excluded is adjacent to all that is left. In the worst case that takes longer than the search for all, but not usually: with
+       100 nodes and 98 percent of the edges, the first thousand cliques took 0.06 seconds, and all of them more than 30.
+     - **A path is a map of IDs, and shortest paths come before `WHERE`.** Results have nodes as IDs and relationships as pairs of IDs,
+       and paths follow that. Of several shortest paths, `shortestPath` takes the first by ID. To search on for a longer path that
+       satisfies any condition can take exponential time; `WHERE` with a pattern of variable length does that for whoever wants it.
+     - **Compact JSON-LD is read again before it is returned.** A context can give a name another meaning than the writer chose it for.
+       So the writer compares what a reader gets with what it had, and where these differ, it writes the nodes in full below the
+       context. That costs the time of reading once more, and nothing is lost, whatever the context is.
+     - **A rooted branching may leave nodes out, a rooted arborescence may not** (`NotConnectedError`), as their names say.
+     - **Where an order counts, a mapping, a set and a text are errors.** Python goes through all of them, and so
+       `linear_program({0: 3, 1: 2}, ...)` optimized the keys. A generator is still fine, since whoever writes one gives it an order.
+132. **What the third look at the whole library corrected (0.5, #888, #897 to #899).**
+     - **A call asks for signals once more directly before a change**, however short it was, because a `KeyboardInterrupt` that comes out
+       of a call has to mean that nothing has changed. What is left is the moment of the change itself: microseconds as a rule, and some
+       milliseconds with tens of thousands of new names. To take a change back afterwards would not do, since another thread may have
+       seen it.
+     - **SHACL: shapes that need entailments are refused where there are none.** The Recommendation wants a failure if a processor does
+       not support the regime that `sh:entailment` names (section 1.5). A reasoner has the entailments of RDFS under both of its
+       profiles. It is refused for the regimes of OWL, because OWL 2 RL is a part of them only.
+     - **SHACL: a class is a target if it is declared as a shape.** Section 2.1.3.3 asks for the type `sh:NodeShape` or `sh:PropertyShape`.
+       pySHACL takes every shape that is a class. We follow the text: who gives a class a constraint without the type gets no target,
+       and the guide says so.
+     - **Limits count while facts are collected.** An update can collect more changes than it keeps, because some cancel each other. If
+       these alone are more than the limit, it starts afresh, and the fresh evaluation decides whether the limit is passed.

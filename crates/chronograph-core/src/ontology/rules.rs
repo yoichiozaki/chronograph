@@ -769,6 +769,7 @@ const OWL_RULES: &[Rule] = &[
             "datatype(rdf:langString).",
             "datatype(rdf:dirLangString).",
             "typed(D) :- datatype(D), t(D, P, _), P != rdf:type, P != owl:sameAs.",
+            "typed(D) :- datatype(D), t(D, owl:sameAs, E), D != E.",
             "typed(D) :- datatype(D), t(_, P, D), P != rdf:type, P != owl:sameAs, P != rdfs:range.",
             "typed(D) :- datatype(D), t(rdf:type, P, _), P != owl:sameAs.",
             "typed(D) :- datatype(D), t(_, P, rdf:type), P != owl:sameAs.",

@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::{
     CommitId, LockFile, MARKER, Repository, cyclic, deleting, entries_in, io_error, links_in,
-    oldest_first, parent_dir, read_header, retrying, sync_dir,
+    no_directory, oldest_first, parent_dir, read_header, retrying, sync_dir,
 };
 use crate::error::Result;
 
@@ -195,8 +195,7 @@ impl Held<'_> {
         // Off Unix asking takes a write to the disk, about as long as storing a commit does.
         const GOOD_FOR: Duration = Duration::from_millis(10);
         if cfg!(unix) || self.1.is_none_or(|seen| seen.elapsed() > GOOD_FOR) {
-            let LockFile(path, _) = self.0;
-            self.0.check().map_err(|e| io_error(path, e))?;
+            self.0.check()?;
             self.1 = Some(Instant::now());
         }
         Ok(())
@@ -285,7 +284,7 @@ impl Repository {
             None
         } else {
             let lock = LockFile::acquire(self.root.join("gc.lock"), self.lock_timeout)?;
-            Some(lock.ok_or_else(|| io_error(&self.root, io::ErrorKind::NotFound.into()))?)
+            Some(lock.ok_or_else(|| no_directory(&self.root))?)
         };
         // By the clock of the file system, which also sets the times of new objects.
         let now = match &lock {

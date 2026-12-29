@@ -3202,6 +3202,7 @@ fn every_error_has_a_binding_class_and_a_specific_message() {
             Error::Io {
                 path: "/r".into(),
                 message: "denied".into(),
+                raw_os_error: None,
             },
             crate::ErrorKind::Io,
             "/r: denied",

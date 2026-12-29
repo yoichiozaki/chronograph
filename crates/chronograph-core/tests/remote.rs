@@ -498,7 +498,7 @@ fn a_push_names_the_nested_refs_that_are_in_the_way() {
         mine.publish(here, &base(), None).unwrap();
         let before = origin.refs().unwrap();
         let place = |pushed: Result<CommitId, Error>| match pushed {
-            Err(Error::Io { path, message }) => {
+            Err(Error::Io { path, message, .. }) => {
                 assert_eq!(message, expected);
                 path
             }
@@ -1430,7 +1430,7 @@ fn unexpected_successful_replies_are_transport_errors() {
     ];
     for (what, err) in failures {
         assert!(
-            matches!(&err, Error::Io { path, message } if *path == url && message.starts_with("unexpected response")),
+            matches!(&err, Error::Io { path, message, .. } if *path == url && message.starts_with("unexpected response")),
             "{what}: {err:?}"
         );
     }

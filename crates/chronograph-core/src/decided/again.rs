@@ -204,7 +204,7 @@ pub(super) fn with(
     if changes.is_empty() {
         return Ok(version.clone());
     }
-    let mut w = version.branch();
+    let mut w = version.branch().draft();
     w.apply_elements(&changes, nodes)?;
     Ok(w.commit(""))
 }
@@ -320,7 +320,7 @@ impl<'a> Again<'a> {
         if made.get().is_none() {
             let incoming = incoming(base, None, merged, self.nodes)?;
             let changes = incoming.changes(base, merged);
-            let mut w = base.branch();
+            let mut w = base.branch().draft();
             let mut first = MergeOptions::from(self.nodes).with_resolution(Resolution::Ours);
             let merged = || merged.clone();
             w.apply_settled(&changes, Theirs::Version(&merged), &mut first)?;

@@ -141,6 +141,8 @@ pub enum Error {
         path: String,
         /// The operating system's description of the failure.
         message: String,
+        /// The native error code, if the operating system supplied one.
+        raw_os_error: Option<i32>,
     },
     /// No commit object with this ID is stored in the repository.
     CommitNotFound(String),
@@ -365,7 +367,7 @@ impl fmt::Display for Error {
                 )?;
                 write_conflicts(f, conflicts)
             }
-            Error::Io { path, message } => write!(f, "{path}: {message}"),
+            Error::Io { path, message, .. } => write!(f, "{path}: {message}"),
             Error::CommitNotFound(id) => write!(f, "commit {id} is not in the repository"),
             Error::RefNotFound(name) => write!(f, "the repository has no ref named {name:?}"),
             Error::RefConflict {

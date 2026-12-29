@@ -1,4 +1,4 @@
-//! W3C JSON-LD 1.1, toRdf and fromRdf. See tests/data/w3c-jsonld/LICENSE.md.
+//! W3C JSON-LD 1.1, toRdf, fromRdf and compact. See tests/data/w3c-jsonld/LICENSE.md.
 //! Neither the manifests nor the expected JSON are read with the parser under test.
 
 #[path = "common/json.rs"]
@@ -71,7 +71,7 @@ fn normalized(value: Json, ordered: bool, literal: bool) -> Json {
     }
 }
 
-fn check(case: &Json, to_rdf: bool, options: &mut Options) -> Result<(), String> {
+fn check(case: &Json, suite: &str, options: &mut Options) -> Result<(), String> {
     let input = case.get("input").unwrap().str();
     let text = read(input);
     let option = |name| case.get("option").and_then(|opts| opts.get(name));
@@ -83,9 +83,9 @@ fn check(case: &Json, to_rdf: bool, options: &mut Options) -> Result<(), String>
     });
     options.use_native_types = option("useNativeTypes") == Some(&Json::Bool(true));
     options.use_rdf_type = option("useRdfType") == Some(&Json::Bool(true));
-    let result = if to_rdf {
-        let url = format!("{ROOT}{input}");
-        let base = option("base").map_or(url.as_str(), Json::str);
+    let url = format!("{ROOT}{input}");
+    let base = option("base").map_or(url.as_str(), Json::str);
+    let result = if suite == "toRdf" {
         options.dropped = Some(rdf::Dropped::default());
         options.parse_dataset(&text, Some(base)).map(|got| {
             if let Some(output) = case.get("expect") {
@@ -108,14 +108,49 @@ fn check(case: &Json, to_rdf: bool, options: &mut Options) -> Result<(), String>
             Ok(())
         })
     } else {
-        let data = rdf::parse_dataset(&text, Format::NQuads, None).unwrap();
-        options.write(&data).map(|got| {
+        let result = if suite == "compact" {
+            let boolean = |name| {
+                option(name).map(|v| match v {
+                    Json::Bool(b) => *b,
+                    _ => panic!("invalid {name}"),
+                })
+            };
+            options.context = Some(read(case.get("context").unwrap().str()));
+            options.compact_arrays = boolean("compactArrays");
+            options.compact_to_relative = boolean("compactToRelative");
+            options.compact(&text, Some(base))
+        } else {
+            let data = rdf::parse_dataset(&text, Format::NQuads, None).unwrap();
+            options.write(&data)
+        };
+        result.map(|got| {
             if let Some(output) = case.get("expect") {
                 let expected = read(output.str());
-                if normalized(parse_json(&got), false, false)
-                    != normalized(parse_json(&expected), false, false)
+                // Compacted lists and JSON literals can be hidden behind aliases.
+                let ordered = suite == "compact";
+                if normalized(parse_json(&got), ordered, ordered)
+                    != normalized(parse_json(&expected), ordered, ordered)
                 {
                     return Err(format!("got {got}\nexpected {expected}"));
+                }
+                if suite == "compact" {
+                    // a038 assigns conflicting indexes to one node. This is
+                    // valid for compaction but not for conversion to RDF.
+                    let data = if case.get("@id").unwrap().str() == "#ta038" {
+                        rdf::parse_dataset("<urn:s> <urn:p> \"value\" .", Format::NQuads, None)
+                            .unwrap()
+                    } else {
+                        options
+                            .parse_dataset(&text, Some(base))
+                            .map_err(|e| e.to_string())?
+                    };
+                    let written = options.write(&data).map_err(|e| e.to_string())?;
+                    let read_back = options
+                        .parse_dataset(&written, None)
+                        .map_err(|e| e.to_string())?;
+                    if !data.is_isomorphic(&read_back, &Default::default()).unwrap() {
+                        return Err(format!("dataset changed after writing {written}"));
+                    }
                 }
             }
             Ok(())
@@ -136,12 +171,16 @@ fn check(case: &Json, to_rdf: bool, options: &mut Options) -> Result<(), String>
 
 #[test]
 fn w3c_jsonld_test_suites() {
-    let mut options = Options {
-        contexts: contexts(),
-        ..Options::default()
-    };
     let mut failures = Vec::new();
-    for (suite, expected) in [("toRdf", [340, 93, 16, 19]), ("fromRdf", [51, 2, 0, 1])] {
+    for (suite, expected) in [
+        ("toRdf", [340, 93, 16, 19]),
+        ("fromRdf", [51, 2, 0, 1]),
+        ("compact", [226, 8, 0, 13]),
+    ] {
+        let mut options = Options {
+            contexts: contexts(),
+            ..Options::default()
+        };
         let manifest = parse_json(&read(&format!("{suite}-manifest.jsonld")));
         assert_eq!(manifest.get("baseIri").unwrap().str(), ROOT);
         let Some(Json::Arr(sequence)) = manifest.get("sequence") else {
@@ -172,7 +211,7 @@ fn w3c_jsonld_test_suites() {
             counts[kind] += 1;
             assert_eq!(case.get("expect").is_some(), kind == 0);
             assert_eq!(case.get("expectErrorCode").is_some(), kind == 1);
-            if let Err(problem) = check(case, suite == "toRdf", &mut options) {
+            if let Err(problem) = check(case, suite, &mut options) {
                 failures.push(format!(
                     "{suite}{id} {}: {problem}",
                     case.get("name").unwrap().str()
@@ -185,6 +224,11 @@ fn w3c_jsonld_test_suites() {
                 "#t0118", "#tc029", "#te014", "#te026", "#te038", "#te071", "#te075", "#te115",
                 "#te116", "#tep02", "#ter02", "#ter03", "#ter21", "#ter24", "#ter32", "#ter42",
                 "#tpi01", "#tso01", "#ttn01",
+            ]
+        } else if suite == "compact" {
+            &[
+                "#t0038", "#t0075", "#t0106", "#te001", "#tep05", "#tep07", "#tep10", "#tep11",
+                "#tep12", "#tep13", "#tep14", "#tep15", "#tp001",
             ]
         } else {
             &["#t0008"]

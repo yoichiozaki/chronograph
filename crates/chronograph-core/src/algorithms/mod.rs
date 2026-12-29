@@ -86,6 +86,7 @@ mod dag;
 mod determinant;
 mod distance;
 mod feedback;
+mod flow_check;
 mod flows;
 pub mod generators;
 mod hashing;
@@ -117,7 +118,9 @@ pub use bipartite::*;
 pub use centrality::*;
 pub use chordal::*;
 pub use classification::*;
-pub use cliques::{clique_number, find_cliques, max_clique, node_clique_number};
+pub use cliques::{
+    clique_number, find_cliques, find_cliques_with_limit, max_clique, node_clique_number,
+};
 pub use clustering::{
     average_clustering, average_degree_connectivity, average_neighbor_degree, clustering,
     generalized_degree, rich_club_coefficient, square_clustering, transitivity, triangles,
@@ -133,8 +136,9 @@ pub use dag::*;
 pub use distance::*;
 pub use feedback::*;
 pub use flows::{
-    edge_connectivity, gomory_hu_tree, maximum_flow, maximum_flow_value, min_cost_flow,
-    minimum_cut, minimum_edge_cut, minimum_node_cut, node_connectivity, stoer_wagner,
+    edge_connectivity, gomory_hu_tree, maximum_flow, maximum_flow_minimum_cut, maximum_flow_value,
+    min_cost_flow, minimum_cut, minimum_edge_cut, minimum_node_cut, node_connectivity,
+    stoer_wagner,
 };
 pub use hashing::{weisfeiler_lehman_graph_hash, weisfeiler_lehman_subgraph_hashes};
 pub use isomorphism::*;
@@ -144,8 +148,8 @@ pub use links::*;
 pub use matching::*;
 pub use misc::*;
 pub use multicommodity::{
-    Commodity, FlowObjective, MulticommodityFlow, MulticommodityStats, RationalEdge,
-    multicommodity_flow,
+    Commodity, FlowObjective, FlowOptions, FlowParts, MulticommodityFlow, MulticommodityStats,
+    RationalEdge, multicommodity_flow, multicommodity_flow_with,
 };
 pub use operators::*;
 pub use paths::*;

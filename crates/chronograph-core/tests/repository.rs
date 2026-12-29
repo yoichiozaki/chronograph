@@ -3892,9 +3892,21 @@ fn every_function_says_soon_what_is_wrong_with_the_directory() {
                 Err(Error::CommitNotFound(_)) => "CommitNotFound",
                 Err(_) => "another error",
             };
+            // The file system has said why, but a server passes only the text on.
+            let codeless = matches!(
+                &result,
+                Err(Error::Io {
+                    raw_os_error: None,
+                    ..
+                })
+            );
             // Where there is no repository, only these create one.
             let creates = ["init", "clone_from, onto it"].contains(&row.name);
-            if !expected.split(" or ").any(|e| e == found) || took > LIMIT || left && !creates {
+            if !expected.split(" or ").any(|e| e == found)
+                || took > LIMIT
+                || left && !creates
+                || codeless && !row.name.contains("HTTP")
+            {
                 wrong.push(format!(
                     "{unusual:?}, {}: {result:?} after {took:?}, created something: {left}",
                     row.name

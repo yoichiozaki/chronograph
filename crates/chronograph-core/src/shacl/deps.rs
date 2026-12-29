@@ -171,8 +171,8 @@ pub(crate) struct Found {
 }
 
 /// Searches backwards from `seeds` on one version of the data graph, adding the root shapes'
-/// focus nodes that reach a seed to `found`. Stops (returning `false`) once `work` exceeds
-/// `limit`.
+/// focus nodes that reach a seed to `found`. Stops (returning `false`) as soon as `work` exceeds
+/// `limit`, also among the neighbours of a node.
 pub(crate) fn search(
     ix: &Index,
     data: &Data<'_>,
@@ -198,12 +198,15 @@ pub(crate) fn search(
             }
         }
         for (step, r) in &ix.rev[q as usize] {
+            if *work > limit {
+                return false;
+            }
             let previous = match step {
                 Step::Eps => vec![x.clone()],
                 // r --p--> q: the subjects y of (y, p, x).
-                Step::Fwd(p) => data.subjects(&x, p, work),
+                Step::Fwd(p) => data.subjects_within(&x, p, work, limit),
                 // r --^p--> q: the objects y of (x, p, y).
-                Step::Inv(p) => data.objects(&x, p, work),
+                Step::Inv(p) => data.objects_within(&x, p, work, limit),
             };
             for y in previous {
                 if seen.insert((y.clone(), *r)) {

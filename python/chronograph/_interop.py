@@ -21,7 +21,7 @@ from chronograph._errors import (
     EdgeExistsError,
     InvalidValueError,
 )
-from chronograph._native import Graph, Snapshot, _arrow_arguments, _draft, _watched
+from chronograph._native import Graph, Snapshot, _arrow_arguments, _draft, _sequence_allowed, _watched
 
 __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
 
@@ -263,11 +263,7 @@ def _networkx_weight(value: Any) -> Any:
 def _is_row(item: object) -> bool:
     """Whether an object has values in an order, as a row of a NumPy array or of a data frame has, and is no text."""
     kind = type(item)
-    return (
-        hasattr(kind, "__len__")
-        and hasattr(kind, "__getitem__")
-        and not isinstance(item, (str, bytes, bytearray, Mapping))
-    )
+    return hasattr(kind, "__len__") and hasattr(kind, "__getitem__") and _sequence_allowed(item)
 
 
 def _require_snapshot(value: object) -> None:
@@ -341,7 +337,7 @@ def from_edges(
             else:
                 graph.add_edge(u, v, rest[0], attributes.get(i))
 
-    def flush() -> None:
+    def apply_batch() -> None:
         added = False
         error: Exception | None = None
         try:
@@ -365,20 +361,26 @@ def from_edges(
             except EdgeExistsError as exc:
                 raise _repeated(exc) from None
             raise error
-        new_nodes.clear()
-        staged.clear()
-        attributes.clear()
 
-    for node in _watched(nodes):
-        if not isinstance(node, str):
-            raise TypeError(f"node id must be a str, not {type(node).__name__}")
-        note(_exact_id(node))
-        if len(new_nodes) >= size:
-            flush()
-    flush()
-    for edge in _watched(edges):
-        attrs: Any = None
+    def flush() -> None:
         try:
+            apply_batch()
+        finally:
+            # Never retry a failed batch when checking for an earlier error.
+            new_nodes.clear()
+            staged.clear()
+            attributes.clear()
+
+    try:
+        for node in _watched(nodes):
+            if not isinstance(node, str):
+                raise TypeError(f"node id must be a str, not {type(node).__name__}")
+            note(_exact_id(node))
+            if len(new_nodes) >= size:
+                flush()
+        flush()
+        for edge in _watched(edges):
+            attrs: Any = None
             if not isinstance(edge, (tuple, list)) and not _is_row(edge):
                 raise TypeError(f"{_EDGES}, got {type(edge).__name__}")
             if len(edge) == 2:
@@ -394,20 +396,23 @@ def from_edges(
                 raise TypeError(f"{_EDGES}, got length {len(edge)}")
             if type(w) is not int:
                 w = _weight(w)
-        except Exception:
+            u, v = _exact_id(u), _exact_id(v)
+            note(u)
+            note(v)
+            if multigraph:
+                staged.append((u, v, None, w, attrs))
+            else:
+                if attrs is not None:
+                    attributes[len(staged)] = attrs
+                staged.append((u, v, w))
+            if len(staged) >= size:
+                flush()
+    except (ComputationCancelledError, MemoryError):
+        raise
+    except Exception:
+        if new_nodes or staged:
             flush()  # an earlier item that is wrong comes first
-            raise
-        u, v = _exact_id(u), _exact_id(v)
-        note(u)
-        note(v)
-        if multigraph:
-            staged.append((u, v, None, w, attrs))
-        else:
-            if attrs is not None:
-                attributes[len(staged)] = attrs
-            staged.append((u, v, w))
-        if len(staged) >= size:
-            flush()
+        raise
     flush()
     return graph.commit(message)
 
@@ -563,7 +568,7 @@ def save(snapshot: Snapshot, path: str | os.PathLike[str]) -> None:
     _require_snapshot(snapshot)
     target = Path(path)
     data = snapshot.to_bytes()
-    tmp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    tmp = target.with_name(f".chronograph-{secrets.token_hex(8)}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     fd = os.open(tmp, flags, 0o666)
     try:

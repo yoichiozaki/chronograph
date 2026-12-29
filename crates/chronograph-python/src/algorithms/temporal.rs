@@ -4,7 +4,7 @@
 use chronograph_core::{self as core, algorithms as alg};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyFloat};
+use pyo3::types::{PyBool, PyFloat, PyTuple};
 
 use super::{Out, ToPy, snapshot_result};
 use crate::cancel::{Compute, Objects};
@@ -26,6 +26,23 @@ fn instant(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<core::Value> {
 
 fn opt_instant(obj: Option<&Bound<'_, PyAny>>, what: &str) -> PyResult<Option<core::Value>> {
     obj.map(|o| instant(o, what)).transpose()
+}
+
+struct Leg(alg::TemporalLeg);
+
+impl ToPy for Leg {
+    fn to_py<'py>(&self, py: Python<'py>) -> Out<'py> {
+        let leg = &self.0;
+        let items = [
+            leg.u.to_py(py)?,
+            leg.v.to_py(py)?,
+            leg.key.to_py(py)?,
+            leg.position.to_py(py)?,
+            leg.departure.to_py(py)?,
+            leg.arrival.to_py(py)?,
+        ];
+        Ok(PyTuple::new(py, items)?.into_any())
+    }
 }
 
 /// ``{node: earliest arrival time}`` from ``source``, leaving no earlier than ``start`` and
@@ -71,6 +88,34 @@ fn earliest_arrival_path<'py>(
     let (time, duration) = (time.to_owned(), duration.to_owned());
     py.compute(move || {
         alg::earliest_arrival_path(&g, &s, &t, &start, end.as_ref(), &time, &duration)
+    })
+    .py()?
+    .to_py(py)
+}
+
+/// The path of ``earliest_arrival_path`` in detail: ``(u, v, key, position, departure,
+/// arrival)`` for each contact, with the key of the parallel edge (None unless in a multigraph)
+/// and which of its times it is, from 0.
+#[pyfunction]
+#[pyo3(signature = (snapshot, source, target, start, *, end = None, time = "time", duration = "duration"))]
+#[allow(clippy::too_many_arguments)]
+fn earliest_arrival_legs<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    source: &Bound<'_, PyAny>,
+    target: &Bound<'_, PyAny>,
+    start: &Bound<'_, PyAny>,
+    end: Option<&Bound<'_, PyAny>>,
+    time: &str,
+    duration: &str,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let (s, t) = (check_id(source, "source")?, check_id(target, "target")?);
+    let (start, end) = (instant(start, "start")?, opt_instant(end, "end")?);
+    let (time, duration) = (time.to_owned(), duration.to_owned());
+    py.compute(move || {
+        let legs = alg::earliest_arrival_legs(&g, &s, &t, &start, end.as_ref(), &time, &duration)?;
+        Ok(legs.map(|legs| legs.into_iter().map(Leg).collect::<Vec<_>>()))
     })
     .py()?
     .to_py(py)
@@ -184,6 +229,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     add!(
         earliest_arrival_times,
         earliest_arrival_path,
+        earliest_arrival_legs,
         latest_departure_times,
         fastest_temporal_durations,
         shortest_temporal_distances,

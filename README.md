@@ -309,11 +309,12 @@ What remains deliberately limited:
   and ontology alignment recompute on the snapshot they are given. An update whose work
   exceeds its [work budget](docs/semantics.md#work-budgets) rebuilds, with the reason recorded.
 - **Query languages.** Cypher covers the clauses listed in the [query language](docs/query.md)
-  (no named paths, `CALL` or temporal types). `MATCH` and `MERGE` [look nodes up](docs/query.md#results-and-errors)
+  (no `CALL` or temporal types). `MATCH` and `MERGE` [look nodes up](docs/query.md#results-and-errors)
   by their ID, a label or the value, range or prefix of a property, in indexes that come about by themselves:
   the first statement that needs one builds it, in a pass over the nodes. A pattern that starts with other
   conditions only, such as `n.x + 1 = 7`, tries every node.
-  SPARQL has no `SERVICE`, `LOAD` or entailment regimes (reason with
+  SPARQL opens no connection: `SERVICE` and `LOAD` call
+  [functions that you give](docs/sparql.md#other-endpoints-service). It has no entailment regimes (reason with
   [`chronograph.ontology`](docs/ontology.md) and query its `materialize()` snapshot). OWL
   reasoning is the rule-based OWL 2 RL profile, not OWL 2 DL.
 - **GPU kernels** cover breadth-first levels, shortest paths, components and PageRank (in `f32`),

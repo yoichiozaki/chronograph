@@ -349,6 +349,8 @@ pub(crate) struct Compiled {
     pub(crate) predicates: BTreeSet<Arc<str>>,
     /// What can make the queries fail, if there are any.
     pub(crate) hazards: Option<Hazards>,
+    /// The entailment regimes that the shapes graph requires (`sh:entailment`), sorted.
+    pub(crate) entailments: BTreeSet<Arc<str>>,
 }
 
 impl Compiled {
@@ -836,9 +838,12 @@ impl<'g> Compiler<'g> {
             None => None,
         };
         let targets = targets(g, node)?;
+        // Every node conforms to a deactivated shape, which reads nothing, but its parameters are
+        // checked.
+        let used = !deactivated || self.checking;
         let entry = self.entries[self.shapes.len()];
         let (mut start, mut value) = (entry, entry);
-        if let Some(p) = &path {
+        if let Some(p) = path.as_ref().filter(|_| used) {
             if self.has_queries(node) {
                 start = self.state();
                 self.access.edge(entry, Step::Eps, start);
@@ -860,8 +865,7 @@ impl<'g> Compiler<'g> {
             cycle: *cycle,
             can_fail: false,
         };
-        // Every node conforms to a deactivated shape, but its parameters are checked.
-        if !deactivated || self.checking {
+        if used {
             shape.constraints = self.constraints(node, entry, value)?;
             self.queries(&mut shape)?;
         }
@@ -1231,6 +1235,7 @@ fn check_parameters(
         closed: c.closed,
         predicates: BTreeSet::new(),
         hazards: None,
+        entailments: BTreeSet::new(),
     };
     let snapshot = g.snapshot()?;
     let graphs = Graphs::default();
@@ -1267,9 +1272,10 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
         property_shapes: g.instances(PROPERTY_SHAPE),
     };
     let shapes = shape_nodes(g)?;
-    // Implicit class targets: shapes that are also classes.
-    let classes = g.instances(RDFS_CLASS);
-    let implicit: BTreeSet<Arc<str>> = shapes.intersection(&classes).cloned().collect();
+    // Implicit class targets: classes that are declared as shapes (section 2.1.3.3). What is a shape
+    // for another reason, such as a parameter, has no such target.
+    let mut implicit = g.instances(RDFS_CLASS);
+    implicit.retain(|c| kinds.node_shapes.contains(c) || kinds.property_shapes.contains(c));
     if let Some(node) = implicit.iter().find(|node| node.starts_with("_:")) {
         return Err(invalid(
             node,
@@ -1337,5 +1343,8 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
         closed: c.closed,
         predicates,
         hazards,
+        entailments: (g.with_predicate(ENTAILMENT).iter())
+            .map(|(_, regime)| regime.clone())
+            .collect(),
     })
 }

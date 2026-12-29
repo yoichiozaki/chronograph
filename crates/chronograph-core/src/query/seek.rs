@@ -158,6 +158,7 @@ impl Planner<'_> {
                 node,
                 rel_slot,
                 node_slot,
+                ..
             } = step
             else {
                 break;
@@ -662,13 +663,16 @@ fn worthwhile(k: usize, nodes: usize, wanted: Option<usize>) -> bool {
 impl<'q> Access<'q> {
     /// The nodes that the pattern can start with, given the row on which the search starts;
     /// `None` if all nodes are to be tried. `wanted` is the number of rows after which the
-    /// search stops, if it is known.
+    /// search stops, if it is known. With `every_trail` no node is left out because of what lies
+    /// behind a variable-length relationship: that depends on the sizes of the graph, and so
+    /// would the number of trails.
     pub(crate) fn find<'a, G: GraphView>(
         &self,
         cx: &Cx<'a, G>,
         row: &Row,
         slots: &Slots,
         wanted: Option<usize>,
+        every_trail: bool,
     ) -> Option<Found<'a>> {
         if self.is_none() {
             return None;
@@ -680,7 +684,7 @@ impl<'q> Access<'q> {
         let nodes = cx.view.node_count();
         let own = narrow(&self.own, cx, row, slots);
         let count = own.as_ref().map_or(nodes, Narrowed::len);
-        let back = (count > 1).then(|| self.back(cx, row, slots, count, wanted));
+        let back = (count > 1).then(|| self.back(cx, row, slots, count, wanted, every_trail));
         let found = match back.flatten() {
             Some(nodes) => Found::Nodes(nodes),
             None => collected(own?, cx.view, nodes, wanted)?,
@@ -699,6 +703,7 @@ impl<'q> Access<'q> {
         slots: &Slots,
         count: usize,
         wanted: Option<usize>,
+        every_trail: bool,
     ) -> Option<Vec<u32>> {
         let view = cx.view;
         let limit = match wanted {
@@ -707,6 +712,9 @@ impl<'q> Access<'q> {
         };
         let mut best: Option<(&Via<'q>, Narrowed<'_>)> = None;
         for via in &self.vias {
+            if every_trail && via.rels.iter().any(|rel| rel.hops.is_some()) {
+                continue;
+            }
             let found = match &via.target {
                 Target::Bound(slot) => match row[*slot] {
                     Some(V::Node(v)) => Narrowed::Nodes(vec![v]),

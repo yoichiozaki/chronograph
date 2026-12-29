@@ -1,7 +1,7 @@
 //! Conversions between Python objects and attribute values (`chronograph_core::Value`).
 //!
 //! Python → Value: `bool`, `int` (64-bit signed), `float`, `str`, sequences (`list`, `tuple` or
-//! any other `Sequence` except bytes-like objects; stored as lists), mappings with `str` keys,
+//! any other `Sequence` except bytes, bytearray and memoryview; stored as lists), mappings with `str` keys,
 //! and `None` inside sequences and mappings. Value → Python gives `list` and `dict`.
 //! Conversions recurse at most one level beyond `MAX_VALUE_DEPTH`, so self-referencing
 //! containers fail cleanly; the core reports values that nest too deeply or are `None` at the
@@ -105,7 +105,11 @@ pub(crate) fn map_value(
         } else {
             to_value(&v, depth + 1, objects)?
         };
-        map.insert(Arc::from(key), value);
+        if map.insert(Arc::from(key.as_str()), value).is_some() {
+            return Err(exc::InvalidValueError::new_err(format!(
+                "mapping key {key:?} occurs twice"
+            )));
+        }
     }
     Ok(core::Value::Map(Arc::new(map)))
 }

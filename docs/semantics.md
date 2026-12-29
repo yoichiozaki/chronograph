@@ -84,8 +84,9 @@ graph (diffs, merges, histories, serialization and digests include them).
 
 - **Values** are `bool`, `int` (64-bit signed: `-2**63..=2**63-1`, otherwise
   `LimitExceededError`), `float` (64-bit), `str`, lists and maps with `str` keys, nested at most
-  32 levels (a scalar has depth 0). In Python, sequences (`list`, `tuple`, `range`, ...; not
-  bytes-like objects) are stored as lists and mappings as dicts; reads return `list` and `dict`.
+  32 levels (a scalar has depth 0). In Python, sequences (`list`, `tuple`, `range`, `array.array`,
+  ...) are stored as lists of their elements and mappings as dicts; reads return `list` and `dict`.
+  `bytes`, `bytearray` and `memoryview` are not attribute values.
   Other types raise `TypeError`. Rust: `Value` and `Attrs`.
 - **No null attributes.** `None` may appear inside lists and maps, but an attribute itself is
   never null: setting one to `None` raises `InvalidValueError` (remove it with `del_node_attr`
@@ -912,10 +913,10 @@ fresh build's and are not exposed.
   gained on the target, each once; `count` and integer `sum` are maintained through counts and
   the other aggregates recomputed for the groups whose matches changed. Conservative maintains
   insertions and rebuilds, with the first such change as the reason, on any removal or change of
-  a weight or attribute the query reads; dynamic maintains every change. Queries with a
-  [row limit](query.md#results-and-errors) (`max_rows`), pattern
-  predicates or `EXISTS` are evaluated from scratch on every version (`maintained` is `False`,
-  every `at` a rebuild with the reason). An update raises an error exactly when `query` does on
+  a weight or attribute the query reads; dynamic maintains every change. Queries with pattern
+  predicates, `EXISTS`, named or shortest paths or pattern comprehensions are evaluated from scratch on every version (`maintained` is `False`,
+  every `at` a rebuild with the reason), and so are the versions on which a step has more complete
+  rows than the [row limit](standing-queries.md#row-limits) (`max_rows`). An update raises an error exactly when `query` does on
   the target.
   An update whose work exceeds its [work budget](#work-budgets) rebuilds with a reason.
 - **`sparql.StandingQuery`** (`sparql.standing_query`, directed multigraphs; see
@@ -940,11 +941,13 @@ fresh build's and are not exposed.
   the target version. Conservative rebuilds with a reason when a commit removes a triple whose
   predicate the shapes read (any triple if a shape is closed or a query reads every predicate);
   dynamic maintains every change. Either way an update rebuilds with a reason when `rdfs:subClassOf`
-  changes alter the subclasses of a class the shapes use, or when the search for those pairs
+  changes alter the subclasses of a class the shapes use or lead to an edge that is no triple, or when
+  the search for those pairs
   exceeds its [work budget](#work-budgets). For a [reasoner's
   entailments](shacl.md#validating-what-an-ontology-entails) the results equal a validation of the
   materialized snapshot, an update starts from the entailed triples that changed, and the class
-  hierarchy needs no rebuild; `at` takes a snapshot, or the reasoner of the target version.
+  hierarchy needs no rebuild; `at` takes a snapshot, or the reasoner of the target version. Shapes that
+  require entailments (`sh:entailment`) are refused for a snapshot.
 
 #### Work budgets
 
@@ -1120,8 +1123,9 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
   back.
 - Snapshots pickle through the same encoding (same content and message, new lineage).
   [Diffs](#changes-and-merges), [repository handles](#repositories) and results that are plain data,
-  such as `QueryResult`, pickle too. Everything else (a workspace, an index, SHACL shapes, an exact
-  optimization result, a record such as `CommitInfo`) could not be loaded again, so `pickle.dumps`
+  such as `QueryResult`, pickle too, and so do
+  [exact optimization results](linear-programming.md#checking-an-answer-again). Everything else (a
+  workspace, an index, SHACL shapes, a `LinearProgram`, a record such as `CommitInfo`) could not be loaded again, so `pickle.dumps`
   raises a `TypeError`, whatever the protocol. The values in a pickled diff, result or
   [exception](#errors) keep every bit, too. Lists and dicts that a result or an exception shares with other
   objects of the pickle are shared after loading as well. (In a plain `dict` or `list`, Python's protocol 0
@@ -1202,7 +1206,7 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   replaces it atomically (`commit_id=None` deletes the ref); otherwise it raises `RefConflictError`
   (`.expected`, `.actual`) and changes nothing. Deleting a ref that does not exist
   (`commit_id=None`, `expected=None`) is a no-op, also when the name is a prefix of nested refs,
-  which stay. Waiting longer than `lock_timeout` seconds (default 10) for another writer raises
+  which stay. Waiting longer than `lock_timeout` seconds (default 10, `0 <= lock_timeout < 2**64`) for another writer raises
   `RepositoryLockedError` (also a `TimeoutError`); a lock file left by a crashed process must be
   deleted by hand. Creating a ref also waits for the locks of refs that cannot exist beside it:
   those above and below it (`a` and `a/b`), and those whose names differ only in letter case. So of
@@ -1308,7 +1312,7 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   would delete; both wait for writers that are at work, for at most `lock_timeout` after a temporary file
   has last changed. The same from a shell:
   `python -m chronograph gc PATH [--min-age SECONDS] [--keep COMMIT] [--dry-run] [--json]`.
-- **What stays.** The histories of all refs and of `keep_commits` (an iterable of commit IDs; one ID
+- **What stays.** The histories of all refs and of `keep_commits` (a sequence of commit IDs; one ID
   alone raises `TypeError`) stay, with all that was merged into them, and so does every commit
   younger than `min_age_seconds`, with its history. The age of a commit counts from when it was last
   stored or fetched (also when it was there already), or from when a ref let go of it. It protects
@@ -1357,7 +1361,8 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
 - `repo.serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` serves a repository from
   background threads and returns a `RepositoryServer` (`.url`, `.address`, `.running`, `stop()`,
   `drain(timeout=30.0)`, `wait(timeout=None)`, a context manager that stops it on exit). Port 0
-  picks a free port; the default host accepts local connections only. With a `token` (visible ASCII
+  picks a free port; the default host accepts local connections only. An empty host raises
+  `InvalidValueError`. With a `token` (visible ASCII
   without spaces), every request must send it as `Authorization: Bearer <token>`. A `read_token`
   allows reading only, for replicas, fetchers and analysts: with it a client can `fetch`, `pull`,
   `clone_from` and read refs, while a `push` raises `RepositoryError` and changes nothing; without
@@ -1466,9 +1471,10 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   [JSON-LD 1.1](rdf.md#json-ld-11) as directed multigraphs (every triple a parallel edge keyed by its
   predicate), converts graphs of rdflib in both directions and canonicalizes with RDFC-1.0; see
   [RDF](rdf.md) for the mapping.
-  JSON-LD expansion uses only the contexts supplied by the caller. JSON-LD and RDF/XML readers
+  JSON-LD expansion and compaction use only the contexts supplied by the caller. JSON-LD and RDF/XML readers
   ignore omitted statements by default, or report the total and first 100 omissions or reject the
-  first as a syntax error before importing anything. The writer uses full IRIs and
+  first as a syntax error before importing anything. The writer uses full IRIs by default.
+  With a context it shortens names and values without discarding unmatched data. It
   rejects triple terms and directional language-tagged literals, which JSON-LD 1.1 cannot express.
   `chronograph.sparql` queries such snapshots and updates such workspaces with SPARQL 1.1,
   atomically. Query parameters also bind variables in every operation of an update, including
@@ -1584,6 +1590,14 @@ An instance of a subclass of `str` is likewise its characters, whatever its clas
 hashes or formatting. A constant of a class that inherits from `str` and `Enum`, an `rdflib.URIRef`
 and the plain text name the same node, also in `PageRankResult.score`, in the `column` of a result
 and as the keys of a mapping, and what is returned is always a plain `str`.
+If two keys have the same characters in a mapping stored as a value, query parameters or RDF
+prefixes, the second raises `InvalidValueError` rather than replacing the first.
+
+For positional inputs, a `str`, `bytes`, `bytearray`, mapping or set raises `TypeError`. This
+includes each edge of `from_edges`, each correspondence of an alignment, a Datalog fact,
+`keep_commits`, the commodities of a flow and the objective, constraints, bounds and dense
+rows of a linear program. A sparse row is explicitly a mapping from index to coefficient.
+Where an iterable is accepted, a generator still works.
 
 Static algorithms reject repeated mapping keys after conversion to node IDs, ordered pairs
 of IDs or integer layers (`InvalidArgument` in Rust, `InvalidValueError` in Python). This
@@ -1631,7 +1645,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Library function with a dense matrix that there is no memory for | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
-| Path that is not a repository, file-system failure, unreachable remote, wrong token | `Io { path, message }` | `RepositoryError` (`OSError`) |
+| Path that is not a repository, file-system failure, unreachable remote, wrong token | `Io { path, message, raw_os_error }` | `RepositoryError` (`OSError`, with `errno` when the OS supplies an error code) |
 | Ref lock held longer than `lock_timeout` | `Locked(path)` | `RepositoryLockedError` (`RepositoryError`, `TimeoutError`) |
 | Commit not in the repository | `CommitNotFound(id)` | `CommitNotFoundError` (`KeyError`; `.commit_id`) |
 | Ref that does not exist | `RefNotFound(name)` | `RefNotFoundError` (`KeyError`; `.name`) |
@@ -1640,7 +1654,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Call stopped by a [cancellation](#cancellation), by hand or because its time was up | `Cancelled { timed_out }` | `ComputationCancelledError` (`RuntimeError`), `ComputationTimeoutError` (`TimeoutError`), both with `.timed_out` |
 | Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
-| Iteration without convergence | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
+| Iteration without convergence, or an exact optimization that needs more than its `max_pivots` | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
 | Distance or size overflow | `Overflow` | `LimitExceededError` (`OverflowError`) |
 | More than 2³² − 1 distinct IDs in a lineage, or more than 2³² − 2 nodes in one version (the most a snapshot stores) | `CapacityExceeded` | `LimitExceededError` (`OverflowError`) |
 | Error from a user algorithm | `Algorithm` | (Rust only) |
@@ -1653,7 +1667,8 @@ in a conflict are exact, also in a pickle: with them a change can be made again 
 
 - Snapshots, indexes and diffs are immutable and can be shared freely between threads.
 - Calls on one `Graph` from several threads are **serialized** by an internal lock: each call is
-  atomic, none fails because another is running. Batches are validated and applied under the lock,
+  atomic, none fails because another is running. (A wait for another call can be
+  [stopped](#cancellation), also that of an edit.) Batches are validated and applied under the lock,
   but the input iterable is consumed before it is taken. For parallel edits, give each thread its
   own `branch()` and combine the results with `merge`.
 - Long native operations (traversals, index builds and updates, diffs, batch edits, merges,
@@ -1704,15 +1719,19 @@ an [extension](extension.md), call `cancel::poll`.
   computed by the next call that needs it if the first one was stopped.
 - **A workspace changes as a whole.** Edits (single ones, batches, parallel edges) and commits finish
   once they have begun. In Rust, none begins after the token was cancelled, so a closure that makes
-  one after the other stops between two of them; a block in Python does not refuse them. Statements
+  one after the other stops between two of them; a block in Python does not refuse them, unless they
+  have to wait for another thread that uses the same `Graph`: that wait ends like a computation, and
+  the edit has not begun. Statements
   compute what they change, so they can be stopped, and are undone then as after an error:
   `execute`, SPARQL updates, `load_into` and `append_into` of RDF, `ontology.integrate` and
   `apply_diff`. In Python, the rows of `execute` become objects before the workspace changes, so that
-  a Ctrl+C while they are made leaves it as it was, too. Functions that build a new version, such as
+  a Ctrl+C while they are made leaves it as it was, too. The last look at the tokens and for signals is
+  directly before the change. What comes later comes too late: the change is made. Functions that build a new version, such as
   `from_edges`, can be stopped at any time. An iterator that they were reading has lost what they had
   read by then, and nothing more.
 - **A repository stays whole.** Operations on a [repository](#repositories) stop between two files
-  or in a wait (for a lock, for a server), never in the middle of a file or of moving a ref. One that
+  or in a wait (for a lock, for a server), never in the middle of a file or of moving a ref. The last look
+  is directly before a ref moves. One that
   was waiting for a lock when it was cancelled changes nothing, also if the lock is free by the time
   that it notices. A transfer that was stopped leaves commits that no ref reaches, like one whose
   connection broke, and the next one goes on from there; a clone may have moved some refs and others
@@ -1720,7 +1739,8 @@ an [extension](extension.md), call `cancel::poll`.
   deletes the rest. A `push` that was waiting for the answer to its last request cannot know whether the
   server moved the ref: ask the remote.
 - **How soon.** The loops of the library look at the token several times per millisecond, and a call
-  in the main thread of Python looks for signals every 50 milliseconds. What cannot be divided comes
+  in the main thread of Python looks for signals every 50 milliseconds, and once more before it changes
+  something. What cannot be divided comes
   on top: allocating much memory, releasing the Python objects of an unfinished result, and one call
   of a function that you passed. The rows, paths or facts that a stopped computation has collected can
   take as long to release as they took to make, so a thread of its own does that, and their memory is
@@ -1750,6 +1770,12 @@ freed with the snapshot. `copy.copy` and `copy.deepcopy` of a snapshot share it;
 (even `branch().commit()` without edits) and a deserialized snapshot build their own, and
 serialization never stores it.
 
+On that same snapshot, a `limit` on simple paths, shortest paths, maximal cliques or
+topological orders returns a prefix of the unlimited answer. Selecting `sources` for
+all-pairs searches restricts only the rows, not the graph searched. A community move
+budget changes neither the moves nor their order: the search returns the same partition
+or reports non-convergence. See the [algorithm library](library.md) for the bounds.
+
 Building the view needs two things per node: its place in ID order and, for the adjacency, its
 index by handle (the number that stands for an ID in the lineage). Both follow the version, not
 the lineage. The order comes from a table of ID ranks that the lineage caches (4 bytes per
@@ -1771,7 +1797,9 @@ the basis that the exact computation starts from, so it can change which of seve
 solutions is returned, never the status or the optimal value. The same holds for the basis that
 `LinearProgram.solve` and `linear_program` may be given to start from
 ([scenarios](linear-programming.md#scenarios)): it is a hint, whatever program it is from, and the
-certificate is checked against the program at hand. Edge weights are read exactly as
+certificate is checked against the program at hand. `verify` of a result repeats the check, also for a
+changed program or [another version](linear-programming.md#is-the-plan-still-optimal) of the graph.
+`max_pivots` limits the work; a call that needs more raises a `ConvergenceError`. Edge weights are read exactly as
 capacities, and results are deterministic. Like the rest of the library, both compute on one
 snapshot; there is no incremental index for them.
 
@@ -1805,6 +1833,9 @@ snapshot; there is no incremental index for them.
 - At most 2³² − 1 distinct node IDs per lineage and 2³² − 2 nodes per version (the most the
   [snapshot format](format.md) stores, so every version can be serialized and read back);
   distances below 2⁹⁶ (always true for valid inputs).
+- At most 2³¹ variables, 2³¹ constraints and 2³² − 1 nonzero coefficients in an exact linear program,
+  also in the one that a multicommodity flow generates, whose variables are its paths, and at most
+  2³² − 1 arcs in its network ([details](linear-programming.md#errors)).
 - Version IDs are process-local; commit IDs (`Snapshot.commit_id`) are stable everywhere. Live
   objects are not shared between processes; processes share histories through a
   [repository](#repositories).

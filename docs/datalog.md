@@ -241,9 +241,13 @@ Policies:
   program of your own every parallel edge has facts of its own.)
 - `"dynamic"` maintains every change incrementally.
 
+Moving straight to `snapshot.without_history()` shares the facts and costs no work under
+either policy. An empty commit, by contrast, is still a step and follows the policy above.
+
 Under both policies an update rebuilds, with the reason, once what the new version loses is
 expected to cost it more than a full evaluation ([when an update gives
-up](#when-an-update-gives-up)), or when its work exceeds `max_work`.
+up](#when-an-update-gives-up)), when its work exceeds `max_work`, or when it collects too
+many possible new facts (see [costs and limits](#costs-and-limits)).
 
 ```python
 c = cg.datalog(v1, program)                     # conservative, with negation and an aggregate
@@ -378,8 +382,11 @@ assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [
 - A fresh evaluation costs the derivations its join plans enumerate, as in any semi-naive
   engine; `max_facts` (derived facts, one per aggregate group included; 10,000,000 by default)
   and `max_work` (work units; 1,000,000,000 by default) bound it, and exceeding either raises
-  `LimitExceededError` (Rust `Error::LimitExceeded`). An update that would exceed `max_work`
-  rebuilds instead, and the rebuild may raise.
+  `LimitExceededError` (Rust `Error::LimitExceeded`). Distinct facts count as they are
+  collected, not just when a relation or a recursive round is complete. In an update,
+  changes can cancel out. If the new keys collected for counts or aggregate groups would
+  exceed the remaining fact limit, the index rebuilds to check the actual result. An update
+  that would exceed `max_work` also rebuilds, and the rebuild may raise.
 - An update costs the derivations it gains or loses, the checks of the facts that lost one, and
   the rederivation and insertion of facts, plus `O(log n)` tree nodes copied per fact written.
   It is cheap when a change touches few derivations, such as inserting or deleting a few arcs of

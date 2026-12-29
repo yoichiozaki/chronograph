@@ -162,7 +162,9 @@ a sparse object `{"index": value}` and a relation `"<="`, `"=="` or `">="`; `bou
 `[lower, upper]` pair for every variable or one pair per variable (`null` for no bound; default
 `[0, null]`). The `basis` of a result, `{variables, constraints}` with
 [one letter](linear-programming.md#scenarios) for each, is where a later request with that `basis`
-starts, for a program that has changed. A `multicommodity_flow` result is `{objective, status, value, routed, flows,
+starts, for a program that has changed. `max_pivots`, here and for `multicommodity_flow`, is the
+[budget of pivots](linear-programming.md#a-budget-of-pivots), beyond which the request ends with a
+`ConvergenceError`. A `multicommodity_flow` result is `{objective, status, value, routed, flows,
 lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per commodity and
 `lengths` the certificate's `[u, v, length]` entries.
 
@@ -194,8 +196,9 @@ digest, as the content is the same.
 For `query`, `execute`, `query_history` and `standing_query` indexes, `max_rows` (an unsigned
 64-bit integer, omitted for no limit) bounds the rows of each step, including intermediate
 results. Exceeding it raises `LimitExceededError`. A `LIMIT` that stops the search early
-counts only the matches needed. With `max_rows`, [standing queries and histories](standing-queries.md#row-limits)
-evaluate each version from scratch. For example:
+counts only the matches needed. [Standing queries and histories](standing-queries.md#row-limits) are
+maintained while no step has more complete rows than that, and evaluate the other versions from
+scratch. For example:
 
 ```js
 cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
@@ -234,10 +237,10 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `sparql_query_history` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `since` | the same for the solutions of a SPARQL `SELECT` or `ASK`, with node IDs in the rows ([details](sparql.md#what-a-query-has-returned-query_history)) |
 | `execute` | `parent`, `query`, `params` ({}), `max_rows`, `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
-| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}` ([above](#protocol)) |
+| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis`, `max_pivots` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}` ([above](#protocol)) |
 | `lp_create` | `objective`, `constraints` ([]), `bounds`, `maximize` (false) | `{program, variables, constraints}`: a program under the handle `program`, to change and solve again ([scenarios](linear-programming.md#scenarios)), and its size |
 | `lp_update` | `program`; by position `costs` (`{index: cost}`), `bounds` (`{index: [lower, upper]}`), `rhs` (`{index: value}`); `add_variables` (`[[cost, lower, upper], ...]`), `add_constraints` | the same, after all of the changes, or none if one is refused |
-| `lp_solve` | `program`, `basis`, `float_guidance` (true) | as `linear_program` |
+| `lp_solve` | `program`, `basis`, `float_guidance` (true), `max_pivots` | as `linear_program` |
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |
@@ -248,6 +251,7 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}) | `{data}`: the document |
 | `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
 | `sparql_query` | `snapshot`, `query` ([SPARQL](sparql.md) 1.1 with the triple terms of 1.2), `params` ({variable: node ID}), `base`, `now`, `seed` (0), `max_solutions`, `format` ("json", "csv", "tsv" or "xml"); `graph` ("triples" or "snapshot") and `message` ("") for `CONSTRUCT` and `DESCRIBE` | `SELECT` and `ASK`: the SPARQL 1.1 Query Results JSON Format (`{head, results}`, `{head, boolean}`), or `{text}` with the document in another [results format](sparql.md#results-formats) (`InvalidValueError` for CSV or TSV of an `ASK`, and for any of them of a graph); `CONSTRUCT` and `DESCRIBE`: `{triples: [[s, p, o]]}` (node IDs), or with `graph: "snapshot"` the root snapshot of a new lineage holding them |
+| `sparql_read_results` | `data` (a document as text), `format` ("json", "xml" or "tsv") | the `SELECT` or `ASK` result that [another program](sparql.md#reading-results) has written, as `sparql_query` gives one; `RdfSyntaxError` for malformed data |
 | `sparql_update` | `parent`, `update` (a [SPARQL 1.1 Update](sparql.md#updates) request), `params` ({variable: node ID}, for every operation), `base`, `now`, `seed` (0), `max_solutions`, `message` (""), `timestamp` | child snapshot of `parent` with the request applied: the summary plus `operations`, `deleted` and `inserted` (quads); nothing is registered when it fails |
 | `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `policy` for `strong_components`, `triangles`, `core_numbers` and `spanning_forest`, with `source` and `sink` for `max_flow` and with `root` for `dominators` ([below](#indexes-of-the-structure)); `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)); `shapes` (a snapshot) or `shapes_data`, `shapes_format` ("turtle") and `shapes_base`, `shapes_graph`, `policy`, `graph` for `shacl`, which takes `reasoner` (an index) instead of `snapshot` and `graph` to validate its entailments ([SHACL](shacl.md#webassembly)); `profile` ("owl-rl" or "rdfs"), `graph`, `policy`, `max_facts`, `max_work` for `reasoner` ([ontologies](ontology.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
 | `index_at` | `index`, `snapshot` (or `reasoner`, the moved index, for a `shacl` index that validates its entailments) | the index moved to a descendant version (`mode` = `incremental` or `rebuild`, with work counters) |
@@ -288,9 +292,17 @@ document accept `dropped` for statements that [JSON-LD or RDF/XML](rdf.md) leave
 For [JSON-LD 1.1](rdf.md#json-ld-11) (`jsonld`, `json-ld`, `application/ld+json`),
 the same operations accept `contexts` (absolute URL → document with `@context`, as text or an object)
 and `expand_context` (an initial context). The module makes no requests. `rdf_serialize`
-writes expanded JSON-LD and accepts `use_native_types` and `use_rdf_type` (both false by
-default). Readers and writer accept `rdf_direction` (`"i18n-datatype"` or `"compound-literal"`).
+writes expanded JSON-LD by default. For compact output, pass `context` as an object, array,
+JSON text or a URL in `contexts`. The result includes `@context`. Set `compact_arrays: false`
+to keep single values in arrays. The writer also accepts `use_native_types` and `use_rdf_type`
+(both false by default). Readers and writer accept `rdf_direction` (`"i18n-datatype"` or `"compound-literal"`).
 Pass the document itself as a string to keep its number tokens and syntax error positions.
+
+SPARQL's `SERVICE` and `LOAD` are errors here (with `SILENT`, one solution without bindings and nothing). In
+Rust and Python the caller hands over [functions that answer them](sparql.md#other-endpoints-service), but a call
+of this module cannot wait in the middle for an answer that JavaScript gets with `fetch`, which comes later. Make
+the request before the call: `sparql_read_results` reads what an endpoint sends, and `rdf_append` adds a document
+to a snapshot.
 
 Version IDs are strings (`"3:7"`), valid within the module instance.
 
@@ -438,17 +450,50 @@ the `graph` of `ontology_materialize` an explicit `null` differs from a missing 
 `barabasi_albert_graph`, `stochastic_block_model`, `havel_hakimi_graph` with `degree_sequence`,
 …) with the Python argument names; generated graphs are root snapshots of new lineages.
 
+## In a worker
+
+The Playground runs the module in a worker. [`worker.js`](../site/playground/worker.js) is the worker, and
+[`engine.js`](../site/playground/engine.js) the side of the page: an `Engine` with the calls of the wrapper
+that the page needs (`create`, `commit`, `merge`, `diff`, `history`, `run`, `release` and `call` for any
+other operation), which return promises and are answered in the order in which they were made. Between the
+two goes the text of the protocol: `Chronograph.exchange(text)` answers a request that is JSON text already
+with the text of the response, and throws only if the module itself breaks.
+
+```js
+import { Engine } from "./engine.js";
+
+const engine = await Engine.load(await WebAssembly.compileStreaming(fetch("./chronograph.wasm")));
+const g = await engine.call("generate", { generator: "complete_graph", args: { n: 20 } });
+const run = engine.run(g.snapshot, "simple_cycles");
+setTimeout(() => engine.stop(), 1000);
+await run; // a StoppedError, unless it had an answer before; `g` is still there
+```
+
+`engine.stop()` ends the worker and gives the next one the same history: it sends again the requests that
+have made the versions and the indexes in use, and of a graph that an algorithm has built its snapshot
+bytes. Handles and version IDs are the same as before, so the page goes on as if the call had never been
+made. Meanwhile `engine.restarting` is `{done, total}`, and `engine.onrestart` is called when it changes. The calls
+that were waiting are answered after that. This works because equal requests give equal versions: a request
+that fails, or succeeds without a new handle, uses up no version ID.
+
+`Engine` belongs to the Playground and is no part of the stable interface. It keeps every request that it needs
+for the history, so memory is used twice for large documents, and it takes as long to come back as the
+requests took in the first place, the runs of algorithms excepted.
+
 ## Limits
 
 - **One thread.** WebAssembly without shared memory has no threads, so the algorithms that use
   scoped threads natively run their 16 fixed chunks on the calling thread. Results are
   bit-identical to native builds, floats included: the algorithms bring their own exponentials,
   logarithms and trigonometric functions, which platforms round differently. Long computations block the calling
-  JavaScript thread: run the module in a Web Worker to keep a page responsive.
+  JavaScript thread: run the module in a Web Worker to keep a page responsive, as the Playground
+  [does](#in-a-worker).
 - **No cancellation.** Nothing stops a call before its end: the [tokens](semantics.md#cancellation) of
   the native library unwind the stack, which WebAssembly modules cannot do. To give up a call that
   takes too long, end its worker with `worker.terminate()` and start another one, which gets the
-  versions that the page still needs from copies outside of the module (`to_bytes`, `from_bytes`).
+  versions that the page still needs again: from the requests that made them, as the Playground
+  [does](#in-a-worker), or from copies outside of the module (`to_bytes`, `from_bytes`), which hold
+  one version each and not its history.
   Limits of single functions (`max_facts`, `max_solutions`, `limit`) end them with an error instead.
 - **Memory.** `wasm32` addresses at most 4 GiB; every live handle keeps its snapshot alive, and a
   snapshot the changes of its history (about 220 bytes for a commit of one weight), until

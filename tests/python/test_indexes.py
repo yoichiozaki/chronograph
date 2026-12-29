@@ -13,10 +13,13 @@ import itertools
 import random
 import unittest
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, assert_type
 
 import chronograph as cg
 from _oracle import OracleCase, needs_networkx, nx
+from chronograph import algorithms as alg
+from chronograph import generators as gen
 
 
 def tokyo() -> cg.Snapshot:
@@ -451,6 +454,145 @@ class Differences(OracleCase):
         swap = forest.diff(forest.at(g.commit("cheaper")))
         assert_type(swap, dict[tuple[str, str], tuple[int | None, int | None]])
         self.assertEqual(swap, {("a", "c"): (None, 1), ("b", "c"): (2, None)})
+
+
+class FunctionsAndIndexes(unittest.TestCase):
+    """The table "Functions and indexes of the same measure" of ``docs/library.md``."""
+
+    def test_the_table_lists_the_inputs_on_which_they_differ(self) -> None:
+        nothing, no_arcs = cg.Graph(directed=False).commit(), cg.Graph(directed=True).commit()
+        plain = cg.from_edges([("a", "b"), ("b", "c"), ("a", "c"), ("c", "d")], nodes="abcde", directed=False)
+        looped = cg.from_edges([*plain.edges(), ("a", "a", 1), ("e", "e", 1)], directed=False)
+        arcs = cg.from_edges([("a", "b"), ("b", "a"), ("b", "c"), ("c", "a"), ("c", "d")], nodes="abcde")
+        both_ways = alg.to_undirected(arcs)
+
+        def raises(error: type[Exception], *calls: Callable[[], object]) -> None:
+            for call in calls:
+                with self.assertRaises(error):
+                    call()
+
+        def core_loop() -> None:
+            raises(cg.InvalidValueError, lambda: alg.core_number(looped), lambda: alg.k_core(looped, 1))
+            self.assertEqual(cg.core_numbers(looped).core_numbers(), alg.core_number(plain))
+            self.assertEqual(cg.core_numbers(looped).k_core(1), alg.k_core(plain, 1))
+
+        def core_directed() -> None:
+            # a and b are neighbors twice, once in each direction.
+            self.assertEqual(alg.core_number(arcs), {"a": 2, "b": 2, "c": 2, "d": 1, "e": 0})
+            pair = cg.from_edges([("a", "b"), ("b", "a")])
+            self.assertEqual((alg.core_number(pair), alg.k_core(pair, 2)), ({"a": 2, "b": 2}, ["a", "b"]))
+            raises(cg.GraphKindError, lambda: cg.core_numbers(arcs))
+
+        def mean_of_nothing() -> None:
+            raises(cg.InvalidValueError, lambda: alg.average_clustering(nothing))
+            self.assertEqual(cg.triangles(nothing).average_clustering(), 0.0)
+
+        def clustering_directed() -> None:
+            # One of the 2 * (3 * 2 - 2 * 1) / 2 ways around c is closed for each arc between a and b.
+            self.assertNotEqual(alg.clustering(arcs), alg.clustering(both_ways))
+            self.assertNotEqual(alg.average_clustering(arcs), alg.average_clustering(both_ways))
+            raises(cg.GraphKindError, lambda: cg.triangles(arcs))
+
+        def connected_nothing() -> None:
+            raises(cg.InvalidValueError, lambda: alg.is_connected(nothing))
+            self.assertEqual(cg.connectivity(nothing).component_count, 0)
+
+        def weak_undirected() -> None:
+            raises(cg.GraphKindError, lambda: alg.weakly_connected_components(plain))
+            self.assertEqual(cg.connectivity(plain, weak=True).components(), alg.connected_components(plain))
+
+        def strong_undirected() -> None:
+            self.assertEqual(alg.strongly_connected_components(plain), alg.connected_components(plain))
+            raises(cg.GraphKindError, lambda: cg.strong_components(plain))
+
+        def strong_nothing() -> None:
+            raises(cg.InvalidValueError, lambda: alg.is_strongly_connected(no_arcs))
+            self.assertEqual(cg.strong_components(no_arcs).component_count, 0)
+
+        def acyclic_undirected() -> None:
+            self.assertIs(alg.is_directed_acyclic_graph(gen.path_graph(3)), False)
+            raises(cg.GraphKindError, lambda: cg.strong_components(gen.path_graph(3)))
+
+        def pagerank_parameters() -> None:
+            self.assertAlmostEqual(sum(cg.pagerank(arcs, damping=1).scores.values()), 1.0)
+            self.assertAlmostEqual(sum(cg.pagerank(arcs, tolerance=0).scores.values()), 1.0)
+            raises(
+                cg.InvalidValueError,
+                lambda: cg.pagerank_index(arcs, damping=1),
+                lambda: cg.pagerank_index(arcs, tolerance=0),
+            )
+
+        def pagerank_iterations() -> None:
+            short, exact = cg.pagerank(arcs, max_iterations=1), cg.pagerank(arcs, tolerance=1e-15).scores
+            self.assertFalse(short.converged)
+            index = cg.pagerank_index(arcs)
+            self.assertLessEqual(sum(abs(x - exact[v]) for v, x in index.scores().items()), index.error_bound)
+            self.assertGreater(sum(abs(x - exact[v]) for v, x in short.scores.items()), index.error_bound)
+
+        checks = {
+            ("`core_number`, `k_core`", "a graph with a self-loop"): core_loop,
+            ("`core_number`, `k_core`", "a directed graph"): core_directed,
+            ("`average_clustering`", "a graph without nodes"): mean_of_nothing,
+            ("`clustering`, `average_clustering`", "a directed graph"): clustering_directed,
+            ("`is_connected`", "a graph without nodes"): connected_nothing,
+            ("`weakly_connected_components`", "an undirected graph"): weak_undirected,
+            ("`strongly_connected_components`", "an undirected graph"): strong_undirected,
+            ("`is_strongly_connected`", "a directed graph without nodes"): strong_nothing,
+            ("`is_directed_acyclic_graph`", "an undirected graph"): acyclic_undirected,
+            ("`pagerank`", "`damping=1` or `tolerance=0`"): pagerank_parameters,
+            ("`pagerank`", "too few iterations for the tolerance"): pagerank_iterations,
+        }
+        page = (Path(__file__).resolve().parents[2] / "docs" / "library.md").read_text(encoding="utf-8")
+        section = page.partition("## Functions and indexes of the same measure\n")[2].partition("\n## ")[0]
+        rows = [
+            [cell.strip() for cell in line.strip("|").split("|")] for line in section.splitlines() if line[:1] == "|"
+        ]
+        self.assertEqual({(row[0], row[2]) for row in rows[2:]}, set(checks))
+        for row, check in checks.items():
+            with self.subTest(row=row):
+                check()
+
+    def test_elsewhere_they_agree(self) -> None:
+        for seed in range(12):
+            rng = random.Random(seed)
+            for directed, multigraph in itertools.product((False, True), repeat=2):
+                g = cg.Graph(directed=directed, multigraph=multigraph)
+                nodes = [str(i) for i in range(9)]
+                g.add_nodes(nodes)
+                add = g.add_parallel_edge if multigraph else g.add_edge
+                for u, v in itertools.combinations_with_replacement(nodes, 2):
+                    for _ in range(rng.choice([0, 0, 1, 1, 2]) if multigraph else rng.randint(0, 1)):
+                        # Weights of 0 and loops too, but no loop where the cores are compared.
+                        if u != v or seed % 2:
+                            x, y = rng.sample([u, v], 2)
+                            add(x, y, weight=rng.randint(0, 5))
+                s = g.commit("random")
+                with self.subTest(seed=seed, directed=directed, multigraph=multigraph):
+                    near = cg.sssp(s, "0")
+                    self.assertEqual(near.distances(), alg.single_source_dijkstra_path_length(s, "0"))
+                    for v in nodes:
+                        self.assertEqual(near.distance_to(v), alg.dijkstra_path_length(s, "0", v))
+                    self.assertEqual(cg.dominators(s, "0").tree(), alg.dominator_tree(s, "0"))
+                    flow, (value, (side, _)) = cg.max_flow(s, "0", "8"), alg.minimum_cut(s, "0", "8")
+                    self.assertEqual((flow.value, flow.source_side()), (value, side))
+                    if directed:
+                        strong = cg.strong_components(s)
+                        self.assertEqual(strong.components(), alg.strongly_connected_components(s))
+                        self.assertEqual(strong.is_acyclic(), alg.is_directed_acyclic_graph(s))
+                        weak = cg.connectivity(s, weak=True).components()
+                        self.assertEqual(weak, alg.weakly_connected_components(s))
+                        continue
+                    self.assertEqual(cg.connectivity(s).components(), alg.connected_components(s))
+                    self.assertEqual(cg.spanning_forest(s).edges(), alg.minimum_spanning_forest(s))
+                    index = cg.triangles(s)
+                    self.assertEqual(index.node_triangles(), alg.triangles(s))
+                    self.assertEqual({v: index.clustering(v) for v in nodes}, alg.clustering(s))
+                    self.assertAlmostEqual(index.average_clustering(), alg.average_clustering(s), places=12)
+                    self.assertEqual(index.transitivity(), alg.transitivity(s))
+                    if seed % 2 == 0:
+                        cores = cg.core_numbers(s)
+                        self.assertEqual(cores.core_numbers(), alg.core_number(s))
+                        self.assertEqual(cores.k_core(cores.degeneracy), alg.k_core(s))
 
 
 if __name__ == "__main__":

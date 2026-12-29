@@ -14,17 +14,17 @@ pub(super) struct Context {
     pub base: Option<Rc<str>>,
     pub language: Option<Rc<str>>,
     pub direction: Option<BaseDirection>,
-    vocab: Option<Rc<str>>,
-    terms: Rc<BTreeMap<Rc<str>, Rc<Definition>>>,
+    pub vocab: Option<Rc<str>>,
+    pub terms: Rc<BTreeMap<Rc<str>, Rc<Definition>>>,
     // A null context on each of many siblings must not rescan the table.
     protected_terms: usize,
 }
 
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct Definition {
-    iri: Option<Rc<str>>,
+    pub iri: Option<Rc<str>>,
     protected: bool,
-    prefix: bool,
+    pub prefix: bool,
     pub reverse: bool,
     pub ty: Option<Rc<str>>,
     pub language: Option<Option<Rc<str>>>,
@@ -32,7 +32,7 @@ pub(super) struct Definition {
     pub container: BTreeSet<Rc<str>>,
     pub index: Option<Rc<str>>,
     pub scope: Option<Scope>,
-    nest: Option<Rc<str>>,
+    pub nest: Option<Rc<str>>,
 }
 
 #[derive(Clone)]
@@ -98,7 +98,7 @@ pub(super) fn keyword(s: &str) -> bool {
     )
 }
 
-fn reserved(s: &str) -> bool {
+pub(super) fn reserved(s: &str) -> bool {
     s.starts_with('@') && s.len() > 1 && s[1..].bytes().all(|b| b.is_ascii_alphabetic())
 }
 
@@ -188,10 +188,10 @@ impl Processor<'_> {
         let Some(extra) = self.options.expand_context.as_deref() else {
             return Ok(ctx);
         };
-        self.in_expand_context(0, |p| p.supplied_context(ctx, extra))
+        self.in_expand_context(0, |p| p.local(ctx, &Self::supplied_context(extra)?, 0))
     }
 
-    fn supplied_context(&mut self, ctx: Context, extra: &str) -> Result<Context> {
+    pub(super) fn supplied_context(extra: &str) -> Result<Json> {
         let text = extra.trim_start_matches([' ', '\t', '\r', '\n', '\u{feff}']);
         let extra = if text.starts_with(['{', '[', '"']) || text.trim_end() == "null" {
             json::parse(extra)?
@@ -207,7 +207,7 @@ impl Processor<'_> {
             .object()
             .and_then(|m| m.get("@context"))
             .unwrap_or(&extra);
-        self.local(ctx, local, 0)
+        Ok(local.clone())
     }
 
     pub(super) fn local(&mut self, ctx: Context, local: &Json, depth: usize) -> Result<Context> {
@@ -619,6 +619,7 @@ impl Definitions<'_, '_> {
                     .ok_or_else(|| p.error(v, "invalid reverse property"))?;
                 d.container.insert(c.into());
             }
+            self.index(&mut d, map, depth)?;
             return Ok(Some(d));
         }
         if let Some(id) = id.filter(|id| id.string() != Some(term)) {
@@ -696,21 +697,7 @@ impl Definitions<'_, '_> {
                 d.ty.get_or_insert_with(|| "@id".into());
             }
         }
-        if let Some(v) = map.get("@index") {
-            let invalid = || p.error(v, "invalid term definition");
-            let index = v
-                .string()
-                .filter(|_| d.container.contains("@index"))
-                .ok_or_else(invalid)?;
-            if !self
-                .expand(index, depth)?
-                .as_deref()
-                .is_some_and(iri::is_absolute)
-            {
-                return Err(invalid());
-            }
-            d.index = Some(index.into());
-        }
+        self.index(&mut d, map, depth)?;
         if let Some(context) = map.get("@context") {
             d.scope = Some(Scope {
                 context: context.clone(),
@@ -761,5 +748,24 @@ impl Definitions<'_, '_> {
             return Err(p.error(value, "invalid term definition"));
         }
         Ok(Some(d))
+    }
+
+    fn index(&mut self, d: &mut Definition, map: &Object, depth: usize) -> Result<()> {
+        if let Some(v) = map.get("@index") {
+            let invalid = || self.processor.error(v, "invalid term definition");
+            let index = v
+                .string()
+                .filter(|_| d.container.contains("@index"))
+                .ok_or_else(invalid)?;
+            if !self
+                .expand(index, depth)?
+                .as_deref()
+                .is_some_and(iri::is_absolute)
+            {
+                return Err(self.processor.error(v, "invalid term definition"));
+            }
+            d.index = Some(index.into());
+        }
+        Ok(())
     }
 }

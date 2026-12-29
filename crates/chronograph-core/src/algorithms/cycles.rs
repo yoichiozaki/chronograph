@@ -889,6 +889,17 @@ pub fn all_simple_paths(
     targets: &[&str],
     cutoff: Option<usize>,
 ) -> Result<Vec<Path>> {
+    all_simple_paths_with_limit(snapshot, source, targets, cutoff, None)
+}
+
+/// Like [`all_simple_paths`], stopping after the first `limit` paths (`None` for all).
+pub fn all_simple_paths_with_limit(
+    snapshot: &Snapshot,
+    source: &str,
+    targets: &[&str],
+    cutoff: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Vec<Path>> {
     let g = snapshot.frozen();
     let n = g.n();
     let s = g.index(source)?;
@@ -901,7 +912,8 @@ pub fn all_simple_paths(
         }
     }
     let cutoff = cutoff.unwrap_or(n.saturating_sub(1));
-    if target_list.is_empty() {
+    let limit = limit.unwrap_or(usize::MAX);
+    if target_list.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
     let mut out = Lists::new("simple paths");
@@ -909,7 +921,7 @@ pub fn all_simple_paths(
         out.push(vec![g.id(s)])?;
     }
     let mut visited_targets = usize::from(is_target[s]);
-    if cutoff == 0 || visited_targets == target_list.len() {
+    if out.lists.len() == limit || cutoff == 0 || visited_targets == target_list.len() {
         return Ok(out.lists.into_inner());
     }
     let mut on_path = vec![false; n];
@@ -951,6 +963,9 @@ pub fn all_simple_paths(
             let mut p = to_ids(&g, path.iter().copied());
             p.push(g.id(u));
             out.push(p)?;
+            if out.lists.len() == limit {
+                break;
+            }
         }
         if deeper {
             on_path[u] = true;

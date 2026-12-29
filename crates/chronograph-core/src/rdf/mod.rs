@@ -72,8 +72,8 @@
 //! §5.2; language tags must be well-formed (BCP 47) and are stored in lower case. Errors carry the
 //! line, column and byte offset ([`Error::RdfSyntax`]). Nesting of triple terms deeper than
 //! [`MAX_NESTING`] levels is rejected. Empty named graphs are not represented (a dataset is a set
-//! of quads). JSON-LD 1.1 reads a whole document and writes expanded form; see [`jsonld`] for
-//! offline contexts, options and the limits of this syntax. Generalized RDF (literals as subjects)
+//! of quads). JSON-LD 1.1 reads a whole document and writes expanded form by default; see [`jsonld`]
+//! for compaction, offline contexts and the limits of this syntax. Generalized RDF (literals as subjects)
 //! is not supported.
 
 pub(crate) mod annotations;
@@ -93,7 +93,7 @@ mod term;
 mod turtle;
 mod view;
 mod writer;
-mod xml;
+pub(crate) mod xml;
 pub mod xsd;
 
 use std::sync::{Arc, Mutex};
@@ -454,7 +454,8 @@ pub fn replace_dataset(
     if graph.node_count() == 0 {
         return graph.fill(content);
     }
-    mapping::replace_content(graph, &content)
+    // (What it has read is released before the changes count: until then they can be stopped.)
+    graph.transaction(move |g| mapping::replace_content(g, &content))
 }
 
 /// Replaces the working state of `graph` (a directed multigraph) with the content of a
@@ -521,7 +522,7 @@ pub fn append_dataset(graph: &mut Graph, document: Dataset, work_limit: Option<u
     if graph.node_count() == 0 {
         return replace_dataset(graph, document, work_limit);
     }
-    crate::sparql::append(graph, &document, work_limit)
+    graph.transaction(move |g| crate::sparql::append(g, &document, work_limit))
 }
 
 /// The dataset a snapshot holds (annotations unfolded into blank reifiers). See the

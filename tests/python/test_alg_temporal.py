@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import random
 import unittest
 from typing import Any
@@ -101,6 +102,84 @@ class TemporalPaths(unittest.TestCase):
                             length = min(c[3] for c in contacts if (c[0], c[1], c[2]) == (u, v, t))
                             self.assertEqual(t + length, when)
 
+    def test_legs_name_the_contact_of_each_step(self) -> None:
+        nodes = ["a", "b", "c", "d"]
+        chose_later = 0
+        for seed in range(120):
+            rng = random.Random(seed)
+            directed, multigraph, floats = seed % 2 == 0, seed % 4 < 2, seed % 3 == 0
+            step = 0.5 if floats else 1
+            g = cg.Graph(directed=directed, multigraph=multigraph)
+            g.add_nodes(nodes)
+            rows: dict[tuple[str, str, str | None], list[tuple[float, float]]] = {}
+            for _ in range(7):
+                u, v = rng.choice(nodes), rng.choice(nodes)
+                if not directed:
+                    u, v = min(u, v), max(u, v)
+                if not multigraph and (u, v, None) in rows:
+                    continue
+                # Few times and long durations, so that contacts often leave at one time.
+                times = [rng.randrange(4) * step for _ in range(rng.randrange(1, 4))]
+                lens = [rng.randrange(4) * step for _ in times]
+                shape = rng.randrange(4)
+                attrs: dict[str, cg.AttrInput] = {"time": times, "duration": lens}
+                if shape == 0:
+                    lens = [0 * step] * len(times)
+                    del attrs["duration"]
+                elif shape == 1:
+                    lens = [lens[0]] * len(times)
+                    attrs["duration"] = lens[0]
+                elif shape == 2:
+                    times, lens = times[:1], lens[:1]
+                    attrs = {"time": times[0], "duration": lens[0]}
+                key = g.add_parallel_edge(u, v, 1, attrs) if multigraph else None
+                if not multigraph:
+                    g.add_edge(u, v, 1, attrs)
+                rows[(u, v, key)] = list(zip(times, lens, strict=True))
+            s = g.commit("contacts")
+            contacts: list[Contact] = []
+            for (u, v, _), pairs in rows.items():
+                for t, length in pairs:
+                    contacts.append((u, v, t, length))
+                    if not directed and u != v:
+                        contacts.append((v, u, t, length))
+            for x, y in itertools.product(nodes, nodes):
+                with self.subTest(seed=seed, x=x, y=y):
+                    ends = [
+                        contacts[j[-1]][2] + contacts[j[-1]][3]
+                        for j in journeys(contacts, x, step, 5 * step)
+                        if j and contacts[j[-1]][1] == y
+                    ]
+                    legs = alg.earliest_arrival_legs(s, x, y, step, end=5 * step)
+                    short = alg.earliest_arrival_path(s, x, y, step, end=5 * step)
+                    if x == y:
+                        self.assertEqual((legs, short), ([], []))
+                        continue
+                    if legs is None or short is None:
+                        self.assertEqual((legs, short, ends), (None, None, []))
+                        continue
+                    self.assertEqual([(u, v, t) for u, v, _, _, t, _ in legs], short)
+                    self.assertEqual(legs[-1][5], min(ends))
+                    at, ready = x, float(step)
+                    for u, v, key, position, departure, arrival in legs:
+                        self.assertEqual(u, at)
+                        self.assertGreaterEqual(departure, ready)
+                        ends_of = (u, v) if directed else (min(u, v), max(u, v))
+                        t, length = rows[(*ends_of, key)][position]
+                        self.assertEqual((departure, arrival), (t, t + length))
+                        same = [
+                            (k or "", i)
+                            for (a, b, k), pairs in rows.items()
+                            if (a, b) == ends_of
+                            for i, pair in enumerate(pairs)
+                            if pair == (t, length)
+                        ]
+                        self.assertEqual((key or "", position), min(same))
+                        chose_later += position > 0
+                        at, ready = v, arrival
+                    self.assertEqual(at, y)
+        self.assertGreater(chose_later, 50)
+
     def test_window_and_errors(self) -> None:
         g = cg.Graph(directed=False)
         g.add_nodes(["a", "b", "c"])
@@ -117,6 +196,11 @@ class TemporalPaths(unittest.TestCase):
         self.assertEqual(alg.earliest_arrival_times(s, "a", 0.5), {"a": 0.5, "b": 1.0, "c": 4.0})
         self.assertIsNone(alg.earliest_arrival_path(s, "c", "a", 5))
         self.assertEqual(alg.earliest_arrival_path(s, "a", "a", 0), [])
+        self.assertIsNone(alg.earliest_arrival_legs(s, "c", "a", 5))
+        with self.assertRaises(cg.NodeNotFoundError):
+            alg.earliest_arrival_legs(s, "a", "zz", 0)
+        with self.assertRaises(TypeError):
+            alg.earliest_arrival_legs(s, "a", "b", "now")  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
             alg.earliest_arrival_times(s, "a", "now")  # type: ignore[arg-type]
         with self.assertRaises(TypeError):

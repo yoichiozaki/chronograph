@@ -144,7 +144,7 @@ class Shapes:
     allow),
     :class:`~chronograph.RdfSyntaxError` for a malformed document."""
 
-    __slots__ = ("_native",)
+    __slots__ = ("__weakref__", "_native")
 
     _native: _ShaclShapes
 
@@ -199,7 +199,7 @@ class Validator:
     """The SHACL validation of one version, kept current with :meth:`at` (see :func:`validator`).
     Immutable and thread-safe."""
 
-    __slots__ = ("_native",)
+    __slots__ = ("__weakref__", "_native")
 
     _native: _ShaclValidator
 
@@ -246,7 +246,8 @@ class Validator:
         ``"conservative"`` rebuilds when a commit on the way removes a triple the shapes read;
         ``"dynamic"`` maintains insertions and removals. Either way only the focus nodes whose
         targets or reads a changed triple touches are validated again; changes of
-        ``rdfs:subClassOf`` that alter the subclasses of a class the shapes use rebuild, and so does
+        ``rdfs:subClassOf`` that alter the subclasses of a class the shapes use, or that lead from a
+        class to an edge that is no triple, rebuild, and so does
         a search for those focus nodes that takes more than half the work of a full validation, or
         data on which a query can fail (``stats["reason"]`` says why). It raises what a new validation
         of ``target`` raises, and :class:`~chronograph.LineageError` for an ancestor, a sibling or
@@ -361,7 +362,8 @@ def validator(
     :class:`~chronograph.GraphKindError` unless ``data`` is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown policy, a ``graph`` that is neither an
     IRI nor a blank node, no graph at all, a ``graph`` with a reasoner, an ill-formed shapes
-    graph, a SPARQL query that reports a failure, or a parallel edge that the shapes read and that is
+    graph, shapes that require entailments (``sh:entailment``) which ``data`` does not have, a
+    SPARQL query that reports a failure, or a parallel edge that the shapes read and that is
     no triple."""
     if not isinstance(shapes, Shapes):
         shapes = Shapes(shapes)

@@ -47,6 +47,7 @@ from chronograph._native import (
     _ontology_repair,
     _ontology_rules,
     _Reasoner,
+    _sequence_allowed,
     _watched,
 )
 from chronograph._types import DatalogStats, FloatInput
@@ -183,7 +184,7 @@ class Reasoner:
     maintained incrementally from the commits' changes when the policy allows it (``mode``,
     ``stats``) and always equal to a fresh reasoner on that version."""
 
-    __slots__ = ("_native",)
+    __slots__ = ("__weakref__", "_native")
 
     def __init__(self, native: _Reasoner) -> None:
         if not isinstance(native, _Reasoner):
@@ -264,6 +265,10 @@ class Reasoner:
     def superclasses(self, cls: str) -> list[str]:
         """The named superclasses of a named class, itself included, sorted."""
         return self._native.superclasses(cls)
+
+    def subclasses(self, cls: str) -> list[str]:
+        """The named subclasses of a named class, itself included, sorted."""
+        return self._native.subclasses(cls)
 
     def subsumptions(self) -> list[tuple[str, str]]:
         """Every pair ``(a, b)`` of distinct named classes with ``a ⊑ b``, sorted."""
@@ -452,8 +457,8 @@ def _correspondence(raw: _RawCorrespondence) -> Correspondence:
 def _raw(alignment: Iterable[Correspondence | Sequence[object]]) -> list[_RawCorrespondence]:
     out: list[_RawCorrespondence] = []
     for item in _watched(alignment):
-        if isinstance(item, str):
-            raise TypeError("an alignment is an iterable of correspondences, not of str")
+        if not _sequence_allowed(item):
+            raise TypeError(f"a correspondence must be a sequence, not {type(item).__name__}")
         c = item if isinstance(item, Correspondence) else Correspondence(*item)  # type: ignore[arg-type]
         if not isinstance(c.source, str) or not isinstance(c.target, str):
             raise TypeError("a correspondence relates two IRIs (str)")
@@ -539,8 +544,7 @@ class Conflict:
     """The class that becomes unsatisfiable."""
     correspondences: tuple[Correspondence, ...]
     """A minimal set of correspondences (as the reasoner decides) that, with the two
-    ontologies, makes ``cls`` unsatisfiable (the greedy repair reports the correspondences of
-    one derivation instead)."""
+    ontologies, makes ``cls`` unsatisfiable."""
     explanation: tuple[ExplanationStep, ...]
     """The derivation of ``cls``'s unsatisfiability."""
 

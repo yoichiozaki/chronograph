@@ -22,11 +22,13 @@ pub(crate) const AGGREGATES: [&str; 10] = [
 ];
 
 /// Scalar functions (names in lowercase).
-pub(crate) const FUNCTIONS: [&str; 57] = [
+pub(crate) const FUNCTIONS: [&str; 59] = [
     "coalesce",
     "range",
     "id",
     "weight",
+    "nodes",
+    "relationships",
     "startnode",
     "endnode",
     "type",
@@ -93,7 +95,12 @@ pub(crate) fn is_aggregate(name: &str) -> bool {
 /// The direct subexpressions of `e` (not those of subqueries).
 pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
     match e {
-        Expr::Lit(_) | Expr::Null | Expr::Param(_) | Expr::Var(_) | Expr::Exists(..) => Vec::new(),
+        Expr::Lit(_)
+        | Expr::Null
+        | Expr::Param(_)
+        | Expr::Var(_)
+        | Expr::Exists(..)
+        | Expr::Collect(..) => Vec::new(),
         Expr::Prop(x, _)
         | Expr::Neg(x)
         | Expr::Pos(x)
@@ -175,11 +182,12 @@ pub(crate) fn no_aggregates(e: &Expr) -> Result<()> {
 }
 
 /// The first thing in `e` that depends on how the nodes of the graph are connected, or on which
-/// there are: a degree function, or `EXISTS` for a subquery or pattern. All else that an expression
-/// can read is in the row or belongs to an element in it.
+/// there are: a degree function, `EXISTS` for a subquery or pattern, or a pattern comprehension. All
+/// else that an expression can read is in the row or belongs to an element in it.
 pub(crate) fn connections_in(e: &Expr) -> Option<&str> {
     match e {
         Expr::Exists(..) => Some("EXISTS"),
+        Expr::Collect(..) => Some("a pattern comprehension"),
         Expr::Call { name, .. } if DEGREES.contains(&name.as_str()) => Some(name),
         other => children(other).into_iter().find_map(connections_in),
     }
@@ -191,7 +199,7 @@ pub(crate) fn is_fixed(e: &Expr) -> bool {
     fn walk<'e>(e: &'e Expr, bound: &mut Vec<&'e str>) -> bool {
         match e {
             Expr::Var(v) => bound.contains(&v.as_str()),
-            Expr::Exists(..) => false,
+            Expr::Exists(..) | Expr::Collect(..) => false,
             Expr::Call { name, .. } if is_aggregate(name) => false,
             _ => parts(e).into_iter().all(|(var, x)| {
                 bound.extend(var);
@@ -219,7 +227,9 @@ pub(crate) fn free_vars<'e>(
     ) {
         let names = match e {
             Expr::Var(v) => std::slice::from_ref(v),
-            Expr::Exists(k, _) => imports.get(k.0).map_or(&[][..], Vec::as_slice),
+            Expr::Exists(k, _) | Expr::Collect(k, _) => {
+                imports.get(k.0).map_or(&[][..], Vec::as_slice)
+            }
             _ => &[],
         };
         for v in names.iter().filter(|v| !bound.contains(&v.as_str())) {
@@ -267,7 +277,7 @@ impl<'q> Mentioned<'q> {
     fn expr(&mut self, e: &'q Expr) {
         match e {
             Expr::Var(v) => self.name(v),
-            Expr::Exists(_, query) if self.subqueries => {
+            Expr::Exists(_, query) | Expr::Collect(_, query) if self.subqueries => {
                 query.clauses.iter().for_each(|c| self.clause(c));
             }
             _ => {
@@ -282,6 +292,7 @@ impl<'q> Mentioned<'q> {
     }
 
     fn pattern(&mut self, p: &'q Pattern) {
+        p.path.iter().for_each(|v| self.name(v));
         let node = |found: &mut Self, n: &'q NodePat| {
             n.var.iter().for_each(|v| found.name(v));
             n.props.iter().for_each(|(_, e)| found.expr(e));
@@ -439,6 +450,14 @@ pub(crate) fn check_functions(e: &Expr) -> Result<()> {
     {
         return Err(err("aggregates are not allowed in a list predicate"));
     }
+    if let Expr::Collect(_, query) = e
+        && query.clauses.iter().any(|c| match &c.kind {
+            ClauseKind::Return(p) => p.items.iter().any(|(x, _)| has_aggregate(x)),
+            _ => false,
+        })
+    {
+        return Err(err("aggregates are not allowed in a pattern comprehension"));
+    }
     let operator = logical(e);
     for x in children(e) {
         check_functions(x)?;
@@ -498,7 +517,7 @@ pub(crate) fn ungrouped<'e>(
         };
         match e {
             Expr::Var(v) => free(v, bound),
-            Expr::Exists(k, _) => imports
+            Expr::Exists(k, _) | Expr::Collect(k, _) => imports
                 .get(k.0)
                 .into_iter()
                 .flatten()
@@ -638,6 +657,7 @@ fn rewrite(e: &Expr, items: &[(Expr, String)], imports: &[Vec<String>], bound: &
         | Expr::Null
         | Expr::Param(_)
         | Expr::Var(_)
-        | Expr::Exists(..) => e.clone(),
+        | Expr::Exists(..)
+        | Expr::Collect(..) => e.clone(),
     }
 }

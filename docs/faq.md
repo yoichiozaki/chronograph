@@ -16,7 +16,7 @@ separate notions of time: optional commit timestamps order the versions themselv
 (`commit(message, timestamp=t)`, `snapshot.timestamp`, `timeline()`, `as_of(t)`; see
 [timestamps and time travel](semantics.md#timestamps-and-time-travel)), while time-respecting
 paths read contact times from the `time` (and `duration`) edge attributes of one version:
-`earliest_arrival_times`, `earliest_arrival_path`, `latest_departure_times`,
+`earliest_arrival_times`, `earliest_arrival_path`, `earliest_arrival_legs`, `latest_departure_times`,
 `fastest_temporal_durations`, `shortest_temporal_distances` and `time_window` in
 `chronograph.algorithms` ([temporal paths](library.md#temporal-paths-and-time-windows)).
 
@@ -264,8 +264,8 @@ work runs with the interpreter detached; free-threaded CPython (3.14t, 3.15t) is
 
 **How do I stop a call that takes too long?** Ctrl+C stops it in the main thread. Give calls a time
 limit with `with cg.cancellation(timeout=10.0):`, or a token that another thread can cancel. Either
-way there is no partial result, and nothing has changed
-([stopping long calls](python-api.md#stopping-long-calls)).
+way there is no partial result, and nothing has changed, unless Ctrl+C came when the call had just done
+its work ([stopping long calls](python-api.md#stopping-long-calls)).
 
 **Large imports are slow or use a lot of memory.** Use `add_nodes` / `add_edges` (or
 `from_edges`) with an iterable instead of one call per edge (one native call per batch). Each batch

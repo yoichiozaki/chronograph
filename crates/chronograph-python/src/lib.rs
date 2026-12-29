@@ -139,6 +139,17 @@ fn to_py_err(e: core::Error) -> PyErr {
             let details: Vec<ConflictTuple> = conflicts.into_iter().map(conflict_tuple).collect();
             exc::ReplayConflictError::new_err((msg, details, version))
         }
+        E::Io {
+            raw_os_error: Some(code),
+            ..
+        } => {
+            // On Windows OSError translates the fourth argument (winerror) to errno.
+            #[cfg(windows)]
+            let args = (0, msg, None::<String>, code);
+            #[cfg(not(windows))]
+            let args = (code, msg);
+            exc::RepositoryError::new_err(args)
+        }
         E::Io { .. } => exc::RepositoryError::new_err((msg,)),
         E::Locked(_) => exc::RepositoryLockedError::new_err((msg,)),
         E::CommitNotFound(id) => exc::CommitNotFoundError::new_err((msg, id)),
@@ -1720,9 +1731,8 @@ impl PySnapshot {
         id: &Bound<'_, PyAny>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let events = self
-            .inner
-            .node_attr_history(&check_id(id, "id")?, &check_key(key)?);
+        let (id, key) = (check_id(id, "id")?, check_key(key)?);
+        let events = py.compute(|| self.inner.node_attr_history(&id, &key))?;
         history_to_list(py, &events)
     }
 
@@ -1927,26 +1937,30 @@ fn snapshot_from_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<PySn
 }
 
 /// A copy of the bytes of any bytes-like object (any object with the buffer protocol, whatever
-/// its element format and shape, read in C order). TypeError for other objects.
+/// its element format and shape, read in C order). TypeError for other objects; what a bytes-like
+/// object raises comes out as it is.
 fn buffer_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     if let Ok(b) = data.cast::<PyBytes>() {
         return Ok(b.as_bytes().to_vec());
     }
-    if let Ok(buffer) = PyBuffer::<u8>::get(data) {
+    let view = PyMemoryView::from(data).or_else(|e| {
+        // Before Python 3.12 the types with a buffer do not show it, but none of them is written in
+        // Python either.
+        let refused = e.is_instance_of::<PyTypeError>(py);
+        if refused && !data.get_type().hasattr("__buffer__")? {
+            return Err(PyTypeError::new_err(format!(
+                "data must be a bytes-like object, not {}",
+                type_name(data)
+            )));
+        }
+        Err(e)
+    })?;
+    if let Ok(buffer) = PyBuffer::<u8>::get(&view) {
         return buffer.to_vec(py);
     }
     // Signed bytes, wider elements or other formats: the raw bytes of the elements.
-    match PyMemoryView::from(data) {
-        Ok(view) => Ok(view
-            .call_method0("tobytes")?
-            .cast_into::<PyBytes>()?
-            .as_bytes()
-            .to_vec()),
-        Err(_) => Err(PyTypeError::new_err(format!(
-            "data must be a bytes-like object, not {}",
-            type_name(data)
-        ))),
-    }
+    let bytes = view.call_method0("tobytes")?.cast_into::<PyBytes>()?;
+    Ok(bytes.as_bytes().to_vec())
 }
 
 /// Pickle support for Snapshot (``Snapshot.from_bytes``).
@@ -2025,10 +2039,10 @@ incremental::index_methods! {
         py: Python<'py>,
         node: &Bound<'_, PyAny>,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
-        match self.inner.path_to(&check_id(node, "node")?).py()? {
-            Some(p) => Ok(Some(names_to_list(py, &p)?)),
-            None => Ok(None),
-        }
+        let node = check_id(node, "node")?;
+        let most = self.inner.snapshot().node_count();
+        let path = py.look_up(most, || self.inner.path_to(&node))?.py()?;
+        path.map(|p| names_to_list(py, &p)).transpose()
     }
 
     /// Every finite distance as {node: distance}, in node ID order.
@@ -2174,7 +2188,7 @@ incremental::index_methods! {
 /// attributes. Usable as a change set for Graph.apply_diff(). Lists produced by diff() are sorted
 /// by node IDs (attribute changes then by key), with undirected edges reported as u <= v; a Diff
 /// constructed directly keeps the given order.
-#[pyclass(name = "Diff", module = "chronograph", frozen)]
+#[pyclass(name = "Diff", module = "chronograph", frozen, weakref)]
 struct PyDiff {
     /// Shared, so that native work on a change set (replay, composition, inversion) can take a
     /// handle in O(1) and run with the interpreter detached.
@@ -3181,13 +3195,13 @@ incremental::index_methods! {
     }
 
     /// Mean local clustering coefficient over all nodes (0.0 for an empty graph).
-    fn average_clustering(&self) -> f64 {
-        self.inner.average_clustering()
+    fn average_clustering(&self, py: Python<'_>) -> PyResult<f64> {
+        py.compute(|| self.inner.average_clustering())
     }
 
     /// Three times the number of triangles divided by the number of connected triples.
-    fn transitivity(&self) -> f64 {
-        self.inner.transitivity()
+    fn transitivity(&self, py: Python<'_>) -> PyResult<f64> {
+        py.compute(|| self.inner.transitivity())
     }
 
     /// {node: triangle count} for every node.
@@ -3286,12 +3300,18 @@ incremental::index_methods! {
         py: Python<'py>,
         #[pyo3(from_py_with = arg::k)] k: u32,
     ) -> PyResult<Bound<'py, PyList>> {
-        names_to_list(py, &self.inner.k_core(k))
+        names_to_list(py, &py.compute(|| self.inner.k_core(k))?)
     }
 
     /// Number of nodes in the k-core (``k`` as for ``k_core``).
-    fn k_core_size(&self, #[pyo3(from_py_with = arg::k)] k: u32) -> PyResult<usize> {
-        Ok(self.inner.k_core_size(k))
+    fn k_core_size(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = arg::k)] k: u32,
+    ) -> PyResult<usize> {
+        py.look_up(self.inner.degeneracy() as usize, || {
+            self.inner.k_core_size(k)
+        })
     }
 
     /// {node: core number} for every node.
@@ -3393,7 +3413,7 @@ incremental::index_methods! {
     /// Source side of the minimal minimum cut (nodes reachable from the source in the residual
     /// graph), sorted. The same for every maximum flow.
     fn source_side<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        names_to_list(py, &self.inner.source_side())
+        names_to_list(py, &py.compute(|| self.inner.source_side())?)
     }
 
     /// Whether ``node`` is on the source side of the minimal minimum cut. NodeNotFoundError if
@@ -3405,7 +3425,7 @@ incremental::index_methods! {
     /// Edges of the minimal minimum cut as (source-side node, sink-side node, capacity),
     /// sorted; the capacities add up to ``value``.
     fn cut_edges<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        edges_to_list(py, &self.inner.cut_edges())
+        edges_to_list(py, &py.compute(|| self.inner.cut_edges())?)
     }
 
     /// The nodes that change sides of the minimal minimum cut versus another index with the same
@@ -3490,6 +3510,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(repo::_open_remote_repository, m)?)?;
     m.add_function(wrap_pyfunction!(_draft, m)?)?;
     m.add_function(wrap_pyfunction!(cancel::_watched, m)?)?;
+    m.add_function(wrap_pyfunction!(cancel::_sequence_allowed, m)?)?;
     m.add_function(wrap_pyfunction!(_query, m)?)?;
     m.add_class::<incremental::PyPageRankIndex>()?;
     m.add_class::<incremental::PyLocalIndex>()?;

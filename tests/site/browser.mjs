@@ -316,8 +316,11 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
     });
     cdp.on("Inspector.targetCrashed", () => cdp.abandon("the page crashed"));
     await Promise.all(["Network", "Runtime", "Log", "Page", "Inspector"].map((domain) => cdp.send(`${domain}.enable`)));
-    const evaluate = async (expression) => {
-      const out = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    /** The value of an expression in the page. With `steps` it can be a script with `await` at its top. */
+    const evaluate = async (expression, { steps = false } = {}) => {
+      let out = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: !steps, replMode: steps });
+      // A script gives its last value as it is, also if that is a promise.
+      if (out.result?.objectId && !out.exceptionDetails) out = await cdp.send("Runtime.callFunctionOn", { objectId: out.result.objectId, functionDeclaration: "function () { return this; }", awaitPromise: true, returnByValue: true });
       if (out.exceptionDetails) throw Object.assign(new Error(`${expression}: ${out.exceptionDetails.exception?.description ?? out.exceptionDetails.text}`), { inPage: true });
       return out.result.value;
     };

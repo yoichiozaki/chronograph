@@ -21,6 +21,9 @@
 //!   `*n`, `*n..`, `*..m`) follows `min` to `max` edges, binding `e` to the list of edges. Within
 //!   one `MATCH`, an edge is used at most once (Cypher's relationship isomorphism), so variable
 //!   lengths enumerate trails. Variables shared between patterns or clauses join them.
+//!   `p = pattern` names the path of a match. `shortestPath((a)-[*]->(b))` and
+//!   `allShortestPaths(...)` in `MATCH` match one or all of the shortest paths between two nodes,
+//!   over one relationship pattern with a least length of 0 or 1; `WHERE` filters what they gave.
 //! * **Graph mapping.** Chronograph has no labels or relationship types of its own: a node has
 //!   label `L` if its attribute `label` is `L` or its attribute `labels` is a list containing
 //!   `L`, and an edge has type `T` if its attribute `type` is `T`. Properties are attributes;
@@ -42,10 +45,11 @@
 //!   `[x IN list WHERE p | e]`, the quantifiers `all`, `any`, `none` and `single`, and pattern
 //!   predicates, true when the pattern (or query) has a result for the row: `(a)-->(b)` in
 //!   `WHERE` (of a clause, a comprehension or a quantifier) and `exists((a)-->(b))` anywhere
-//!   (both over bound variables only), and `EXISTS { MATCH ... }` subqueries. They read the
+//!   (both over bound variables only), and `EXISTS { MATCH ... }` subqueries. A pattern
+//!   comprehension `[(a)-->(b) WHERE p | e]` lists `e` for every match. They read the
 //!   variables of the row and of the comprehensions around them.
 //! * **Functions.** `id`, `weight`, `startNode`, `endNode`, `type`, `labels`, `properties`, `keys`,
-//!   `degree`, `in_degree`, `out_degree`, `size`, `length`, `head`, `last`, `tail`, `reverse`,
+//!   `degree`, `in_degree`, `out_degree`, `nodes`, `relationships`, `size`, `length`, `head`, `last`, `tail`, `reverse`,
 //!   `range`, `coalesce`, `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log`,
 //!   `log10`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `degrees`, `radians`,
 //!   `haversin`, `pi`, `e`, `substring`, `left`, `right`, `replace`, `split`, `toInteger`,
@@ -62,9 +66,9 @@
 //! * **Results.** `RETURN` items are named by their `AS` alias or their text (the names must be
 //!   distinct); `RETURN *` returns every variable. Nodes are returned as their IDs, edges as
 //!   `[u, v]` lists (`u` the tail; the smaller ID first if undirected), variable-length
-//!   relationships as lists of edges. Without `ORDER BY` the order is deterministic: nodes and
+//!   relationships as lists of edges, paths as maps of their `nodes` and `relationships`. Without `ORDER BY` the order is deterministic: nodes and
 //!   neighbors in ID order, groups in order of first appearance, the parts of a `UNION` in
-//!   order. `ORDER BY` sorts maps, lists, strings, booleans, numbers, then `null`; after
+//!   order. `ORDER BY` sorts maps, nodes, edges, lists, paths, strings, booleans, numbers, then `null`; after
 //!   aggregation or `DISTINCT` it reads only the projected columns (by name, or as expressions
 //!   equal to items) and aggregates. `SKIP` and `LIMIT` are evaluated before matching; without
 //!   `ORDER BY`, `DISTINCT` or aggregates the search stops once the page is complete, and only
@@ -425,6 +429,9 @@ pub fn execute_after_with<T, E: From<Error>>(
         rows,
         counters: store.counters,
     })?;
-    store.apply(graph)?;
+    if store.has_changes() {
+        // It takes the store along, because releasing that is part of what can still be stopped.
+        graph.transaction(move |g| store.apply(g))?;
+    }
     Ok(result)
 }

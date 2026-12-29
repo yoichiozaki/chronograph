@@ -513,7 +513,7 @@ fn remake(
             root
         }
         (Payload::Changes(changes), Some(parent)) => {
-            let mut w = parent.branch();
+            let mut w = parent.branch().draft();
             w.apply_diff(&changes)
                 .map_err(|e| invalid(format!("commit {id} does not apply to its parent: {e}")))?;
             w.merging = merged.as_ref().map(Merging::unexplained);
@@ -600,7 +600,17 @@ fn io_error(path: &Path, e: io::Error) -> Error {
     Error::Io {
         path: path.display().to_string(),
         message: e.to_string(),
+        raw_os_error: e.raw_os_error(),
     }
+}
+
+/// The error of a directory that is not there.
+fn no_directory(path: &Path) -> Error {
+    let found = fs::metadata(path).err();
+    io_error(
+        path,
+        found.unwrap_or_else(|| io::ErrorKind::NotFound.into()),
+    )
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -748,7 +758,7 @@ fn retrying<T>(path: &Path, mut f: impl FnMut() -> io::Result<T>) -> io::Result<
 
 /// Deletes the file at `path` with `delete`, as often as [`retrying`] does. The standard library also deletes
 /// what is read-only, but some file systems of Windows deny that for good.
-fn deleting(path: &Path, mut delete: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+fn deleting<T>(path: &Path, mut delete: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let denied = |e: &io::Error| cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied;
     let deleted = retrying(path, || match delete() {
         Err(e) if denied(&e) && is_read_only(path) => Ok(Err(e)),
@@ -771,14 +781,18 @@ fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
 /// tells a garbage collection to wait for this writer (see [`gc`]). A collection that has waited
 /// long enough removes the temporary file; then the rename fails and everything starts again.
 ///
+/// `last` can still prevent it when everything but the rename is done. It runs directly before every
+/// attempt to rename.
+///
 /// Returns `false`, and leaves everything as it is, if there is a directory at `path`.
 fn write_atomic(
     path: &Path,
     data: &[u8],
     keep_existing: bool,
     ready: impl Fn() -> Result<()>,
+    last: impl FnMut() -> Result<()>,
 ) -> Result<bool> {
-    try_write_atomic(path, data, keep_existing, None, ready).map_err(|e| e.error)
+    try_write_atomic(path, data, keep_existing, ready, last).map_err(|e| e.error)
 }
 
 /// Why a file was not written.
@@ -803,14 +817,13 @@ impl From<Error> for Unwritten {
     }
 }
 
-/// [`write_atomic`] for callers that act on the kind of the error, or that `held` protects from others:
-/// without that lock nothing is renamed.
+/// [`write_atomic`] for callers that act on the kind of the error.
 fn try_write_atomic(
     path: &Path,
     data: &[u8],
     keep_existing: bool,
-    held: Option<&LockFile>,
     ready: impl Fn() -> Result<()>,
+    mut last: impl FnMut() -> Result<()>,
 ) -> std::result::Result<bool, Unwritten> {
     let _finish = Aside::new();
     let dir = parent_dir(path);
@@ -842,26 +855,30 @@ fn try_write_atomic(
             if keep_existing && path.exists() {
                 return Ok(Ok(false));
             }
-            if let Some(Err(e)) = held.map(LockFile::check) {
-                return Ok(Err(e));
+            if let Err(e) = last() {
+                return Ok(Err(Unwritten::from(e)));
             }
             match fs::rename(&tmp, path) {
                 // Windows only says that the access is denied, as it does for other reasons.
                 Err(_) if path.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
                 // It denies for good to replace a file that is read-only.
-                Err(e) if cfg!(windows) && is_read_only(path) => Ok(Err(e)),
+                Err(e) if cfg!(windows) && is_read_only(path) => Ok(Err(Unwritten::new(path, e))),
                 renamed => renamed.map(|()| Ok(true)),
             }
         });
-        match renamed.and_then(|renamed| renamed) {
-            Ok(true) => {
+        match renamed {
+            Ok(Ok(true)) => {
                 #[cfg(test)]
                 tests::observe(tests::Event::Renamed(path.to_path_buf()));
                 break;
             }
-            Ok(false) => {
+            Ok(Ok(false)) => {
                 let _ = fs::remove_file(&tmp);
                 break;
+            }
+            Ok(Err(e)) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound && !tmp.exists() && restarts < 100 => {
                 restarts += 1;
@@ -1266,7 +1283,7 @@ impl LockFile {
     /// somebody deletes the file by hand, or a file server closes it when the connection breaks, which
     /// deletes it (see [`LockFile::create`]). So its holder asks directly before it changes what the lock
     /// protects.
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> Result<()> {
         #[cfg(unix)]
         let state = {
             use std::os::unix::fs::MetadataExt;
@@ -1287,14 +1304,16 @@ impl LockFile {
                 .and_then(|()| flush(file))
                 .map(|()| true)
         };
-        let why = match state {
+        let (why, raw_os_error) = match state {
             Ok(true) => return Ok(()),
-            Ok(false) => "another one is in its place".to_owned(),
-            Err(e) => e.to_string(),
+            Ok(false) => ("another one is in its place".to_owned(), None),
+            Err(e) => (e.to_string(), e.raw_os_error()),
         };
-        // Of no kind that callers take for something else.
-        let lost = format!("the lock {} was lost: {why}", self.0.display());
-        Err(io::Error::other(lost))
+        Err(Error::Io {
+            path: self.0.display().to_string(),
+            message: format!("the lock was lost: {why}"),
+            raw_os_error,
+        })
     }
 
     /// Removes the lock file `path` if the process that created it is known to run no more, and returns
@@ -1480,7 +1499,7 @@ impl Repository {
         }
         let marker = root.join(MARKER);
         if !marker.exists() {
-            write_atomic(&marker, MARKER_TEXT.as_bytes(), true, || Ok(()))?;
+            write_atomic(&marker, MARKER_TEXT.as_bytes(), true, || Ok(()), || Ok(()))?;
         }
         Repository::open(root)
     }
@@ -1507,10 +1526,12 @@ impl Repository {
             Ok(_) => Err(Error::Io {
                 path: marker.display().to_string(),
                 message: "unsupported repository format".into(),
+                raw_os_error: None,
             }),
             Err(e) => Err(Error::Io {
                 path: self.root.display().to_string(),
                 message: format!("not a chronograph repository ({e})"),
+                raw_os_error: e.raw_os_error(),
             }),
         }
     }
@@ -1710,9 +1731,8 @@ impl Repository {
         bytes: &[u8],
         keep_existing: bool,
     ) -> std::result::Result<(), Unwritten> {
-        let written = try_write_atomic(path, bytes, keep_existing, None, || {
-            links.iter().try_for_each(|link| self.require(link))
-        })?;
+        let ready = || links.iter().try_for_each(|link| self.require(link));
+        let written = try_write_atomic(path, bytes, keep_existing, ready, || Ok(()))?;
         match written {
             true => Ok(()),
             false => Err(Unwritten::new(path, io::ErrorKind::IsADirectory.into())),
@@ -2053,6 +2073,7 @@ impl Repository {
                 return Err(Error::Io {
                     path: path.display().to_string(),
                     message: "the ref moves faster than it can be read".into(),
+                    raw_os_error: None,
                 });
             }
             looks += 1;
@@ -2143,6 +2164,7 @@ impl Repository {
                 Some(Obstacle::Nested(path, message)) => Err(Error::Io {
                     path: path.display().to_string(),
                     message,
+                    raw_os_error: None,
                 }),
                 Some(Obstacle::Lock(path)) if LockFile::remove_dead(&path) => continue,
                 Some(Obstacle::Lock(path)) => Err(Error::Locked(path.display().to_string())),
@@ -2162,6 +2184,7 @@ impl Repository {
         Err(Error::Io {
             path: self.root.join("refs").display().to_string(),
             message: format!("the refs around {name:?} move faster than they can be read"),
+            raw_os_error: None,
         })
     }
 
@@ -2360,6 +2383,11 @@ impl Repository {
                 Ok(Attempt::Disturbed(_)) if disturbed < 100 => disturbed += 1,
                 Ok(Attempt::Disturbed(e)) => return Err(e),
                 Err(Error::Locked(_)) if !patience.is_over(None) => {}
+                Err(e @ Error::Cancelled { .. }) => {
+                    // At the last moment, and everything is cleaned up by now.
+                    cancel::check();
+                    return Err(e);
+                }
                 Err(e) => return Err(e),
             }
             // Two writers that create refs that exclude each other have given way to each other, or
@@ -2403,7 +2431,7 @@ impl Repository {
             let refs = self.root.join("refs");
             if !refs.is_dir() {
                 self.check()?;
-                return Err(io_error(&refs, io::ErrorKind::NotFound.into()));
+                return Err(no_directory(&refs));
             }
             if let Err((at, e)) = try_create_dirs(dir, &refs) {
                 return match e.kind() {
@@ -2422,9 +2450,8 @@ impl Repository {
         lock.push(".lock");
         let Some(held) = LockFile::acquire(PathBuf::from(lock), patience)? else {
             self.check()?;
-            let gone = || io_error(dir, io::ErrorKind::NotFound.into());
             return match expected {
-                _ if creates => Ok(Attempt::Disturbed(gone())),
+                _ if creates => Ok(Attempt::Disturbed(no_directory(dir))),
                 // Without its directory the ref does not exist: nothing to move or delete.
                 None => Ok(Attempt::Done),
                 Some(_) => Err(conflict(None)),
@@ -2432,7 +2459,9 @@ impl Repository {
         };
         #[cfg(test)]
         tests::step("ref: locked");
-        let _finish = Aside::new();
+        let mut finish = Aside::new();
+        // What can still keep the ref from moving: the call was cancelled, or its lock is gone.
+        let mut last = || finish.last_look().and_then(|()| held.check());
         let actual = self.get_ref(name)?;
         let refused = if actual != expected {
             Some(conflict(actual))
@@ -2464,9 +2493,7 @@ impl Repository {
             Some(id) => {
                 let content = format!("{id}\n");
                 let ready = || self.require(id);
-                let written =
-                    try_write_atomic(&path, content.as_bytes(), false, Some(&held), ready)
-                        .map_err(|e| e.error);
+                let written = write_atomic(&path, content.as_bytes(), false, ready, last);
                 if creates && !matches!(written, Ok(true)) {
                     drop(held);
                     self.prune_ref_dirs(dir);
@@ -2483,10 +2510,13 @@ impl Repository {
             None => {
                 #[cfg(test)]
                 tests::step("ref: delete");
-                let removed =
-                    deleting(&path, || held.check().and_then(|()| fs::remove_file(&path)));
+                let removed = deleting(&path, || match last() {
+                    Ok(()) => fs::remove_file(&path).map(Ok),
+                    Err(e) => Ok(Err(e)),
+                });
                 match removed {
-                    Ok(()) => {
+                    Ok(looked) => {
+                        looked?;
                         #[cfg(test)]
                         tests::observe(tests::Event::Removed(path.clone()));
                         sync_dir(dir)?;
@@ -3843,7 +3873,7 @@ mod tests {
             if let Some((name, content)) = to {
                 let path = refs.join(name);
                 create_dirs(parent_dir(&path)).unwrap();
-                write_atomic(&path, content.as_bytes(), false, || Ok(())).unwrap();
+                write_atomic(&path, content.as_bytes(), false, || Ok(()), || Ok(())).unwrap();
                 if coarse {
                     let file = OpenOptions::new().write(true).open(&path).unwrap();
                     file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
@@ -4056,8 +4086,11 @@ mod tests {
                     repo.update_ref(name, expected, new).unwrap();
                     continue;
                 }
+                // 2 is ENOENT.
+                let code = (!by_another).then_some(2);
                 assert!(
-                    matches!(&made, Err(Error::Io { message, .. }) if message.contains("lost")),
+                    matches!(&made, Err(Error::Io { message, raw_os_error, .. })
+                        if message.contains("lost") && *raw_os_error == code),
                     "{name}, {new:?}: {made:?}"
                 );
                 assert_eq!(repo.refs().unwrap(), [("main".to_string(), parent)]);
@@ -4512,7 +4545,7 @@ mod tests {
         let path = tmp.0.join("ref");
         for _ in 0..40 {
             let begun = SystemTime::now();
-            write_atomic(&path, b"x", false, || Ok(())).unwrap();
+            write_atomic(&path, b"x", false, || Ok(()), || Ok(())).unwrap();
             let time = fs::metadata(&path).unwrap().modified().unwrap();
             assert!(begun <= time && time <= SystemTime::now());
         }

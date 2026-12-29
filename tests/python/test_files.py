@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import re
@@ -429,6 +430,33 @@ class Files(unittest.TestCase):
             _files.text(_files.read(str(broken)))
         _, message = run("diff", old, broken, status=2)
         self.assertIn("broken.jsonld: RDF syntax error at line 1", message)
+
+    def test_json_ld_rewritten_with_the_current_context(self) -> None:
+        context = [{"zoo": "https://zoo/"}, {"name": "zoo:name", "near": {"@id": "zoo:near", "@type": "@id"}}]
+        current = {"@context": context, "@id": "zoo:leo", "name": "Leo"}
+        ours = self.write("ours.jsonld", json.dumps(current))
+        theirs = self.write("theirs.jsonld", '{"@id":"https://zoo/leo","https://zoo/near":{"@id":"https://zoo/tina"}}')
+        self.assertEqual(json.loads(run("text", "--context", ours)[0]), current)
+        # Both added the file on a single line, so neither side nor Git's merge of lines will do.
+        run("merge", ours, self.write("base", ""), theirs)
+        self.assertEqual(json.loads(ours.read_bytes()), {**current, "near": "zoo:tina"})
+        expected = '<https://zoo/leo> <https://zoo/name> "Leo" ; <https://zoo/near> <https://zoo/tina> .'
+        self.assertEqual(rdf.canonicalize(ours), rdf.canonicalize(expected, "turtle"))
+
+    def test_json_ld_has_no_common_context_in_an_array(self) -> None:
+        nodes = [
+            {"@context": {"name": f"urn:{lang}"}, "@id": "urn:cat", "name": name}
+            for lang, name in (("en", "Cat"), ("fr", "Chat"))
+        ]
+        path = self.write("nodes", json.dumps(nodes))
+        text, _ = run("text", "--format", "json-ld", "--context", path)
+        expected = {"@id": "urn:cat", "urn:en": [{"@value": "Cat"}], "urn:fr": [{"@value": "Chat"}]}
+        self.assertEqual(json.loads(text), [expected])
+
+    def test_json_ld_context_that_needs_the_document_base(self) -> None:
+        path = self.write("cat.jsonld", '{"@context":{"@vocab":"./"},"@id":"leo","name":"Leo"}')
+        text, _ = run("text", "--context", "--base", "https://zoo/", path)
+        self.assertEqual(rdf.canonicalize(text, "jsonld"), '<https://zoo/leo> <https://zoo/name> "Leo" .\n')
 
     def test_files_that_are_no_graphs_are_merged_by_lines(self) -> None:
         broken = ZOO.replace("ex:tina a", "ex:tina a a")

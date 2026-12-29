@@ -921,7 +921,7 @@ pub(crate) fn make_merge_and(
     let incoming = incoming(ours, also, theirs, options.nodes)?;
     let explained = incoming.explained && incoming.plain;
     let expected = incoming.expected(ours);
-    let mut g = ours.branch();
+    let mut g = ours.branch().draft();
     let changes = incoming.changes(ours, theirs);
     let settled = g.apply_settled(&changes, Theirs::Version(&|| theirs.clone()), options)?;
     let settled = own(&mut g, &changes, options)? || settled;
@@ -962,7 +962,7 @@ pub(crate) fn explain(
     rules.iter().find_map(|&nodes| {
         let incoming = incoming(ours, None, theirs, nodes).ok()?;
         let (explained, expected) = (incoming.explained, incoming.expected(ours));
-        let mut g = ours.branch();
+        let mut g = ours.branch().draft();
         let changes = incoming.changes(ours, theirs);
         g.apply_elements(&changes, nodes).ok()?;
         let is_same = g.delta().changes_the_same(made);

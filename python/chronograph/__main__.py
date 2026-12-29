@@ -125,7 +125,9 @@ def _parser() -> argparse.ArgumentParser:
             "it is, with the reason on the standard error, because Git would stop at a failure."
         ),
     )
-    text.add_argument("--compact", action="store_true", help="shorten IRIs with the prefixes of the file")
+    style = text.add_mutually_exclusive_group()
+    style.add_argument("--compact", action="store_true", help="shorten IRIs with the prefixes of the file")
+    style.add_argument("--context", action="store_true", help="write JSON-LD with the top-level context of the file")
     text.add_argument("file")
     diff = commands.add_parser(
         "diff",
@@ -198,8 +200,8 @@ def _only_local(host: str) -> bool:
     try:
         found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
         return all(ipaddress.ip_address(str(info[4][0]).partition("%")[0]).is_loopback for info in found)
-    except (OSError, ValueError):
-        return False
+    except (OSError, ValueError) as exc:
+        raise _Refused(f"cannot resolve --host {host!r}: {exc}") from exc
 
 
 def _tokens(args: argparse.Namespace) -> tuple[str | None, str | None]:
@@ -257,7 +259,7 @@ def _text(args: argparse.Namespace) -> int:
     if args.iri is not None:
         rdf.iri(args.iri)
     try:
-        lines = _lines(_files.text(document, base=args.iri, compact=args.compact))
+        lines = _lines(_files.text(document, base=args.iri, compact=args.compact, context=args.context))
     except _files.NoGraphError as exc:
         print(f"{exc}\n{document.name}: printed as it is", file=sys.stderr)
         lines = document.data
@@ -352,6 +354,9 @@ def _shutdown_handlers(stack: ExitStack) -> Callable[[], bool]:
 
 
 def _serve(args: argparse.Namespace) -> int:
+    if not args.host:
+        print("error: --host must not be empty", file=sys.stderr)
+        return 2
     if not 0 <= args.port <= 65535:
         print(f"error: --port must be between 0 and 65535, not {args.port}", file=sys.stderr)
         return 2

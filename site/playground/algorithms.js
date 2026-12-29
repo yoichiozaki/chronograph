@@ -95,7 +95,7 @@ export function template(name, { ids, selected = [], snapshot, optional = false 
       return chosen ? { pairs: [[a, b]] } : {};
     case "dfs_preorder_nodes": case "find_cycle": case "eulerian_circuit": case "eulerian_path": case "greedy_tsp":
       return chosen ? { source: a } : {};
-    case "cycle_basis": return chosen ? { root: a } : {};
+    case "cycle_basis": case "minimum_spanning_arborescence": return chosen ? { root: a } : {};
     case "eccentricity": return chosen ? { v: a } : {};
     case "dominating_set": return chosen ? { start_with: a } : {};
     case "maximal_independent_set": case "constraint": case "traveling_salesman_problem":

@@ -52,7 +52,7 @@ use crate::error::{Error, Result};
 use crate::rational::{Fractions, Rational, Sum};
 use form::{Form, Var};
 use lift::{Check, Claim, check};
-use simplex::{End, PIVOT_TOL, Simplex, Work, guide, pivot_limit};
+use simplex::{Budget, End, PIVOT_TOL, Simplex, Work, guide, pivot_limit};
 
 /// Whether to minimize or maximize the objective.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -92,6 +92,12 @@ impl Relation {
             Relation::GreaterEqual => order != Ordering::Less,
         }
     }
+
+    /// Whether the multiplier of such a constraint can have this sign in a minimization: not positive
+    /// for `<=`, not negative for `>=`.
+    fn allows_dual(self, sign: Ordering) -> bool {
+        self == Relation::Equal || self.holds(sign)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +128,8 @@ pub struct LinearProgram {
     lower: Vec<Option<Rational>>,
     upper: Vec<Option<Rational>>,
     rows: Vec<Constraint>,
+    /// The number of coefficients in all of them.
+    nonzeros: usize,
 }
 
 /// Where a variable or a constraint stands in an [`LpBasis`]. A constraint stands for its
@@ -226,18 +234,20 @@ impl LpBasis {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LpOptions {
     float_guidance: bool,
+    max_pivots: Option<u32>,
 }
 
 impl Default for LpOptions {
     fn default() -> Self {
         LpOptions {
             float_guidance: true,
+            max_pivots: None,
         }
     }
 }
 
 impl LpOptions {
-    /// The defaults: floating-point guidance on.
+    /// The defaults: floating-point guidance on, no budget of pivots.
     pub fn new() -> Self {
         Self::default()
     }
@@ -254,6 +264,19 @@ impl LpOptions {
     /// Whether floating-point guidance is on.
     pub fn float_guidance(&self) -> bool {
         self.float_guidance
+    }
+
+    /// The most pivots that a solve may take, those in floating point and the exact ones together
+    /// (default `None`: no limit). One that needs more ends with [`Error::NoConvergence`]. As long as
+    /// it does not, a budget changes nothing about the answer.
+    pub fn with_max_pivots(mut self, max: Option<u32>) -> Self {
+        self.max_pivots = max;
+        self
+    }
+
+    /// The budget of pivots.
+    pub fn max_pivots(&self) -> Option<u32> {
+        self.max_pivots
     }
 }
 
@@ -299,6 +322,13 @@ pub struct LpStats {
     pub factorizations: u64,
     /// Singular bases repaired by trading dependent columns for slack variables.
     pub basis_repairs: u64,
+    /// Refinements of the basis: how often the exact solution at the basis that floating point ended
+    /// with refuted it, so that another floating-point solve, with the errors magnified, went on from
+    /// there. Its pivots are among `float_pivots`.
+    pub refinements: u64,
+    /// Runs of the exact simplex: 0 if the exact check proved the basis from floating point, 1 if the
+    /// exact simplex had to finish the solve, with or without a pivot.
+    pub exact_solves: u64,
 }
 
 /// The exact answer to a [`LinearProgram`] with its certificate (see the module
@@ -315,6 +345,21 @@ pub struct LpSolution {
     stats: LpStats,
 }
 
+/// What an [`LpSolution`] consists of, to save it and to make it again ([`LpSolution::from_parts`]).
+/// The fields are what the methods of the solution of the same names return.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct LpParts {
+    pub status: LpStatus,
+    pub objective: Option<Rational>,
+    pub values: Vec<Rational>,
+    pub duals: Vec<Rational>,
+    pub reduced_costs: Vec<Rational>,
+    pub ray: Vec<Rational>,
+    pub basis: LpBasis,
+    pub stats: LpStats,
+}
+
 impl LinearProgram {
     /// An empty program with the given goal.
     pub fn new(goal: Goal) -> Self {
@@ -324,6 +369,7 @@ impl LinearProgram {
             lower: Vec::new(),
             upper: Vec::new(),
             rows: Vec::new(),
+            nonzeros: 0,
         }
     }
 
@@ -356,7 +402,8 @@ impl LinearProgram {
 
     /// Adds the constraint `Σ coefficient · x[variable]  relation  rhs`; returns its index.
     /// Zero coefficients are dropped. [`Error::InvalidArgument`] for an unknown variable or a
-    /// variable listed twice. [`Error::LimitExceeded`] if there are already 2³¹ constraints.
+    /// variable listed twice. [`Error::LimitExceeded`] if there are already 2³¹ constraints, or if
+    /// all of them together would have 2³² nonzero coefficients or more.
     pub fn add_constraint(
         &mut self,
         coefficients: impl IntoIterator<Item = (usize, Rational)>,
@@ -382,6 +429,7 @@ impl LinearProgram {
             )));
         }
         coefficients.retain(|(_, a)| !a.is_zero());
+        self.nonzeros = check_nonzeros(self.nonzeros, coefficients.len())?;
         self.rows.push(Constraint {
             coefficients: coefficients.into(),
             relation,
@@ -531,7 +579,7 @@ impl LinearProgram {
     }
 
     fn solve_starting(&self, start: Option<&LpBasis>, options: LpOptions) -> Result<LpSolution> {
-        let (outcome, basis, stats) = solve_form(self.form(), start, options.float_guidance);
+        let (outcome, basis, stats) = solve_form(self.form(), start, options)?;
         let solution = self.translate(outcome, basis, stats);
         solution.verify(self)?;
         Ok(solution)
@@ -606,6 +654,18 @@ impl LinearProgram {
         let sum: Sum = self.costs.iter().zip(&x.numerators).collect();
         &sum.total() / &Rational::from(x.denominator.clone())
     }
+
+    /// `Aᵀ y` and `b · y`.
+    fn combined(&self, y: &[BigInt]) -> (Vec<Sum>, Rational) {
+        let mut columns = vec![Sum::new(); self.costs.len()];
+        for (row, y) in self.rows.iter().zip(y).filter(|(_, y)| !y.is_zero()) {
+            for (j, a) in row.coefficients.iter() {
+                columns[*j].add(a, y);
+            }
+        }
+        let right: Sum = self.rows.iter().map(|row| &row.rhs).zip(y).collect();
+        (columns, right.total())
+    }
 }
 
 /// The high bit of a `Var` distinguishes a constraint from a structural variable.
@@ -616,6 +676,17 @@ pub(crate) fn check_position(index: usize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The number of nonzero coefficients once there are `more`: the factorization of a basis counts its
+/// entries in 32 bits.
+pub(crate) fn check_nonzeros(count: usize, more: usize) -> Result<usize> {
+    let sum = count.checked_add(more).filter(|&s| s <= u32::MAX as usize);
+    sum.ok_or_else(|| {
+        Error::LimitExceeded(
+            "a linear program can have at most 2^32 - 1 nonzero coefficients".into(),
+        )
+    })
 }
 
 fn check_bounds(j: usize, lower: &Option<Rational>, upper: &Option<Rational>) -> Result<()> {
@@ -650,37 +721,40 @@ pub(crate) enum Outcome {
 fn solve_form(
     form: Form<Rational>,
     start: Option<&LpBasis>,
-    guided: bool,
-) -> (Outcome, LpBasis, LpStats) {
-    let mut found = if guided {
-        guide(&form, start)
+    options: LpOptions,
+) -> Result<(Outcome, LpBasis, LpStats)> {
+    let mut budget = Budget::new(options.max_pivots);
+    let mut found = if options.float_guidance {
+        guide(&form, start, &mut budget)?
     } else {
         Default::default()
     };
     let proved = match (&mut found.basis, &mut found.claim) {
-        (Some(basis), Some(claim)) => prove(&form, basis, claim, &mut found.work),
+        (Some(basis), Some(claim)) => prove(&form, basis, claim, &mut found.work, &mut budget)?,
         _ => None,
     };
     let mut stats = LpStats {
         float_pivots: found.work.pivots,
         factorizations: found.work.refactors,
         basis_repairs: found.work.repairs,
+        refinements: found.work.refinements,
         ..LpStats::default()
     };
     if let Some(outcome) = proved {
-        return (outcome, found.basis.expect("a proved basis"), stats);
+        return Ok((outcome, found.basis.expect("a proved basis"), stats));
     }
     let mut exact = Simplex::new(form, found.basis.as_ref().or(start));
     exact.first = match found.claim {
         Some(Claim::Infeasible { basic: v, .. } | Claim::Unbounded { entering: v, .. }) => Some(v),
         _ => None,
     };
-    let outcome = exact_outcome(&mut exact);
+    let outcome = exact_outcome(&mut exact, &mut budget)?;
+    stats.exact_solves = 1;
     stats.exact_pivots = exact.work.pivots;
     stats.bland_pivots = exact.work.bland;
     stats.factorizations += exact.work.refactors;
     stats.basis_repairs += exact.work.repairs;
-    (outcome, exact.basis(), stats)
+    Ok((outcome, exact.basis(), stats))
 }
 
 /// Solves in floating point after the first one, before the exact simplex takes over.
@@ -689,49 +763,57 @@ const REFINEMENTS: u32 = 20;
 /// Proves what a basis found in floating point shows. Where the exact solution at it refutes that, by
 /// something that the tolerances hid, another floating-point solve looks at the program from there,
 /// with the errors magnified (Gleixner, Steffy and Wolter 2016), and the basis becomes the one that it
-/// ends with. `None` if that leads nowhere, or takes more pivots than a solve may.
+/// ends with. `None` if that leads nowhere, or takes more pivots than a solve of this size may.
 pub(crate) fn prove(
     form: &Form<Rational>,
     basis: &mut LpBasis,
     claim: &mut Claim,
     work: &mut Work,
-) -> Option<Outcome> {
+    budget: &mut Budget,
+) -> Result<Option<Outcome>> {
     let mut least_pivot = PIVOT_TOL;
     let mut pivots_left = pivot_limit(form.sizes());
     for refinements in 0..=REFINEMENTS {
         work.refactors += 1;
-        let mut nearby = match check(form, basis, *claim)? {
-            Check::Proved(outcome) => return Some(outcome),
-            Check::Refuted(_) if refinements == REFINEMENTS => return None,
-            Check::Refuted(form) => form,
+        let mut nearby = match check(form, basis, *claim) {
+            Some(Check::Proved(outcome)) => return Ok(Some(outcome)),
+            Some(Check::Refuted(form)) if refinements < REFINEMENTS => form,
+            _ => return Ok(None),
         };
         nearby.balance(Some(basis));
         let mut s = Simplex::new(nearby, Some(basis));
         s.least_pivot = least_pivot;
-        let end = s.solve(Some(pivots_left));
+        let end = s.solve(budget.limit(Some(pivots_left)));
+        budget.spend(s.work.pivots)?;
         pivots_left -= s.work.pivots;
         work.add(&s.work);
+        work.refinements += 1;
         if end == End::Overflow {
-            return None;
+            return Ok(None);
         }
         let next = s.basis();
         if next == *basis {
             // The way out may be a pivot that looked too small to be one.
             if least_pivot < PIVOT_TOL {
-                return None;
+                return Ok(None);
             }
             least_pivot = 1e-14;
         }
         *basis = next;
-        *claim = s.claim(end)?;
+        match s.claim(end) {
+            Some(next) => *claim = next,
+            None => return Ok(None),
+        }
     }
-    None
+    Ok(None)
 }
 
 /// Solves from the current basis of the simplex and reads the certificate off the last one.
-pub(crate) fn exact_outcome(exact: &mut Simplex<Rational>) -> Outcome {
+pub(crate) fn exact_outcome(exact: &mut Simplex<Rational>, budget: &mut Budget) -> Result<Outcome> {
     let n = exact.form.sizes()[0];
-    match exact.solve(None) {
+    let end = exact.solve(budget.limit(None));
+    budget.spend(exact.work.pivots)?;
+    Ok(match end {
         End::Infeasible { above, .. } => {
             // The row of the inverse states that the violated variable is a combination of others
             // whose bounds keep it from where it would have to be.
@@ -770,10 +852,68 @@ pub(crate) fn exact_outcome(exact: &mut Simplex<Rational>) -> Outcome {
                 })
                 .collect(),
         },
-    }
+    })
 }
 
+/// What a part of a certificate shows, or the first condition that it violates.
+type Checked<T> = std::result::Result<T, String>;
+
 impl LpSolution {
+    /// The solution with these parts, as [`LpSolution::into_parts`] returned them.
+    /// [`Error::InvalidArgument`] if there are some that a solution of this status does not have.
+    /// Nothing else is checked: whether it solves a program is what [`LpSolution::verify`] finds out.
+    pub fn from_parts(parts: LpParts) -> Result<Self> {
+        let LpParts {
+            status,
+            objective,
+            values,
+            duals,
+            reduced_costs,
+            ray,
+            basis,
+            stats,
+        } = parts;
+        let unexpected = match status {
+            LpStatus::Optimal => objective.is_none() || !ray.is_empty(),
+            LpStatus::Infeasible => {
+                objective.is_some()
+                    || !(values.is_empty() && reduced_costs.is_empty() && ray.is_empty())
+            }
+            LpStatus::Unbounded => {
+                objective.is_some() || !(duals.is_empty() && reduced_costs.is_empty())
+            }
+        };
+        if unexpected {
+            return Err(Error::InvalidArgument(format!(
+                "these are not the parts of an {status} solution"
+            )));
+        }
+        Ok(LpSolution {
+            status,
+            objective,
+            values,
+            duals,
+            reduced_costs,
+            ray,
+            basis,
+            stats,
+        })
+    }
+
+    /// Takes the solution apart, for example to save it.
+    pub fn into_parts(self) -> LpParts {
+        LpParts {
+            status: self.status,
+            objective: self.objective,
+            values: self.values,
+            duals: self.duals,
+            reduced_costs: self.reduced_costs,
+            ray: self.ray,
+            basis: self.basis,
+            stats: self.stats,
+        }
+    }
+
     /// Whether the program is optimal, infeasible or unbounded.
     pub fn status(&self) -> LpStatus {
         self.status
@@ -828,179 +968,202 @@ impl LpSolution {
     /// Checks the certificate against `lp` in exact arithmetic: `Ok(())` if it proves the
     /// status, [`Error::InvalidArgument`] naming the first failed condition otherwise.
     /// [`LinearProgram::solve`] calls it before returning.
+    ///
+    /// The solution may come [from its parts](LpSolution::from_parts), and `lp` may have changed since
+    /// it was solved: `Ok` then says that the answer still holds. A rejection says only that this
+    /// certificate does not prove it; the same values can be optimal with another one.
     pub fn verify(&self, lp: &LinearProgram) -> Result<()> {
-        let fail = |what: String| -> Result<()> {
-            Err(Error::InvalidArgument(format!(
-                "linear program certificate rejected: {what}"
-            )))
-        };
-        let (n, m) = (lp.costs.len(), lp.rows.len());
         // Vectors are taken over one denominator, and conditions times that, so that the sums are sums
         // of integers.
+        let checked = match self.status {
+            LpStatus::Optimal => self.check_optimal(lp),
+            LpStatus::Infeasible => self.check_infeasible(lp),
+            LpStatus::Unbounded => self.check_unbounded(lp),
+        };
+        checked.map_err(|what| {
+            Error::InvalidArgument(format!("linear program certificate rejected: {what}"))
+        })
+    }
 
-        // How the left-hand sides at the values compare with the right-hand sides, or what is violated.
-        let feasible = |x: &Fractions| -> std::result::Result<Vec<Ordering>, String> {
-            for (j, v) in self.values.iter().enumerate() {
-                if lp.lower[j].as_ref().is_some_and(|l| v < l)
-                    || lp.upper[j].as_ref().is_some_and(|u| v > u)
-                {
-                    return Err(format!("variable {j} = {v} violates its bounds"));
-                }
-            }
-            let unit = Rational::from(x.denominator.clone());
-            let mut orders = Vec::with_capacity(m);
-            for (i, row) in lp.rows.iter().enumerate() {
-                let a = row.dot(&x.numerators);
-                let order = a.cmp(&(&row.rhs * &unit));
-                if !row.relation.holds(order) {
-                    let (a, relation) = (&a / &unit, row.relation.as_str());
-                    return Err(format!("constraint {i}: {a} {relation} {} fails", row.rhs));
-                }
-                orders.push(order);
-            }
-            Ok(orders)
-        };
-        // Whether a multiplier of row `i` has the sign of a minimization's dual: not positive for `<=`,
-        // not negative for `>=`.
-        let dual_sign_ok = |i: usize, sign: Ordering| {
-            let relation = lp.rows[i].relation;
-            relation == Relation::Equal || relation.holds(sign)
-        };
-        // `Aᵀ y` and `b · y`.
-        let combined = |y: &[BigInt]| -> (Vec<Sum>, Rational) {
-            let mut columns = vec![Sum::new(); n];
-            for (row, y) in lp.rows.iter().zip(y).filter(|(_, y)| !y.is_zero()) {
-                for (j, a) in row.coefficients.iter() {
-                    columns[*j].add(a, y);
-                }
-            }
-            let right: Sum = lp.rows.iter().map(|row| &row.rhs).zip(y).collect();
-            (columns, right.total())
-        };
-        match self.status {
-            LpStatus::Optimal => {
-                if self.values.len() != n || self.duals.len() != m || self.reduced_costs.len() != n
-                {
-                    return fail("wrong number of values".into());
-                }
-                let x = Fractions::new(self.values.iter());
-                let orders = match feasible(&x) {
-                    Ok(orders) => orders,
-                    Err(what) => return fail(what),
-                };
-                // The signs in a minimization: those of a maximization are the opposite ones.
-                let sense = |sign: Ordering| match lp.goal {
-                    Goal::Minimize => sign,
-                    Goal::Maximize => sign.reverse(),
-                };
-                for (i, y) in self.duals.iter().enumerate() {
-                    if !dual_sign_ok(i, sense(y.signum())) {
-                        return fail(format!("dual {i} has the wrong sign"));
-                    }
-                    if !y.is_zero() && orders[i] != Ordering::Equal {
-                        return fail(format!(
-                            "complementary slackness: constraint {i} has a nonzero dual but is not tight"
-                        ));
-                    }
-                }
-                let both = Fractions::new(self.duals.iter().chain(&self.reduced_costs));
-                let unit = Rational::from(both.denominator);
-                let (y, d) = both.numerators.split_at(m);
-                let (g, from_rows) = combined(y);
-                let mut from_bounds = Sum::new();
-                for (j, (d, g)) in d.iter().zip(g).enumerate() {
-                    let expected = &(&lp.costs[j] * &unit) - &g.total();
-                    if !expected.is_integer() || expected.numer() != d {
-                        return fail(format!("reduced cost {j} does not match the duals"));
-                    }
-                    let (bound, what) = match sense(d.signum()) {
-                        Ordering::Greater => (
-                            &lp.lower[j],
-                            "positive reduced cost but not at its lower bound",
-                        ),
-                        Ordering::Less => (
-                            &lp.upper[j],
-                            "negative reduced cost but not at its upper bound",
-                        ),
-                        Ordering::Equal => continue,
-                    };
-                    match bound {
-                        Some(b) if self.values[j] == *b => from_bounds.add(b, d),
-                        _ => return fail(format!("variable {j}: {what}")),
-                    }
-                }
-                let objective = lp.value_at(&x);
-                if self.objective.as_ref() != Some(&objective) {
-                    return fail("the objective value does not match the values".into());
-                }
-                if &objective * &unit != &from_rows + &from_bounds.total() {
-                    return fail(format!(
-                        "primal objective {objective} differs from the dual objective"
-                    ));
-                }
-                Ok(())
-            }
-            LpStatus::Infeasible => {
-                if self.duals.len() != m {
-                    return fail("wrong number of Farkas multipliers".into());
-                }
-                for (i, y) in self.duals.iter().enumerate() {
-                    if !dual_sign_ok(i, y.signum()) {
-                        return fail(format!("Farkas multiplier {i} has the wrong sign"));
-                    }
-                }
-                let y = Fractions::new(self.duals.iter());
-                let (g, rhs) = combined(&y.numerators);
-                let mut best = Rational::zero();
-                for (j, g) in g.into_iter().map(Sum::total).enumerate() {
-                    let bound = match g.signum() {
-                        Ordering::Greater => &lp.upper[j],
-                        Ordering::Less => &lp.lower[j],
-                        Ordering::Equal => continue,
-                    };
-                    let Some(bound) = bound else {
-                        return fail(format!("variable {j} is unbounded in the Farkas direction"));
-                    };
-                    best = &best + &(&g * bound);
-                }
-                if best >= rhs {
-                    let unit = Rational::from(y.denominator);
-                    let (best, rhs) = (&best / &unit, &rhs / &unit);
-                    return fail(format!(
-                        "the combination reaches {best} within the bounds, not below {rhs}"
-                    ));
-                }
-                Ok(())
-            }
-            LpStatus::Unbounded => {
-                if self.values.len() != n || self.ray.len() != n {
-                    return fail("wrong number of values".into());
-                }
-                if let Err(what) = feasible(&Fractions::new(self.values.iter())) {
-                    return fail(what);
-                }
-                for (j, r) in self.ray.iter().enumerate() {
-                    if (r.is_positive() && lp.upper[j].is_some())
-                        || (r.is_negative() && lp.lower[j].is_some())
-                    {
-                        return fail(format!("the ray leaves the bounds of variable {j}"));
-                    }
-                }
-                let ray = Fractions::new(self.ray.iter());
-                for (i, row) in lp.rows.iter().enumerate() {
-                    if !row.relation.holds(row.dot(&ray.numerators).signum()) {
-                        return fail(format!("the ray leaves constraint {i}"));
-                    }
-                }
-                let improving = match lp.goal {
-                    Goal::Minimize => Ordering::Less,
-                    Goal::Maximize => Ordering::Greater,
-                };
-                if lp.value_at(&ray).signum() != improving {
-                    return fail("the ray does not improve the objective".into());
-                }
-                Ok(())
+    /// Whether the values, which `x` has over one denominator, are feasible: how the left-hand sides
+    /// compare with the right-hand sides, or what is violated.
+    fn check_values(&self, lp: &LinearProgram, x: &Fractions) -> Checked<Vec<Ordering>> {
+        for (j, v) in self.values.iter().enumerate() {
+            if lp.lower[j].as_ref().is_some_and(|l| v < l)
+                || lp.upper[j].as_ref().is_some_and(|u| v > u)
+            {
+                return Err(format!("variable {j} = {v} violates its bounds"));
             }
         }
+        let unit = Rational::from(x.denominator.clone());
+        let mut orders = Vec::with_capacity(lp.rows.len());
+        for (i, row) in lp.rows.iter().enumerate() {
+            let a = row.dot(&x.numerators);
+            let order = a.cmp(&(&row.rhs * &unit));
+            if !row.relation.holds(order) {
+                let (a, relation) = (&a / &unit, row.relation.as_str());
+                return Err(format!("constraint {i}: {a} {relation} {} fails", row.rhs));
+            }
+            orders.push(order);
+        }
+        Ok(orders)
+    }
+
+    /// The values are feasible, the duals too, and both have the same objective value.
+    fn check_optimal(&self, lp: &LinearProgram) -> Checked<()> {
+        let (n, m) = (lp.costs.len(), lp.rows.len());
+        if self.values.len() != n || self.duals.len() != m || self.reduced_costs.len() != n {
+            return Err("wrong number of values".into());
+        }
+        let x = Fractions::new(self.values.iter());
+        let orders = self.check_values(lp, &x)?;
+        // The signs in a minimization: those of a maximization are the opposite ones.
+        let sense = |sign: Ordering| match lp.goal {
+            Goal::Minimize => sign,
+            Goal::Maximize => sign.reverse(),
+        };
+        for (i, y) in self.duals.iter().enumerate() {
+            if !lp.rows[i].relation.allows_dual(sense(y.signum())) {
+                return Err(format!("dual {i} has the wrong sign"));
+            }
+            if !y.is_zero() && orders[i] != Ordering::Equal {
+                return Err(format!(
+                    "complementary slackness: constraint {i} has a nonzero dual but is not tight"
+                ));
+            }
+        }
+        let both = Fractions::new(self.duals.iter().chain(&self.reduced_costs));
+        let unit = Rational::from(both.denominator);
+        let (y, d) = both.numerators.split_at(m);
+        let (g, from_rows) = lp.combined(y);
+        let mut from_bounds = Sum::new();
+        for (j, (d, g)) in d.iter().zip(g).enumerate() {
+            let expected = &(&lp.costs[j] * &unit) - &g.total();
+            if !expected.is_integer() || expected.numer() != d {
+                return Err(format!("reduced cost {j} does not match the duals"));
+            }
+            let (bound, what) = match sense(d.signum()) {
+                Ordering::Greater => (
+                    &lp.lower[j],
+                    "positive reduced cost but not at its lower bound",
+                ),
+                Ordering::Less => (
+                    &lp.upper[j],
+                    "negative reduced cost but not at its upper bound",
+                ),
+                Ordering::Equal => continue,
+            };
+            match bound {
+                Some(b) if self.values[j] == *b => from_bounds.add(b, d),
+                _ => return Err(format!("variable {j}: {what}")),
+            }
+        }
+        let objective = lp.value_at(&x);
+        if self.objective.as_ref() != Some(&objective) {
+            return Err("the objective value does not match the values".into());
+        }
+        if &objective * &unit != &from_rows + &from_bounds.total() {
+            return Err(format!(
+                "primal objective {objective} differs from the dual objective"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The Farkas multipliers combine the constraints to one that no point within the bounds satisfies.
+    fn check_infeasible(&self, lp: &LinearProgram) -> Checked<()> {
+        if self.duals.len() != lp.rows.len() {
+            return Err("wrong number of Farkas multipliers".into());
+        }
+        for (i, y) in self.duals.iter().enumerate() {
+            if !lp.rows[i].relation.allows_dual(y.signum()) {
+                return Err(format!("Farkas multiplier {i} has the wrong sign"));
+            }
+        }
+        let y = Fractions::new(self.duals.iter());
+        let (g, rhs) = lp.combined(&y.numerators);
+        let mut best = Rational::zero();
+        for (j, g) in g.into_iter().map(Sum::total).enumerate() {
+            let bound = match g.signum() {
+                Ordering::Greater => &lp.upper[j],
+                Ordering::Less => &lp.lower[j],
+                Ordering::Equal => continue,
+            };
+            let Some(bound) = bound else {
+                return Err(format!("variable {j} is unbounded in the Farkas direction"));
+            };
+            best = &best + &(&g * bound);
+        }
+        if best >= rhs {
+            let unit = Rational::from(y.denominator);
+            let (best, rhs) = (&best / &unit, &rhs / &unit);
+            return Err(format!(
+                "the combination reaches {best} within the bounds, not below {rhs}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The values are feasible, and the ray improves the objective without an end.
+    fn check_unbounded(&self, lp: &LinearProgram) -> Checked<()> {
+        let n = lp.costs.len();
+        if self.values.len() != n || self.ray.len() != n {
+            return Err("wrong number of values".into());
+        }
+        self.check_values(lp, &Fractions::new(self.values.iter()))?;
+        for (j, r) in self.ray.iter().enumerate() {
+            if (r.is_positive() && lp.upper[j].is_some())
+                || (r.is_negative() && lp.lower[j].is_some())
+            {
+                return Err(format!("the ray leaves the bounds of variable {j}"));
+            }
+        }
+        let ray = Fractions::new(self.ray.iter());
+        for (i, row) in lp.rows.iter().enumerate() {
+            if !row.relation.holds(row.dot(&ray.numerators).signum()) {
+                return Err(format!("the ray leaves constraint {i}"));
+            }
+        }
+        let improving = match lp.goal {
+            Goal::Minimize => Ordering::Less,
+            Goal::Maximize => Ordering::Greater,
+        };
+        if lp.value_at(&ray).signum() != improving {
+            return Err("the ray does not improve the objective".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_and_nonzeros_end_at_their_limits() {
+        let all = u32::MAX as usize;
+        assert!(check_position(Var::LOGICAL as usize - 1).is_ok());
+        assert_eq!(check_nonzeros(all - 5, 5), Ok(all));
+        for (count, more) in [(all - 5, 6), (all, 1), (1, usize::MAX)] {
+            assert!(matches!(
+                check_nonzeros(count, more),
+                Err(Error::LimitExceeded(_))
+            ));
+        }
+        assert!(matches!(
+            check_position(Var::LOGICAL as usize),
+            Err(Error::LimitExceeded(_))
+        ));
+        // A constraint that is one too many leaves the program as it was.
+        let mut lp = LinearProgram::minimize();
+        let x = lp.add_variable(Rational::one(), None, None).unwrap();
+        lp.nonzeros = all - 1;
+        let mut add = |a: i64| {
+            let row = [(x, Rational::from(a))];
+            lp.add_constraint(row, Relation::Equal, Rational::one())
+        };
+        assert_eq!(add(1), Ok(0));
+        assert!(matches!(add(1), Err(Error::LimitExceeded(_))));
+        assert_eq!(add(0), Ok(1)); // It has no coefficient.
     }
 }
