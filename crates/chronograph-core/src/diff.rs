@@ -445,10 +445,10 @@ fn entries(d: &GraphDiff, directed: bool, multigraph: bool) -> Result<Entries> {
     })
 }
 
-type NodeSide = HashMap<Handle, (bool, bool)>;
-type EdgeSide = HashMap<(Handle, Handle), (Option<u64>, Option<u64>)>;
-type NodeAttrSide = HashMap<(Handle, Arc<str>), AttrSpan>;
-type EdgeAttrSide = HashMap<((Handle, Handle), Arc<str>), AttrSpan>;
+pub(crate) type NodeSide = HashMap<Handle, (bool, bool)>;
+pub(crate) type EdgeSide = HashMap<(Handle, Handle), (Option<u64>, Option<u64>)>;
+pub(crate) type NodeAttrSide = HashMap<(Handle, Arc<str>), AttrSpan>;
+pub(crate) type EdgeAttrSide = HashMap<((Handle, Handle), Arc<str>), AttrSpan>;
 /// Net change of one edge: `((u, v), before, after)`.
 type EdgeNet = ((Handle, Handle), Option<u64>, Option<u64>);
 
@@ -488,59 +488,69 @@ impl Composed {
 /// Composes commit deltas along a path into first-before / last-after pairs per node and edge
 /// (the structural part, which the incremental indexes need).
 pub(crate) fn compose(path: &[&VersionMeta]) -> (NodeSide, EdgeSide) {
-    let c = compose_parts(path, false);
-    (c.nodes, c.edges)
-}
-
-/// [`compose`] including attribute changes.
-pub(crate) fn compose_all(path: &[&VersionMeta]) -> Composed {
-    compose_parts(path, true)
-}
-
-fn compose_parts(path: &[&VersionMeta], attributes: bool) -> Composed {
     let ticker = Ticker::new();
-    let mut out = Composed::default();
+    let (mut nodes, mut edges) = (NodeSide::new(), EdgeSide::new());
     for meta in path {
         for c in meta.delta.nodes.iter() {
             ticker.tick();
-            out.nodes
+            nodes
                 .entry(c.node)
                 .and_modify(|e| e.1 = c.after)
                 .or_insert((c.before, c.after));
         }
         for c in meta.delta.edges.iter() {
             ticker.tick();
-            out.edges
+            edges
                 .entry((c.u, c.v))
                 .and_modify(|e| e.1 = c.after)
                 .or_insert((c.before, c.after));
         }
-        if !attributes {
-            continue;
-        }
+    }
+    (nodes, edges)
+}
+
+/// The same for the attributes of nodes and edges.
+pub(crate) fn compose_attrs(path: &[&VersionMeta]) -> (NodeAttrSide, EdgeAttrSide) {
+    let ticker = Ticker::new();
+    let (mut nodes, mut edges) = (NodeAttrSide::new(), EdgeAttrSide::new());
+    for meta in path {
         for c in meta.delta.node_attrs().iter() {
             ticker.tick();
-            match out.node_attrs.get_mut(&(c.node, c.key.clone())) {
-                Some(e) => e.1 = c.after.clone(),
-                None => {
-                    out.node_attrs
-                        .insert((c.node, c.key.clone()), (c.before.clone(), c.after.clone()));
-                }
-            }
+            extend_attr(&mut nodes, (c.node, c.key.clone()), &c.before, &c.after);
         }
         for c in meta.delta.edge_attrs().iter() {
             ticker.tick();
             let key = ((c.u, c.v), c.key.clone());
-            match out.edge_attrs.get_mut(&key) {
-                Some(e) => e.1 = c.after.clone(),
-                None => {
-                    out.edge_attrs
-                        .insert(key, (c.before.clone(), c.after.clone()));
-                }
-            }
+            extend_attr(&mut edges, key, &c.before, &c.after);
         }
     }
-    out
+    (nodes, edges)
+}
+
+fn extend_attr<K: Eq + Hash>(
+    side: &mut HashMap<K, AttrSpan>,
+    key: K,
+    before: &Option<Value>,
+    after: &Option<Value>,
+) {
+    match side.get_mut(&key) {
+        Some(span) => span.1 = after.clone(),
+        None => {
+            side.insert(key, (before.clone(), after.clone()));
+        }
+    }
+}
+
+/// [`compose`] and [`compose_attrs`] together.
+pub(crate) fn compose_all(path: &[&VersionMeta]) -> Composed {
+    let (nodes, edges) = compose(path);
+    let (node_attrs, edge_attrs) = compose_attrs(path);
+    Composed {
+        nodes,
+        edges,
+        node_attrs,
+        edge_attrs,
+    }
 }
 
 /// Classification of the commits between two versions for insertion-only algorithms.
