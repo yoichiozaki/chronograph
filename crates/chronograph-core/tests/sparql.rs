@@ -4692,6 +4692,94 @@ fn select_star_has_its_columns_in_order_of_appearance() {
 }
 
 #[test]
+fn local_names_are_read_as_in_turtle() {
+    // What stands behind the prefix. A last dot ends the triple.
+    let good = [
+        ("", ""),
+        ("a.b..c.", "a.b..c"),
+        ("a\\.", "a."),
+        ("a.\\..", "a.."),
+        ("\\-a", "-a"),
+        ("1a-\u{b7}", "1a-\u{b7}"),
+        (":a:.", ":a:"),
+        ("%4a%4A.%20.", "%4a%4A.%20"),
+        ("\\%41\\_\\~\\@\\?\\#", "%41_~@?#"),
+        ("_\u{e9}\u{300}", "_\u{e9}\u{300}"),
+    ];
+    for (written, name) in good {
+        let triple = format!("PREFIX e: <urn:x:> <urn:s> <urn:p> e:{written} ");
+        let end = if written.ends_with('.') && !written.ends_with("a\\.") {
+            ""
+        } else {
+            "."
+        };
+        let data = parse(&format!("{triple}{end}"), Format::Turtle);
+        let object = &data.edges()[0].1;
+        assert_eq!(&**object, format!("urn:x:{name}"), "{written}");
+        let ask = triple.replace("<urn:s>", "ASK { <urn:s>") + "}";
+        let answer = sparql::query(&data, &ask, &QueryOptions::default()).unwrap();
+        assert_eq!(answer.boolean(), Some(true), "{written}");
+    }
+    for written in [".a", "-a", "\u{300}", "\u{b7}"] {
+        let triple = format!("PREFIX e: <urn:x:> <urn:s> <urn:p> e:{written} ");
+        assert!(rdf::parse_dataset(&format!("{triple}."), Format::Turtle, None).is_err());
+        let ask = triple.replace("<urn:s>", "ASK { <urn:s>") + "}";
+        assert!(Query::parse(&ask, None).is_err(), "{written}");
+    }
+    let bad = [
+        (
+            "a%4",
+            1,
+            "invalid percent escape in a prefixed name",
+            "'%' in a local name must start a %HH escape",
+        ),
+        (
+            "%g0",
+            0,
+            "invalid percent escape in a prefixed name",
+            "'%' in a local name must start a %HH escape",
+        ),
+        (
+            "a.\\x",
+            2,
+            "invalid escape \\x in a prefixed name",
+            "invalid escape in a local name",
+        ),
+        (
+            "\\\u{e9}",
+            0,
+            "invalid escape \\\u{e9} in a prefixed name",
+            "invalid escape in a local name",
+        ),
+        (
+            "b\\",
+            1,
+            "unfinished escape in a prefixed name",
+            "invalid escape in a local name",
+        ),
+    ];
+    for (written, at, in_query, in_turtle) in bad {
+        // The name comes after an escape of SPARQL, which is longer than its character.
+        let before = "PREFIX e: <urn:x:> ASK { <urn:\\u0061> e:";
+        match Query::parse(&format!("{before}{written}"), None) {
+            Err(Error::QuerySyntax { position, message }) => {
+                assert_eq!((position, &*message), (before.len() + at, in_query));
+            }
+            other => panic!("{written}: {other:?}"),
+        }
+        let before = "PREFIX e: <urn:x:>\ne:";
+        match rdf::parse_dataset(&format!("{before}{written}"), Format::Turtle, None) {
+            Err(Error::RdfSyntax {
+                offset, message, ..
+            }) => {
+                assert_eq!((offset, &*message), (before.len() + at, in_turtle));
+            }
+            other => panic!("{written}: {:?}", other.map(|_| ())),
+        }
+    }
+}
+
+#[test]
 fn results_have_a_json_form() {
     let s = parse(
         "<http://example.org/a> <http://example.org/p> \"q\\\"uote\"@en , _:b1 , \"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .",

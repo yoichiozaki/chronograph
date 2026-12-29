@@ -16,7 +16,7 @@ use super::ast::*;
 use crate::cancel;
 use crate::error::{self, Error};
 use crate::rdf::iri::{self, is_pn_chars, is_pn_chars_base, is_pn_chars_u};
-use crate::rdf::lex::hex_digits;
+use crate::rdf::lex::{LocalNameError, hex_digits, local_name};
 use crate::rdf::{self, xsd};
 use crate::rdf::{
     BaseDirection, Iri, Literal, RDF_FIRST, RDF_NIL, RDF_REIFIES, RDF_REST, RDF_TYPE, Term,
@@ -323,10 +323,6 @@ impl<'a> Parser<'a> {
         self.text[self.pos..].chars().next()
     }
 
-    fn char_at(&self, at: usize) -> Option<char> {
-        self.text.get(at..).and_then(|s| s.chars().next())
-    }
-
     fn skip_ws(&mut self) {
         let b = self.text.as_bytes();
         while self.pos < b.len() {
@@ -543,49 +539,18 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1; // ':'
         let mut local = String::new();
-        let mut last_good = local.len();
-        let mut pos_good = self.pos;
-        let mut first = true;
-        while let Some(c) = self.peek_char() {
-            if c == '%' {
-                let h1 = self.peek_byte(1);
-                let h2 = self.peek_byte(2);
-                if !(h1.is_some_and(|b| b.is_ascii_hexdigit())
-                    && h2.is_some_and(|b| b.is_ascii_hexdigit()))
-                {
-                    return self.err_at(self.pos, "invalid percent escape in a prefixed name");
-                }
-                local.push_str(&self.text[self.pos..self.pos + 3]);
-                self.pos += 3;
-            } else if c == '\\' {
-                let Some(e) = self.char_at(self.pos + 1) else {
-                    return self.err_at(self.pos, "unfinished escape in a prefixed name");
-                };
-                if !"_~.-!$&'()*+,;=/?#@%".contains(e) {
-                    return self
-                        .err_at(self.pos, format!("invalid escape \\{e} in a prefixed name"));
-                }
-                local.push(e);
-                self.pos += 2;
-            } else if c == '.' && !first {
-                local.push('.');
-                self.pos += 1;
-                first = false;
-                continue;
-            } else if (first && (is_pn_chars_u(c) || c == ':' || c.is_ascii_digit()))
-                || (!first && (is_pn_chars(c) || c == ':'))
-            {
-                local.push(c);
-                self.pos += c.len_utf8();
-            } else {
-                break;
+        match local_name(self.text, self.pos, &mut local) {
+            Ok(end) => self.pos = end,
+            Err((at, LocalNameError::Percent)) => {
+                return self.err_at(at, "invalid percent escape in a prefixed name");
             }
-            first = false;
-            last_good = local.len();
-            pos_good = self.pos;
+            Err((at, LocalNameError::Escape(None))) => {
+                return self.err_at(at, "unfinished escape in a prefixed name");
+            }
+            Err((at, LocalNameError::Escape(Some(e)))) => {
+                return self.err_at(at, format!("invalid escape \\{e} in a prefixed name"));
+            }
         }
-        local.truncate(last_good);
-        self.pos = pos_good;
         Ok(Tok::PName(prefix, local))
     }
 

@@ -102,6 +102,65 @@ pub(crate) fn hex_digits(text: &str, at: usize, n: usize) -> Option<u32> {
     u32::from_str_radix(digits, 16).ok()
 }
 
+/// Why a text is no local name.
+pub(crate) enum LocalNameError {
+    /// `%` without two hexadecimal digits.
+    Percent,
+    /// `\` before a character that needs no escape, or at the end of the text.
+    Escape(Option<char>),
+}
+
+/// Appends the `PN_LOCAL` at byte `start` of `text`, without the escapes of its punctuation, to `out`
+/// and returns its end. It may be empty, and never ends with a `.` that is not escaped. An error
+/// comes with its place.
+pub(crate) fn local_name(
+    text: &str,
+    start: usize,
+    out: &mut String,
+) -> std::result::Result<usize, (usize, LocalNameError)> {
+    const ESCAPED: &str = "_~.-!$&'()*+,;=/?#@%";
+    let mut pos = start;
+    // The end of the name so far, in the text and in `out`.
+    let mut good = (start, out.len());
+    while let Some(c) = text[pos..].chars().next() {
+        match c {
+            '%' => {
+                if hex_digits(text, pos + 1, 2).is_none() {
+                    return Err((pos, LocalNameError::Percent));
+                }
+                out.push_str(&text[pos..pos + 3]);
+                pos += 3;
+            }
+            '\\' => {
+                let escaped = text[pos + 1..].chars().next();
+                let Some(e) = escaped.filter(|&e| ESCAPED.contains(e)) else {
+                    return Err((pos, LocalNameError::Escape(escaped)));
+                };
+                out.push(e);
+                pos += 2;
+            }
+            _ => {
+                let ok = if pos == start {
+                    iri::is_pn_chars_u(c) || c == ':' || c.is_ascii_digit()
+                } else {
+                    iri::is_pn_chars(c) || c == ':' || c == '.'
+                };
+                if !ok {
+                    break;
+                }
+                out.push(c);
+                pos += c.len_utf8();
+                if c == '.' {
+                    continue;
+                }
+            }
+        }
+        good = (pos, out.len());
+    }
+    out.truncate(good.1);
+    Ok(good.0)
+}
+
 /// A cursor over a document.
 pub(crate) struct Lexer<'a> {
     pub(crate) text: &'a str,
