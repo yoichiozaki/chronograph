@@ -1128,6 +1128,10 @@ Versioned knowledge graphs, live queries and exact optimization
   same ID. Unknown nodes in `relabel_nodes`, in the values of the assortativity coefficients and in the labels of the
   Weisfeiler–Lehman hashes raise `NodeNotFoundError`. A call that has been cancelled asks an iterator for no further item, and
   the hash of an empty graph takes no time, however many iterations it has (#782).
+- **Algorithms and their mappings**: two keys that mean the same node, edge or layer (a text and an object of a class that
+  inherits from `str`, say) are an `InvalidValueError`; their values were added up, or the last one won. Matchings may be any
+  mapping. `numeric_assortativity_coefficient` takes plain integers of any size, and a `LabelPropagationResult` has
+  `label(node)` (#828).
 - **Edge lists**: an item of `from_edges` that is a text, a `set` or a mapping is a `TypeError`; `"ab"` was the edge from `a`
   to `b`. The first wrong item is the one that the error is about. `default_weight` is checked also if no edge uses it, in
   `from_networkx` as well (#757).
@@ -1137,7 +1141,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `linear_program` and `multicommodity_flow` refuse integers written as `"+5"`, `"01"` or `"-0"` (#774).
 - **Site and examples**: the Ontology Studio runs or commits any text of SPARQL, whichever example was chosen before. In
   `examples/constellation.py` a city has a distance to itself and to its antipode, and storms count the cities that were cut
-  off before. The playground does not animate if reduced motion is asked for (#775).
+  off before. The playground does not animate if reduced motion is asked for (#775). On the page *Side by side*, a slider goes
+  through the roads by keyboard, and nothing moves before somebody asks for it if reduced motion is wanted (#834).
 - **SPARQL, second check**: `DELETE WHERE` keeps the condition of an empty `GRAPH` block. A long string ends at the first three
   quotes. A named graph exists if it has a triple, not if some edge has its name. The arguments of an unknown function are
   checked for variables that are not grouped, and the variables of a `SERVICE SILENT` stay in scope. `EXISTS` makes no triple
