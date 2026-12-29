@@ -1229,8 +1229,8 @@ MUTATIONS = [
     Mutation(
         "Datalog deletion never rederives facts that still have another derivation",
         DATALOG,
-        "                if found {\n                    fresh.entry(*r).or_default().insert(t.clone());",
-        "                if false && found {\n                    fresh.entry(*r).or_default().insert(t.clone());",
+        "                if found {\n                    fresh.add((*r, t.clone()), || ())?;",
+        "                if false && found {\n                    fresh.add((*r, t.clone()), || ())?;",
         "datalog_deletion_rederives_facts_with_another_derivation",
     ),
     Mutation(
@@ -2380,8 +2380,8 @@ MUTATIONS = [
     Mutation(
         "Datalog deletion never rederives facts that still have another derivation (ontology histories)",
         DATALOG,
-        "                if found {\n                    fresh.entry(*r).or_default().insert(t.clone());",
-        "                if false && found {\n                    fresh.entry(*r).or_default().insert(t.clone());",
+        "                if found {\n                    fresh.add((*r, t.clone()), || ())?;",
+        "                if false && found {\n                    fresh.add((*r, t.clone()), || ())?;",
         "ontology::tests::incremental_reasoning_equals_fresh_reasoning_on_random_histories",
         target="lib",
     ),

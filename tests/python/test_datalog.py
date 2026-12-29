@@ -165,6 +165,24 @@ def check_explanation(d: cg.Datalog, s: cg.Snapshot, steps: list[DatalogStep]) -
 
 
 class DatalogTest(unittest.TestCase):
+    def test_fact_limit_stops_collection_before_the_work_limit(self) -> None:
+        g = cg.Graph()
+        empty = g.commit()
+        g.add_nodes(map(str, range(2000)))
+        s = g.commit()
+        pair = "pair(X, Y) :- node(X), node(Y)."
+        for p in (
+            pair,
+            pair + " pair(X, Y) :- pair(Y, X).",
+            "r(X, Y, N) :- node(X), node(Y), N = count : { node(X), node(Y) }.",
+        ):
+            with self.subTest(program=p):
+                with self.assertRaisesRegex(cg.LimitExceededError, "max_facts"):
+                    cg.datalog(s, p, max_facts=100, max_work=10_000)
+                d = cg.datalog(empty, p, policy="dynamic", max_facts=100, max_work=10_000)
+                with self.assertRaisesRegex(cg.LimitExceededError, "max_facts"):
+                    d.at(s)
+
     def test_history_cut_is_not_an_empty_commit(self) -> None:
         g = cg.Graph()
         p = 'r(X) :- node(X), !node("z").'
@@ -178,8 +196,9 @@ class DatalogTest(unittest.TestCase):
             moved = index.at(cut)
             self.assertEqual(moved.relation("r"), [("a",), ("b",)])
             self.assertEqual(moved.mode, "incremental")
-            for key in ("work", "version_steps", "copied_blocks"):
-                self.assertEqual(moved.stats[key], 0)
+            self.assertEqual(moved.stats["work"], 0)
+            self.assertEqual(moved.stats["version_steps"], 0)
+            self.assertEqual(moved.stats["copied_blocks"], 0)
         step = cg.datalog(cut, p, policy="conservative").at(empty)
         self.assertEqual((step.mode, step.stats["version_steps"]), ("rebuild", 1))
 
@@ -196,7 +215,7 @@ class DatalogTest(unittest.TestCase):
         self.assertEqual(same.stats["work"], 2 + 3 + 1)
         changed = cg.datalog(s, p.replace("min 1", "count"), policy="dynamic").at(t)
         self.assertEqual(changed.relation("r"), [(3,)])
-        # Two writes in the group and two in r, with two scans of the changed group.
+        # Two writes in the group and two in r, with two probes of the changed group.
         self.assertEqual(changed.stats["work"], 6 + 2 + 2 + 2)
 
     def test_conservative_rebuild_names_the_smallest_removed_label(self) -> None:
