@@ -1016,8 +1016,8 @@ MUTATIONS = [
     Mutation(
         "a garbage collection does not see what is left of an interrupted creation of the repository",
         GC,
-        "            if !is_dir && is_temporary(&name.to_string_lossy(), &format!(\".{MARKER}.\")) {\n",
-        "            if is_dir && is_temporary(&name.to_string_lossy(), &format!(\".{MARKER}.\")) {\n",
+        '            if !is_dir && is_temporary(&name.to_string_lossy(), &format!(".{MARKER}.")) {\n',
+        '            if is_dir && is_temporary(&name.to_string_lossy(), &format!(".{MARKER}.")) {\n',
         "repo::gc::tests::what_is_left_of_an_interrupted_creation_is_deleted",
         target="lib",
     ),

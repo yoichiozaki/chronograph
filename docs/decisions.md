@@ -3570,9 +3570,10 @@ order.
        commits merge each other with any decisions, and four things must be true of every rebase. Beside something
        unrelated all comes out as it was, and nobody is asked. An answer stands. What nobody has known does not go
        without a question. What the caller has decided against does not come back. Runs with 80 million such histories,
-       on the machines of the CI, found ten more mistakes, most of them one in a million. After that, the older models of
-       merges (decision 101) ran with 100,000 histories instead of some hundred, with annotated triples and with merges that
-       something else has made. They found six more.
+       on the machines of the CI, found eleven more mistakes, most of them one in a million. (The last one: an answer decides
+       whether something is there, and what it has is then the same as without a question, #772.) After that, the older models
+       of merges (decision 101) ran with 100,000 histories instead of some hundred, with annotated triples and with merges
+       that something else has made. They found six more.
      - Rejected: storing the decisions in the commit. Its ID would depend on how somebody has come to a content, and
        merges that other tools have made would have none.
      - Rejected: a version with conflicts in it, which Dolt keeps in tables. No index could move to it, and every reader
