@@ -9,9 +9,8 @@ use super::lists::{ListSet, Side};
 use super::matcher::Condition;
 use super::syntax::{BinOp, Expr, Nth, Quantifier};
 use super::value::{
-    Key, Shared, Slots, V, among, attrs_map, bool_or_null, cmp_with, combined, decides,
-    decimal_to_int, equal, err, float_to_int, has_label, labels, mean, negated, related, sum,
-    truth,
+    Key, Shared, Slots, V, among, attrs_map, bool_or_null, cmp_with, combined, decimal_to_int,
+    equal, err, float_to_int, has_label, labels, mean, negated, related, sum, truth,
 };
 use super::view::GraphView;
 use crate::algorithms::portable;
@@ -141,8 +140,7 @@ impl<'e> Operands<'e> {
     }
 
     /// Takes the value of the operand that was evaluated and returns the next one to evaluate,
-    /// or `None` once `value` is the value of the chain. An operand is skipped if the value
-    /// before it decides the result.
+    /// or `None` once `value` is the value of the chain.
     #[inline(never)]
     fn take(&mut self, operand: V) -> Result<Option<&'e Expr>> {
         let op = self.op.take();
@@ -165,12 +163,10 @@ impl<'e> Operands<'e> {
                 }
             };
         }
-        while let Some(((op, next), rest)) = self.rest.split_first() {
+        if let Some(((op, next), rest)) = self.rest.split_first() {
             self.rest = rest;
-            if self.comparison || !decides(*op, &self.value)? {
-                self.op = Some(*op);
-                return Ok(Some(next));
-            }
+            self.op = Some(*op);
+            return Ok(Some(next));
         }
         if self.comparison {
             self.value = bool_or_null(self.related);
@@ -274,6 +270,13 @@ impl<'a, G: GraphView> Cx<'a, G> {
             Expr::List(items) => self.list(items, scope, group),
             Expr::Map(items) => self.map(items, scope, group),
             Expr::Neg(x) => self.neg(x, scope, group),
+            Expr::Pos(x) => match self.eval(x, scope, group)? {
+                v @ (V::Int(_) | V::Float(_) | V::Null) => Ok(v),
+                v => Err(err(format!(
+                    "unary + needs a number, not a {}",
+                    v.type_name()
+                ))),
+            },
             Expr::Not(x) => self.not(x, scope, group),
             Expr::Chain(..) | Expr::Compare(..) => self.operators(e, scope, group),
             Expr::IsNull(x, negated) => self.is_null(x, *negated, scope, group),
@@ -282,7 +285,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
             Expr::Case { .. } => self.case(e, scope, group),
             Expr::ListComp { .. } => self.comprehension(e, scope, group),
             Expr::Quantified { .. } => self.quantified(e, scope, group),
-            Expr::Exists(k) => self.exists(*k, scope),
+            Expr::Exists(k, _) => self.exists(k.0, scope),
         }
     }
 
@@ -925,7 +928,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 V::Float(match name {
                     "ceil" => f.ceil(),
                     "floor" => f.floor(),
-                    "round" => f.round(),
+                    "round" => portable::round(f),
                     "sqrt" => f.sqrt(),
                     "exp" => portable::exp(f),
                     _ => portable::ln(f),

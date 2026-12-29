@@ -107,9 +107,13 @@ assert places.column("place") == ["Osaka", "Tokyo", "Fuji"]
 | `(n:City)`, `(n:City:Port)` | nodes with every label: the `label` attribute equals it or the `labels` list attribute contains it |
 | `(n {pop: 37, name: $name})` | nodes whose attributes equal the values |
 | `(a)-[r]->(b)`, `(a)<-[r]-(b)`, `(a)-[r]-(b)` | an edge followed forward, backward or either way; on an undirected graph every direction matches each edge in both orientations |
-| `-->`, `<--`, `--` | the same without a variable |
+| `-->`, `<--`, `--` | the same without a variable; two arrowheads (`<-->`, `<-[r]->`) also match either direction |
 | `[r:ROAD]`, `[r:ROAD\|RAIL]`, `[r {lanes: 2}]` | edges whose `type` attribute is one of the types, and whose attributes equal the values |
 | `[p*]`, `[p*2]`, `[p*1..3]`, `[p*..4]`, `[p*0..]` | 1 or more, exactly 2, 1 to 3, up to 4, 0 or more edges; `p` is the list of edges |
+
+A missing lower bound means 1. A lower bound above the upper bound (`*2..1`, `*..0`)
+matches nothing. A variable already bound to a non-null value must hold a relationship to
+match a single edge.
 
 Within one `MATCH`, an edge is used at most once (openCypher's relationship isomorphism), so
 variable-length patterns enumerate trails and `(a)-->(b)-->(c)-->(a)` finds each directed
@@ -126,22 +130,23 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
 
 ## Expressions
 
-- **Literals**: integers, floats, strings in single or double quotes (with `\n`, `\t`, `\\`,
+- **Literals**: integers, finite floats, strings in single or double quotes (with `\n`, `\t`, `\\`,
   `\'`, `\"`, `\uXXXX` escapes), `true`, `false`, `null`, lists `[1, 2]` and maps `{k: 1}`.
   `$name` is a parameter from `params` (any attribute value, or `None`).
 - **Names** of variables, columns, properties, labels and types are identifiers, or any characters
-  between backquotes: `` n.`zip code` AS `Zip code` ``.
+  between backquotes: `` n.`zip code` AS `Zip code` ``. Double a backquote inside a name.
 - **Access**: `n.key` and `r.key` read attributes (`null` if absent), `m.key` reads a map,
   `list[i]` an element (negative from the end; `null` out of range).
 - **Operators** by precedence: `OR`, `XOR`, `AND`, `NOT`, comparisons (`=`, `<>` or `!=`, `<`,
   `<=`, `>`, `>=`; `1 < x < 5` chains), the predicates `IN`, `STARTS WITH`, `ENDS WITH`,
   `CONTAINS` and `IS [NOT] NULL` (applied left to right, as in openCypher: `x IN list IS NULL`
   is `(x IN list) IS NULL` and `a = x IN list` is `a = (x IN list)`), `+` and `-`, `*`, `/` and
-  `%`, unary `-`. Integer arithmetic is exact and checked (overflow and division by zero are
+  `%`, unary `+` and `-` on numbers. Integer arithmetic is exact and checked (overflow and division by zero are
   errors; `/` truncates); `+` also concatenates strings (with numbers and booleans as text) and
   lists.
 - **Null and logic**: comparisons involving `null` are `null`, `AND`/`OR`/`XOR`/`NOT` use
-  three-valued logic, `x IN list` is `true` if an item equals `x` and otherwise `null` if comparing
+  three-valued logic and require boolean or null operands even in `false AND x` and `true OR x`.
+  `x IN list` is `true` if an item equals `x` and otherwise `null` if comparing
   `x` with an item is `null` (as for a `null` in the list), and `WHERE` keeps only `true`.
   Numbers compare by their exact values across integers and floats
   (`1 = 1.0`, `9223372036854775807 < 9223372036854775808.0`); values of different types are
@@ -182,7 +187,7 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
 | `reverse(x)` | a list or a string, reversed |
 | `range(a, b[, step])` | a list of integers (see below) |
 | `coalesce(x, ...)` | the first argument that is not `null` |
-| `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log` | of a number: `abs` keeps its type, `sign` is an integer, the others are floats |
+| `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log` | of a number: `abs` keeps its type, `sign` is an integer, the others are floats; `round` takes the nearest integer, ties away from zero |
 | `toInteger`, `toFloat`, `toString`, `toLower`, `toUpper`, `trim` | conversions (see below for which return `null` and which raise) |
 | `count(*)`, `count(x)`, `sum`, `avg`, `min`, `max`, `collect` | aggregates (`DISTINCT` allowed: `count(DISTINCT x)`, but not `count(DISTINCT *)`), ignoring `null` |
 

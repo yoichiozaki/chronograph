@@ -723,20 +723,6 @@ pub(crate) fn attrs_map(attrs: Option<&Attrs>) -> V {
     )
 }
 
-/// Whether `x op ...` has the value `x` whatever comes after: `false AND ...`, `true OR ...`. An
-/// error if a logical operator cannot take `x`.
-pub(crate) fn decides(op: BinOp, x: &V) -> Result<bool> {
-    Ok(match op {
-        BinOp::And => truth(x, "AND")? == Some(false),
-        BinOp::Or => truth(x, "OR")? == Some(true),
-        BinOp::Xor => {
-            truth(x, "XOR")?;
-            false
-        }
-        _ => false,
-    })
-}
-
 /// `x op y`.
 #[inline(never)]
 pub(crate) fn combined(op: BinOp, x: V, y: V) -> Result<V> {
@@ -832,7 +818,8 @@ fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
             BinOp::Div if y == 0 => return Err(err("division by zero")),
             BinOp::Div => x.checked_div(y).ok_or_else(overflow)?,
             BinOp::Mod if y == 0 => return Err(err("division by zero")),
-            _ => x.checked_rem(y).ok_or_else(overflow)?,
+            // MIN / -1 overflows, but its remainder is exactly zero.
+            _ => x.wrapping_rem(y),
         }),
         (op, x, y) => match (x.number(), y.number()) {
             (Some(p), Some(q)) => V::Float(match op {

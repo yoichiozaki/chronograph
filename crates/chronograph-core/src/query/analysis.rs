@@ -3,9 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::syntax::{
-    BinOp, Clause, ClauseKind, Expr, NodePat, Pattern, RemoveItem, SetItem, SingleQuery,
-};
+use super::syntax::{BinOp, Clause, ClauseKind, Expr, NodePat, Pattern, RemoveItem, SetItem};
 use super::value::err;
 use crate::attrs::Value;
 use crate::error::{Error, Result};
@@ -62,9 +60,10 @@ pub(crate) fn is_aggregate(name: &str) -> bool {
 /// The direct subexpressions of `e` (not those of subqueries).
 pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
     match e {
-        Expr::Lit(_) | Expr::Null | Expr::Param(_) | Expr::Var(_) | Expr::Exists(_) => Vec::new(),
+        Expr::Lit(_) | Expr::Null | Expr::Param(_) | Expr::Var(_) | Expr::Exists(..) => Vec::new(),
         Expr::Prop(x, _)
         | Expr::Neg(x)
+        | Expr::Pos(x)
         | Expr::Not(x)
         | Expr::IsNull(x, _)
         | Expr::HasLabels(x, _) => vec![x],
@@ -147,7 +146,7 @@ pub(crate) fn no_aggregates(e: &Expr) -> Result<()> {
 /// can read is in the row or belongs to an element in it.
 pub(crate) fn connections_in(e: &Expr) -> Option<&str> {
     match e {
-        Expr::Exists(_) => Some("EXISTS"),
+        Expr::Exists(..) => Some("EXISTS"),
         Expr::Call { name, .. } if DEGREES.contains(&name.as_str()) => Some(name),
         other => children(other).into_iter().find_map(connections_in),
     }
@@ -159,7 +158,7 @@ pub(crate) fn is_fixed(e: &Expr) -> bool {
     fn walk<'e>(e: &'e Expr, bound: &mut Vec<&'e str>) -> bool {
         match e {
             Expr::Var(v) => bound.contains(&v.as_str()),
-            Expr::Exists(_) => false,
+            Expr::Exists(..) => false,
             Expr::Call { name, .. } if is_aggregate(name) => false,
             _ => parts(e).into_iter().all(|(var, x)| {
                 bound.extend(var);
@@ -187,7 +186,7 @@ pub(crate) fn free_vars<'e>(
     ) {
         let names = match e {
             Expr::Var(v) => std::slice::from_ref(v),
-            Expr::Exists(k) => imports.get(*k).map_or(&[][..], Vec::as_slice),
+            Expr::Exists(k, _) => imports.get(k.0).map_or(&[][..], Vec::as_slice),
             _ => &[],
         };
         for v in names.iter().filter(|v| !bound.contains(&v.as_str())) {
@@ -204,9 +203,8 @@ pub(crate) fn free_vars<'e>(
 
 /// The names that `clauses` mention, their subqueries included, and that no comprehension in
 /// them binds: the variables from outside that they read are among them.
-pub(crate) fn mentioned<'q>(clauses: &'q [Clause], subs: &'q [SingleQuery]) -> BTreeSet<&'q str> {
+pub(crate) fn mentioned(clauses: &[Clause]) -> BTreeSet<&str> {
     let mut found = Mentioned {
-        subs,
         bound: Vec::new(),
         names: BTreeSet::new(),
     };
@@ -215,7 +213,6 @@ pub(crate) fn mentioned<'q>(clauses: &'q [Clause], subs: &'q [SingleQuery]) -> B
 }
 
 struct Mentioned<'q> {
-    subs: &'q [SingleQuery],
     /// The variables of the comprehensions around the expression.
     bound: Vec<&'q str>,
     names: BTreeSet<&'q str>,
@@ -231,9 +228,8 @@ impl<'q> Mentioned<'q> {
     fn expr(&mut self, e: &'q Expr) {
         match e {
             Expr::Var(v) => self.name(v),
-            Expr::Exists(k) => {
-                let clauses = self.subs.get(*k).into_iter().flat_map(|q| &q.clauses);
-                clauses.for_each(|c| self.clause(c));
+            Expr::Exists(_, query) => {
+                query.clauses.iter().for_each(|c| self.clause(c));
             }
             _ => {
                 for (var, x) in parts(e) {
@@ -415,8 +411,8 @@ pub(crate) fn ungrouped<'e>(
         };
         match e {
             Expr::Var(v) => free(v, bound),
-            Expr::Exists(k) => imports
-                .get(*k)
+            Expr::Exists(k, _) => imports
+                .get(k.0)
                 .into_iter()
                 .flatten()
                 .find_map(|v| free(v, bound)),
@@ -483,6 +479,7 @@ pub(crate) fn to_columns(e: &Expr, items: &[(Expr, String)]) -> Expr {
                 .collect(),
         ),
         Expr::Neg(x) => Expr::Neg(sub(x)),
+        Expr::Pos(x) => Expr::Pos(sub(x)),
         Expr::Not(x) => Expr::Not(sub(x)),
         Expr::Chain(first, rest) => {
             // The longest start of the chain that is an item, as its column.
@@ -520,6 +517,6 @@ pub(crate) fn to_columns(e: &Expr, items: &[(Expr, String)]) -> Expr {
         | Expr::Null
         | Expr::Param(_)
         | Expr::Var(_)
-        | Expr::Exists(_) => e.clone(),
+        | Expr::Exists(..) => e.clone(),
     }
 }
