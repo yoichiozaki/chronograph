@@ -70,7 +70,7 @@ import threading
 import types
 import unittest
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from typing import Any
+from typing import Any, assert_type
 from xml.etree import ElementTree
 
 import chronograph as cg
@@ -136,6 +136,25 @@ class Ambiguous(Mapping[str, Any]):
 
 
 class Queries(unittest.TestCase):
+    def test_typed_queries(self) -> None:
+        s = _snapshot()
+        rows = sparql.select(s, "SELECT ?who { ?who <age> ?age }", {"age": 25}, base=EX)
+        assert_type(rows, sparql.Solutions)
+        self.assertEqual(rows.value(), EX + "bob")
+        answer = sparql.ask(s, "ASK { <bob> <age> ?age }", {"age": 30}, base=EX)
+        assert_type(answer, bool)
+        self.assertIs(answer, False)
+        graph = sparql.construct(s, "CONSTRUCT WHERE { ?who <age> ?age }", {"age": 25}, base=EX)
+        assert_type(graph, sparql.Triples)
+        self.assertEqual(graph.triples, (rdf.Triple(EX + "bob", EX + "age", rdf.literal(25)),))
+        self.assertIn(graph.triples[0], sparql.construct(s, "DESCRIBE <bob>", base=EX))
+        with self.assertRaises(cg.InvalidValueError):
+            sparql.select(s, "ASK {}")
+        with self.assertRaises(cg.InvalidValueError):
+            sparql.ask(s, "SELECT * {}")
+        with self.assertRaises(cg.InvalidValueError):
+            sparql.construct(s, "ASK {}")
+
     def test_query_forms(self) -> None:
         s = _snapshot()
         rows = sparql.query(

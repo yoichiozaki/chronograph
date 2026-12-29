@@ -14,7 +14,7 @@ Example::
     from chronograph import rdf, sparql
 
     s = rdf.parse('<http://ex/a> <http://ex/knows> <http://ex/b> .', "nt")
-    rows = sparql.query(s, "SELECT ?who { <http://ex/a> <http://ex/knows>+ ?who }")
+    rows = sparql.select(s, "SELECT ?who { <http://ex/a> <http://ex/knows>+ ?who }")
     assert list(rows) == [{"who": "http://ex/b"}]
 """
 
@@ -53,8 +53,11 @@ __all__ = [
     "StandingQuery",
     "Triples",
     "UpdateResult",
+    "ask",
+    "construct",
     "query",
     "query_history",
+    "select",
     "standing_query",
     "to_json",
     "to_xml",
@@ -231,6 +234,60 @@ def query(
     return Triples(tuple(rdf.Triple(*t) for t in _watched(a)))
 
 
+def select(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None = None,
+    *,
+    base: str | None = None,
+    now: datetime.datetime | str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+) -> Solutions:
+    """Run a ``SELECT`` with the arguments of :func:`query`.
+    Raise :class:`~chronograph.InvalidValueError` for another kind of result."""
+    result = query(snapshot, text, params, base=base, now=now, seed=seed, max_solutions=max_solutions)
+    if not isinstance(result, Solutions):
+        raise InvalidValueError("expected a SELECT query")
+    return result
+
+
+def ask(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None = None,
+    *,
+    base: str | None = None,
+    now: datetime.datetime | str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+) -> bool:
+    """Run an ``ASK`` with the arguments of :func:`query`.
+    Raise :class:`~chronograph.InvalidValueError` for another kind of result."""
+    result = query(snapshot, text, params, base=base, now=now, seed=seed, max_solutions=max_solutions)
+    if not isinstance(result, bool):
+        raise InvalidValueError("expected an ASK query")
+    return result
+
+
+def construct(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None = None,
+    *,
+    base: str | None = None,
+    now: datetime.datetime | str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+) -> Triples:
+    """Run a ``CONSTRUCT`` or ``DESCRIBE`` with the arguments of :func:`query`.
+    Raise :class:`~chronograph.InvalidValueError` for another kind of result."""
+    result = query(snapshot, text, params, base=base, now=now, seed=seed, max_solutions=max_solutions)
+    if not isinstance(result, Triples):
+        raise InvalidValueError("expected a CONSTRUCT or DESCRIBE query")
+    return result
+
+
 @dataclass(frozen=True)
 class QueryChanges:
     """The multiset difference of two results, with the destination ``version_id``.
@@ -246,7 +303,7 @@ class StandingQuery:
     """An immutable SPARQL index. Create one with :func:`standing_query`, move a copy with
     :meth:`at`. Every version remains usable. Copies share state and cannot be pickled."""
 
-    __slots__ = ("_native", "_result")
+    __slots__ = ("__weakref__", "_native", "_result")
 
     def __init__(self, native: _StandingSparql) -> None:
         if not isinstance(native, _StandingSparql):
