@@ -641,7 +641,7 @@ assert degrees.diff(moved) == {"a": (2, 3), "d": (1, 2)}      # e is new: cg.dif
 Any two versions of a lineage compare, siblings included; every index has `diff` but
 `PageRankIndex`, whose approximate scores all move a little. The indexes over rules, queries, shapes
 and ontologies below have `changes(other)` instead, which lists what appeared and what disappeared
-([semantics](semantics.md#differences-between-two-versions-of-an-index)). Their `timeline(versions)`
+([semantics](semantics.md#differences-between-two-versions-of-an-index)). Their `timeline` method
 returns a list of those changes, one per snapshot, starting at the index. Each snapshot must be the
 same as or a descendant of the preceding one. An error names the version where the walk failed.
 

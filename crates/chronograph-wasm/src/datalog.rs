@@ -340,8 +340,8 @@ mod tests {
     #[test]
     fn timeline_and_history_keep_typed_facts_and_name_the_failed_version() {
         let mut s = Session::new();
-        let root = ok(&mut s, r#"{"op":"create"}"#);
-        let program = r#"r(1). r(1.0) :- node(_)."#;
+        ok(&mut s, r#"{"op":"create"}"#);
+        let program = "r(1). r(1.0) :- node(_).";
         ok(
             &mut s,
             &format!(r#"{{"op":"index","kind":"datalog","snapshot":1,"program":"{program}"}}"#),
@@ -383,15 +383,16 @@ mod tests {
                 .iter()
                 .any(|span| span.at("row").to_text() == r#"[{"$float":"0x3ff0000000000000"}]"#)
         );
+        let unrelated = ok(&mut s, r#"{"op":"create"}"#);
         let e = err(
             &mut s,
-            r#"{"op":"datalog_timeline","index":2,"snapshots":[3,1]}"#,
+            r#"{"op":"datalog_timeline","index":2,"snapshots":[3,4]}"#,
         );
         assert_eq!(e.at("name").to_text(), r#""LineageError""#);
         assert!(
             e.at("message")
                 .to_text()
-                .contains(crate::testing::text(root.at("version")))
+                .contains(crate::testing::text(unrelated.at("version")))
         );
     }
 
