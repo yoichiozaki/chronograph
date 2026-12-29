@@ -4843,7 +4843,8 @@ fn in_order(r: &QueryResult) -> Vec<String> {
         }
         QueryResult::Boolean(b) => vec![b.to_string()],
         QueryResult::Graph(g) => {
-            let triple = |t: &Triple| format!("{} {} {}", t.subject(), t.predicate(), t.object());
+            let triple =
+                |t: &sparql::Assertion| format!("{} {} {}", t.subject(), t.predicate(), t.object());
             g.iter().map(triple).collect()
         }
     }

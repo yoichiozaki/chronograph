@@ -94,14 +94,14 @@ use crate::cancel::Large;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::rdf::mapping::require_rdf_graph;
-use crate::rdf::{Literal, Term, Triple, xsd};
+use crate::rdf::{Literal, Term, xsd};
 
 use algebra::{Output, TPos};
 use eval::{Dataset, Eval, Random, Row, Settings};
 use store::{GraphSel, Store, Tid};
 
 pub(crate) use change::append;
-pub use results::{QueryResult, Solutions};
+pub use results::{Assertion, QueryResult, Solutions};
 pub use standing::{QueryChanges, StandingQuery, StandingStats, query_history, standing_query};
 pub use update::UpdateStats;
 
@@ -389,9 +389,9 @@ fn evaluate(
 /// A triple of a result graph, `None` if its subject is not an IRI or a blank node or its
 /// predicate not an IRI. Any term can be its object: a triple is not a term, so it does not
 /// count as a level of nesting.
-fn asserted(s: Term, p: Term, o: Term) -> Option<Triple> {
+fn asserted(s: Term, p: Term, o: Term) -> Option<Assertion> {
     match p {
-        Term::Iri(p) if s.is_resource() => Some(Triple::unchecked(s, p, o)),
+        Term::Iri(p) if s.is_resource() => Some(Assertion(s, p, o)),
         _ => None,
     }
 }
@@ -401,9 +401,9 @@ fn construct(
     ev: &mut Eval<'_>,
     rows: &[Row],
     template: &[algebra::TTriple],
-) -> Result<Vec<Triple>> {
+) -> Result<Vec<Assertion>> {
     let mut out = Large::new(Vec::new());
-    let mut seen: Large<HashSet<Triple>> = Large::new(HashSet::new());
+    let mut seen: Large<HashSet<Assertion>> = Large::new(HashSet::new());
     for row in rows {
         ev.store.tick();
         let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
@@ -432,7 +432,7 @@ fn construct(
 
 /// Concise bounded descriptions: the triples of each resource in the default graph, and those
 /// of the blank nodes they lead to.
-fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Triple>> {
+fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Assertion>> {
     let mut resources: Vec<Tid> = Vec::new();
     let mut listed: HashSet<Tid> = HashSet::new();
     for t in targets {
@@ -457,7 +457,7 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Tri
     }
     let graph = ev.dataset.default.clone();
     let mut out = Vec::new();
-    let mut seen: HashSet<Triple> = HashSet::new();
+    let mut seen: HashSet<Assertion> = HashSet::new();
     let mut visited: HashSet<Tid> = HashSet::new();
     let mut queue: Vec<Tid> = resources;
     while let Some(r) = queue.pop() {

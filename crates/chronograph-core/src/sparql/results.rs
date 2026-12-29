@@ -7,7 +7,7 @@ use super::parser::check_variable_name;
 use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rdf::{self, Dataset, Literal, Quad, Term, Triple};
+use crate::rdf::{self, Dataset, Iri, Literal, Quad, Term, Triple};
 
 /// The solutions of a `SELECT` query: the projected variables (without `?`) and one row per
 /// solution, with `None` for an unbound variable.
@@ -101,6 +101,36 @@ impl Solutions {
     }
 }
 
+/// An asserted triple in a result graph. Unlike a triple term, the assertion itself
+/// adds no nesting level. Use `Term::try_from` to check that it fits as a term.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Assertion(pub(super) Term, pub(super) Iri, pub(super) Term);
+
+impl Assertion {
+    /// The subject (an IRI or a blank node).
+    pub fn subject(&self) -> &Term {
+        &self.0
+    }
+
+    /// The predicate.
+    pub fn predicate(&self) -> &Iri {
+        &self.1
+    }
+
+    /// The object.
+    pub fn object(&self) -> &Term {
+        &self.2
+    }
+}
+
+impl TryFrom<Assertion> for Term {
+    type Error = Error;
+
+    fn try_from(Assertion(s, p, o): Assertion) -> Result<Self> {
+        Triple::new(s, p, o).map(Term::from)
+    }
+}
+
 /// The result of a query: solutions (`SELECT`), a boolean (`ASK`) or triples (`CONSTRUCT`,
 /// `DESCRIBE`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,7 +141,7 @@ pub enum QueryResult {
     Boolean(bool),
     /// The triples of a `CONSTRUCT` or `DESCRIBE` query, without duplicates, in the order they
     /// were first produced.
-    Graph(Vec<Triple>),
+    Graph(Vec<Assertion>),
 }
 
 impl QueryResult {
@@ -143,7 +173,7 @@ impl QueryResult {
     }
 
     /// The triples of a `CONSTRUCT` or `DESCRIBE` query.
-    pub fn triples(&self) -> Option<&[Triple]> {
+    pub fn triples(&self) -> Option<&[Assertion]> {
         match self {
             QueryResult::Graph(t) => Some(t),
             _ => None,

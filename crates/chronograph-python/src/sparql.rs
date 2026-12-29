@@ -4,7 +4,7 @@
 mod standing;
 
 use chronograph_core as core;
-use core::rdf::{Term, Triple};
+use core::rdf::Term;
 use core::sparql::{self, QueryOptions, QueryResult, Solutions, UpdateOptions};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
@@ -31,7 +31,7 @@ fn bindings(items: Vec<(String, String)>) -> PyResult<Vec<(String, Term)>> {
         .collect()
 }
 
-fn triple_ids(t: &Triple) -> (String, String, String) {
+fn triple_ids(t: &sparql::Assertion) -> (String, String, String) {
     (
         t.subject().to_node_id(),
         t.predicate().as_str().to_owned(),

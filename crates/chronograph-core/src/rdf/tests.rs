@@ -6,6 +6,111 @@ fn snap(doc: &str, format: Format) -> Snapshot {
     parse(doc, format, &ParseOptions::default(), "").unwrap()
 }
 
+#[test]
+fn borrowed_literals_preserve_their_datatype() {
+    let mut view = LiteralRef {
+        lexical: "x".into(),
+        datatype: xsd::INTEGER,
+        language: Some("en"),
+        direction: None,
+    };
+    assert!(Literal::from_ref(&view).is_err());
+    view.language = Some("EN");
+    assert!(Literal::from_ref(&view).is_err());
+    view.datatype = RDF_LANG_STRING;
+    assert_eq!(Literal::from_ref(&view), Literal::lang("x", "en"));
+    let check = |r: &LiteralRef<'_>| {
+        let t = Term::from(Literal::from_ref(r).unwrap());
+        assert_eq!(Term::from_node_id(&t.to_node_id()), Ok(t));
+    };
+    check(&view);
+    view.direction = Some(BaseDirection::Rtl);
+    assert!(Literal::from_ref(&view).is_err());
+    view.datatype = RDF_DIR_LANG_STRING;
+    check(&view);
+    view.language = None;
+    assert!(Literal::from_ref(&view).is_err());
+    view.direction = None;
+    assert!(Literal::from_ref(&view).is_err());
+    view.datatype = xsd::INTEGER;
+    check(&view);
+}
+
+#[test]
+fn assertions_must_fit_when_converted_to_terms() {
+    use crate::sparql::{self, QueryOptions};
+
+    for depth in [MAX_NESTING - 1, MAX_NESTING] {
+        let object = "<<( <urn:a> <urn:p> ".repeat(depth) + "<urn:x>" + &" )>>".repeat(depth);
+        let s = snap(&format!("<urn:s> <urn:p> {object} ."), Format::NTriples);
+        for query in ["CONSTRUCT WHERE { ?s ?p ?o }", "DESCRIBE <urn:s>"] {
+            let result = sparql::query(&s, query, &QueryOptions::default()).unwrap();
+            let triples = result.triples().unwrap();
+            assert_eq!(triples.len(), 1);
+            assert_eq!(triples[0].object().to_ntriples(), object);
+            let term = Term::try_from(triples[0].clone());
+            assert_eq!(term.is_ok(), depth < MAX_NESTING);
+            match term {
+                Ok(t) => assert_eq!(Term::from_node_id(&t.to_node_id()), Ok(t)),
+                Err(e) => assert!(matches!(e, Error::InvalidArgument(_))),
+            }
+        }
+    }
+}
+
+#[test]
+fn view_reads_records_without_sorting_nodes_or_searching_each_neighbor() {
+    use crate::graph::work::{ATTRIBUTE_MAPS_COMPARED, SORTED_NODE_LISTS, take};
+
+    let mut g = snap("<urn:s> <urn:p> <urn:o> .", Format::NTriples).branch();
+    g.add_nodes((0..256).map(|i| format!("urn:n{i}"))).unwrap();
+    let view = RdfView::new(&g.commit("")).unwrap();
+    take(&SORTED_NODE_LISTS);
+    assert_eq!(view.quads_with_predicate("urn:p").len(), 1);
+    let sorted = take(&SORTED_NODE_LISTS);
+
+    for i in 0..128 {
+        for key in ["urn:p", "urn:q"] {
+            g.add_parallel_edge(
+                "urn:s",
+                &format!("urn:n{i}"),
+                Some(key),
+                1,
+                None::<(&str, crate::Value)>,
+            )
+            .unwrap();
+        }
+    }
+    let view = RdfView::new(&g.commit("")).unwrap();
+    take(&ATTRIBUTE_MAPS_COMPARED);
+    let quads = view.quads_with_subject("urn:s");
+    assert_eq!(quads.len(), 257);
+    assert_eq!((sorted, take(&ATTRIBUTE_MAPS_COMPARED)), (0, 0));
+    assert!(
+        quads
+            .windows(2)
+            .all(|w| (w[0].object(), w[0].predicate()) < (w[1].object(), w[1].predicate()))
+    );
+}
+
+#[test]
+fn unrelated_blank_nodes_cost_only_the_two_calls() {
+    for doc in [
+        "_:a <urn:p> <urn:o> .\n_:b <urn:p> <urn:o> .",
+        "_:a <urn:p> _:a .\n_:b <urn:p> _:b .",
+    ] {
+        let d = parse_dataset(doc, Format::NTriples, None).unwrap();
+        let run = |limit| {
+            d.canonicalize(&CanonicalOptions {
+                work_limit: Some(limit),
+                ..CanonicalOptions::default()
+            })
+        };
+        assert!(matches!(run(1), Err(Error::LimitExceeded(_))));
+        assert_eq!(run(2).unwrap().work(), 2);
+    }
+}
+
 /// A small deterministic generator (xorshift64*) for the randomized tests.
 struct Rng(u64);
 
