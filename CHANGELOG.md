@@ -1151,6 +1151,10 @@ Versioned knowledge graphs, live queries and exact optimization
   a local variable no longer hides that a value is not grouped. Unknown names in `SKIP` and `LIMIT` are errors. In
   `CREATE (a {x: 1, x: null})` the last value counts. `SET r += {}` in a multigraph is a `GraphKindError` like any other `SET`
   of such a relationship. The error of a `DELETE` or `SET a:Label` with several wrong rows is that of the first row (#823).
+- **Standing Cypher queries** and `query_history` raise the errors that a fresh query raises for the properties of a pattern, also
+  where a pattern returns to a node, and when the graph gets the last edge that a trail needs. A change of an attribute counts
+  only for the kind of element that the query reads it from. The work of a query that is evaluated from scratch is counted,
+  too (#814).
 - **RDF, blank nodes**: a new blank node of an update or of `append_into` was lost if the graph had a node, not one of RDF,
   with an ID such as `_:new 1`. After a merge that left gaps in the numbers of equal blank nodes, an update or append closes
   those that concern its own blank nodes (#810).
