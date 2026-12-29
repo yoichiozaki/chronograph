@@ -472,7 +472,7 @@ immediate dominator}` for nodes reachable from `root`, root excluded),
 `pagerank(snapshot, *, damping=0.85, max_iterations=100, tolerance=1e-10)` (a frozen
 `PageRankResult` with `scores`, `iterations`, `converged`, `score(node)`) and
 `label_propagation(snapshot, *, max_iterations=10)` (a `LabelPropagationResult` with `labels`,
-`iterations`, `converged`, `communities()`) depend only on the content: the same content in
+`iterations`, `converged`, `label(node)`, `communities()`) depend only on the content: the same content in
 another lineage or process gives identical results, bit for bit.
 
 ## Incremental analytics: strong components, triangles, cores, flows
@@ -636,8 +636,11 @@ and ontologies below have `changes(other)` instead, which lists what appeared an
 `chronograph.algorithms` holds more than 300 NetworkX-style functions that take a snapshot first
 and node IDs as `str`; `chronograph.generators` builds classic, named and seeded random graphs.
 The [algorithm library](library.md) page lists every function with its method and cost.
+Mappings can be any `collections.abc.Mapping`. Two keys for the same node, ordered pair of
+endpoints or layer raise `InvalidValueError`. In a matching, `{"a": "b", "b": "a"}` names
+one edge. The node weights of `max_weight_clique` accept `__index__`.
 When all measurements are plain `int`s, `numeric_assortativity_coefficient` subtracts them
-before rounding, so `2**53` and `2**53 + 1` remain distinct. Otherwise it reads them as floats.
+before rounding, even for integers outside the float range. Otherwise it reads them as floats.
 
 `linear_program` and `multicommodity_flow` return exact `Fraction`s with a checked certificate
 ([linear programs](linear-programming.md)); a `LinearProgram` can be changed and solved again from

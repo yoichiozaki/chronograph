@@ -8,9 +8,10 @@ use core::algorithms as alg;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 
-use super::advanced::mapping;
-use super::{Out, ToPy, group_refs, groups, ids, pair_refs, pairs, refs, snapshot_result};
-use crate::cancel::{self, Compute, Objects};
+use super::{
+    Out, ToPy, group_refs, groups, ids, node_mapping, pair_refs, pairs, refs, snapshot_result,
+};
+use crate::cancel::{self, Compute};
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
 // ---------------------------------------------------------------------------------------------
@@ -314,8 +315,8 @@ fn could_be_isomorphic<'py>(
 /// ``{node: str(label)}`` from a mapping of node labels.
 fn node_labels(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<HashMap<String, String>>> {
     let Some(obj) = obj else { return Ok(None) };
-    let labels = mapping(obj, "node_labels", |node, label| {
-        Ok((check_id(node, "node")?, label.str()?.to_str()?.to_owned()))
+    let labels = node_mapping(obj, "node_labels", |_, label| {
+        Ok(label.str()?.to_str()?.to_owned())
     })?;
     Ok(Some(labels.into_iter().collect()))
 }
@@ -739,13 +740,9 @@ fn relabel_nodes(
             map.insert(id.to_string(), check_id(&new, "new label")?);
         }
     } else {
-        let mut entries = cancel::entries(mapping)?
-            .ok_or_else(|| PyTypeError::new_err("mapping must be a mapping or a callable"))?;
-        let objects = Objects::default();
-        while let Some(entry) = objects.read(py, &mut entries)? {
-            let (old, new) = entry?;
-            map.insert(check_id(&old, "old label")?, check_id(&new, "new label")?);
-        }
+        map.extend(node_mapping(mapping, "mapping", |_, new| {
+            check_id(&new, "new label")
+        })?);
     }
     Ok(snapshot_result(
         py.compute(move || alg::relabel_nodes(&g, &map)).py()?,

@@ -8,8 +8,9 @@ same content in another lineage or process gives bit-identical scores. Edge weig
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import SupportsIndex
+from typing import SupportsIndex, TypeVar
 
 from chronograph._errors import InvalidValueError, NodeNotFoundError
 from chronograph._interop import _text
@@ -17,6 +18,18 @@ from chronograph._native import Snapshot, _label_propagation, _pagerank
 from chronograph._types import FloatInput
 
 __all__ = ["LabelPropagationResult", "PageRankResult", "label_propagation", "pagerank"]
+
+_T = TypeVar("_T")
+
+
+def _by_node(name: str, entries: Iterable[tuple[str, _T]]) -> dict[str, _T]:
+    result: dict[str, _T] = {}
+    for node, value in entries:
+        node = _text("node", node)
+        if node in result:
+            raise InvalidValueError(f"two of the nodes in {name} have the same ID")
+        result[node] = value
+    return result
 
 
 @dataclass(frozen=True)
@@ -32,11 +45,8 @@ class PageRankResult:
 
     def __post_init__(self) -> None:
         # A class that inherits from str can have its own idea of equality, and a node is known by its ID.
-        if not all(type(node) is str for node in self.scores):
-            scores = {_text("node", node): score for node, score in self.scores.items()}
-            if len(scores) < len(self.scores):
-                raise InvalidValueError("two of the nodes in scores have the same ID")
-            object.__setattr__(self, "scores", scores)
+        if type(self.scores) is not dict or not all(type(node) is str for node in self.scores):
+            object.__setattr__(self, "scores", _by_node("scores", self.scores.items()))
 
     def score(self, node: str) -> float:
         """Score of ``node`` (:class:`~chronograph.NodeNotFoundError`, a ``KeyError``, if it is not in
@@ -57,6 +67,20 @@ class LabelPropagationResult:
     iterations: int
     #: Whether an iteration changed no label (a fixed point: more iterations change nothing).
     converged: bool
+
+    def __post_init__(self) -> None:
+        if type(self.labels) is not dict or not all(
+            type(node) is str and type(label) is str for node, label in self.labels.items()
+        ):
+            entries = ((node, _text("label", label)) for node, label in self.labels.items())
+            object.__setattr__(self, "labels", _by_node("labels", entries))
+
+    def label(self, node: str) -> str:
+        """Label of ``node``; raise ``NodeNotFoundError`` if it is not in the snapshot."""
+        node = _text("node", node)
+        if node not in self.labels:
+            raise NodeNotFoundError(node)
+        return self.labels[node]
 
     def communities(self) -> list[list[str]]:
         """Nodes grouped by label: each community sorted, communities ordered by smallest ID."""

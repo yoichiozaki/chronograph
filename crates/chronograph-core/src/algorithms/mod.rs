@@ -503,6 +503,20 @@ fn square<T: Clone>(n: usize, value: T, count: usize) -> Result<Vec<T>> {
     Ok(vec![value; n * n])
 }
 
+fn duplicate_node(node: &str) -> Error {
+    Error::InvalidArgument(format!("node {node:?} appears more than once"))
+}
+
+fn node_values<T: Copy>(g: &Frozen, pairs: &[(&str, T)]) -> Result<Vec<Option<T>>> {
+    let mut values = vec![None; g.n()];
+    for &(node, value) in pairs {
+        if values[g.index(node)?].replace(value).is_some() {
+            return Err(duplicate_node(node));
+        }
+    }
+    Ok(values)
+}
+
 fn check_positive(name: &str, x: f64) -> Result<()> {
     if x > 0.0 && x.is_finite() {
         Ok(())
@@ -510,5 +524,53 @@ fn check_positive(name: &str, x: f64) -> Result<()> {
         Err(Error::InvalidArgument(format!(
             "{name} must be a positive finite number, got {x}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_node_keys_are_rejected() {
+        let mut g = crate::Graph::undirected();
+        g.add_node("a").unwrap();
+        let s = g.commit("singleton");
+        for (x, y) in [(0, 1), (1, 0)] {
+            let pairs = [("a", x), ("a", y)];
+            assert!(matches!(
+                is_proper_coloring(&s, &pairs),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                max_weight_clique(&s, Some(&[("a", x as u64), ("a", y as u64)])),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+        for (x, y) in [("x", "y"), ("y", "x")] {
+            let labels = [("a", x), ("a", y)];
+            assert!(matches!(
+                harmonic_function(&s, &labels, 1, false),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                local_and_global_consistency(&s, &labels, 0.5, 1, false),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn duplicate_layer_keys_are_rejected() {
+        let mut g = crate::Graph::undirected();
+        g.add_nodes(["a", "b"]).unwrap();
+        let s = g.commit("two nodes");
+        for (x, y) in [("a", "b"), ("b", "a")] {
+            let layers = [(0, vec![x]), (1, vec![]), (0, vec![y])];
+            assert!(matches!(
+                multipartite_layout(&s, &layers, false, 1.0, (0.0, 0.0)),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
     }
 }

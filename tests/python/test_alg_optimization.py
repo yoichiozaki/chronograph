@@ -312,16 +312,16 @@ class Flows(OracleCase):
 
             __hash__ = str.__hash__
 
-        s = cg.from_edges([("a", "b")], directed=False)
         entries = [(("a", "b"), 0), ((Name("a"), "b"), 1)]
-        for demand in ({"a": -1, "b": 1}, {"a": 0, "b": 0}):
-            for order in (entries, entries[::-1]):
-                caps = dict(order)
-                self.assertEqual(len(caps), 2)
-                equal = dict.fromkeys(caps, 1)
-                self.assertEqual(alg.min_cost_flow(s, demand, equal), alg.min_cost_flow(s, demand))
-                with self.assertRaisesRegex(cg.InvalidValueError, "conflicting capacities"):
-                    alg.min_cost_flow(s, demand, caps)
+        for directed in (False, True):
+            s = cg.from_edges([("a", "b")], directed=directed)
+            for demand in ({"a": -1, "b": 1}, {"a": 0, "b": 0}):
+                for order in (entries, entries[::-1]):
+                    caps = dict(order)
+                    self.assertEqual(len(caps), 2)
+                    for capacity in (caps, dict.fromkeys(caps, 1)):
+                        with self.assertRaisesRegex(cg.InvalidValueError, "capacity"):
+                            alg.min_cost_flow(s, demand, capacity)
 
     def test_max_flow_and_cuts(self) -> None:
         for seed, directed in itertools.product(range(8), (False, True)):

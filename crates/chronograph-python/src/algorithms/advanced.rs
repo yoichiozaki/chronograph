@@ -7,33 +7,14 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
-use super::{Out, ToPy, ids, one_or_many, refs};
-use crate::cancel::{Compute, Objects, entries};
+use super::{Out, ToPy, ids, integer_mapping, node_mapping, one_or_many, refs};
+use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
-
-/// What `read` makes of the key and the value of each entry of any mapping, in its order (see
-/// [`entries`]), as long as nothing stops the call.
-pub(super) fn mapping<'py, T>(
-    obj: &Bound<'py, PyAny>,
-    what: &str,
-    mut read: impl FnMut(&Bound<'py, PyAny>, Bound<'py, PyAny>) -> PyResult<T>,
-) -> PyResult<Vec<T>> {
-    let mut entries =
-        entries(obj)?.ok_or_else(|| PyTypeError::new_err(format!("{what} must be a mapping")))?;
-    let objects = Objects::default();
-    let mut out = Vec::new();
-    while let Some(entry) = objects.read(obj.py(), &mut entries)? {
-        let (key, value) = entry?;
-        out.push(read(&key, value)?);
-    }
-    Ok(out)
-}
 
 /// `(node, float)` pairs of a mapping keyed by node ID.
 fn float_items(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<(String, f64)>> {
-    mapping(obj, what, |k, v| {
-        let node = check_id(k, what)?;
-        Ok((node, arg::read(&v, &format_args!("a value in {what}"))?))
+    node_mapping(obj, what, |_, v| {
+        arg::read(&v, &format_args!("a value in {what}"))
     })
 }
 
@@ -123,23 +104,22 @@ fn classify<'py>(
 ) -> Out<'py> {
     let keys = PyDict::new(py);
     let mut objects: Vec<(String, Bound<'py, PyAny>)> = Vec::new();
-    let pairs: Vec<(String, String)> = mapping(labels, "labels", |node, label| {
-        let node = check_id(node, "labels")?;
+    let pairs = node_mapping(labels, "labels", |node, label| {
         let key = match keys.get_item(&label)? {
             Some(k) => {
                 let k = k.extract::<usize>()?;
-                if node < objects[k].0 {
-                    objects[k] = (node.clone(), label);
+                if node < objects[k].0.as_str() {
+                    objects[k] = (node.to_owned(), label);
                 }
                 k
             }
             None => {
                 keys.set_item(&label, objects.len())?;
-                objects.push((node.clone(), label));
+                objects.push((node.to_owned(), label));
                 objects.len() - 1
             }
         };
-        Ok((node, key.to_string()))
+        Ok(key.to_string())
     })?;
     let result = py
         .compute(move || {
@@ -684,7 +664,8 @@ fn markov_blanket<'py>(
         .to_py(py)
 }
 
-/// ``(clique, weight)`` of a maximum weight clique (node ``weights``, default 1 each).
+/// ``(clique, weight)`` of a maximum weight clique (nonnegative integer node ``weights``
+/// accepting ``__index__``, default 1 each).
 #[pyfunction]
 #[pyo3(signature = (snapshot, weights = None))]
 fn max_weight_clique<'py>(
@@ -695,8 +676,8 @@ fn max_weight_clique<'py>(
     let g = snapshot.inner.clone();
     let weights: Option<Vec<(String, u64)>> = weights
         .map(|w| {
-            mapping(w, "weights", |k, v| {
-                Ok((check_id(k, "weights")?, crate::check_weight(&v)?))
+            node_mapping(w, "weights", |_, v| {
+                crate::check_weight(crate::arg::to_int(&v, &"weight", "an int")?.as_any())
             })
         })
         .transpose()?;
@@ -1000,10 +981,7 @@ fn multipartite_layout<'py>(
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
     let horizontal = align_horizontal(align)?;
-    let layers: Vec<(i64, Vec<String>)> = mapping(subset_key, "subset_key", |key, members| {
-        let layer = arg::read(key, &"a layer of subset_key")?;
-        Ok((layer, ids(&members, "layer")?))
-    })?;
+    let layers = integer_mapping(subset_key, "subset_key", |members| ids(&members, "layer"))?;
     py.compute(move || {
         let layers: Vec<(i64, Vec<&str>)> = layers.iter().map(|(k, v)| (*k, refs(v))).collect();
         alg::multipartite_layout(&g, &layers, horizontal, scale, center)

@@ -59,20 +59,15 @@ pub fn max_weight_clique(
     let n = g.n();
     let weight: Vec<u128> = match weights {
         None => vec![1; n],
-        Some(pairs) => {
-            let mut w: Vec<Option<u128>> = vec![None; n];
-            for &(id, x) in pairs {
-                w[g.index(id)?] = Some(u128::from(x));
-            }
-            w.iter()
-                .enumerate()
-                .map(|(v, x)| {
-                    x.ok_or_else(|| {
-                        Error::InvalidArgument(format!("node {:?} has no weight", &*g.ids[v]))
-                    })
+        Some(pairs) => super::node_values(&g, pairs)?
+            .into_iter()
+            .enumerate()
+            .map(|(v, x)| {
+                x.map(u128::from).ok_or_else(|| {
+                    Error::InvalidArgument(format!("node {:?} has no weight", &*g.ids[v]))
                 })
-                .collect::<Result<_>>()?
-        }
+            })
+            .collect::<Result<_>>()?,
     };
     let adj = |u: usize, v: usize| u != v && g.has_edge(u, v);
     let mut order: Vec<usize> = (0..n).collect();
