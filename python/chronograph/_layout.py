@@ -563,12 +563,13 @@ class _Statements:
     def merged(self, ours: str, base: str, theirs: str) -> str:
         """The statements of ``ours`` with those that ``theirs`` has added, changed or removed. One that both have
         changed is written anew, unless that of a side says the same."""
-        sides = []
-        for text in (ours, base, theirs):
+
+        def side(text: str) -> _Side:
             blocks, tail = split(text)
             known = prefixes(self._document("".join(self._directives(blocks))), base=self.iri)
-            sides.append(_Side(blocks, tail, known))
-        return self._level(*sides, None)
+            return _Side(blocks, tail, known)
+
+        return self._level(side(ours), side(base), side(theirs), None)
 
     def _document(self, text: str) -> Document:
         return Document("", text.encode(), self.format)
@@ -700,16 +701,15 @@ class _Statements:
         return replace(block, before=before, after=after)
 
     def _combined_graph(self, o: Block, b: Block, t: Block) -> Block:
-        sides = []
-        for block in (o, b, t):
+        def side(block: Block) -> _Side:
             blocks, tail = split(block.graph[1]) if block.graph is not None else ([], "")
             blocks = [replace(inner, prolog=block.prolog) for inner in blocks]
-            known = prefixes(self._document(block.prolog), base=self.iri)
-            sides.append(_Side(blocks, tail, known))
+            return _Side(blocks, tail, prefixes(self._document(block.prolog), base=self.iri))
+
         model = o if o.graph is not None else t
         assert model.graph is not None
         start, _, end = model.graph
-        inside = self._level(*sides, start)
+        inside = self._level(side(o), side(b), side(t), start)
         if (o.graph is None or t.graph is None) and not split(inside)[0]:
             return _NOTHING
         return replace(model, statement=start + inside + end, graph=(start, inside, end))
@@ -751,7 +751,8 @@ class _Statements:
                 return _BLANK.sub(lambda m: names.get(m.group(), m.group()), part) if part[0] in "_<" else part
 
             for q in unit.quads:
-                quads.append(Quad(*map(renamed, q[:3]), None if inside else q.graph))
+                s, p, o = map(renamed, q[:3])
+                quads.append(Quad(s, p, o, None if inside else q.graph))
         if not quads:
             return _NOTHING
         text = rdf.serialize(

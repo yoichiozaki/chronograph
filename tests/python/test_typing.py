@@ -178,7 +178,7 @@ class Types(unittest.TestCase):
         refused: list[Callable[[], object]] = [
             lambda: program.cost(rounded),  # type: ignore[arg-type]
             lambda: program.set_cost(half, 1),  # type: ignore[arg-type]
-            lambda: program.add_constraint({rounded: 1}, "<=", 1),  # type: ignore[dict-item]
+            lambda: program.add_constraint({rounded: 1}, "<=", 1),  # type: ignore[arg-type]
             lambda: program.set_cost(0, rounded),  # type: ignore[arg-type]
             lambda: alg.earliest_arrival_times(s, "a", half),  # type: ignore[arg-type]
             lambda: alg.astar_path_length(s, "a", "b", lambda u, v: rounded),  # type: ignore[arg-type, return-value]

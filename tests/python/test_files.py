@@ -64,8 +64,8 @@ def run(*args: str | Path, status: int = 0, cwd: Path | None = None) -> tuple[st
     return done.stdout, done.stderr
 
 
-def document(text: str, format: str = "turtle", encoding: str = "utf-8") -> _files.Document:
-    return _files.Document("zoo", text.encode(encoding), format)
+def document(text: str, format: str = "turtle", encoding: str = "utf-8") -> _layout.Document:
+    return _layout.Document("zoo", text.encode(encoding), format)
 
 
 def merged(ours: str, base: str, theirs: str, **options: object) -> tuple[str, list[str]]:
@@ -543,7 +543,7 @@ class Files(unittest.TestCase):
             # Every blank node says something that no other one says.
             quads = rdf.parse_dataset(text, format)
             inner = {q.subject: q.object for q in quads if q.subject.startswith("_:")}
-            return {" ".join(str(inner.get(part, part)) for part in q) for q in quads}
+            return {" ".join(str(part if part is None else inner.get(part, part)) for part in q) for q in quads}
 
         for round in range(120):
             format = rng.choice(["turtle", "trig"])

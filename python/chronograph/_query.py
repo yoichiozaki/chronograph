@@ -132,7 +132,12 @@ def _plan(found: tuple[tuple[tuple[Any, ...], ...], bool, str | None, str]) -> Q
 
 
 def _steps(found: tuple[tuple[Any, ...], ...]) -> tuple[PlanStep, ...]:
-    return tuple(PlanStep(*step, _steps(steps)) for *step, steps in found)
+    return tuple(map(_step, found))
+
+
+def _step(found: tuple[Any, ...]) -> PlanStep:
+    kind, part, binds, access, lookup, estimate, rows, tried, steps = found
+    return PlanStep(kind, part, binds, access, lookup, estimate, rows, tried, _steps(steps))
 
 
 def explain(

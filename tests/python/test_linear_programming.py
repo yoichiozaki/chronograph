@@ -959,10 +959,6 @@ class Scenarios(HighsTestCase):
         self.assertEqual(found, [True] * 80)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def moved(lp: alg.LinearProgram, change: Callable[[alg.LinearProgram], object]) -> alg.LinearProgramResult:
     """The solution of `lp` after `change`, from scratch."""
     other = lp.copy()
@@ -1139,3 +1135,7 @@ class Names(unittest.TestCase):
             with self.subTest(message), self.assertRaisesRegex(error, message):
                 call()
         self.assertEqual((lp.variable_names, lp.constraint_names), (["x", "y"], ["c"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
