@@ -162,6 +162,8 @@ impl Bucket {
     /// The entries in neighbor order.
     #[inline]
     pub(crate) fn view(&self) -> Neighbors<'_> {
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::BUCKET_VIEWS, 1);
         match self {
             Bucket::Flat(a) => Neighbors {
                 first: a,
@@ -503,7 +505,11 @@ impl<'a> Neighbors<'a> {
         if i >= self.len {
             return None;
         }
-        let k = self.rest.partition_point(|b| b.start <= i);
+        let k = self.rest.partition_point(|b| {
+            #[cfg(test)]
+            crate::graph::work::add(&crate::graph::work::BLOCKS_COMPARED, 1);
+            b.start <= i
+        });
         let block = &self.rest[k - 1];
         block.entries.get(i - block.start)
     }

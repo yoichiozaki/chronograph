@@ -455,6 +455,19 @@ class PolynomialTests(OracleCase):
         with self.assertRaises(cg.GraphKindError):
             alg.tutte_polynomial(gen.cycle_graph(3, directed=True))
 
+    def test_only_the_chromatic_polynomial_counts_self_loops(self) -> None:
+        for loop, coefficients in ((False, [0, 1]), (True, [0])):
+            g = cg.Graph(directed=False)
+            g.add_node("a")
+            if loop:
+                g.add_edge("a", "a", 2)
+            s = g.commit("one node")
+            self.assertEqual(alg.chromatic_polynomial(s), coefficients)
+            self.assertEqual(sum(coefficients), count_colorings(s, 1))
+            self.assertEqual(alg.optimal_coloring(s), {"a": 0})
+            self.assertEqual(alg.chromatic_number(s), 1)
+            self.assertTrue(alg.is_proper_coloring(s, {"a": 0}))
+
 
 def communicability_betweenness_reference(s: cg.Snapshot) -> dict[str, float]:
     """NetworkX's formula with exp(A) as a Taylor series (independent of the eigen solver)."""
@@ -569,6 +582,14 @@ class MiscTests(OracleCase):
                     )
                     best = max(totals) if maximize else min(totals)
                     self.assertEqual(sum(exact[i][j] for i, j in zip(r, c, strict=True)), best)
+
+    def test_hyperanf_stays_cumulative_across_estimator_switch(self) -> None:
+        nodes = sorted(map(str, range(20)))
+        s = cg.from_edges([(nodes[0], u) for u in nodes[1:-1]] + [(nodes[1], nodes[-1])], directed=True)
+        self.assertEqual(alg.neighborhood_function(s, exact=True), [20, 39, 40])
+        counts = alg.neighborhood_function(s, log2m=4, seed=1549)
+        self.assertEqual(counts, sorted(counts))
+        self.assertGreaterEqual(alg.effective_diameter(s, alpha=1.0, log2m=4, seed=1549), 1.0)
 
     def test_neighborhood_function(self) -> None:
         for directed in (False, True):
@@ -837,6 +858,22 @@ class LayoutTests(unittest.TestCase):
             for other, parameters in others:
                 with self.assertRaises(cg.InvalidValueError):
                     other(s, **parameters)
+
+    def test_extreme_shell_and_spiral_parameters(self) -> None:
+        s = gen.empty_graph(4)
+        pos = alg.shell_layout(s, [["0", "1"], ["2"], ["3"]], scale=sys.float_info.max, rotate=0.0)
+        self.assertEqual(pos["3"], (sys.float_info.max, 0.0))
+        pair = gen.empty_graph(2)
+        for angle in (1e20, 1e308):
+            pos = alg.shell_layout(pair, rotate=angle)
+            for u, sign in (("0", 1), ("1", -1)):
+                self.assertAlmostEqual(pos[u][0], sign * math.cos(angle))
+                self.assertAlmostEqual(pos[u][1], sign * math.sin(angle))
+            pos = alg.shell_layout(pair, [["0"], ["1"]], rotate=angle)
+            self.assertAlmostEqual(pos["1"][0], math.cos(angle) ** 2 - 0.5)
+            self.assertAlmostEqual(pos["1"][1], math.sin(angle) * math.cos(angle))
+            spiral = alg.spiral_layout(s, resolution=angle)
+            self.assertEqual(len(set(spiral.values())), 4)
 
     def test_force_directed_layouts_separate_communities(self) -> None:
         g = cg.Graph(directed=False)

@@ -28,10 +28,6 @@ struct Params {
 
 var<workgroup> scratch: array<f32, 256>;
 
-fn vertex(wid: vec3<u32>, groups: vec3<u32>, lid: u32) -> u32 {
-    return (wid.y * groups.x + wid.x) * 256u + lid;
-}
-
 // Sums `scratch` over the workgroup; every invocation must call it (uniform control flow).
 fn workgroup_sum(lid: u32, value: f32) -> f32 {
     scratch[lid] = value;

@@ -9,7 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashSet, VecDeque};
 
-use super::components::check_pairs;
+use super::components::{Pairs, check_pairs, path_ids};
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search, step};
 use super::{NodeMap, Nodes, Path, square, to_ids, to_map};
@@ -376,19 +376,20 @@ pub fn all_pairs_shortest_path_length(
     if cutoff.is_none() {
         check_pairs::<u128>(&g)?;
     }
-    Ok(to_map(
-        &g,
-        (0..g.n()).map(|s| {
-            let tree = search(&g, &[s], weighted, false, cutoff, None);
-            let row = to_map(
-                &g,
-                (0..g.n())
-                    .filter(|&v| tree.dist[v] != INF)
-                    .map(|v| (v, tree.dist[v])),
-            );
-            (s, row)
-        }),
-    ))
+    let mut pairs = Pairs::default();
+    let mut out = Large::new(NodeMap::new());
+    for s in 0..g.n() {
+        let tree = search(&g, &[s], weighted, false, cutoff, None);
+        pairs.add_row::<u128>(tree.dist.iter().filter(|&&d| d != INF).count(), 0)?;
+        let row = to_map(
+            &g,
+            (0..g.n())
+                .filter(|&v| tree.dist[v] != INF)
+                .map(|v| (v, tree.dist[v])),
+        );
+        out.insert(g.id(s), row);
+    }
+    Ok(out.into_inner())
 }
 
 /// One shortest path between every ordered pair of connected nodes, up to `cutoff`.
@@ -402,19 +403,23 @@ pub fn all_pairs_shortest_path(
     if cutoff.is_none() {
         check_pairs::<Path>(&g)?;
     }
-    Ok(to_map(
-        &g,
-        (0..g.n()).map(|s| {
-            let tree = search(&g, &[s], weighted, false, cutoff, None);
-            let row = to_map(
-                &g,
-                (0..g.n())
-                    .filter(|&v| tree.dist[v] != INF)
-                    .map(|v| (v, ids_path(&g, &tree.path(v)))),
-            );
-            (s, row)
-        }),
-    ))
+    let mut pairs = Pairs::default();
+    let mut out = Large::new(NodeMap::new());
+    for s in 0..g.n() {
+        let tree = search(&g, &[s], weighted, false, cutoff, None);
+        pairs.add_row::<Path>(
+            tree.dist.iter().filter(|&&d| d != INF).count(),
+            path_ids(&tree.pred, |v| tree.dist[v] != INF),
+        )?;
+        let row = to_map(
+            &g,
+            (0..g.n())
+                .filter(|&v| tree.dist[v] != INF)
+                .map(|v| (v, ids_path(&g, &tree.path(v)))),
+        );
+        out.insert(g.id(s), row);
+    }
+    Ok(out.into_inner())
 }
 
 /// All-pairs distances by the Floyd–Warshall recurrence on a dense matrix: `O(n^3)` time,
@@ -1005,6 +1010,9 @@ mod tests {
 
     use super::super::cycles::all_simple_paths;
     use super::super::rng::Rng;
+    use super::super::{
+        MEMORY, all_pairs_bellman_ford_path_length, all_pairs_dijkstra_path_length, johnson,
+    };
     use super::*;
     use crate::graph::Graph;
 
@@ -1051,6 +1059,52 @@ mod tests {
             .map(|&(u, v, w)| (refs[u], refs[v], w))
             .collect();
         (snapshot(directed, &refs, &named), edges)
+    }
+
+    /// What the maps hold: IDs and values, and the IDs in the values.
+    fn held<T>(result: &NodeMap<NodeMap<T>>, ids: impl Fn(&T) -> usize) -> u128 {
+        let id = size_of::<std::sync::Arc<str>>();
+        let values = result.values().flat_map(NodeMap::values);
+        values
+            .map(|x| (size_of::<(std::sync::Arc<str>, T)>() + ids(x) * id) as u128)
+            .sum()
+    }
+
+    /// `f` runs if there is memory for just its result, and is refused with one byte less.
+    fn needs_what_it_holds<T>(
+        f: impl Fn() -> Result<NodeMap<NodeMap<T>>>,
+        ids: impl Fn(&T) -> usize,
+    ) {
+        let bytes = held(&f().unwrap(), ids);
+        MEMORY.set(bytes);
+        let enough = f().is_ok();
+        MEMORY.set(bytes - 1);
+        let less = f().err();
+        MEMORY.set(u128::MAX);
+        assert!(enough, "{bytes}");
+        assert!(matches!(less, Some(Error::LimitExceeded(_))), "{less:?}");
+    }
+
+    #[test]
+    fn results_for_all_pairs_are_bounded_by_what_they_hold() {
+        // On a chain no two nodes reach each other both ways.
+        let names: Vec<String> = (0..12).map(|i| format!("{i:02}")).collect();
+        let arcs: Vec<(&str, &str, u64)> = names.windows(2).map(|w| (&*w[0], &*w[1], 1)).collect();
+        let mut rng = Rng::new(779);
+        let mut cases = vec![snapshot(true, &[], &arcs)];
+        for i in 0..20 {
+            cases.push(random_snapshot(&mut rng, i % 2 == 0, 10, 14, 3).0);
+        }
+        for s in &cases {
+            for limit in [None, Some(2)] {
+                needs_what_it_holds(|| all_pairs_shortest_path_length(s, true, limit), |_| 0);
+                needs_what_it_holds(|| all_pairs_shortest_path(s, true, limit), Vec::len);
+                let limit = limit.map(|k| k as f64);
+                needs_what_it_holds(|| all_pairs_dijkstra_path_length(s, "cost", limit), |_| 0);
+            }
+            needs_what_it_holds(|| all_pairs_bellman_ford_path_length(s, "cost"), |_| 0);
+            needs_what_it_holds(|| johnson(s, "cost"), Vec::len);
+        }
     }
 
     /// All-pairs distances by Floyd–Warshall (`None` if unreachable).

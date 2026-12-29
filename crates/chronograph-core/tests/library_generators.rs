@@ -277,3 +277,36 @@ fn zero_sizes_respect_the_documented_domains() {
     assert_eq!(full_rary_tree(0, 1).unwrap().node_count(), 1);
     assert_eq!(full_rary_tree(3, 0).unwrap().node_count(), 0);
 }
+
+/// A grid without columns once ran through all its rows, where nothing could stop it.
+#[test]
+fn grids_without_nodes_return_at_once() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (m, n) in [(usize::MAX, 0), (0, usize::MAX), (0, 0)] {
+            let _ = tx.send(grid_2d_graph(m, n).unwrap().node_count());
+        }
+    });
+    for _ in 0..3 {
+        let limit = std::time::Duration::from_secs(600);
+        assert_eq!(rx.recv_timeout(limit), Ok(0));
+    }
+}
+
+/// The matrix of fewer than two blocks does not hold both probabilities.
+#[test]
+fn planted_partitions_check_both_probabilities() {
+    for l in 0..3 {
+        for bad in [-1.0, 2.0, f64::NAN] {
+            for (p_in, p_out) in [(bad, 0.5), (0.5, bad)] {
+                let result = planted_partition_graph(l, 1, p_in, p_out, 0);
+                assert!(
+                    matches!(result, Err(Error::InvalidArgument(_))),
+                    "{l} blocks, {p_in}, {p_out}"
+                );
+            }
+        }
+        let s = planted_partition_graph(l, 1, 0.0, 1.0, 0).unwrap();
+        assert_eq!((s.node_count(), s.edge_count()), (l, l / 2));
+    }
+}

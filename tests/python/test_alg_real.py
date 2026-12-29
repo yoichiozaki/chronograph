@@ -11,6 +11,7 @@ import itertools
 import math
 import random
 import unittest
+from collections.abc import Sequence
 from typing import Any
 
 import chronograph as cg
@@ -161,6 +162,28 @@ class RealCosts(OracleCase):
                         self.assertEqual(float(sum(g[a][b]["cost"] for a, b in itertools.pairwise(path))), want[v])
         self.assertTrue(20 < negative < 100, negative)
 
+    def test_sources_are_reached_whatever_the_cutoff(self) -> None:
+        arcs = [("a", "b", 0), ("b", "c", 1)]
+        g = cg.Graph(directed=True)
+        g.add_nodes(["a", "b", "c"])
+        g.add_edges(arcs)
+        s, other = g.commit(), nx.DiGraph()
+        other.add_weighted_edges_from(arcs)
+        for cutoff in (-1, -0.5, -math.inf, -(2**70), 0, 0.0, 1):
+            with self.subTest(cutoff=cutoff):
+                self.assertEqual(
+                    alg.single_source_dijkstra(s, "a", cutoff=cutoff),
+                    nx.single_source_dijkstra(other, "a", cutoff=cutoff),
+                )
+                self.assertEqual(
+                    alg.multi_source_dijkstra_path_length(s, ["a", "c"], cutoff=cutoff),
+                    nx.multi_source_dijkstra_path_length(other, {"a", "c"}, cutoff=cutoff),
+                )
+                self.assertEqual(
+                    alg.all_pairs_dijkstra_path_length(s, cutoff=cutoff),
+                    dict(nx.all_pairs_dijkstra_path_length(other, cutoff=cutoff)),
+                )
+
     def test_spanning_edges_match_networkx(self) -> None:
         for seed in range(25):
             snap, g = cost_pair(300 + seed, 10, 22, directed=False, negative=True)
@@ -175,7 +198,129 @@ class RealCosts(OracleCase):
             alg.minimum_spanning_edges(cg.Graph().commit(), weight="cost")
 
 
+def chain(costs: Sequence[float]) -> cg.Snapshot:
+    """The directed path ``000 -> 001 -> ...`` with these costs."""
+    g = cg.Graph(directed=True)
+    ids = [f"{i:03}" for i in range(len(costs) + 1)]
+    g.add_nodes(ids)
+    for u, v, cost in zip(ids, ids[1:], costs, strict=False):
+        g.add_edge(u, v, 1, {"weight": cost})
+    return g.commit()
+
+
+class LargeCosts(unittest.TestCase):
+    def test_integer_cutoffs_are_exact(self) -> None:
+        for cost in (2**53, 2**53 + 1, 2**53 + 4, 2**60 + 129, 2**64 - 1):
+            g = cg.Graph(directed=True)
+            g.add_nodes(["a", "b", "c"])
+            g.add_edges([("a", "b", cost), ("b", "c", 1)])
+            s = g.commit()
+            for cutoff in (cost + d for d in range(-3, 4)):
+                with self.subTest(cost=cost, cutoff=cutoff):
+                    want = alg.single_source_shortest_path_length(s, "a", cutoff=cutoff)
+                    self.assertEqual(want.keys(), {"a"} | {v for v, d in (("b", cost), ("c", cost + 1)) if d <= cutoff})
+                    rounded = {v: float(d) for v, d in want.items()}
+                    self.assertEqual(alg.single_source_dijkstra_path_length(s, "a", cutoff=cutoff), rounded)
+                    dist, paths = alg.single_source_dijkstra(s, "a", cutoff=cutoff)
+                    self.assertEqual((dist, paths.keys()), (rounded, rounded.keys()))
+                    self.assertEqual(alg.multi_source_dijkstra_path_length(s, ["a"], cutoff=cutoff), rounded)
+                    self.assertEqual(
+                        alg.all_pairs_dijkstra_path_length(s, cutoff=cutoff),
+                        {"a": rounded, "b": {"b": 0.0, "c": 1.0}, "c": {"c": 0.0}},
+                    )
+        # Units of 1/2 and of 2**70, and a float, which stays what it is.
+        cases: tuple[tuple[list[float], float, int], ...] = (
+            ([2**53 + 1, 0.5], 2**53 + 1, 2),
+            ([2**53 + 1, 0.5], 2**53 + 2, 3),
+            ([2.0**70, 2.0**70], 2**70 - 1, 1),
+            ([2.0**70, 2.0**70], 2**71 - 1, 2),
+            ([2.0**70, 2.0**70], 2**71 + 1, 3),
+            ([2**53 + 4], float(2**53 + 3), 2),
+            ([0.5, 0.5], 1, 3),
+        )
+        for costs, limit, reached in cases:
+            with self.subTest(costs=costs, cutoff=limit):
+                got = alg.single_source_dijkstra_path_length(chain(costs), "000", cutoff=limit)
+                self.assertEqual(len(got), reached)
+
+    def test_numbers_of_other_types_as_cutoffs(self) -> None:
+        class Refusing:
+            """As NumPy's arrays that hold one float."""
+
+            def __index__(self) -> int:
+                raise TypeError("only integers")
+
+            def __float__(self) -> float:
+                return 1.5
+
+        class Both:
+            """As NumPy's integers."""
+
+            def __index__(self) -> int:
+                return 2**53 + 3
+
+            def __float__(self) -> float:
+                return float(2**53 + 3)
+
+        s = chain([1.5, 2**53 + 4])
+        self.assertEqual(len(alg.single_source_dijkstra_path_length(s, "000", cutoff=Refusing())), 2)
+        self.assertEqual(len(alg.single_source_dijkstra_path_length(s, "001", cutoff=Both())), 1)
+        with self.assertRaises(TypeError):
+            alg.single_source_dijkstra_path_length(s, "000", cutoff=True)
+
+    def test_whole_costs_of_any_size_add_up_exactly(self) -> None:
+        for power in (52, 63, 64, 65, 120, 1022):
+            x = 2.0**power
+            for costs in ([x, 1, -x], [x, x, 1, -x, -x], [-x, 3.0, -1, x], [x, 1, 1, 1, x / 2**52]):
+                s = chain(costs)
+                sums = [float(sum(map(int, costs[:i]))) for i in range(len(costs) + 1)]
+                want = {f"{i:03}": d for i, d in enumerate(sums)}
+                with self.subTest(power=power, costs=costs):
+                    self.assertEqual(alg.bellman_ford_path_length(s, "000", f"{len(costs):03}"), sums[-1])
+                    self.assertEqual(alg.single_source_bellman_ford(s, "000")[0], want)
+                    self.assertEqual(alg.all_pairs_bellman_ford_path_length(s)["000"], want)
+                    if min(costs) >= 0:
+                        self.assertEqual(alg.single_source_dijkstra_path_length(s, "000"), want)
+        # Only the sum of all three is a float.
+        s = chain([2.0**1023, 2.0**1023, -(2.0**1023)])
+        self.assertEqual(alg.bellman_ford_path_length(s, "000", "003"), 2.0**1023)
+        with self.assertRaises(cg.LimitExceededError):
+            alg.bellman_ford_path_length(s, "000", "002")
+
+    def test_paths_from_a_chain_hold_as_many_ids_as_documented(self) -> None:
+        for n in (1, 2, 7, 30):
+            s = chain([0.5] * (n - 1))
+            for table in (alg.single_source_dijkstra(s, "000")[1], alg.single_source_bellman_ford(s, "000")[1]):
+                self.assertEqual(sum(map(len, table.values())), n * (n + 1) // 2)
+            rows = alg.johnson(s).values()
+            self.assertEqual(sum(len(p) for row in rows for p in row.values()), n * (n + 1) * (n + 2) // 6)
+
+
 class RealCostErrors(unittest.TestCase):
+    def test_the_first_invalid_cost_in_id_order_is_reported(self) -> None:
+        bad: list[tuple[str, str, Any]] = [("c", "b", "x"), ("b", "a", False), ("b", "b", "y"), ("b", "a", "z")]
+        for directed, multigraph in itertools.product((False, True), repeat=2):
+            edges = bad if multigraph else bad[:3]
+            first = '("b", "a")' if directed else '("a", "b")'
+            value = '"z"' if multigraph else "false"
+            messages = set()
+            for ids, order in itertools.product(itertools.permutations("abc"), itertools.permutations(edges)):
+                g = cg.Graph(directed=directed, multigraph=multigraph)
+                g.add_nodes(ids)
+                for u, v, cost in order:
+                    add = g.add_parallel_edge if multigraph else g.add_edge
+                    add(u, v, 1, {"weight": cost})
+                s = g.commit()
+                for snap in (s, cg.Snapshot.from_bytes(s.to_bytes())):
+                    with self.assertRaises(cg.InvalidValueError) as caught:
+                        alg.dijkstra_path_length(snap, "a", "a")
+                    messages.add(str(caught.exception))
+            with self.subTest(directed=directed, multigraph=multigraph):
+                self.assertEqual(len(messages), 1, messages)
+                message = messages.pop()
+                self.assertTrue(message.startswith(f"invalid argument: edge {first}: "), message)
+                self.assertTrue(message.endswith(f"got {value}"), message)
+
     def snapshot(self) -> cg.Snapshot:
         g = cg.Graph(directed=True)
         g.add_nodes(["a", "b", "c"])

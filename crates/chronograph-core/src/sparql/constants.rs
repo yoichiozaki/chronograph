@@ -23,10 +23,10 @@ pub(crate) struct Constants {
     times: [[Times; 2]; 2],
     /// The innermost objects of the triple terms by the text before them.
     objects: HashMap<Box<str>, Constants>,
-    /// Whether one of them is a literal.
+    /// Whether one of them is a literal without a language.
     literal: bool,
     /// Whether one of them is a literal without a known value: its datatype is unknown, or its text does not
-    /// fit the datatype. It cannot be compared with any other literal.
+    /// fit the datatype. It cannot be compared with any other literal without a language.
     opaque: bool,
 }
 
@@ -40,7 +40,7 @@ impl Constants {
             return self.objects.entry(before.into()).or_default().insert(id);
         }
         let value = typed(&decode(id));
-        self.literal |= !matches!(value, Typed::Resource);
+        self.literal |= !matches!(value, Typed::Resource | Typed::Lang(..));
         self.opaque |= matches!(value, Typed::Opaque);
         match value {
             Typed::Num(n) => self.numbers.insert(&n),
@@ -82,7 +82,7 @@ impl Constants {
             return Ok(true);
         }
         let fails = match &value {
-            Typed::Resource | Typed::Triple(_) => false,
+            Typed::Resource | Typed::Triple(_) | Typed::Lang(..) => false,
             Typed::Opaque => self.literal,
             Typed::DateTime(t) | Typed::Date(t) => self.opaque || self.is_undecided(t),
             _ => self.opaque,

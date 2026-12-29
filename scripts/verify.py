@@ -175,6 +175,7 @@ CONFORMANCE_TESTS = (
     "w3c_jsonld_test_suites",
     "w3c_rdf_test_suites",
     "w3c_shacl_core_tests",
+    "w3c_sparql10_suite",
     "w3c_sparql11_suite",
     "w3c_sparql12_suite",
 )

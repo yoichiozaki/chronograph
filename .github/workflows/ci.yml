@@ -103,7 +103,7 @@ jobs:
             os: ubuntu-latest
             dist: wheels
             pythons: ["3.14t"]
-          - name: tests, other tools
+          - name: tests
             id: tests
             os: ubuntu-latest
             full: tests,alternatives

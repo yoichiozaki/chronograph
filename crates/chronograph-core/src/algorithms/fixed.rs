@@ -8,6 +8,9 @@
 
 use std::cmp::Ordering;
 
+use super::portable::times_pow2;
+use crate::bigint::BigInt;
+
 /// A signed integer that counts units of `2^lsb` (see [`Scale`]).
 pub(super) trait Exact: Copy + Ord {
     fn zero() -> Self;
@@ -15,6 +18,8 @@ pub(super) trait Exact: Copy + Ord {
     fn from_parts(m: i64, shift: u32) -> Self;
     fn add(self, other: Self) -> Self;
     fn sub(self, other: Self) -> Self;
+    /// `(x, shift)` with `x · 2^shift` the nearest number with the 53 bits of a float (ties to even).
+    fn rounded(self) -> (f64, u32);
 }
 
 macro_rules! machine_integers {
@@ -31,6 +36,9 @@ macro_rules! machine_integers {
             }
             fn sub(self, other: Self) -> Self {
                 self.wrapping_sub(other)
+            }
+            fn rounded(self) -> (f64, u32) {
+                (self as f64, 0)
             }
         }
     )*};
@@ -101,6 +109,22 @@ impl<const N: usize> Exact for Wide<N> {
     }
     fn sub(self, other: Self) -> Self {
         self.add(other.negate())
+    }
+    fn rounded(self) -> (f64, u32) {
+        let negative = (self.0[N - 1] as i64) < 0;
+        let words = if negative { self.negate().0 } else { self.0 };
+        let top = words.iter().rposition(|&w| w != 0).unwrap_or(0);
+        let (mut head, mut shift) = (words[top], 0);
+        if top > 0 {
+            // The highest 64 bits, the last of which also stands for any bit below them.
+            let zeros = head.leading_zeros();
+            let next = words[top - 1];
+            head = (head << zeros) | next.checked_shr(64 - zeros).unwrap_or(0);
+            head |= u64::from(next << zeros != 0 || words[..top - 1].iter().any(|&w| w != 0));
+            shift = 64 * top as u32 - zeros;
+        }
+        let x = head as f64;
+        (if negative { -x } else { x }, shift)
     }
 }
 
@@ -198,6 +222,41 @@ impl Scale {
         })
     }
 
+    /// [`Scale::floor`] of an integer, which no float needs to hold.
+    pub(super) fn floor_integer<T: Exact>(&self, limit: &BigInt) -> Option<T> {
+        let units = if self.lsb <= 0 {
+            limit.shl(u64::from(self.lsb.unsigned_abs()))
+        } else {
+            let unit = BigInt::one().shl(self.lsb as u64);
+            let (quotient, rest) = limit.div_rem(&unit).expect("a power of two");
+            if rest.is_negative() {
+                &quotient - &BigInt::one()
+            } else {
+                quotient
+            }
+        };
+        if units.bits() >= u64::from(self.bits) {
+            return units.is_negative().then(|| self.lowest());
+        }
+        let (negative, bytes) = units.to_le_bytes();
+        let mut magnitude = T::zero();
+        for (i, chunk) in bytes.chunks(4).enumerate() {
+            let digit = chunk.iter().rev().fold(0, |d, &b| d << 8 | i64::from(b));
+            magnitude = magnitude.add(T::from_parts(digit, 32 * i as u32));
+        }
+        Some(if negative {
+            T::zero().sub(magnitude)
+        } else {
+            magnitude
+        })
+    }
+
+    /// The nearest float to `units`, which must be a whole number; infinite beyond the range of floats.
+    pub(super) fn whole_to_f64<T: Exact>(&self, units: T) -> f64 {
+        let (x, shift) = units.rounded();
+        times_pow2(x, i64::from(shift) + i64::from(self.lsb))
+    }
+
     /// Below every sum of this scale.
     fn lowest<T: Exact>(&self) -> T {
         T::from_parts(-1, self.bits - 1)
@@ -233,6 +292,17 @@ mod tests {
                     Some(l) => *a <= l,
                 };
                 assert_eq!(below, *x <= exact(limit), "{x} <= {limit:e}");
+                // Integers next to the limit, most of which are no floats.
+                let near = exact(limit.trunc());
+                for step in [-1, 0, 1] {
+                    let whole = near.numer() + &BigInt::from(step);
+                    let below = scale.floor_integer::<T>(&whole).is_none_or(|l| *a <= l);
+                    let whole = Rational::from_integer(whole);
+                    assert_eq!(below, *x <= whole, "{x} <= {whole}");
+                }
+            }
+            if x.is_integer() {
+                assert_eq!(scale.whole_to_f64(*a), x.to_f64(), "{x}");
             }
         }
     }

@@ -336,8 +336,11 @@ pub fn truss_numbers(snapshot: &Snapshot) -> Result<EdgeMap<usize>> {
 }
 
 /// Edges of the k-truss: the maximal subgraph whose edges each lie in at least `k - 2`
-/// triangles of it (`k >= 2`), sorted. Undirected graphs without self-loops.
+/// triangles of it, sorted. `InvalidArgument` if `k < 2`. Undirected graphs without self-loops.
 pub fn k_truss(snapshot: &Snapshot, k: usize) -> Result<Vec<Edge>> {
+    if k < 2 {
+        return Err(Error::InvalidArgument("k must be at least 2".into()));
+    }
     let ticker = Ticker::new();
     Ok(truss_numbers(snapshot)?
         .into_iter()

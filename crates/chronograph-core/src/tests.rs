@@ -1845,6 +1845,29 @@ fn a_failed_transaction_takes_back_a_filled_version() {
 }
 
 #[test]
+fn a_history_does_not_need_the_name_of_what_a_transaction_has_taken_back() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["u", "v"]).unwrap();
+    g.add_edge("u", "v", 3).unwrap();
+    let s = g.commit("");
+    let symbols = &s.inner.lineage.symbols;
+    // A reader has looked the handle up while the transaction ran, and goes on when that has failed.
+    let mut looked_up = None;
+    let failed = s.branch().transaction(|g| {
+        g.add_node("tmp")?;
+        looked_up = symbols.lookup("tmp");
+        g.add_node("u")
+    });
+    assert_eq!(failed, Err(Error::NodeExists("u".into())));
+    let (u, tmp) = (symbols.lookup("u").unwrap(), looked_up.unwrap());
+    assert_eq!(symbols.lookup("tmp"), None);
+    for (a, b) in [(u, tmp), (tmp, u), (tmp, tmp)] {
+        assert_eq!(s.history_of_edge(a, b), []);
+    }
+    assert_eq!(s.edge_history("v", "u").len(), 1);
+}
+
+#[test]
 fn composite_edits_move_only_the_keys_they_touch_into_the_pending_set() {
     use crate::graph::work::{PENDING_ENTRIES_MOVED as MOVED, take};
     // Each edit touches two keys (a node or an edge, and one attribute); the work stays linear
@@ -4328,5 +4351,107 @@ fn changes_of_a_validation_read_little_of_many_results() {
             assert_eq!((feed.added.len(), feed.removed.len()), (named(i), named(j)));
             assert!(read <= 300, "read {read} of 5,000 results");
         }
+    }
+}
+
+#[test]
+fn depth_first_searches_open_each_neighbor_list_once() {
+    use crate::graph::work::{BLOCKS_COMPARED, BUCKET_VIEWS, take};
+    // From the first degree at which lists are chunked.
+    for n in [65usize, 130, 260] {
+        let ids: Vec<String> = (0..n).map(|i| format!("{i:03}")).collect();
+        for directed in [true, false] {
+            let mut g = Graph::new(directed);
+            g.add_nodes(&ids).unwrap();
+            let pairs = (0..n).flat_map(|i| (if directed { 0 } else { i }..n).map(move |j| (i, j)));
+            g.add_edges(pairs.map(|(i, j)| (&ids[i], &ids[j], 1)))
+                .unwrap();
+            let s = g.commit("complete");
+            assert_eq!(s.out_degree(&ids[0]), Ok(n));
+            take(&BLOCKS_COMPARED);
+            assert!(s.state().out(0).get(64).is_some());
+            assert!(take(&BLOCKS_COMPARED) > 0, "a position is searched for");
+            let check = |name: &str, run: &dyn Fn()| {
+                take(&BUCKET_VIEWS);
+                run();
+                let work = (take(&BLOCKS_COMPARED), take(&BUCKET_VIEWS));
+                assert!(
+                    work.0 == 0 && work.1 <= 4 * n,
+                    "{name}, {n} nodes, directed: {directed}: (blocks compared, lists opened) = {work:?}"
+                );
+            };
+            check("dfs", &|| assert_eq!(dfs(&s, &ids[0]).unwrap().len(), n));
+            check("strongly_connected_components", &|| {
+                assert_eq!(strongly_connected_components(&s).len(), 1);
+            });
+            check("dominator_tree", &|| {
+                assert_eq!(dominator_tree(&s, &ids[0]).unwrap().len(), n - 1);
+            });
+            check("Dominators", &|| {
+                assert_eq!(Dominators::build(&s, &ids[0]).unwrap().tree().len(), n - 1);
+            });
+            if directed {
+                check("StrongComponents", &|| {
+                    let index = StrongComponents::build(&s).unwrap();
+                    assert_eq!(index.component_count(), 1);
+                });
+            } else {
+                check("bridges", &|| assert!(bridges(&s).unwrap().is_empty()));
+                check("articulation_points", &|| {
+                    assert!(articulation_points(&s).unwrap().is_empty());
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn extracting_a_cycle_examines_each_arc_at_most_once() {
+    use crate::graph::work::{CYCLE_PROBES, take};
+    // Each node of a cycle has all the `k` nodes before the cycle as its first predecessors.
+    for k in [2usize, 20, 80] {
+        let before: Vec<String> = (0..k).map(|i| format!("a{i:02}")).collect();
+        let cycle: Vec<String> = (0..k).map(|i| format!("x{i:02}")).collect();
+        let mut g = Graph::directed();
+        g.add_nodes(before.iter().chain(&cycle)).unwrap();
+        g.add_edges(
+            before
+                .iter()
+                .flat_map(|u| cycle.iter().map(move |v| (u, v, 1))),
+        )
+        .unwrap();
+        g.add_edges((0..k).map(|i| (&cycle[i], &cycle[(i + 1) % k], 1)))
+            .unwrap();
+        let s = g.commit("a cycle behind a complete bipartite graph");
+        take(&CYCLE_PROBES);
+        let Err(Error::NotAcyclic { cycle: found }) = topological_sort(&s) else {
+            panic!("the graph has a cycle");
+        };
+        assert_eq!(found.len(), k + 1);
+        // All arcs, and so not `O(n)`: see "Topological order" in `docs/algorithms.md`.
+        assert_eq!(take(&CYCLE_PROBES), k * (k + 1));
+        assert_eq!(s.edge_count(), k * (k + 1));
+    }
+}
+
+#[test]
+fn attributed_content_diff_has_logarithmic_bucket_cost_per_edge() {
+    use crate::graph::work::{ATTRIBUTE_MAPS_COMPARED as COMPARED, take};
+    for n in [9usize, 33, 65] {
+        let mut g = Graph::directed();
+        let ids: Vec<_> = (0..n).map(|i| i.to_string()).collect();
+        g.add_nodes(ids.iter().map(String::as_str)).unwrap();
+        for u in &ids {
+            for v in &ids {
+                g.add_edge(u, v, 1).unwrap();
+                g.set_edge_attr(u, v, "a", 0).unwrap();
+            }
+        }
+        let s = g.commit("");
+        let t = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+        take(&COMPARED);
+        assert!(diff_by_content(&s, &t).unwrap().is_empty());
+        let per_edge = n.ilog2() as usize + 2;
+        assert!(take(&COMPARED) <= 2 * n * n * per_edge);
     }
 }

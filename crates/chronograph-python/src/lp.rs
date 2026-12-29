@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// The number that `obj`, which Python takes for an int, stores.
-fn int_to_big(obj: &Bound<'_, PyAny>) -> PyResult<BigInt> {
+pub(crate) fn int_to_big(obj: &Bound<'_, PyAny>) -> PyResult<BigInt> {
     let int = arg::index(obj)?;
     if let Ok(v) = int.extract::<i64>() {
         return Ok(BigInt::from(v));

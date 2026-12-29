@@ -10,8 +10,10 @@
 //!   other side had made of it. So it is there again if one of these things is as it was. If the first side had
 //!   removed it, it comes back with everything that the other side has of it by now, but for what the caller has
 //!   decided against. If the other side had removed it, it stays with everything that it has now.
-//! * If it is there anyway, because the caller has decided so or somebody has made it again, then everything
-//!   that it has is a value by itself. So is what the merge has left out of it.
+//! * If it is there anyway, because somebody has made it again, then everything that it has is a value by itself.
+//!   So is what the merge has left out of it. If the first side does not have it, and it is there because the caller
+//!   has decided so, it is as if it came back by itself: it has what the other side has of it by now, and not what the
+//!   version merged had.
 //! * A node or an edge that is not there in the merge goes, with what hangs on it. If something of that is new,
 //!   it is a conflict.
 //! * What is said about a triple is one value if the merge has had a conflict about it. Otherwise each annotation is
@@ -451,7 +453,20 @@ impl<'a> Again<'a> {
         if is_asked && self.is_refused(part, now.as_ref()) {
             return Ok(None);
         }
-        Ok(if is_seen { held(&self.made, part) } else { now })
+        // (The merge says nothing about what belongs to something that it did not have.)
+        let is_decided = is_seen && self.places(part).all(|of| self.made.has(&of));
+        Ok(if is_decided {
+            held(&self.made, part)
+        } else {
+            now
+        })
+    }
+
+    /// The nodes or the edges that are there only because the caller has just decided so.
+    fn wanted(&self, are_nodes: bool) -> impl Iterator<Item = &'a Element> {
+        let (tip, kept) = (Content::of_snapshot(self.tip), &self.answers.current.kept);
+        let kept = kept.iter().filter(move |of| of.1.is_none() == are_nodes);
+        kept.filter(move |of| self.merge.is_entity(of) && !tip.has(of))
     }
 
     /// Whether the merge has left out an element that `theirs` had. That decides about everything that it had.
@@ -510,6 +525,8 @@ impl Making<'_, '_> {
             poll();
             self.keep_node(id)?;
         }
+        self.come
+            .extend(again.wanted(true).map(|(id, _)| id.clone()));
         for id in self.come.clone() {
             self.bring(&id)?;
         }
@@ -685,13 +702,14 @@ impl Making<'_, '_> {
     }
 
     /// Gives an element that comes back its attributes. In a multigraph, those of an edge are the parallel edges.
+    /// (If it is there already, it has those of the version merged.)
     fn give(&mut self, of: &Element, knows: bool) -> Result<()> {
         let other = self.again.other()?;
-        let attrs = [self.again.made.attrs(of), other.attrs(of)];
+        let attrs = [&self.again.made, &other, &self.now].map(|version| version.attrs(of));
         let keys = attrs.into_iter().flatten().flat_map(|attrs| attrs.keys());
         for key in keys.collect::<BTreeSet<_>>() {
             let part = (of.clone(), Some(key.clone()));
-            let value = match self.again.carried(&part, knows)? {
+            let value = match self.carried(&part, knows)? {
                 Some(Held::Value(value)) => Some(value),
                 _ => None,
             };
@@ -700,12 +718,20 @@ impl Making<'_, '_> {
         Ok(())
     }
 
+    /// [`Again::carried`], unless the caller has just decided about this value itself.
+    fn carried(&self, part: &Part, knows: bool) -> Result<Option<Held>> {
+        match self.again.answers.current.values.contains(part) {
+            true => Ok(held(&self.now, part)),
+            false => self.again.carried(part, knows),
+        }
+    }
+
     /// Gives a node that comes back its attributes and its edges.
     fn bring(&mut self, id: &Arc<str>) -> Result<()> {
         let (again, with) = (self.again, node(id));
         let other = again.other()?;
         self.give(&with, other.has(&with))?;
-        let edges = [&again.made, &other].map(|version| version.edges_at(id));
+        let edges = [&again.made, &other, &self.now].map(|version| version.edges_at(id));
         for ends in edges.into_iter().flatten().collect::<BTreeSet<Pair>>() {
             poll();
             // An end that comes back can be missing on the other side.
@@ -723,10 +749,12 @@ impl Making<'_, '_> {
     /// Gives an edge that comes back its weight and its attributes.
     fn link(&mut self, ends: &Pair, knows: bool) -> Result<()> {
         let of = edge(ends);
-        if let Some(Held::Weight(weight)) = self.again.carried(&(of.clone(), None), knows)? {
+        if let Some(Held::Weight(weight)) = self.carried(&(of.clone(), None), knows)? {
             self.out.weights.insert(ends.clone(), Some(weight));
             let knows = knows && self.again.other()?.has(&of);
             self.give(&of, knows)?;
+        } else {
+            self.out.remove(&of, &self.now);
         }
         Ok(())
     }
@@ -761,6 +789,13 @@ impl Making<'_, '_> {
         });
         let named = merge.edges.iter().chain(self.again.brought.edges.keys());
         let decided: BTreeSet<Pair> = edges.chain(named.cloned()).collect();
+        for of in self.again.wanted(false) {
+            let ends = ends(of).expect("an edge");
+            if !self.follows(&ends) {
+                self.linked.insert(ends.clone());
+                self.link(&ends, self.again.other()?.has(of))?;
+            }
+        }
         for ends in &decided {
             poll();
             self.edge(ends)?;

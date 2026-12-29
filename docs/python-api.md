@@ -208,9 +208,15 @@ assert cg.diff_by_content(relabeled, base).is_empty                       # the 
 ```
 
 `a.then(b, directed=...)` composes two change sets (`b` must start where `a` ends, otherwise
-`InvalidValueError`); `diff_by_content(old, new)` compares the contents of any two snapshots of
-the same graph kind, even across lineages: it sorts their node IDs and merges the sorted node,
-edge and attribute lists, in `O(n log n + m)` plus the size of the attributes it compares.
+`InvalidValueError`). By default both inputs must include all projected edge changes for a
+multigraph. If either contains only parallel-edge records for a pair, use
+`a.then(b, directed=..., multigraph=True)`: it composes records and leaves projected edges
+out of the result. `apply_diff` recomputes them from the records.
+
+`diff_by_content(old, new)` compares snapshots of the same graph kind, even across lineages:
+it sorts their node IDs and merges the sorted node and edge lists in `O(n log n + m)`.
+If either has attributes, add `O(m log(d + 1))` for edge attribute lookups at maximum
+degree `d`, plus the size of the attributes compared.
 
 ## Merging: `merge`, `merge_changes`, `merge_bases`, `apply_diff`
 
@@ -630,6 +636,9 @@ and ontologies below have `changes(other)` instead, which lists what appeared an
 `chronograph.algorithms` holds more than 300 NetworkX-style functions that take a snapshot first
 and node IDs as `str`; `chronograph.generators` builds classic, named and seeded random graphs.
 The [algorithm library](library.md) page lists every function with its method and cost.
+When all measurements are plain `int`s, `numeric_assortativity_coefficient` subtracts them
+before rounding, so `2**53` and `2**53 + 1` remain distinct. Otherwise it reads them as floats.
+
 `linear_program` and `multicommodity_flow` return exact `Fraction`s with a checked certificate
 ([linear programs](linear-programming.md)); a `LinearProgram` can be changed and solved again from
 the basis of an earlier result.
@@ -1058,7 +1067,7 @@ with tempfile.TemporaryDirectory() as tmp:
 | Member | Description |
 |---|---|
 | `Repository(path, *, lock_timeout=10.0)`, `Repository.init(path, *, lock_timeout=10.0)` | Open an existing repository; create one (or open the one there). `path`, `lock_timeout` are properties. |
-| `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history, with those of merged versions (returns the commit ID); load a version, verifying every object. |
+| `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history, with those of merged versions (returns the commit ID); load a version, verifying every object that is read (what the handle remembers comes from memory). |
 | `log(commit_id)`, `is_ancestor(ancestor, descendant)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) of the whole history, oldest first, what was merged included; whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
 | `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
 | `update_ref(name, commit_id, *, expected)` | Compare-and-swap (`commit_id=None` deletes); `RefConflictError` if the ref does not hold `expected`. Names that differ only in letter case cannot coexist (`InvalidValueError`). |

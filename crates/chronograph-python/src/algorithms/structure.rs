@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use chronograph_core as core;
 use core::algorithms as alg;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyDict, PyInt, PyString};
 
 use super::advanced::mapping;
 use super::{Out, ToPy, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result};
@@ -346,17 +346,29 @@ fn degree_assortativity_coefficient(
 }
 
 /// Numeric assortativity: the Pearson correlation of the ``values`` (a mapping from node to
-/// number, read as a float) at the two ends of every edge; NaN if undefined.
+/// number) at the two ends of every edge; NaN if undefined. For plain integers the
+/// differences are taken exactly; other mappings are read as floats.
 #[pyfunction]
 fn numeric_assortativity_coefficient(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     values: &Bound<'_, PyAny>,
 ) -> PyResult<f64> {
-    let read =
-        |k: &Bound<'_, PyAny>, v| Ok((check_id(k, "node")?, arg::read(&v, &"a value in values")?));
-    let map: HashMap<String, f64> = mapping(values, "values", read)?.into_iter().collect();
+    let mut integers = HashMap::new();
+    let map: HashMap<String, f64> = mapping(values, "values", |k, v| {
+        let id = check_id(k, "node")?;
+        let number = arg::read(&v, &"a value in values")?;
+        if v.is_exact_instance_of::<PyInt>() {
+            integers.insert(id.clone(), crate::lp::int_to_big(&v)?);
+        }
+        Ok((id, number))
+    })?
+    .into_iter()
+    .collect();
     let g = snapshot.inner.clone();
+    if integers.len() == map.len() {
+        return py.compute(move || alg::integer_assortativity_coefficient(&g, &integers));
+    }
     py.compute(move || alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied()))
 }
 
@@ -1004,7 +1016,8 @@ fn greedy_color<'py>(
         .to_py(py)
 }
 
-/// Whether ``coloring`` (a mapping from node to color) is proper.
+/// Whether ``coloring`` (a mapping from node to color) is proper. Self-loops are ignored, where
+/// ``chromatic_polynomial`` counts no coloring of a graph with one.
 #[pyfunction]
 fn is_proper_coloring(
     py: Python<'_>,
@@ -1023,11 +1036,11 @@ fn is_proper_coloring(
 }
 
 plain!(
-    /// Exact chromatic number (DSatur branch and bound).
+    /// Exact chromatic number (DSatur branch and bound; self-loops are ignored).
     chromatic_number
 );
 plain!(
-    /// An optimal coloring ``{node: color}``.
+    /// An optimal coloring ``{node: color}`` (self-loops are ignored).
     optimal_coloring
 );
 
@@ -1119,7 +1132,7 @@ plain!(
     truss_numbers
 );
 
-/// Edges of the k-truss, sorted.
+/// Edges of the k-truss, sorted. ``InvalidValueError`` if ``k < 2``.
 #[pyfunction]
 fn k_truss<'py>(
     py: Python<'py>,
@@ -1247,13 +1260,10 @@ fn min_cost_flow<'py>(
     let need: Vec<(String, i128)> = mapping(demand, "demand", |k, v| {
         Ok((check_id(k, "node")?, arg::read(&v, &"a demand")?))
     })?;
-    let mut caps: HashMap<(String, String), u128> = HashMap::new();
-    let keys: Vec<(String, String)> = capacity
+    let entries: Vec<((String, String), u128)> = capacity
         .map(|c| {
             mapping(c, "capacity", |k, v| {
-                let key = extract_pair(k)?;
-                caps.insert(key.clone(), arg::read(&v, &"a capacity")?);
-                Ok(key)
+                Ok((extract_pair(k)?, arg::read(&v, &"a capacity")?))
             })
         })
         .transpose()?
@@ -1262,29 +1272,22 @@ fn min_cost_flow<'py>(
     let directed = g.is_directed();
     py.compute(move || {
         // A key that names no edge would be ignored, leaving that capacity unbounded.
-        for (u, v) in &keys {
-            g.weight(u, v)?;
-            if !directed
-                && let Some(back) = caps.get(&(v.clone(), u.clone()))
-                && Some(back) != caps.get(&(u.clone(), v.clone()))
+        let mut caps = HashMap::new();
+        for ((u, v), value) in entries {
+            g.weight(&u, &v)?;
+            let key = if !directed && u > v { (v, u) } else { (u, v) };
+            if let Some(old) = caps.insert(key.clone(), value)
+                && !directed
+                && old != value
             {
+                let (u, v) = key;
                 return Err(core::Error::InvalidArgument(format!(
                     "conflicting capacities for edge ({u:?}, {v:?})"
                 )));
             }
         }
         let refs: Vec<(&str, i128)> = need.iter().map(|(a, d)| (a.as_str(), *d)).collect();
-        let lookup = |u: &str, v: &str| {
-            caps.get(&(u.to_owned(), v.to_owned()))
-                .copied()
-                .or_else(|| {
-                    if directed {
-                        None
-                    } else {
-                        caps.get(&(v.to_owned(), u.to_owned())).copied()
-                    }
-                })
-        };
+        let lookup = |u: &str, v: &str| caps.get(&(u.to_owned(), v.to_owned())).copied();
         alg::min_cost_flow(&g, &refs, &lookup)
     })
     .py()?

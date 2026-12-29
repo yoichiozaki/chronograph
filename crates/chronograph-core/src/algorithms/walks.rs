@@ -376,8 +376,9 @@ fn walk_rows(g: &Frozen, weighted: bool) -> (Vec<Vec<(usize, f64)>>, Vec<f64>) {
 
 /// Approximate personalized PageRank by push (Andersen, Chung and Lang): an approximation `p`
 /// of the PageRank vector of the lazy random walk `(I + D^-1 A) / 2` with teleport
-/// probability `alpha` to the uniform distribution on `seeds`, such that the exact vector minus
-/// `p` is nonnegative and the residual of every node `v` is below `epsilon * d(v)`. Pushes are
+/// probability `alpha` to the uniform distribution on `seeds`. In exact arithmetic `p` is a
+/// componentwise lower bound; accumulated rounding can put a score above its exact value.
+/// The residual of every node `v` of positive degree is below `epsilon * d(v)`. Pushes are
 /// processed first in, first out. Returns the nodes with a positive score. Undirected graphs
 /// only; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1, `epsilon > 0`.
 ///
@@ -524,7 +525,7 @@ fn appr(
             }
         }
     }
-    p.iter_mut().for_each(|x| *x /= UNIT);
+    p.iter_mut().for_each(|x| *x = (*x / UNIT).min(1.0));
     Ok((p, pushes))
 }
 

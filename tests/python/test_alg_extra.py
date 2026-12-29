@@ -771,6 +771,22 @@ class SpectralTests(unittest.TestCase):
 class TiedNodes(unittest.TestCase):
     """Nodes with the same coordinate in the Fiedler vector follow each other in ID order."""
 
+    def test_small_first_projection(self) -> None:
+        w = 2**42
+        s = cg.from_edges([("a", "d", w), ("b", "d", 1), ("c", "d", 1)], directed=False)
+        x = alg.fiedler_vector(s, weighted=True, normalized=True)
+        self.assertAlmostEqual(x["a"], math.sqrt(2 / (w + 2)), places=14)
+        for leaf in "bc":
+            self.assertAlmostEqual(x[leaf], -math.sqrt(w / (2 * (w + 2))), places=12)
+        self.assertAlmostEqual(x["d"], 0, places=14)
+        self.assertEqual(alg.spectral_ordering(s, weighted=True, normalized=True), list("adbc"))
+
+    def test_small_first_coordinate_sets_the_sign(self) -> None:
+        for w in (2**37, 2**39):
+            s = cg.from_edges([("a", "b", w), ("a", "c", w + 1)], directed=False)
+            self.assertGreater(alg.fiedler_vector(s, weighted=True)["a"], 0)
+            self.assertEqual(alg.spectral_ordering(s, weighted=True), list("cab"))
+
     def test_ties_keep_the_id_order_under_every_labeling(self) -> None:
         edges = [(0, 1), (1, 3), (1, 4), (2, 3), (2, 4)]
         s = cg.from_edges([(str(u), str(v)) for u, v in edges], directed=False)
@@ -1019,6 +1035,15 @@ class OperatorTests(OracleCase):
             with self.assertRaises(TypeError):
                 alg.relabel_nodes(s, {nodes[0]: 3})  # type: ignore[dict-item]
 
+    def test_quotient_names_the_empty_block(self) -> None:
+        one, none = gen.empty_graph(1), gen.empty_graph(0)
+        for s, blocks, empty in ((one, [["0"], []], 1), (one, [[], ["0"]], 0), (none, [[], []], 0)):
+            self.assertTrue(alg.is_partition(s, blocks))
+            with self.assertRaisesRegex(cg.InvalidValueError, f"block {empty} is empty"):
+                alg.quotient_graph(s, blocks)
+        self.assertFalse(alg.is_partition(one, [[]]))
+        self.assertEqual(alg.quotient_graph(none, []).node_count, 0)
+
 
 def nx_to(g: Any, directed: bool) -> cg.Snapshot:
     out = cg.Graph(directed=directed)
@@ -1120,6 +1145,11 @@ class GeneratorTests(OracleCase):
             (gen.turan_graph(7, 3), nx.turan_graph(7, 3)),
             (gen.circulant_graph(6, [1, 2]), nx.circulant_graph(6, [1, 2])),
             (gen.circulant_graph(4, [0, 4]), nx.circulant_graph(4, [0, 4])),
+            *(
+                (gen.circulant_graph(n, offsets), nx.circulant_graph(n, offsets))
+                for n in (0, 1, 3, 6)
+                for offsets in ([-1], [1, -1], [-2, 1], [-n], [n, -2 * n], [-n - 1], [2**64 - 1], [-(2**64)])
+            ),
             (gen.ladder_graph(4), nx.ladder_graph(4)),
             (gen.circular_ladder_graph(4), nx.circular_ladder_graph(4)),
             (gen.barbell_graph(4, 2), nx.barbell_graph(4, 2)),
@@ -1250,6 +1280,13 @@ class GeneratorTests(OracleCase):
             else:
                 with self.assertRaises(cg.InvalidValueError):
                     gen.havel_hakimi_graph(seq)
+        # Equal degrees are taken in the order of the numbers. NetworkX has other edges.
+        s = gen.havel_hakimi_graph([1, 1, 1, 1, 2])
+        self.assertEqual([s.out_degree(str(i)) for i in range(5)], [1, 1, 1, 1, 2])
+        self.assertEqual(s.edges(), [("0", "4", 1), ("1", "4", 1), ("2", "3", 1)])
+        self.assertEqual(set(nx.havel_hakimi_graph([1, 1, 1, 1, 2]).edges()), {(0, 1), (2, 4), (3, 4)})
+        self.assertEqual(gen.havel_hakimi_graph([0, 1, 1]).edges(), [("1", "2", 1)])
+        self.assertEqual(set(nx.havel_hakimi_graph([0, 1, 1]).edges()), {(0, 1)})
         self.assertFalse(gen.is_graphical([-1, 1]))
         with self.assertRaises(cg.InvalidValueError):
             gen.havel_hakimi_graph([2, -1])

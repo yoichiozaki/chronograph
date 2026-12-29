@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import shlex
 import subprocess
 import sys
@@ -80,20 +81,22 @@ class Files(unittest.TestCase):
 
     def test_equal_graphs_have_equal_lines(self) -> None:
         zoo = self.write("zoo.ttl", ZOO)
-        lines, _ = run("text", zoo)
-        self.assertEqual(
-            lines.splitlines(),
-            [
-                'ex:leo ex:age "7"^^xsd:integer .',
-                "ex:leo ex:livesIn ex:savanna .",
-                "ex:leo rdf:type ex:Lion .",
-                "ex:savanna rdf:type ex:Enclosure .",
-                'ex:tina ex:age "4"^^xsd:integer .',
-                "ex:tina rdf:type ex:Tiger .",
-            ],
-        )
+        expected = [
+            'ex:leo ex:age "7"^^xsd:integer .',
+            "ex:leo ex:livesIn ex:savanna .",
+            "ex:leo rdf:type ex:Lion .",
+            "ex:savanna rdf:type ex:Enclosure .",
+            'ex:tina ex:age "4"^^xsd:integer .',
+            "ex:tina rdf:type ex:Tiger .",
+        ]
+        self.assertEqual(run("text", "--compact", zoo)[0].splitlines(), expected)
+        # Without that, the lines do not depend on the prefixes that a file declares.
+        full = [re.sub(r"ex:(\w+)", r"<http://ex/\1>", line) for line in expected]
         again = self.write("again.nt", rdf.serialize(rdf.parse(zoo), "ntriples"))
-        self.assertEqual(run("diff", zoo, again), ("", ""))
+        renamed = self.write("renamed.ttl", ZOO.replace("ex:", "zoo:"))
+        for file in (zoo, again, renamed):
+            self.assertEqual(run("text", file), ("\n".join([*full, ""]), ""))
+            self.assertEqual(run("diff", zoo, file), ("", ""))
 
     def test_a_diff_has_the_statements_that_changed(self) -> None:
         old = self.write("old.ttl", ZOO)
@@ -333,7 +336,8 @@ class Files(unittest.TestCase):
     def test_rdf_xml(self) -> None:
         old, new = self.write("old.owl", OWL), self.write("new.owl", OWL.replace(">bear<", ">brown bear<"))
         self.assertEqual(
-            run("text", old)[0].splitlines()[:2], [":Bear rdf:type owl:Class .", ':Bear rdfs:label "bear" .']
+            run("text", "--compact", old)[0].splitlines()[:2],
+            [":Bear rdf:type owl:Class .", ':Bear rdfs:label "bear" .'],
         )
         changes, _ = run("diff", old, new, status=1)
         self.assertEqual(changes.splitlines(), ['- :Bear rdfs:label "bear" .', '+ :Bear rdfs:label "brown bear" .'])
@@ -380,7 +384,9 @@ class Files(unittest.TestCase):
 }
 """
         old, new = self.write("old.jsonld", base), self.write("new.jsonld", base.replace('"Leo"', '"Leopold"'))
-        self.assertEqual(run("text", old)[0].splitlines(), ['zoo:leo zoo:label "Leo" .', "zoo:leo zoo:near zoo:tina ."])
+        self.assertEqual(
+            run("text", "--compact", old)[0].splitlines(), ['zoo:leo zoo:label "Leo" .', "zoo:leo zoo:near zoo:tina ."]
+        )
         changes, _ = run("diff", old, new, status=1)
         self.assertEqual(changes.splitlines(), ['- zoo:leo zoo:label "Leo" .', '+ zoo:leo zoo:label "Leopold" .'])
         ours, theirs = base.replace('"Leo"', '"Leopold"'), base.replace("zoo:tina", "zoo:bert")
@@ -389,7 +395,10 @@ class Files(unittest.TestCase):
         data, conflicts = _files.merge(*(document(text, "jsonld") for text in (ours, "", theirs)))
         self.assertEqual(conflicts, [])
         self.assertEqual(len(rdf.triples(rdf.parse(data, "jsonld"))), 4)
-        _, message = run("text", self.write("broken.jsonld", "{"), status=2)
+        broken = self.write("broken.jsonld", "{")
+        with self.assertRaisesRegex(_files.NoGraphError, "broken.jsonld: RDF syntax error at line 1"):
+            _files.text(_files.read(str(broken)))
+        _, message = run("diff", old, broken, status=2)
         self.assertIn("broken.jsonld: RDF syntax error at line 1", message)
 
     def test_files_that_are_no_graphs_are_merged_by_lines(self) -> None:
@@ -500,7 +509,31 @@ class Git(unittest.TestCase):
             for line in self.git("diff", "HEAD~").splitlines()
             if line[:1] in "+-" and line[:3] not in ("+++", "---")
         ]
-        self.assertEqual(shown, ['-ex:tina ex:age "4"^^xsd:integer .', '+ex:tina ex:age "5"^^xsd:integer .'])
+        age = '<http://ex/tina> <http://ex/age> "{}"^^xsd:integer .'
+        self.assertEqual(shown, ["-" + age.format(4), "+" + age.format(5)])
+        self.commit(ZOO.replace("ex:", "zoo:"), "another prefix")
+        self.commit(ZOO.replace("ex:", "zoo:") + "# the end\n", "a comment")
+        self.assertNotIn("<http://ex/", self.git("diff", "HEAD~"))
+
+    def test_a_version_that_is_no_graph_does_not_end_a_diff(self) -> None:
+        self.use_the_commands()
+        self.commit(ZOO, "zoo")
+        self.commit(ZOO.replace("ex:tina a", "ex:tina a a"), "broken")
+        self.commit(ZOO.replace("ex:age 7", "ex:age 8"), "corrected")
+        log = self.git("log", "-p", "--format=%s")
+        self.assertEqual(
+            [line for line in log.splitlines() if line in ("corrected", "broken", "zoo")],
+            ["corrected", "broken", "zoo"],
+        )
+        self.assertIn('+<http://ex/leo> <http://ex/age> "8"^^xsd:integer .', log)
+        self.assertIn("-ex:tina a a ex:Tiger ;", log)
+        self.assertIn("zoo.ttl: printed as it is", log)
+        # The same in the middle of a merge that has left the markers of Git in the file.
+        self.git("switch", "-q", "-c", "other", "HEAD~")
+        self.commit(ZOO.replace("ex:tina a", "ex:tina a a a"), "still broken")
+        self.git("merge", "main", status=1)
+        self.assertIn("<<<<<<<", self.text())
+        self.assertIn("<<<<<<<", self.git("diff"))
 
 
 if __name__ == "__main__":

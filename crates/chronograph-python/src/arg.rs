@@ -9,12 +9,14 @@
 
 use std::fmt::Display;
 
+use chronograph_core::algorithms as alg;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString, PyTuple, PyType};
 
 use crate::cancel::items;
+use crate::lp::int_to_big;
 use crate::{exc, type_name};
 
 /// An iterable argument with ``()`` for its default. ``None`` is not another way to leave it out: it is
@@ -158,6 +160,24 @@ impl Number for f64 {
         to_int(obj, name, "a number")?
             .extract::<f64>()
             .map_err(|_| out_of_range(name, "the range of a float"))
+    }
+}
+
+impl Number for alg::Cutoff {
+    /// An int stays one, for a float can lose its last digits. So `__index__` comes before `__float__`,
+    /// unlike for the other floats; NumPy's arrays and similar types have both and refuse the first
+    /// (`TypeError`) if they hold a float.
+    fn read(obj: &Bound<'_, PyAny>, name: &dyn Display) -> PyResult<Self> {
+        if !obj.is_instance_of::<PyFloat>() && !obj.is_instance_of::<PyBool>() && is_index(obj)? {
+            let or_float = special(obj, "__float__")?.is_some();
+            match int_to_big(obj) {
+                Ok(int) if int.to_f64().is_finite() => return Ok(int.into()),
+                Ok(_) => return Err(out_of_range(name, "the range of a float")),
+                Err(e) if or_float && e.is_instance_of::<PyTypeError>(obj.py()) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        f64::read(obj, name).map(|x| Some(x).into())
     }
 }
 

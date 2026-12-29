@@ -1497,6 +1497,105 @@ fn axioms_about_different_from_read_the_pairs_of_literals() {
     }
 }
 
+/// Another name of `owl:differentFrom` can be one that rules read, and stands in what they report.
+#[test]
+fn other_names_of_different_from_have_the_pairs_of_literals() {
+    type Triple = (&'static str, &'static str, &'static str);
+    const DIFFERENT: &str = "owl:differentFrom";
+    const SAME: &str = "owl:sameAs";
+    const ONE: &str = "\"1\"^^xsd:integer";
+    const TWO: &str = "\"2\"^^xsd:integer";
+    const DISJOINT: &str = "owl:propertyDisjointWith";
+    const IRREFLEXIVE: Triple = (DIFFERENT, "rdf:type", "owl:IrreflexiveProperty");
+    // Two values of a property that has one: they are the same, and they differ.
+    const CLASH: [Triple; 2] = [
+        (":one", "rdf:type", "owl:FunctionalProperty"),
+        (":s", ":one", TWO),
+    ];
+    // Axioms, triples that they entail, and inconsistencies.
+    type Case<'a> = (
+        Vec<Triple>,
+        &'a [Triple],
+        &'a [(&'static str, &'a [&'a str])],
+    );
+    let cases: [Case; 6] = [
+        (
+            vec![(DIFFERENT, SAME, SAME)],
+            &[(":s", ":one", TWO), (":t", ":p", ONE)],
+            &[("eq-diff1", &[ONE, TWO])],
+        ),
+        (
+            vec![(SAME, SAME, DIFFERENT)],
+            &[(":s", ":one", TWO), (":t", ":p", ONE)],
+            &[("eq-diff1", &[ONE, TWO])],
+        ),
+        (
+            vec![
+                (DIFFERENT, SAME, "rdfs:subClassOf"),
+                (":s", "rdf:type", ONE),
+            ],
+            &[(":s", "rdf:type", TWO)],
+            &[],
+        ),
+        (
+            [&CLASH[..], &[IRREFLEXIVE, (DIFFERENT, SAME, ":q")]].concat(),
+            &[],
+            &[("prp-irp", &[ONE, ":q"]), ("prp-irp", &[TWO, DIFFERENT])],
+        ),
+        (
+            [
+                &CLASH[..],
+                &[(DIFFERENT, DISJOINT, SAME), (DIFFERENT, SAME, ":q")],
+            ]
+            .concat(),
+            &[],
+            &[("prp-pdw", &[ONE, ":q", SAME, TWO])],
+        ),
+        (
+            [
+                &CLASH[..],
+                &[(SAME, DISJOINT, DIFFERENT), (SAME, SAME, ":q")],
+            ]
+            .concat(),
+            &[],
+            &[("prp-pdw", &[ONE, ":q", DIFFERENT, TWO])],
+        ),
+    ];
+    for (axioms, entailed, found) in cases {
+        let what = format!("{axioms:?}");
+        let mut triples = axioms.clone();
+        triples.extend([(":s", ":one", ONE), (":t", ":p", TWO)]);
+        let s = snapshot(&triples, &[]);
+        let r = reason(&s, Profile::OwlRl);
+        for triple in entailed {
+            assert!(holds(&r, *triple), "{what}: {triple:?}");
+        }
+        for (rule, terms) in found {
+            let terms = terms.iter().map(|t| id(t)).collect();
+            let i = Inconsistency::new(*rule, terms);
+            assert!(r.inconsistencies().contains(&i), "{what}: {i:?}");
+        }
+        assert_like_the_letter(&r, &to_the_letter(&s).unwrap(), &what);
+        // Without an axiom most of the closure can go, so a step may be a rebuild.
+        let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+        let follower = Reasoner::build_with(&s, Profile::OwlRl, options).unwrap();
+        for (from, p, o) in &axioms {
+            let mut g = s.branch();
+            g.remove_parallel_edge(&id(from), &id(o), &id(p)).unwrap();
+            let without = g.commit("without");
+            let gone = follower.at(&without).unwrap();
+            let fresh = reason(&without, Profile::OwlRl);
+            assert_same(&gone, &fresh, &format!("{what} without {from} {p} {o}"));
+            let mut g = without.branch();
+            assert!(put(&mut g, &id(from), &id(p), &id(o)));
+            let again = g.commit("again");
+            let back = gone.at(&again).unwrap();
+            let fresh = reason(&again, Profile::OwlRl);
+            assert_same(&back, &fresh, &format!("{what} with {from} {p} {o} again"));
+        }
+    }
+}
+
 #[test]
 fn types_of_literals_are_derived_only_where_a_rule_can_read_them() {
     let mut triples = vec![
@@ -2015,7 +2114,7 @@ fn random_use(rng: &mut Rng) -> (String, String, String) {
         "rdf:first".to_string(),
         "owl:propertyChainAxiom".to_string(),
     );
-    match rng.below(10) {
+    match rng.below(11) {
         0 => (l, first, special),
         1 => (l, first, p),
         2 => (p, chain, l),
@@ -2030,6 +2129,10 @@ fn random_use(rng: &mut Rng) -> (String, String, String) {
             pair.rotate_left(rng.below(2) as usize);
             let [a, b] = pair;
             (a, "owl:propertyDisjointWith".into(), b)
+        }
+        9 => {
+            let other = [&p, "owl:sameAs"][rng.below(2) as usize].to_string();
+            ("owl:differentFrom".into(), "owl:sameAs".into(), other)
         }
         _ => {
             let kinds = ["Functional", "Asymmetric", "Transitive", "Irreflexive"];
@@ -3102,6 +3205,54 @@ fn exact_repair_beats_greedy_when_confidences_mislead() {
 }
 
 #[test]
+fn greedy_conflicts_are_minimal() {
+    // C is below A0, A1 and A2. Two of them are disjoint, but the derivation that is found first
+    // is that of the empty intersection of all three.
+    let a = snapshot(
+        &[
+            (":A2", "owl:disjointWith", ":A0"),
+            (":Bad", "owl:intersectionOf", "_:l"),
+            (":Bad", "rdfs:subClassOf", "owl:Nothing"),
+        ],
+        &[("_:l", &[":A0", ":A1", ":A2"])],
+    );
+    let b = classes(&[], &[], &[(":C", ":B0"), (":C", ":B1"), (":C", ":B2")]);
+    let alignment = [
+        eq(":A0", ":B0", 0.9),
+        eq(":A1", ":B1", 0.8),
+        eq(":A2", ":B2", 0.7),
+    ];
+    let unsatisfiable = |set: &[usize], class: &str| {
+        let mut g = integrate::union(&a, &b).unwrap().branch();
+        for &i in set {
+            let (s, p, o) = alignment[i].triple(Vocabulary::Owl).unwrap();
+            put(&mut g, &s, &p, &o);
+        }
+        reason(&g.commit(""), Profile::OwlRl).is_unsatisfiable(class)
+    };
+    let greedy = RepairOptions::new().with_method(RepairMethod::Greedy);
+    for options in [greedy, RepairOptions::new().with_exact_limit(1)] {
+        let r = repair(&a, &b, &alignment, &options).unwrap();
+        assert_eq!(r.method, RepairMethod::Greedy);
+        assert_eq!(r.removed_correspondences(), vec![alignment[2].clone()]);
+        assert_eq!(r.removed[0].conflicts, vec![0]);
+        let [conflict] = &r.conflicts[..] else {
+            panic!("{:?}", r.conflicts)
+        };
+        let set = &conflict.correspondences;
+        assert_eq!(set, &vec![0, 2]);
+        assert!(unsatisfiable(set, &conflict.class));
+        for i in set {
+            let fewer: Vec<usize> = set.iter().copied().filter(|x| x != i).collect();
+            assert!(!unsatisfiable(&fewer, &conflict.class), "without {i}");
+        }
+        let (s, p, o) = alignment[1].triple(Vocabulary::Owl).unwrap();
+        let unrelated = [s, p, o];
+        assert!(conflict.explanation.iter().all(|x| x.fact != unrelated));
+    }
+}
+
+#[test]
 fn preexisting_unsatisfiability_is_left_alone() {
     let a = classes(
         &[":X", ":Y", ":Bad"],
@@ -3497,6 +3648,58 @@ fn classes_that_only_the_reasoner_finds_have_a_source() {
     assert_eq!(side(":Beast"), one("b"));
     // Cat and Animal are below Beast.
     assert_eq!(out.report.cross_subsumptions, 2);
+}
+
+#[test]
+fn every_class_of_a_taxonomy_has_a_source() {
+    // rdfs8 and rdfs13 put classes below rdfs:Resource and datatypes below rdfs:Literal. All
+    // properties are classes here, also `:likes`, which `b` has as a predicate only.
+    let a = snapshot(
+        &[
+            (":Cat", "rdf:type", "rdfs:Class"),
+            (":Code", "rdf:type", "rdfs:Datatype"),
+        ],
+        &[],
+    );
+    let b = snapshot(
+        &[
+            (":Dog", "rdf:type", "rdfs:Class"),
+            ("rdf:Property", "rdfs:subClassOf", "rdfs:Class"),
+            (":rex", ":likes", ":tom"),
+        ],
+        &[],
+    );
+    // No ontology mentions `:Animal` and `:Pet`.
+    let (mut under, mut over) = (eq(":Cat", ":Animal", 0.9), eq(":Pet", ":Dog", 0.9));
+    (under.relation, over.relation) = (Relation::Subsumed, Relation::Subsumes);
+    let alignment = [under, over];
+    let side = |x: &str| Value::List(vec![Value::Str(x.into())].into());
+    let both = [
+        (":Animal", "b"),
+        (":Cat", "a"),
+        (":Dog", "b"),
+        (":Pet", "a"),
+    ];
+    let rdfs = [(":Code", "a"), (":likes", "b")];
+    for (profile, more) in [(Profile::OwlRl, &[][..]), (Profile::Rdfs, &rdfs[..])] {
+        let options = RepairOptions::new().with_profile(profile);
+        let options = IntegrateOptions::new().with_repair_options(options);
+        let out = integrate(&a, &b, &alignment, &options).unwrap();
+        let sources: BTreeMap<String, Value> = out
+            .taxonomy
+            .nodes()
+            .iter()
+            .map(|n| {
+                let sides = out.taxonomy.node_attr(n, "ontologies").unwrap();
+                (n.to_string(), sides.unwrap())
+            })
+            .collect();
+        let expected = both.iter().chain(more).map(|(c, x)| (id(c), side(x)));
+        assert_eq!(sources, expected.collect(), "{profile:?}");
+        assert_eq!(out.report.classes, sources.len());
+        // Cat is below Animal, and Dog below Pet.
+        assert_eq!(out.report.cross_subsumptions, 2);
+    }
 }
 
 #[test]

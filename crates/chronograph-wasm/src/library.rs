@@ -1010,7 +1010,10 @@ pub(crate) fn generate(name: &str, a: &Args) -> Result<Snapshot, ApiError> {
         "complete_bipartite_graph" => g::complete_bipartite_graph(a.usize("n1")?, a.usize("n2")?)?,
         "complete_multipartite_graph" => g::complete_multipartite_graph(&a.usizes("sizes")?)?,
         "turan_graph" => g::turan_graph(a.usize("n")?, a.usize("r")?)?,
-        "circulant_graph" => g::circulant_graph(a.usize("n")?, &a.usizes("offsets")?)?,
+        "circulant_graph" => {
+            let n = a.usize("n")?;
+            g::circulant_graph(n, &a.residues("offsets", n)?)?
+        }
         "grid_2d_graph" => g::grid_2d_graph(a.usize("m")?, a.usize("n")?)?,
         "hypercube_graph" => g::hypercube_graph(a.usize("n")?)?,
         "ladder_graph" => g::ladder_graph(a.usize("n")?)?,

@@ -117,10 +117,12 @@ def _parser() -> argparse.ArgumentParser:
         help="print a graph with a line per statement",
         description=(
             "Print what an RDF document or a snapshot file says, a line per statement in a fixed order. Equal graphs "
-            "give equal lines, whatever the order and the layout of the file. As the textconv of a diff driver, this "
-            "makes `git diff` show what has changed in the graph."
+            "give equal lines, whatever the order, the layout and the prefixes of the file. As the textconv of a diff "
+            "driver, this makes `git diff` show what has changed in the graph. A file that is no graph is printed as "
+            "it is, with the reason on the standard error, because Git would stop at a failure."
         ),
     )
+    text.add_argument("--compact", action="store_true", help="shorten IRIs with the prefixes of the file")
     text.add_argument("file")
     diff = commands.add_parser(
         "diff",
@@ -248,7 +250,15 @@ def _lines(lines: list[str]) -> bytes:
 
 
 def _text(args: argparse.Namespace) -> int:
-    _print(_lines(_files.text(_files.read(args.file, format=args.format), base=args.iri)))
+    document = _files.read(args.file, format=args.format)
+    if args.iri is not None:
+        rdf.iri(args.iri)
+    try:
+        lines = _lines(_files.text(document, base=args.iri, compact=args.compact))
+    except _files.NoGraphError as exc:
+        print(f"{exc}\n{document.name}: printed as it is", file=sys.stderr)
+        lines = document.data
+    _print(lines)
     return 0
 
 

@@ -4,6 +4,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::iter::Peekable;
+use std::str::CharIndices;
 
 use super::iri;
 use super::lex::syntax_error;
@@ -292,6 +294,8 @@ pub(crate) struct XmlParser<'a> {
     frames: Vec<InputFrame>,
     entities: HashMap<String, String>,
     external_entities: HashSet<String>,
+    /// Those that cannot be expanded. That is an error where one is used.
+    broken_entities: HashMap<String, Error>,
     remaining_expansion: usize,
     ns_map: HashMap<String, String>,
     ns_undo: Vec<(String, Option<String>)>,
@@ -320,6 +324,7 @@ impl<'a> XmlParser<'a> {
             }],
             entities: HashMap::new(),
             external_entities: HashSet::new(),
+            broken_entities: HashMap::new(),
             remaining_expansion,
             ns_map: HashMap::from([("xml".into(), XML_NS.into())]),
             ns_undo: Vec::new(),
@@ -359,6 +364,23 @@ impl<'a> XmlParser<'a> {
         } else {
             f.doc_offset
         }
+    }
+
+    /// Whether the input is the document itself, and not what an entity stands for.
+    fn is_in_document(&self) -> bool {
+        let frame = self.frames.last().expect("at least root frame");
+        frame.entity_base_depth.is_none()
+    }
+
+    /// The character `c`, which has just been read, or the line feed that it stands for: every line of the
+    /// document ends with one (XML 1.0 §2.11). What an entity stands for has been read before. A carriage return
+    /// there comes from a character reference.
+    fn line_end(&self, c: char, rest: &mut Peekable<CharIndices<'_>>) -> char {
+        if c != '\r' || !self.is_in_document() {
+            return c;
+        }
+        rest.next_if(|&(_, next)| next == '\n');
+        '\n'
     }
 
     #[inline]
@@ -613,14 +635,7 @@ impl<'a> XmlParser<'a> {
                     "'--' is not allowed inside an XML comment",
                 );
             }
-            if c == '\r' {
-                if chars.peek().is_some_and(|&(_, next)| next == '\n') {
-                    chars.next();
-                }
-                out.push('\n');
-            } else {
-                out.push(c);
-            }
+            out.push(self.line_end(c, &mut chars));
         }
         self.err(start_at, "unterminated XML comment (missing '-->')")
     }
@@ -672,14 +687,7 @@ impl<'a> XmlParser<'a> {
                 self.advance(i + 2);
                 return Ok((target, data));
             }
-            if c == '\r' {
-                if chars.peek().is_some_and(|&(_, next)| next == '\n') {
-                    chars.next();
-                }
-                data.push('\n');
-            } else {
-                data.push(c);
-            }
+            data.push(self.line_end(c, &mut chars));
         }
         self.err(
             start_at,
@@ -819,14 +827,17 @@ impl<'a> XmlParser<'a> {
         }
         self.advance(1);
 
-        // Expand entity declarations lazily/topologically with cycle & size checks.
+        // Every entity is expanded after those that it refers to, with checks for cycles and sizes.
         let raw_map: HashMap<&str, (&str, usize)> = raw_entities
             .iter()
             .map(|(k, v, at)| (k.as_str(), (v.as_str(), *at)))
             .collect();
         let mut stack: Vec<&str> = Vec::new();
         for (name, _, _) in &raw_entities {
-            self.resolve_entity_decl(name, &raw_map, &mut stack)?;
+            if let Err(error) = self.resolve_entity_decl(name, &raw_map, &mut stack) {
+                self.broken_entities.insert(name.clone(), error);
+                stack.clear();
+            }
         }
         Ok(())
     }
@@ -952,29 +963,11 @@ impl<'a> XmlParser<'a> {
                     chars.next();
                 }
                 if let Some(num) = ref_body.strip_prefix('#') {
-                    // XML 1.0 §4.5: character references are expanded immediately when constructing
-                    // the literal entity value!
+                    // A character reference is resolved here, other references where the entity is used (XML 1.0
+                    // §4.5): `&#38;#60;` stands for the text `&#60;`.
                     let ch = parse_char_ref(num)
                         .map_err(|msg| syntax_error(self.root_text, at + 1 + i, msg))?;
-                    if ch == '\r'
-                        || ch == '\n'
-                        || ch == '\t'
-                        || ch == '&'
-                        || ch == '<'
-                        || ch == '"'
-                        || ch == '\''
-                    {
-                        // Re-encode special characters as numeric char refs ONLY if they could alter
-                        // re-parsing? Wait: in XML 1.0 §4.5, `&#38;` in `<!ENTITY a "&#38;#60;">`
-                        // produces literal `&` so that `a`'s replacement text is `&#60;`, whereas
-                        // `&#60;` in `<!ENTITY lt "&#38;#60;">` produces `<`! And for whitespace
-                        // in attributes, literal `\r`/`\n` from `&#13;` in `<!ENTITY>` IS normalized
-                        // to space when `a` is referenced in an attribute! So pushing `ch` directly
-                        // implements XML 1.0 §4.5 literally!
-                        out.push(ch);
-                    } else {
-                        out.push(ch);
-                    }
+                    out.push(ch);
                 } else {
                     if !is_ncname(ref_body) {
                         return self.err(
@@ -986,13 +979,8 @@ impl<'a> XmlParser<'a> {
                     out.push_str(ref_body);
                     out.push(';');
                 }
-            } else if c == '\r' {
-                if chars.peek().is_some_and(|&(_, next)| next == '\n') {
-                    chars.next();
-                }
-                out.push('\n');
             } else {
-                out.push(c);
+                out.push(self.line_end(c, &mut chars));
             }
         }
         self.err(at, "unterminated entity value in <!ENTITY>")
@@ -1218,21 +1206,13 @@ impl<'a> XmlParser<'a> {
                 self.advance(i + 3);
                 return Ok(out);
             }
-            if c == '\r' {
-                if chars.peek().is_some_and(|&(_, next)| next == '\n') {
-                    chars.next();
-                }
-                out.push('\n');
-            } else {
-                out.push(c);
-            }
+            out.push(self.line_end(c, &mut chars));
         }
         self.err(start_at, "unterminated CDATA section (missing ']]>')")
     }
 
-    /// Collects contiguous character data, CDATA, and character/predefined references into `out`
-    /// (merging adjacent text items per Infoset §5.1.5!). Stops before `<` or a general entity
-    /// whose replacement text contains `<`.
+    /// Appends the text up to the next tag to `out`: character data, CDATA sections and what references stand for.
+    /// Comments and processing instructions do not divide it (`<a>x<!--c-->y</a>` has the text `xy`).
     fn collect_following_text(&mut self, out: &mut String) -> Result<()> {
         loop {
             cancel::poll();
@@ -1247,10 +1227,6 @@ impl<'a> XmlParser<'a> {
                         out.push_str(&cdata);
                         continue;
                     }
-                    // Comments and PIs do NOT split a Text Event in XML Infoset? Wait: in XML Infoset,
-                    // comments and PIs have no mapping to events, OR wait: in `<a>x<!--c-->y</a>`,
-                    // skipping `<!--c-->` and `<?pi?>` while collecting text merges `"xy"` into one
-                    // single Text Event so `literalPropertyElt` (`text()`) matches `<a>x<!--c-->y</a>`!
                     if self.starts_with("<!--") {
                         self.skip_comment()?;
                         continue;
@@ -1278,12 +1254,7 @@ impl<'a> XmlParser<'a> {
 
     fn read_plain_text_chunk(&mut self, out: &mut String) -> Result<()> {
         let base_at = self.doc_offset();
-        let is_root_frame = self
-            .frames
-            .last()
-            .expect("frame")
-            .entity_base_depth
-            .is_none();
+        let is_root_frame = self.is_in_document();
         let s = self.cur_slice();
         let mut consumed = 0usize;
         let mut chars = s.char_indices().peekable();
@@ -1304,18 +1275,8 @@ impl<'a> XmlParser<'a> {
             if c == ']' && s[i + 1..].starts_with("]>") {
                 return self.err(err_at, "']]>' is not allowed in XML character data");
             }
-            if c == '\r' {
-                if chars.peek().is_some_and(|&(_, next)| next == '\n') {
-                    let (_, nl) = chars.next().expect("peeked");
-                    consumed = i + c.len_utf8() + nl.len_utf8();
-                } else {
-                    consumed = i + c.len_utf8();
-                }
-                out.push('\n');
-            } else {
-                out.push(c);
-                consumed = i + c.len_utf8();
-            }
+            out.push(self.line_end(c, &mut chars));
+            consumed = chars.peek().map_or(s.len(), |&(next, _)| next);
         }
         self.advance(consumed);
         Ok(())
@@ -1362,7 +1323,10 @@ impl<'a> XmlParser<'a> {
             );
         }
         let Some(val) = self.entities.get(&name).cloned() else {
-            return self.err(at, format!("undeclared entity '&{name};'"));
+            return match self.broken_entities.get(&name) {
+                Some(error) => Err(error.clone()),
+                None => self.err(at, format!("undeclared entity '&{name};'")),
+            };
         };
         if self
             .frames
@@ -1656,6 +1620,9 @@ impl<'a> XmlParser<'a> {
                 for _ in 0..=semi {
                     chars.next();
                 }
+                if let Some(error) = self.broken_entities.get(body) {
+                    return Err(error.clone());
+                }
                 expand_attr_ref(
                     self.root_text,
                     &self.entities,
@@ -1665,15 +1632,10 @@ impl<'a> XmlParser<'a> {
                     at + 1 + i,
                     &mut out,
                 )?;
-            } else if c == '\r' {
-                if chars.peek().is_some_and(|&(_, next)| next == '\n') {
-                    chars.next();
-                }
-                out.push(' ');
-            } else if c == '\n' || c == '\t' {
-                out.push(' ');
             } else {
-                out.push(c);
+                let c = self.line_end(c, &mut chars);
+                let is_space = matches!(c, '\t' | '\n' | '\r');
+                out.push(if is_space { ' ' } else { c });
             }
         }
         self.err(at, "unterminated XML attribute value")
@@ -1941,14 +1903,8 @@ fn expand_attr_ref(
         } else {
             let c = val[i..].chars().next().expect("char");
             i += c.len_utf8();
-            if matches!(c, '\t' | '\n' | '\r') {
-                if c == '\r' && val.as_bytes().get(i) == Some(&b'\n') {
-                    i += 1;
-                }
-                out.push(' ');
-            } else {
-                out.push(c);
-            }
+            let is_space = matches!(c, '\t' | '\n' | '\r');
+            out.push(if is_space { ' ' } else { c });
         }
     }
     Ok(())

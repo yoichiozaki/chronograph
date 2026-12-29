@@ -413,8 +413,8 @@ MUTATIONS = [
     Mutation(
         "change-set composition skips the boundary check",
         DIFF,
-        "                Some(state) if state.1 != before => {\n                    let what",
-        "                Some(state) if false && state.1 != before => {\n                    let what",
+        "if held != expected {",
+        "if false && held != expected {",
         "composition_rejects_mismatched_boundaries",
     ),
     Mutation(
@@ -927,7 +927,7 @@ MUTATIONS = [
     Mutation(
         "a garbage collection does not wait for writers that have begun (an object loses its history)",
         GC,
-        "        report.temporary_files = self.settle(now)?;",
+        "        report.temporary_files = self.settle(now, true)?;",
         "        report.temporary_files = 0;",
         "repo::gc::tests::an_object_is_never_stored_without_its_history_during_a_collection",
         target="lib",
@@ -982,6 +982,54 @@ MUTATIONS = [
         "        let mut next: VecDeque<CommitId> = links.parent.into_iter().collect();",
         "a_ref_can_move_to_a_merge_of_its_commit",
         target="repository",
+    ),
+    Mutation(
+        "a history asks for the name of a node that a transaction has taken back (it panics)",
+        GRAPH,
+        "            None if state.contains(hu) && state.contains(hv) => {",
+        "            None if state.contains(hu) || state.contains(hv) => {",
+        "tests::a_history_does_not_need_the_name_of_what_a_transaction_has_taken_back",
+        target="lib",
+    ),
+    Mutation(
+        "a load that is stopped leaves its IDs to the branches beside it",
+        BULK,
+        "            return self.transaction(|g| g.fill_in(content));",
+        "            return self.attempt(false, |g| g.fill_in(content));",
+        "cancel::tests::parallel_edges_and_triples_change_as_a_whole_or_not_at_all",
+        target="lib",
+    ),
+    Mutation(
+        "a load that is stopped leaves its IDs in a new graph",
+        BULK,
+        "                    self.0.symbols.restore(mark);",
+        "                    let _ = mark;",
+        "cancel::tests::parallel_edges_and_triples_change_as_a_whole_or_not_at_all",
+        target="lib",
+    ),
+    Mutation(
+        "a batch of attributes asks for a name again to report an error (it can be another one by then)",
+        GRAPH,
+        "                target: node_target(ids[i]),",
+        "                target: node_target(items[i].0.as_ref()),",
+        "a_batch_asks_every_name_once_also_for_an_error",
+        target="attributes",
+    ),
+    Mutation(
+        "a publish replaces the published history by another one if nobody else has moved the ref",
+        REPO,
+        "        if let Some(base) = base {\n            self.check_related(snapshot, base)?;\n",
+        "        if let Some(base) = base.filter(|_| false) {\n            self.check_related(snapshot, base)?;\n",
+        "a_publish_never_replaces_another_history",
+        target="repository",
+    ),
+    Mutation(
+        "a garbage collection does not see what is left of an interrupted creation of the repository",
+        GC,
+        '            if !is_dir && is_temporary(&name.to_string_lossy(), &format!(".{MARKER}.")) {\n',
+        '            if is_dir && is_temporary(&name.to_string_lossy(), &format!(".{MARKER}.")) {\n',
+        "repo::gc::tests::what_is_left_of_an_interrupted_creation_is_deleted",
+        target="lib",
     ),
     Mutation(
         "a publish replays what the tip has merged (removed content comes back)",
@@ -1906,6 +1954,35 @@ MUTATIONS = [
         target="sparql",
     ),
     Mutation(
+        "a filter in a group inside an OPTIONAL sees the solutions before it",
+        SPARQL_ALGEBRA,
+        "                let (a, filters) = self.parts(p)?;\n",
+        "                let (a, filters) = match self.parts(p)? {\n"
+        "                    (Op::Filter(fs, a), own) if own.is_empty() => (*a, fs),\n"
+        "                    parts => parts,\n"
+        "                };\n",
+        "a_filter_in_a_group_of_its_own_does_not_see_the_solutions_before_an_optional",
+        target="sparql",
+    ),
+    Mutation(
+        "ORDER BY puts equal values in the order of their texts before it asks the next condition",
+        SPARQL_EVAL,
+        "                let c = if *descending { c.reverse() } else { c };\n",
+        "                let id = |t: &Option<Tid>| t.map(|t| self.store.id(t));\n"
+        "                let c = c.then_with(|| id(x).cmp(&id(y)));\n"
+        "                let c = if *descending { c.reverse() } else { c };\n",
+        "equal_values_leave_the_order_to_the_next_condition",
+        target="sparql",
+    ),
+    Mutation(
+        "MIN and GROUP_CONCAT leave out what is unbound",
+        SPARQL_EVAL,
+        "            AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::GroupConcat if errors > 0 => None,\n",
+        "            AggFunc::Sum | AggFunc::Avg if errors > 0 => None,\n",
+        "an_unbound_value_is_a_value_to_an_aggregate",
+        target="sparql",
+    ),
+    Mutation(
         "a new blank node gets the label of one inside a triple term that is a parameter",
         SPARQL_ALGEBRA,
         "            self.store.reserve(t);\n",
@@ -2653,6 +2730,22 @@ MUTATIONS = [
         target="merge_rules",
     ),
     Mutation(
+        "an answer about an edge is overruled by what a merge that is made again had made of it",
+        AGAIN,
+        "        match self.again.answers.current.values.contains(part) {",
+        "        match self.again.answers.current.values.contains(part) && false {",
+        "an_answer_about_an_edge_stands_where_its_end_comes_back_with_it",
+        target="merge_rules",
+    ),
+    Mutation(
+        "an answer brings back what the new base of a merge that is made again has taken away",
+        AGAIN,
+        "            .extend(again.wanted(true).map(|(id, _)| id.clone()));",
+        "            .extend(again.wanted(true).map(|(id, _)| id.clone()).take(0));",
+        "what_a_node_has_lost_does_not_come_back_with_an_answer",
+        target="merge_rules",
+    ),
+    Mutation(
         "a merge that is made again asks about its conflicts once more",
         DECIDED,
         "            if here.is_some_and(|merge| merge.has_had(conflict, tip)) {\n",
@@ -2982,6 +3075,22 @@ MUTATIONS = [
         "                Some(self.value::<EdgeAttrs>(one, edge, &super::Known::Sides))\n",
         "both_sides_of_crossed_merges_start_from_what_they_have_merged",
         target="implied_nodes",
+    ),
+    Mutation(
+        "a node in a list is lost if the statement about the list cannot be said in RDF (JSON-LD)",
+        f"{JSONLD}/to_rdf.rs",
+        "                Item::List(items) => self.embedded(items, graph)?,",
+        "                Item::List(_) => {}",
+        "nodes_and_graphs_are_kept_whatever_they_stand_in",
+        target="jsonld",
+    ),
+    Mutation(
+        "a carriage return that an entity stands for becomes a line feed (RDF/XML)",
+        RDF_XML,
+        "        if c != '\\r' || !self.is_in_document() {",
+        "        if c != '\\r' {",
+        "rdf::tests::line_ends_are_normalized_in_the_document_and_not_in_entities",
+        target="lib",
     ),
     Mutation(
         "JSON-LD writes a 21-digit integer as a double",

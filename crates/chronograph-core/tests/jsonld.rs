@@ -89,6 +89,53 @@ fn decimal_tokens_become_integers_until_the_exact_boundary() {
     assert!(rdf::parse_dataset(r#"{"urn:p":1e99999999}"#, Format::JsonLd, None).is_err());
 }
 
+/// What is said about something that has a name in RDF stays, also where the statement around it cannot be said.
+#[test]
+fn nodes_and_graphs_are_kept_whatever_they_stand_in() {
+    let x = r#"{"@id":"http://e/x","http://e/name":"X"}"#;
+    let name = "<http://e/x> <http://e/name> \"X\"";
+    for doc in [
+        // A list of something with a relative IRI, and one that is the value of no property.
+        format!(r#"{{"@id":"book/1","http://e/author":{{"@list":[{{"@list":[{x}]}}]}}}}"#),
+        format!(r#"{{"@id":"http://e/book","_:author":{{"@list":[{x}]}}}}"#),
+    ] {
+        assert_eq!(dataset(&doc).to_nquads(), format!("{name} .\n"), "{doc}");
+    }
+    // A graph with a relative IRI is left out, but not the one in it.
+    let y = r#"{"@id":"http://e/y","http://e/name":"Y"}"#;
+    let doc = format!(r#"{{"@id":"rel","@graph":[{y},{{"@id":"http://e/g","@graph":[{x}]}}]}}"#);
+    assert_eq!(
+        dataset(&doc).to_nquads(),
+        format!("{name} <http://e/g> .\n")
+    );
+}
+
+#[test]
+fn a_value_that_is_null_is_no_list() {
+    let read = |value: &str| {
+        let context = r#"{"a":{"@id":"http://e/a","@container":"@list"},"all":"@set"}"#;
+        let doc = format!(r#"{{"@context":{context},"@id":"http://e/s","a":{value}}}"#);
+        dataset(&doc).to_nquads()
+    };
+    for value in ["null", r#"{"@value":null}"#] {
+        assert_eq!(read(value), "", "{value}");
+    }
+    for value in ["[]", "[null]", r#"{"@set":[]}"#, r#"{"all":[null]}"#] {
+        let nil = format!("<http://e/s> <http://e/a> <{RDF}nil> .\n");
+        assert_eq!(read(value), nil, "{value}");
+    }
+}
+
+/// A term that looks like a compact IRI stands for its own IRI. That it begins like another term is no cycle.
+#[test]
+fn a_term_with_a_colon_does_not_ask_for_its_prefix() {
+    let doc = r#"{"@context":{"ex":"ex:","ex:":"http://e/"},"@id":"http://e/s","ex":"x"}"#;
+    assert_eq!(
+        dataset(doc).to_nquads(),
+        "<http://e/s> <http://e/> \"x\" .\n"
+    );
+}
+
 #[test]
 fn json_literals_use_utf16_order_and_ecmascript_numbers() {
     let doc = r#"{"urn:p":{"@type":"@json","@value":{

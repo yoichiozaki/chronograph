@@ -147,14 +147,19 @@ fn collect<'py, T>(
     items(obj)?.map(|item| f(&item?)).collect()
 }
 
-/// The circulant graph joining ``i`` to ``i +- o (mod n)`` for every offset ``o``.
+/// The circulant graph joining ``i`` to ``i +- o (mod n)`` for every offset ``o``, which may be
+/// negative.
 #[pyfunction]
 fn circulant_graph(
     py: Python<'_>,
     #[pyo3(from_py_with = arg::n)] n: usize,
     offsets: &Bound<'_, PyAny>,
 ) -> PyResult<PySnapshot> {
-    let offsets: Vec<usize> = collect(offsets, |x| arg::read(x, &"an item of offsets"))?;
+    let modulus = n.max(1) as i128;
+    let offsets: Vec<usize> = collect(offsets, |x| {
+        let offset: i128 = arg::read(x, &"an item of offsets")?;
+        Ok(offset.rem_euclid(modulus) as usize)
+    })?;
     Ok(snapshot_result(
         py.compute(move || make::circulant_graph(n, &offsets))
             .py()?,

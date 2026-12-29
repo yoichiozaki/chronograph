@@ -69,8 +69,6 @@ struct Edit {
     name: &'static str,
     /// Whether a cancellation can stop it once it has begun.
     stops: bool,
-    /// Whether the lineage forgets the IDs that it has brought.
-    forgets: bool,
     run: Box<dyn Fn(&mut Graph)>,
 }
 
@@ -80,7 +78,6 @@ fn finishes(name: &'static str, run: impl Fn(&mut Graph) + 'static) -> Edit {
     Edit {
         name,
         stops: false,
-        forgets: true,
         run,
     }
 }
@@ -91,13 +88,12 @@ fn stops(name: &'static str, run: impl Fn(&mut Graph) + 'static) -> Edit {
     Edit {
         name,
         stops: true,
-        forgets: true,
         run,
     }
 }
 
 /// Stops every edit at each of its polls, on a workspace of `base` with the changes of `pending`:
-/// the workspace is as before then, and so is the lineage.
+/// the workspace is as before then, and so is the lineage, which has forgotten the new IDs.
 fn each_happens_or_not(base: &Snapshot, pending: fn(&mut Graph), edits: &[Edit]) {
     let commit = |g: &mut Graph| content(&g.commit("changed"));
     let alone = |edit: &dyn Fn(&mut Graph)| {
@@ -107,13 +103,7 @@ fn each_happens_or_not(base: &Snapshot, pending: fn(&mut Graph), edits: &[Edit])
         commit(&mut g)
     };
     let before = alone(&|_| {});
-    for Edit {
-        name,
-        stops,
-        forgets,
-        run,
-    } in edits
-    {
+    for Edit { name, stops, run } in edits {
         let after = alone(run);
         assert!(before != after, "{name} changes nothing");
         let stopped = at_every_poll(|n| {
@@ -123,10 +113,7 @@ fn each_happens_or_not(base: &Snapshot, pending: fn(&mut Graph), edits: &[Edit])
             let (copies, dirty) = (g.storage_stats(), g.has_uncommitted_edits());
             let stopped = run_until(n, || run(&mut g)).is_none();
             if stopped {
-                assert!(
-                    !forgets || g.lineage.symbols.len() == ids,
-                    "{name} at poll {n}"
-                );
+                assert_eq!(g.lineage.symbols.len(), ids, "{name} at poll {n}");
                 assert_eq!(
                     (g.storage_stats(), g.has_uncommitted_edits()),
                     (copies, dirty)
@@ -297,9 +284,9 @@ fn parallel_edges_and_triples_change_as_a_whole_or_not_at_all() {
         }
     };
     let mut g = Graph::new_multi(true);
-    let empty = g.commit("empty");
     load(3)(&mut g);
     let base = g.commit("triples");
+    let base_of_three = base.to_bytes();
     let more = text(5);
     let edits = [
         stops("load_into", load(4)),
@@ -319,12 +306,26 @@ fn parallel_edges_and_triples_change_as_a_whole_or_not_at_all() {
             .unwrap();
     };
     each_happens_or_not(&base, pending, &edits);
-    // An empty workspace takes a document at once, and does not note which IDs are new.
-    let edits = [Edit {
-        forgets: false,
-        ..stops("load_into", load(3))
-    }];
-    each_happens_or_not(&empty, |_| {}, &edits);
+    // An empty workspace takes a document at once. (Its lineage must not know the IDs from before.)
+    let empty = Graph::new_multi(true).commit("empty");
+    each_happens_or_not(&empty, |_| {}, &[stops("load_into", load(3))]);
+    let load = load(3);
+    let stopped = at_every_poll(|n| {
+        let mut g = Graph::new_multi(true);
+        let stopped = run_until(n, || load(&mut g)).is_none();
+        if stopped {
+            // Nobody else has seen these IDs, so the next ones have the first handles.
+            assert_eq!((g.node_count(), g.lineage.symbols.len()), (0, 0));
+            g.add_node("next").unwrap();
+            assert_eq!(g.lineage.symbols.lookup("next"), Some(0));
+            g.remove_node("next").unwrap();
+            load(&mut g);
+        }
+        let loaded = g.commit("triples").to_bytes();
+        assert!(loaded == base_of_three, "at poll {n}");
+        stopped
+    });
+    assert!(stopped > 9);
 }
 
 /// Stops `read` at each of its polls and then lets it finish, on something that `make` makes anew
@@ -547,4 +548,21 @@ fn an_index_moves_on_after_its_step_was_stopped() {
         StandingQuery::at,
         StandingQuery::result,
     );
+}
+
+#[test]
+fn diff_inverse_and_composition_stop_and_retry() {
+    let add = GraphDiff {
+        added_nodes: (0..128).map(|i| format!("{i:03}").into()).collect(),
+        ..Default::default()
+    };
+    let remove = add.inverse();
+    for n in [10, 64, 120] {
+        assert!(run_until(n, || add.inverse()).is_none());
+        assert_eq!(add.inverse(), remove);
+    }
+    for n in [10, 160, 320] {
+        assert!(run_until(n, || add.then(&remove, true)).is_none());
+        assert!(add.then(&remove, true).unwrap().is_empty());
+    }
 }

@@ -132,6 +132,20 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(result["a2"], 10)
         self.assertEqual(result["b2"], (2, "x"))
 
+    def test_equal_labels_are_represented_by_the_smallest_node(self) -> None:
+        s = gen.empty_graph(2)
+        for classifier in (alg.harmonic_function, alg.local_and_global_consistency):
+            for first, second in ((1, True), (True, 1)):
+                for labels in ({"0": first, "1": second}, {"1": second, "0": first}):
+                    result = classifier(s, labels)
+                    self.assertEqual([type(result[v]) for v in ("0", "1")], [type(first)] * 2, labels)
+
+    def test_labels_hold_from_the_first_round_on(self) -> None:
+        s = gen.empty_graph(2)
+        for classifier in (alg.harmonic_function, alg.local_and_global_consistency):
+            self.assertEqual(classifier(s, {"0": 0, "1": 1}, max_iter=0), {"0": 0, "1": 0})
+            self.assertEqual(classifier(s, {"0": 0, "1": 1}, max_iter=1), {"0": 0, "1": 1})
+
     def test_harmonic_function_converges_to_the_exact_solution(self) -> None:
         rng = random.Random(3)
         for seed in range(6):
@@ -300,6 +314,13 @@ class WalkTests(unittest.TestCase):
             alg.approximate_personalized_pagerank(two_cliques(3), [], epsilon=1e-3)
         with self.assertRaises(cg.InvalidValueError):
             alg.approximate_personalized_pagerank(two_cliques(3), "a0", alpha=0.0)
+
+    def test_single_loop_push_rounding(self) -> None:
+        s = cg.from_edges([("a", "a")], directed=False)
+        for epsilon in (1e-6, 1e-25, 5e-324):
+            score = alg.approximate_personalized_pagerank(s, "a", alpha=0.18, epsilon=epsilon)["a"]
+            self.assertLessEqual(score, 1.0)
+            self.assertAlmostEqual(score, 1.0, delta=2 * epsilon + 1e-14)
 
     def test_approximate_ppr_refuses_endless_work(self) -> None:
         # The bound 1 / (alpha * epsilon) overflowed to infinity, and the calls never returned.

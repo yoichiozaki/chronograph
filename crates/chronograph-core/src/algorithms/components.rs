@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE, Rows};
 use super::{
-    Edge, Nodes, check_memory, require_directed, require_nodes, require_undirected, to_edge,
-    to_groups, to_ids,
+    Edge, Nodes, check_memory, check_more_memory, require_directed, require_nodes,
+    require_undirected, to_edge, to_groups, to_ids,
 };
 use crate::cancel::{self, Ticker};
 use crate::error::Result;
@@ -52,14 +52,63 @@ pub(crate) fn weak_components(g: &Rows) -> Vec<Vec<usize>> {
     out
 }
 
-/// `LimitExceeded` unless there is memory for a `T` for every two nodes that reach each other, which
-/// is the least that a result for all pairs holds.
+/// `LimitExceeded` unless there is memory for a `T` for every two nodes that reach each other. A
+/// result for all pairs holds more: see [`Pairs`].
 pub(super) fn check_pairs<T>(g: &Frozen) -> Result<()> {
     let pairs: u128 = tarjan(g).iter().map(|c| (c.len() as u128).pow(2)).sum();
     check_memory(
         pairs * size_of::<(Arc<str>, T)>() as u128,
         format_args!("a result for {pairs} pairs of nodes"),
     )
+}
+
+/// The size of a result for all pairs of nodes while it grows. How many nodes reach each other one
+/// way only and how long the paths are is known no sooner than the search from each source is done.
+#[derive(Default)]
+pub(super) struct Pairs {
+    count: u128,
+    bytes: u128,
+}
+
+impl Pairs {
+    /// `LimitExceeded` unless there is memory for a row of `nodes` values `T` that hold `ids` node
+    /// IDs together. To be asked before the row is made.
+    pub(super) fn add_row<T>(&mut self, nodes: usize, ids: u128) -> Result<()> {
+        let row = nodes as u128 * size_of::<(Arc<str>, T)>() as u128
+            + ids * size_of::<Arc<str>>() as u128;
+        self.count += nodes as u128;
+        check_more_memory(
+            self.bytes,
+            row,
+            format_args!("a result for at least {} pairs of nodes", self.count),
+        )?;
+        self.bytes += row;
+        Ok(())
+    }
+}
+
+/// How many IDs the paths to the `reached` nodes of an acyclic predecessor forest hold together.
+/// `O(n)`.
+pub(super) fn path_ids(pred: &[u32], reached: impl Fn(usize) -> bool) -> u128 {
+    // The IDs on the path to a node, 0 before they are counted.
+    let mut length = vec![0u32; pred.len()];
+    let mut stack = Vec::new();
+    let mut total = 0;
+    for v in (0..pred.len()).filter(|&v| reached(v)) {
+        let mut x = v;
+        while length[x] == 0 && pred[x] != NONE {
+            stack.push(x);
+            x = pred[x] as usize;
+        }
+        length[x] = length[x].max(1);
+        let mut ids = length[x];
+        while let Some(y) = stack.pop() {
+            ids += 1;
+            length[y] = ids;
+        }
+        total += u128::from(length[v]);
+    }
+    total
 }
 
 /// Strongly connected components (connected components if undirected) by an iterative Tarjan

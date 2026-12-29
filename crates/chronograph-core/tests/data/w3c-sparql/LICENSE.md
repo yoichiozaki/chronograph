@@ -1,11 +1,12 @@
-# W3C SPARQL 1.1 and SPARQL 1.2 test suites (vendored subset)
+# W3C SPARQL 1.0, 1.1 and 1.2 test suites (vendored subset)
 
-This directory holds an unmodified subset of the SPARQL 1.1 and SPARQL 1.2 tests of the W3C rdf-tests
+This directory holds an unmodified subset of the SPARQL 1.0, 1.1 and 1.2 tests of the W3C rdf-tests
 repository. It is used only by tests: `crates/chronograph-core/tests/sparql_w3c.rs` and
 `tests/python/test_sparql.py`. Nothing in it is compiled into Chronograph or shipped in a wheel.
 
 | Directory | Source | Commit |
 |---|---|---|
+| `sparql10` (all 29 directories) | <https://github.com/w3c/rdf-tests> (`sparql/sparql10`) | `d50a26826f57e04c356d5c30f47fc03125d2a370` (2026-12-21) |
 | `sparql11/{aggregates,bind,bindings,cast,construct,csv-tsv-res,exists,functions,grouping,json-res,negation,project-expression,property-path,subquery,syntax-fed,syntax-query,syntax-update-1,syntax-update-2,add,basic-update,clear,copy,delete,delete-data,delete-insert,delete-where,drop,move,update-silent}` | <https://github.com/w3c/rdf-tests> (`sparql/sparql11`) | `d50a26826f57e04c356d5c30f47fc03125d2a370` (2026-12-21) |
 | `sparql12` (all ten directories) | <https://github.com/w3c/rdf-tests> (`sparql/sparql12`) | `d50a26826f57e04c356d5c30f47fc03125d2a370` (2026-12-21) |
 
@@ -20,7 +21,10 @@ and the W3C 3-clause BSD License"; `sparql12/manifest.ttl` names the same two li
 second one as `dct:license`. The rdf-tests repository refers to
 [Licenses for W3C test suites](https://www.w3.org/copyright/test-suites-licenses/).
 
-The two test suite licenses cover mutually exclusive uses. Chronograph uses these tests for
+The older tests of SPARQL 1.0 are under the W3C Software Notice and License of 31 December 2002. Its full
+text is in `sparql10/LICENSE`, as published with the tests.
+
+The two test suite licenses cover mutually exclusive uses. Chronograph uses the tests of 1.1 and 1.2 for
 software development under the **W3C 3-clause BSD License**. A subset of a test suite is a
 derivative work, so passing these tests is not a claim of conformance to a W3C specification. The
 name of W3C and its logos are not used to endorse or promote Chronograph.

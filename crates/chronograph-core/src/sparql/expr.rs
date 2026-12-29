@@ -324,9 +324,9 @@ fn equal_values(a: Typed, b: Typed, same: impl FnOnce() -> bool) -> Er<bool> {
             xsd::equal(&x, &y).ok_or(Fail::Expr)
         }
         (Typed::Triple(x), Typed::Triple(y)) => equal_triples(&x, &y),
-        (Typed::Resource | Typed::Triple(_), _) | (_, Typed::Resource | Typed::Triple(_)) => {
-            Ok(same())
-        }
+        // No literal with a datatype is a string with a language, whatever its value is.
+        (Typed::Lang(..) | Typed::Resource | Typed::Triple(_), _)
+        | (_, Typed::Lang(..) | Typed::Resource | Typed::Triple(_)) => Ok(same()),
         (Typed::Opaque, _) | (_, Typed::Opaque) => {
             if same() {
                 Ok(true)
@@ -356,12 +356,12 @@ fn equal_triples(mut a: &str, mut b: &str) -> Er<bool> {
 pub(crate) enum SortKey {
     Blank(String),
     Iri(String),
-    /// Numbers by exact value (NaN last), then datatype and lexical form.
-    Num(Exact, String, String),
-    Bool(bool, String),
-    /// Date-times on the time line (a value without time zone as if UTC), then the form.
-    DateTime((i128, String), String),
-    Date((i128, String), String),
+    /// Numbers by exact value (NaN last).
+    Num(Exact),
+    Bool(bool),
+    /// Date-times on the time line (a value without time zone as if UTC).
+    DateTime((i128, String)),
+    Date((i128, String)),
     Str(String),
     Lang(String, String),
     Other(String, String),
@@ -400,10 +400,10 @@ fn sort_rank(k: &SortKey) -> u8 {
     match k {
         SortKey::Blank(_) => 0,
         SortKey::Iri(_) => 1,
-        SortKey::Num(..) => 2,
-        SortKey::Bool(..) => 3,
-        SortKey::DateTime(..) => 4,
-        SortKey::Date(..) => 5,
+        SortKey::Num(_) => 2,
+        SortKey::Bool(_) => 3,
+        SortKey::DateTime(_) => 4,
+        SortKey::Date(_) => 5,
         SortKey::Str(_) => 6,
         SortKey::Lang(..) => 7,
         SortKey::Other(..) => 8,
@@ -411,8 +411,10 @@ fn sort_rank(k: &SortKey) -> u8 {
     }
 }
 
-/// The total order of `ORDER BY`: unbound, blank nodes, IRIs, literals (numbers, booleans,
-/// date-times, dates, strings, language-tagged strings, other datatypes), triple terms.
+/// The order of `ORDER BY`: unbound, blank nodes, IRIs, literals (numbers, booleans, date-times,
+/// dates, strings, language-tagged strings, other datatypes), triple terms. Different terms with the
+/// same value are equal (`1`, `01` and `1.0`), so the next condition decides, and in the end the
+/// order of the solutions.
 pub(crate) fn compare_keys(a: Option<&SortKey>, b: Option<&SortKey>) -> Ordering {
     let (a, b) = match (a, b) {
         (None, None) => return Ordering::Equal,
@@ -431,12 +433,11 @@ pub(crate) fn compare_keys(a: Option<&SortKey>, b: Option<&SortKey>) -> Ordering
         (SortKey::Triple(x), SortKey::Triple(y)) => compare_keys(Some(&x.0), Some(&y.0))
             .then_with(|| x.1.cmp(&y.1))
             .then_with(|| compare_keys(Some(&x.2), Some(&y.2))),
-        (SortKey::Num(x, dx, lx), SortKey::Num(y, dy, ly)) => {
-            x.cmp(y).then_with(|| dx.cmp(dy)).then_with(|| lx.cmp(ly))
+        (SortKey::Num(x), SortKey::Num(y)) => x.cmp(y),
+        (SortKey::Bool(x), SortKey::Bool(y)) => x.cmp(y),
+        (SortKey::DateTime(x), SortKey::DateTime(y)) | (SortKey::Date(x), SortKey::Date(y)) => {
+            x.cmp(y)
         }
-        (SortKey::Bool(x, lx), SortKey::Bool(y, ly)) => x.cmp(y).then_with(|| lx.cmp(ly)),
-        (SortKey::DateTime(x, lx), SortKey::DateTime(y, ly))
-        | (SortKey::Date(x, lx), SortKey::Date(y, ly)) => x.cmp(y).then_with(|| lx.cmp(ly)),
         (SortKey::Lang(x, lx), SortKey::Lang(y, ly))
         | (SortKey::Other(x, lx), SortKey::Other(y, ly)) => x.cmp(y).then_with(|| lx.cmp(ly)),
         _ => Ordering::Equal,
@@ -486,10 +487,10 @@ fn key_of(v: &View<'_>, id: &str) -> SortKey {
             None => SortKey::Other(String::new(), id.to_string()),
         },
         View::Lit(l) => match typed(v) {
-            Typed::Num(n) => SortKey::Num(exact(&n), l.dt.to_string(), l.lex.to_string()),
-            Typed::Bool(b) => SortKey::Bool(b, l.lex.to_string()),
-            Typed::DateTime(x) => SortKey::DateTime(instant(&x), l.lex.to_string()),
-            Typed::Date(x) => SortKey::Date(instant(&x), l.lex.to_string()),
+            Typed::Num(n) => SortKey::Num(exact(&n)),
+            Typed::Bool(b) => SortKey::Bool(b),
+            Typed::DateTime(x) => SortKey::DateTime(instant(&x)),
+            Typed::Date(x) => SortKey::Date(instant(&x)),
             Typed::Str(s) => SortKey::Str(s),
             Typed::Lang(s, lang) => SortKey::Lang(s, lang),
             _ => SortKey::Other(l.dt.to_string(), id.to_string()),

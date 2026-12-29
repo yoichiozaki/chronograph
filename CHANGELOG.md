@@ -60,8 +60,9 @@ Versioned knowledge graphs, live queries and exact optimization
   triples or a snapshot. Rust: `chronograph_core::sparql` (`query`, `update`, `Query`,
   `Update`, `QueryOptions`, `UpdateOptions`, `QueryResult`, `Solutions`, `UpdateStats`).
   Python: `chronograph.sparql` (`query`, `update`, `to_json`, `Solutions`, `Triples`,
-  `UpdateResult`). WebAssembly: `sparql_query` and `sparql_update`. The W3C SPARQL 1.1 query and
-  update tests are vendored with their license (all 524 pass), rdflib's SPARQL engine is the oracle of generated queries and updates, and
+  `UpdateResult`). WebAssembly: `sparql_query` and `sparql_update`. The W3C tests of SPARQL 1.0 and the
+  query and update tests of SPARQL 1.1 are vendored with their licenses (all 484 and all 524 pass, #750),
+  rdflib's SPARQL engine is the oracle of generated queries and updates, and
   `chronograph-bench sparql` measures basic graph patterns, property paths and updates on
   1,090,000 generated triples.
 - **Standing SPARQL queries** ([docs](docs/sparql.md#standing-queries); [decision 121](docs/decisions.md); #724):
@@ -433,7 +434,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 320 new mutation controls (372 in all), each caught by a named test, and
+- **Verification in 0.5**: 333 new mutation controls (385 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -487,6 +488,10 @@ Versioned knowledge graphs, live queries and exact optimization
   out the commits that the new base has got through a merge, and `rebase`, `amend` and `publish`
   make merges again instead of replaying their changes. What the merged version knows of the commits
   before the merge is known to it in their copies, too (#747).
+- **`Repository.publish` never replaces a history** ([semantics](docs/semantics.md#repositories), #758): if the
+  snapshot shares no commit with the tip, it raises `LineageError` also when the tip is `base`, as it did after a
+  lost race and as `update` does. So a snapshot of `without_history`, or one of another graph, cannot take the place of
+  what was published by accident. `update_ref` does that on purpose.
 - **SPARQL stops when it has its answer** (#269): solutions are computed as they are asked for, so `LIMIT`,
   `ASK` and `EXISTS` read what they need and not everything that matches ([Stopping
   early](docs/sparql.md#stopping-early); [decision 95](docs/decisions.md)). `LIMIT 10` of a chain of
@@ -902,7 +907,12 @@ Versioned knowledge graphs, live queries and exact optimization
 - Operations of several steps that fail leave no IDs in the lineage. A SPARQL Update request whose
   later operation failed kept every ID of the earlier ones, and a rejected `amend` those of its
   correction, which cost memory and handles for the life of the lineage and changed the work of
-  later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
+  later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370). The same holds for a document
+  whose load into an empty workspace is cancelled (#759).
+- `edge_history` of a node that a transaction on another branch has just added answers `[]`, also while that
+  transaction fails and takes the node back; a thread that asked in that moment got an internal error (#759).
+- Rust: `set_node_attrs` and `set_edge_attrs` ask every item once for its strings, also for the error about a
+  duplicate, which could name another one if an `AsRef` changed its answer (#759).
 - Dynamic `connectivity` and `strong_components` updates search for another way around a removed
   edge from its cheaper end. For an edge between a hub and a leaf they could read the whole list of
   the hub, and then rebuild, where two entries are enough (#295).
@@ -987,7 +997,9 @@ Versioned knowledge graphs, live queries and exact optimization
   longer brings back what others removed from that base (#275), and it no longer creates a ref
   again that was deleted meanwhile, but raises `RefConflictError` (#296). Ref names that differ
   only in letter case no longer overwrite or delete each other on Windows and macOS: names are
-  compared exactly, and on every platform a ref cannot be created beside such a name (#447). Refs
+  compared exactly, and on every platform a ref cannot be created beside such a name (#447).
+  `gc(dry_run=True)` counts the temporary files of writers that were interrupted a moment ago, which a
+  collection deletes, and both find the one of an interrupted `Repository.init` (#758). Refs
   in a directory that a repository only links to are listed, and on Windows, deleting one of them
   no longer removes the link, which hid the others (#443). Cloning into a repository that exists
   checks every ref before it moves the first one, so a ref that diverged no longer leaves the
@@ -1076,6 +1088,45 @@ Versioned knowledge graphs, live queries and exact optimization
     identifiers minted by several operations of one request were the same.
   - `IRI("x")` was resolved against the last `BASE` of the request; it uses the one in effect for
     its own operation, like `<x>`.
+- **Cypher** ([docs](docs/query.md)): after `DISTINCT` or an aggregation, `ORDER BY` and `WHERE` could read the wrong
+  column if one has the name of a variable that another item returns. `EXISTS { }` may use the names of variables that
+  are gone after that (#752).
+- **Change sets of a multigraph** can be composed by their parallel edges: `Diff.then(..., multigraph=True)`, in Rust
+  `GraphDiff::then_multigraph`. Without that, a change set with projected edges and one of parallel edges alone could
+  leave an edge that no longer exists. Long compositions can be cancelled (#760).
+- **Tours, swaps and generators**: `two_opt` also moves the first node, and threshold accepting compares exact costs.
+  `connected_double_edge_swap` says that a graph is not connected also if it has fewer than two edges. Reference graphs
+  without attempts and grids without nodes return at once. `planted_partition_graph` always checks both probabilities, and
+  `circulant_graph` takes negative offsets in Python and WebAssembly, as NetworkX does (#777).
+- **Numerical results**: `fiedler_vector` and `spectral_ordering` begin with the first coordinate that is not zero within
+  the rounding errors, not within a fixed threshold. `katz_centrality` no longer overflows on the way to a finite result,
+  `numeric_assortativity_coefficient` subtracts integers exactly, `neighborhood_function` never falls, and
+  `number_of_spanning_trees` refuses every count above the largest float. Extreme scales and rotations of layouts keep the
+  nodes apart (#778).
+- **Flows, matchings and temporal paths**: two capacities of one undirected edge are an error however its ends are written.
+  `maximum_flow` visits neighbors in the order of their IDs, and every phase of the bipartite matching takes shortest paths,
+  so another one of several best results can come out. The smallest node is always on top in an automatic bipartition.
+  Durations are checked also where there are no times (#780).
+- **PageRank index**: the order of the work depends on the IDs only, the counters are as documented after a rebuild, too, and
+  a step that changes no node and no edge keeps every bit (#762).
+- **Depth-first searches** (`dfs`, strongly connected components, bridges, articulation points, dominators) keep their place
+  in each list of neighbors instead of looking it up for every neighbor (#764).
+- **GPU**: on graphs of 4,294,901,761 nodes and more, spare workgroups ran on the first nodes again (#776).
+- **SPARQL texts**: an escape (`\u`) in an IRI that is cut off before a character beyond ASCII is a `QuerySyntaxError`; it
+  raised a `PanicException`. `\u+041` is refused, and a name that begins with `e` may follow a number and its dot directly
+  (`1.ex:a`). The documentation says that escapes stand only in IRIs and strings, as in SPARQL 1.2 (#751).
+- **Shortest paths with real costs**: Dijkstra compares an integer `cutoff` as it is, not as the nearest float. Sums of whole
+  costs of any size are exact and rounded once. The first invalid cost is that of the smallest edge in ID order. Distances
+  and paths between all pairs raise `LimitExceededError` before the first row for which there is no memory. In Rust, the
+  `cutoff` of the four functions is `impl Into<Cutoff>`, which an `Option<f64>` is, too (#779).
+- **Communities, cliques and colorings**: label propagation adds up weights exactly, also beyond `2**53`. Of equal labels
+  (`1` and `True`), the classifiers return the one of the smallest node. `k_truss` raises `InvalidValueError` for `k < 2`,
+  and `quotient_graph` names the empty block. `treewidth_exact` no longer takes quadratic time for many components, and may
+  return other bags if there are several. Coloring by independent sets takes `O(n²)` on a complete graph, and
+  `could_be_isomorphic` and `k_clique_communities` do not keep every maximal clique (#781).
+- **New in 0.5 and corrected before its release**: which literals differ where `owl:differentFrom` has another name (#754);
+  conflicts of greedy repairs are minimal, and a taxonomy has no terms of RDF, RDFS, OWL and XSD (#755); linear programs and
+  flow networks beyond the limits of their positions are errors (#761).
 
 ## 0.4.0 — unreleased
 

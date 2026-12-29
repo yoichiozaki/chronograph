@@ -1153,6 +1153,7 @@ where
                 mut triples,
                 offset,
             } => {
+                // (Without the version, the statement is left out: W3C test `rdf12-xml-tt-01`.)
                 if ctx.version.supports_triple_term() {
                     if triples.len() != 1 {
                         return self.xml.err(
@@ -1332,9 +1333,8 @@ pub(crate) fn write(dataset: &Dataset, prefixes: &Prefixes) -> Result<String> {
         )));
     }
 
-    // Build initial namespace -> safe XML prefix table from `prefixes`.
-    // Never use empty prefix `""` or prefixes starting with `xml` so `<br></br>` in
-    // `parseType="Literal"` and `<pfx:xml...>` local names never conflict with XML rules!
+    // The namespaces with a prefix that XML allows. Not the empty one, because an element without a namespace
+    // in an XML literal would get one, and none that begins with `xml`, which is reserved.
     let mut ns_to_prefix: HashMap<String, String> = HashMap::new();
     let mut taken_prefixes: HashSet<String> =
         HashSet::from(["rdf".into(), "xml".into(), "xmlns".into(), "its".into()]);

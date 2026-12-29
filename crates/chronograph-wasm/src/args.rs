@@ -348,6 +348,18 @@ impl<'a> Args<'a> {
             .map(Some)
     }
 
+    /// An array of integers, each reduced to `0..n` (to 0 if `n` is 0).
+    pub(crate) fn residues(&self, key: &str, n: usize) -> Result<Vec<usize>, ApiError> {
+        let field = self.field(key);
+        match self.req(key)? {
+            Json::Arr(items) => items
+                .iter()
+                .map(|x| Ok(read_int(x, &field)?.rem_euclid(n.max(1) as i128) as usize))
+                .collect(),
+            other => Err(mistyped(&field, "an array of integers", other)),
+        }
+    }
+
     /// An array of nonnegative integers.
     pub(crate) fn usizes(&self, key: &str) -> Result<Vec<usize>, ApiError> {
         let field = self.field(key);

@@ -4,7 +4,8 @@
 A job has one way for each tool, written as somebody would write it who knows the tool: with arrays where the
 tool takes them, with its own dynamic algorithms where it has some, and with edits that are taken back where
 that is faster than a copy. A way runs in a process of its own. It makes its graph first, and only the job
-itself is timed. The answers of all ways of a job must agree, or the run fails. What the table shows is the
+itself is timed. The answers of all ways of a job must agree, or the run fails, and Chronograph must not get
+a merge wrong. What the table shows is the
 median of ``--runs`` processes, of which each gives the median over the parts of its job (scenarios, versions).
 ``results.json`` and ``tables.md`` go to ``build/bench/<run-id>/``.
 
@@ -13,7 +14,7 @@ median of ``--runs`` processes, of which each gives the median over the parts of
     python scripts/bench_alternatives.py --runs 5                 # half an hour
     python scripts/bench_alternatives.py --update-docs build/bench/<run-id>
 
-Tools that are not installed are left out, unless ``--require`` is given.
+Tools that are not installed are left out, unless ``--require`` is given. Chronograph itself never is.
 """
 
 from __future__ import annotations
@@ -24,7 +25,9 @@ import dataclasses
 import datetime
 import functools
 import gc
+import importlib
 import importlib.metadata
+import importlib.util
 import itertools
 import json
 import math
@@ -2166,9 +2169,9 @@ def _(size: Size) -> Result:
 
 
 def agree(a: object, b: object) -> bool:
-    """Whether two answers are the same, floats up to rounding. A dict of tasks agrees on those that both have."""
+    """Whether two answers are the same, floats up to rounding."""
     if isinstance(a, dict) and isinstance(b, dict):
-        return all(agree(a[key], b[key]) for key in a.keys() & b.keys())
+        return a.keys() == b.keys() and all(agree(a[key], b[key]) for key in a)
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(map(agree, a, b))
     if isinstance(a, float) or isinstance(b, float):
@@ -2178,10 +2181,18 @@ def agree(a: object, b: object) -> bool:
     return a == b
 
 
+def tasks(answer: object) -> dict[str, object]:
+    """The answers of a way by their tasks. One that is a dict has several: not every tool can do all of them."""
+    return answer if isinstance(answer, dict) else {"": answer}
+
+
 def installed(distribution: str) -> str | None:
     try:
         return importlib.metadata.version(distribution)
     except importlib.metadata.PackageNotFoundError:
+        if distribution == CHRONOGRAPH and importlib.util.find_spec("chronograph"):
+            # A build that is only on the path (scripts/dev_python.py).
+            return str(importlib.import_module("chronograph").__version__)
         return None
 
 
@@ -2220,21 +2231,26 @@ def run(args: argparse.Namespace) -> int:
     chosen = [w for w in WAYS if not args.jobs or w.job in args.jobs]
     tools = {tool: installed(tool) for tool in sorted({tool for w in WAYS for tool in w.needs})}
     missing = sorted({tool for w in chosen for tool in w.needs if tools[tool] is None})
-    if missing and args.require:
+    if missing and (args.require or CHRONOGRAPH in missing):
         print(f"not installed: {', '.join(missing)}", file=sys.stderr)
         return 1
     if missing:
         print(f"left out, not installed: {', '.join(missing)}")
     chosen = [w for w in chosen if not set(w.needs) & set(missing)]
     found: dict[Way, list[Measures]] = defaultdict(list)
-    answers: dict[str, tuple[str, object]] = {}
+    answers: dict[tuple[str, str], tuple[str, object]] = {}
     for turn in range(args.runs):
         for w in chosen if turn % 2 == 0 else reversed(chosen):
             result = measure(w, args.size)
             found[w].append(result["measures"])
-            label, expected = answers.setdefault(w.job, (w.label, result["answer"]))
-            if not agree(expected, result["answer"]):
-                print(f"{w.job}: {w.label!r} and {label!r} give different answers", file=sys.stderr)
+            for task, answer in tasks(result["answer"]).items():
+                label, expected = answers.setdefault((w.job, task), (w.label, answer))
+                if not agree(expected, answer):
+                    print(f"{w.job}: {w.label!r} and {label!r} give different answers {task}", file=sys.stderr)
+                    return 1
+            wrong = [case for case, word in result["measures"].items() if word not in ("right", "reported")]
+            if w.job == "merges" and CHRONOGRAPH in w.needs and wrong:
+                print(f"{w.job}: {w.label!r} gets this wrong: {'; '.join(wrong)}", file=sys.stderr)
                 return 1
             shown = ", ".join(
                 f"{k}: {v if isinstance(v, str) or v is None else round(v, 4)}" for k, v in found[w][-1].items()
@@ -2367,10 +2383,16 @@ def update_docs(directory: Path) -> int:
     return 0
 
 
+def positive(text: str) -> int:
+    if (number := int(text)) < 1:
+        raise argparse.ArgumentTypeError("at least 1")
+    return number
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--size", choices=SIZES, default="full")
-    parser.add_argument("--runs", type=int, default=1, help="processes for each way (default: 1)")
+    parser.add_argument("--runs", type=positive, default=1, help="processes for each way (default: 1)")
     parser.add_argument("--jobs", nargs="*", choices=JOBS, help="only these")
     parser.add_argument("--require", action="store_true", help="fail if a tool is not installed")
     parser.add_argument("--run-id", help="name of the directory under build/bench")

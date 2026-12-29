@@ -15,7 +15,8 @@ use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::{EdgeAttrBucket, Graph, NodeEntry, live_nodes_fit};
 use crate::pvec::PVec;
-use crate::symbols::{Handle, MAX_HANDLES};
+use crate::symbols::{Handle, MAX_HANDLES, Mark};
+use crate::version::Lineage;
 
 /// What a version holds, in order. Positions refer to `nodes`.
 #[derive(Clone, Default)]
@@ -120,11 +121,27 @@ impl Lists {
 impl Graph {
     /// Makes `content` the working state of a workspace without nodes, as if its nodes, edges and
     /// attributes had been added in order. `CapacityExceeded` is the only error, and then nothing
-    /// changes. `O(n + m)`, plus the hashes of the IDs that the lineage does not know yet.
+    /// changes, as after a cancellation. `O(n + m)`, plus the hashes of the IDs that the lineage does not
+    /// know yet. If other branches have interned some of them in another order, the nodes and the edges
+    /// with attributes are sorted by their handles, too.
     pub(crate) fn fill(&mut self, content: Content) -> Result<()> {
-        // (The IDs of a version that did not come about are as harmless as those of one that nobody
-        // keeps, and claiming each would cost more than the rest.)
-        self.attempt(false, |g| g.fill_in(content))
+        if self.claims.is_some() || Arc::strong_count(&self.lineage) > 1 {
+            return self.transaction(|g| g.fill_in(content));
+        }
+        // Nobody else can see the IDs of a lineage without a version. So they can be taken back all at
+        // once, and claiming each of them, which would cost more than the rest, is not needed.
+        struct TakeBack(Arc<Lineage>, Option<Mark>);
+        impl Drop for TakeBack {
+            fn drop(&mut self) {
+                if let Some(mark) = self.1.take() {
+                    self.0.symbols.restore(mark);
+                }
+            }
+        }
+        let mut before = TakeBack(self.lineage.clone(), Some(self.lineage.symbols.mark()));
+        self.attempt(false, |g| g.fill_in(content))?;
+        before.1 = None;
+        Ok(())
     }
 
     fn fill_in(&mut self, content: Content) -> Result<()> {

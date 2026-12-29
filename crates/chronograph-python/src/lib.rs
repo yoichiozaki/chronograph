@@ -2548,11 +2548,26 @@ impl PyDiff {
     /// The net change of applying this change set and then ``other``, sorted like diff()
     /// output; entries that cancel out disappear. ``directed`` tells how to match edges (for
     /// undirected graphs (u, v) and (v, u) are one edge). InvalidValueError if ``other`` does not
-    /// start where this one ends, or if a change set lists a key twice.
-    #[pyo3(signature = (other, *, directed))]
-    fn then(&self, py: Python<'_>, other: PyRef<'_, PyDiff>, directed: bool) -> PyResult<PyDiff> {
+    /// start where this one ends, or if a change set lists a key twice. Set ``multigraph=True``
+    /// to compose parallel-edge records without their optional projected edges.
+    #[pyo3(signature = (other, *, directed, multigraph=false))]
+    fn then(
+        &self,
+        py: Python<'_>,
+        other: PyRef<'_, PyDiff>,
+        directed: bool,
+        multigraph: bool,
+    ) -> PyResult<PyDiff> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let inner = py.compute(move || a.then(&b, directed)).py()?;
+        let inner = py
+            .compute(move || {
+                if multigraph {
+                    a.then_multigraph(&b, directed)
+                } else {
+                    a.then(&b, directed)
+                }
+            })
+            .py()?;
         Ok(PyDiff::from(inner))
     }
 
@@ -2982,7 +2997,8 @@ fn minimum_spanning_forest<'py>(
 
 /// Structural diff old -> new by comparing content: works for snapshots of any lineages (for
 /// example after Snapshot.from_bytes()), with the same result as diff() within one lineage.
-/// O(n log n + m). GraphKindError if one graph is directed and the other is not.
+/// O(n log n + m), plus O(m log(d + 1)) for maximum degree d and the size of the
+/// attributes if either snapshot has attributes. GraphKindError for different graph kinds.
 #[pyfunction]
 fn diff_by_content(
     py: Python<'_>,

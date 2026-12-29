@@ -3268,7 +3268,8 @@ order.
        with a dense matrix, and scores for all pairs without an edge, now ask for all that they keep at a
        time and raise `LimitExceededError`. Distances of all pairs ask for the least that the result holds,
        an entry for every two nodes that reach each other. What a `cutoff` or a search will find cannot be
-       told beforehand. Rejected: a largest number of nodes (it depends on the machine); allocations that
+       told beforehand, so since #779 they also ask before each row, for its entries and for the nodes on
+       its paths. Rejected: a largest number of nodes (it depends on the machine); allocations that
        can fail everywhere (those of Python's objects cannot).
 111. **A ref is read, asked for its name, and read again (issues #537, #541, #542).** Decision 85 made ref
      names exact. But a reader asked how a file is spelled after it had read it, and took "no other
@@ -3570,9 +3571,11 @@ order.
        commits merge each other with any decisions, and four things must be true of every rebase. Beside something
        unrelated all comes out as it was, and nobody is asked. An answer stands. What nobody has known does not go
        without a question. What the caller has decided against does not come back. Runs with 80 million such histories,
-       on the machines of the CI, found ten more mistakes, most of them one in a million. After that, the older models of
-       merges (decision 101) ran with 100,000 histories instead of some hundred, with annotated triples and with merges that
-       something else has made. They found six more.
+       on the machines of the CI, found twelve more mistakes, most of them one in a million. (The last two: an answer decides
+       whether something is there. What it has is then the same as without a question, but for the value that the answer was
+       about, #772.) After that, the older models
+       of merges (decision 101) ran with 100,000 histories instead of some hundred, with annotated triples and with merges
+       that something else has made. They found six more.
      - Rejected: storing the decisions in the commit. Its ID would depend on how somebody has come to a content, and
        merges that other tools have made would have none.
      - Rejected: a version with conflicts in it, which Dolt keeps in tables. No index could move to it, and every reader
@@ -3854,3 +3857,26 @@ order.
        core; canonical files, which put every statement in order and lose what people write between them; and a merge driver
        for JSON-LD in the recommended configuration, because a document that is written anew loses its context.
      - The tests read the configuration from the page and run a repository of Git with it.
+123. **In SPARQL, equal values are equal and an error is a value (0.5, #750).** Three answers were wrong. A filter in a
+     group inside an `OPTIONAL` became the condition of the `OPTIONAL`, because groups inside groups were simplified
+     while they were translated. The standard simplifies at the end (section 18.2.2.8). So a group hands over only the
+     filters that stand in it, and a filter further inside does not see the solutions before the `OPTIONAL`. `ORDER BY`
+     compared the datatype and the text of equal numbers, to have a total order, so a second condition was never asked.
+     Now values decide. What is equal under every condition stays in the order of the solutions, which is the same for
+     the same content anyway; only `query_history`, which compares the orders of many versions, goes on with the node
+     IDs. `MIN` and `GROUP_CONCAT` left out what is unbound, as rdflib does. In section 18.5.1 an error stays in the
+     list, and it is the lowest value of all, so neither has a value then, as in Oxigraph. Rejected: an option for the
+     old behavior, since a subquery inside the `OPTIONAL` says the same in every engine.
+     - **A string with a language is different from every other literal.** The comparison with a literal of an unknown
+       datatype was an error, as the text of the standard has it for two literals that are not the same term. The tests
+       of SPARQL 1.0 expect more ("language tag awareness"), an extension may turn an error into a result (section
+       17.3.1), and Oxigraph does so, too.
+     - **The tests of SPARQL 1.0 are vendored.** They are older, and 484 more. One of them would have shown the first
+       mistake; the other two needed tests of their own. The harness finds a manifest by its list of tests now, not by
+       its name, and a manifest without tests is an error: two directories name theirs by a blank node and would have
+       been skipped without a word.
+124. **Escapes of SPARQL stand in IRIs and strings only (0.5, #751).** SPARQL 1.1 (section 19.2) replaces `\u0041` anywhere in
+     the text before it reads anything else. The tests of SPARQL 1.2 want an error in two of these cases, and both would
+     pass as queries if we followed 1.1. We read 1.2 as well, with one parser for both, so its rule holds. It is also the
+     safer one: an escaped quotation mark cannot end a string. Turtle has the same rule. Rejected: a parser that asks for the
+     version first, for a spelling that we have not seen anybody use.

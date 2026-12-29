@@ -10,7 +10,7 @@
 
 use super::frozen::Frozen;
 use super::laplacian::modes;
-use super::portable::{hypot, sin_cos};
+use super::portable::{hypot, reduced_angle, sin_cos};
 use super::rng::Rng;
 use super::search::{INF, search};
 use super::spectral::linked_components;
@@ -135,19 +135,17 @@ pub fn shell_layout(
     if n == 0 || groups.is_empty() {
         return Ok(NodeMap::new());
     }
-    let bump = scale / groups.len() as f64;
-    let mut radius = if groups[0].len() == 1 { 0.0 } else { bump };
-    let rotate = rotate.unwrap_or(std::f64::consts::PI / groups.len() as f64);
-    let mut first = rotate;
+    let offset = usize::from(groups[0].len() != 1);
+    let rotate = reduced_angle(rotate.unwrap_or(std::f64::consts::PI / groups.len() as f64));
     let mut out = NodeMap::new();
-    for shell in &groups {
+    for (j, shell) in groups.iter().enumerate() {
+        let radius = scale * ((j + offset) as f64 / groups.len() as f64);
+        let first = reduced_angle((j + 1) as f64 * rotate);
         let k = shell.len();
         for (i, &v) in shell.iter().enumerate() {
             let (sin, cos) = sin_cos(2.0 * std::f64::consts::PI * i as f64 / k as f64 + first);
             out.insert(g.id(v), (radius * cos + center.0, radius * sin + center.1));
         }
-        radius += bump;
-        first += rotate;
     }
     in_range(out)
 }
@@ -562,6 +560,7 @@ pub fn spiral_layout(
             pos.push((cos * r, sin * r));
         }
     } else {
+        let resolution = reduced_angle(resolution);
         for i in 0..n {
             let (r, (sin, cos)) = (i as f64, sin_cos(resolution * i as f64));
             pos.push((r * cos, r * sin));

@@ -534,7 +534,9 @@ impl Definitions<'_, '_> {
     fn expand(&mut self, name: &str, depth: usize) -> Result<Option<String>> {
         if !reserved(name) {
             self.define(name, depth + 1)?;
-            if let Some((prefix, suffix)) = compact(name)
+            // (A term stands for its IRI, whatever it looks like. So it has no prefix that has to be known.)
+            if self.ctx.term(name).is_none()
+                && let Some((prefix, suffix)) = compact(name)
                 && prefix != "_"
                 && !suffix.starts_with("//")
             {

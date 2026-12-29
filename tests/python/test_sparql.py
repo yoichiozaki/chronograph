@@ -1802,6 +1802,10 @@ class W3CSuite(unittest.TestCase):
         # crates/chronograph-core/tests/sparql_w3c.rs pins the same numbers.
         mf = rdflib.Namespace("http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#")
         pinned = {
+            "sparql10": (
+                29,
+                {"NegativeSyntaxTest": 50, "PositiveSyntaxTest": 149, "QueryEvaluationTest": 285},
+            ),
             "sparql11": (
                 29,
                 {

@@ -289,7 +289,13 @@ impl GraphState {
 /// Attributes of the edge of a bucket whose canonical key ends with `h`, if it has any.
 #[inline]
 pub(crate) fn edge_attrs_to(bucket: &EdgeAttrBucket, h: Handle) -> Option<&Arc<Attrs>> {
-    let i = bucket.binary_search_by_key(&h, |e| e.0).ok()?;
+    let i = bucket
+        .binary_search_by_key(&h, |e| {
+            #[cfg(test)]
+            work::add(&work::ATTRIBUTE_MAPS_COMPARED, 1);
+            e.0
+        })
+        .ok()?;
     Some(&bucket[i].1)
 }
 
@@ -320,6 +326,8 @@ pub(crate) mod work {
         pub(crate) static EDGE_ATTR_ENTRIES_WRITTEN: Cell<usize> = const { Cell::new(0) };
         /// Attributes written into new attribute maps of edges (all entries of each map).
         pub(crate) static EDGE_ATTRS_WRITTEN: Cell<usize> = const { Cell::new(0) };
+        /// Comparisons in the search for the attributes of an edge.
+        pub(crate) static ATTRIBUTE_MAPS_COMPARED: Cell<usize> = const { Cell::new(0) };
         /// Slots of the ID-rank tables computed for a lineage.
         pub(crate) static RANK_SLOTS: Cell<usize> = const { Cell::new(0) };
         /// Slots of the maps from handles to the node indexes of dense views.
@@ -344,6 +352,12 @@ pub(crate) mod work {
         pub(crate) static STATEMENTS_COMPARED: Cell<usize> = const { Cell::new(0) };
         /// Slots and adjacency entries that differences of two indexes read.
         pub(crate) static DIFF_WORK: Cell<usize> = const { Cell::new(0) };
+        /// Views made of adjacency buckets.
+        pub(crate) static BUCKET_VIEWS: Cell<usize> = const { Cell::new(0) };
+        /// Blocks compared with a position to find the entry there.
+        pub(crate) static BLOCKS_COMPARED: Cell<usize> = const { Cell::new(0) };
+        /// Predecessors examined to extract a cycle after a failed topological sort.
+        pub(crate) static CYCLE_PROBES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn add(counter: &'static LocalKey<Cell<usize>>, n: usize) {
@@ -877,7 +891,7 @@ impl Graph {
     }
 
     /// [`Graph::transaction`], with `claims`. Without them, the IDs that a failing `f` interned stay,
-    /// which saves noting each of them.
+    /// which saves noting each of them, and the caller has to take them back.
     pub(crate) fn attempt<T>(
         &mut self,
         claims: bool,
@@ -1815,18 +1829,21 @@ impl Graph {
     {
         let ticker = Ticker::new();
         let mut plan = AttrPlan::new(items.len());
+        let mut ids: Vec<&str> = Vec::with_capacity(items.len());
         let checked = items.iter().try_for_each(|(id, key, value)| {
             ticker.tick();
-            let h = self.resolve(id.as_ref())?;
+            let id = id.as_ref();
+            let h = self.resolve(id)?;
             check_value(value)?;
             plan.push((h, 0), key.as_ref());
+            ids.push(id);
             Ok(())
         });
         // A repetition among the items before the first other error comes earlier in the input.
         if let Some(i) = plan.sort() {
             return Err(Error::DuplicateAttribute {
-                target: node_target(items[i].0.as_ref()),
-                key: items[i].1.as_ref().into(),
+                target: node_target(ids[i]),
+                key: plan.name(i).to_string(),
             });
         }
         checked?;
@@ -1947,11 +1964,12 @@ impl Graph {
     {
         let ticker = Ticker::new();
         let mut plan = AttrPlan::new(items.len());
-        // The attributes of one edge usually follow each other.
+        let mut given: Vec<(&str, &str)> = Vec::with_capacity(items.len());
         let mut last = None;
         let checked = items.iter().try_for_each(|(u, v, key, value)| {
             ticker.tick();
             let ends = (u.as_ref(), v.as_ref());
+            // The attributes of one edge usually follow each other.
             let edge = match last {
                 Some((before, edge)) if before == ends => edge,
                 _ => self.resolve_edge(ends.0, ends.1)?,
@@ -1959,14 +1977,15 @@ impl Graph {
             last = Some((ends, edge));
             check_value(value)?;
             plan.push(edge, key.as_ref());
+            given.push(ends);
             Ok(())
         });
         // A repetition among the items before the first other error comes earlier in the input.
         if let Some(i) = plan.sort() {
-            let (u, v, key, _) = &items[i];
+            let (u, v) = given[i];
             return Err(Error::DuplicateAttribute {
-                target: edge_target(u.as_ref(), v.as_ref()),
-                key: key.as_ref().into(),
+                target: edge_target(u, v),
+                key: plan.name(i).to_string(),
             });
         }
         checked?;
@@ -2758,16 +2777,22 @@ impl Snapshot {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn edge_history(&self, u: &str, v: &str) -> Vec<(VersionId, Option<u64>, Option<u64>)> {
-        let ticker = Ticker::new();
         let symbols = &self.inner.lineage.symbols;
-        let (Some(hu), Some(hv)) = (symbols.lookup(u), symbols.lookup(v)) else {
-            return Vec::new();
-        };
-        let key = if self.is_directed() || hu <= hv {
-            (hu, hv)
-        } else {
-            (hv, hu)
-        };
+        match (symbols.lookup(u), symbols.lookup(v)) {
+            (Some(hu), Some(hv)) => self.history_of_edge(hu, hv),
+            _ => Vec::new(),
+        }
+    }
+
+    /// [`Snapshot::edge_history`]. The handles need not belong to nodes of this version: they can be
+    /// those of a transaction on another branch, which can fail and take their IDs back at any moment.
+    pub(crate) fn history_of_edge(
+        &self,
+        hu: Handle,
+        hv: Handle,
+    ) -> Vec<(VersionId, Option<u64>, Option<u64>)> {
+        let ticker = Ticker::new();
+        let key = self.edge_key(hu, hv);
         let mut out = Vec::new();
         let mut cur = Some(&*self.inner.meta);
         let mut root = &*self.inner.meta;
@@ -2780,9 +2805,13 @@ impl Snapshot {
             root = meta;
             cur = meta.parent.as_deref();
         }
+        let state = &self.inner.state;
         let at_root = match out.last() {
             Some(e) => e.1,
-            None => self.inner.state.edge_weight(hu, hv, &self.names()),
+            None if state.contains(hu) && state.contains(hv) => {
+                state.edge_weight(hu, hv, &self.names())
+            }
+            None => None,
         };
         if let Some(w) = at_root {
             out.push((root.id(), None, Some(w)));

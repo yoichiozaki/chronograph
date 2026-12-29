@@ -97,6 +97,13 @@ fn numbered(n: usize) -> Result<Vec<Arc<str>>> {
     Ok(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The pairs that [`build`] has looked up in its ordered set.
+    static LOOKED_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The graph of `pairs`, each of them once however often it comes.
 fn build(
     directed: bool,
     n: usize,
@@ -104,15 +111,31 @@ fn build(
     what: &str,
 ) -> Result<Snapshot> {
     let ticker = Ticker::new();
-    let ids = numbered(n)?;
     let mut seen = BTreeSet::new();
+    let distinct = pairs.into_iter().filter(|&(u, v)| {
+        ticker.tick();
+        #[cfg(test)]
+        LOOKED_UP.set(LOOKED_UP.get() + 1);
+        seen.insert(if directed || u <= v { (u, v) } else { (v, u) })
+    });
+    build_distinct(directed, n, distinct, what)
+}
+
+/// [`build`] for pairs that are distinct (in either orientation if undirected), without the
+/// ordered set.
+fn build_distinct(
+    directed: bool,
+    n: usize,
+    pairs: impl IntoIterator<Item = (usize, usize)>,
+    what: &str,
+) -> Result<Snapshot> {
+    let ticker = Ticker::new();
+    let ids = numbered(n)?;
     let mut edges: Edges = Vec::new();
     for (u, v) in pairs {
         ticker.tick();
-        let key = if directed || u <= v { (u, v) } else { (v, u) };
-        if seen.insert(key) {
-            edges.push((name(key.0), name(key.1), 1));
-        }
+        let (u, v) = if directed || u <= v { (u, v) } else { (v, u) };
+        edges.push((name(u), name(v), 1));
     }
     new_snapshot(directed, &ids, &edges, what)
 }
@@ -140,7 +163,7 @@ pub fn complete_graph(n: usize, directed: bool) -> Result<Snapshot> {
             .filter(move |&v| v != u && (directed || u < v))
             .map(move |v| (u, v))
     });
-    build(directed, n, pairs, "complete graph")
+    build_distinct(directed, n, pairs, "complete graph")
 }
 
 /// Cycle `0 - 1 - ... - (n-1) - 0` (arcs in increasing order if directed).
@@ -233,6 +256,9 @@ pub fn circulant_graph(n: usize, offsets: &[usize]) -> Result<Snapshot> {
 pub fn grid_2d_graph(m: usize, n: usize) -> Result<Snapshot> {
     let ticker = Ticker::new();
     let count = nodes_product(m, n)?;
+    if count == 0 {
+        return new_snapshot(false, &[], &[], "grid graph");
+    }
     let id = |i: usize, j: usize| -> Arc<str> { format!("{i},{j}").into() };
     let mut nodes = room(count as u128, "node count")?;
     let mut edges: Edges = room(2 * count as u128, "edge count")?;
@@ -467,7 +493,8 @@ pub fn connected_caveman_graph(l: usize, k: usize) -> Result<Snapshot> {
 }
 
 /// Erdős–Rényi `G(n, p)`: every pair (ordered pair if directed) independently with
-/// probability `p` (geometric skipping, `O(n + m)`).
+/// probability `p` (geometric skipping: the pairs are drawn in `O(n + m)`; the new version then
+/// sorts the neighbors of every node).
 pub fn gnp_random_graph(n: usize, p: f64, seed: u64, directed: bool) -> Result<Snapshot> {
     check_p(p)?;
     if p >= 1.0 {
@@ -489,7 +516,7 @@ pub fn gnp_random_graph(n: usize, p: f64, seed: u64, directed: bool) -> Result<S
             pairs.push(triangular(x));
         });
     }
-    build(directed, n, pairs, "gnp random graph")
+    build_distinct(directed, n, pairs, "gnp random graph")
 }
 
 /// Uniform random graph with `n` nodes and `m` edges.
@@ -878,7 +905,7 @@ pub fn stochastic_block_model(
             }
         }
     }
-    build(directed, n, pairs, "stochastic block model")
+    build_distinct(directed, n, pairs, "stochastic block model")
 }
 
 /// Calls `f` for every index in `0..count`, each independently with probability `p`, in
@@ -937,6 +964,9 @@ pub fn planted_partition_graph(
     p_out: f64,
     seed: u64,
 ) -> Result<Snapshot> {
+    // With fewer than two blocks the matrix does not hold both.
+    check_p(p_in)?;
+    check_p(p_out)?;
     room::<f64>(l as u128 * l as u128, "number of blocks")?;
     let p: Vec<Vec<f64>> = (0..l)
         .map(|i| (0..l).map(|j| if i == j { p_in } else { p_out }).collect())
@@ -945,8 +975,8 @@ pub fn planted_partition_graph(
 }
 
 /// Random geometric graph: `n` uniform points in the unit square, an edge between points at
-/// Euclidean distance at most `radius` (found through a grid of cells at least `radius` wide,
-/// expected `O(n + m)`).
+/// Euclidean distance at most `radius` (found through a grid of cells at least `radius` wide in
+/// expected `O(n + m)`; the new version then sorts the neighbors of every node).
 pub fn random_geometric_graph(n: usize, radius: f64, seed: u64) -> Result<Snapshot> {
     if radius.is_nan() || radius < 0.0 {
         return Err(Error::InvalidArgument(format!(
@@ -961,7 +991,7 @@ pub fn random_geometric_graph(n: usize, radius: f64, seed: u64) -> Result<Snapsh
     let mut rng = Rng::new(seed);
     let mut pos = room(n as u128, "node count")?;
     pos.extend((0..n).map(|_| (rng.unit(), rng.unit())));
-    build(
+    build_distinct(
         false,
         n,
         geometric_pairs(&pos, radius),
@@ -1060,8 +1090,9 @@ pub fn random_labeled_tree(n: usize, seed: u64) -> Result<Snapshot> {
 }
 
 /// A graph with the given degree sequence by the Havel–Hakimi construction (repeatedly joining
-/// a node of largest remaining degree to the next largest ones). `InvalidArgument` if the
-/// sequence is not graphical.
+/// a node of largest remaining degree to the next largest ones, the smaller number first among
+/// equal degrees; NetworkX breaks these ties in another way). `InvalidArgument` if the sequence
+/// is not graphical.
 pub fn havel_hakimi_graph(degrees: &[usize]) -> Result<Snapshot> {
     let ticker = Ticker::new();
     let n = nodes(degrees.len())?;
@@ -1271,6 +1302,33 @@ const KITE: &[(&str, &str, u64)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The generators that emit every pair once say in linear time which edges there are, so an
+    /// ordered set of all edges must not follow.
+    #[test]
+    fn distinct_pairs_are_not_looked_up() {
+        let looked_up = |make: &dyn Fn() -> Result<Snapshot>| {
+            LOOKED_UP.set(0);
+            let edges = make().unwrap().edge_count();
+            (edges, LOOKED_UP.get())
+        };
+        let blocks = vec![vec![1.0, 0.5], vec![0.5, 0.5]];
+        for directed in [false, true] {
+            let all = if directed { 1560 } else { 780 };
+            assert_eq!(
+                looked_up(&|| gnp_random_graph(40, 1.0, 0, directed)),
+                (all, 0)
+            );
+            let (edges, lookups) = looked_up(&|| gnp_random_graph(40, 0.5, 0, directed));
+            assert!(edges > all / 3 && lookups == 0, "{edges} {lookups}");
+            let make = || stochastic_block_model(&[20, 20], &blocks, 0, directed);
+            let (edges, lookups) = looked_up(&make);
+            assert!(edges > all / 3 && lookups == 0, "{edges} {lookups}");
+        }
+        assert_eq!(looked_up(&|| random_geometric_graph(40, 2.0, 0)), (780, 0));
+        // Where pairs repeat, they are looked up: 0-1 and 1-0 here.
+        assert_eq!(looked_up(&|| cycle_graph(2, false)), (1, 2));
+    }
 
     /// Every pair of nodes was once tested, also for a graph without edges. Now the pairs looked
     /// at are the edges.

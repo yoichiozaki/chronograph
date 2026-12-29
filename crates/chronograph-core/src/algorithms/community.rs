@@ -9,11 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::sync::Arc;
 
-use super::cliques::{maximal_cliques_of, simple_adj};
+use super::cliques::{simple_adj, visit_maximal_cliques};
+use super::coloring::{greedy, smallest_last};
 use super::frozen::Frozen;
 use super::rng::Rng;
 use super::{Halves, require_undirected, to_groups};
-use crate::cancel::{Ticker, poll_by};
+use crate::cancel::{Large, Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -23,14 +24,20 @@ fn w(weighted: bool, x: u64) -> f64 {
     if weighted { x as f64 } else { 1.0 }
 }
 
-/// Per-key sums in first-seen order with constant-time lookups (keys below the capacity):
-/// the neighbor-label and neighbor-community tallies of label propagation and Louvain.
-struct Tally {
-    slot: Vec<usize>,
-    items: Vec<(usize, f64)>,
+/// The votes of an edge for the label at its other end, exact where [`w`] would round.
+fn votes(weighted: bool, x: u64) -> u128 {
+    if weighted { x.into() } else { 1 }
 }
 
-impl Tally {
+/// Per-key sums in first-seen order with constant-time lookups (keys below the capacity):
+/// the neighbor labels of label propagation (exact) and the neighbor communities of Louvain
+/// (floats).
+struct Tally<T> {
+    slot: Vec<usize>,
+    items: Vec<(usize, T)>,
+}
+
+impl<T: Copy + std::ops::AddAssign> Tally<T> {
     fn new(capacity: usize) -> Self {
         Tally {
             slot: vec![usize::MAX; capacity],
@@ -38,7 +45,7 @@ impl Tally {
         }
     }
 
-    fn add(&mut self, key: usize, x: f64) {
+    fn add(&mut self, key: usize, x: T) {
         match self.slot[key] {
             usize::MAX => {
                 self.slot[key] = self.items.len();
@@ -48,16 +55,11 @@ impl Tally {
         }
     }
 
-    fn get(&self, key: usize) -> Option<f64> {
+    fn get(&self, key: usize) -> Option<T> {
         match self.slot[key] {
             usize::MAX => None,
             i => Some(self.items[i].1),
         }
-    }
-
-    /// The largest sum (`f64::MIN` when empty).
-    fn top(&self) -> f64 {
-        self.items.iter().map(|e| e.1).fold(f64::MIN, f64::max)
     }
 
     fn clear(&mut self) {
@@ -65,6 +67,13 @@ impl Tally {
             self.slot[k] = usize::MAX;
         }
         self.items.clear();
+    }
+}
+
+impl Tally<u128> {
+    /// The largest sum (0 when empty).
+    fn top(&self) -> u128 {
+        self.items.iter().map(|e| e.1).max().unwrap_or(0)
     }
 }
 
@@ -90,7 +99,8 @@ fn partition_of(g: &Frozen, communities: &[Vec<&str>]) -> Result<Vec<usize>> {
     Ok(label)
 }
 
-/// Whether `communities` partitions the nodes (every node in exactly one community).
+/// Whether `communities` partitions the nodes (every node in exactly one community). As in
+/// NetworkX, empty communities do not matter; only `quotient_graph` rejects them.
 pub fn is_partition(snapshot: &Snapshot, communities: &[Vec<&str>]) -> Result<bool> {
     let g = snapshot.frozen();
     match partition_of(&g, communities) {
@@ -675,7 +685,7 @@ pub fn label_propagation_communities(snapshot: &Snapshot) -> Result<Groups> {
     let mut choose = |v: usize, label: &[usize]| -> usize {
         tally.clear();
         for &u in g.out(v) {
-            tally.add(label[u as usize], 1.0);
+            tally.add(label[u as usize], 1);
         }
         let top = tally.top();
         if tally.get(label[v]) == Some(top) {
@@ -733,10 +743,10 @@ pub fn asyn_lpa_communities(snapshot: &Snapshot, seed: u64, weighted: bool) -> R
     let mut order: Vec<usize> = (0..n).collect();
     let mut freq = Tally::new(n);
     // Whether `v` holds a label of greatest total weight among its neighbors (filling `freq`).
-    let holds_top = |v: usize, label: &[usize], freq: &mut Tally| -> bool {
+    let holds_top = |v: usize, label: &[usize], freq: &mut Tally<u128>| -> bool {
         freq.clear();
         for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
-            freq.add(label[u as usize], w(weighted, x));
+            freq.add(label[u as usize], votes(weighted, x));
         }
         freq.get(label[v]) == Some(freq.top())
     };
@@ -823,7 +833,7 @@ pub fn fast_label_propagation_communities(
         freq.clear();
         g.tick_by(1 + list.len() / 32);
         for &(u, x) in &list {
-            freq.add(label[u], w(weighted, x));
+            freq.add(label[u], votes(weighted, x));
         }
         let top = freq.top();
         let best: Vec<usize> = freq
@@ -853,6 +863,10 @@ pub fn fast_label_propagation_communities(
 
 /// k-clique communities (Palla et al.): unions of k-cliques that can be reached from each
 /// other through k-cliques sharing `k - 1` nodes. `k >= 2`; undirected graphs only.
+///
+/// A greedy coloring with fewer than `k` colors proves that there is no k-clique. Otherwise every
+/// maximal clique is enumerated, also the smaller ones, and those of at least `k` nodes are held:
+/// both numbers can grow exponentially, whatever the size of the result.
 pub fn k_clique_communities(snapshot: &Snapshot, k: usize) -> Result<Groups> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
@@ -860,10 +874,19 @@ pub fn k_clique_communities(snapshot: &Snapshot, k: usize) -> Result<Groups> {
         return Err(Error::InvalidArgument("k must be at least 2".into()));
     }
     let adj = simple_adj(&g);
-    let cliques: Vec<Vec<usize>> = maximal_cliques_of(&adj)
-        .into_iter()
-        .filter(|c| c.len() >= k)
-        .collect();
+    // The nodes of a clique have different colors.
+    if greedy(&adj, &smallest_last(&adj))
+        .iter()
+        .all(|&c| c + 1 < k)
+    {
+        return Ok(Vec::new());
+    }
+    let mut cliques = Large::new(Vec::new());
+    visit_maximal_cliques(&adj, &mut |c| {
+        if c.len() >= k {
+            cliques.push(c.to_vec());
+        }
+    });
     // Two maximal cliques percolate when they share at least k - 1 nodes.
     let mut parent: Vec<usize> = (0..cliques.len()).collect();
     fn find(p: &mut [usize], mut x: usize) -> usize {

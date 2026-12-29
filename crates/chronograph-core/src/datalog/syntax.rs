@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
+use crate::rdf::lex::hex_digits;
 
 use super::term::Term;
 
@@ -385,13 +386,9 @@ impl<'a> Lexer<'a> {
                         'r' => out.push('\r'),
                         'u' | 'U' => {
                             let n = if e == 'u' { 4 } else { 8 };
-                            let digits = self.src.get(self.pos..self.pos + n).unwrap_or("");
-                            let code = (digits.len() == n
-                                && digits.chars().all(|c| c.is_ascii_hexdigit()))
-                            .then(|| u32::from_str_radix(digits, 16).ok())
-                            .flatten()
-                            .and_then(char::from_u32)
-                            .ok_or_else(|| syntax_error("invalid \\u escape", at))?;
+                            let code = hex_digits(self.src, self.pos, n)
+                                .and_then(char::from_u32)
+                                .ok_or_else(|| syntax_error("invalid \\u escape", at))?;
                             self.pos += n;
                             out.push(code);
                         }

@@ -85,7 +85,7 @@ fn side_of(g: &Frozen, nodes: &[&str]) -> Result<Vec<bool>> {
 }
 
 /// Resolves the top side: from `top_nodes` (validated), else from the unique two-coloring
-/// (color 1 is top) when `require_unique`, else from any two-coloring.
+/// (the smallest node is top) when `require_unique`, else from any two-coloring.
 fn top_side(g: &Frozen, top_nodes: Option<&[&str]>, require_unique: bool) -> Result<Vec<bool>> {
     if let Some(top) = top_nodes {
         let side = side_of(g, top)?;
@@ -106,7 +106,12 @@ fn top_side(g: &Frozen, top_nodes: Option<&[&str]>, require_unique: bool) -> Res
             "the bipartition of a disconnected graph is ambiguous; pass top_nodes".into(),
         ));
     }
-    Ok(color.into_iter().map(|c| c == 1).collect())
+    let top = if require_unique && !color.is_empty() {
+        color[0]
+    } else {
+        1
+    };
+    Ok(color.into_iter().map(|c| c == top).collect())
 }
 
 /// The two sides `(top, bottom)` of a bipartite graph, each sorted: `top_nodes` and the rest,
@@ -158,13 +163,16 @@ fn hopcroft_karp(g: &Frozen, top: &[bool]) -> Vec<(usize, usize)> {
                 dist[v] = usize::MAX;
             }
         }
-        let mut found = false;
+        let mut shortest = usize::MAX;
         while let Some(u) = queue.pop_front() {
+            if dist[u] >= shortest {
+                break;
+            }
             g.tick_by(1 + adj[u].len() / 64);
             for &w in &adj[u] {
                 match mate[w] {
-                    usize::MAX => found = true,
-                    m if dist[m] == usize::MAX => {
+                    usize::MAX => shortest = dist[u] + 1,
+                    m if dist[u] + 1 < shortest && dist[m] == usize::MAX => {
                         dist[m] = dist[u] + 1;
                         queue.push_back(m);
                     }
@@ -172,7 +180,7 @@ fn hopcroft_karp(g: &Frozen, top: &[bool]) -> Vec<(usize, usize)> {
                 }
             }
         }
-        if !found {
+        if shortest == usize::MAX {
             break;
         }
         // Disjoint shortest augmenting paths by iterative depth-first search.
@@ -195,6 +203,9 @@ fn hopcroft_karp(g: &Frozen, top: &[bool]) -> Vec<(usize, usize)> {
                 next[u] += 1;
                 match mate[w] {
                     usize::MAX => {
+                        if dist[u] + 1 != shortest {
+                            continue;
+                        }
                         path.push(w);
                         g.tick_by(path.len() / 64);
                         // Augment along the stack: stack[i] -> path[i].
@@ -205,7 +216,7 @@ fn hopcroft_karp(g: &Frozen, top: &[bool]) -> Vec<(usize, usize)> {
                         }
                         break;
                     }
-                    m if dist[m] == dist[u] + 1 => {
+                    m if dist[m] < shortest && dist[m] == dist[u] + 1 => {
                         path.push(w);
                         stack.push(m);
                     }

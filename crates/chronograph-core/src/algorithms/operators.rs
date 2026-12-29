@@ -742,8 +742,9 @@ pub fn contracted_nodes(
 
 /// Quotient graph of a partition: one node per block, named by its smallest member, and an
 /// edge between two blocks with the total weight (edge count if not `weighted`) of the edges
-/// between them. `InvalidArgument` unless the blocks partition the nodes; `Overflow` if a
-/// total exceeds `u64::MAX`, the largest edge weight.
+/// between them. `InvalidArgument` unless the blocks partition the nodes and none is empty (which
+/// `is_partition` allows): an empty block has no member to name it. `Overflow` if a total exceeds
+/// `u64::MAX`, the largest edge weight.
 pub fn quotient_graph(
     snapshot: &Snapshot,
     blocks: &[Vec<&str>],
@@ -760,7 +761,12 @@ pub fn quotient_graph(
             block[v] = i;
         }
     }
-    if block.contains(&usize::MAX) || blocks.iter().any(Vec::is_empty) {
+    if let Some(i) = blocks.iter().position(Vec::is_empty) {
+        return Err(Error::InvalidArgument(format!(
+            "block {i} is empty: every block needs a member to name its node"
+        )));
+    }
+    if block.contains(&usize::MAX) {
         return Err(Error::InvalidArgument(
             "the blocks must partition the nodes".into(),
         ));

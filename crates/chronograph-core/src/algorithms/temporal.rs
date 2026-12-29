@@ -23,10 +23,10 @@
 //! [`Error::Overflow`] in both modes.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 
-use super::frozen::{Frozen, NONE};
+use super::frozen::Frozen;
 use super::{NodeMap, for_each_attributed_edge, to_map};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Ticker};
@@ -146,6 +146,14 @@ fn raw_contacts(
             Value::List(items) => items.iter().collect(),
             one => vec![one],
         };
+        let duration_kind = |len: &Value| {
+            number_kind(len, true).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "{}: durations in {duration:?} must be finite nonnegative numbers, got {len}",
+                    edge()
+                ))
+            })
+        };
         let lens: Vec<Option<&Value>> = match attrs.get(duration) {
             None => vec![None; times.len()],
             Some(Value::List(items)) if items.len() == times.len() => {
@@ -158,7 +166,12 @@ fn raw_contacts(
                     edge()
                 )));
             }
-            Some(one) => vec![Some(one); times.len()],
+            Some(one) => {
+                if times.is_empty() {
+                    duration_kind(one)?;
+                }
+                vec![Some(one); times.len()]
+            }
         };
         let zero = Value::Int(0);
         for (t, len) in times.into_iter().zip(lens) {
@@ -170,12 +183,7 @@ fn raw_contacts(
                 ))
             })?;
             let len = len.unwrap_or(&zero);
-            let len_float = number_kind(len, true).ok_or_else(|| {
-                Error::InvalidArgument(format!(
-                    "{}: durations in {duration:?} must be finite nonnegative numbers, got {len}",
-                    edge()
-                ))
-            })?;
+            let len_float = duration_kind(len)?;
             float |= t_float || len_float;
             out.push(RawContact {
                 u,
@@ -271,63 +279,61 @@ fn groups<T: Instant>(contacts: &[Contact<T>]) -> impl Iterator<Item = (usize, &
 /// whose improvement enables contact `c` (its tail, or its head for latest departures). A
 /// contact whose key node did not change since it was last relaxed cannot improve anything,
 /// so only the contacts of improved nodes are relaxed again, in the (pass, position) order of
-/// the passes: work linear in the group plus one revisit per improvement and contact.
+/// the passes. Returns the number of positions examined for rescheduling.
 fn settle<T: Instant>(
     group: &[Contact<T>],
     key: impl Fn(&Contact<T>) -> usize,
     mut relax: impl FnMut(usize) -> Result<Option<usize>>,
-) -> Result<()> {
+) -> Result<usize> {
+    let mut checks = 0;
     let ticker = Ticker::new();
     ticker.tick_by(1 + group.len() / 8);
     if !group.iter().any(|c| c.arrive == c.t) {
         for k in 0..group.len() {
             relax(k)?;
         }
-        return Ok(());
+        return Ok(0);
     }
-    let mut by_key: Vec<(usize, usize)> =
-        group.iter().enumerate().map(|(k, c)| (key(c), k)).collect();
-    cancel::sort(&mut by_key);
-    let mut queued = vec![1usize; group.len()];
+    let mut waiting: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
-    // Queues the contacts of `node` for the pass that would next reach them from `at`; the
-    // sequential first pass reaches the later positions itself.
-    let mut schedule = |node: usize, pass: usize, at: usize, heap: &mut BinaryHeap<_>| {
-        let first = by_key.partition_point(|&(n, _)| n < node);
-        for &(_, q) in by_key[first..].iter().take_while(|&&(n, _)| n == node) {
-            let p = if q > at { pass } else { pass + 1 };
-            if queued[q] < p {
-                queued[q] = p;
+    // Only positions already visited and not queued need scheduling. Further improvements
+    // before their next visit are picked up by that same visit.
+    let mut visit = |pass: usize, at: usize, heap: &mut BinaryHeap<_>| -> Result<()> {
+        waiting.entry(key(&group[at])).or_default().push(at);
+        if let Some(node) = relax(at)?
+            && let Some(positions) = waiting.get_mut(&node)
+        {
+            for q in positions.drain(..) {
+                ticker.tick();
+                checks += 1;
+                let p = if q > at { pass } else { pass + 1 };
                 heap.push(Reverse((p, q)));
             }
         }
+        Ok(())
     };
     for k in 0..group.len() {
-        if let Some(node) = relax(k)? {
-            schedule(node, 1, k, &mut heap);
-        }
+        visit(1, k, &mut heap)?;
     }
     while let Some(Reverse((pass, k))) = heap.pop() {
         ticker.tick();
-        if let Some(node) = relax(k)? {
-            schedule(node, pass, k, &mut heap);
-        }
+        visit(pass, k, &mut heap)?;
     }
-    Ok(())
+    Ok(checks)
 }
 
 /// Earliest arrival times from `x` and the last contact of one earliest-arrival path per node.
-fn earliest<T: Instant>(
+fn earliest<'a, T: Instant + 'a>(
     n: usize,
-    contacts: &[Contact<T>],
+    runs: impl IntoIterator<Item = (usize, &'a [Contact<T>])>,
     x: usize,
     start: T,
     end: T,
-) -> Result<(Vec<Option<T>>, Vec<u32>)> {
+) -> Result<(Vec<Option<T>>, Vec<usize>)> {
     let mut arrival: Vec<Option<T>> = vec![None; n];
-    let mut last = vec![NONE; n];
+    let mut last = vec![usize::MAX; n];
     arrival[x] = Some(start);
-    for (offset, group) in groups(contacts) {
+    for (offset, group) in runs {
         let t = group[0].t;
         if t < start {
             continue;
@@ -345,7 +351,7 @@ fn earliest<T: Instant>(
                     && arrival[c.v].is_none_or(|a| c.arrive < a)
                 {
                     arrival[c.v] = Some(c.arrive);
-                    last[c.v] = (offset + k) as u32;
+                    last[c.v] = offset + k;
                     return Ok((c.arrive <= t).then_some(c.v));
                 }
                 Ok(None)
@@ -557,7 +563,8 @@ pub fn earliest_arrival_times(
         duration,
         [(Some(start), "start"), (end, "end")],
         |T, c| {
-            let (arrival, _) = earliest::<T>(g.n(), &c, x, T::of(start), bound(end, T::LATEST))?;
+            let (arrival, _) =
+                earliest::<T>(g.n(), groups(&c), x, T::of(start), bound(end, T::LATEST))?;
             Ok(values(&g, &arrival))
         }
     )
@@ -583,7 +590,8 @@ pub fn earliest_arrival_path(
         duration,
         [(Some(start), "start"), (end, "end")],
         |T, c| {
-            let (arrival, last) = earliest::<T>(g.n(), &c, x, T::of(start), bound(end, T::LATEST))?;
+            let (arrival, last) =
+                earliest::<T>(g.n(), groups(&c), x, T::of(start), bound(end, T::LATEST))?;
             if arrival[y].is_none() {
                 return Ok(None);
             }
@@ -591,7 +599,7 @@ pub fn earliest_arrival_path(
             let mut v = y;
             while v != x {
                 g.tick();
-                let contact = c[last[v] as usize];
+                let contact = c[last[v]];
                 steps.push((g.id(contact.u), g.id(contact.v), contact.t.value()));
                 v = contact.u;
             }
@@ -849,19 +857,19 @@ mod tests {
         n: usize,
         ready: &[usize],
         passes: bool,
-    ) -> (Vec<Option<i64>>, Vec<u32>, usize) {
+    ) -> (Vec<Option<i64>>, Vec<usize>, usize) {
         let t = group[0].t;
         let mut arrival: Vec<Option<i64>> = vec![None; n];
         for &r in ready {
             arrival[r] = Some(t);
         }
-        let mut last = vec![NONE; n];
+        let mut last = vec![usize::MAX; n];
         let mut visits = 0;
-        let relax = |k: usize, arrival: &mut Vec<Option<i64>>, last: &mut Vec<u32>| {
+        let relax = |k: usize, arrival: &mut Vec<Option<i64>>, last: &mut Vec<usize>| {
             let c = &group[k];
             if arrival[c.u].is_some_and(|a| a <= t) && arrival[c.v].is_none_or(|a| c.arrive < a) {
                 arrival[c.v] = Some(c.arrive);
-                last[c.v] = k as u32;
+                last[c.v] = k;
                 (true, (c.arrive <= t).then_some(c.v))
             } else {
                 (false, None)
@@ -940,6 +948,39 @@ mod tests {
             .unwrap();
         }
         (departure, visits)
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn earliest_keeps_large_contact_positions() {
+        let group = [contact(0, 1, 1, 0)];
+        let offset = 1usize << 32;
+        let (_, last) = earliest(2, [(offset, group.as_slice())], 0, 1, 1).unwrap();
+        assert_eq!(last[1], offset);
+    }
+
+    #[test]
+    fn repeated_improvements_do_not_scan_pending_exits() {
+        let k = 64;
+        let mut group: Vec<_> = (0..k).map(|u| contact(u, k, 0, 0)).collect();
+        group.extend((1..=k).map(|i| contact(k, k + i, 0, 0)));
+        let mut labels = Vec::new();
+        let checks = settle(
+            &group,
+            |c| c.u,
+            |i| {
+                if i < k {
+                    assert!(insert_label(&mut labels, (0_i64, (k - i) as i64)));
+                    assert_eq!(labels.len(), 1);
+                    Ok(Some(k))
+                } else {
+                    assert_eq!(labels, [(0, 1)]);
+                    Ok(None)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(checks, 0);
     }
 
     #[test]

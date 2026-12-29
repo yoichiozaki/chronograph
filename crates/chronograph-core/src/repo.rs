@@ -1468,8 +1468,9 @@ impl Repository {
 
     /// Stores every commit of `snapshot`'s history that is not stored yet, those of the versions
     /// merged into it included (each after the commits it builds on), and returns its commit ID.
-    /// `O(new commits)` after the commit IDs are known. No ref reaches the commit yet:
-    /// [`Repository::gc`] keeps it for its minimum age, counted from now.
+    /// After the commit IDs are known, this takes time for the commits that the repository lacks and
+    /// for those that this handle does not remember yet, but not for the rest of the history. No ref
+    /// reaches the commit yet: [`Repository::gc`] keeps it for its minimum age, counted from now.
     pub fn store(&self, snapshot: &Snapshot) -> Result<CommitId> {
         let id = snapshot.commit_id();
         // A garbage collection may remove the stored commits that the new ones build on.
@@ -1982,12 +1983,16 @@ impl Repository {
     }
 
     /// Compare-and-swap: points ref `name` at `new` (`None` deletes it) if it currently points at
-    /// `expected` (`None`: the ref must not exist); `RefConflict` otherwise. Runs under the ref's
+    /// `expected` (`None`: the ref must not exist); `RefConflict` otherwise. `new` can be any stored
+    /// commit, also one of another history. Runs under the ref's
     /// lock file (`Locked` if another writer holds it longer than the lock timeout).
     /// `CommitNotFound` if `new` is not stored. A ref and a ref nested below it (`a` and `a/b`)
     /// cannot coexist (`Io`); the directories of nested refs are removed with their last ref.
     /// Deleting a ref that does not exist (`None`, `None`) changes nothing, also for the name of
     /// a directory of nested refs.
+    ///
+    /// After an error the ref is as it was, with one exception: if its directory cannot be synced
+    /// (`Io`), it has moved already, and a crash may take that back. [`Repository::get_ref`] tells.
     ///
     /// Many file systems ignore the case of names, so on every one of them a ref cannot be
     /// created beside a ref or a directory of refs whose name differs from its own only in case
@@ -2201,10 +2206,12 @@ impl Repository {
     /// that this handle loads).
     ///
     /// [`Error::ReplayConflict`] if a commit does not apply on the new tip; `UnrelatedLineage` if
-    /// the tip's history holds no commit of `snapshot`'s; `RefConflict` with `expected: base` and
-    /// `actual: None` if the ref no longer exists, because there is no tip to replay on and
-    /// creating the ref again would undo its deletion (publish with `base` `None` to do that). After an
-    /// error the ref is as it was, and commits that were stored before stay until [`Repository::gc`].
+    /// the tip's history holds no commit of `snapshot`'s, also when nobody has moved the ref: what was
+    /// published is replaced by another history only with [`Repository::update_ref`]. `RefConflict` with
+    /// `expected: base` and `actual: None` if the ref no longer exists, because there is no tip to replay
+    /// on and creating the ref again would undo its deletion (publish with `base` `None` to do that).
+    /// After an error the ref is as it was, with the exception that [`Repository::update_ref`] names, and
+    /// commits that were stored before stay until [`Repository::gc`].
     ///
     /// For versions that hold RDF, use [`Repository::publish_with`] and [`Nodes::Implied`].
     pub fn publish(
@@ -2272,6 +2279,9 @@ impl Repository {
         E: From<Error>,
         F: FnMut(&Snapshot) -> std::result::Result<(), E>,
     {
+        if let Some(base) = base {
+            self.check_related(snapshot, base)?;
+        }
         let mut options = options.into();
         let mut snap = snapshot.clone();
         let mut checked: Option<Snapshot> = None;
@@ -2321,6 +2331,26 @@ impl Repository {
         Err(last.expect("at least one attempt failed").into())
     }
 
+    /// `UnrelatedLineage` if `snapshot` has no commit in common with `base`, which it is to replace.
+    fn check_related(&self, snapshot: &Snapshot, base: CommitId) -> Result<()> {
+        snapshot.commit_id();
+        let mine = &snapshot.inner.meta;
+        // As a rule it was built from `base`, a few commits ago.
+        let mut line = std::iter::successors(Some(mine), |version| version.parent.as_ref());
+        if line.any(|version| known_id(version) == base) {
+            return Ok(());
+        }
+        match self.version(base) {
+            Ok((_, base)) => match newest_held(mine, &base) {
+                Some(_) => Ok(()),
+                None => Err(Error::UnrelatedLineage),
+            },
+            // No ref points at it. Then `snapshot` goes on the tip, or nowhere.
+            Err(Error::CommitNotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The commits that `snapshot` adds to `theirs`, the tip of a ref as this handle loads it, on
     /// top of it (see [`Repository::publish`]).
     fn replay_on(
@@ -2365,7 +2395,7 @@ impl Repository {
     /// changes with the three-way rule, every update sees the result of all earlier ones, so
     /// read-modify-write (counters, checks across the whole graph) is safe. An error from
     /// `edit` aborts the update; `InvalidArgument` if the returned version neither descends from
-    /// the tip nor has merged it.
+    /// the tip nor has merged it, and `UnrelatedLineage` if the two have no commit in common.
     ///
     /// ```
     /// use chronograph_core::{Error, Graph, Repository};
@@ -2433,7 +2463,9 @@ impl Repository {
     /// [`Repository::gc`] removes them, unless another ref reaches them. For everybody who works
     /// on the old history this is another one: a publish based on it fails with
     /// `UnrelatedLineage`, and a copy of the repository cannot pull the ref (`NotFastForward`)
-    /// before its own is deleted. Like [`Repository::update`], this starts again if another
+    /// before its own is deleted. (Only if the new root has the content, message and timestamp of the
+    /// old one, both are the same commit. Then the histories belong together, and a publish is
+    /// replayed as always.) Like [`Repository::update`], this starts again if another
     /// writer moves the ref meanwhile.
     ///
     /// ```
@@ -4315,10 +4347,13 @@ mod tests {
             failing_sync(&refs, || repo.publish("main", &child, Some(id))),
             Err(Error::Io { .. })
         ));
+        // By then the ref has moved.
         let tip = repo.get_ref("main").unwrap();
+        assert_eq!(tip, Some(child.commit_id()));
         assert!(matches!(
             failing_sync(&refs, || repo.update_ref("main", None, tip)),
             Err(Error::Io { .. })
         ));
+        assert_eq!(repo.get_ref("main").unwrap(), None);
     }
 }

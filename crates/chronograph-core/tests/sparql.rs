@@ -1182,6 +1182,64 @@ fn triple_terms_are_ordered_by_their_parts() {
 }
 
 #[test]
+fn equal_values_leave_the_order_to_the_next_condition() {
+    // In each line the terms of one value, in the order of the subjects and not of their texts.
+    let doc = "PREFIX : <urn:> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        :a :v 1.0 . :b :v 1e0 . :c :v 01 . :d :v '1'^^xsd:float . :e :v 1 .
+        :f :v 2 .
+        :g :v true . :h :v '1'^^xsd:boolean .
+        :i :v '2026-01-01T01:00:00+01:00'^^xsd:dateTime . :j :v '2026-01-01T00:00:00Z'^^xsd:dateTime .
+        :k :v '2026-01-01Z'^^xsd:date . :l :v '2026-01-01+00:00'^^xsd:date .
+        :m :v <<( :s :p 1 )>> . :n :v <<( :s :p 1.0 )>> .";
+    let groups = ["abcde", "f", "gh", "ij", "kl", "mn"];
+    let s = parse(doc, Format::Turtle);
+    let subjects = |order: &str| -> String {
+        let rows = select(&s, &format!("SELECT ?x {{ ?x <urn:v> ?v }} {order}"));
+        let last = |row: &Vec<String>| row[0].chars().nth_back(1).unwrap();
+        rows.iter().map(last).collect()
+    };
+    let reversed = |text: &str| text.chars().rev().collect::<String>();
+    let downwards: Vec<&str> = groups.iter().rev().copied().collect();
+    let all = groups.concat();
+    assert_eq!(subjects("ORDER BY ?v ?x"), all);
+    assert_eq!(subjects("ORDER BY DESC(?v) DESC(?x)"), reversed(&all));
+    assert_eq!(subjects("ORDER BY DESC(?v) ?x"), downwards.concat());
+    assert_eq!(
+        subjects("ORDER BY ?v DESC(?x)"),
+        reversed(&downwards.concat())
+    );
+    // Without another condition they stay in the order of the solutions.
+    let unsorted = subjects("");
+    let stable = groups.map(|g| unsorted.replace(|c| !g.contains(c), ""));
+    assert_eq!(subjects("ORDER BY ?v"), stable.concat());
+    let q = "SELECT (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) { VALUES ?v { 01 1.0 1 } }";
+    let first = "\"01\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    assert_eq!(select(&s, q), [[first, first]]);
+}
+
+#[test]
+fn a_filter_in_a_group_of_its_own_does_not_see_the_solutions_before_an_optional() {
+    let s = parse(
+        "PREFIX : <urn:> :b1 :title 'T1' ; :price 10 . :b2 :title 'T2' ; :price 20 .",
+        Format::Turtle,
+    );
+    let price = "?b <urn:price> ?p FILTER(?t = 'T2')";
+    for (optional, prices) in [
+        (price.to_string(), 1),
+        ("{ ?b <urn:price> ?p } FILTER(?t = 'T2')".into(), 1),
+        (format!("{{ {price} }}"), 0),
+        (format!("{{ {{ {price} }} }}"), 0),
+        (format!("{{ {price} }} UNION {{ {price} }}"), 0),
+        ("{ ?b <urn:price> ?p FILTER(!BOUND(?t)) }".into(), 2),
+    ] {
+        let q = format!("SELECT ?p {{ ?b <urn:title> ?t OPTIONAL {{ {optional} }} }}");
+        let rows = select(&s, &q);
+        let found = rows.iter().filter(|row| row[0] != "-").count();
+        assert_eq!((rows.len(), found), (2, prices), "{q}");
+    }
+}
+
+#[test]
 fn templates_make_triple_terms() {
     let prologue = "PREFIX : <http://example.org/>
                     PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>";
@@ -1404,6 +1462,10 @@ fn no_text_stops_the_parser() {
         "\u{0}",
         "\\u0041",
         "\\uD800",
+        "<urn:\\u123",
+        "<urn:\\U0001F60",
+        "'\\u123",
+        "1.e",
     ];
     let mut rng = Rng(12);
     for _ in 0..20_000 {
@@ -1428,6 +1490,111 @@ fn no_text_stops_the_parser() {
             }
         }
     }
+}
+
+#[test]
+fn escapes_in_iris_are_those_of_turtle() {
+    // `UCHAR ::= '\u' HEX HEX HEX HEX | '\U' HEX HEX HEX HEX HEX HEX HEX HEX`
+    for (escape, expected) in [
+        (r"\u0041", Some("A")),
+        (r"\u00e9\u00E9", Some("éé")),
+        (r"\U0001F600é", Some("\u{1F600}é")),
+        (r"\u00411", Some("A1")),
+        (r"\u123é", None),
+        (r"\u12é4", None),
+        (r"\U0001F60é", None),
+        (r"\u12zz", None),
+        (r"\u+041", None),
+        (r"\U+0000041", None),
+        (r"\uD800", None),
+        (r"\U00110000", None),
+    ] {
+        let iri = format!("<http://ex/{escape}>");
+        let query = format!("SELECT ?x {{ VALUES ?x {{ {iri} }} }}");
+        let at = query.find('\\').unwrap();
+        let turtle = rdf::parse(
+            &format!("{iri} <urn:p> 1 ."),
+            Format::Turtle,
+            &ParseOptions::default(),
+            "test",
+        );
+        assert_eq!(turtle.is_ok(), expected.is_some(), "Turtle: {iri}");
+        match (Query::parse(&query, None), expected) {
+            (Ok(_), Some(end)) => {
+                let s = turtle.unwrap();
+                assert_eq!(select(&s, &query), [[format!("<http://ex/{end}>")]]);
+                let objects = select(&s, &format!("SELECT ?o {{ {iri} ?p ?o }}"));
+                assert_eq!(objects.len(), 1, "{iri}");
+            }
+            (Err(Error::QuerySyntax { position, .. }), None) => assert_eq!(position, at, "{iri}"),
+            (other, _) => panic!("{iri}: {other:?}"),
+        }
+        let update = Update::parse(&format!("INSERT DATA {{ {iri} <urn:p> 1 }}"), None);
+        assert_eq!(update.is_ok(), expected.is_some(), "update: {iri}");
+    }
+}
+
+#[test]
+fn an_exponent_has_digits() {
+    // The longest token wins: without digits the `e` starts the next one, as in Turtle.
+    let prefixes = "PREFIX ex: <http://ex/> PREFIX Ex: <http://Ex/> PREFIX e: <http://e/>";
+    for triples in [
+        "ex:s ex:p 1.ex:a ex:q ex:b",
+        "ex:s ex:p -1.ex:a ex:q ex:b",
+        "ex:s ex:p 1.Ex:a ex:q ex:b",
+        "ex:s ex:p 1.5.ex:a ex:q ex:b",
+        "ex:s ex:p 1.e5.ex:a ex:q ex:b",
+        "ex:s ex:p (1ex:a 1.5e:a 1e5ex:a)",
+        "ex:s ex:p 1.e5, 1.E+5, 1.5e-1, 1e5, .5e1, +1.e5",
+    ] {
+        let s = parse(&format!("{prefixes} {triples} ."), Format::Turtle);
+        let query = format!("{prefixes} CONSTRUCT {{ {triples} }} {{}}");
+        let result = sparql::query(&s, &query, &QueryOptions::default())
+            .unwrap_or_else(|e| panic!("{triples}: {e}"));
+        let expected = rdf::to_dataset(&s).unwrap();
+        let got = result.to_dataset().unwrap();
+        assert!(
+            got.is_isomorphic(&expected, &Default::default()).unwrap(),
+            "{triples}: {}",
+            got.to_nquads()
+        );
+    }
+    for text in [
+        "ASK { ?s ?p 1^e }",
+        "ASK { ?s ?p 1.^e+ }",
+        "ASK { FILTER(1.5^e-) }",
+    ] {
+        let at = text.find('^').unwrap();
+        match Query::parse(&text.replace('^', ""), None) {
+            Err(Error::QuerySyntax { position, .. }) => assert_eq!(position, at, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn escapes_stand_only_in_iris_and_strings() {
+    // SPARQL 1.1 allows them everywhere; the W3C tests `codepoint-escapes` of SPARQL 1.2 do not
+    // (see docs/sparql.md).
+    for text in [
+        r"SELECT ^?\u0061 { ?a ?b ?c }",
+        r"SELECT ?a^\u0062 { ?a ?b ?c }",
+        r"^\u0041SK {}",
+        r"ASK { ?é ?p ^\u0031 }",
+        r"PREFIX é: <urn:> ASK { ?s ?p é:a^\u0062 }",
+    ] {
+        let at = text.find('^').unwrap();
+        match Query::parse(&text.replace('^', ""), None) {
+            Err(Error::QuerySyntax { position, .. }) => assert_eq!(position, at, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    // In a string an escaped quotation mark or backslash is a character like any other.
+    let s = parse("", Format::Turtle);
+    assert_eq!(
+        select(&s, r#"SELECT ("\u0022\U0001F600\u005Cn" AS ?x) {}"#),
+        [["\"\\\"\u{1F600}\\\\n\""]]
+    );
 }
 
 #[test]
@@ -3687,6 +3854,28 @@ fn a_string_casts_to_the_number_it_denotes() {
         "\"1.0000001E0\"^^<float>"
     );
     assert_eq!(value(&s, "xsd:float(16777217)"), "\"1.6777216E7\"^^<float>");
+}
+
+#[test]
+fn an_unbound_value_is_a_value_to_an_aggregate() {
+    let s = parse("", Format::Turtle);
+    let columns = "(MIN(?x) AS ?a) (MAX(?x) AS ?b) (GROUP_CONCAT(?x) AS ?c) (SUM(?x) AS ?d)
+                   (SAMPLE(?x) AS ?e) (COUNT(?x) AS ?f)";
+    for (values, expected) in [
+        ("1 2", ["1", "2", "1 2", "3", "1", "2"]),
+        ("UNDEF 2 1", ["-", "2", "-", "-", "2", "2"]),
+        ("UNDEF", ["-", "-", "-", "-", "-", "0"]),
+        ("", ["-", "-", "", "0", "-", "0"]),
+    ] {
+        let q = format!("SELECT {columns} {{ VALUES ?x {{ {values} }} }}");
+        let rows = select(&s, &q);
+        let text = |v: &String| v.split('"').nth(1).unwrap_or(v).to_string();
+        assert_eq!(
+            rows[0].iter().map(text).collect::<Vec<_>>(),
+            expected,
+            "{q}"
+        );
+    }
 }
 
 #[test]
