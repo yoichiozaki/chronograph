@@ -15,6 +15,49 @@ use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use crate::cancel::{Objects, items};
 use crate::{PySnapshot, arg, check_id, exc, extract_pair};
 
+// Templates for functions of one graph, for the modules below.
+
+/// A function without other arguments that can fail.
+macro_rules! plain {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[pyfunction]
+        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
+            let g = snapshot.inner.clone();
+            py.compute(move || alg::$name(&g)).py()?.to_py(py)
+        }
+    };
+}
+
+/// A function without other arguments that cannot fail.
+macro_rules! infallible {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[pyfunction]
+        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
+            let g = snapshot.inner.clone();
+            py.compute(move || alg::$name(&g))?.to_py(py)
+        }
+    };
+}
+
+/// A function with the keyword `weighted`, which has the default `$default`.
+macro_rules! weighted {
+    ($(#[$doc:meta])* $name:ident, $default:tt) => {
+        $(#[$doc])*
+        #[pyfunction]
+        #[pyo3(signature = (snapshot, *, weighted = $default))]
+        fn $name<'py>(
+            py: Python<'py>,
+            snapshot: PyRef<'_, PySnapshot>,
+            weighted: bool,
+        ) -> Out<'py> {
+            let g = snapshot.inner.clone();
+            py.compute(move || alg::$name(&g, weighted)).py()?.to_py(py)
+        }
+    };
+}
+
 mod advanced;
 mod basic;
 mod extra;
@@ -54,6 +97,22 @@ fn node_mapping<'py, V>(
     mut read: impl FnMut(&str, Bound<'py, PyAny>) -> PyResult<V>,
 ) -> PyResult<Vec<(String, V)>> {
     mapping(obj, what, |k| check_id(k, "node"), |k, v| read(k, v))
+}
+
+/// The number that the dict `numbers` holds for `value`, which can be any hashable object. A new
+/// one gets `next`.
+fn number_of(
+    numbers: &Bound<'_, PyDict>,
+    value: &Bound<'_, PyAny>,
+    next: usize,
+) -> PyResult<usize> {
+    match numbers.get_item(value)? {
+        Some(number) => number.extract(),
+        None => {
+            numbers.set_item(value, next)?;
+            Ok(next)
+        }
+    }
 }
 
 fn edge_mapping<'py, V>(

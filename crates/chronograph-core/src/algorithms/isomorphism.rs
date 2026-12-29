@@ -12,9 +12,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
-use super::{NodeMap, to_map};
+use super::{NodeMap, same_kind, to_map};
 use crate::cancel::{self, Large};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::graph::Snapshot;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -598,14 +598,6 @@ impl<'a> Matcher<'a> {
                 levels.push(next);
             }
         }
-    }
-}
-
-fn same_kind(a: &Frozen, b: &Frozen) -> Result<()> {
-    if a.directed == b.directed {
-        Ok(())
-    } else {
-        Err(Error::DirectednessMismatch)
     }
 }
 

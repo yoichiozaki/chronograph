@@ -12,11 +12,25 @@
 const LN_2_HIGH: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
 const LN_2_LOW: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
 
+/// `2^e` for `-1022 <= e <= 1023`.
+pub(super) fn pow2(e: i64) -> f64 {
+    f64::from_bits(((e + 1023) as u64) << 52)
+}
+
+/// The binary exponent `floor(log2 x)` of a finite `x > 0`.
+pub(super) fn exponent(x: f64) -> i64 {
+    let bits = x.to_bits();
+    match ((bits >> 52) & 0x7ff) as i64 {
+        0 => -1011 - i64::from((bits & ((1 << 52) - 1)).leading_zeros()),
+        e => e - 1023,
+    }
+}
+
 /// `x * 2^e`, exact unless the result overflows (infinite) or underflows.
 pub(crate) fn times_pow2(mut x: f64, mut e: i64) -> f64 {
     while e != 0 && x != 0.0 && x.is_finite() {
         let step = e.clamp(-1000, 1000);
-        x *= f64::from_bits(((1023 + step) as u64) << 52);
+        x *= pow2(step);
         e -= step;
     }
     x
@@ -702,5 +716,29 @@ mod tests {
             }
         }
         assert_eq!(hash, 0x8ac0_6015_ba1b_de3b, "{hash:#018x}");
+    }
+
+    /// Subnormal numbers, negative zero, infinity and the ends of the range.
+    #[test]
+    fn powers_of_two_scale_to_exact_bits() {
+        let least = f64::from_bits(1);
+        for (x, e, want) in [
+            (-0.0, 5, -0.0),
+            (-0.0, -5000, -0.0),
+            (-1.0, -1074, -least),
+            (-1.0, -1076, -0.0),
+            (least, 2097, 2f64.powi(1023)),
+            (1.5, 1023, 1.5 * 2f64.powi(1023)),
+            (1.0, 1024, f64::INFINITY),
+            (3.0, -1074, f64::from_bits(3)),
+            (f64::NEG_INFINITY, -3000, f64::NEG_INFINITY),
+            (
+                f64::from_bits(0x3d04_abf9_44c4_ff07),
+                -1023,
+                f64::from_bits(21),
+            ),
+        ] {
+            assert_eq!(times_pow2(x, e).to_bits(), want.to_bits(), "{x:e} {e}");
+        }
     }
 }

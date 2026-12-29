@@ -10,6 +10,7 @@ use crate::cancel::{self, Ticker};
 use crate::error::Result;
 use crate::graph::Snapshot;
 
+/// The neighbors of every node without itself, ascending.
 pub(crate) fn simple_adj(g: &Frozen) -> Vec<Vec<usize>> {
     (0..g.n())
         .map(|v| {
@@ -63,73 +64,63 @@ fn search_smaller(short: usize, long: usize) -> bool {
     short.saturating_mul(16) < long
 }
 
-/// Sorted intersection of two sorted slices.
-pub(super) fn intersect(a: &[usize], b: &[usize], ticker: &Ticker) -> Vec<usize> {
+/// Calls `f` for every element that two sorted slices share, ascending, until it returns `false`.
+fn visit_common(a: &[usize], b: &[usize], mut f: impl FnMut(usize) -> bool) {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    ticker.tick_by(1 + short.len() / 16);
     if search_smaller(short.len(), long.len()) {
-        return short
-            .iter()
-            .copied()
-            .filter(|x| long.binary_search(x).is_ok())
-            .collect();
+        for &x in short {
+            if long.binary_search(&x).is_ok() && !f(x) {
+                return;
+            }
+        }
+        return;
     }
     let (mut i, mut j) = (0, 0);
-    let mut out = Vec::new();
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
             std::cmp::Ordering::Less => i += 1,
             std::cmp::Ordering::Greater => j += 1,
             std::cmp::Ordering::Equal => {
-                out.push(a[i]);
+                if !f(a[i]) {
+                    return;
+                }
                 i += 1;
                 j += 1;
             }
         }
     }
+}
+
+/// Sorted intersection of two sorted slices.
+pub(super) fn intersect(a: &[usize], b: &[usize], ticker: &Ticker) -> Vec<usize> {
+    ticker.tick_by(1 + a.len().min(b.len()) / 16);
+    let mut out = Vec::new();
+    visit_common(a, b, |x| {
+        out.push(x);
+        true
+    });
     out
 }
 
 /// Size of the intersection of two sorted slices.
 pub(super) fn intersection_size(a: &[usize], b: &[usize], ticker: &Ticker) -> usize {
-    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    ticker.tick_by(1 + short.len() / 16);
-    if search_smaller(short.len(), long.len()) {
-        return short
-            .iter()
-            .filter(|x| long.binary_search(x).is_ok())
-            .count();
-    }
-    let (mut i, mut j, mut count) = (0, 0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                count += 1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
+    ticker.tick_by(1 + a.len().min(b.len()) / 16);
+    let mut count = 0;
+    visit_common(a, b, |_| {
+        count += 1;
+        true
+    });
     count
 }
 
 /// Whether two sorted slices share an element.
 fn intersects(a: &[usize], b: &[usize]) -> bool {
-    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    if search_smaller(short.len(), long.len()) {
-        return short.iter().any(|x| long.binary_search(x).is_ok());
-    }
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => return true,
-        }
-    }
-    false
+    let mut found = false;
+    visit_common(a, b, |_| {
+        found = true;
+        false
+    });
+    found
 }
 
 struct Frame {

@@ -84,6 +84,7 @@ mod cuts;
 mod cycles;
 mod dag;
 mod determinant;
+mod disjoint;
 mod distance;
 mod feedback;
 mod flow_check;
@@ -95,6 +96,7 @@ mod laplacian;
 mod layout;
 mod leiden;
 mod links;
+mod lowlink;
 mod matching;
 mod misc;
 mod multicommodity;
@@ -103,6 +105,7 @@ pub mod ordered;
 mod paths;
 mod planarity;
 mod polynomials;
+mod potentials;
 mod real;
 mod social;
 mod spectral;
@@ -166,7 +169,7 @@ pub use trees::*;
 pub use tsp::*;
 pub use walks::*;
 
-use frozen::{Frozen, HandleIndex, Rows};
+use frozen::{Frozen, Rows};
 
 /// Values keyed by node ID, iterated in UTF-8 byte order of the IDs.
 pub type NodeMap<T> = BTreeMap<Arc<str>, T>;
@@ -294,6 +297,50 @@ impl Ord for TotalF64 {
     }
 }
 
+/// Why blocks of nodes are not a partition.
+enum NotPartition<'a> {
+    Twice(&'a str),
+    Empty(usize),
+    Missing,
+}
+
+/// The number of the block of every node. The first fault is reported in the words of `text`: a
+/// node that is unknown or there twice in the order of the blocks, then an empty block unless
+/// `empty` allows it, then a node that is in no block.
+fn block_labels<'a>(
+    g: &Frozen,
+    blocks: &[Vec<&'a str>],
+    empty: bool,
+    text: impl Fn(NotPartition<'a>) -> String,
+) -> Result<Vec<usize>> {
+    let fault = |f| Err(Error::InvalidArgument(text(f)));
+    let mut label = vec![usize::MAX; g.n()];
+    for (i, members) in blocks.iter().enumerate() {
+        for &id in members {
+            let v = g.index(id)?;
+            if label[v] != usize::MAX {
+                return fault(NotPartition::Twice(id));
+            }
+            label[v] = i;
+        }
+    }
+    if let Some(i) = blocks.iter().position(Vec::is_empty).filter(|_| !empty) {
+        return fault(NotPartition::Empty(i));
+    }
+    if label.contains(&usize::MAX) {
+        return fault(NotPartition::Missing);
+    }
+    Ok(label)
+}
+
+pub(crate) fn same_kind(a: &Frozen, b: &Frozen) -> Result<()> {
+    if a.directed == b.directed {
+        Ok(())
+    } else {
+        Err(Error::DirectednessMismatch)
+    }
+}
+
 pub(crate) fn require_directed(g: &Frozen) -> Result<()> {
     if g.directed {
         Ok(())
@@ -411,14 +458,13 @@ pub(crate) fn for_each_attributed_edge(
     if state.edge_attrs.len() == 0 {
         return Ok(());
     }
-    let index = HandleIndex::new(&g.handles, g.edges, state.bound);
     for (owner, bucket) in state.edge_attrs.iter() {
         g.tick();
         let Some(bucket) = bucket else { continue };
         // The bucket owner is the tail of a directed edge.
-        let u = index.get(owner as Handle) as usize;
+        let u = g.number(owner as Handle) as usize;
         for (other, attrs) in bucket.iter() {
-            f(u, index.get(*other) as usize, attrs)?;
+            f(u, g.number(*other) as usize, attrs)?;
         }
     }
     Ok(())
@@ -432,13 +478,12 @@ pub(crate) fn for_each_parallel_edge(
     mut f: impl FnMut(usize, usize, u64, &crate::attrs::Attrs) -> Result<()>,
 ) -> Result<()> {
     let state = snapshot.state();
-    let index = HandleIndex::new(&g.handles, g.edges, state.bound);
     for (owner, bucket) in state.edge_attrs.iter() {
         let Some(bucket) = bucket else { continue };
-        let u = index.get(owner as Handle) as usize;
+        let u = g.number(owner as Handle) as usize;
         for (other, records) in bucket.iter() {
             g.tick();
-            let v = index.get(*other) as usize;
+            let v = g.number(*other) as usize;
             for record in records.values() {
                 if let Some((weight, attrs)) = crate::multi::decode_record(record) {
                     f(u, v, weight, &attrs)?;

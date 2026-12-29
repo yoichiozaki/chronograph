@@ -276,7 +276,8 @@ const ASSIGNMENT_TERMS: u128 = 8;
 /// The column of every row in an optimal assignment of the `n x m` matrix `cells` (`n <= m`,
 /// row by row, as [`Scale::split`] gives the costs). Adds the rows one at a time: Dijkstra's
 /// algorithm on the reduced costs, which the potentials keep nonnegative, finds the shortest
-/// alternating path from the new row to a free column (ties to the smaller column).
+/// alternating path from the new row to a free column (ties to the smaller column). See
+/// `potentials.rs` for the method.
 fn assign<T: Exact>(cells: &[(i64, u32)], n: usize, m: usize) -> Vec<usize> {
     let ticker = Ticker::new();
     const FREE: usize = usize::MAX;

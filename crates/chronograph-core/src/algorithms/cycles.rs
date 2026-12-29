@@ -6,7 +6,8 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use super::frozen::{Frozen, NONE};
+use super::frozen::Frozen;
+use super::lowlink::{Marks, blocks, strong_components};
 use super::{Edge, Lists, Path, check_dense, require_nodes, require_undirected, to_ids};
 use crate::cancel::{self, Large, poll_by};
 use crate::error::{Error, Result};
@@ -81,13 +82,6 @@ fn canonical(mut cycle: Vec<usize>, directed: bool) -> Vec<usize> {
     cycle
 }
 
-/// Scratch arrays of [`cyclic_parts`], indexed by node and reset after every call.
-struct Split {
-    index: Vec<u32>,
-    low: Vec<u32>,
-    on_stack: Vec<bool>,
-}
-
 /// The parts of the subgraph induced by `nodes` (marked in `member`) that hold its cycles of
 /// at least two nodes, each sorted: the strongly connected components of at least two nodes,
 /// or, in an undirected graph, the biconnected blocks of at least three nodes (several blocks
@@ -96,98 +90,34 @@ fn cyclic_parts(
     g: &Frozen,
     nodes: &[usize],
     member: &[bool],
-    split: &mut Split,
+    marks: &mut Marks,
 ) -> Vec<Vec<usize>> {
-    let Split {
-        index,
-        low,
-        on_stack,
-    } = split;
+    let arc = |v: usize, pos: usize| {
+        let w = *g.out(v).get(pos)? as usize;
+        Some(member[w].then_some(w))
+    };
+    let roots = nodes.iter().copied();
     let mut parts = Vec::new();
-    let mut counter = 0u32;
-    // Tarjan's stack of nodes (directed) or Hopcroft and Tarjan's stack of edges (undirected).
-    let mut nodes_stack: Vec<usize> = Vec::new();
-    let mut edges_stack: Vec<(usize, usize)> = Vec::new();
-    for &root in nodes {
-        if index[root] != NONE {
-            continue;
-        }
-        index[root] = counter;
-        low[root] = counter;
-        counter += 1;
-        if g.directed {
-            nodes_stack.push(root);
-            on_stack[root] = true;
-        }
-        let mut call: Vec<(usize, usize, usize)> = vec![(usize::MAX, root, 0)];
-        while let Some(&(parent, v, pos)) = call.last() {
-            let nbrs = g.out(v);
-            if pos < nbrs.len() {
-                if let Some(top) = call.last_mut() {
-                    top.2 += 1;
-                }
-                let w = nbrs[pos] as usize;
-                if !member[w] || w == v || (!g.directed && w == parent) {
-                    continue;
-                }
-                if index[w] == NONE {
-                    index[w] = counter;
-                    low[w] = counter;
-                    counter += 1;
-                    if g.directed {
-                        nodes_stack.push(w);
-                        on_stack[w] = true;
-                    } else {
-                        edges_stack.push((v, w));
-                    }
-                    call.push((v, w, 0));
-                } else if g.directed {
-                    if on_stack[w] {
-                        low[v] = low[v].min(index[w]);
-                    }
-                } else if index[w] < index[v] {
-                    low[v] = low[v].min(index[w]);
-                    edges_stack.push((v, w));
-                }
-                continue;
+    if g.directed {
+        strong_components(marks, roots, arc, |members| {
+            if members.len() > 1 {
+                let mut part = members.to_vec();
+                part.sort_unstable();
+                parts.push(part);
             }
-            call.pop();
-            if parent != usize::MAX {
-                low[parent] = low[parent].min(low[v]);
+        });
+    } else {
+        blocks(marks, roots, arc, |edges| {
+            // A block of one edge is a bridge.
+            if edges.len() > 1 {
+                let mut part: Vec<usize> = edges.iter().flat_map(|&(u, v)| [u, v]).collect();
+                part.sort_unstable();
+                part.dedup();
+                parts.push(part);
             }
-            if g.directed && low[v] == index[v] {
-                let mut part = Vec::new();
-                while let Some(w) = nodes_stack.pop() {
-                    on_stack[w] = false;
-                    part.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                if part.len() > 1 {
-                    part.sort_unstable();
-                    parts.push(part);
-                }
-            } else if !g.directed && parent != usize::MAX && low[v] >= index[parent] {
-                let mut part = Vec::new();
-                while let Some((a, b)) = edges_stack.pop() {
-                    part.extend([a, b]);
-                    if (a, b) == (parent, v) {
-                        break;
-                    }
-                }
-                // A block of one edge is a bridge.
-                if part.len() > 2 {
-                    part.sort_unstable();
-                    part.dedup();
-                    parts.push(part);
-                }
-            }
-        }
+        });
     }
-    for &v in nodes {
-        index[v] = NONE;
-    }
+    marks.reset(nodes);
     parts
 }
 
@@ -224,16 +154,12 @@ pub fn simple_cycles(
         found.push(cycle);
         found.len() < limit
     };
-    let mut split = Split {
-        index: vec![NONE; n],
-        low: vec![0; n],
-        on_stack: vec![false; n],
-    };
+    let mut marks = Marks::new(n);
     let all: Vec<usize> = (0..n).collect();
     let mut member = vec![true; n];
     // Cyclic parts of the graph without the nodes searched so far, by smallest node.
     let mut pending: BinaryHeap<Reverse<(usize, Vec<usize>)>> =
-        cyclic_parts(&g, &all, &member, &mut split)
+        cyclic_parts(&g, &all, &member, &mut marks)
             .into_iter()
             .map(|part| Reverse((part[0], part)))
             .collect();
@@ -285,7 +211,7 @@ pub fn simple_cycles(
         }
         // The region is sorted, so `s` comes first.
         member[s] = false;
-        for part in cyclic_parts(&g, &region[1..], &member, &mut split) {
+        for part in cyclic_parts(&g, &region[1..], &member, &mut marks) {
             pending.push(Reverse((part[0], part)));
         }
         for &x in &region {

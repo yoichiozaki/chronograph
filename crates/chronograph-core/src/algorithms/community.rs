@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 use super::cliques::{simple_adj, visit_maximal_cliques};
 use super::coloring::{greedy, smallest_last};
+use super::disjoint::Dsu;
 use super::frozen::Frozen;
 use super::rng::Rng;
-use super::{Halves, require_undirected, to_groups};
+use super::{Halves, NotPartition, block_labels, require_undirected, to_groups};
 use crate::cancel::{Large, Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -79,24 +80,14 @@ impl Tally<u128> {
 
 /// Community index of every node; `InvalidArgument` unless `communities` partitions the nodes.
 fn partition_of(g: &Frozen, communities: &[Vec<&str>]) -> Result<Vec<usize>> {
-    let mut label = vec![usize::MAX; g.n()];
-    for (c, members) in communities.iter().enumerate() {
-        for id in members {
-            let v = g.index(id)?;
-            if label[v] != usize::MAX {
-                return Err(Error::InvalidArgument(format!(
-                    "the communities are not a partition: {id:?} appears twice"
-                )));
-            }
-            label[v] = c;
-        }
-    }
-    if label.contains(&usize::MAX) {
-        return Err(Error::InvalidArgument(
-            "the communities are not a partition: some node is in none".into(),
-        ));
-    }
-    Ok(label)
+    block_labels(g, communities, true, |fault| {
+        let what = match fault {
+            NotPartition::Twice(id) => format!("{id:?} appears twice"),
+            NotPartition::Empty(_) => unreachable!("empty communities are allowed"),
+            NotPartition::Missing => "some node is in none".into(),
+        };
+        format!("the communities are not a partition: {what}")
+    })
 }
 
 /// Whether `communities` partitions the nodes (every node in exactly one community). As in
@@ -932,14 +923,7 @@ pub fn k_clique_communities(snapshot: &Snapshot, k: usize) -> Result<Groups> {
         Ok(())
     })?;
     // Two maximal cliques percolate when they share at least k - 1 nodes.
-    let mut parent: Vec<usize> = (0..cliques.len()).collect();
-    fn find(p: &mut [usize], mut x: usize) -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
-        }
-        x
-    }
+    let mut joined = Dsu::new(cliques.len());
     let mut by_node: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (i, c) in cliques.iter().enumerate() {
         for &v in c {
@@ -954,11 +938,10 @@ pub fn k_clique_communities(snapshot: &Snapshot, k: usize) -> Result<Groups> {
         for (x, &i) in list.iter().enumerate() {
             for &j in &list[x + 1..] {
                 g.tick();
-                if find(&mut parent, i) != find(&mut parent, j)
+                if joined.find(i) != joined.find(j)
                     && sets[i].intersection(&sets[j]).count() >= k - 1
                 {
-                    let (a, b) = (find(&mut parent, i), find(&mut parent, j));
-                    parent[a.max(b)] = a.min(b);
+                    joined.union(i, j);
                 }
             }
         }
@@ -966,7 +949,7 @@ pub fn k_clique_communities(snapshot: &Snapshot, k: usize) -> Result<Groups> {
     let mut groups: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for (i, c) in cliques.iter().enumerate() {
         g.tick();
-        let r = find(&mut parent, i);
+        let r = joined.find(i);
         groups.entry(r).or_default().extend(c.iter().copied());
     }
     Ok(to_groups(
