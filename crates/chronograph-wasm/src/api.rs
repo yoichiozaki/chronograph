@@ -8,11 +8,12 @@ use chronograph_core::lp::LinearProgram;
 use chronograph_core::ontology::Reasoner;
 use chronograph_core::query::{ColumnKind, column_kinds};
 use chronograph_core::{
-    Attrs, Components, ConnectivityOptions, Direction, Error, Graph, MergeOptions, Nodes,
-    PageRankIndex, Resolution, SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot,
-    SsspOptions, UpdateMode, UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend_with,
-    common_ancestor, diff, diff_by_content, execute, merge_bases, merge_changes_with, merge_with,
-    query, rebase_with, revert_with,
+    Attrs, Components, ConnectivityOptions, CoreNumbers, Direction, Dominators, Error, Graph,
+    MaxFlow, MergeOptions, Nodes, PageRankIndex, Resolution, SNAPSHOT_FORMAT_VERSION, Savepoint,
+    ShortestPaths, Snapshot, SpanningForest, SsspOptions, StrongComponents, Triangles, UpdateMode,
+    UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend_with, common_ancestor, diff,
+    diff_by_content, execute, merge_bases, merge_changes_with, merge_with, query, rebase_with,
+    revert_with,
 };
 
 use crate::args::{Args, What};
@@ -21,13 +22,19 @@ use crate::convert::{
     read_attrs, read_diff, read_int, read_params, type_name, typed_value_json, uint, value_json,
 };
 use crate::json::{self, Json, obj};
-use crate::{datalog, exact, library, ontology, standing, stream};
+use crate::{analytics, datalog, exact, library, ontology, standing, stream};
 
 /// An incremental index held by the session.
 pub(crate) enum Index {
     Paths(ShortestPaths),
     Components(Components),
     PageRank(PageRankIndex),
+    StrongComponents(StrongComponents),
+    Triangles(Triangles),
+    CoreNumbers(CoreNumbers),
+    MaxFlow(MaxFlow),
+    SpanningForest(SpanningForest),
+    Dominators(Dominators),
     Datalog(chronograph_core::Datalog),
     Standing(chronograph_core::StandingQuery),
     StandingSparql(chronograph_core::sparql::StandingQuery),
@@ -42,6 +49,12 @@ impl Index {
             Index::Paths(p) => Index::Paths(p.at(target)?),
             Index::Components(c) => Index::Components(c.at(target)?),
             Index::PageRank(p) => Index::PageRank(p.at(target)?),
+            Index::StrongComponents(c) => Index::StrongComponents(c.at(target)?),
+            Index::Triangles(t) => Index::Triangles(t.at(target)?),
+            Index::CoreNumbers(c) => Index::CoreNumbers(c.at(target)?),
+            Index::MaxFlow(f) => Index::MaxFlow(f.at(target)?),
+            Index::SpanningForest(f) => Index::SpanningForest(f.at(target)?),
+            Index::Dominators(d) => Index::Dominators(d.at(target)?),
             Index::Datalog(d) => Index::Datalog(d.at(target)?),
             Index::Standing(q) => Index::Standing(crate::standing::at(q, target)?),
             Index::StandingSparql(q) => {
@@ -58,6 +71,12 @@ impl Index {
             Index::Paths(p) => p.snapshot(),
             Index::Components(c) => c.snapshot(),
             Index::PageRank(p) => p.snapshot(),
+            Index::StrongComponents(c) => c.snapshot(),
+            Index::Triangles(t) => t.snapshot(),
+            Index::CoreNumbers(c) => c.snapshot(),
+            Index::MaxFlow(f) => f.snapshot(),
+            Index::SpanningForest(f) => f.snapshot(),
+            Index::Dominators(d) => d.snapshot(),
             Index::Datalog(d) => d.snapshot(),
             Index::Standing(q) => q.snapshot(),
             Index::StandingSparql(q) => q.snapshot(),
@@ -72,6 +91,12 @@ impl Index {
             Index::Paths(p) => p.mode(),
             Index::Components(c) => c.mode(),
             Index::PageRank(p) => p.mode(),
+            Index::StrongComponents(c) => c.mode(),
+            Index::Triangles(t) => t.mode(),
+            Index::CoreNumbers(c) => c.mode(),
+            Index::MaxFlow(f) => f.mode(),
+            Index::SpanningForest(f) => f.mode(),
+            Index::Dominators(d) => d.mode(),
             Index::Datalog(d) => d.mode(),
             Index::Standing(q) => q.mode(),
             Index::StandingSparql(q) => q.mode(),
@@ -570,6 +595,12 @@ fn index_summary(handle: u64, index: &Index) -> Json {
                 ),
             ])
         }
+        Index::StrongComponents(c) => analytics::strong_components_summary(handle, c),
+        Index::Triangles(t) => analytics::triangles_summary(handle, t),
+        Index::CoreNumbers(c) => analytics::core_numbers_summary(handle, c),
+        Index::MaxFlow(f) => analytics::max_flow_summary(handle, f),
+        Index::SpanningForest(f) => analytics::spanning_forest_summary(handle, f),
+        Index::Dominators(d) => analytics::dominators_summary(handle, d),
         Index::Datalog(d) => datalog::summary(handle, d),
         Index::Standing(q) => crate::standing::summary(handle, q),
         Index::StandingSparql(q) => crate::standing_sparql::summary(handle, q),
@@ -1177,11 +1208,14 @@ impl Session {
                         Index::StandingSparql(crate::standing_sparql::build(&s, a)?)
                     }
                     "reasoner" => Index::Reasoner(ontology::build(&s, a)?),
-                    other => {
-                        return Err(ApiError::request(format!(
-                            "request.kind must be \"shortest_paths\", \"components\", \"pagerank\", \"datalog\", \"standing_query\", \"standing_sparql\", \"shacl\" or \"reasoner\", not {other:?}"
-                        )));
-                    }
+                    other => match analytics::build(other, &s, a)? {
+                        Some(index) => index,
+                        None => {
+                            return Err(ApiError::request(format!(
+                                "request.kind must be \"shortest_paths\", \"components\", \"pagerank\", \"strong_components\", \"triangles\", \"core_numbers\", \"max_flow\", \"spanning_forest\", \"dominators\", \"datalog\", \"standing_query\", \"standing_sparql\", \"shacl\" or \"reasoner\", not {other:?}"
+                            )));
+                        }
+                    },
                 })
             }
             "index_at" => Out::Index(match self.index(a, "index")? {
@@ -1273,6 +1307,12 @@ impl Session {
                     ("scores", pairs(p.scores(), float)),
                     ("error_bound", float(p.error_bound())),
                 ]),
+                Index::StrongComponents(c) => analytics::read_strong_components(c, a)?,
+                Index::Triangles(t) => analytics::read_triangles(t, a)?,
+                Index::CoreNumbers(c) => analytics::read_core_numbers(c, a)?,
+                Index::MaxFlow(f) => analytics::read_max_flow(f, a)?,
+                Index::SpanningForest(f) => analytics::read_spanning_forest(f, a)?,
+                Index::Dominators(d) => analytics::read_dominators(d, a)?,
                 Index::Datalog(d) => datalog::read(d, a)?,
                 Index::Standing(q) => crate::standing::read(q),
                 Index::StandingSparql(q) => Json::Written(q.result().to_json()?),

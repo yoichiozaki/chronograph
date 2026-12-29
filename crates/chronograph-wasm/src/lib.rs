@@ -29,6 +29,7 @@
 )]
 #![warn(missing_docs)]
 
+mod analytics;
 mod api;
 mod args;
 mod convert;
