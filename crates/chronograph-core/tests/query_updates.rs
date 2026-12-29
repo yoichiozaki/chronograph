@@ -1820,6 +1820,17 @@ fn multigraph_set_checks_the_target_even_for_empty_maps() {
 }
 
 #[test]
+fn both_directions_in_a_statement_take_outgoing_first_and_loops_once() {
+    let mut g = Graph::directed();
+    let result = x(
+        &mut g,
+        "CREATE (a)-[:INCOMING]->(b), (b)-[:OUTGOING]->(a), (b)-[:LOOP]->(b) \
+         WITH b MATCH (b)-[r]-() RETURN type(r)",
+    );
+    assert_eq!(result.rows, [[s("OUTGOING")], [s("INCOMING")], [s("LOOP")]]);
+}
+
+#[test]
 fn undirected_graphs_and_multigraphs() {
     let mut g = Graph::undirected();
     x(&mut g, "CREATE (a {n: 1})-[:T]->(b {n: 2})");
