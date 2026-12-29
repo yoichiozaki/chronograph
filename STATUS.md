@@ -13,9 +13,9 @@ whole library", grouped by files, so that several people and cloud agents can co
 - Corrected first: wrong answers of SPARQL (#750), a publish that could replace a history (#758), names that a discarded
   edit leaves behind (#759), and statements that got lost in the new formats (#786). The harness for the W3C suites had
   skipped manifests without a name, and therefore all of SPARQL 1.0. Its 484 tests are vendored and pass now.
-- Corrected by cloud agents (Claude Opus 5.6 and gpt-6.3-astra), each in a pull request of its own: all others but #782, which
-  is on its way. Their changes have been read, some have been corrected, and they are merged into one branch, so that one run
-  of the CI sees all of them together. Pull requests into such a branch start no CI.
+- Corrected by cloud agents (Claude Opus 5.6 and gpt-6.3-astra), each in a pull request of its own: all others. Their changes
+  have been read, some have been corrected, and they are merged into one branch, so that one run of the CI sees all of them
+  together. Pull requests into such a branch start no CI.
 - What came out of reading them: a check of both operands of `AND` had broken the usual guard of a division (#787, decision
   126), and `from_edges` had refused the rows of a NumPy array (#757).
 - Two naive interpreters, for SPARQL and for Cypher, came out of the first round and are tests now (decision 127). Before

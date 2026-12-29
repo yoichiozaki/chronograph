@@ -1124,6 +1124,10 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Static algorithms take the time that their documentation says**: components, traversals, condensation, planarity, triadic
   census, link prediction, sweep cuts, tours and lowest common ancestors no longer sort or scan the graph once more for each
   part. `preferential_attachment` is right with degrees above 65,535 in WebAssembly, too (#783).
+- **Algorithms and their arguments**: products and line graphs raise `InvalidValueError` if the `separator` gives two nodes the
+  same ID. Unknown nodes in `relabel_nodes`, in the values of the assortativity coefficients and in the labels of the
+  Weisfeiler–Lehman hashes raise `NodeNotFoundError`. A call that has been cancelled asks an iterator for no further item, and
+  the hash of an empty graph takes no time, however many iterations it has (#782).
 - **Edge lists**: an item of `from_edges` that is a text, a `set` or a mapping is a `TypeError`; `"ab"` was the edge from `a`
   to `b`. The first wrong item is the one that the error is about. `default_weight` is checked also if no edge uses it, in
   `from_networkx` as well (#757).
