@@ -553,6 +553,10 @@ class Arguments(unittest.TestCase):
             for value, leaf in itertools.product((10**400, -(10**400), 10**5000), FLOATS):
                 for parameter, run in self.wrong(leaf, [value], call):
                     found.add((call.label, parameter.name))
+                    if call.label == "algorithms.numeric_assortativity_coefficient" and parameter.name == "values":
+                        # One plain integer is exact but leaves no edge with two measurements.
+                        self.assertTrue(math.isnan(cast(float, run())))
+                        run = self.arguments(call, parameter, {"a": value, "b": 0.0})
                     limit = self.assertRaisesRegex(cg.LimitExceededError, " must be in ")
                     with self.subTest(call.label, parameter=parameter.name, bits=value.bit_length()), limit:
                         run()
