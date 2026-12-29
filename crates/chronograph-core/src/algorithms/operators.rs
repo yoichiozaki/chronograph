@@ -22,7 +22,7 @@ use std::sync::Arc;
 use super::frozen::Frozen;
 use super::generators::{edges_fit, nodes, nodes_product, nodes_sum, room};
 use super::search::{INF, search};
-use super::{known, new_snapshot, require_directed, require_undirected};
+use super::{known, new_snapshot, require_directed, require_undirected, same_kind};
 use crate::attrs::Attrs;
 use crate::cancel::{self, Large, Ticker, poll};
 use crate::error::{Error, Result};
@@ -307,14 +307,6 @@ pub fn to_directed(snapshot: &Snapshot) -> Result<Snapshot> {
         }
     }
     attributed_snapshot(true, &nodes, &edges, "to directed")
-}
-
-fn same_kind(a: &Frozen, b: &Frozen) -> Result<()> {
-    if a.directed == b.directed {
-        Ok(())
-    } else {
-        Err(Error::DirectednessMismatch)
-    }
 }
 
 /// The weights of the edges by their ends.

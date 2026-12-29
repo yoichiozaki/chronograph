@@ -294,6 +294,14 @@ impl Ord for TotalF64 {
     }
 }
 
+pub(crate) fn same_kind(a: &Frozen, b: &Frozen) -> Result<()> {
+    if a.directed == b.directed {
+        Ok(())
+    } else {
+        Err(Error::DirectednessMismatch)
+    }
+}
+
 pub(crate) fn require_directed(g: &Frozen) -> Result<()> {
     if g.directed {
         Ok(())
