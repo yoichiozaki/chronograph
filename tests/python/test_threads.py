@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import chronograph as cg
 from _interpreter import others_run_during
+from chronograph import algorithms as alg
 
 FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 
@@ -115,6 +116,11 @@ class Threads(unittest.TestCase):
         if getattr(sys, "_is_gil_enabled", lambda: True)():
             # Control: Python code that keeps the GIL never lets the other thread in.
             self.assertFalse(others_run_during(lambda: sum(range(10_000)), within=0.2))
+
+    def test_a_star_with_a_heuristic_prepares_without_the_interpreter(self) -> None:
+        s = grid(60)
+        ends = ("000-000", "000-001")
+        self.assertTrue(others_run_during(lambda: alg.astar_path(s, *ends, lambda u, v: 0)))
 
     def test_parallel_branches_commit_and_merge_independently(self) -> None:
         base = grid(20)

@@ -324,6 +324,10 @@ fn astar(
         )));
     }
     let goal = PyString::new(py, &t);
+    // The search keeps the interpreter: to take it for every estimate can last a thousand times as
+    // long while other threads run. What comes before it, the adjacency of the snapshot, is made
+    // without it, here by the shortest of all searches.
+    py.compute(|| alg::has_path(&g, &s, &s))?.py()?;
     let failure: RefCell<Option<PyErr>> = RefCell::new(None);
     let mut estimate = |node: &str| -> core::Result<u128> {
         program(|_| heuristic_value(&h.call1((node, &goal))?)).map_err(|e| {

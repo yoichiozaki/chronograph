@@ -77,9 +77,12 @@ assert width >= alg.clique_number(club) - 1
   memory for it: the [spectral measures](#spectral-measures), communicability and what is made of it,
   resistances and Kemeny's constant, `floyd_warshall`, `simrank_similarity`, tours,
   `number_of_spanning_trees`, `minimum_cycle_basis`, `maximum_independent_set`, and the spring,
-  Kamada–Kawai and spectral layouts. So do `non_edges`, link prediction scores for all pairs, and
-  distances and paths between all pairs without a `cutoff`. Some systems promise more memory than they
-  have, by a page file that grows or as macOS does, so look at `n` yourself before you call them.
+  Kamada–Kawai and spectral layouts. So do `non_edges` and link prediction scores for all pairs.
+  How much the distances and paths between all pairs take is known only as they are found: these
+  functions raise the error before they start if the nodes that reach each other both ways are too
+  many already (without a `cutoff`), and otherwise before the first row, with all of its paths, that
+  there is no memory for. Some systems promise more memory than they have, by a page file that grows
+  or as macOS does, so look at `n` yourself before you call them.
 - **Versions.** Every function computes on one snapshot. To follow versions, use the incremental
   indexes: `sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
   `spanning_forest` (the forest of `minimum_spanning_forest`), `dominators` and, for any node-local
@@ -91,7 +94,8 @@ assert width >= alg.clique_number(club) - 1
 - **Cost.** The first call on a snapshot builds a compressed adjacency view in ID order
   (`O(n log n + m)` time, `O((n + m) log n)` on a version that uses few of its lineage's IDs;
   about `24(n + m)` bytes kept), cached in the snapshot and freed with it
-  ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL, and Ctrl+C
+  ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL, except for
+  a search that calls a Python [heuristic](#heuristic-estimates), and Ctrl+C
   or a [`cancellation`](python-api.md#stopping-long-calls) with a timeout stops it.
 - **Threads.** Closeness, harmonic and betweenness centralities (and the edge betweenness behind
   `girvan_newman`) split their sources into 16 fixed chunks that run on several threads for large
@@ -119,7 +123,7 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 | `single_source_shortest_path_length`, `single_target_shortest_path_length`, `multi_source_shortest_path_length` | One search, with `cutoff` | `O((n + m) log n)`; BFS `O(n + m)` |
 | `single_source_shortest_path` | One search, then every path built from the tree | the search + the total path length `L` (`Θ(n^2)` on a path graph) |
 | `bidirectional_dijkstra` | Bidirectional Dijkstra | `O((n + m) log n)` |
-| `astar_path`, `astar_path_length` | A* with a Python heuristic (called with the GIL, at most once per node) | `n` heuristic calls and, with a [consistent](#heuristic-estimates) estimate, `O((n + m) log n)`; exponential in the worst case with one that is only admissible |
+| `astar_path`, `astar_path_length` | A* with a Python heuristic (called at most once per node; the search keeps the GIL) | `n` heuristic calls and, with a [consistent](#heuristic-estimates) estimate, `O((n + m) log n)`; exponential in the worst case with one that is only admissible |
 | `all_pairs_shortest_path_length`, `all_pairs_shortest_path` | One search per source; the path form builds every path | `O(n (n + m) log n)`; paths add their total length (`Θ(n^3)` on a path graph) |
 | `floyd_warshall` | Floyd–Warshall | `O(n^3)` |
 | `all_shortest_paths` | All equal-cost simple paths, backwards through the tight predecessor arcs (zero-cost arcs can make them cyclic); a predecessor is taken only if the source stays reachable without revisiting the path, as a reachability search kept while it stays valid shows | one shortest-path search plus at most `O(n + m)` per node of each path |
@@ -162,17 +166,21 @@ sums would round the difference away (NetworkX's float comparisons miss such cyc
 does so, too, if the whole numbers along a path can add up to more than `2**53`, that is if the
 largest one times the number of nodes does; otherwise it compares float sums, which hold every
 sum of whole numbers. The spanning forests compare the costs of the edges exactly. A cost whose
-float sum leaves the `float` range raises `LimitExceededError` where it is reported; the path
-functions still return such a path.
+sum leaves the `float` range raises `LimitExceededError` where it is reported (a sum with a
+fraction also if only a part of it does); the path functions still return such a path.
+
+`cutoff` is the highest cost of a path, itself included. An `int` is compared as it is, not as the
+nearest float, and so is any object with `__index__`, such as NumPy's integers. As in NetworkX, the
+sources are in the result with cost 0 whatever the `cutoff`, also with a negative one.
 
 | Function | Method | Cost |
 |---|---|---|
-| `dijkstra_path`, `dijkstra_path_length`, `single_source_dijkstra`, `single_source_dijkstra_path_length`, `multi_source_dijkstra_path_length` | Dijkstra on nonnegative costs (a negative one raises `InvalidValueError`), with `cutoff` | `O((n + m) log n)` |
+| `dijkstra_path`, `dijkstra_path_length`, `single_source_dijkstra`, `single_source_dijkstra_path_length`, `multi_source_dijkstra_path_length` | Dijkstra on nonnegative costs (a negative one raises `InvalidValueError`), with `cutoff` | `O((n + m) log n)`; the paths of `single_source_dijkstra` add their total length (`Θ(n^2)` on a path graph) |
 | `all_pairs_dijkstra_path_length` | Dijkstra from every node | `O(n (n + m) log n)` |
-| `bellman_ford_path`, `bellman_ford_path_length`, `single_source_bellman_ford`, `single_source_bellman_ford_path_length` | Bellman–Ford in rounds over the improved nodes on exact costs; after round `n` the predecessor graph yields the negative cycle | `O(n m)` worst case |
+| `bellman_ford_path`, `bellman_ford_path_length`, `single_source_bellman_ford`, `single_source_bellman_ford_path_length` | Bellman–Ford in rounds over the improved nodes on exact costs; after round `n` the predecessor graph yields the negative cycle | `O(n m)` worst case; the paths of `single_source_bellman_ford` add their total length |
 | `all_pairs_bellman_ford_path_length` | Bellman–Ford from every node | `O(n² m)` worst case |
 | `negative_edge_cycle`, `find_negative_cycle` | Bellman–Ford from every node at once, or from `source`; the cycle starts at its smallest ID | `O(n m)` worst case |
-| `johnson` | Johnson: Bellman–Ford potentials, then Dijkstra on the reweighted costs, all in exact arithmetic | `O(n m + n (n + m) log n)` |
+| `johnson` | Johnson: Bellman–Ford potentials, then Dijkstra on the reweighted costs, all in exact arithmetic | `O(n m + n (n + m) log n)`; the paths add their total length (`Θ(n^3)` on a path graph) |
 | `minimum_spanning_edges`, `maximum_spanning_edges` | Kruskal on the costs, ties by `(u, v)` | `O(m log m)` |
 
 ```python
@@ -278,7 +286,7 @@ not undo a reachable pair. `effective_diameter` interpolates on that same sequen
 |---|---|---|
 | `degree_centrality`, `in_degree_centrality`, `out_degree_centrality` | Degree / `(n - 1)` | `O(n)` |
 | `closeness_centrality`, `harmonic_centrality` | Wasserman–Faust closeness (incoming distances, as NetworkX), harmonic sums | `O(n (n + m) log n)` |
-| `betweenness_centrality`, `edge_betweenness_centrality`, `betweenness_centrality_subset` | Brandes, sources in parallel; `k` + `seed` samples sources (Brandes–Pich) with NetworkX 3.5+ rescaling. Every equal-cost path counts, including those along zero-weight edges between equally distant nodes; only inside a cycle of such edges (every zero-weight undirected edge is one), where counting simple paths is #P-hard, an edge counts just from the endpoint the search settles first | `O(n (n + m) log n)`; unweighted `O(n (n + m))` |
+| `betweenness_centrality`, `edge_betweenness_centrality`, `betweenness_centrality_subset` | Brandes, sources in parallel; `k` + `seed` samples sources (Brandes–Pich) with NetworkX 3.5+ rescaling. Every equal-cost path counts, including those along zero-weight edges between equally distant nodes; only inside a cycle of such edges (every zero-weight undirected edge is one), where counting simple paths is #P-hard, an edge counts just from the endpoint the search settles first. No shortest path returns to its source, so edges into the source are left out before the cycles are looked for | `O(n (n + m) log n)`; unweighted `O(n (n + m))` |
 | `eigenvector_centrality`, `katz_centrality`, `hits` | Power iteration as NetworkX's pure-Python versions; `ConvergenceError` past `max_iter` | `O(iterations · m)` |
 | `pagerank` | LDBC Graphalytics PageRank (returns `PageRankResult`) | `O(iterations · m)` |
 | `personalized_pagerank` | `networkx.pagerank` (personalization, `nstart`, dangling vectors, weights), same iteration order | `O(iterations · m)` |
