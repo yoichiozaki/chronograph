@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use super::unicode::{BLOCKS, CATEGORY_RUNS};
+use crate::rdf::iri::{PN_CHARS_BASE, PN_CHARS_MORE};
 
 const MAX: u32 = 0x10FFFF;
 
@@ -294,14 +295,8 @@ pub(super) fn multi_char_escape(c: char) -> Option<CharSet> {
             'i' => name_start(),
             'c' => {
                 let mut r = name_start().ranges;
-                r.extend([
-                    (u32::from('-'), u32::from('-')),
-                    (u32::from('.'), u32::from('.')),
-                    (u32::from('0'), u32::from('9')),
-                    (0xB7, 0xB7),
-                    (0x300, 0x36F),
-                    (0x203F, 0x2040),
-                ]);
+                r.extend(PN_CHARS_MORE);
+                r.push((u32::from('.'), u32::from('.')));
                 CharSet::from_ranges(r)
             }
             'd' => categories(1 << ND),
@@ -317,24 +312,9 @@ pub(super) fn multi_char_escape(c: char) -> Option<CharSet> {
 
 /// `NameStartChar` of XML 1.0 (Fifth Edition), the set of `\i`.
 fn name_start() -> CharSet {
-    CharSet::from_ranges(vec![
-        (u32::from(':'), u32::from(':')),
-        (u32::from('A'), u32::from('Z')),
-        (u32::from('_'), u32::from('_')),
-        (u32::from('a'), u32::from('z')),
-        (0xC0, 0xD6),
-        (0xD8, 0xF6),
-        (0xF8, 0x2FF),
-        (0x370, 0x37D),
-        (0x37F, 0x1FFF),
-        (0x200C, 0x200D),
-        (0x2070, 0x218F),
-        (0x2C00, 0x2FEF),
-        (0x3001, 0xD7FF),
-        (0xF900, 0xFDCF),
-        (0xFDF0, 0xFFFD),
-        (0x10000, 0xEFFFF),
-    ])
+    let mut ranges = PN_CHARS_BASE.to_vec();
+    ranges.extend([':', '_'].map(|c| (u32::from(c), u32::from(c))));
+    CharSet::from_ranges(ranges)
 }
 
 /// The case variants of the `i` flag (XPath F&O 3.1, 5.6.1.1): `c2` is a case variant of `c1`
@@ -422,6 +402,36 @@ pub(super) fn variants(c: char) -> CharSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Against the productions `NameStartChar` and `NameChar` of XML 1.0 (Fifth Edition) and
+    /// `PN_CHARS_BASE` and `PN_CHARS` of Turtle, written out.
+    #[test]
+    fn names_have_the_characters_of_xml_and_turtle() {
+        use crate::rdf::iri::{is_pn_chars, is_pn_chars_base, is_pn_chars_u};
+        let base = |c: char| {
+            matches!(c, 'A'..='Z' | 'a'..='z' | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}'
+                | '\u{F8}'..='\u{2FF}' | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}'
+                | '\u{200C}'..='\u{200D}' | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}'
+                | '\u{3001}'..='\u{D7FF}' | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}'
+                | '\u{10000}'..='\u{EFFFF}')
+        };
+        let more = |c: char| {
+            matches!(c, '-' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}'
+                | '\u{203F}'..='\u{2040}')
+        };
+        let (start, name) = (
+            multi_char_escape('i').unwrap(),
+            multi_char_escape('c').unwrap(),
+        );
+        for c in '\0'..=char::MAX {
+            assert_eq!(is_pn_chars_base(c), base(c), "{c:?}");
+            assert_eq!(is_pn_chars_u(c), base(c) || c == '_', "{c:?}");
+            assert_eq!(is_pn_chars(c), base(c) || c == '_' || more(c), "{c:?}");
+            let begins = base(c) || matches!(c, ':' | '_');
+            assert_eq!(start.contains(c), begins, "{c:?}");
+            assert_eq!(name.contains(c), begins || more(c) || c == '.', "{c:?}");
+        }
+    }
 
     fn set(s: &str) -> CharSet {
         CharSet::from_ranges(s.chars().map(|c| (c as u32, c as u32)).collect())
