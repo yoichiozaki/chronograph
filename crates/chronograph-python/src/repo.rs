@@ -313,10 +313,22 @@ impl PyRepository {
 
     /// The commits of ``commit_id``'s history, oldest first: every commit once and after those it
     /// builds on. For a merge that is the history of its parent, then what the merge brought in,
-    /// then the merge.
-    fn log<'py>(&self, py: Python<'py>, commit_id: &str) -> PyResult<Bound<'py, PyList>> {
+    /// then the merge. With a nonnegative ``limit``, reads and checks only up to that many
+    /// commits, newest first: nearest by number of links, parent before the version merged.
+    #[pyo3(signature = (commit_id, *, limit = None))]
+    fn log<'py>(
+        &self,
+        py: Python<'py>,
+        commit_id: &str,
+        #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
+    ) -> PyResult<Bound<'py, PyList>> {
         let (repo, id) = (&self.inner, parse_id(commit_id)?);
-        let commits = py.compute(move || repo.log(id)).py()?;
+        let commits = py
+            .compute(move || match limit {
+                Some(n) => repo.log_limited(id, n),
+                None => repo.log(id),
+            })
+            .py()?;
         let info = |c: core::CommitInfo| PyCommitInfo {
             commit_id: c.id.to_string(),
             parent: c.parent.map(|p| p.to_string()),

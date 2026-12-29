@@ -8,9 +8,11 @@ import argparse
 import ipaddress
 import json
 import os
+import signal
 import socket
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import NoReturn
 
@@ -47,7 +49,8 @@ def _parser() -> argparse.ArgumentParser:
         "serve",
         help="serve a repository over HTTP",
         description=(
-            "Serve a repository to RemoteRepository clients until interrupted (Ctrl+C), then "
+            "Serve a repository to RemoteRepository clients until interrupted (Ctrl+C, SIGTERM, "
+            "or on Windows Ctrl+Break or console close), then "
             "complete the requests in progress (for at most 30 seconds) and exit. The first line "
             "of output is the URL. There is no TLS: across untrusted networks, keep the default "
             "host and reach the server through an SSH tunnel or a TLS-terminating reverse proxy."
@@ -308,6 +311,46 @@ def main(argv: Sequence[str] | None = None) -> int:
     return _gc(args) if args.command == "gc" else _serve(args)
 
 
+def _shutdown_handlers(stack: ExitStack) -> Callable[[], bool]:
+    # A second signal must not interrupt drain, nor the first one interrupt startup.
+    stopping = False
+
+    def stop(signum: int, frame: object) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if sys.platform == "win32":
+        import ctypes
+        import threading
+        from ctypes import wintypes
+
+        signals.append(signal.SIGBREAK)
+        drained = threading.Event()
+
+        def on_console_event(event: int) -> bool:
+            nonlocal stopping
+            if event != 2:  # CTRL_CLOSE_EVENT
+                return False
+            # Windows ends the process when this callback returns or its own deadline expires.
+            stopping = True
+            drained.wait(DRAIN_SECONDS)
+            return True
+
+        handler = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(on_console_event)
+        register = ctypes.WinDLL("kernel32", use_last_error=True).SetConsoleCtrlHandler
+        if register(handler, True):
+            stack.callback(register, handler, False)
+            stack.callback(drained.set)
+        elif ctypes.get_last_error() != 6:  # ERROR_INVALID_HANDLE: no console
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    for sig in signals:
+        previous = signal.signal(sig, stop)
+        stack.callback(signal.signal, sig, signal.SIG_DFL if previous is None else previous)
+    return lambda: stopping
+
+
 def _serve(args: argparse.Namespace) -> int:
     if not 0 <= args.port <= 65535:
         print(f"error: --port must be between 0 and 65535, not {args.port}", file=sys.stderr)
@@ -317,28 +360,30 @@ def _serve(args: argparse.Namespace) -> int:
     except _Refused as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    try:
-        repo = cg.Repository.init(args.path) if args.init else cg.Repository(args.path)
-        server = repo.serve(args.host, args.port, token=token, read_token=read_token)
-    except cg.ChronographError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    print(server.url, flush=True)
     if token is None and read_token is None:
         note = f"no token (set {TOKEN_VARIABLE} to require one)"
     else:
         note = "a token is required"
         if read_token is not None:
             note += ", and nobody can write" if token is None else "; another one allows reading only"
-    print(f"serving {repo.path} ({note}); press Ctrl+C to stop", file=sys.stderr, flush=True)
-    try:
-        server.wait()
-    except KeyboardInterrupt:
-        print("stopping: completing the requests in progress", file=sys.stderr, flush=True)
-    finally:
-        # Stop accepting, then let the requests being executed finish their ref updates (and
-        # release their lock files) before the process exits.
-        drained = server.drain(DRAIN_SECONDS)
+    with ExitStack() as stack:
+        try:
+            repo = cg.Repository.init(args.path) if args.init else cg.Repository(args.path)
+            stopping = _shutdown_handlers(stack)
+            server = repo.serve(args.host, args.port, token=token, read_token=read_token)
+        except (cg.ChronographError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        try:
+            print(server.url, flush=True)
+            print(f"serving {repo.path} ({note}); press Ctrl+C to stop", file=sys.stderr, flush=True)
+            while not stopping():
+                if server.wait(timeout=0.05):
+                    break
+            else:
+                print("stopping: completing the requests in progress", file=sys.stderr, flush=True)
+        finally:
+            drained = server.drain(DRAIN_SECONDS)
     if not drained:
         print(
             f"error: requests still in progress after {DRAIN_SECONDS:g} seconds were abandoned",

@@ -1162,7 +1162,12 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   one handle is no read-back check; load through a fresh handle (or after `forget()`) to check what
   is on disk. `log(commit_id)` reads and checks every object of a history and lists each commit
   once, oldest first: for a merge the history of its parent, then what the merge brought in, then
-  the merge, whose `CommitInfo.merged` names the version merged. `is_ancestor(a, b)` tells whether
+  the merge, whose `CommitInfo.merged` names the version merged.
+  `log(commit_id, limit=n)` (Rust: `log_limited`) reads and checks at most `n` commits, newest
+  first: start at `commit_id` and follow links breadth first, parent before the version merged,
+  listing each commit once. This is the order of a history page, not timestamp order or, for
+  merges, necessarily the reverse of the full log. Zero reads nothing; `None` means no limit.
+  `is_ancestor(a, b)` tells whether
   the history of `b` holds `a`, by reading only the headers of the objects in between, without
   checking their hashes; headers that lead round in circles, which only corruption can make them do,
   raise `SnapshotFormatError` here, in replication and from a server. Objects are never modified,
@@ -1362,9 +1367,10 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   refuses the requests not executing yet (clients retry them), closes idle connections, and waits
   up to `timeout` seconds for the requests being executed, ref updates and lock files included,
   returning whether they all completed. From a shell,
-  `python -m chronograph serve PATH [--host H] [--port P] [--init]` serves until interrupted, then
-  drains for at most 30 seconds before it exits (exit status 1 if requests had to be abandoned); it
-  prints the URL as its first line, and takes the token from the environment variable
+  `python -m chronograph serve PATH [--host H] [--port P] [--init]` drains on Ctrl+C, SIGTERM
+  or, on Windows, Ctrl+Break or console close. It waits at most 30 seconds before it exits
+  (exit status 1 if requests had to be abandoned; Windows may end the process earlier on
+  console close). It prints the URL as its first line, and takes the token from the environment variable
   `CHRONOGRAPH_TOKEN` (`--token-env` names another, `--read-token-env` that of the read token), so
   none appears in process listings. A token that is missing never turns the protection off: a
   variable named with `--token-env` or `--read-token-env` that is not set, or any of them when it
@@ -1378,7 +1384,10 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   of a `Repository`. `refs()` and `get_ref(name)` read the remote refs. Network failures, a wrong
   token and unexpected replies raise `RepositoryError`; errors the server reports
   (`NotFastForwardError`, `CommitNotFoundError`, `RefNotFoundError`, `RepositoryLockedError`, ...)
-  arrive as themselves. `timeout` is how long a request waits for the server: to connect, and then
+  arrive as themselves. A push checks that the ID acknowledged is the one sent. If the
+  connection broke and a retry reports `NotFastForward`, the push still succeeds if the
+  reported tip's history includes the commit pushed. `timeout` is how long a request waits
+  for the server: to connect, and then
   for all pauses together. Every KiB moved earns one second of it back, so a large transfer may
   take longer than the timeout, but a server that sends a byte (or an interim response) now and
   then cannot hold a client. Answers may be chunked, as proxies do; contradictory lengths,
