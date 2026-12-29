@@ -155,7 +155,7 @@ class SiteBuild(unittest.TestCase):
         for ref in local:
             self.assertTrue((studio / ref).resolve().is_file(), ref)
         # The modules' imports and the URLs they fetch (the engine and the data files).
-        for module in ("app.js", "studio.js"):
+        for module in ("app.js", "studio.js", "worker.js"):
             text = (studio / module).read_text(encoding="utf-8")
             targets = re.findall(r'from "(\.[^"]+)"', text) + re.findall(r'new URL\("(\.[^"$]+)"', text)
             self.assertTrue(targets, module)

@@ -25,8 +25,8 @@ engine when you open it.
 | Repair | the correspondences to remove so that no class is unsatisfiable, with what their annotations say, the conflicts and their derivations; applying it is a commit | `ontology_repair`, `commit`, `sparql_query`, `sparql_update` |
 | Validation | the SHACL report of the viewed version, kept current by `index_at`, with the update's counters; the report graph as Turtle | `index` (`shacl`), `index_at`, `index_read`, `shacl_report`, `rdf_serialize` |
 | Curators | Alice's and Bob's branches with their scenario, a three-way merge and its conflict view, the semantic conflict the reasoner finds after the merge, and undo | `sparql_update`, `merge`, `merge_bases`, `sparql_query`, `diff`, `apply_diff`, `revert` |
-| Query | SPARQL queries and updates, Cypher (and a watched Cypher query that follows the branch as a standing query), Datalog with explanations | `sparql_query`, `sparql_update`, `query`, `index` (`standing_query`, `datalog`), `standing_changes`, `explain` |
-| Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred`; how many triples the text has and how many the version keeps, how many annotations tell a provenance and how many triples are marked, the same for every format | `rdf_serialize`, `ontology_materialize`, `query`, `sparql_query` |
+| Query | SPARQL queries and updates, Cypher, a watch on a branch or answers over time for either language, Datalog with explanations | `sparql_query`, `sparql_update`, `query`, `index` (`standing_query`, `standing_sparql`, `datalog`), `standing_changes`, `query_history`, `sparql_query_history`, `explain` |
+| Export | write the viewed version or add a document to a branch: Turtle, TriG, N-Triples, N-Quads, RDF/XML or JSON-LD. An export includes the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred` | `rdf_append`, `rdf_serialize`, `ontology_materialize`, `query`, `sparql_query` |
 | History | every commit of every branch with its figures (a triple and the annotation that is kept with it count as one) and how each index reached it, a chart, and the triple-level difference between two versions, its first 1,000 changes until somebody asks for all | `diff` and the indexes above |
 
 The views read the version chosen in the bar at the top; actions commit on the head of the
@@ -137,6 +137,8 @@ The application is a few files next to its data:
   engine through the Playground's wrapper ([`chronograph.js`](wasm.md#building-and-loading)) and
   loads the same `chronograph.wasm`; every number it returns comes from an engine response or
   from timing an engine call.
+- [`worker.js`](../site/demo/ontology/worker.js) runs that logic in a module worker. It sends the
+  page the figures of each new version so that looking up a name or filtering a table needs no engine.
 - [`app.js`](../site/demo/ontology/app.js) renders the views and wires the controls;
   [`index.html`](../site/demo/ontology/index.html) and `app.css` give the page its structure and
   the site's look. The frames of wide tables come from [`frames.js`](../site/demo/frames.js), which
@@ -152,7 +154,7 @@ the parent: an incremental update, or a rebuild whose reason is recorded when th
 take longer than a new index. In the bundled scenario that happens once: the integration of the
 whole registry reaches so much of the data that the searches of the validator and of the alignment's
 query exceed their work budgets. The reasoner follows it, and all three follow the case reports and
-every later commit: the repair, curation, merges, resolutions, undo and SPARQL updates. The standing
+every later commit: the repair, curation, merges, resolutions, undo, RDF imports and SPARQL updates. The standing
 query's change feed (`standing_changes`) gives each commit's added and removed correspondences. It compares
 rows, so a correspondence whose edge has another confidence, matcher, provenance or number of statements
 than before is among both.
@@ -273,10 +275,28 @@ of the new one for the rest; only the class trees of the *Sources* view stay wit
 commits touch a name. A version takes the map of the last version before it that has one, therefore, and
 reads again only the resources whose labels differ between the two.
 
-A watched Cypher query is one more standing query, which every later commit on the branch moves. It
+**Watch on a branch** starts one more standing query at its head, in [Cypher](standing-queries.md)
+or [SPARQL](sparql.md#standing-queries) (`SELECT` or `ASK`). Each later commit there moves the
+index with the dynamic policy. The feed shows the rows added and removed, the mode and the
+engine's reason for a rebuild. `ASK` gains the row `true` when it becomes true and loses it
+when it becomes false. Changing the editor does not change the watch. It
 can fail on new data, for example by a division by zero. A reader does not hold up the writers:
 the commit stands and is shown, the watch ends at the last version it could follow, and the page
 says where and why. Nothing else ends it: how its rows are shown is not a matter of the watch.
+
+**Over time** asks the same kinds of queries with the text and parameters in the editor, along
+the line of parents up to the viewed version. A merge brings in rows at the merge itself.
+Each occurrence has [its own span](standing-queries.md#what-a-query-has-returned-query_history).
+The first button opens the first version with it, the second the first version without it.
+If it is still present the table says so. Run the query there to compare. The table shows exact
+values, up to 500 spans per page.
+
+**Import RDF** in *Export* adds the pasted document to the head of the selected branch in one
+commit, not to an older version on display. It keeps the existing triples and gives the document
+fresh blank nodes. The [engine's format limits](rdf.md) apply: for example RDF/XML does not
+write named graphs, and the browser does not fetch remote JSON-LD contexts. JSON-LD 1.1 cannot
+write RDF 1.2 triple terms (including the alignment's annotations) or directional language tags.
+Try exporting the original clinic version without entailments as JSON-LD. Use TriG for annotations.
 
 **The figures of an export.** An annotation is a statement about a triple: RDF 1.2 makes it through a
 reifier, a resource that `rdf:reifies` the triple in the same graph. A version keeps most annotations as
@@ -289,8 +309,8 @@ SPARQL sees all annotations as reifiers. The other figures are counted with SPAR
 statements with `attr:provenance`, and the triples that `attr:inferred true` is said of, each once. Both
 need a reifier of a triple. `rdf:reifies` can lead to an IRI or a literal, and any resource can have the
 two properties; those are ordinary triples and change neither figure. The file that *Download* saves has
-the media type of its format, `text/turtle`, `application/trig`, `application/n-triples` or
-`application/n-quads`.
+the media type of its format, `text/turtle`, `application/trig`, `application/n-triples`,
+`application/n-quads`, `application/rdf+xml` or `application/ld+json`.
 
 **Reading an export back** gives the same triples and annotations in every format. A content digest also tells
 where a version keeps them, in edges or in triples and under which labels, as [the mapping](rdf.md#the-mapping)
@@ -305,8 +325,12 @@ live as long as the page. Everything else is released when it is done with, afte
 index of a Datalog answer that makes way for another one, a watched query, the scratch version of a
 repair, the closure that an export writes.
 
-The pipeline that runs when the page opens (load, align, integrate) runs on the page's thread in
-three steps, with the page updated between them, and takes about a second.
+**Stop computation** ends the worker. The page ignores any late reply and gives a fresh worker
+the original sources and the actions it has confirmed, including imports and watches. It runs
+the pipeline (load, align, integrate) and replays those actions in order. Earlier commits in a
+sequence of curator steps stand. A query answer on display is cleared. Restoring a long history
+can take time. If the worker fails to start, use *Retry restoring history* without reloading:
+nothing is sent to a server or saved across a reload.
 
 ## Measurements
 
@@ -492,9 +516,6 @@ assert rdf.parse(exported, "turtle").content_digest() == curated.content_digest(
   [ontology measurements](performance.md#ontology-reasoning-alignment-and-repair-05) cover larger
   inputs. The generator's inventory is fixed: seeds vary labels, structure, codes and cases, not
   the concepts or the errors.
-- **One thread.** The engine runs on the page's thread (WebAssembly without shared memory has no
-  threads); the slowest interactive steps, a repair and an export with entailments, block the
-  page for about a fifth of a second.
 - **The repair reads correspondences as equivalences** from a clinic entity to a registry entity,
   as the aligner writes them; a correspondence written the other way round, or as a subsumption,
   is an ordinary axiom to it.
