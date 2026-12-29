@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use chronograph_core::{
     DeltaPath, Error, Graph, IncrementalAlgorithm, Index, Result, Snapshot, UpdateMode, Updated,
 };
-use chronograph_ext_example::{OutDegreeHistogram, SelfLoopCount};
+use chronograph_ext_example::{LongestPause, OutDegreeHistogram, SelfLoopCount};
 
 fn base(directed: bool) -> Snapshot {
     let mut g = Graph::new(directed);
@@ -133,6 +133,79 @@ fn degree_siblings_share_their_untouched_state() {
         // The parent is unchanged by its children.
         assert_eq!(*index.state().histogram(), reference_histogram(&base));
     }
+}
+
+/// The longest pause at every version of a tree of commits, some without a timestamp, against a new
+/// index and against all pairs of the timestamps that the history reports.
+#[test]
+fn the_longest_pause_reads_the_timestamps_of_the_steps() {
+    let mut random = 7u64;
+    let mut below = |n: u64| {
+        random = random
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (random >> 33) % n
+    };
+    let root = base(true);
+    let mut line = vec![(
+        root.clone(),
+        Index::build(LongestPause, &root).unwrap(),
+        0i64,
+    )];
+    let mut longest = 0;
+    for step in 0..200 {
+        let (parent, _, time) = line[below(line.len() as u64) as usize].clone();
+        let w = &mut parent.branch();
+        let (version, time) = match below(3) {
+            0 => (w.commit("no timestamp"), time),
+            _ => {
+                let t = time + below(50) as i64;
+                (w.commit_at("timestamp", t).unwrap(), t)
+            }
+        };
+        let expected = reference_pause(&version);
+        assert_eq!(
+            Index::build(LongestPause, &version)
+                .unwrap()
+                .state()
+                .longest(),
+            expected
+        );
+        // From every ancestor, so over one step and over many.
+        for (old, index, _) in &line {
+            if let Ok(next) = index.at(&version) {
+                assert_eq!(
+                    next.state().longest(),
+                    expected,
+                    "step {step} from {}",
+                    old.version_id()
+                );
+                assert_eq!(next.mode(), UpdateMode::Incremental);
+            }
+        }
+        longest = longest.max(expected.unwrap_or(0));
+        let index = Index::build(LongestPause, &version).unwrap();
+        line.push((version, index, time));
+    }
+    assert!(longest > 40);
+    // The whole range of the timestamps.
+    let mut g = Graph::directed();
+    let first = g.commit_at("first", i64::MIN).unwrap();
+    let last = g.commit_at("last", i64::MAX).unwrap();
+    let index = Index::build(LongestPause, &first).unwrap();
+    assert_eq!(index.state().longest(), None);
+    assert_eq!(index.at(&last).unwrap().state().longest(), Some(u64::MAX));
+}
+
+/// The longest pause computed from the parents, one version at a time.
+fn reference_pause(version: &Snapshot) -> Option<u64> {
+    let mut times = Vec::new();
+    let mut next = Some(version.clone());
+    while let Some(v) = next {
+        times.extend(v.timestamp());
+        next = v.parent();
+    }
+    times.windows(2).map(|w| w[0].abs_diff(w[1])).max()
 }
 
 /// The example of docs/extension.md: every node has another degree, so the histogram is as large as

@@ -123,6 +123,20 @@ impl<'a> CommitChanges<'a> {
         &self.meta.message
     }
 
+    /// The timestamp that was given for this commit (as [`Snapshot::timestamp`]), `None` without
+    /// one.
+    pub fn timestamp(&self) -> Option<i64> {
+        self.meta.timestamp()
+    }
+
+    /// The time of this commit, by which [`Snapshot::as_of`] finds it: its timestamp or, without
+    /// one, that of its nearest ancestor with a timestamp, which may lie before the version of the
+    /// index. `None` if there is no such ancestor. The time is inherited if this is `Some` while
+    /// [`CommitChanges::timestamp`] is `None`. It never decreases from one step to the next.
+    pub fn time(&self) -> Option<i64> {
+        self.meta.time()
+    }
+
     /// Node membership changes (net effect of the commit), in unspecified order.
     pub fn nodes(&self) -> impl Iterator<Item = NodeChange<'a>> + 'a {
         let names = self.names;

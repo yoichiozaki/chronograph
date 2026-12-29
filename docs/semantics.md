@@ -36,6 +36,8 @@ Rust equivalents. The error table at the end maps every core error to its Python
   `add_edge(u, v, weight=1)`, `remove_edge`, `set_weight`. Atomic batches: `add_nodes(ids)`,
   `add_edges(triples)`, `remove_nodes(ids)`, `remove_edges(pairs)`, `set_weights(triples)` and
   `apply_diff(diff)` (see [changes and merges](#changes-and-merges)). All return `None`.
+  Setting a weight that the edge has already is an edit without an effect: the next version shares
+  the storage of the edge with its parent, and their diff does not have it.
 - Statements: `execute(graph, text, params)` applies a statement of the
   [query language](query.md#changing-a-workspace) (`CREATE`, `MERGE`, `SET`, `REMOVE`,
   `DELETE`) as one atomic, deterministic edit and returns its rows and counters.
@@ -789,8 +791,8 @@ return immutable indexes with the same members and `at(target)` rules as `Compon
 `policy`, `stats`, `version_id`, `snapshot`, `with_policy`, `diff`). Every answer they give is unique (a
 partition, counts, core numbers, a flow value and the minimal minimum cut, a dominator tree), so an
 incremental result always equals a fresh build on the target.
-Their internal certificates (topological labels, the k-order, the flow itself) may differ from a
-fresh build's and are not exposed.
+Their internal certificates (topological labels, the k-order) may differ from a fresh build's and
+are not exposed. The flow itself may differ, too, and only `MaxFlow.flow()` shows it.
 
 - **`StrongComponents`** (directed graphs; `GraphKindError` otherwise): `strongly_connected(u, v)`
   (every node is strongly connected to itself), `component_size(u)`, `representative(u)` (the
@@ -839,6 +841,15 @@ fresh build's and are not exposed.
   endpoint, sink-side endpoint, capacity)` for the edges leaving the source side; the capacities
   add up to `value`), `source`, `sink`. `source == sink` raises `InvalidValueError`; `at` to a
   version without the source or the sink raises `SourceMissingError` / `SinkMissingError`.
+  `flow()` lists the maximum flow that the index holds: `(tail, head, amount)` for every edge with
+  a net flow, sorted by ID, with exact amounts. An undirected edge appears in the direction in which
+  it is used, and of two opposite arcs at most one appears. The amounts keep the capacities, as
+  much arrives as leaves at every node but the source and the sink, and `value` is what leaves the
+  source less what arrives there. **A graph can have several maximum flows, and which one an index
+  holds depends on its history**: after `at`, `flow()` may differ from that of a new index for the
+  same version, and flow may go round in a circle. The value and the cut are always the same, and
+  `diff` compares only the sides of the cut. The list is computed on every call, by reading the
+  whole flow.
   Insertions and capacity increases are incremental under both policies (`stats["reused_cut"]` is
   `True` when a local search proved that the previous flow is still maximum). Conservative
   rebuilds on any removal or capacity decrease. Dynamic keeps the flow and the cut if these neither
@@ -1164,7 +1175,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   below): a version stored or loaded through the handle is returned from memory, and a history is
   read back only to the newest remembered version, so `store(s)` followed by `load(s.commit_id)` on
   one handle is no read-back check; load through a fresh handle (or after `forget()`) to check what
-  is on disk. `log(commit_id)` reads and checks every object of a history and lists each commit
+  is on disk. `commit_id in repo` (Rust: `contains`) always looks at the disk, never at what the
+  handle remembers, and forgets nothing; [below](#garbage-collection) is how long its answer holds.
+  It looks for the object without reading it. `log(commit_id)` reads and checks every object of a history and lists each commit
   once, oldest first: for a merge the history of its parent, then what the merge brought in, then
   the merge, whose `CommitInfo.merged` names the version merged.
   `log(commit_id, limit=n)` (Rust: `log_limited`) reads and checks at most `n` commits, newest
@@ -1320,6 +1333,14 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   the merge of what it brought, during an upload, or while somebody reads on in the history of a ref
   that has moved. Choose a minimum age longer than such pauses. With `0`, a commit that no ref
   reaches can be gone at any moment; it can be stored again and has the same ID.
+- **Is a commit still there?** `commit_id in repo` tells whether a collection in any process has
+  deleted the commit, and `commit_id in remote` asks the server, which looks at its disk. A reader
+  that runs for long can ask this without losing anything: `load` goes on returning from memory
+  what the handle remembers, whether it is on disk or not. The answer describes the moment of the
+  look. `True` can be outdated at once, when another process deletes the commit right after it:
+  only a ref that reaches the commit, or an age below the minimum age of every collection, keeps
+  it. `False` can be outdated at once too, when another process stores the commit. So to build on a
+  commit, do not ask first: `publish` stores again what is missing.
 - **Others can read and write during a collection**, in all threads and processes and with any
   minimum age. A commit that a ref reaches is never missing, and `publish`, `update`, transactions,
   `push`, `pull` and clones store again what is deleted before their ref points at it (a hundred
@@ -1386,7 +1407,8 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   (`http://host[:port][/prefix]`; the host is a name or IPv4 address of ASCII letters, digits, `.`,
   `-` and `_`, or an IPv6 address in brackets, and anything else raises `InvalidValueError`); it
   connects only when used, and every `push`, `fetch`, `pull` and `clone_from` accepts it in place
-  of a `Repository`. `refs()` and `get_ref(name)` read the remote refs. Network failures, a wrong
+  of a `Repository`. `refs()` and `get_ref(name)` read the remote refs, and `commit_id in remote`
+  (Rust: `remote_has`) asks whether a commit is [still there](#garbage-collection). Network failures, a wrong
   token and unexpected replies raise `RepositoryError`; errors the server reports
   (`NotFastForwardError`, `CommitNotFoundError`, `RefNotFoundError`, `RepositoryLockedError`, ...)
   arrive as themselves. A push checks that the ID acknowledged is the one sent. If the

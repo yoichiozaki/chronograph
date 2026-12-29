@@ -512,6 +512,7 @@ assert (tri.at(k4).triangle_count, cores.at(k4).degeneracy, cores.at(k4).mode) =
 net = cg.from_edges([("s", "a", 3), ("s", "b", 2), ("a", "t", 2), ("b", "t", 3), ("a", "b", 1)])
 flow = cg.max_flow(net, "s", "t")
 assert (flow.value, flow.source_side(), flow.cut_edges()) == (5, ["s"], [("s", "a", 3), ("s", "b", 2)])
+assert flow.flow() == [("a", "b", 1), ("a", "t", 2), ("b", "t", 3), ("s", "a", 3), ("s", "b", 2)]
 spur = net.branch()
 spur.add_node("c")
 spur.add_edge("b", "c", 4)                      # away from the cut: proved locally
@@ -524,7 +525,7 @@ assert (wider.mode, wider.value, wider.stats["reused_cut"]) == ("incremental", 5
 | `strong_components(snapshot, *, policy="conservative")` → `StrongComponents` | directed | `strongly_connected(u, v)`, `component_size(u)`, `representative(u)`, `reaches(u, v)`, `is_acyclic()`, `components()`, `component_count` |
 | `triangles(snapshot, *, policy="conservative")` → `Triangles` | undirected | `triangle_count`, `triangles(node)`, `clustering(node)`, `average_clustering()`, `transitivity()`, `node_triangles()` |
 | `core_numbers(snapshot, *, policy="conservative")` → `CoreNumbers` | undirected | `core_number(node)`, `degeneracy`, `k_core(k)`, `k_core_size(k)`, `core_numbers()` |
-| `max_flow(snapshot, source, sink, *, policy="conservative")` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `source`, `sink` |
+| `max_flow(snapshot, source, sink, *, policy="conservative")` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `flow()` (one maximum flow, [not always that of a new index](semantics.md#analytics-indexes)), `source`, `sink` |
 
 Insertions are incremental under both policies; with `policy="dynamic"` removals (and, for flows,
 capacity decreases) are repaired too. Weights are ignored except by `max_flow`, where they are
@@ -1134,6 +1135,7 @@ with tempfile.TemporaryDirectory() as tmp:
             work.add_node("Nara")
         laptop.push(remote, "main")
         assert repo.checkout("main").has_node("Nara")
+        assert repo.get_ref("main") in remote                  # the server looks at its disk
 
     repo.publish("trial", tip.branch().commit("trial"), base=None)
     repo.update_ref("trial", None, expected=repo.get_ref("trial"))
@@ -1158,7 +1160,7 @@ with tempfile.TemporaryDirectory() as tmp:
 | Member | Description |
 |---|---|
 | `Repository(path, *, lock_timeout=10.0)`, `Repository.init(path, *, lock_timeout=10.0)` | Open an existing repository; create one (or open the one there). `path`, `lock_timeout` are properties. The timeout in seconds must satisfy `0 <= lock_timeout < 2**64`. |
-| `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history, with those of merged versions (returns the commit ID); load a version, verifying every object that is read (what the handle remembers comes from memory). |
+| `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history, with those of merged versions (returns the commit ID); load a version, verifying every object that is read (what the handle remembers comes from memory); whether a commit is on disk now, whatever the handle remembers ([how long the answer holds](semantics.md#garbage-collection)). |
 | `log(commit_id, *, limit=None)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) including merged commits. Without a limit, the whole history, oldest first. With a nonnegative limit, read and check only up to that many commits, newest first (nearest by number of links, parent before the version merged). |
 | `is_ancestor(ancestor, descendant)` | Whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
 | `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
@@ -1176,7 +1178,7 @@ Repositories pickle by path. Use `publish` (or `transaction`) when concurrent ch
 combine and `update` when a change depends on everything before it.
 
 `RemoteRepository(url, *, token=None, timeout=30.0)` is a repository served by `serve`
-(`http://host[:port][/prefix]`; `url`, `timeout` properties; `refs()`, `get_ref(name)`); it pickles
+(`http://host[:port][/prefix]`; `url`, `timeout` properties; `refs()`, `get_ref(name)`, `commit_id in remote`); it pickles
 with its URL, token (in plain text: treat the pickle like the token) and timeout.
 `RepositoryServer` has `url`, `address` (`(host, port)`), `running`, `stop()` (stops accepting
 connections), `drain(timeout=30.0)` (stops, then waits for the requests being executed; returns

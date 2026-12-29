@@ -1264,7 +1264,9 @@ impl Repository {
         self.object_path(id).with_extension("trash")
     }
 
-    /// Whether the commit (and therefore its whole history) is stored.
+    /// Whether the commit (and therefore its whole history) is stored. This looks at the disk, not
+    /// at what the handle remembers, so it is `false` once a collection has deleted the commit,
+    /// also when [`Repository::load`] still returns it from memory. It forgets nothing.
     pub fn contains(&self, id: CommitId) -> bool {
         self.trashed(id).is_some()
     }

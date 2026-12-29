@@ -56,7 +56,8 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 - **Batch removals and reweights** (`remove_nodes`, `remove_edges`, `set_weights`) validate the
   whole batch first (lookups, existence, duplicates by radix sort, first error in input order),
   then collect the changes of every bucket, each edge once also when both its ends are removed, and
-  rewrite each touched adjacency and attribute bucket once. Neighbors are put in order only where
+  rewrite each touched adjacency and attribute bucket once. A weight that an edge has already
+  touches no bucket. Neighbors are put in order only where
   a bucket has several changes. Undoing a commit, for time travel, takes the same path.
 - **Batches of parallel edges** (`add_parallel_edges`) validate the edges in input order against a
   plan per connected pair: the records the pair has, those added so far, their smallest weight

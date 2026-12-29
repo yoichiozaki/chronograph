@@ -1394,10 +1394,14 @@ impl Graph {
             .collect();
         let mut changes = self.resolve_existing_edges(&edges)?;
         self.edit(|g| {
-            for (change, (_, _, weight)) in changes.iter_mut().zip(&owned) {
-                let old = std::mem::replace(&mut change.2, *weight);
-                g.note_edge(g.key(change.0, change.1), Some(old), Some(*weight));
-            }
+            let mut weights = owned.iter().map(|&(_, _, weight)| weight);
+            // The same weight is a net-zero edit that keeps the stored blocks shared.
+            changes.retain_mut(|change| {
+                let weight = weights.next().expect("one weight for each edge");
+                let old = std::mem::replace(&mut change.2, weight);
+                g.note_edge(g.key(change.0, change.1), Some(old), Some(weight));
+                old != weight
+            });
             g.reweigh_all(&changes);
         });
         Ok(())
@@ -1711,7 +1715,9 @@ impl Graph {
             .state
             .edge_weight(hu, hv, &names)
             .ok_or_else(|| Error::EdgeNotFound(u.into(), v.into()))?;
-        self.reweigh(hu, hv, weight, &names);
+        if weight != old {
+            self.reweigh(hu, hv, weight, &names);
+        }
         let key = self.key(hu, hv);
         self.note_edge(key, Some(old), Some(weight));
         Ok(())
