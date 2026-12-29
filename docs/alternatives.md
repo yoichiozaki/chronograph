@@ -262,6 +262,10 @@ sides mean, *reported* a conflict that is one, *refused* a conflict that is none
   such versions, and with either of them a change that was taken back returns.
 - DoltLite, with a foreign key for each end of an edge, gets all six right. It is a database: whatever computes on the
   graph is elsewhere, and starts again with the merged tables.
+- A decision should last. When a branch moves to a newer base, Git drops its merges, or makes them again, and then
+  [its manual](https://git-scm.com/docs/git-rebase#Documentation/git-rebase.txt---rebase-mergesrebase-cousinsno-rebase-cousins)
+  says: "Any resolved merge conflicts or manual amendments in these merge commits will have to be resolved/re-applied
+  manually."
 
 **Here.** Nodes, edges and each attribute are merged by themselves, from what both sides have in common, however often
 they were merged before. Conflicts come as a list, with the values of both sides, and nothing has changed then:
@@ -283,6 +287,16 @@ except cg.MergeConflictError as error:
 
 merged = cg.merge(ours, theirs, resolve=lambda conflict: conflict.settle(max(conflict.ours, conflict.theirs)))
 assert merged.weight("a", "b") == 9 and merged.node_attrs("c") == {"size": 4, "rank": 8}
+```
+
+What a merge has decided [stays decided](semantics.md#settling-conflicts), also when `rebase` or `publish` makes it
+again on what others have done in the meantime:
+
+```python
+later = theirs.branch()
+later.add_edge("c", "a", 1)
+moved = cg.rebase(merged, later.commit("somebody goes on"))    # asks nothing
+assert moved.weight("a", "b") == 9 and moved.has_edge("c", "a")
 ```
 
 A [check](recipes.md#guard-a-shared-branch-with-a-check) can refuse a merged version that is wrong as a whole, for example one with a cycle, and
