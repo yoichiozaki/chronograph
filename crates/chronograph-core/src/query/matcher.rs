@@ -234,7 +234,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                         other.type_name()
                     )));
                 }
-                None => match access.find(self.cx, row, self.slots, self.plan.wanted) {
+                None => match access.find(self.cx, row, self.slots, self.plan.wanted, false) {
                     None => Candidates::Nodes(view.nodes()),
                     Some(Found::Nodes(nodes)) => Candidates::Found(nodes.into_iter()),
                     Some(Found::Run(nodes)) => Candidates::Run(nodes),

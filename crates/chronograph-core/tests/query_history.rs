@@ -281,6 +281,9 @@ fn the_row_limit_applies_to_each_version_in_the_history() {
     let page = history("MATCH (n) RETURN n LIMIT 1", None).unwrap();
     assert_eq!(page.stats.evaluated, 3);
     assert_eq!(page.spans.len(), 1);
+    let roomy = QueryOptions { max_rows: Some(2) };
+    let within = query_history_with(&tip, count, &none(), None, &roomy).unwrap();
+    assert_eq!((within.stats.evaluated, within.stats.incremental), (1, 2));
 }
 
 #[test]

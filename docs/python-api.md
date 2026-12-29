@@ -860,8 +860,9 @@ history = cg.query_history(closed.snapshot, triangles.text)
 assert [(span.row, span.until) for span in history.spans] == [((0,), closed.version_id), ((3,), None)]
 ```
 
-With a [row limit](standing-queries.md#row-limits), `standing_query` and `query_history` run the
-query from scratch on each version, applying `max_rows` separately to each. A failed `at` leaves
+A [row limit](standing-queries.md#row-limits) applies to each version separately. `standing_query` and
+`query_history` maintain the result while no step has more than `max_rows` complete rows, and evaluate
+the other versions from scratch. A failed `at` leaves
 the previous version usable. `with_policy` keeps the limit; `changes` can compare different limits.
 
 | Member | Description |
@@ -869,7 +870,7 @@ the previous version usable. `with_policy` keeps the limit; `changes` can compar
 | `standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)` | Evaluate a query as a standing query (errors like `query`). |
 | `StandingQuery.result`, `.columns`, `len(sq)`, `.text`, `.params` | The result (a `QueryResult`, equal to `query` on the version, made anew on every access if it holds lists or dicts); its columns; its row count; the query. |
 | `StandingQuery.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot` | As for the other indexes; `stats` adds `changed_nodes`, `changed_edges`, `seeds`, `delta_rows`, `added_rows`, `removed_rows`, `affected_groups` and `work`. |
-| `StandingQuery.maintained` | Whether `at` maintains the result incrementally (`False` for queries that standing queries evaluate from scratch on every version). |
+| `StandingQuery.maintained` | Whether `at` maintains the result incrementally (`False` for queries that standing queries evaluate from scratch on every version, and while a step has more than `max_rows` rows). |
 | `StandingQuery.changes(other)`, `.timeline(versions)` | The rows added and removed from this version's result to `other`'s (`IndexMismatchError` for another query), and along a sequence of versions: `QueryChanges` (frozen dataclass) with `version_id`, `added` and `removed` (`QueryResult`s). |
 | `query_history(snapshot, text, params=None, *, since=None, max_rows=None)` | The rows that a query has had along the history of `snapshot`, from the version `since` (its beginning if omitted): a `QueryHistory` with `columns`, `spans` and `stats`. Each `RowSpan` has the `row`, the versions `since` and `until` (`None`: it is still there), and their times `since_time` and `until_time` ([details](standing-queries.md#what-a-query-has-returned-query_history)). |
 
