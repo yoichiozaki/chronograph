@@ -30,6 +30,7 @@ from chronograph._types import (
     FlowObjectiveKind,
     FlowStats,
     HistoryStats,
+    LinearProgramNode,
     LinearProgramStats,
     LocalIndexStats,
     Mode,
@@ -2814,6 +2815,8 @@ class LinearProgramResult:
     def basis(self) -> LinearProgramBasis: ...
     @property
     def stats(self) -> LinearProgramStats: ...
+    @property
+    def tree(self) -> list[LinearProgramNode] | None: ...
     def verify(self, program: LinearProgram) -> Literal[True]: ...
     def by_name(self) -> dict[Literal["x", "duals", "reduced_costs", "ray"], dict[str, Fraction]]: ...
     def rhs_range(
@@ -2841,6 +2844,7 @@ class LinearProgram:
         | Mapping[str, _BoundPair]
         | Mapping[SupportsIndex | str, _BoundPair]
         | None = None,
+        integers: Iterable[SupportsIndex | str] | None = None,
         maximize: bool = False,
     ) -> Self: ...
     @property
@@ -2855,6 +2859,7 @@ class LinearProgram:
     def constraint_names(self) -> list[str | None]: ...
     def cost(self, variable: SupportsIndex | str) -> Fraction: ...
     def bounds(self, variable: SupportsIndex | str) -> tuple[Fraction | None, Fraction | None]: ...
+    def is_integer(self, variable: SupportsIndex | str) -> bool: ...
     def constraint(self, constraint: SupportsIndex | str) -> tuple[dict[int, Fraction], RelationKind, Fraction]: ...
     def add_variable(
         self,
@@ -2862,6 +2867,7 @@ class LinearProgram:
         lower: ExactNumber | None = 0,
         upper: ExactNumber | None = None,
         name: str | None = None,
+        integer: bool = False,
     ) -> int: ...
     def add_constraint(
         self,
@@ -2874,6 +2880,7 @@ class LinearProgram:
     def set_bounds(
         self, variable: SupportsIndex | str, lower: ExactNumber | None, upper: ExactNumber | None
     ) -> None: ...
+    def set_integer(self, variable: SupportsIndex | str, integer: bool) -> None: ...
     def set_rhs(self, constraint: SupportsIndex | str, rhs: ExactNumber) -> None: ...
     def solve(
         self,
@@ -2881,6 +2888,7 @@ class LinearProgram:
         basis: LinearProgramBasis | None = None,
         float_guidance: bool = True,
         max_pivots: SupportsIndex | None = None,
+        max_nodes: SupportsIndex | None = None,
     ) -> LinearProgramResult: ...
     def copy(self) -> Self: ...
     def __copy__(self) -> Self: ...
@@ -2926,10 +2934,12 @@ def linear_program(
     | Mapping[str, _BoundPair]
     | Mapping[SupportsIndex | str, _BoundPair]
     | None = None,
+    integers: Iterable[SupportsIndex | str] | None = None,
     maximize: bool = False,
     float_guidance: bool = True,
     basis: LinearProgramBasis | None = None,
     max_pivots: SupportsIndex | None = None,
+    max_nodes: SupportsIndex | None = None,
 ) -> LinearProgramResult: ...
 def multicommodity_flow(
     snapshot: Snapshot,
@@ -2947,6 +2957,7 @@ def _linear_program_result(
     basis: LinearProgramBasis,
     stats: LinearProgramStats,
     names: tuple[Sequence[str | None], Sequence[str | None]] | None = None,
+    tree: Sequence[tuple[str, Sequence[int], bytes]] | None = None,
 ) -> LinearProgramResult: ...
 def _multicommodity_flow_result(
     objective: tuple[str, str | None],

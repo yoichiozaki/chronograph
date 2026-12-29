@@ -1513,7 +1513,7 @@ def program_text(made: algorithms.LinearProgram | algorithms.LinearProgramResult
     if isinstance(made, algorithms.LinearProgramResult):
         return made.x, made.by_name()
     variables = range(made.variable_count)
-    return [(made.cost(j), made.bounds(j)) for j in variables], made.variable_names
+    return [(made.cost(j), made.bounds(j), made.is_integer(j)) for j in variables], made.variable_names
 
 
 LISTS = 'r(X, Y) :- eattr(U, V, "x", X), eattr(U, V, "y", Y).'
@@ -1535,7 +1535,11 @@ DOCUMENTED: dict[tuple[str, str], tuple[type[Exception], bool]] = {
     **{(f, "max_iterations"): (cg.InvalidValueError, True) for f in ("pagerank", "label_propagation")},
     ("havel_hakimi_graph", "degree_sequence"): (cg.InvalidValueError, True),
     # The index of a variable.
-    **{(f, "constraints"): (cg.InvalidValueError, True) for f in ("linear_program", "LinearProgram")},
+    **{
+        (f, name): (cg.InvalidValueError, True)
+        for f in ("linear_program", "LinearProgram")
+        for name in ("constraints", "integers")
+    },
     ("add_constraint", "coefficients"): (cg.InvalidValueError, True),
     ("linear_program", "bounds"): (cg.InvalidValueError, True),
     ("LinearProgram", "bounds"): (cg.InvalidValueError, True),
@@ -1543,9 +1547,9 @@ DOCUMENTED: dict[tuple[str, str], tuple[type[Exception], bool]] = {
 """Other errors that the documentation names for integers out of range, and whether they stand for
 too large values too or for negative ones only."""
 NAMED = {
-    *((f, name) for f in ("linear_program", "LinearProgram") for name in ("constraints", "bounds")),
+    *((f, name) for f in ("linear_program", "LinearProgram") for name in ("constraints", "bounds", "integers")),
     *(("add_constraint", "coefficients"), ("constraint", "constraint"), ("set_rhs", "constraint")),
-    *((f, "variable") for f in ("cost", "bounds", "set_cost", "set_bounds", "cost_range")),
+    *((f, "variable") for f in ("cost", "bounds", "is_integer", "set_cost", "set_bounds", "set_integer", "cost_range")),
     ("rhs_range", "constraint"),
 }
 """The parameters with a position or a name, by function and name: a str there is a name that nothing has, and

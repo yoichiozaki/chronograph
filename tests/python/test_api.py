@@ -536,6 +536,7 @@ class Ownership(unittest.TestCase):
             self.failure(self.merge),
             self.failure(lambda: cg.topological_sort(s)),
             self.failure(lambda: algorithms.johnson(debt)),
+            self.failure(lambda: algorithms.linear_program([1], [([2], ">=", 1)], integers=[0], max_nodes=1)),
         ]
 
     def data(self) -> list[Callable[[], object]]:
@@ -623,6 +624,7 @@ class Ownership(unittest.TestCase):
             "Reasoner": {"triples", "equivalent_classes", "explain", "explain_unsatisfiable", "explain_inconsistency"},
             "Validator": {"results", "stats"},
             "MergeConflictError": {"conflicts"},
+            "ConvergenceError": {"best_x"},
         }.items():
             self.assertLessEqual(names, found[kind], kind)
 
