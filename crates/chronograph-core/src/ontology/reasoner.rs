@@ -143,6 +143,13 @@ const RELATIONS: &[&str] = &[
     "pval",
     "pall",
     "unsat",
+    "psub",
+    "pinv",
+    "some",
+    "vtype",
+    "vnone",
+    "rtype",
+    "rnone",
     "lhead",
     "lcell",
     "lend",
@@ -196,7 +203,8 @@ struct Shared {
 /// typed by the instance rules, so `C ⊑ D` holds when that instance is a member of `D`
 /// ([`Reasoner::is_subclass`]) and `C` is unsatisfiable when the rules derive `false` for it
 /// ([`Reasoner::unsatisfiable_classes`]). This is sound but, as OWL 2 RL itself for class
-/// expressions, not complete.
+/// expressions, not complete. The value that an existential restriction requires is typed in the
+/// same way, by the ranges and domains along subproperties and inverses.
 #[derive(Clone)]
 pub struct Reasoner {
     index: Datalog,

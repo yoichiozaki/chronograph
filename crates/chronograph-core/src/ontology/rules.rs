@@ -34,6 +34,7 @@ mod owl;
 mod rdfs;
 
 use super::Profile;
+pub(super) use classes::OWL_VALUE_RULES;
 use classes::{NAMED, OWL_CLASS_RULES, RDFS_CLASS_RULES};
 use lists::{LISTS, LITERALS};
 use owl::OWL_RULES;
@@ -93,8 +94,8 @@ pub struct RuleInfo {
     pub note: &'static str,
 }
 
-struct Rule {
-    name: &'static str,
+pub(super) struct Rule {
+    pub(super) name: &'static str,
     table: RuleTable,
     clauses: &'static [&'static str],
     note: &'static str,
@@ -147,6 +148,7 @@ fn rules(profile: Profile) -> Vec<&'static Rule> {
             out.push(&LITERALS);
             out.extend(OWL_RULES);
             out.extend(OWL_CLASS_RULES);
+            out.extend(OWL_VALUE_RULES);
         }
     }
     out
