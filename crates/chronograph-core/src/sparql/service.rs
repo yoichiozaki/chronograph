@@ -14,13 +14,11 @@ use std::sync::Arc;
 use super::Boxed;
 use super::algebra::{CExpr, PTerm, Slot};
 use super::ast::Var;
-use super::change::map_blanks;
 use super::eval::{Eval, Row};
 use super::results::Solutions;
 use super::store::{Tid, UNBOUND};
 use crate::cancel;
 use crate::error::{Error, Result};
-use crate::rdf::mapping::mark_blanks;
 use crate::rdf::{self, Dataset, Format, Iri, Term};
 
 type Ask = dyn Fn(&Iri, &str) -> Result<Solutions> + Send + Sync;
@@ -202,7 +200,7 @@ impl<'q> Calls<'q> {
             for (i, &(_, slot)) in self.call.vars.iter().enumerate() {
                 let value = ev.lookup(row, slot);
                 // A blank node of ours means nothing elsewhere.
-                if value.is_bound() && !has_blanks(&ev.store.term(value)?) {
+                if value.is_bound() && !ev.store.term(value)?.has_blank() {
                     bound.push(i);
                     values.push(value);
                 }
@@ -248,9 +246,9 @@ impl<'q> Calls<'q> {
                 let Some(term) = place.and_then(|i| row[i].as_ref()) else {
                     return UNBOUND;
                 };
-                let term = map_blanks(term, &mut |label| {
+                let term = term.map_blanks(&mut |label| {
                     let new = || Term::blank_unchecked(ev.fresh_blank());
-                    blanks.entry(label.clone()).or_insert_with(new).clone()
+                    Some(blanks.entry(label.clone()).or_insert_with(new).clone())
                 });
                 ev.store.intern(&term)
             });
@@ -342,10 +340,4 @@ impl<'q> Calls<'q> {
         }
         Ok(())
     }
-}
-
-fn has_blanks(t: &Term) -> bool {
-    let mut blanks = HashSet::new();
-    mark_blanks(t, &mut blanks);
-    !blanks.is_empty()
 }

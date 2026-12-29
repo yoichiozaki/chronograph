@@ -18,7 +18,7 @@ use crate::pmap::PMap;
 use crate::rdf::Term;
 use crate::rdf::check::is_triple;
 use crate::rdf::mapping::{graph_name, split_key};
-use crate::sparql::store::{GraphSel, Source, Store, Tid, annotation, each_blank};
+use crate::sparql::store::{GraphSel, Source, Store, Tid, annotation};
 use crate::version::VersionMeta;
 use crate::{Error, Result};
 
@@ -324,7 +324,7 @@ impl Load<'_> {
         } else if id.starts_with("<<(")
             && let Ok(t) = Term::from_node_id(id)
         {
-            each_blank(&t, &mut |blank| labels.push(Id::from(blank)));
+            t.for_each_blank(&mut |label| labels.push(Id::from(format!("_:{label}"))));
         }
         for label in labels {
             let n = match self.data.homes.get(&label, &Ord::cmp) {

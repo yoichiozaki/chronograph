@@ -1,6 +1,7 @@
 //! Reading query results that another program has written: the SPARQL 1.1 Query Results JSON, XML and
 //! TSV formats, with the triple terms and base directions that `results` and `formats` write.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -230,7 +231,9 @@ impl Table<'_> {
             for row in self.rows.iter_mut() {
                 cancel::poll();
                 for term in row.iter_mut().flatten() {
-                    if let Some(new) = renamed(term, &names) {
+                    let mut new =
+                        |label: &Arc<str>| names.get(label).cloned().map(Term::blank_unchecked);
+                    if let Cow::Owned(new) = term.map_blanks(&mut new) {
                         *term = new;
                     }
                 }
@@ -522,25 +525,6 @@ impl Table<'_> {
             } => self.error(offset, message),
             e => e,
         }
-    }
-}
-
-/// The term with other labels, if it has one of `names`.
-fn renamed(term: &Term, names: &HashMap<Arc<str>, Arc<str>>) -> Option<Term> {
-    match term {
-        Term::BlankNode(b) => names.get(b.label()).cloned().map(Term::blank_unchecked),
-        Term::Triple(t) => {
-            let (subject, object) = (renamed(t.subject(), names), renamed(t.object(), names));
-            if subject.is_none() && object.is_none() {
-                return None;
-            }
-            Some(Term::from(Triple::unchecked(
-                subject.unwrap_or_else(|| t.subject().clone()),
-                t.predicate().clone(),
-                object.unwrap_or_else(|| t.object().clone()),
-            )))
-        }
-        _ => None,
     }
 }
 

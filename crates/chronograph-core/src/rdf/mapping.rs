@@ -333,16 +333,9 @@ pub(crate) fn annotation(rows: &[Quad]) -> Option<(Quad, Attrs)> {
 
 /// Adds the labels of the blank nodes in `t`, also of those inside triple terms.
 pub(crate) fn mark_blanks(t: &Term, out: &mut HashSet<Arc<str>>) {
-    match t {
-        Term::BlankNode(b) => {
-            out.insert(b.label_arc().clone());
-        }
-        Term::Triple(tr) => {
-            mark_blanks(tr.subject(), out);
-            mark_blanks(tr.object(), out);
-        }
-        _ => {}
-    }
+    t.for_each_blank(&mut |label| {
+        out.insert(label.clone());
+    });
 }
 
 /// The record of a parallel edge of weight 1 without attributes, shared by all of them.

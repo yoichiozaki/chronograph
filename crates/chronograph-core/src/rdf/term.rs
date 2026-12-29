@@ -487,6 +487,49 @@ impl Term {
         levels
     }
 
+    /// Calls `f` with the label of every blank node of this term, also of those inside triple terms,
+    /// the subject before the object.
+    pub(crate) fn for_each_blank<'t>(&'t self, f: &mut dyn FnMut(&'t Arc<str>)) {
+        match self {
+            Term::BlankNode(b) => f(b.label_arc()),
+            Term::Triple(t) => {
+                t.subject().for_each_blank(f);
+                t.object().for_each_blank(f);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether this term is or contains a blank node.
+    pub(crate) fn has_blank(&self) -> bool {
+        match self {
+            Term::BlankNode(_) => true,
+            Term::Triple(t) => t.subject().has_blank() || t.object().has_blank(),
+            _ => false,
+        }
+    }
+
+    /// This term with every blank node, also inside triple terms, replaced by what `f` makes of its
+    /// label (`None`: it stays), in the order of [`Term::for_each_blank`]. Borrowed if all stay.
+    pub(crate) fn map_blanks(&self, f: &mut dyn FnMut(&Arc<str>) -> Option<Term>) -> Cow<'_, Term> {
+        let new = match self {
+            Term::BlankNode(b) => f(b.label_arc()),
+            Term::Triple(t) => match (t.subject().map_blanks(f), t.object().map_blanks(f)) {
+                (Cow::Borrowed(_), Cow::Borrowed(_)) => None,
+                (s, o) => {
+                    let p = t.predicate().clone();
+                    Some(Term::from(Triple::unchecked(
+                        s.into_owned(),
+                        p,
+                        o.into_owned(),
+                    )))
+                }
+            },
+            _ => None,
+        };
+        new.map_or(Cow::Borrowed(self), Cow::Owned)
+    }
+
     /// The node ID of this term (see the [module documentation](crate::rdf)).
     pub fn to_node_id(&self) -> String {
         let mut out = String::new();

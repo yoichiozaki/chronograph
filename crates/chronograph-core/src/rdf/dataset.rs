@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::canon::{self, Budget, HashAlgorithm, default_work_limit};
-use super::term::{Quad, Term, Triple, write_quad};
+use super::term::{Quad, Term, write_quad};
 use crate::cancel;
 use crate::error::Result;
 use crate::sha256::{Sha256, hex};
@@ -231,41 +231,16 @@ impl Canonical {
 }
 
 fn relabel_term(t: &Term, names: &HashMap<Arc<str>, Arc<str>>) -> Term {
-    match t {
-        Term::BlankNode(b) => Term::blank_unchecked(names[b.label_arc()].clone()),
-        Term::Triple(tr) => {
-            let mut any = false;
-            for_each_blank_in_term(t, &mut |_| any = true);
-            if !any {
-                return t.clone();
-            }
-            Term::from(Triple::unchecked(
-                relabel_term(tr.subject(), names),
-                tr.predicate().clone(),
-                relabel_term(tr.object(), names),
-            ))
-        }
-        _ => t.clone(),
-    }
-}
-
-pub(crate) fn for_each_blank_in_term(t: &Term, f: &mut dyn FnMut(&Arc<str>)) {
-    match t {
-        Term::BlankNode(b) => f(b.label_arc()),
-        Term::Triple(tr) => {
-            for_each_blank_in_term(tr.subject(), f);
-            for_each_blank_in_term(tr.object(), f);
-        }
-        _ => {}
-    }
+    let mut new = |label: &Arc<str>| Some(Term::blank_unchecked(names[label].clone()));
+    t.map_blanks(&mut new).into_owned()
 }
 
 /// Calls `f` with the label of every blank node of a quad, also inside triple terms.
-fn for_each_blank(q: &Quad, f: &mut dyn FnMut(&Arc<str>)) {
-    for_each_blank_in_term(&q.subject, f);
-    for_each_blank_in_term(&q.object, f);
+fn for_each_blank<'q>(q: &'q Quad, f: &mut dyn FnMut(&'q Arc<str>)) {
+    q.subject.for_each_blank(f);
+    q.object.for_each_blank(f);
     if let Some(g) = &q.graph {
-        for_each_blank_in_term(g, f);
+        g.for_each_blank(f);
     }
 }
 
@@ -296,38 +271,14 @@ pub(crate) fn relabel_quad(q: &Quad, names: &HashMap<Arc<str>, Arc<str>>) -> Qua
     }
 }
 
-/// Whether a term is or contains a blank node.
-fn has_blank(t: &Term) -> bool {
-    match t {
-        Term::BlankNode(_) => true,
-        Term::Triple(tr) => has_blank(tr.subject()) || has_blank(tr.object()),
-        _ => false,
-    }
-}
-
 /// Whether a quad mentions a blank node (also inside a triple term or as its graph name).
 pub(crate) fn quad_has_blank(q: &Quad) -> bool {
-    has_blank(&q.subject) || has_blank(&q.object) || q.graph.as_ref().is_some_and(has_blank)
-}
-
-fn blank_labels<'q>(t: &'q Term, out: &mut Vec<&'q Arc<str>>) {
-    match t {
-        Term::BlankNode(b) => out.push(b.label_arc()),
-        Term::Triple(tr) => {
-            blank_labels(tr.subject(), out);
-            blank_labels(tr.object(), out);
-        }
-        _ => {}
-    }
+    q.subject.has_blank() || q.object.has_blank() || q.graph.as_ref().is_some_and(Term::has_blank)
 }
 
 /// Appends the labels of the blank nodes of a quad, also of those inside triple terms.
 pub(crate) fn quad_labels<'q>(q: &'q Quad, out: &mut Vec<&'q Arc<str>>) {
-    blank_labels(&q.subject, out);
-    blank_labels(&q.object, out);
-    if let Some(g) = &q.graph {
-        blank_labels(g, out);
-    }
+    for_each_blank(q, &mut |label| out.push(label));
 }
 
 /// The digits of a component's hash that are in the labels of its blank nodes.
@@ -587,7 +538,7 @@ pub(crate) fn for_each_blank_in_id(id: &str, f: &mut dyn FnMut(&Arc<str>)) {
     if (id.starts_with("_:") || id.starts_with("<<("))
         && let Ok(term) = Term::from_node_id(id)
     {
-        for_each_blank_in_term(&term, f);
+        term.for_each_blank(f);
     }
 }
 

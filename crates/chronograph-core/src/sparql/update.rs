@@ -12,7 +12,7 @@ use super::algebra::{Op, TTriple, Translator};
 use super::ast::{
     DatasetClause, GraphTarget, Group, Operation, QuadPattern, TermPat, TransferKind, UpdateOp,
 };
-use super::change::{change, map_blanks, new_label, replace_blanks};
+use super::change::{change, new_label, replace_blanks};
 use super::eval::{Dataset, Eval, Random, Row, Settings};
 use super::store::{GraphSel, Store};
 use super::unbox;
@@ -47,7 +47,7 @@ pub(crate) fn run(
     let mut labels = HashMap::new();
     if ops.len() > 1 {
         for (_, value) in bindings {
-            crate::rdf::dataset::for_each_blank_in_term(value, &mut |label| {
+            value.for_each_blank(&mut |label| {
                 labels.insert(label.clone(), label.clone());
             });
         }
@@ -93,9 +93,8 @@ impl Names<'_> {
         if self.labels.is_empty() {
             return term.clone();
         }
-        map_blanks(term, &mut |label| {
-            Term::blank_unchecked(self.labels.get(label).unwrap_or(label).clone())
-        })
+        let mut now = |label: &Arc<str>| self.labels.get(label).cloned().map(Term::blank_unchecked);
+        term.map_blanks(&mut now).into_owned()
     }
 }
 
