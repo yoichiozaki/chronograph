@@ -7,13 +7,13 @@ import contextlib
 import io
 import json
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import bench_report
+from _helpers import run_script, temporary_directory
 
 COHORTS = {"sssp": ["local", "delete"], "conn": ["insert", "delete"]}
 SPEED = {"A": 1000, "B": 900, "C": 100}
@@ -199,13 +199,12 @@ class Run:
 
 class ReportTestCase(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
+        self.root = temporary_directory(self)
         self.runs = 0
 
     def problems(self, run: Run) -> list[str]:
         self.runs += 1
-        self.dir = Path(self._tmp.name) / f"run{self.runs}"
+        self.dir = self.root / f"run{self.runs}"
         with contextlib.redirect_stderr(io.StringIO()):
             return bench_report.load(run.write(self.dir))[2]
 
@@ -214,15 +213,13 @@ class ReportTestCase(unittest.TestCase):
         self.assertTrue(problems, "the report was not refused")
         for fragment in fragments:
             self.assertTrue(any(fragment in p for p in problems), f"{fragment!r} not in {problems}")
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(bench_report.main([str(self.dir)]), 1)
+        self.assertEqual(run_script(bench_report.main, str(self.dir))[0], 1)
         self.assertFalse((self.dir / "report.md").exists())
         return problems
 
     def report(self, run: Run) -> str:
         self.assertEqual(self.problems(run), [])
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(bench_report.main([str(self.dir)]), 0)
+        self.assertEqual(run_script(bench_report.main, str(self.dir))[0], 0)
         return (self.dir / "report.md").read_text(encoding="utf-8")
 
 
@@ -531,10 +528,7 @@ class Compare(ReportTestCase):
         self.problems(before)
         first = self.dir
         self.problems(after)
-        err = io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-            code = bench_report.main([str(self.dir), "--compare", str(first)])
-        return code, err.getvalue()
+        return run_script(bench_report.main, str(self.dir), "--compare", str(first))
 
     def test_identical_setup_compares(self) -> None:
         after = Run()

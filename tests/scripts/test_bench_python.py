@@ -8,7 +8,6 @@ import heapq
 import io
 import json
 import sys
-import tempfile
 import types
 import unittest
 from collections import Counter
@@ -19,6 +18,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.append(str(Path(__file__).resolve().parents[1] / "python"))
 import bench_python
+from _helpers import quiet, temporary_directory
 from _modules import replaced_modules
 
 SPEED = {"B": 1000, "C": 100, "D": 100_000}
@@ -97,9 +97,7 @@ class PythonRun:
 
 class Report(unittest.TestCase):
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = temporary_directory(self)
         self.count = 0
 
     def write(self, run: PythonRun) -> Path:
@@ -107,7 +105,7 @@ class Report(unittest.TestCase):
         return run.write(self.root / f"run{self.count}")
 
     def report(self, out: Path) -> tuple[bool, str]:
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        with quiet():
             ok = bench_python.report(out)
             code = bench_python.main(["--report", str(out)])
         self.assertEqual(code, 0 if ok else 1)

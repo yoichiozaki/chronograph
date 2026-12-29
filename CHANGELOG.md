@@ -1219,11 +1219,25 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Ontologies, second check**: `ontology.align` can be stopped while it compares long names, and compares them in quadratic instead
   of cubic time. Another name for a datatype (`owl:sameAs`) no longer hides what follows from its literals. `explain` returns `None`
   for what the reasoner does not hold to be a triple. `Reasoner.subclasses` is new, and `superclasses` reads only its own rows (#899).
+- **Graphs in Git, second check**: a merge keeps the comments of both sides, since it tries a merge of the lines first, and it
+  merges the statements in the braces of a TriG graph one by one, too. Line ends and the byte order mark stay. If the whole file
+  has to be written anew, the command says so. Every name of a format works with `--format`, and an unknown one stops the merge. A
+  `.chrono` file that is no snapshot no longer ends `git log -p`. An unexpected error ends `merge` with 129 and not with 1, which
+  means one conflict. Write `--path=%P` in the configuration of Git: with `--path %P`, a file whose name begins with `-` stops
+  the merge (#887).
+- **WebAssembly, second check**: decisions about conflicts are checked like every other part of a request. An unknown field, a wrong
+  `kind` or a number in the place of an object is a `RequestError`; such a decision was ignored. `is_isomorphic` gives a
+  `HandleError` for `other`, as every operation does. The JavaScript wrapper has `rdfParse`, `rdfSerialize`, `sparqlQuery`,
+  `sparqlUpdate`, `sparqlQueryHistory`, `shaclValidate`, `datalog` and `linearProgram` (#908).
+- **Stops**: with 200,000 elements, an index, a linear program, an import or an export looks at least every 25 milliseconds whether it is
+  cancelled, as far as we have measured. A maximum flow took 204 (#857).
 - **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as
   before then. The six formats of RDF can be opened and saved (#832).
 - **Ontology Studio**: the engine runs in a worker, so a long computation can be stopped, and the history is restored. SPARQL
   queries can be watched like those in Cypher, *Over time* shows since when and until when each row of an answer was there, and
-  documents in all six formats can be imported and exported (#833).
+  documents in all six formats can be imported and exported (#833). SPARQL takes numbers and booleans as parameters, too. A watch can
+  be stopped whatever language the editor has, and be replaced with one click. An import says what it has left out, and results
+  with the severity `sh:Info` are no longer shown as violations (#907).
 - **Servers and remote repositories, second check**: `python -m chronograph serve` completes its requests on SIGTERM, Ctrl+Break and
   when the console is closed, too, and not only on Ctrl+C. A client begins with the address that has answered before, so
   `http://localhost` is no longer slow on Windows. A push whose answer was lost succeeds if its commit has arrived, also when

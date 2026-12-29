@@ -78,7 +78,7 @@ impl<'a> Args<'a> {
     }
 
     /// The value of `key` as it is, `None` if there is no such field.
-    fn read(&self, key: &str) -> Option<&'a Json> {
+    pub(crate) fn read(&self, key: &str) -> Option<&'a Json> {
         let i = self.entries.iter().position(|(k, _)| k == key)?;
         self.used
             .set(self.used.get() | 1u128.checked_shl(i as u32).unwrap_or(0));

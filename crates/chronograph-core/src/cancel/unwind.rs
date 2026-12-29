@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 use super::{CancelToken, Question};
 use crate::error::{Error, Result};
 
+#[cfg(test)]
+#[path = "watch.rs"]
+mod timing;
+
 /// The first look comes after this many polls, the following ones after more and more of them.
 const FIRST: u32 = 16;
 /// The most polls between two looks. More would hardly be cheaper, and the steps of a computation

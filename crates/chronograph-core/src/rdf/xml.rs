@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::iter::Peekable;
 use std::str::CharIndices;
 
-use super::iri;
+use super::iri::{self, Prefixes};
 use super::lex::syntax_error;
 use crate::cancel;
 use crate::error::{Error, Result};
@@ -354,6 +354,8 @@ pub(crate) struct XmlParser<'a> {
     max_depth: usize,
     ns_map: HashMap<String, String>,
     ns_undo: Vec<(String, Option<String>)>,
+    /// Gets the prefixes that the document declares, if somebody asks for them.
+    pub(crate) declared: Option<Prefixes>,
     elements: Vec<ElementScope>,
     pending_end: Option<usize>,
     seen_root: bool,
@@ -385,6 +387,7 @@ impl<'a> XmlParser<'a> {
             max_depth: MAX_XML_DEPTH,
             ns_map: HashMap::from([("xml".into(), XML_NS.into())]),
             ns_undo: Vec::new(),
+            declared: None,
             elements: Vec::new(),
             pending_end: None,
             seen_root: false,
@@ -1712,8 +1715,7 @@ impl<'a> XmlParser<'a> {
                     format!("namespace {val:?} cannot be bound as the default namespace"),
                 );
             }
-            let prev = self.ns_map.insert(String::new(), val);
-            self.ns_undo.push((String::new(), prev));
+            self.bind(String::new(), val);
         } else if aprefix == "xmlns" {
             if alocal == "xmlns" {
                 return self.err(offset, "prefix 'xmlns' cannot be declared");
@@ -1736,12 +1738,19 @@ impl<'a> XmlParser<'a> {
                     "prefix 'xml' must be bound only to 'http://www.w3.org/XML/1998/namespace'",
                 );
             }
-            let prev = self.ns_map.insert(alocal.clone(), val);
-            self.ns_undo.push((alocal, prev));
+            self.bind(alocal, val);
         } else {
             attrs.push((aqname, aprefix, alocal, val, offset));
         }
         Ok(())
+    }
+
+    fn bind(&mut self, prefix: String, namespace: String) {
+        if let Some(declared) = &mut self.declared {
+            declared.note(&prefix, &namespace);
+        }
+        let prev = self.ns_map.insert(prefix.clone(), namespace);
+        self.ns_undo.push((prefix, prev));
     }
 
     fn parse_end_tag(&mut self) -> Result<XmlEvent> {

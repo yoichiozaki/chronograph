@@ -195,8 +195,10 @@ impl Flows<'_> {
     /// Writes every changed pair into persistent buckets (both endpoints), dropping zeros;
     /// `removed` nodes lose their bucket.
     fn commit(self, removed: &[Handle], copies: &mut CopyStats) -> PVec<Option<FlowBucket>> {
+        let ticker = Ticker::new();
         let mut per_node: BTreeMap<Handle, Vec<(Handle, i128)>> = BTreeMap::new();
         for (&(a, b), &v) in &self.overlay {
+            ticker.tick();
             per_node.entry(a).or_default().push((b, v));
             per_node.entry(b).or_default().push((a, -v));
         }
@@ -210,6 +212,7 @@ impl Flows<'_> {
                 .map(|b| b.iter().copied().collect())
                 .unwrap_or_default();
             for (other, v) in changes {
+                ticker.tick();
                 if v == 0 {
                     merged.remove(&other);
                 } else {

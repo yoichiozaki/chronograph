@@ -138,6 +138,14 @@ await browserChecks(page, async (t) => {
   await choose("val-severity", "Warning");
   check("so does a filter of the report", (await focus()) === "val-severity" && (await evaluate(`document.querySelectorAll("#validation .scroll tbody tr").length`)) === 7, await focus());
   await choose("val-severity", "all");
+  // The shapes of the studio have no sh:Info, so a result on display gets it.
+  await evaluate(`studio.validation(studio.order.at(-1)).results.find((r) => r.severity.endsWith("#Violation")).severity = "http://www.w3.org/ns/shacl#Info"`);
+  await choose("version", await evaluate(`studio.order.at(-1)`));
+  await choose("val-severity", "Info");
+  const info = await evaluate(`[...document.querySelectorAll("#validation .scroll tbody .chip")].map((e) => [e.textContent, e.className])`);
+  check("a result that only informs is not marked like a violation, and can be selected", JSON.stringify(info) === '[["info","chip info"]]', JSON.stringify(info));
+  await evaluate(`studio.validation(studio.order.at(-1)).results.find((r) => r.severity.endsWith("#Info")).severity = "http://www.w3.org/ns/shacl#Violation"`);
+  await choose("val-severity", "all");
 
   // Parameters keep every digit on their way from the form to the engine.
   await show("query");
@@ -148,7 +156,7 @@ await browserChecks(page, async (t) => {
   await click("watch");
   check("a watched query of one row has one row", (await status()).startsWith("Watching 1 row on main: "), await status());
   check("so does a watched query", (await evaluate(`studio.watched().then(r => JSON.stringify(r.rows))`)) === "[[true,true]]", await alert());
-  await click("watch");
+  await click("stop-watch");
   await fill("query-params", "[9007199254740993]");
   await click("run-query");
   check("parameters that are no object are refused", (await alert()).startsWith("the parameters must be a JSON object"), await alert());
@@ -168,6 +176,10 @@ await browserChecks(page, async (t) => {
   check("and a query in the place of an update", JSON.stringify(await cells("#query")) === '[["\\"ok\\""]]', `${JSON.stringify(await cells("#query"))} ${await alert()}`);
   await fill("query-text", `DELETE DATA { <http://clinic.example/onto#Lung> <urn:note> "ok" }`);
   await click("run-update");
+  await fill("query-text", "SELECT ?x { VALUES ?x { 9007199254740993 1.0E0 true } FILTER(sameTerm(?x, $i) || sameTerm(?x, $f) || sameTerm(?x, $b)) }");
+  await fill("query-params", '{"i": 9007199254740993, "f": 1.0, "b": true}');
+  await click("run-query");
+  check("numbers and booleans are parameters of SPARQL", (await cells("#query")).length === 3 && (await alert()) === "", `${JSON.stringify(await cells("#query"))} ${await alert()}`);
   await language("cypher");
 
   // Answers that differ look different, as they are and in full.
@@ -297,7 +309,7 @@ await browserChecks(page, async (t) => {
   const feed = (await cells("#query .wide")).map((row) => row.slice(2, 5));
   check("a text that only begins like a literal ends no watch", JSON.stringify(feed) === JSON.stringify([["incremental", texts[0], "–"], ["incremental", "–", texts[0]]]) && (await alert()) === "", `${JSON.stringify(feed)} ${await alert()}`);
   await language("cypher");
-  await click("watch");
+  await click("stop-watch");
 
   // A watched query that fails on new data: the commit is shown, and the failure beside it.
   const place = () => evaluate(`({ viewed: document.getElementById("version").value, head: studio.head("main").version, watch: studio.watch?.version ?? null, commits: studio.order.length })`);
@@ -762,13 +774,18 @@ await browserChecks(page, async (t) => {
   await click("until-0");
   await click("run-query");
   check("the end opens the first version without it", await evaluate(`studio.result.rows[0][0] === false && studio.result.version === studio.watch.feed[1].version`));
+  await fill("query-text", "SELECT ?s {");
   await click("watch");
+  check("a query that fails leaves the watch before it", (await alert()) !== "" && await evaluate(`studio.watch.text`) === ask, await alert());
   await fill("query-text", "SELECT ?s { ?s <urn:p>+ <urn:destination> }");
   await click("watch");
+  check("one click watches another query in the place of the one before", await evaluate(`studio.watch.text`) === "SELECT ?s { ?s <urn:p>+ <urn:destination> }", `${await status()} ${await alert()}`);
   await update("INSERT DATA { <urn:via> <urn:p> <urn:destination> }");
   const [rebuilt] = await cells("#query .wide");
   check("a path is evaluated afresh and the feed explains why", rebuilt?.[2] === "rebuild" && rebuilt[3].includes("urn:via") && rebuilt[6] !== "–", JSON.stringify(rebuilt));
-  await click("watch");
+  await language("datalog");
+  await click("stop-watch");
+  check("a watch can be stopped whatever language the editor has", (await status()) === "Stopped watching." && await evaluate(`!studio.watch && !document.getElementById("stop-watch")`), `${await status()} ${await alert()}`);
   await language("cypher");
   await fill("query-text", "MATCH (n) WHERE id(n) = $id RETURN $value AS number");
   await fill("query-params", '{"id":"urn:via","value":1.0}');
@@ -785,6 +802,25 @@ await browserChecks(page, async (t) => {
     await click("run-import");
     check(`${format} adds a triple`, await evaluate(`studio.holds(studio.head().version, ["urn:${format}", "urn:p", "urn:o"])`), await alert());
   }
+  check("an import that leaves nothing out says nothing about it", await evaluate(`!document.getElementById("import-dropped")`) && !(await status()).includes("left out"), await status());
+  await choose("import-format", "jsonld");
+  await fill("import-text", '{"@id":"urn:jsonld","urn:p":"o",\n"name":"Ada"}');
+  await click("run-import");
+  const omitted = await cells("#import-dropped");
+  check("an import says what it left out", (await status()).endsWith(" · 1 statement left out") && JSON.stringify(omitted) === '[["unmapped property","name","2","1"]]', `${await status()} ${JSON.stringify(omitted)} ${await alert()}`);
+  await narrow("import report");
+  check("the report of an import fits on a phone", !wide.length, wide.join(", "));
+
+  // A property can have a resource as its value, which is called by its name in the version of its side.
+  await show("history");
+  await evaluate(`{
+    const { diff } = studio;
+    const value = { "urn:about": { "@id": "http://clinic.example/onto#Lung" } };
+    studio.diff = async () => { studio.diff = diff; return [{ kind: "annotated", triple: ["urn:a", "urn:p", "urn:b"], before: value, after: value }]; };
+  }`);
+  await click("diff");
+  const [naming] = await cells("#history .scroll:last-of-type");
+  check("an annotation that names a resource is shown in a comparison", naming?.[4]?.match(/Lung/g)?.length === 2 && (await alert()) === "", `${JSON.stringify(naming)} ${await alert()}`);
   const imported = await stateBeforeStop();
   await show("query");
   await language("sparql");

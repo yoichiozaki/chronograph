@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::iri;
+use super::iri::{self, Prefixes};
 use super::lex::{Interner, Lexer};
 use super::term::{
     Iri, Literal, MAX_NESTING, Quad, RDF_DIR_LANG_STRING, RDF_FIRST, RDF_LANG_STRING, RDF_NIL,
@@ -22,12 +22,13 @@ const LOCAL_ESCAPES: &[u8] = b"_~.-!$&'()*+,;=/?#@%";
 /// Parses a Turtle (`trig == false`) or TriG document, calling `sink` with each quad (graph
 /// `None` for the default graph). `base` is the initial base IRI. Blank nodes keep the labels
 /// written in the document; the others are labelled `g0`, `g1`, ..., without the numbers of
-/// labels that occur anywhere in the document.
-pub(crate) fn parse<F>(
+/// labels that occur anywhere in the document. `declared` gets the prefixes of the document.
+pub(crate) fn parse<'i, F>(
     text: &str,
     trig: bool,
     base: Option<&str>,
-    iris: &mut Interner,
+    declared: Option<&'i mut Prefixes>,
+    iris: &'i mut Interner,
     sink: F,
 ) -> Result<()>
 where
@@ -38,6 +39,7 @@ where
         trig,
         base: base.map(str::to_string),
         prefixes: HashMap::new(),
+        declared,
         labels: Interner::default(),
         reserved: None,
         next: 0,
@@ -53,6 +55,7 @@ struct Parser<'a, 'i, F> {
     trig: bool,
     base: Option<String>,
     prefixes: HashMap<String, String>,
+    declared: Option<&'i mut Prefixes>,
     /// The labels of the document.
     labels: Interner,
     /// The numbers `n` of the labels `gn` of the document, also those further on (collected when
@@ -284,6 +287,9 @@ where
                 self.lx.pos += 1;
                 self.ws();
                 let iri = self.iriref()?;
+                if let Some(declared) = &mut self.declared {
+                    declared.note(prefix, &iri);
+                }
                 self.prefixes.insert(prefix.to_string(), iri.to_string());
             }
             "base" => {

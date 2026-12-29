@@ -54,9 +54,31 @@ theirs, options)` (`options` are more fields, such as `{ implied_nodes: true }`,
 `diff(old, new)`, `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params, max_rows)`,
 `queryHistory(snapshot, text, params, since, max_rows)`, `execute(parent, text, params, message, timestamp, max_rows)`,
 `run(snapshot, algorithm, args)` and `release(snapshots, indexes, programs)`.
+
+The following shorthands also work in a worker that calls `load`. Use handles from that same instance.
+As for `merge`, `options` is optional and holds the remaining [request fields](#operations)
+in a plain object or a `Map`. Results are the same as for `call`.
+
+| Method | Result |
+|---|---|
+| `rdfParse(data, format, options)` | Root snapshot of the RDF document |
+| `rdfSerialize(snapshot, format, options)` | `{data}` in the requested format (default: Turtle) |
+| `sparqlQuery(snapshot, query, params, options)` | Query results or a graph, according to the query and options |
+| `sparqlUpdate(parent, update, params, options)` | Child snapshot with `operations`, `deleted` and `inserted` |
+| `sparqlQueryHistory(snapshot, query, params, since, options)` | Solution spans from `since` (default: the beginning) |
+| `shaclValidate(data, options)` | `{conforms, results}` for a data snapshot and `options.shapes` or `options.shapes_data`; pass `undefined` for `data` with `options.reasoner` |
+| `datalog(snapshot, program, options)` | `{relations}` with the facts of each relation |
+| `linearProgram(objective, constraints, options)` | Status and exact solution of the program (default: no constraints) |
+
+`exchange(text)` takes a whole request as JSON text and returns the response as JSON text, an error too, for a worker
+that passes both on between its engine and the page. The pages of this site do so.
+
 `memoryBytes` is the size of the module's memory.
 In Node.js:
 `load(await readFile("chronograph_wasm.wasm"))`.
+
+SPARQL `params` defaults to `{}`. For example, `cg.sparqlUpdate(parent, update, {}, { message: "import" })`
+records a message without binding any variables.
 
 The raw ABI, for hosts without the wrapper: the module exports `memory` and three functions.
 `cg_input(len)` reserves `len` bytes and returns their address; the host writes a UTF-8 request
@@ -183,6 +205,13 @@ are the place in `data` that needs it (the start of `data`, or where a scoped co
 the message has the line and the column in `expand_context` (in characters).
 
 ## Operations
+
+For a list of `resolve` decisions, copy each conflict and add `take: "ours"` or `take: "theirs"`.
+Only `edge` and `attribute` also accept `value` instead of `take`. Each decision needs `kind` and
+the target fields of that conflict: `edge` (two node IDs) for `edge`, `node` for `node_in_use`,
+both for `missing_endpoint`, and either `node` or `edge` for attribute conflicts. Include `key`
+for `attribute` and `missing_attribute_target`. Descriptive fields such as `message`, `edges` for
+`node_in_use` and `keys` for `attributes_in_use` may be left out.
 
 Snapshot results are summaries: `{snapshot, version, parent, depth, message, timestamp, directed,
 multigraph, nodes, edges, digest}` (`digest` is the hex content digest). The digest of a new
