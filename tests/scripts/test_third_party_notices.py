@@ -14,6 +14,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import third_party_notices as notices
 
 
+class Networkx(unittest.TestCase):
+    def test_its_notice_is_in_the_file_and_in_the_code_that_follows_it(self) -> None:
+        self.assertIn(notices.networkx_section(), notices.OUT.read_text(encoding="utf-8"))
+        code = notices.ROOT / "crates/chronograph-core/src/algorithms/ordered/mod.rs"
+        quoted = "".join(f"// {line}".rstrip() + "\n" for line in notices.NETWORKX_NOTICE.splitlines())
+        self.assertIn(quoted, code.read_text(encoding="utf-8"))
+
+
 class TestData(unittest.TestCase):
     def test_every_vendored_suite_has_its_license_or_notice_in_the_file(self) -> None:
         text = (notices.ROOT / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8")

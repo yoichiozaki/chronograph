@@ -487,6 +487,22 @@ pub fn greedy_modularity_communities(
     best_n: Option<usize>,
     weighted: bool,
 ) -> Result<Groups> {
+    let groups = merged_by_modularity(snapshot, resolution, cutoff, best_n, weighted, true)?;
+    let groups = groups.into_iter().filter(|c| !c.is_empty()).collect();
+    Ok(to_groups(&snapshot.frozen(), groups))
+}
+
+/// The communities of [`greedy_modularity_communities`], each at the place of the node that the others have
+/// joined. The other places are empty. Without `unite`, there are more than `best_n` if no two of them are
+/// adjacent.
+pub(super) fn merged_by_modularity(
+    snapshot: &Snapshot,
+    resolution: f64,
+    cutoff: usize,
+    best_n: Option<usize>,
+    weighted: bool,
+    unite: bool,
+) -> Result<Vec<Vec<usize>>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     check_resolution(resolution)?;
@@ -494,7 +510,7 @@ pub fn greedy_modularity_communities(
     let mut members: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
     let edges = g.edge_list();
     if edges.is_empty() {
-        return Ok(to_groups(&g, members));
+        return Ok(members);
     }
     if !(1..=n).contains(&cutoff) {
         return Err(Error::InvalidArgument(format!(
@@ -525,10 +541,10 @@ pub fn greedy_modularity_communities(
         degree[v] += x;
     }
     if total == 0 {
-        return Ok(to_groups(&g, members));
+        return Ok(members);
     }
     if best_n == 1 {
-        return Ok(to_groups(&g, vec![(0..n).collect()]));
+        return Ok(vec![(0..n).collect()]);
     }
     let q0 = 1.0 / total as f64;
     let mut a: Vec<f64> = degree.iter().map(|&d| d as f64 * q0 * 0.5).collect();
@@ -579,7 +595,7 @@ pub fn greedy_modularity_communities(
         let Some((gain, i, j)) = best else {
             // No two communities are adjacent: unite the largest ones (ties: lower node first)
             // until `best_n` remain.
-            if count > best_n {
+            if unite && count > best_n {
                 let mut order: Vec<usize> = (0..n).filter(|&v| alive[v]).collect();
                 order.sort_by_key(|&v| std::cmp::Reverse(members[v].len()));
                 let mut united = Vec::new();
@@ -634,10 +650,7 @@ pub fn greedy_modularity_communities(
         members[j].extend(moved);
         count -= 1;
     }
-    Ok(to_groups(
-        &g,
-        members.into_iter().filter(|c| !c.is_empty()).collect(),
-    ))
+    Ok(members)
 }
 
 /// Semi-synchronous label propagation (Cordasco and Gargano, as NetworkX's

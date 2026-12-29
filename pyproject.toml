@@ -55,14 +55,23 @@ Documentation = "https://yoichiozaki.github.io/chronograph/"
 Changelog = "https://yoichiozaki.github.io/chronograph/changelog.html"
 Issues = "https://github.com/yoichiozaki/chronograph/issues"
 
+# NetworkX finds its backends by these. It calls the second one at every import, so that is in a package of its
+# own, which imports nothing.
+[project.entry-points."networkx.backends"]
+chronograph = "chronograph._networkx:backend"
+
+[project.entry-points."networkx.backend_info"]
+chronograph = "_chronograph_networkx:get_info"
+
 [tool.maturin]
 manifest-path = "crates/chronograph-python/Cargo.toml"
 python-source = "python"
+python-packages = ["chronograph", "_chronograph_networkx"]
 module-name = "chronograph._native"
 locked = true
 strip = true
-# Keep instruction files, benchmarks and evidence out of the sdist (the wheel only packs
-# python/chronograph and the extension module).
+# Keep instruction files, benchmarks and evidence out of the sdist (the wheel only packs the
+# packages of python/ and the extension module).
 exclude = [
     { path = "CHRONOGRAPH.md", format = "sdist" },
     { path = "START_HERE.md", format = "sdist" },

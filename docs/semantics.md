@@ -1444,6 +1444,12 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   or `MultiGraph` for a multigraph, with keys) with all attributes; weights go to the `weight` edge
   attribute (`weight=None` leaves them out, and an edge attribute with the same name raises
   `InvalidValueError`).
+- The package registers itself as the backend `chronograph` of NetworkX ([page](networkx.md);
+  [decision 117](decisions.md)). A function that it offers gives what NetworkX gives for the same graph: type, keys,
+  order, values and errors. What it cannot give so, it refuses with a reason, and NetworkX runs the call or raises.
+  A snapshot in the place of a graph stands for `to_networkx(snapshot)`: its nodes are its IDs in their order, and
+  every node lists its neighbors in that order. A conversion is kept with its NetworkX graph by NetworkX's
+  protocol, so it ends with every change that NetworkX learns of.
 - `from_arrow(edges, nodes=None, ...)` and `to_arrow(snapshot, ...)` convert tables, and so the data
   frames of Polars, pandas and others; see [Arrow tables](#arrow-tables).
 - `to_csr(snapshot, *, weight=None, reverse=False)` gives the edges as arrays in compressed sparse rows, a

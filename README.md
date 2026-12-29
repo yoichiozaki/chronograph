@@ -59,7 +59,7 @@ assert live.at(outage.commit("closure, again")).mode == "incremental"
 
 You can do each of these jobs with other software, and each time something about it is hard: a copy of the graph for
 every scenario, a dynamic algorithm that knows only the last state, Git conflicts where nothing is wrong, inferences that
-stay when their reason is gone. [Compared with other tools](docs/alternatives.md) goes through eighteen jobs: how others do
+stay when their reason is gone. [Compared with other tools](docs/alternatives.md) goes through nineteen jobs: how others do
 them, what is hard about that, what Chronograph does instead, and when you should take the other tool.
 
 Most of them are measured with the tools themselves, on a network of 20,000 nodes and 120,000 edges and on 10,000 triples.
@@ -68,18 +68,19 @@ All tools must give the same answers:
 <!-- ALTERNATIVES summary:START -->
 | | Chronograph | The best of the others | |
 | --- | ---: | ---: | --- |
-| A what-if scenario: ten changes to a network, and which distances they change | 0.051 ms | NetworKit: 0.12 ms | **2.3 times** less |
-| One change of a stream, and a distance after it | 5.8 µs | NetworKit: 4.9 µs | 1.2 times more |
+| A what-if scenario: ten changes to a network, and which distances they change | 0.043 ms | NetworKit: 0.085 ms | **2.0 times** less |
+| One change of a stream, and a distance after it | 4.9 µs | NetworKit: 4.1 µs | 1.2 times more |
 | Memory for one more version | 15 KiB | pyrsistent: 13 KiB | 1.2 times more |
-| What has changed between two versions | 0.0033 ms | SciPy: 1.5 ms | **440 times** less |
-| Another version in a repository on disk | 1.3 ms | DoltLite: 0.49 ms | 2.5 times more |
-| The answer of a SPARQL query after a change | 0.13 ms | Oxigraph: 1.8 ms | **13 times** less |
-| The answer of a Cypher query after a change | 0.054 ms | Ladybug: 2.7 ms | **50 times** less |
-| All inferences (OWL 2 RL) after a change | 0.58 ms | reasonable: 167 ms | **290 times** less |
-| A SHACL report after a change | 0.018 ms | pySHACL: 281 ms | **16,000 times** less |
-| Reading a Turtle file | 9.0 ms | Oxigraph: 14 ms | **1.6 times** less |
-| All distances in a graph that does not change | 8.9 ms | NetworKit: 5.4 ms | 1.6 times more |
-| PageRank of a graph that does not change | 14 ms | NetworKit: 3.4 ms | 4.0 times more |
+| What has changed between two versions | 0.0030 ms | SciPy: 1.1 ms | **370 times** less |
+| Another version in a repository on disk | 1.4 ms | DoltLite: 0.44 ms | 3.1 times more |
+| Code for NetworkX as it is: betweenness from 100 nodes | 90 ms | nx-parallel: 3,607 ms | **40 times** less |
+| The answer of a SPARQL query after a change | 0.10 ms | Oxigraph: 1.5 ms | **15 times** less |
+| The answer of a Cypher query after a change | 0.038 ms | Ladybug: 2.1 ms | **54 times** less |
+| All inferences (OWL 2 RL) after a change | 0.51 ms | reasonable: 128 ms | **250 times** less |
+| A SHACL report after a change | 0.011 ms | pySHACL: 181 ms | **17,000 times** less |
+| Reading a Turtle file | 7.7 ms | Oxigraph: 12 ms | **1.6 times** less |
+| All distances in a graph that does not change | 7.5 ms | NetworKit: 5.2 ms | 1.4 times more |
+| PageRank of a graph that does not change | 11 ms | NetworKit: 2.5 ms | 4.6 times more |
 <!-- ALTERNATIVES summary:END -->
 
 What follows a change is much cheaper than to compute again; what is computed once is not. **[See it in your
@@ -100,6 +101,7 @@ a town, by hand on the left and with Chronograph on the right.
 | Queries | [`cg.query(snapshot, text, params)`](docs/query.md) on any version and [`cg.execute(graph, text, params)`](docs/query.md#changing-a-workspace) on a workspace: an openCypher subset (patterns with labels, types and variable-length trails, `WHERE`, `WITH`, `UNWIND`, `OPTIONAL MATCH`, `UNION`, `CASE`, aggregation, ordering, parameters) with `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` and `FOREACH` applied atomically and deterministically (the revised semantics of Green et al., checked with the openCypher TCK); [SPARQL 1.1](docs/sparql.md) queries and updates over RDF, with the triple terms and annotations of SPARQL 1.2. For both languages, [standing queries](docs/standing-queries.md) kept current across versions with row-level change feeds, and [`query_history`](docs/recipes.md#ask-when-something-was-the-case): which rows a query has had in the past, and when. |
 | Knowledge graphs | [RDF 1.2](docs/rdf.md) interchange (N-Triples, N-Quads, Turtle, TriG, RDF/XML and JSON-LD, with triple terms and annotations; RDFC-1.0 canonicalization): every triple is a keyed parallel edge, so ontology releases diff, merge and branch like any graph, also [as files in Git](docs/git.md); incremental [Datalog](docs/datalog.md) with recursion, stratified negation, aggregates and explanations; RDFS and OWL 2 RL [reasoning, ontology alignment, coherence repair and integration](docs/ontology.md); [SHACL validation](docs/shacl.md) with constraints written in SPARQL and recursive shapes. Checked with the W3C test suites and against rdflib, owlrl and pyshacl. |
 | Algorithm library | [`chronograph.algorithms`](docs/library.md): more than 300 static algorithms in the spirit of NetworkX on any snapshot — paths (also with fractional or negative costs and time-respecting paths), distances, components, centralities, clustering, communities (Louvain, Leiden, label propagation, ...), matchings, flows and cuts, cliques, coloring, isomorphism and Weisfeiler–Lehman hashing, spectral measures, planarity, chordal graphs and tree decompositions, traveling salesman tours, random walks and personalized PageRank, layouts, operators, [exact linear programming](docs/linear-programming.md) with verified certificates and warm starts, and multicommodity flows — plus [`chronograph.generators`](docs/library.md#generators) (40 classic, named and seeded random graphs). Deterministic (ties by ID, explicit seeds) and checked against NetworkX's pure-Python implementations, brute force and exact linear algebra. |
+| NetworkX backend | Code written for NetworkX [runs natively as it is](docs/networkx.md), with `backend="chronograph"` or with [the settings](docs/networkx.md#settings) of NetworkX for a whole program: 247 functions, which give what NetworkX gives, the order of the nodes and the choice among equal results included. And every version is a graph for them: `nx.pagerank(version)`. |
 | Persistence and interop | Canonical, versioned, checksummed [snapshot format](docs/format.md); atomic `save`/`load`; pickling; `from_edges`, `from_networkx`, `to_networkx` (multigraphs and attributes included); [`from_arrow` and `to_arrow`](docs/semantics.md#arrow-tables) for PyArrow tables and the data frames of Polars, pandas and DuckDB; [`to_csr`](docs/recipes.md#hand-a-version-to-scipy-igraph-rustworkx-or-networkit), arrays for SciPy, igraph, rustworkx and NetworKit; [`rdf.from_rdflib` and `rdf.to_rdflib`](docs/rdf.md#rdflib-graphs). |
 | Browsers and GPUs | A dependency-free [WebAssembly build](docs/wasm.md) with a JSON API and the in-browser [Playground](https://yoichiozaki.github.io/chronograph/playground/); [GPU kernels](docs/gpu.md) (wgpu: Vulkan, DirectX 12, Metal) for breadth-first levels, shortest paths and components (exact) and PageRank. |
 | Python | Typed (`py.typed`, stubs verified with `mypy.stubtest`), exception classes that also subclass the built-ins, GIL released during native work, thread-safe workspaces; Ctrl+C and [time limits](docs/python-api.md#stopping-long-calls) stop a call and leave nothing half-done; CPython 3.11–3.15 and free-threaded 3.14t/3.15t. |

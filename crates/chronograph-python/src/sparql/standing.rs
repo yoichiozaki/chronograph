@@ -120,9 +120,7 @@ impl Standing {
     /// The indexed snapshot.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// Move to a descendant.

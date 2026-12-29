@@ -709,6 +709,11 @@ convert in both directions
 `None` values are skipped); `to_networkx` always includes attributes, and `weight=None` leaves the
 weights out, for example when a float `weight` attribute travels as an attribute.
 
+Often neither is needed. The functions of NetworkX take a snapshot in the place of a graph
+(`nx.pagerank(base)`), and run natively on your own NetworkX graphs with `backend="chronograph"`
+([NetworkX backend](networkx.md)). For them, a snapshot has the methods `is_directed()` and
+`is_multigraph()`, which say the same as its properties `directed` and `multigraph`.
+
 ### Tables and data frames
 
 `cg.from_arrow(edges, nodes=None, *, source="source", target="target", weight="weight", key="key",

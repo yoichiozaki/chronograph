@@ -120,6 +120,7 @@ class SiteBuild(unittest.TestCase):
             "Alex Crichton",
             "Amanieu",
             "Unicode Character Database",
+            "NetworkX Developers",
         ):
             self.assertIn(component, text)
         self.assertNotIn("pyo3", text.lower())

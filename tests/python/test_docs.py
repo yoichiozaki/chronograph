@@ -1,7 +1,7 @@
 """Runs every ``python`` code block of the README, of ``docs/*.md`` and of the page on PyPI
 (``python/README.md``) against the installed package. The blocks of one file share a namespace and run
-in order, like a notebook, so a page can build on its earlier examples. Tracebacks point at the
-Markdown line of the failing statement.
+in order, like a notebook, so a page can build on its earlier examples. Those of the page on PyPI stand
+alone. Tracebacks point at the Markdown line of the failing statement.
 
 Blocks that need a package that is not installed (NetworkX, rdflib, PyArrow, Polars, pandas, SciPy and other
 graph libraries) are left out, unless ``CHRONOGRAPH_REQUIRE_NETWORKX=1``, ``..._ARROW=1``, ``..._SCIPY=1`` or
@@ -193,8 +193,11 @@ class Documentation(unittest.TestCase):
             if not found:
                 continue
             with self.subTest(page=path.name):
-                namespace: dict[str, object] = {"__name__": f"docs_{path.stem.replace('-', '_')}"}
+                start: dict[str, object] = {"__name__": f"docs_{path.stem.replace('-', '_')}"}
+                namespace = dict(start)
                 for line, code in found:
+                    if path.parent.name == "python":
+                        namespace = dict(start)
                     needed = [package for package, (name, _) in OPTIONAL.items() if name.search(code)]
                     missing = [package for package in needed if importlib.util.find_spec(package) is None]
                     for package in missing:
