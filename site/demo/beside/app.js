@@ -20,7 +20,7 @@ const app = $("app");
 const style = getComputedStyle(app);
 const colour = Object.fromEntries(["ground", "water", "untried", "none", "later", "never"].map((name) => [name, style.getPropertyValue(`--${name}`).trim()]));
 const number = (n) => Math.round(n).toLocaleString("en-US");
-const count = (n, one, many = `${one}s`) => `${number(n)} ${n === 1 ? one : many}`;
+const count = (n, one, many = `${one}s`) => `${number(n)} ${Math.round(n) === 1 ? one : many}`;
 const seconds = (s) => (s < 9.95 ? `${s.toFixed(1)} s` : s < 119.5 ? `${number(s)} s` : `${number(s / 60)} min`);
 /** Delays on the map, which are longer than waiting times: "41 seconds", "3 minutes". */
 const delay = (s) => (s < 1 ? "less than a second" : s < 90 ? count(s, "second") : s < 5400 ? count(s / 60, "minute") : s < 172800 ? count(s / 3600, "hour") : count(s / 86400, "day"));
