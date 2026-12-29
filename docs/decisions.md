@@ -3978,7 +3978,7 @@ order.
        and the guide says so.
      - **Limits count while facts are collected.** An update can collect more changes than it keeps, because some cancel each other. If
        these alone are more than the limit, it starts afresh, and the fresh evaluation decides whether the limit is passed.
-133. **What people miss first, third part (0.5, #849, #850, #852, #855, #856, #862, #864, #887, #890, #905, #909).**
+133. **What people miss first, third part (0.5, #849 to #852, #855, #856, #862, #864, #887, #890, #905, #909).**
      - **A plan comes from the code that runs the query.** `explain` calls the function that chooses the lookups, and the counts are noted
        by the matcher and the operators themselves, so it cannot say anything else than what happens. The names and types of its fields
        are public API. Its text and the steps that a query has are not, because better choices must stay possible. An index that the
@@ -4001,6 +4001,9 @@ order.
        can delete the lock of somebody who lives, a writer asks for its own lock directly before it moves the ref.
      - **A repository that is not there any more is an error**, and no writer creates its directories again. An empty mount point looks like
        a repository without refs, and a new history in it would be lost as soon as the volume is back.
+     - **What an integration makes goes into one graph**, by default that of the first ontology, and what this graph had before stays, also the
+       correspondences of an earlier run. Whoever makes the model anew clears the graph first. Correspondences are values: a repair
+       takes them out of the alignment and never out of a graph.
      - **A limit for queries in shapes makes updates look at more.** A step in the middle of a query can give too many rows although the result
        does not change. So a validator with `max_solutions` runs its queries again for every focus node, and one without does not.
      - **A wrong `--contexts` stops a merge** and does not lead to a merge of the lines, as a document that cannot be read does: the mistake

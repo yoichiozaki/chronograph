@@ -1237,6 +1237,9 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Small versions of a long history**: indexes and searches on a small version take time and memory for its own nodes and edges, no
   longer for every name that the history has had. In a branch of ten nodes after an import of 100,000, `triangles` took
   749 microseconds and takes 1.8 (#856).
+- **Ontologies that are graphs of one dataset**: `ontology.align`, `repair` and `integrate` take `left_graph` and `right_graph`: the default
+  graph, a named graph, or several that are read as one, also of one snapshot. `integrate` takes `graph`, the graph that gets the
+  result ([guide](docs/ontology.md#two-ontologies-in-one-dataset), #851).
 - **Limits for shapes, and two more variables**: `max_solutions=` of `shacl.validator` and `shacl.history` bounds what each step of a
   SPARQL constraint may give, also when the validator follows a version; the error names the shape. Constraints may use
   `$currentShape` and `GRAPH $shapesGraph`, so all 23 tests of the W3C for SHACL-SPARQL pass (#852).

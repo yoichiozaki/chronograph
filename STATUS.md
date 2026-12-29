@@ -21,7 +21,7 @@ people and cloud agents can work at the same time.
   through the whole CI into `main`.
 - Two naive interpreters, for SPARQL and for Cypher, came out of the first round and are tests now (decision 127).
 
-**First batch into `main`:** the issues #827, #828, #831 to #834, #839 to #843, #849, #850, #852, #854 to #866, #870, #884, #886 to #890, #897 to #899,
+**First batch into `main`:** the issues #827, #828, #831 to #834, #839 to #843, #849 to #852, #854 to #866, #870, #884, #886 to #890, #897 to #899,
 #905 and #907 to #909.
 
 ## Beside other tools (2026-12-29)

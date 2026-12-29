@@ -2077,7 +2077,14 @@ def _ontology_history(
 ) -> _QueryHistory: ...
 def _ontology_rules(profile: str) -> list[tuple[str, str, bool, str]]: ...
 def _ontology_align(
-    a: Snapshot, b: Snapshot, threshold: FloatInput, structural: bool, properties: bool, subsumptions: bool
+    a: Snapshot,
+    b: Snapshot,
+    threshold: FloatInput,
+    structural: bool,
+    properties: bool,
+    subsumptions: bool,
+    left_graphs: Sequence[str | None],
+    right_graphs: Sequence[str | None],
 ) -> list[_OntologyCorrespondence]: ...
 def _ontology_evaluate(
     found: Sequence[_OntologyCorrespondence], reference: Sequence[_OntologyCorrespondence]
@@ -2090,6 +2097,8 @@ def _ontology_repair(
     profile: str,
     exact_limit: SupportsIndex,
     max_nodes: SupportsIndex,
+    left_graphs: Sequence[str | None],
+    right_graphs: Sequence[str | None],
 ) -> _OntologyRepair: ...
 def _ontology_integrate(
     a: Snapshot,
@@ -2103,6 +2112,9 @@ def _ontology_integrate(
     vocabulary: str,
     provenance: str,
     message: str,
+    left_graphs: Sequence[str | None],
+    right_graphs: Sequence[str | None] | None,
+    graph: Sequence[str | None],
 ) -> tuple[Snapshot, Snapshot, list[_OntologyCorrespondence], _OntologyRepair | None, dict[str, int | list[str]]]: ...
 def _ontology_generate(
     seed: SupportsIndex,

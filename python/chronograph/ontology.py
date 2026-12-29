@@ -532,6 +532,8 @@ def align(
     a: Snapshot,
     b: Snapshot,
     *,
+    left_graph: GraphSelection = None,
+    right_graph: GraphSelection = None,
     threshold: FloatInput = 0.6,
     structural: bool = True,
     properties: bool = True,
@@ -554,10 +556,17 @@ def align(
     broken by the source and then the target IRI, keeping confidences of at least ``threshold``.
     ``subsumptions`` adds ``"<"`` / ``">"`` correspondences for classes left without an equivalent
     whose labels contain each other with the same head word. The result depends only on the two
-    snapshots' triples and the options, sorted by kind, source and target.
+    ontologies' triples and the options, sorted by kind, source and target.
 
-    :class:`~chronograph.InvalidValueError` if a parallel edge of a default graph is no triple."""
-    return [_correspondence(c) for c in _ontology_align(a, b, threshold, structural, properties, subsumptions)]
+    ``left_graph`` and ``right_graph`` are the graphs of ``a`` and ``b`` that are the ontologies, as
+    ``graph`` is for :func:`reasoner`: ``None`` for the default graph, the node ID of a named graph, or
+    several that are read as one. ``a`` and ``b`` can be one snapshot. A graph that is not there is
+    empty.
+
+    :class:`~chronograph.InvalidValueError` if a parallel edge of a graph that is read is no triple."""
+    left, right = _graph_names(left_graph), _graph_names(right_graph)
+    found = _ontology_align(a, b, threshold, structural, properties, subsumptions, left, right)
+    return [_correspondence(c) for c in found]
 
 
 def evaluate(
@@ -660,6 +669,8 @@ def repair(
     b: Snapshot,
     alignment: Iterable[Correspondence | Sequence[object]],
     *,
+    left_graph: GraphSelection = None,
+    right_graph: GraphSelection = None,
     method: Literal["auto", "greedy", "exact"] = "auto",
     profile: Profile = "owl-rl",
     exact_limit: SupportsIndex = 40,
@@ -679,10 +690,14 @@ def repair(
       ``exact_limit`` correspondences or the search visits more than ``max_nodes`` nodes.
     * ``"auto"`` is exact when it can be and greedy otherwise, with the ``reason``.
 
+    ``left_graph`` and ``right_graph`` select the graphs of the ontologies, as for :func:`align`. A
+    correspondence that stands in one of them belongs to the ontologies, so it is never removed.
+
     :class:`~chronograph.InvalidValueError` for a confidence outside ``[0, 1]``, a source or a
-    target that is not an absolute IRI, two correspondences with the same axiom, or a parallel edge of
-    a default graph that is no triple."""
-    raw = _ontology_repair(a, b, _raw(alignment), method, profile, exact_limit, max_nodes)
+    target that is not an absolute IRI, two correspondences with the same axiom, or a parallel edge
+    that is read and is no triple."""
+    left, right = _graph_names(left_graph), _graph_names(right_graph)
+    raw = _ontology_repair(a, b, _raw(alignment), method, profile, exact_limit, max_nodes, left, right)
     return _repair(raw)
 
 
@@ -692,11 +707,13 @@ class Integration:
 
     snapshot: Snapshot
     """The integrated ontology: a child of ``a`` with the triples of ``b`` and of the kept
-    correspondences, whose confidence, matcher and provenance are edge attributes."""
+    correspondences, whose confidence, matcher and provenance are edge attributes. The graph that
+    holds it is the ``graph`` of :func:`integrate`."""
     taxonomy: Snapshot
     """The taxonomy view: a simple directed graph with a node per group of equivalent named
     classes, without the terms of RDF, RDFS, OWL and XSD (its smallest IRI; attributes ``members``
-    and ``ontologies``) and an edge from each group to each of its direct superclass groups."""
+    and ``ontologies``, which is empty if only triples that ``graph`` had before mention the group)
+    and an edge from each group to each of its direct superclass groups."""
     correspondences: tuple[Correspondence, ...]
     """The correspondences written, sorted."""
     repair: Repair | None
@@ -713,6 +730,9 @@ def integrate(
     b: Snapshot,
     alignment: Iterable[Correspondence | Sequence[object]],
     *,
+    left_graph: GraphSelection = None,
+    right_graph: GraphSelection | EllipsisType = ...,
+    graph: str | EllipsisType | None = ...,
     repair: bool = True,
     method: Literal["auto", "greedy", "exact"] = "auto",
     profile: Profile = "owl-rl",
@@ -732,10 +752,18 @@ def integrate(
     correspondences as OWL axioms or as SKOS mapping properties. The taxonomy and the report come
     from a reasoner (``profile``) over the result.
 
+    ``left_graph`` and ``right_graph`` select the graphs of the ontologies, as for :func:`align`.
+    Without ``right_graph``, the ontology is the default graph of ``b``, and the named graphs of ``b``
+    are added too, each under its name; with it (``None`` included), no other graph of ``b`` is read.
+    ``graph`` is the graph that gets the triples of both ontologies and of the correspondences
+    (``None`` for the default graph): without it, the graph that ``left_graph`` selects, so several
+    of them need it (:class:`~chronograph.InvalidValueError` otherwise). It keeps the triples it has;
+    the taxonomy and the report count them, and the repair does not read them. Blank nodes of two
+    graphs of one snapshot with the same label are one node.
+
     :class:`~chronograph.InvalidValueError` for the alignments that :func:`repair` rejects, for a
     class and a property correspondence of the same two IRIs that would be one SKOS triple with
-    different evidence, and for a parallel edge of ``b`` or of the default graph of ``a`` that is no
-    triple."""
+    different evidence, and for a parallel edge that is read or in ``graph`` and is no triple."""
     snapshot, taxonomy, kept, repaired, report = _ontology_integrate(
         a,
         b,
@@ -748,6 +776,9 @@ def integrate(
         vocabulary,
         provenance,
         message,
+        _graph_names(left_graph),
+        None if right_graph is ... else _graph_names(right_graph),
+        [] if graph is ... else [graph],
     )
     return Integration(
         snapshot=snapshot,
