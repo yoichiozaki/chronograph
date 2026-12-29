@@ -332,6 +332,13 @@ impl Program {
         Used::new(self.builtins.iter().map(|(b, _)| *b), self.graphs.as_ref())
     }
 
+    pub(crate) fn rel_of(&self, builtin: Builtin) -> Option<RelId> {
+        self.builtins
+            .iter()
+            .find(|(b, _)| *b == builtin)
+            .map(|(_, r)| *r)
+    }
+
     pub(crate) fn clause_text(&self, clause: usize) -> &str {
         let (a, b) = self.clauses[clause];
         &self.text[a..b]
