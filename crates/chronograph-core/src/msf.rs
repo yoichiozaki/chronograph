@@ -55,7 +55,7 @@ use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::structure::WeightedEdge;
-use crate::symbols::{Handle, NO_HANDLE};
+use crate::symbols::{Handle, NO_HANDLE, pair};
 use crate::version::VersionId;
 
 /// The forest edge from a node to its parent; a root is its own parent.
@@ -289,11 +289,6 @@ impl BuildHasher for HandleHash {
 type HandleSet = HashSet<Handle, HandleHash>;
 type HandleMap<V> = HashMap<Handle, V, HandleHash>;
 
-#[inline]
-fn key(a: Handle, b: Handle) -> (Handle, Handle) {
-    if a <= b { (a, b) } else { (b, a) }
-}
-
 /// The update ran out of budget; the caller rebuilds.
 #[derive(Debug)]
 struct OverBudget;
@@ -314,7 +309,7 @@ impl Filter {
     /// Weight of the edge `{y, z}` (previous weight `w`) in the cut phase's graph, `None` if
     /// the edge is not part of it.
     fn weight(&self, y: Handle, z: Handle, w: u64) -> Option<u64> {
-        match self.weights.get(&key(y, z)) {
+        match self.weights.get(&pair(y, z)) {
             Some(&now) => now,
             None => Some(w),
         }
@@ -1006,7 +1001,7 @@ impl SpanningForest {
             let h = i as Handle;
             let edge = |l: Option<&Link>| {
                 l.filter(|l| l.parent != h)
-                    .map(|l| (key(h, l.parent), l.weight()))
+                    .map(|l| (pair(h, l.parent), l.weight()))
             };
             if let Some((e, w)) = edge(old) {
                 edges.entry(e).or_default().0 = Some(w);
@@ -1294,7 +1289,7 @@ mod tests {
         let mut cx = context(&index, &after, u64::MAX);
         let (y, b0) = (h(&after, "y"), h(&after, "b0"));
         let mut filter = Filter::default();
-        filter.weights.insert(key(y, b0), None);
+        filter.weights.insert(pair(y, b0), None);
         cx.cut(y, b0, before.state(), &filter).unwrap();
         // b5-x and b9-y tie on weight; "b5" < "b9" decides.
         assert!(cx.joins(h(&after, "x"), h(&after, "b5")));
@@ -1315,7 +1310,7 @@ mod tests {
         let mut cx = context(&index, &after, u64::MAX);
         let (q, r) = (h(&after, "q"), h(&after, "r"));
         let mut filter = Filter::default();
-        filter.weights.insert(key(q, r), None);
+        filter.weights.insert(pair(q, r), None);
         cx.cut(q, r, before.state(), &filter).unwrap();
         assert_eq!((cx.edges, cx.total, cx.stats.reconnected_edges), (1, 2, 0));
     }

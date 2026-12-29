@@ -26,7 +26,7 @@ use crate::once::Once;
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sha256::{Sha256, hex};
 use crate::slots::{NodeRanks, PerNode, Slots};
-use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
+use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable, pair};
 use crate::version::{
     CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, Own, Tentative,
     VersionId, VersionMeta, is_descendant, kept_beyond, walk_back,
@@ -944,10 +944,10 @@ impl Graph {
 
     #[inline]
     pub(crate) fn key(&self, u: Handle, v: Handle) -> (Handle, Handle) {
-        if self.lineage.directed || u <= v {
+        if self.lineage.directed {
             (u, v)
         } else {
-            (v, u)
+            pair(u, v)
         }
     }
 

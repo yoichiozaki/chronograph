@@ -58,7 +58,7 @@ use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec};
 use crate::slots::{PerNode, Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy};
-use crate::symbols::Handle;
+use crate::symbols::{Handle, pair};
 use crate::version::VersionId;
 
 /// Counters describing how one [`CoreNumbers`] version was produced.
@@ -190,11 +190,6 @@ impl fmt::Debug for CoreNumbers {
     }
 }
 
-#[inline]
-fn key(a: Handle, b: Handle) -> (Handle, Handle) {
-    if a <= b { (a, b) } else { (b, a) }
-}
-
 /// Why an update stopped early; the caller rebuilds with the reason.
 #[derive(Clone, Copy, Debug)]
 enum Abort {
@@ -290,7 +285,7 @@ impl Cx<'_> {
         Ok(adj
             .iter()
             .map(|a| a.node)
-            .filter(|&w| w != h && !skip.contains(&key(h, w)))
+            .filter(|&w| w != h && !skip.contains(&pair(h, w)))
             .collect())
     }
 
@@ -730,7 +725,7 @@ impl Cx<'_> {
             if u == v {
                 continue;
             }
-            gone.insert(key(u, v));
+            gone.insert(pair(u, v));
             self.stats.removed_edges += 1;
             self.remove(old, &gone, u, v)?;
         }
@@ -753,12 +748,12 @@ impl Cx<'_> {
         }
         // Insertions against the target minus the insertions not processed yet.
         let proper = inserted.iter().filter(|(u, v)| u != v);
-        let mut pending: HashSet<_> = proper.map(|&(u, v)| key(u, v)).collect();
+        let mut pending: HashSet<_> = proper.map(|&(u, v)| pair(u, v)).collect();
         for &(u, v) in inserted {
             if u == v {
                 continue;
             }
-            pending.remove(&key(u, v));
+            pending.remove(&pair(u, v));
             self.stats.inserted_edges += 1;
             self.insert(new, &pending, u, v)?;
         }
