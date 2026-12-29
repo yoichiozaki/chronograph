@@ -3860,3 +3860,25 @@ order.
      goes to `main` in one pull request with all required checks. What it costs: if a check fails, one has to find out which
      of the changes it was. So far the message of the failing test said so. Rejected: fewer checks for small changes, because
      several of the small ones had broken something far away.
+130. **What people miss first (0.5, #831 to #834, #839 to #841, #843, #854).** After looking for mistakes, the same models wrote down what
+     somebody misses who comes from another tool. Where a choice was open, we took these ways:
+     - **Cypher does what the TCK says, and rounds once.** `^` always gives a float and goes from the left (`2 ^ 3 ^ 2` is `64.0`), and a
+       sign binds tighter (`-3 ^ 2` is `9.0`). `stDev` and `stDevP` are computed exactly and rounded at the end, as `avg` is, so they do
+       not depend on the order of the rows. The trigonometric functions and `^` are made of basic operations in
+       `algorithms::portable`, because an answer has to have the same bits on Windows, Linux, macOS and in a browser. (The `pow` of
+       MinGW is wrong by up to a hundred units in the last place.)
+     - **`max_rows` counts what each step gives**, not the sum of all, and only rows that somebody needed: a query that stops early
+       because of its `LIMIT` does not fail for what it never looked for. That is what `max_solutions` means in SPARQL.
+     - **The parameters of an update stand everywhere**, also in `INSERT DATA`, where the standard allows no variables. There they are
+       not variables but values, and the text without them is refused as before. Otherwise everybody would write texts by hand, with
+       the quotation marks of others in them.
+     - **`YEAR` and its neighbors answer for a date.** The standard knows them for `xsd:dateTime` only and wants an error for `xsd:date`.
+       No other store that we have tried insists on that, and nobody can want the error.
+     - **Readers stay silent about what they leave out, unless they are asked.** JSON-LD and RDF/XML define that a name without a
+       meaning gives no triple, so it is no mistake of the document. `dropped=` gives a report of the first hundred and the number of
+       all, or an error. The command line, which people read, always says it.
+     - **A weight takes what has `__index__`**, as sizes and seeds do. `True` and `3.0` stay errors, because each of them is more often a
+       mistake than a weight.
+     - **A page that computes for long has its engine in a worker**, and to stop a call means to end the worker. The next one gets the
+       same versions by the requests that made them. A snapshot file would not do: it has no history, so merges, differences and names
+       of versions would be others.
