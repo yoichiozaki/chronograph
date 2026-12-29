@@ -1722,7 +1722,7 @@ MUTATIONS = [
     ),
     Mutation(
         "the labels of blank nodes in the shapes graph decide which constraint comes first",
-        SHACL_SHAPES,
+        "crates/chronograph-core/src/shacl/shapes/triples.rs",
         "        if !stable.is_empty() {",
         "        if false && !stable.is_empty() {",
         "the_names_of_blank_nodes_in_shapes_decide_about_nothing",
@@ -1794,7 +1794,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a cycle of shapes through sh:xone counts as one without negation",
-        SHACL_SHAPES,
+        "crates/chronograph-core/src/shacl/shapes/recursion.rs",
         "add(members, p, p == XONE);",
         "add(members, p, false);",
         "ill_formed_shapes_graphs_are_rejected",

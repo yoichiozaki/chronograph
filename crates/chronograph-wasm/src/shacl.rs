@@ -95,7 +95,7 @@ fn results_json(results: &[ValidationResult]) -> Json {
 
 /// The validation that a request asks for: of the snapshot in the field `data`, with `graph` (the data
 /// graph, see [`Args::graphs`]), or of the entailments of a `reasoner`; against `shapes` or
-/// `shapes_data` (see [`shapes`]).
+/// `shapes_data` (see [`shapes`]), optionally limiting each SPARQL step with `max_solutions`.
 fn validator(
     a: &Args<'_>,
     data: &str,
@@ -105,11 +105,12 @@ fn validator(
     if a.opt("reasoner").is_none() {
         let s = (handles.snapshot)(data)?;
         let shapes = shapes(a, handles.snapshot)?;
-        return Ok(Validator::build_on(
+        return Ok(Validator::build_on_with_limit(
             &s,
             &a.graphs("graph")?,
             &shapes,
             policy,
+            crate::sparql::max_solutions(a)?,
         )?);
     }
     if let Some(other) = [data, "graph"].into_iter().find(|k| a.opt(k).is_some()) {
@@ -121,7 +122,12 @@ fn validator(
     }
     let reasoner = (handles.reasoner)("reasoner")?;
     let shapes = shapes(a, handles.snapshot)?;
-    Ok(Validator::from_reasoner(&reasoner, &shapes, policy)?)
+    Ok(Validator::from_reasoner_with_limit(
+        &reasoner,
+        &shapes,
+        policy,
+        crate::sparql::max_solutions(a)?,
+    )?)
 }
 
 /// The `shacl` kind of `index`: `snapshot` and `graph`, or `reasoner`; `shapes` or `shapes_data`;
@@ -212,6 +218,28 @@ mod tests {
     use crate::testing::{err, ok};
 
     const SHAPES: &str = r#"@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> . ex:S sh:targetClass ex:P ; sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:message \"a name\"@en ] ."#;
+
+    #[test]
+    fn shacl_limits_queries_of_snapshots_and_entailments() {
+        let mut s = Session::new();
+        ok(
+            &mut s,
+            r#"{"op":"rdf_parse","format":"turtle","data":"<urn:a> <urn:p> 1, 2 ."}"#,
+        );
+        ok(&mut s, r#"{"op":"index","kind":"reasoner","snapshot":1}"#);
+        let shapes = r#"@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:S> sh:targetNode <urn:a> ; sh:sparql [ sh:select \"SELECT $this ?value { $this <urn:p> ?value }\" ] ."#;
+        for request in [
+            r#""op":"shacl_validate","data":1"#,
+            r#""op":"index","kind":"shacl","reasoner":2"#,
+        ] {
+            let e = err(
+                &mut s,
+                &format!(r#"{{{request},"shapes_data":"{shapes}","max_solutions":1}}"#),
+            );
+            assert_eq!(e.at("name"), &Json::Str("LimitExceededError".into()));
+            assert!(e.at("message").to_text().contains("urn:S"));
+        }
+    }
 
     #[test]
     fn shacl_indexes_build_move_read_and_report() {

@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, NoReturn, TypedDict
+from typing import Literal, NamedTuple, NoReturn, SupportsIndex, TypedDict
 
 from chronograph._errors import InvalidValueError
 from chronograph._native import (
@@ -347,6 +347,7 @@ def validator(
     *,
     policy: Literal["conservative", "dynamic"] = "conservative",
     graph: GraphSelection = None,
+    max_solutions: SupportsIndex | None = None,
 ) -> Validator:
     """Validates ``data`` (a snapshot that holds RDF) against ``shapes`` (:class:`Shapes`, or a
     snapshot whose default graph is the shapes graph) and returns a :class:`Validator` that
@@ -359,6 +360,10 @@ def validator(
     :meth:`~chronograph.ontology.Reasoner.materialize` makes, without making it. The reasoner reads
     the graphs it was made for, so ``graph`` is left out, and moves along under its own policy.
 
+    ``max_solutions`` bounds the solutions any step of each SPARQL query may produce, also on
+    updates. Beyond it :class:`~chronograph.LimitExceededError` names the shape. The previous
+    validator stays usable. By default there is no limit.
+
     :class:`~chronograph.GraphKindError` unless ``data`` is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown policy, a ``graph`` that is neither an
     IRI nor a blank node, no graph at all, a ``graph`` with a reasoner, an ill-formed shapes
@@ -370,5 +375,5 @@ def validator(
     if isinstance(data, Reasoner):
         if graph is not None:
             raise InvalidValueError("a reasoner has the graphs that it was made for: leave graph out")
-        return Validator(_shacl_validator_of_reasoner(data._native, shapes._native, policy))
-    return Validator(_shacl_validator(data, shapes._native, policy, _graph_names(graph)))
+        return Validator(_shacl_validator_of_reasoner(data._native, shapes._native, policy, max_solutions))
+    return Validator(_shacl_validator(data, shapes._native, policy, _graph_names(graph), max_solutions))

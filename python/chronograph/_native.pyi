@@ -1949,9 +1949,15 @@ def _shacl_shapes(
     source: Snapshot | str | Buffer, format: str | None, base: str | None, graphs: Sequence[str | None]
 ) -> _ShaclShapes: ...
 def _shacl_validator(
-    snapshot: Snapshot, shapes: _ShaclShapes, policy: Policy, graphs: Sequence[str | None]
+    snapshot: Snapshot,
+    shapes: _ShaclShapes,
+    policy: Policy,
+    graphs: Sequence[str | None],
+    max_solutions: SupportsIndex | None = None,
 ) -> _ShaclValidator: ...
-def _shacl_validator_of_reasoner(reasoner: _Reasoner, shapes: _ShaclShapes, policy: Policy) -> _ShaclValidator: ...
+def _shacl_validator_of_reasoner(
+    reasoner: _Reasoner, shapes: _ShaclShapes, policy: Policy, max_solutions: SupportsIndex | None = None
+) -> _ShaclValidator: ...
 
 # Ontology toolkit (wrapped by chronograph.ontology).
 

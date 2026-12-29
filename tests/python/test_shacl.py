@@ -199,14 +199,13 @@ PYSHACL_ACCEPTS = {
     "beyond/select-query-this-star",
     "beyond/select-query-valid-ask",
     "beyond/select-query-valid-from",
-    # It supports the optional variable.
-    "beyond/pre-binding-limitations-currentShape",
 }
 # Those that pyshacl rejects although they are well-formed.
 PYSHACL_REJECTS = {
     "well-formed/PATH-position",  # ?PATHS is another variable
     "well-formed/components",  # a component without a validator is ignored
     "well-formed/pre-binding-limitations",  # MINUS, VALUES and SERVICE in a string
+    "well-formed/pre-binding-limitations-shapesGraph",  # pyshacl has no $shapesGraph
     "well-formed/sparql-constraints",  # the empty prefix
 }
 
@@ -398,6 +397,29 @@ class ShaclApiTests(unittest.TestCase):
         self.assertEqual(changes, shacl.ValidationChanges(v2.version_id, tuple(v2.results), (r,)))
         self.assertEqual(v2.changes(v1), shacl.ValidationChanges(v1.version_id, (r,), tuple(v2.results)))
         self.assertEqual(v2.changes(v2), shacl.ValidationChanges(v2.version_id, (), ()))
+
+    def test_query_limit_survives_moves_and_a_failed_update(self) -> None:
+        shapes = shacl.Shapes(
+            PREFIXES
+            + f"""ex:S sh:targetSubjectsOf ex:p ;
+                sh:sparql [ sh:select "SELECT $this ?value {{ $this <{EX}p> ?value }}" ] ."""
+        )
+        g = cg.Graph(directed=True, multigraph=True)
+        start = g.commit()
+        rdf.load_into(g, PREFIXES + "ex:a ex:p ex:x . ex:b ex:p ex:y .", "turtle")
+        one_each = g.commit()
+        rdf.load_into(g, PREFIXES + "ex:a ex:p ex:x, ex:z . ex:b ex:p ex:y .", "turtle")
+        two = g.commit()
+        for source in (start, ontology.reasoner(start)):
+            with self.assertRaisesRegex(TypeError, "max_solutions"):
+                shacl.validator(source, shapes, max_solutions=True)
+            limited = shacl.validator(source, shapes, max_solutions=1)
+            moved = copy.deepcopy(limited.with_policy("dynamic")).at(one_each)
+            self.assertCountEqual([r.value for r in moved.results], [EX + "x", EX + "y"])
+            with self.assertRaisesRegex(cg.LimitExceededError, EX + "S"):
+                moved.at(two)
+            self.assertEqual(moved.results, shacl.validator(one_each, shapes).results)
+        self.assertEqual(shacl.validator(two, shapes).result_count, 3)
 
     def test_queries_report_values_messages_and_failures(self) -> None:
         def shapes(select: str) -> str:

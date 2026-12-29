@@ -927,15 +927,17 @@ fresh build's and are not exposed.
   dynamic also maintains removals. The same lineage and descendant rules apply. A move that
   exceeds its [budget](#work-budgets) rebuilds. A query without an incremental plan (for example
   a path with `+` or a call to `RAND`) rebuilds with a reason on every move.
-- **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None)`,
+- **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None, max_solutions=None)`,
   directed multigraphs holding RDF; `GraphKindError` otherwise; see [SHACL](shacl.md)) holds the
   SHACL validation of the data graph (the default graph, a named graph or a union of
   graphs), or of everything that an `ontology.Reasoner` given as `data` entails, with `conforms`,
   `results` (sorted `ValidationResult` tuples, a multiset), `results_for(node)`,
   `focus_node_count`, `report()` and `changes(other)`
   ([below](#differences-between-two-versions-of-an-index)), and the members and `at(target)` rules
-  above. The results
-  always equal a fresh validation of the version. An update validates again the (shape, focus
+  above. `max_solutions` bounds each step of each SPARQL query, including on updates; exceeding it
+  raises `LimitExceededError` naming the shape. Only the data moves: `GRAPH $shapesGraph` reads
+  the original shapes graph. The results always equal a fresh validation of the version.
+  An update validates again the (shape, focus
   node) pairs whose targets or reads a changed triple touches, found by a backward search along
   the shapes' paths and the patterns of their [SPARQL queries](shacl.md#incremental-validation) over
   the target version. Conservative rebuilds with a reason when a commit removes a triple whose
