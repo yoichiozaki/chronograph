@@ -162,14 +162,16 @@ fn _sparql_boolean(value: bool, format: &str) -> PyResult<String> {
     written(Ok(QueryResult::Boolean(value)), format).map_err(to_py_err)
 }
 
-/// Runs an update request on the workspace ``graph`` (see ``chronograph.sparql.update``) and
+/// Runs an update request with node ID bindings on ``graph`` (see ``chronograph.sparql.update``) and
 /// returns ``(operations, deleted, inserted)``. On error the workspace is unchanged.
 #[pyfunction]
-#[pyo3(signature = (graph, text, base=None, now=None, seed=0, max_solutions=None))]
+#[pyo3(signature = (graph, text, bindings=Vec::new(), base=None, now=None, seed=0, max_solutions=None))]
+#[allow(clippy::too_many_arguments)]
 fn _sparql_update(
     py: Python<'_>,
     graph: PyRef<'_, PyGraph>,
     text: &str,
+    bindings: Vec<(String, String)>,
     base: Option<String>,
     now: Option<String>,
     #[pyo3(from_py_with = arg::seed)] seed: u64,
@@ -177,6 +179,7 @@ fn _sparql_update(
 ) -> PyResult<(usize, usize, usize)> {
     let options = UpdateOptions {
         base,
+        bindings: self::bindings(bindings)?,
         now,
         seed,
         max_solutions,

@@ -1453,7 +1453,9 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   JSON-LD expansion uses only the contexts supplied by the caller. The writer uses full IRIs and
   rejects triple terms and directional language-tagged literals, which JSON-LD 1.1 cannot express.
   `chronograph.sparql` queries such snapshots and updates such workspaces with SPARQL 1.1,
-  atomically; see [SPARQL](sparql.md).
+  atomically. Query parameters also bind variables in every operation of an update, including
+  ground data and graph names. Date functions and casts extend SPARQL to `xsd:date` where the
+  requested part exists; see [SPARQL](sparql.md).
 - Ontologies: `chronograph.ontology` reasons over such snapshots with RDFS and OWL 2 RL (a
   `Reasoner` is a Datalog index with the same `at(target)` rules), aligns and repairs ontologies
   and integrates them with provenance; see [Ontologies](ontology.md).

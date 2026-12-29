@@ -444,6 +444,7 @@ def _no_result_set(result: object) -> Exception:
 def update(
     graph: Graph,
     text: str,
+    params: Mapping[str, Param] | None = None,
     *,
     base: str | None = None,
     now: datetime.datetime | str | None = None,
@@ -460,8 +461,12 @@ def update(
     annotations fold into edge attributes where they can. Everything that RDF does not see stays as
     it is: weights, attributes of nodes, nodes without triples and edges that are no triples; a
     blank node with such data, or connected to one that has some, keeps its label.
-    Options and errors as for :func:`query`."""
+
+    ``params`` takes the same values as :func:`query` and binds variables in every operation,
+    including ``INSERT DATA`` and ``DELETE DATA``. A parameter naming a graph must be an IRI. Blank nodes in
+    parameters refer to the workspace labels. Other options and errors as for :func:`query`."""
+    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
     if isinstance(now, datetime.datetime):
         now = now.isoformat()
-    operations, deleted, inserted = _sparql_update(graph, text, base, now, seed, max_solutions)
+    operations, deleted, inserted = _sparql_update(graph, text, bindings, base, now, seed, max_solutions)
     return UpdateResult(operations, deleted, inserted)
