@@ -1,8 +1,8 @@
 import { emptyMarks, FEATURED, graphsIn, lacksAnother, needsAnother, nodeValues, template, valueName, visualize, visualizeRows } from "./algorithms.js";
 import { ChronographError } from "./chronograph.js";
-import { $, field, h, jsonInput, setStatus, showError } from "./dom.js";
+import { $, field, h, jsonInput, resultTable, setStatus, showError } from "./dom.js";
 import { StoppedError } from "./engine.js";
-import { fieldText, formatCell, formatNumber, formatPretty, formatValue, largestFirst, truncate } from "./values.js";
+import { fieldText, formatNumber, formatPretty, formatValue, largestFirst, truncate } from "./values.js";
 
 const QUERIES = [
   ["Fastest links", "MATCH (a)-[r]-(b) WHERE id(a) < id(b)\nRETURN id(a) AS a, id(b) AS b, weight(r) AS weight\nORDER BY weight, a LIMIT 8", "{}"],
@@ -91,8 +91,7 @@ export function createTools(page) {
       const shown = result.rows.slice(0, 500);
       answer("query", asked, rec, visualizeRows(result, rec), [
         h("p", { class: "muted small" }, `${result.rows.length} row(s) in ${ms.toFixed(1)} ms${shown.length < result.rows.length ? `; the first ${shown.length} are shown` : ""}`),
-        h("table", {}, h("thead", {}, h("tr", {}, result.columns.map((c) => h("th", {}, c)))),
-          h("tbody", {}, shown.map((row) => h("tr", {}, row.map((v) => h("td", {}, truncate(formatCell(v), 1000))))))),
+        resultTable(result.columns, shown),
       ]);
     } catch (e) {
       if (e instanceof StoppedError) throw e;

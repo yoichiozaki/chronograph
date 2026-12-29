@@ -1,7 +1,12 @@
 import { emptyMarks } from "./algorithms.js";
-import { $, describe, h, setStatus, showError } from "./dom.js";
+import { $, describe, h, jsonInput, nameIn, resultTable, setStatus, showError } from "./dom.js";
 import { StoppedError } from "./engine.js";
-import { edgeKey, fieldText, formatBound, readText } from "./values.js";
+import { chooseNodes, indexFound, indexName, indexNodes, markIndex } from "./indexes.js";
+import { fieldText, formatBound } from "./values.js";
+
+/** The fields that name nodes, each with what the page calls it. */
+const NODE_FIELDS = { source: "Source node", sink: "Sink node", root: "Root node" };
+const MOST_ROWS = 500;
 
 /** The live index that follows the commits of a branch. */
 export function createLiveIndex(page) {
@@ -9,40 +14,28 @@ export function createLiveIndex(page) {
 
   function logIndex(label, info) {
     const s = info.stats ?? {};
+    const found = indexFound({ ...info, kind: S.index.kind });
     const counters = Object.entries(s).filter(([k, v]) => k !== "reason" && v !== 0 && v !== false).map(([k, v]) => `${k}=${v}`).join(" ");
     $("index-log").prepend(h("li", {}, h("span", { class: `mode ${info.mode}` }, info.mode), ` v${info.version} — ${label}`,
       s.reason ? h("div", { class: "stats" }, `reason: ${s.reason}`) : null,
       h("div", { class: "stats" }, counters || "no work counters"),
+      found ? h("div", { class: "stats" }, found) : null,
       info.error_bound !== undefined ? h("div", { class: "stats" }, `L1 error bound ${formatBound(info.error_bound)}`) : null));
-  }
-
-  /** What the live index maintains, in words. */
-  function indexName({ kind, source }) {
-    if (kind === "shortest_paths") return `shortest paths from ${fieldText(source)}`;
-    return kind === "components" ? "connected components" : "PageRank";
   }
 
   function renderIndexState() {
     $("index-state").textContent = S.index ? `Following “${S.index.branch}”: ${indexName(S.index)}, at v${S.index.version}.` : "No index follows this graph.";
+    const { rows, columns } = S.index?.table ?? {};
+    $("index-result").replaceChildren(...(rows ? [
+      h("p", { class: "muted small" }, `${rows.length} row(s) at v${S.index.version}${rows.length > MOST_ROWS ? `; the first ${MOST_ROWS} are shown` : ""}`),
+      resultTable(columns, rows.slice(0, MOST_ROWS)),
+    ] : []));
   }
 
-  /** The marks of an index, which belong to the version the index is at. */
-  async function indexMarks({ index, version, kind, source }) {
-    const data = await page.engine.call("index_read", { index });
-    const marks = emptyMarks(version);
-    if (kind === "shortest_paths") {
-      const { directed } = head(); // as all versions of its lineage
-      marks.values = new Map(data.distances);
-      for (const [child, parent] of data.tree) marks.edges.add(edgeKey(parent, child, directed));
-      marks.label = `distance from ${fieldText(source)} (index)`;
-    } else if (kind === "components") {
-      marks.groups = data.components;
-      marks.label = "components (index)";
-    } else {
-      marks.values = new Map(data.scores);
-      marks.label = "PageRank (index)";
-    }
-    return marks;
+  /** What an index has at its version: the marks, and for a query the table. */
+  async function readIndex(index) {
+    const data = await page.engine.call("index_read", { index: index.index });
+    return { marks: markIndex(data, index, head().directed), table: index.kind === "standing_query" ? data : null };
   }
 
   /** Shows the fields of the chosen kind of index only. */
@@ -51,26 +44,33 @@ export function createLiveIndex(page) {
     for (const label of document.querySelectorAll("[data-index]")) label.hidden = !label.dataset.index.split(" ").includes(kind);
   }
 
+  /** What the engine is asked for: the fields of this kind only. What is left in the field of another kind is
+   * not read, whether or not it is an ID. */
+  function indexRequest({ kind, policy, nodes, query, params, selected }, rec) {
+    const request = { snapshot: rec.snapshot, kind };
+    if (kind === "components") request.weak = rec.directed;
+    if (kind !== "pagerank") request.policy = policy;
+    if (kind === "standing_query") Object.assign(request, { query, params: jsonInput(params, "Parameters") });
+    // An empty field names no node.
+    const typed = indexNodes(kind).map((name) => [name, nodes[name] === "" ? undefined : nameIn(nodes[name], NODE_FIELDS[name])]);
+    return Object.assign(request, chooseNodes(kind, Object.fromEntries(typed), { ids: content(rec).nodes.map((n) => n.id), selected }));
+  }
+
   /** Builds the chosen index on the branch head. Only a finished one replaces the one before: after
    * a typo in the source that one goes on. */
-  async function buildIndex({ kind, policy, typed, selected }) {
+  async function buildIndex(asked) {
     showError("index-error", null);
     const rec = head();
-    const fields = { snapshot: rec.snapshot, kind };
-    if (kind === "components") fields.weak = rec.directed;
-    if (kind !== "pagerank") fields.policy = policy;
+    const { kind, nodes } = asked;
     let info;
-    let marks;
-    let source;
+    let built;
     try {
-      // What is left in the field of another kind is not read, whether or not it is an ID.
-      if (kind === "shortest_paths") {
-        // An empty field names no node, so it stands for the selected or the first one.
-        source = typed === "" ? selected ?? content(rec).nodes[0]?.id ?? "" : readText(typed, "Source node");
-        fields.source = source;
-      }
-      info = await page.engine.call("index", fields);
-      marks = await indexMarks({ ...info, kind, source });
+      const request = indexRequest(asked, rec);
+      info = await page.engine.call("index", request);
+      built = { ...request, ...info, kind };
+      // They depend on the text and the parameters only, so one answer tells them for all versions.
+      if (kind === "standing_query") built.kinds = (await page.engine.call("query", { snapshot: rec.snapshot, query: request.query, params: request.params, typed: true })).kinds;
+      Object.assign(built, await readIndex(built));
     } catch (e) {
       if (info) free([], [info.index]);
       if (e instanceof StoppedError) throw e;
@@ -78,10 +78,13 @@ export function createLiveIndex(page) {
       return;
     }
     dropIndex();
-    S.index = { ...info, kind, source, branch: S.branch, marks };
+    S.index = { ...built, branch: S.branch };
     S.marks = emptyMarks(); // the index is newer than the last run
     // An empty field stays empty: it stands for the node that is selected when the next index is built.
-    if (kind === "shortest_paths" && typed !== "" && $("index-source").value === typed) $("index-source").value = fieldText(source);
+    for (const name of indexNodes(kind)) {
+      const input = $(`index-${name}`);
+      if (nodes[name] !== "" && input.value === nodes[name]) input.value = fieldText(built[name]);
+    }
     logIndex(`${indexName(S.index)}, built on “${rec.message}”`, info);
     renderIndexState();
     await page.viewVersion(rec.version);
@@ -96,9 +99,9 @@ export function createLiveIndex(page) {
     let info;
     try {
       info = await page.engine.call("index_at", { index: S.index.index, snapshot: rec.snapshot });
-      const marks = await indexMarks({ ...S.index, ...info });
+      const read = await readIndex({ ...S.index, ...info });
       free([], [S.index.index]);
-      S.index = { ...S.index, ...info, marks };
+      S.index = { ...S.index, ...info, ...read };
       logIndex(rec.message || "(no message)", info);
       return "";
     } catch (e) {
@@ -123,7 +126,8 @@ export function createLiveIndex(page) {
     $("index-kind").addEventListener("change", () => { showIndexFields(); showError("index-error", null); });
     showIndexFields(); // a browser may restore the choice when the page is loaded again
     $("build-index").addEventListener("click", () => {
-      const asked = { kind: $("index-kind").value, policy: $("index-policy").value, typed: $("index-source").value, selected: S.selected[0] };
+      const nodes = Object.fromEntries(Object.keys(NODE_FIELDS).map((name) => [name, $(`index-${name}`).value]));
+      const asked = { kind: $("index-kind").value, policy: $("index-policy").value, nodes, query: $("index-query").value, params: $("index-params").value, selected: S.selected };
       page.act("Building the index", () => buildIndex(asked));
     });
     $("drop-index").addEventListener("click", () => page.act("Stopping the index", () => {

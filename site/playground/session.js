@@ -7,7 +7,7 @@ function freshState() {
   return {
     commits: new Map(), byHandle: new Map(), branches: new Map(), branchOrder: ["main"], branch: "main", view: null,
     compare: null, pending: [], positions: new Map(), selected: [], cursor: null, marks: emptyMarks(), answers: {}, cache: new Map(),
-    past: new Map(), diffs: new Map(), derived: new Set(), resultDerived: null, index: null, order: 0,
+    past: new Map(), diffs: new Map(), derived: new Set(), resultDerived: null, index: null, merge: null, order: 0,
   };
 }
 
@@ -33,7 +33,8 @@ export function createSession(page) {
     diffs: new Map(), // "old->new" -> diff
     derived: new Set(), // handles of operator results not kept as branches
     resultDerived: null, // the operator result the algorithm panel shows (kept until the next run)
-    index: null, // the live index: { index, version, branch, kind, source, marks }, marks until they are cleared
+    index: null, // the live index: { index, version, branch, kind, marks, table } and what it was built with (see live_index.js), marks until they are cleared
+    merge: null, // the merge that has found conflicts, and what to do about them (see merging.js)
     order: 0,
     transform: { x: 0, y: 0, k: 1 }, // the view; if it shows the whole graph, `fits` is the size of the canvas that it does so in
   };
