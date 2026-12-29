@@ -1,17 +1,19 @@
-//! What a merge that is made again makes of what it has amended ([`super::Merge`]).
+//! What a merge that is made again makes of what it has decided ([`super::Merge`]).
 //!
 //! That holds where both sides have what the merge has seen of them. One side is the version that it is made on.
 //! The other side is the version merged, with what the new base has made of that since: what has been taken
-//! back there is not there any more.
+//! back there is not there any more. What the merge has seen there is what the version merged has, and what the
+//! base of these commits had made of that: a merge can have been made again before.
 //!
-//! * A value comes out as it did if it is like that on both sides.
-//! * A node or an edge that the first side had removed is there because of what the other side has made of it.
-//!   So it comes back if one of these things is as it was, and then with everything that the other side has
-//!   of it by now. If the commits before the merge have been in conflict with one of these things, and the
-//!   caller has decided against it, then this counts.
+//! * A value comes out as it did if it is like that on both sides, whoever has won.
+//! * A node or an edge that one side had removed, and that is there in the merge, is there because of what the
+//!   other side had made of it. So it is there again if one of these things is as it was. If the first side had
+//!   removed it, it comes back with everything that the other side has of it by now, but for what the caller has
+//!   decided against. If the other side had removed it, it stays with everything that it has now.
 //! * If it is there anyway, because the caller has decided so or somebody has made it again, then everything
 //!   that it has is a value by itself. So is what the merge has left out of it.
-//! * A node or an edge that goes takes along what hangs on it. If something of that is new, it is a conflict.
+//! * A node or an edge that is not there in the merge goes, with what hangs on it. If something of that is new,
+//!   it is a conflict.
 //!
 //! What neither side had is a change of the merge itself. If it does not come out like that, it is made by the
 //! three-way rule, as on a commit after the merge. If the first side had removed what has such a value, the
@@ -21,32 +23,16 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{Answers, Merge, Part, edge, ends, name, node};
+use super::{Answers, Held, Merge, Part, edge, ends, held, node};
 use crate::attrs::Value;
 use crate::cancel::poll;
 use crate::diff::{EdgeAttrDiff, GraphDiff};
 use crate::error::Result;
 use crate::graph::{Graph, Snapshot};
-use crate::merge::{Conflict, Nodes};
+use crate::merge::Nodes;
 use crate::merge_base::incoming;
 use crate::rdf::annotations::{Place, Reader, made_equal, says_the_same, triple_of};
 use crate::resolve::{Content, Element, MergeOptions, Pair, Resolution, Theirs, pair};
-
-/// What a version has as a [`Part`].
-#[derive(Clone, PartialEq)]
-enum Held {
-    Node,
-    Weight(u64),
-    Value(Value),
-}
-
-fn held(content: &Content<'_>, (of, key): &Part) -> Option<Held> {
-    match (key, ends(of)) {
-        (Some(key), _) => content.attr(of, key).cloned().map(Held::Value),
-        (None, Some(ends)) => content.weight(&ends).map(Held::Weight),
-        (None, None) => content.has(of).then_some(Held::Node),
-    }
-}
 
 /// The parts that a change set changes. For what it takes away, that is with what was there.
 struct Brought<'d> {
@@ -184,6 +170,38 @@ impl Outcome {
     }
 }
 
+/// `version` with other values, as far as it has what can have them.
+pub(super) fn with(
+    version: &Snapshot,
+    values: &[(Part, Option<Held>)],
+    nodes: Nodes,
+) -> Result<Snapshot> {
+    let (now, mut out) = (Content::of_snapshot(version), Outcome::default());
+    for ((of, key), value) in values {
+        match (key, ends(of), value) {
+            (Some(key), _, value) => {
+                let value = match value {
+                    Some(Held::Value(value)) => Some(value.clone()),
+                    _ => None,
+                };
+                out.values.insert((of.clone(), key.clone()), value);
+            }
+            (None, Some(ends), Some(Held::Weight(weight))) => {
+                out.weights.insert(ends, Some(*weight));
+            }
+            (None, Some(_), _) => out.remove(of, &now),
+            (None, None, _) => {}
+        }
+    }
+    let changes = out.changes(&now, nodes == Nodes::Explicit);
+    if changes.is_empty() {
+        return Ok(version.clone());
+    }
+    let mut w = version.branch();
+    w.apply_elements(&changes, nodes)?;
+    Ok(w.commit(""))
+}
+
 /// A merge that is made again.
 pub(super) struct Again<'a> {
     merge: &'a Merge,
@@ -192,13 +210,15 @@ pub(super) struct Again<'a> {
     theirs: Content<'a>,
     made: Content<'a>,
     plain: Content<'a>,
-    /// The version that it is made on now, and the new base of all commits.
+    /// The version that it is made on now, and the base of all commits, then and now.
     tip: &'a Snapshot,
+    base: &'a Snapshot,
     onto: &'a Snapshot,
     /// The version merged, and what comes of it now.
     merged: &'a Snapshot,
     brought: Brought<'a>,
-    /// The new base with everything that the version merged has beside it: the other side.
+    /// The other side, then and now: the base with everything that the version merged has beside it.
+    before: OnceCell<Graph>,
     other: OnceCell<Graph>,
     answers: &'a Answers,
     nodes: Nodes,
@@ -207,7 +227,7 @@ pub(super) struct Again<'a> {
 impl<'a> Again<'a> {
     pub(super) fn new(
         merge: &'a Merge,
-        [tip, onto, merged]: [&'a Snapshot; 3],
+        [tip, base, onto, merged]: [&'a Snapshot; 4],
         brought: &'a GraphDiff,
         answers: &'a Answers,
         nodes: Nodes,
@@ -219,16 +239,18 @@ impl<'a> Again<'a> {
             made: Content::of_snapshot(&merge.made),
             plain: Content::of_snapshot(&merge.plain),
             tip,
+            base,
             onto,
             merged,
             brought: Brought::new(brought, tip.is_directed(), tip.is_multigraph()),
+            before: OnceCell::new(),
             other: OnceCell::new(),
             answers,
             nodes,
         }
     }
 
-    /// What it has amended and what holds of that, as a change set for `w`, and what it has changed itself.
+    /// What holds of what it has decided, as a change set for `w`, and what it has changed itself.
     pub(super) fn changes(&self, w: &Graph) -> Result<(GraphDiff, GraphDiff)> {
         let mut making = Making {
             again: self,
@@ -236,11 +258,15 @@ impl<'a> Again<'a> {
             now: Content::of_graph(w),
             come: HashSet::new(),
             go: HashSet::new(),
+            linked: HashSet::new(),
             done: HashSet::new(),
             out: Outcome::default(),
             own: GraphDiff::default(),
         };
-        making.nodes()?;
+        match self.merge.entities {
+            true => making.nodes()?,
+            false => making.alone()?,
+        }
         if !w.is_multigraph() {
             making.edges()?;
         } else if w.is_directed() && !self.merge.entities {
@@ -253,10 +279,11 @@ impl<'a> Again<'a> {
 
     /// Whether the merge has known what something has now: one of the versions that it has seen or could have
     /// made has it, or what the merge brings takes it away.
-    fn has_known(&self, part: &Part, now: Held) -> bool {
+    fn has_known(&self, part: &Part, now: Held) -> Result<bool> {
         let mut known = [&self.ours, &self.theirs, &self.plain].into_iter();
-        known.any(|version| held(version, part).as_ref() == Some(&now))
-            || self.brought.takes(part, &now)
+        let is_known = known.any(|version| held(version, part).as_ref() == Some(&now))
+            || self.brought.takes(part, &now);
+        Ok(is_known || held(&self.before()?, part) == Some(now))
     }
 
     /// The other side: what the new base and the version merged are together.
@@ -265,16 +292,57 @@ impl<'a> Again<'a> {
     }
 
     fn other_graph(&self) -> Result<&Graph> {
-        if self.other.get().is_none() {
-            let incoming = incoming(self.onto, None, self.merged, self.nodes)?;
-            let changes = incoming.changes(self.onto, self.merged);
-            let mut w = self.onto.branch();
+        self.together(&self.other, self.onto, self.merged)
+    }
+
+    /// The other side when the merge was made.
+    fn before(&self) -> Result<Content<'_>> {
+        Ok(Content::of_graph(self.before_graph()?))
+    }
+
+    fn before_graph(&self) -> Result<&Graph> {
+        self.together(&self.before, self.base, &self.merge.theirs)
+    }
+
+    fn together<'s>(
+        &'s self,
+        made: &'s OnceCell<Graph>,
+        base: &Snapshot,
+        merged: &Snapshot,
+    ) -> Result<&'s Graph> {
+        if made.get().is_none() {
+            let incoming = incoming(base, None, merged, self.nodes)?;
+            let changes = incoming.changes(base, merged);
+            let mut w = base.branch();
             let mut first = MergeOptions::from(self.nodes).with_resolution(Resolution::Ours);
-            let merged = || self.merged.clone();
+            let merged = || merged.clone();
             w.apply_settled(&changes, Theirs::Version(&merged), &mut first)?;
-            let _ = self.other.set(w);
+            let _ = made.set(w);
         }
-        Ok(self.other.get().expect("it has just been made"))
+        Ok(made.get().expect("it has just been made"))
+    }
+
+    /// What the merge has seen of this on the other side. If it is the merge that brings it now, or if only the base
+    /// lacked what can have it, that is what the version merged has.
+    fn seen(&self, part: &Part) -> Result<Option<Held>> {
+        let before = self.before()?;
+        let is_missing = |of: Element| self.theirs.has(&of) && !before.has(&of);
+        let is_merged = self.brought.has(part) || self.places(part).any(is_missing);
+        Ok(held(if is_merged { &self.theirs } else { &before }, part))
+    }
+
+    /// What has to be there for its own sake to have this.
+    fn places(&self, part: &Part) -> impl Iterator<Item = Element> {
+        let (of, is_element) = (part.0.clone(), part.1.is_none());
+        let entities = self.merge.entities(&part.0);
+        entities.filter(move |place| !is_element || *place != of)
+    }
+
+    /// Whether the other side had an element when the merge was made. The base of the commits can lack it because
+    /// their own side has removed it before, and have it although the version merged has removed it.
+    fn had(&self, of: &Element) -> Result<bool> {
+        let is_brought = self.brought.has(&(of.clone(), None));
+        Ok(self.theirs.has(of) || (!is_brought && self.before()?.has(of)))
     }
 
     /// Whether the version that the merge is made on has this like the one that it was made on.
@@ -283,100 +351,107 @@ impl<'a> Again<'a> {
     }
 
     /// Whether the other side has this like the version merged: the merge brings it, or it is there already. If
-    /// the version merged has nothing for want of an edge or a node to have it, the other side has to lack
-    /// that, too.
+    /// there was no edge or node to have it, the other side has to lack that, too.
     fn is_theirs(&self, part: &Part) -> Result<bool> {
         if self.brought.has(part) {
             return Ok(true);
         }
-        let (of, key) = part;
-        let nodes = ends(of).into_iter().flat_map(|(u, v)| [node(&u), node(&v)]);
-        let own = key.as_ref().map(|_| of.clone());
-        for of in nodes.chain(own) {
-            let is_missing = self.merge.is_entity(&of) && !self.theirs.has(&of);
-            let there = (of, None);
-            if is_missing && !self.brought.has(&there) && self.other()?.has(&there.0) {
+        for of in self.places(part) {
+            if self.other()?.has(&of) && !self.before()?.has(&of) && !self.theirs.has(&of) {
                 return Ok(false);
             }
         }
-        Ok(held(&self.other()?, part) == held(&self.theirs, part))
+        self.has_seen(part, held(&self.other()?, part).as_ref())
     }
 
-    /// Whether the merge has to have an element that it would not have if every conflict were decided for
-    /// `ours`. If `ours` had removed it, that is so because of what `theirs` had made of it.
-    fn is_back(&self, part: &Part) -> Result<bool> {
-        let (of, _) = part;
-        match self.merge.absent.get(of) {
-            Some(conflicts) if !self.ours.has(of) => {
-                for &number in conflicts {
-                    if self.speaks_for(of, &self.merge.conflicts[number])? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            _ => self.is_theirs(part),
-        }
+    /// Whether the other side had this when the merge was made, or the version merged itself.
+    fn has_seen(&self, part: &Part, value: Option<&Held>) -> Result<bool> {
+        let sides = [held(&self.before()?, part), held(&self.theirs, part)];
+        Ok(sides.iter().any(|side| side.as_ref() == value))
     }
 
-    /// Whether the other side still has what `theirs` had made of an element, or of what hangs on it, in this
-    /// conflict. The commits before the merge have been in conflict with that if the new base has it. If it
-    /// was the caller who has decided about it, that counts.
-    fn speaks_for(&self, of: &Element, conflict: &Conflict) -> Result<bool> {
-        let (_, about, _) = name(conflict, self.tip.is_directed());
-        let part = match conflict {
-            Conflict::Edge { .. } | Conflict::MissingEndpoint { .. } => (about, None),
-            Conflict::Attribute { key, .. } | Conflict::MissingAttributeTarget { key, .. } => {
-                (about, Some(key.as_str().into()))
-            }
-            // Here it is `ours` that has made something of it.
-            Conflict::NodeInUse { .. } | Conflict::AttributesInUse { .. } => return Ok(false),
+    /// Whether the caller has decided against this, with this value.
+    fn is_refused(&self, part: &Part, value: Option<&Held>) -> bool {
+        let Answers {
+            refused, current, ..
+        } = self.answers;
+        let mut all = [refused, &current.refused].into_iter();
+        value.is_some() && all.any(|refused| refused.get(part) == value)
+    }
+
+    /// Whether the caller has decided against this as `side` has it, or against the edge that has it.
+    fn is_dropped(&self, part: &Part, side: &Content<'_>) -> bool {
+        let element = (part.0.clone(), None);
+        let mut both = [part, &element].into_iter();
+        both.any(|part| self.is_refused(part, held(side, part).as_ref()))
+    }
+
+    /// Whether what `theirs` had made of something is still to come: the merge brings it, or the other side has it.
+    fn comes(&self, part: &Part) -> Result<bool> {
+        let brought = self.brought.has(part);
+        let side = match brought {
+            true => Content::of_snapshot(&self.merge.theirs),
+            false => self.other()?,
         };
-        if self.brought.has(&part) {
-            return Ok(true);
+        if self.is_dropped(part, &side) {
+            return Ok(false);
         }
-        let is_whole = matches!(conflict, Conflict::MissingEndpoint { .. });
-        let ends = ends(&part.0).filter(|_| is_whole);
-        let is_same = |now: Content<'_>| match &ends {
-            Some(ends) => now.edge(ends) == self.theirs.edge(ends),
-            None => held(&now, &part) == held(&self.theirs, &part),
+        let now = held(&side, part);
+        if !brought && held(&self.made, part).is_some() && self.is_own(part)? {
+            return Ok(!self.answers.refused.contains_key(part) && self.other()?.has(&part.0));
+        }
+        Ok(brought || (now.is_some() && self.has_seen(part, now.as_ref())?))
+    }
+
+    /// Whether an element that one side had removed is there, as in the merge: one of the things that the other side
+    /// had made of it is as it was.
+    fn speaks_for(&self, of: &Element) -> Result<bool> {
+        let Some(conflicts) = self.merge.absent.get(of) else {
+            // Nobody had made anything of it. The merge has decided about the element alone.
+            let part = (of.clone(), None);
+            return Ok(self.is_ours(&part) && self.is_theirs(&part)?);
         };
-        let is_answered = self.answers.uses.contains(&(of.clone(), part.clone()));
-        if !is_whole && self.is_own(&part) {
-            return Ok(!is_answered && self.other()?.has(&part.0));
+        let (tip, had) = (Content::of_snapshot(self.tip), self.ours.has(of));
+        for part in conflicts.iter().flat_map(|&n| &self.merge.uses[n]) {
+            let is_same = if had {
+                held(&tip, part).is_some() && self.is_ours(part) && !self.is_dropped(part, &tip)
+            } else {
+                self.comes(part)?
+            };
+            if is_same {
+                return Ok(true);
+            }
         }
-        let is_known = is_answered && is_same(Content::of_snapshot(self.onto));
-        Ok(!is_known && is_same(self.other()?))
+        Ok(false)
     }
 
-    /// Whether the merge has a value here that neither side had.
-    fn is_own(&self, part: &Part) -> bool {
+    /// Whether the merge has made something here that neither side had.
+    fn is_own(&self, part: &Part) -> Result<bool> {
         let made = held(&self.made, part);
-        made.is_some() && made != held(&self.ours, part) && made != held(&self.theirs, part)
+        Ok(made != held(&self.ours, part) && made != self.seen(part)?)
     }
 
-    /// What an element that comes back has as this part: what the merge has. If that is what `theirs` had, it is
-    /// what the other side has by now, provided that it `knows` the element. If the caller has decided that
-    /// the element goes in spite of it, that holds for this part.
-    fn carried(&self, of: &Element, part: &Part, knows: bool) -> Result<Option<Held>> {
-        let made = held(&self.made, part);
-        if self.answers.uses.contains(&(of.clone(), part.clone())) {
+    /// What an element that comes back has as this part: what the merge has, if the other side has there what it had
+    /// then, and otherwise what it has by now. `knows` tells whether it has the element.
+    fn carried(&self, part: &Part, knows: bool) -> Result<Option<Held>> {
+        let now = match knows && !self.brought.has(part) {
+            true => held(&self.other()?, part),
+            false => held(&self.theirs, part),
+        };
+        let is_seen = self.has_seen(part, now.as_ref())?;
+        // (A question about the edges between two nodes does not name the parallel ones. Nobody has asked about
+        // those that were there before.)
+        let is_parallel = self.tip.is_multigraph() && part.0.1.is_some();
+        let is_asked = !is_parallel || !is_seen || self.merge.used.contains(part);
+        if is_asked && self.is_refused(part, now.as_ref()) {
             return Ok(None);
         }
-        if knows && !self.brought.has(part) && made == held(&self.theirs, part) {
-            return Ok(held(&self.other()?, part));
-        }
-        Ok(made)
+        Ok(if is_seen { held(&self.made, part) } else { now })
     }
 
-    /// Whether the caller has decided about this in the merge that is being made, or about whether there is something
-    /// to have it.
-    fn is_answered(&self, part: &Part) -> bool {
-        let elements = &self.answers.elements;
-        let with_end = |(u, v): Pair| elements.contains(&node(&u)) || elements.contains(&node(&v));
-        self.answers.values.contains(part)
-            || elements.contains(&part.0)
-            || ends(&part.0).is_some_and(with_end)
+    /// Whether the merge has left out an element that `theirs` had. That decides about everything that it had.
+    fn is_left_out(&self, of: &Element) -> bool {
+        !self.made.has(of) && !self.ours.has(of)
     }
 }
 
@@ -385,9 +460,11 @@ struct Making<'m, 'a> {
     again: &'m Again<'a>,
     w: &'m Graph,
     now: Content<'m>,
-    /// The nodes that come and those that go, with everything that hangs on them.
+    /// The nodes that come back and those that go, with everything that hangs on them, and the edges that come back
+    /// by themselves.
     come: HashSet<Arc<str>>,
     go: HashSet<Arc<str>>,
+    linked: HashSet<Pair>,
     /// Parallel edges of triples, which are looked at as a whole.
     done: HashSet<Place>,
     out: Outcome,
@@ -395,112 +472,221 @@ struct Making<'m, 'a> {
 }
 
 impl Making<'_, '_> {
-    fn nodes(&mut self) -> Result<()> {
-        let (again, merge) = (self.again, self.again.merge);
-        for id in &merge.amended.added_nodes {
+    /// Nodes that follow from their edges and attributes come and go with these. Others stand alone.
+    fn alone(&mut self) -> Result<()> {
+        let (again, amended) = (self.again, &self.again.merge.amended);
+        let come = amended.added_nodes.iter().map(|id| (id, true));
+        let go = amended.removed_nodes.iter().map(|id| (id, false));
+        for (id, comes) in come.chain(go) {
             poll();
             let part = (node(id), None);
-            if !merge.entities && !again.made.is_alone(id) {
+            if comes && !again.made.is_alone(id) {
                 continue; // it comes with what it has
             }
-            if again.is_ours(&part) && again.is_back(&part)? {
-                self.out.nodes.insert(id.clone(), true);
-                if merge.entities {
-                    self.come.insert(id.clone());
-                }
-            } else if merge.entities && self.now.has(&part.0) {
-                self.leave_out(&part.0)?;
-            } else if !again.ours.has(&part.0) && !again.theirs.has(&part.0) {
+            if again.is_ours(&part) && again.is_theirs(&part)? {
+                self.out.nodes.insert(id.clone(), comes);
+            } else if comes && !again.ours.has(&part.0) && !again.had(&part.0)? {
                 self.own.added_nodes.push(id.clone());
-            }
-        }
-        for id in self.come.clone() {
-            self.bring(&id)?;
-        }
-        let mut taken = HashSet::new();
-        for id in &merge.amended.removed_nodes {
-            poll();
-            let part = (node(id), None);
-            let of = &part.0;
-            let holds = again.is_ours(&part) && again.is_theirs(&part)?;
-            if !merge.entities {
-                if holds {
-                    self.out.nodes.insert(id.clone(), false);
-                }
-                continue;
-            }
-            // (One that leads back to the node is there twice.)
-            let mut edges: BTreeSet<Element> = self.now.edges_at(id).iter().map(edge).collect();
-            let mut all = std::iter::once(of).chain(&edges);
-            let is_kept = all.any(|of| again.answers.kept.contains(of));
-            let is_own = again.ours.has(of) && again.theirs.has(of);
-            if is_kept || !(holds || is_own) {
-                continue;
-            }
-            let all = edges.len();
-            edges.retain(|of| self.is_known(of));
-            if holds && self.is_known(of) && edges.len() == all {
-                self.go.insert(id.clone());
-                self.out.remove(of, &self.now);
-            } else if again.nodes == Nodes::Explicit {
-                // Somebody has made something else of it: that is a conflict with the removal.
-                self.go.insert(id.clone());
-                self.own.removed_nodes.push(id.clone());
-                self.take_known(of);
-                // Its other end can go, too.
-                edges.retain(|of| taken.insert(of.clone()));
-                for of in &edges {
-                    let ends = ends(of).expect("an edge");
-                    let weight = self.now.weight(&ends).expect("it is there");
-                    if !self.now.is_multi() {
-                        self.own.removed_edges.push((ends.0, ends.1, weight));
-                    }
-                    self.take_known(of);
-                }
             }
         }
         Ok(())
     }
 
+    fn nodes(&mut self) -> Result<()> {
+        let (again, merge) = (self.again, self.again.merge);
+        let made = [&merge.amended, &merge.changed].into_iter();
+        let made = made.flat_map(|d| d.added_nodes.iter().chain(&d.removed_nodes));
+        let absent = merge.absent.keys().filter(|(_, v)| v.is_none());
+        let decided: BTreeSet<&Arc<str>> = made.chain(absent.map(|(id, _)| id)).collect();
+        let stays = |id: &&Arc<str>| again.made.has(&node(id));
+        let (stay, go): (Vec<_>, Vec<_>) = decided.into_iter().partition(stays);
+        for id in stay {
+            poll();
+            self.keep_node(id)?;
+        }
+        for id in self.come.clone() {
+            self.bring(&id)?;
+        }
+        let mut taken = HashSet::new();
+        for id in go {
+            poll();
+            self.drop_node(id, &mut taken)?;
+        }
+        Ok(())
+    }
+
+    /// A node that is there in the merge.
+    fn keep_node(&mut self, id: &Arc<str>) -> Result<()> {
+        let (again, of) = (self.again, node(id));
+        let had = again.ours.has(&of);
+        if !had && !again.had(&of)? {
+            self.own.added_nodes.push(id.clone());
+        } else if self.now.has(&of) {
+            if !had {
+                self.leave_out(&of)?;
+            }
+        } else if had == Content::of_snapshot(again.tip).has(&of) && again.speaks_for(&of)? {
+            self.out.nodes.insert(id.clone(), true);
+            match had {
+                true => self.restore(&of),
+                false => drop(self.come.insert(id.clone())),
+            }
+        }
+        Ok(())
+    }
+
+    /// A node that is not there in the merge. `taken` are the edges that go with other nodes.
+    fn drop_node(&mut self, id: &Arc<str>, taken: &mut HashSet<Element>) -> Result<()> {
+        let again = self.again;
+        let part = (node(id), None);
+        let of = &part.0;
+        if !self.now.has(of) {
+            return Ok(());
+        }
+        // (An edge that leads back to the node is there twice.)
+        let edges: BTreeSet<Element> = self.now.edges_at(id).iter().map(edge).collect();
+        let kept = &again.answers.current.kept;
+        let is_kept = std::iter::once(of)
+            .chain(&edges)
+            .any(|of| kept.contains(of));
+        // The merge has removed it itself, or one of the two sides had.
+        let is_own = again.ours.has(of) && again.had(of)?;
+        if is_kept || !again.is_ours(&part) || !(is_own || again.is_theirs(&part)?) {
+            return Ok(());
+        }
+        let all = edges.len();
+        let mut known = BTreeSet::new();
+        for of in edges {
+            if self.is_known(&of)? {
+                known.insert(of);
+            }
+        }
+        let mut edges = known;
+        if self.is_known(of)? && edges.len() == all {
+            self.go.insert(id.clone());
+            self.out.remove(of, &self.now);
+        } else if again.nodes == Nodes::Explicit {
+            // Somebody has made something else of it: that is a conflict with the removal.
+            self.go.insert(id.clone());
+            self.own.removed_nodes.push(id.clone());
+            self.take_known(of)?;
+            // Its other end can go, too.
+            edges.retain(|of| taken.insert(of.clone()));
+            for of in &edges {
+                let ends = ends(of).expect("an edge");
+                let weight = self.now.weight(&ends).expect("it is there");
+                if !self.now.is_multi() {
+                    self.own.removed_edges.push((ends.0, ends.1, weight));
+                }
+                self.take_known(of)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives back what the merge would take away without a conflict: an element with everything that it has. What is
+    /// as it was then is what the merge has made of it.
+    fn restore(&mut self, of: &Element) {
+        poll();
+        let again = self.again;
+        let tip = Content::of_snapshot(again.tip);
+        let stays = |part: &Part| {
+            let now = held(&tip, part);
+            match now == held(&again.ours, part) {
+                true => held(&again.made, part),
+                false => now,
+            }
+        };
+        let versions = [&tip, &again.made];
+        let keys = versions.map(|version| version.attrs(of)).into_iter();
+        let keys = keys.flatten().flat_map(|attrs| attrs.keys());
+        for key in keys.collect::<BTreeSet<_>>() {
+            let part = (of.clone(), Some(key.clone()));
+            let value = match stays(&part) {
+                Some(Held::Value(value)) if !again.is_dropped(&part, &tip) => Some(value),
+                _ => None,
+            };
+            self.out.values.insert((of.clone(), key.clone()), value);
+        }
+        match ends(of) {
+            Some(ends) if !tip.is_multi() => {
+                let part = (of.clone(), None);
+                let weight = match stays(&part) {
+                    Some(Held::Weight(weight)) if !again.is_dropped(&part, &tip) => Some(weight),
+                    _ => None,
+                };
+                self.out.weights.insert(ends, weight);
+            }
+            Some(_) => {}
+            None => {
+                let edges = versions.map(|version| version.edges_at(&of.0));
+                for ends in edges.into_iter().flatten().collect::<BTreeSet<Pair>>() {
+                    self.restore(&edge(&ends));
+                }
+            }
+        }
+    }
+
+    /// Whether the caller has decided about this in the merge that is being made, or that there is nothing to have it.
+    fn is_answered(&self, part: &Part) -> bool {
+        let answers = self.again.answers;
+        let mut entities = self.again.merge.entities(&part.0);
+        let is_there = |of: &Element| match ends(of) {
+            Some(ends) => {
+                let weight = self.out.weights.get(&ends);
+                weight.map_or_else(|| self.now.has(of), Option::is_some)
+            }
+            None => (self.out.nodes.get(&of.0).copied()).unwrap_or_else(|| self.now.has(of)),
+        };
+        let is_gone = |of: Element| answers.elements.contains(&of) && !is_there(&of);
+        answers.current.values.contains(part) || entities.any(is_gone)
+    }
+
     /// The attributes of an element, or its parallel edges, that the merge has known or not.
-    fn attrs(&self, of: &Element, known: bool) -> Vec<(Arc<str>, Value)> {
-        let attrs = self.now.attrs(of).into_iter().flat_map(|a| a.iter());
-        let attrs = attrs.filter(|(key, value)| {
-            let part = (of.clone(), Some((*key).clone()));
-            self.again.has_known(&part, Held::Value((*value).clone())) == known
-        });
-        attrs.map(|(k, v)| (k.clone(), v.clone())).collect()
+    fn attrs(&self, of: &Element, known: bool) -> Result<Vec<(Arc<str>, Value)>> {
+        let mut out = Vec::new();
+        for (key, value) in self.now.attrs(of).into_iter().flat_map(|a| a.iter()) {
+            let part = (of.clone(), Some(key.clone()));
+            if self.again.has_known(&part, Held::Value(value.clone()))? == known {
+                out.push((key.clone(), value.clone()));
+            }
+        }
+        Ok(out)
     }
 
     /// Whether the merge has known everything that an edge or a node has now.
-    fn is_known(&self, of: &Element) -> bool {
+    fn is_known(&self, of: &Element) -> Result<bool> {
         let weight = ends(of).filter(|_| !self.now.is_multi());
         let weight = weight.and_then(|ends| self.now.weight(&ends));
         let part = (of.clone(), None);
-        weight.is_none_or(|weight| self.again.has_known(&part, Held::Weight(weight)))
-            && self.attrs(of, false).is_empty()
+        if let Some(weight) = weight
+            && !self.again.has_known(&part, Held::Weight(weight))?
+        {
+            return Ok(false);
+        }
+        Ok(self.attrs(of, false)?.is_empty())
     }
 
     /// Adds to the changes of the merge itself that the attributes of an element go which the merge has known.
-    fn take_known(&mut self, of: &Element) {
-        for (key, value) in self.attrs(of, true) {
+    fn take_known(&mut self, of: &Element) -> Result<()> {
+        for (key, value) in self.attrs(of, true)? {
             let (id, before) = (of.0.clone(), Some(value));
             match &of.1 {
                 Some(v) => (self.own.edge_attr_changes).push((id, v.clone(), key, before, None)),
                 None => self.own.node_attr_changes.push((id, key, before, None)),
             }
         }
+        Ok(())
     }
 
-    /// Gives an element that comes back its attributes. In a multigraph, those of an edge are the parallel edges,
-    /// which come back with the node `with`.
-    fn give(&mut self, of: &Element, with: &Element, knows: bool) -> Result<()> {
+    /// Gives an element that comes back its attributes. In a multigraph, those of an edge are the parallel edges.
+    fn give(&mut self, of: &Element, knows: bool) -> Result<()> {
         let other = self.again.other()?;
         let attrs = [self.again.made.attrs(of), other.attrs(of)];
         let keys = attrs.into_iter().flatten().flat_map(|attrs| attrs.keys());
         for key in keys.collect::<BTreeSet<_>>() {
             let part = (of.clone(), Some(key.clone()));
-            let value = match self.again.carried(with, &part, knows)? {
+            let value = match self.again.carried(&part, knows)? {
                 Some(Held::Value(value)) => Some(value),
                 _ => None,
             };
@@ -513,34 +699,44 @@ impl Making<'_, '_> {
     fn bring(&mut self, id: &Arc<str>) -> Result<()> {
         let (again, with) = (self.again, node(id));
         let other = again.other()?;
-        self.give(&with, &with, other.has(&with))?;
+        self.give(&with, other.has(&with))?;
         let edges = [&again.made, &other].map(|version| version.edges_at(id));
         for ends in edges.into_iter().flatten().collect::<BTreeSet<Pair>>() {
             poll();
-            let of = edge(&ends);
             // An end that comes back can be missing on the other side.
             let is_known = |id: &Arc<str>| !self.come.contains(id) || other.has(&node(id));
             let knows = is_known(&ends.0) && is_known(&ends.1);
             if self.now.is_multi() {
-                self.give(&of, &with, knows)?;
-            } else if let Some(Held::Weight(weight)) =
-                again.carried(&with, &(of.clone(), None), knows)?
-            {
-                self.out.weights.insert(ends, Some(weight));
-                self.give(&of, &of, knows && other.has(&of))?;
+                self.give(&edge(&ends), knows)?;
+            } else {
+                self.link(&ends, knows)?;
             }
         }
         Ok(())
     }
 
-    /// Takes away what the merge has left out of a node or an edge that `theirs` had, where this is there without
-    /// having come with the merge.
+    /// Gives an edge that comes back its weight and its attributes.
+    fn link(&mut self, ends: &Pair, knows: bool) -> Result<()> {
+        let of = edge(ends);
+        if let Some(Held::Weight(weight)) = self.again.carried(&(of.clone(), None), knows)? {
+            self.out.weights.insert(ends.clone(), Some(weight));
+            let knows = knows && self.again.other()?.has(&of);
+            self.give(&of, knows)?;
+        }
+        Ok(())
+    }
+
+    /// Takes away what the merge has left out of a node or an edge that the other side had, where this is there
+    /// without having come with the merge.
     fn leave_out(&mut self, of: &Element) -> Result<()> {
         let again = self.again;
-        let attrs = again.theirs.attrs(of).into_iter();
-        for key in attrs.flat_map(|attrs| attrs.keys()) {
+        let before = again.before()?;
+        let attrs = [again.theirs.attrs(of), before.attrs(of)];
+        let keys = attrs.into_iter().flatten().flat_map(|attrs| attrs.keys());
+        for key in keys.collect::<BTreeSet<_>>() {
             let part = (of.clone(), Some(key.clone()));
-            let is_left_out = again.made.attr(of, key).is_none();
+            let is_answered = again.answers.current.values.contains(&part);
+            let is_left_out = again.made.attr(of, key).is_none() && !is_answered;
             if is_left_out && again.is_ours(&part) && again.is_theirs(&part)? {
                 self.out.values.insert((of.clone(), key.clone()), None);
             }
@@ -548,14 +744,15 @@ impl Making<'_, '_> {
         if ends(of).is_some() {
             return Ok(());
         }
-        for ends in again.theirs.edges_at(&of.0) {
+        let edges = [&again.theirs, &before].map(|version| version.edges_at(&of.0));
+        for ends in edges.into_iter().flatten().collect::<BTreeSet<Pair>>() {
             poll();
             let part = (edge(&ends), None);
             let of = &part.0;
             if self.now.is_multi() {
                 self.leave_out(of)?;
             } else if !again.made.has(of)
-                && !again.answers.kept.contains(of)
+                && !again.answers.current.kept.contains(of)
                 && again.is_ours(&part)
                 && again.is_theirs(&part)?
             {
@@ -573,132 +770,172 @@ impl Making<'_, '_> {
     /// Whether an edge that the merge does not have goes with one of its ends, or stays with it, because the merge
     /// has nothing against the edge itself.
     fn is_with_end(&self, ends @ (u, v): &Pair) -> bool {
-        let merge = self.again.merge;
+        let Again {
+            merge, ours, made, ..
+        } = self.again;
+        let was_removed = |id: &Arc<str>| {
+            let of = node(id);
+            merge.entities && ours.has(&of) && !made.has(&of)
+        };
         let goes = self.go.contains(u) || self.go.contains(v);
-        let removed = &merge.amended.removed_nodes;
-        let was_removed = |id: &Arc<str>| merge.entities && removed.binary_search(id).is_ok();
         goes || (!merge.edges.contains(ends) && (was_removed(u) || was_removed(v)))
     }
 
     fn edges(&mut self) -> Result<()> {
-        let (again, merge) = (self.again, self.again.merge);
-        let edges = merge.amended.added_edges.iter();
-        let edges = edges
-            .chain(&merge.amended.removed_edges)
-            .map(|(u, v, _)| (u, v));
-        let changed = merge.amended.weight_changes.iter();
-        let edges = edges.chain(changed.map(|(u, v, ..)| (u, v)));
-        for (u, v) in edges {
+        let merge = self.again.merge;
+        let made = [&merge.amended, &merge.changed].into_iter();
+        let edges = made.flat_map(|d| {
+            let edges = d.added_edges.iter().chain(&d.removed_edges);
+            let edges = edges.map(|(u, v, _)| (u.clone(), v.clone()));
+            let changed = d.weight_changes.iter();
+            edges.chain(changed.map(|(u, v, ..)| (u.clone(), v.clone())))
+        });
+        let decided: BTreeSet<Pair> = edges.chain(merge.edges.iter().cloned()).collect();
+        for ends in &decided {
             poll();
-            let ends = (u.clone(), v.clone());
-            if self.is_with_end(&ends) {
-                continue;
-            }
-            let part = (edge(&ends), None);
-            let of = &part.0;
-            let [o, t, m] = [&again.ours, &again.theirs, &again.made].map(|v| v.weight(&ends));
-            let comes = m.is_some() && again.plain.weight(&ends).is_none();
-            if comes && o.is_none() && self.follows(&ends) {
-                continue; // it has come with the node
-            }
-            let holds = again.is_ours(&part)
-                && match comes {
-                    true => again.is_back(&part)?,
-                    false => again.is_theirs(&part)?,
-                };
-            if holds {
-                if comes {
-                    let knows = again.other()?.has(of);
-                    let weight = match again.carried(of, &part, knows)? {
-                        Some(Held::Weight(weight)) => Some(weight),
-                        _ => m,
-                    };
-                    self.out.weights.insert(ends, weight);
-                    self.give(of, of, knows)?;
-                } else if m.is_some() {
-                    self.out.weights.insert(ends, m);
-                } else if !again.answers.kept.contains(of) {
-                    self.out.remove(of, &self.now);
+            self.edge(ends)?;
+        }
+        Ok(())
+    }
+
+    /// An edge about which the merge has decided, or about an end of it.
+    fn edge(&mut self, ends: &Pair) -> Result<()> {
+        let again = self.again;
+        let part = (edge(ends), None);
+        let of = &part.0;
+        let mut entities = again.merge.entities(of).filter(|end| end != of);
+        let is_answered = again.answers.current.values.contains(&part);
+        if is_answered || self.is_with_end(ends) || entities.any(|end| again.is_left_out(&end)) {
+            return Ok(());
+        }
+        let [o, m] = [&again.ours, &again.made].map(|v| v.weight(ends));
+        let t = match again.seen(&part)? {
+            Some(Held::Weight(weight)) => Some(weight),
+            _ => None,
+        };
+        let Some(weight) = m else {
+            return self.drop_edge(&part, o.or(t));
+        };
+        let (had, had_they) = (o.is_some(), again.had(of)?);
+        let has_come = !had && self.follows(ends);
+        let mut is_there = self.now.weight(ends).is_some();
+        if !is_there && !has_come && had != had_they {
+            let is_here = Content::of_snapshot(again.tip).has(of);
+            if had == is_here && again.speaks_for(of)? {
+                if had {
+                    self.restore(of);
+                    is_there = true;
+                } else {
+                    self.linked.insert(ends.clone());
+                    self.link(ends, again.other()?.has(of))?;
                 }
-                continue;
             }
-            if comes && self.now.has(of) {
-                self.leave_out(of)?;
-            }
-            if m != o && m != t && !again.is_answered(&part) {
-                let (u, v) = ends;
-                match (o, m) {
-                    (Some(a), Some(b)) => self.own.weight_changes.push((u, v, a, b)),
-                    (Some(a), None) => {
-                        self.own.removed_edges.push((u, v, a));
-                        self.take_known(of);
-                    }
-                    // Nobody has the edge any more, or nobody has had it.
-                    (None, Some(w)) => match t {
-                        Some(before) => self.own.weight_changes.push((u, v, before, w)),
-                        None => self.own.added_edges.push((u, v, w)),
-                    },
-                    (None, None) => {}
-                }
+        } else if is_there && !had && had_they {
+            self.leave_out(of)?;
+        }
+        if is_there && again.is_ours(&part) && again.is_theirs(&part)? {
+            self.out.weights.insert(ends.clone(), m);
+        }
+        if again.is_own(&part)? && !self.is_answered(&part) {
+            let (u, v) = ends.clone();
+            // If nobody has the edge any more, that is in conflict with what somebody had.
+            match o.or(t) {
+                Some(before) => self.own.weight_changes.push((u, v, before, weight)),
+                None => self.own.added_edges.push((u, v, weight)),
             }
         }
         Ok(())
     }
 
-    /// The attributes of what is there with and without the amendments, and parallel edges.
+    /// An edge that is not there in the merge, and what it was before.
+    fn drop_edge(&mut self, part: &Part, before: Option<u64>) -> Result<()> {
+        let (again, of) = (self.again, &part.0);
+        let ends = ends(of).expect("an edge");
+        let (Some(_), Some(before)) = (self.now.weight(&ends), before) else {
+            return Ok(());
+        };
+        if again.answers.current.kept.contains(of) {
+            return Ok(());
+        }
+        let holds = again.is_ours(part) && again.is_theirs(part)?;
+        let is_own = again.ours.has(of) && again.had(of)? && !self.is_answered(part);
+        if holds && self.is_known(of)? {
+            self.out.remove(of, &self.now);
+        } else if holds || is_own {
+            // Somebody has made something else of it: that is a conflict with the removal.
+            self.own.removed_edges.push((ends.0, ends.1, before));
+            self.take_known(of)?;
+        }
+        Ok(())
+    }
+
+    /// The attributes of what is there with and without the merge, and parallel edges.
     fn values(&mut self) -> Result<()> {
-        let (again, merge, multi) = (self.again, self.again.merge, self.now.is_multi());
-        let of_nodes = merge.amended.node_attr_changes.iter();
-        let of_nodes = of_nodes.map(|(id, key, ..)| (node(id), key));
-        let of_edges = merge.amended.edge_attr_changes.iter();
-        let of_edges = of_edges.map(|(u, v, key, ..)| ((u.clone(), Some(v.clone())), key));
-        for (of, key) in of_nodes.chain(of_edges) {
+        let merge = self.again.merge;
+        let made = [&merge.amended, &merge.changed].into_iter();
+        let values = made.flat_map(|d| {
+            let of_nodes = d.node_attr_changes.iter();
+            let of_nodes = of_nodes.map(|(id, key, ..)| (node(id), Some(key.clone())));
+            let of_edges = d.edge_attr_changes.iter();
+            of_nodes.chain(of_edges.map(|(u, v, key, ..)| {
+                let of = (u.clone(), Some(v.clone()));
+                (of, Some(key.clone()))
+            }))
+        });
+        let named = merge.values.iter().filter(|(_, key)| key.is_some());
+        let decided: BTreeSet<Part> = values.chain(named.cloned()).collect();
+        for part in decided {
             poll();
-            let part = (of.clone(), Some(key.clone()));
-            let [o, t, m] = [&again.ours, &again.theirs, &again.made].map(|v| held(v, &part));
-            let is_own = m != o && m != t && !again.is_answered(&part);
-            match ends(&of) {
-                Some(ends) if multi => {
-                    let place = (ends.0.clone(), ends.1.clone(), key.clone());
-                    let has_come = o.is_none() && self.follows(&ends);
-                    if self.done.contains(&place) || self.is_with_end(&ends) || has_come {
-                        continue;
-                    }
+            self.value(part)?;
+        }
+        Ok(())
+    }
+
+    fn value(&mut self, part: Part) -> Result<()> {
+        let (again, merge) = (self.again, self.again.merge);
+        let of = &part.0;
+        let key = part.1.clone().expect("a value has a key");
+        let mut entities = merge.entities(of);
+        let is_answered = again.answers.current.values.contains(&part);
+        if is_answered || entities.any(|of| again.is_left_out(&of)) {
+            return Ok(());
+        }
+        let [o, m] = [&again.ours, &again.made].map(|v| held(v, &part));
+        let has_come = match ends(of) {
+            Some(ends) if self.now.is_multi() => {
+                let place = (ends.0.clone(), ends.1.clone(), key.clone());
+                if self.done.contains(&place) || self.is_with_end(&ends) {
+                    return Ok(());
                 }
-                None if !merge.entities => {}
-                _ if again.plain.has(&of) == again.made.has(&of) => {}
-                // It has come with its attributes. If not, it can be there for another reason.
-                _ if again.made.has(&of) => {
-                    let has_come = match ends(&of) {
-                        Some(ends) => self.out.weights.contains_key(&ends),
-                        None => self.come.contains(&of.0),
-                    };
-                    if has_come {
-                        continue;
-                    }
-                }
-                // It goes with its attributes. If it stays after all, what has been decided about one of them holds
-                // for that.
-                _ => {
-                    let goes = of.1.is_some() || self.go.contains(&of.0);
-                    if goes || !merge.values.contains(&part) {
-                        continue;
-                    }
-                }
+                o.is_none() && self.follows(&ends)
             }
-            let is_new = merge.is_entity(&of) && !again.ours.has(&of);
-            let is_there = !is_new || self.now.has(&of);
-            if is_there && again.is_ours(&part) && again.is_theirs(&part)? {
-                let value = match m {
-                    Some(Held::Value(value)) => Some(value),
-                    _ => None,
-                };
-                self.out.values.insert((of, key.clone()), value);
-            } else if is_own {
-                // Where nobody has the value or its element any more, that is in conflict with what `theirs` had.
-                let is_gone = o.is_none() && held(&again.other()?, &part).is_none();
-                self.change((of, key.clone()), if is_new || is_gone { t } else { o }, m);
+            Some(ends) => {
+                self.linked.contains(&ends) || (!again.ours.has(of) && self.follows(&ends))
             }
+            None => self.come.contains(&of.0),
+        };
+        if merge.is_entity(of) && !again.made.has(of) {
+            // It goes with its attributes. If it stays after all, what has been decided about one of them holds
+            // for that.
+            let goes = of.1.is_some() || self.go.contains(&of.0);
+            if goes || !merge.values.contains(&part) {
+                return Ok(());
+            }
+        }
+        if !has_come && again.is_ours(&part) && again.is_theirs(&part)? {
+            let value = match &m {
+                Some(Held::Value(value)) => Some(value.clone()),
+                _ => None,
+            };
+            self.out.values.insert((of.clone(), key.clone()), value);
+        }
+        if again.is_own(&part)? && !self.is_answered(&part) {
+            let t = again.seen(&part)?;
+            // Where nobody has the value or its element any more, that is in conflict with what the other side had.
+            let is_new = merge.is_entity(of) && !again.ours.has(of);
+            let is_gone = o.is_none() && held(&again.other()?, &part).is_none();
+            let before = if is_new || is_gone { t } else { o };
+            self.change((of.clone(), key), before, m);
         }
         Ok(())
     }
@@ -723,8 +960,17 @@ impl Making<'_, '_> {
     /// Triples with all of their annotations, in whichever form a version keeps them.
     fn triples(&mut self) -> Result<()> {
         let (again, merge) = (self.again, self.again.merge);
-        let rows = merge.amended.edge_attr_changes.iter();
-        let triples = rows.filter_map(|(u, v, key, ..)| triple_of([u, v, key]));
+        let made = [&merge.amended, &merge.changed].into_iter();
+        let made = made.flat_map(|d| &d.edge_attr_changes);
+        let made = made.filter_map(|(u, v, key, ..)| triple_of([u, v, key]));
+        let named = merge.values.iter().filter_map(|((u, v), key)| {
+            let (v, key) = (v.as_ref()?, key.as_ref()?);
+            triple_of([u, v, key])
+        });
+        let decided: BTreeSet<Place> = made.chain(named).collect();
+        if decided.is_empty() {
+            return Ok(());
+        }
         let [ours, theirs, made, plain, tip] = [
             &merge.ours,
             &merge.theirs,
@@ -734,28 +980,45 @@ impl Making<'_, '_> {
         ]
         .map(Reader::of_snapshot);
         let now = Reader::of_graph(self.w);
-        for place in triples.collect::<BTreeSet<Place>>() {
+        let before = Reader::of_graph(again.before_graph()?);
+        let other = Reader::of_graph(again.other_graph()?);
+        for place in decided {
             poll();
             let edge = [&*place.0, &*place.1, &*place.2];
+            let (u, v, key) = place.clone();
+            let part = ((u, Some(v)), Some(key));
             self.done.extend(changed(&place, &plain, &made).0);
-            let is_ours = says_the_same(edge, &tip, &ours);
-            let same = |other: &Graph| says_the_same(edge, &Reader::of_graph(other), &theirs);
-            let mut places = changed(&place, &ours, &theirs).0.into_iter();
-            let is_brought =
-                places.any(|(u, v, key)| again.brought.values.contains_key(&((u, Some(v)), key)));
-            if is_ours && (is_brought || same(again.other_graph()?)) {
-                for (u, v, key, _, after) in changed(&place, &now, &made).1 {
-                    self.out.values.insert(((u, Some(v)), key), after);
-                }
+            self.done.insert(place.clone());
+            if again.answers.current.values.contains(&part) {
                 continue;
             }
-            let part = (
-                (place.0.clone(), Some(place.1.clone())),
-                Some(place.2.clone()),
-            );
-            let mut sides = [&ours, &theirs].into_iter();
-            let is_own = sides.all(|side| !says_the_same(edge, side, &made));
-            if is_own && !again.is_answered(&part) {
+            let values = &again.brought.values;
+            let mut places = changed(&place, &ours, &theirs).0.into_iter();
+            let is_brought = places.any(|(u, v, key)| values.contains_key(&((u, Some(v)), key)));
+            let is_of_theirs = says_the_same(edge, &made, &theirs);
+            // If the merge brings only a part of what the version merged says, the new base has taken back the rest,
+            // unless the caller has decided against all that the new base says.
+            let holds = match says_the_same(edge, &tip, &ours) {
+                true if [&before, &theirs]
+                    .iter()
+                    .any(|v| says_the_same(edge, &other, v)) =>
+                {
+                    Some(&made)
+                }
+                true if is_brought && is_of_theirs => {
+                    let is_refused = again.answers.refused.contains_key(&part);
+                    Some(if is_refused { &made } else { &other })
+                }
+                _ => None,
+            };
+            if let Some(then) = holds {
+                for (u, v, key, _, after) in changed(&place, &now, then).1 {
+                    self.out.values.insert(((u, Some(v)), key), after);
+                }
+            }
+            let mut sides = [&ours, &theirs, &before].into_iter();
+            let is_own = !sides.any(|side| says_the_same(edge, &made, side));
+            if is_own && !self.is_answered(&part) {
                 let changes = changed(&place, &ours, &made).1;
                 self.own.edge_attr_changes.extend(changes);
             }

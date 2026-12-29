@@ -6,37 +6,63 @@
 //! It is made again as a merge, and its content tells what it has decided. Nothing has to tell how:
 //!
 //! * The two versions have the conflicts that the merge had. If all of them are decided for the version that
-//!   it was made on, the two give a content. What the merge has instead is what it has *amended*.
+//!   it was made on, the two give a content. What the merge has instead is what it has *amended*. That and what
+//!   the conflicts were about is what it has decided.
 //! * A conflict is the same one if it is about the same thing and both sides have there what they had. Nobody
 //!   is asked about it again.
-//! * What the merge has amended comes out again where both sides have what they had ([`again`]).
+//! * What the merge has decided comes out again where both sides have what they had ([`again`]), also where that
+//!   is no conflict any more. So does everything else that it has made of its first version: on the new base, a
+//!   commit before the merge can bring something back that the merge takes away.
 //! * A value that neither side had is a change of the merge itself. It is made again like that of a commit.
 //! * The commits before the merge are in conflict with what it has merged if the new base has that already. The
 //!   merge has decided about it, but after all of them. So they go on with what they have, and the merge
 //!   makes of it what it has made of it before.
 //!
 //! Every other conflict is a new one, and the caller has to decide. So does a merge without conflicts leave it
-//! to the caller what becomes of the commits before it: it has decided nothing.
+//! to the caller what becomes of the commits before it: it has decided nothing. An answer of the caller counts
+//! more than what a merge has decided. It is about the values that were in conflict, and about no others. But an
+//! edge that the caller takes away does not stay for something that has been decided about it before.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::attrs::Value;
 use crate::cancel::poll;
 use crate::diff::{GraphDiff, diff};
 use crate::error::Result;
 use crate::graph::{Graph, Snapshot};
-use crate::merge::{Conflict, Nodes, make_merge};
+use crate::merge::{Conflict, Nodes, make_merge_and};
 use crate::rdf::annotations::{Reader, says_the_same, triple_of};
 use crate::resolve::{Content, Element, MergeOptions, Pair, Resolution, Theirs, pair};
 use crate::rewrite::merge_again;
-use crate::version::{VersionMeta, is_descendant};
+use crate::travel::Rewound;
+use crate::version::VersionMeta;
 
 mod again;
 
 /// A value that an element has: an attribute or a parallel edge by its key. Without a key, that is the weight of
 /// an edge, or that a node is there.
 type Part = (Element, Option<Arc<str>>);
+
+/// The changes of parallel edges: what was there and what is there then.
+type Rows = HashMap<Part, [Option<Value>; 2]>;
+
+/// What a version has as a [`Part`].
+#[derive(Clone, PartialEq)]
+enum Held {
+    Node,
+    Weight(u64),
+    Value(Value),
+}
+
+fn held(content: &Content<'_>, (of, key): &Part) -> Option<Held> {
+    match (key, ends(of)) {
+        (Some(key), _) => content.attr(of, key).cloned().map(Held::Value),
+        (None, Some(ends)) => content.weight(&ends).map(Held::Weight),
+        (None, None) => content.has(of).then_some(Held::Node),
+    }
+}
 
 /// The kind of a conflict, the element that it is about, and the attribute or the missing end.
 type Name = (u8, Element, String);
@@ -81,11 +107,14 @@ fn of_triple(part: Part) -> Part {
     }
 }
 
-/// Whether two versions have the same parallel edge, and say the same about the triple that it asserts.
+/// Whether two versions that have the same value here say the same about the triple that it asserts, if it is one.
 fn is_in_both(((u, v), key): &Part, a: &Snapshot, b: &Snapshot) -> bool {
     let (Some(v), Some(key)) = (v, key) else {
         return true;
     };
+    if !a.is_multigraph() || !a.is_directed() {
+        return true;
+    }
     says_the_same(
         [u, v, key],
         &Reader::of_snapshot(a),
@@ -104,10 +133,16 @@ struct Merge {
     /// What the two give with every conflict decided for `ours`, and what the merge has instead.
     plain: Snapshot,
     amended: GraphDiff,
+    /// Everything that the merge has made of `ours`.
+    changed: GraphDiff,
     /// Whether nodes are entities of their own in the conflicts.
     entities: bool,
     conflicts: Vec<Conflict>,
     names: HashMap<Name, usize>,
+    /// What each conflict is about, and all of that: where one side does not have an element, what the other one
+    /// has made of it.
+    uses: Vec<Vec<Part>>,
+    used: HashSet<Part>,
     /// The values and the edges that the conflicts are about.
     values: HashSet<Part>,
     edges: HashSet<Pair>,
@@ -118,16 +153,33 @@ struct Merge {
 impl Merge {
     /// `made`, a merge of `theirs` into `ours`. `nodes` is the rule for nodes in its conflicts.
     fn new(at: usize, [ours, theirs, made]: [Snapshot; 3], nodes: Nodes) -> Result<Merge> {
-        let mut conflicts = Vec::new();
+        let (mut conflicts, mut rows) = (Vec::new(), Vec::new());
+        let has_conflicts = Cell::new(false);
         let mut options = MergeOptions::from(nodes).with_resolver(|conflict| {
+            has_conflicts.set(true);
             conflicts.push(conflict.clone());
             Ok(Resolution::Ours)
         });
-        let plain = make_merge(&ours, None, &theirs, &mut options, |w| Ok(w.commit("")))?;
+        let multi = ours.is_multigraph();
+        let look = |_: &mut Graph, changes: &GraphDiff, _: &mut MergeOptions<'_>| {
+            if multi && has_conflicts.get() {
+                rows.clone_from(&changes.edge_attr_changes);
+            }
+            Ok(false)
+        };
+        let commit = |w: &mut Graph| Ok(w.commit(""));
+        let plain = make_merge_and(&ours, None, &theirs, &mut options, look, commit)?;
         drop(options);
+        let directed = ours.is_directed();
+        let rows = rows.into_iter().map(|(u, v, key, before, after)| {
+            let part = (edge(&pair(&u, &v, directed)), Some(key));
+            (part, [before, after])
+        });
+        let rows: Rows = rows.collect();
         let mut merge = Merge {
             at,
             amended: diff(&plain, &made)?,
+            changed: diff(&ours, &made)?,
             plain,
             ours,
             theirs,
@@ -135,21 +187,72 @@ impl Merge {
             entities: nodes == Nodes::Explicit,
             conflicts: Vec::new(),
             names: HashMap::new(),
+            uses: Vec::new(),
+            used: HashSet::new(),
             values: HashSet::new(),
             edges: HashSet::new(),
             absent: HashMap::new(),
         };
         for conflict in conflicts {
             poll();
-            merge.add(conflict);
+            merge.add(conflict, &rows);
         }
         Ok(merge)
     }
 
-    fn add(&mut self, conflict: Conflict) {
+    /// What a conflict is about. In a multigraph, the edges between two nodes are those of the parallel edges that one
+    /// side has made: `rows` are the changes of the merge.
+    fn uses(&self, conflict: &Conflict, of: &Element, rows: &Rows) -> Vec<Part> {
+        let with = |key: &String| (of.clone(), Some(key.as_str().into()));
+        let is_multi = self.made.is_multigraph();
+        let edges = |of: Element, side: &Snapshot, is_new: &dyn Fn(&Part, &Value) -> bool| {
+            if !is_multi {
+                return vec![(of, None)];
+            }
+            let side = Content::of_snapshot(side);
+            let records = side
+                .attrs(&of)
+                .into_iter()
+                .flat_map(|records| records.iter());
+            let parts = records.map(|(key, record)| ((of.clone(), Some(key.clone())), record));
+            let parts = parts.filter(|(part, record)| is_new(part, record));
+            parts.map(|(part, _)| part).collect()
+        };
+        match conflict {
+            Conflict::Edge { .. } => vec![(of.clone(), None)],
+            Conflict::Attribute { key, .. } | Conflict::MissingAttributeTarget { key, .. } => {
+                vec![with(key)]
+            }
+            Conflict::AttributesInUse { keys, .. } => keys.iter().map(with).collect(),
+            Conflict::MissingEndpoint { .. } => edges(of.clone(), &self.theirs, &|part, _| {
+                rows.get(part).is_some_and(|[_, after]| after.is_some())
+            }),
+            Conflict::NodeInUse { edges: pairs, .. } => {
+                let directed = self.made.is_directed();
+                let pairs = pairs.iter();
+                let pairs =
+                    pairs.map(|(u, v)| pair(&u.as_str().into(), &v.as_str().into(), directed));
+                let uses = pairs.map(|ends| {
+                    // What the change takes away as it is, nobody has made anything of.
+                    edges(edge(&ends), &self.ours, &|part, record| {
+                        let is_gone = |[before, after]: &[Option<Value>; 2]| {
+                            after.is_none() && before.as_ref() == Some(record)
+                        };
+                        !rows.get(part).is_some_and(is_gone)
+                    })
+                });
+                uses.flatten().collect()
+            }
+        }
+    }
+
+    fn add(&mut self, conflict: Conflict, rows: &Rows) {
         let (number, directed) = (self.conflicts.len(), self.made.is_directed());
         let name = name(&conflict, directed);
         let of = name.1.clone();
+        let uses = self.uses(&conflict, &of, rows);
+        self.used.extend(uses.iter().cloned());
+        self.uses.push(uses);
         let mut about = vec![of.clone()];
         match &conflict {
             Conflict::Edge { .. } => drop(self.values.insert((of, None))),
@@ -213,10 +316,13 @@ impl Merge {
             let mut with = self.entities(&part.0);
             is_note || self.values.contains(&part) || with.any(|of| self.absent.contains_key(&of))
         };
-        let nodes = !self.entities || {
-            let mut nodes = d.added_nodes.iter().chain(&d.removed_nodes);
-            nodes.all(|id| knows(id, None, None))
+        // Nodes that are no entities follow from what they have. One that stands alone does not.
+        let is_known = |id: &Arc<str>, version: &Snapshot| match self.entities {
+            true => knows(id, None, None),
+            false => !Content::of_snapshot(version).is_alone(id),
         };
+        let nodes = d.added_nodes.iter().all(|id| is_known(id, &self.made))
+            && d.removed_nodes.iter().all(|id| is_known(id, &self.plain));
         let edges = self.made.is_multigraph() || {
             let mut edges = d.added_edges.iter().chain(&d.removed_edges);
             let mut changed = d.weight_changes.iter();
@@ -276,6 +382,40 @@ impl Merge {
         }
     }
 
+    /// What the merge has made of something that is in conflict where it is made again, as an answer: that is with
+    /// what the branch goes on.
+    fn outcome(&self, conflict: &Conflict) -> Resolution {
+        use Resolution::{Ours, Theirs, Value, Weight};
+        let (_, of, _) = name(conflict, self.made.is_directed());
+        let made = Content::of_snapshot(&self.made);
+        match conflict {
+            Conflict::Edge { ours, theirs, .. } => {
+                match ends(&of).and_then(|ends| made.weight(&ends)) {
+                    weight if weight == *theirs => Theirs,
+                    weight if weight == *ours => Ours,
+                    weight => Weight(weight),
+                }
+            }
+            Conflict::Attribute {
+                key, ours, theirs, ..
+            } => {
+                let value = made.attr(&of, key).cloned();
+                let part = of_triple((of, Some(key.as_str().into())));
+                match value {
+                    value if value == *theirs && is_in_both(&part, &self.made, &self.theirs) => {
+                        Theirs
+                    }
+                    value if value == *ours => Ours,
+                    value => Value(value),
+                }
+            }
+            Conflict::NodeInUse { .. } | Conflict::AttributesInUse { .. } if made.has(&of) => Ours,
+            Conflict::MissingEndpoint { .. } if !made.has(&of) => Ours,
+            Conflict::MissingAttributeTarget { key, .. } if made.attr(&of, key).is_none() => Ours,
+            _ => Theirs,
+        }
+    }
+
     /// Whether a commit before the merge has a conflict on `tip` with something about which the merge has decided
     /// later: `tip` has there what the merged version has, and the merge has had a conflict about it, and about
     /// everything that would come back with the commit.
@@ -295,10 +435,16 @@ impl Merge {
             return false;
         }
         match conflict {
-            Conflict::Edge { ours, .. } => {
-                let part = (of, None);
-                let weight = ends(&part.0).and_then(|ends| theirs.weight(&ends));
-                self.is_about(&part) && *ours == weight
+            Conflict::Edge {
+                ours, theirs: to, ..
+            } => {
+                let ends = ends(&of).expect("an edge");
+                let is_same = match to {
+                    Some(_) => *ours == theirs.weight(&ends),
+                    // The edge would take its attributes along.
+                    None => now.edge(&ends) == theirs.edge(&ends),
+                };
+                is_same && self.is_about(&(of, None))
             }
             Conflict::Attribute { key, ours, .. } => {
                 let is_same = ours.as_ref() == theirs.attr(&of, key);
@@ -325,12 +471,24 @@ impl Merge {
 /// What the caller has decided about new conflicts.
 #[derive(Default)]
 struct Answers {
-    /// The elements that were there on one side only, and what the other side had made of them.
+    /// The elements that only one side had.
     elements: HashSet<Element>,
-    uses: HashSet<(Element, Part)>,
-    /// In the commit that is being made: those of them that stay, and the values that have been decided.
-    kept: HashSet<Element>,
+    /// What the new base has made of something that a commit takes away, where the caller has decided for the commit:
+    /// what was there then.
+    refused: HashMap<Part, Held>,
+    current: Current,
+}
+
+/// The answers about the commit that is being made.
+#[derive(Default)]
+struct Current {
+    /// The values that have been decided, and what they are then.
     values: HashSet<Part>,
+    made: Vec<(Part, Option<Held>)>,
+    /// The elements that are there because of an answer.
+    kept: HashSet<Element>,
+    /// What the commit has made of something that is missing, where the caller has decided against it.
+    refused: HashMap<Part, Held>,
 }
 
 /// What all merges have decided that are made again together with other commits.
@@ -339,22 +497,28 @@ pub(crate) struct Decisions {
     rules: HashMap<usize, Nodes>,
     /// Those that their two versions do not give without a decision, in the order of the commits.
     merges: Vec<Merge>,
+    /// The version that the commits were made on, if there are such merges.
+    base: Option<Snapshot>,
     answers: RefCell<Answers>,
 }
 
 impl Decisions {
     /// Those of the merges in `path`, commits of `snapshot`'s history in their order, which are made again by the
     /// rule `nodes`.
-    pub(crate) fn new(snapshot: &Snapshot, path: &[&VersionMeta], nodes: Nodes) -> Result<Self> {
+    pub(crate) fn new(
+        snapshot: &Snapshot,
+        path: &[&Arc<VersionMeta>],
+        nodes: Nodes,
+    ) -> Result<Self> {
         let mut decisions = Decisions {
             rules: HashMap::new(),
             merges: Vec::new(),
+            base: None,
             answers: RefCell::default(),
         };
         // From the last one to the first one, so that each version is made from one that is near.
-        let (mut version, mut near) = (&snapshot.inner.meta, snapshot.clone());
-        let mut merged_last: Option<Snapshot> = None;
-        for (at, meta) in path.iter().enumerate().rev() {
+        let mut rewound = Rewound::default();
+        for (at, &meta) in path.iter().enumerate().rev() {
             let (Some(parent), Some(merged)) = (&meta.parent, &meta.merged) else {
                 continue;
             };
@@ -366,15 +530,8 @@ impl Decisions {
                 decisions.rules.insert(at, nodes);
                 continue;
             }
-            while !std::ptr::eq(&**version, *meta) {
-                poll();
-                version = version.parent.as_ref().expect("a commit of its history");
-            }
-            let made = near.rewind(version);
-            let ours = made.rewind(parent);
-            let from = merged_last.filter(|last| is_descendant(merged, last.meta()));
-            let theirs = from.as_ref().unwrap_or(&ours).rewind(merged);
-            (near, merged_last) = (ours.clone(), Some(theirs.clone()));
+            let [made, ours, theirs] =
+                [meta, parent, merged].map(|version| rewound.version(snapshot, version));
             rule = rule.or_else(|| Some(merge_again(snapshot, meta, &ours, &theirs)?.1));
             if is_plain(rule) {
                 decisions.rules.insert(at, nodes);
@@ -392,6 +549,10 @@ impl Decisions {
             if is_settled || !merge.conflicts.is_empty() {
                 decisions.merges.push(merge);
             }
+        }
+        if !decisions.merges.is_empty() {
+            let base = path.first().and_then(|first| first.parent.as_ref());
+            decisions.base = base.map(|base| rewound.version(snapshot, base));
         }
         decisions.merges.reverse();
         Ok(decisions)
@@ -420,20 +581,21 @@ impl Decisions {
         theirs: &'o dyn Fn() -> Snapshot,
         options: &'o mut MergeOptions<'_>,
     ) -> MergeOptions<'o> {
-        let mut answers = self.answers.borrow_mut();
-        answers.kept.clear();
-        answers.values.clear();
+        self.answers.borrow_mut().current = Current::default();
         let version = OnceCell::new();
         MergeOptions::from(options.nodes).with_resolver(move |conflict| {
             let here = self.merge(at);
             if here.is_some_and(|merge| merge.has_had(conflict, tip)) {
                 // What it has decided otherwise is amended afterwards.
-                return Ok(Resolution::Ours);
+                return Ok(match self.has_dropped(conflict, tip) {
+                    true => Resolution::Theirs,
+                    false => Resolution::Ours,
+                });
             }
             let from = self.merges.partition_point(|merge| merge.at <= at);
             let mut later = self.merges[from..].iter().inspect(|_| poll());
             if later.any(|merge| merge.knows(conflict, tip)) {
-                return Ok(Resolution::Theirs);
+                return Ok(here.map_or(Resolution::Theirs, |merge| merge.outcome(conflict)));
             }
             let made = options.ask(conflict)?;
             if made != Resolution::Unresolved {
@@ -443,43 +605,106 @@ impl Decisions {
         })
     }
 
+    /// Whether the caller has just taken the edge of `tip` away that has the attribute of this conflict. It does
+    /// not stay for something that has been decided before.
+    fn has_dropped(&self, conflict: &Conflict, tip: &Snapshot) -> bool {
+        let Conflict::Attribute { v: Some(_), .. } = conflict else {
+            return false;
+        };
+        let part = (name(conflict, tip.is_directed()).1, None);
+        let weight = held(&Content::of_snapshot(tip), &part);
+        weight.is_some() && self.answers.borrow().refused.get(&part) == weight.as_ref()
+    }
+
     fn note(&self, conflict: &Conflict, made: &Resolution, tip: &Snapshot, theirs: &Snapshot) {
-        use Resolution::{Ours, Value, Weight};
+        use Resolution::{Ours, Theirs, Value, Weight};
         let mut answers = self.answers.borrow_mut();
+        let answers = &mut *answers;
         let directed = tip.is_directed();
+        let [here, there] = [tip, theirs].map(Content::of_snapshot);
         let (_, mut of, _) = name(conflict, directed);
         let with = |key: &String| (of.clone(), Some(key.as_str().into()));
-        let mut uses: Vec<Part> = Vec::new();
-        match conflict {
-            Conflict::Edge { .. } => uses.push((of.clone(), None)),
-            Conflict::Attribute { key, .. } => uses.push(with(key)),
-            Conflict::MissingAttributeTarget { key, .. } => uses.push(with(key)),
-            Conflict::AttributesInUse { keys, .. } => uses.extend(keys.iter().map(with)),
+        let link = |of: Element| (of, None);
+        // What it is about, whether the commit takes that away, and whether it is there in the end.
+        let is_there = |ours: bool, theirs: bool| match made {
+            Ours => ours,
+            Theirs => theirs,
+            Weight(weight) => weight.is_some(),
+            Value(value) => value.is_some(),
+            Resolution::Unresolved => false,
+        };
+        let (parts, is_taken, stays): (Vec<Part>, bool, bool) = match conflict {
+            Conflict::Edge { ours, theirs, .. } => {
+                let stays = is_there(ours.is_some(), theirs.is_some());
+                (vec![link(of.clone())], theirs.is_none(), stays)
+            }
+            Conflict::Attribute {
+                key, ours, theirs, ..
+            } => {
+                let stays = is_there(ours.is_some(), theirs.is_some());
+                (vec![with(key)], theirs.is_none(), stays)
+            }
+            Conflict::MissingAttributeTarget { key, .. } => {
+                (vec![with(key)], false, *made == Theirs)
+            }
+            Conflict::AttributesInUse { keys, .. } => {
+                (keys.iter().map(with).collect(), true, *made == Ours)
+            }
             Conflict::MissingEndpoint { node, .. } => {
-                uses.push((of, None));
-                of = (node.as_str().into(), None);
+                let parts = vec![link(std::mem::replace(
+                    &mut of,
+                    (node.as_str().into(), None),
+                ))];
+                (parts, false, *made == Theirs)
             }
             Conflict::NodeInUse { edges, .. } => {
-                let edges = edges.iter();
-                let edges =
-                    edges.map(|(u, v)| pair(&u.as_str().into(), &v.as_str().into(), directed));
-                uses.extend(edges.map(|ends| (edge(&ends), None)));
+                let ends = |(u, v): &(String, String)| {
+                    pair(&u.as_str().into(), &v.as_str().into(), directed)
+                };
+                let parts = edges.iter().map(|ends_of| link(edge(&ends(ends_of))));
+                (parts.collect(), true, *made == Ours)
+            }
+        };
+        if let Conflict::Edge { .. } | Conflict::Attribute { .. } = conflict {
+            for part in &parts {
+                let value = match made {
+                    Ours => held(&here, part),
+                    Theirs => held(&there, part),
+                    Weight(weight) => weight.map(Held::Weight),
+                    Value(value) => value.clone().map(Held::Value),
+                    Resolution::Unresolved => None,
+                };
+                let current = &mut answers.current;
+                current
+                    .values
+                    .extend([part.clone(), of_triple(part.clone())]);
+                current.made.push((part.clone(), value));
             }
         }
-        if let Conflict::Edge { .. } | Conflict::Attribute { .. } = conflict {
-            answers.values.extend(uses.iter().cloned());
-            answers.values.extend(uses.iter().cloned().map(of_triple));
+        if !stays {
+            let (side, refused) = match is_taken {
+                true => (&here, &mut answers.refused),
+                false => (&there, &mut answers.current.refused),
+            };
+            for part in parts {
+                poll();
+                // Between two nodes of a multigraph, that is every parallel edge.
+                let is_link = side.is_multi() && part.1.is_none() && part.0.1.is_some();
+                let keys = side.attrs(&part.0).filter(|_| is_link).into_iter();
+                let all = keys.flat_map(|records| records.keys());
+                let all = all.map(|key| (part.0.clone(), Some(key.clone())));
+                let all: Vec<Part> = all.collect();
+                let parts = if is_link { all } else { vec![part] };
+                let parts = parts.into_iter();
+                refused.extend(parts.filter_map(|part| Some((part.clone(), held(side, &part)?))));
+            }
         }
-        let is_here = Content::of_snapshot(tip).has(&of);
-        if is_here && Content::of_snapshot(theirs).has(&of) {
+        if here.has(&of) && there.has(&of) {
             return;
         }
-        if is_here && matches!(made, Ours | Weight(Some(_)) | Value(Some(_))) {
-            answers.kept.insert(of.clone());
+        if stays {
+            answers.current.kept.insert(of.clone());
         }
-        answers
-            .uses
-            .extend(uses.into_iter().map(|part| (of.clone(), part)));
         answers.elements.insert(of);
     }
 
@@ -494,12 +719,13 @@ impl Decisions {
         brought: &GraphDiff,
         options: &mut MergeOptions<'_>,
     ) -> Result<bool> {
-        let Some(merge) = self.merge(at).filter(|merge| !merge.amended.is_empty()) else {
+        let (Some(merge), Some(base)) = (self.merge(at), &self.base) else {
             return Ok(false);
         };
         let nodes = options.nodes;
         let answers = self.answers.borrow();
-        let again = again::Again::new(merge, [tip, onto, theirs], brought, &answers, nodes);
+        let versions = [tip, base, onto, theirs];
+        let again = again::Again::new(merge, versions, brought, &answers, nodes);
         let (amended, mut own) = again.changes(w)?;
         drop(answers);
         if !amended.is_empty() {
@@ -507,7 +733,9 @@ impl Decisions {
         }
         retain_new(&mut own, &Content::of_graph(w));
         if !own.is_empty() {
-            w.combine(&own, Theirs::Version(&|| merge.made.clone()), options)?;
+            // What the caller has decided is not there again with something else.
+            let answered = again::with(&merge.made, &self.answers.borrow().current.made, nodes)?;
+            w.combine(&own, Theirs::Version(&|| answered.clone()), options)?;
         }
         Ok(!amended.is_empty() || !own.is_empty())
     }

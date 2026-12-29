@@ -1993,6 +1993,57 @@ fn a_merge_takes_the_same_work_after_any_number_of_merges() {
     }
 }
 
+/// A rebase makes every version again that a commit has merged, and those about which the caller decides, each
+/// from one that is near.
+#[test]
+fn a_rebase_rebuilds_versions_from_near_ones() {
+    let commit = |on: &Snapshot, node: &str, key: &str, value: i64| {
+        let mut w = on.branch();
+        w.set_node_attr(node, key, value).unwrap();
+        w.commit("commit")
+    };
+    let theirs = || MergeOptions::default().with_resolution(Resolution::Theirs);
+    let passed = |case: usize, n: i64| {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        let root = g.commit("root");
+        let (mut tip, mut other) = (root.clone(), root.clone());
+        let mut onto = commit(&root, "c", "k", 1);
+        for i in 0..n {
+            match case {
+                // Another branch is merged again and again, without a conflict or with one that is settled.
+                0 | 1 => {
+                    other = commit(&other, "b", "k", i);
+                    tip = commit(&tip, ["a", "b"][case], "k", -i - 1);
+                }
+                // Every branch begins at the last version.
+                2 => {
+                    other = commit(&tip, "b", "k", i);
+                    tip = commit(&tip, "a", "k", i);
+                }
+                // No merges, but every commit is in conflict with the new base.
+                _ => {
+                    tip = commit(&tip, "a", &i.to_string(), 1);
+                    onto = commit(&onto, "a", &i.to_string(), 2);
+                    continue;
+                }
+            }
+            tip = merge_with(&tip, &other, "merge", None, theirs()).unwrap();
+        }
+        work::take(&work::COMMITS_PASSED);
+        let moved = rebase_with(&tip, &onto, theirs()).unwrap();
+        let passed = work::take(&work::COMMITS_PASSED);
+        for node in ["a", "b"] {
+            assert_eq!(moved.node_attrs(node), tip.node_attrs(node), "{case}");
+        }
+        passed
+    };
+    for case in 0..4 {
+        let [few, many] = [50, 100].map(|n| passed(case, n));
+        assert!(few > 50 && many < 5 * few / 2, "{case}: {few}, {many}");
+    }
+}
+
 /// In every round, `main` changes an element, `dev` changes it and changes it back, and both merge each
 /// other. That `dev` has the old value can only be seen through all rounds before.
 #[test]

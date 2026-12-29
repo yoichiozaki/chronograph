@@ -5,15 +5,16 @@
 //! they are, so the uncorrected history remains available (and diffable) next to the corrected
 //! one. Replayed commits keep their messages, timestamps and merge records.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
-use crate::cancel::poll;
 use crate::decided::Decisions;
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Merging, Snapshot};
 use crate::merge::{Nodes, make_merge, make_merge_and};
 use crate::resolve::{MergeOptions, Theirs};
+use crate::travel::Rewound;
 use crate::version::{VersionId, VersionMeta, contained, line_beyond};
 
 /// Replays the commits of `snapshot` that `onto` does not contain on top of `onto`, oldest first:
@@ -86,21 +87,32 @@ fn rebase_on(
 /// from.
 pub(crate) fn replay(
     snapshot: &Snapshot,
-    path: &[&VersionMeta],
+    path: &[&Arc<VersionMeta>],
     onto: &Snapshot,
     options: &mut MergeOptions<'_>,
     find: impl Fn(&Arc<VersionMeta>) -> Result<(Snapshot, Arc<VersionMeta>)>,
 ) -> Result<Snapshot> {
     let decisions = Decisions::new(snapshot, path, options.nodes)?;
+    let rewound = RefCell::new(Rewound::default());
+    let rebuild = |from: &Snapshot, version: &Arc<VersionMeta>| {
+        let mut rewound = rewound.borrow_mut();
+        rewound.version(from, version)
+    };
     let mut tip = onto.clone();
-    for (at, meta) in path.iter().enumerate() {
+    for (at, &meta) in path.iter().enumerate() {
+        // The version that the changes come from.
+        let theirs = || rebuild(snapshot, meta.merged.as_ref().unwrap_or(meta));
         let again = |options: &mut MergeOptions<'_>| {
             let (Some(parent), Some(merged)) = (&meta.parent, &meta.merged) else {
-                return replay_commit(snapshot, meta, &tip, None, options);
+                // The changes name their nodes, so they apply in any lineage.
+                let changes = commit_diff(snapshot, meta);
+                let mut w = tip.branch();
+                w.combine(&changes, Theirs::Version(&theirs), options)?;
+                return commit_like(&mut w, meta);
             };
             // What it brings depends on what the new base has of the merged version.
             let [(_, first), (from, merged)] = [find(parent)?, find(merged)?];
-            let theirs = from.rewind(&merged);
+            let theirs = rebuild(&from, &merged);
             options.nodes = decisions.rule(at);
             let own = |w: &mut Graph, brought: &GraphDiff, options: &mut MergeOptions<'_>| {
                 decisions.amend(at, w, [&tip, onto, &theirs], brought, options)
@@ -112,10 +124,6 @@ pub(crate) fn replay(
         let replayed = if decisions.is_empty() {
             again(options)
         } else {
-            let theirs = || match &meta.merged {
-                Some(merged) => snapshot.rewind(merged),
-                None => version_of(snapshot, meta),
-            };
             again(&mut decisions.options(at, &tip, &theirs, options))
         };
         options.nodes = nodes;
@@ -150,35 +158,21 @@ pub(crate) fn merge_again(
         })
 }
 
-/// Makes the changes of commit `meta` of `snapshot`'s lineage again on top of `onto`, with its
-/// message and timestamp and with `merged`, a version that shares an ancestor with `onto`, as the
-/// one it merged. If a merge of the two gives the same, it is that merge.
-pub(crate) fn replay_commit(
+/// Makes the changes of commit `meta` of `snapshot`'s lineage again on top of `onto`, which has the
+/// content that it was made on, with its message and timestamp and with `merged`, a version that shares
+/// an ancestor with `onto`, as the one it merged. If a merge of the two gives the same, it is that merge.
+pub(crate) fn copy_commit(
     snapshot: &Snapshot,
     meta: &VersionMeta,
     onto: &Snapshot,
     merged: Option<&Snapshot>,
-    options: &mut MergeOptions<'_>,
 ) -> Result<Snapshot> {
-    // The changes name their nodes, so they apply in any lineage.
-    let changes = commit_diff(snapshot, meta);
     let mut w = onto.branch();
-    let theirs = || version_of(snapshot, meta);
-    w.combine(&changes, Theirs::Version(&theirs), options)?;
+    w.apply_diff(&commit_diff(snapshot, meta))?;
     w.merging = merged.map(Merging::unexplained);
     let made = commit_like(&mut w, meta)?;
     let again = merged.and_then(|merged| merge_again(&made, made.meta(), onto, merged));
     Ok(again.map_or(made, |(again, _)| again))
-}
-
-/// Commit `meta` of `snapshot`'s line of parents as a version.
-pub(crate) fn version_of(snapshot: &Snapshot, meta: &VersionMeta) -> Snapshot {
-    let mut version = &snapshot.inner.meta;
-    while !std::ptr::eq(&**version, meta) {
-        poll();
-        version = version.parent.as_ref().expect("a commit of its history");
-    }
-    snapshot.rewind(version)
 }
 
 /// Commits `w` with the message and the timestamp of `meta`.

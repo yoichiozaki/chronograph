@@ -336,6 +336,8 @@ pub(crate) mod work {
         pub(crate) static PATH_ENTRIES: Cell<usize> = const { Cell::new(0) };
         /// Parent links followed between two versions, also by walks that find no connection.
         pub(crate) static LINKS_FOLLOWED: Cell<usize> = const { Cell::new(0) };
+        /// Commits undone or made again to rebuild a version.
+        pub(crate) static COMMITS_PASSED: Cell<usize> = const { Cell::new(0) };
         /// Persistent-vector iterators created (each allocates its traversal stack).
         pub(crate) static PVEC_ITERATORS: Cell<usize> = const { Cell::new(0) };
         /// Pairs of common versions that a merge has compared to find what it starts from in a statement.
@@ -2478,6 +2480,8 @@ impl Snapshot {
         };
         let mut again = Vec::new();
         walk_back(&self.inner.meta, target, |of_self, version| {
+            #[cfg(test)]
+            work::add(&work::COMMITS_PASSED, 1);
             if of_self {
                 g.undo(&version.delta, &names);
             } else {

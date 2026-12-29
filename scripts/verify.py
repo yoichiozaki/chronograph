@@ -2270,9 +2270,10 @@ def campaigns(r: Runner) -> None:
         parse=campaign_counts,
         evidence=campaign,
     )
+    again = ["a_merge_made_again", "a_merge_is_made_again", "histories_with_merges", "answers_stand"]
     r.run(
         "merges that are made again (5,000 each for eight kinds of graphs)",
-        [*cargo, "--test", "merge_rules", "--", "a_merge_made_again", "a_merge_is_made_again"],
+        [*cargo, "--test", "merge_rules", "--", *again],
         env=dict(r.env, CHRONOGRAPH_PROPTEST_CASES="5000", CHRONOGRAPH_PROPTEST_SEED="20261229"),
         parse=cargo_test_counts,
         timeout=LONG_STEP_LIMIT,
