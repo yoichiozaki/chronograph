@@ -217,7 +217,7 @@ Versioned knowledge graphs, live queries and exact optimization
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
 - Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0,
   `crates/chronograph-core/tests/data/tck`, run by `cargo test -p chronograph-core --test tck`) passes
-  1165 of its 1337 scenarios and lists the 172 others with reasons; a scenario that expects an error
+  1,165 of its 1,337 scenarios and lists the 172 others with reasons; a scenario that expects an error
   passes only with that error, in the phase the TCK names. A reference interpreter on map models checks
   random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
