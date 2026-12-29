@@ -1942,14 +1942,23 @@ def coverage_env(r: Runner) -> dict[str, str]:
     return env
 
 
+def extension_name() -> str:
+    """The importable name for this interpreter, including free-threaded builds without a stable ABI."""
+    return f"_native{sysconfig.get_config_var('EXT_SUFFIX')}"
+
+
 INSTALL_INSTRUMENTED = """
-import importlib, os, shutil, sys, sysconfig
+import importlib, shutil, sys, sysconfig
 from pathlib import Path
 
-package, library = map(Path, sys.argv[1:])
+sys.path.insert(0, sys.argv[1])
+from verify import extension_name
+sys.path.pop(0)
+
+package, library = map(Path, sys.argv[2:])
 site = Path(sysconfig.get_paths()["purelib"])
 shutil.copytree(package, site / "chronograph", ignore=shutil.ignore_patterns("__pycache__"))
-module = site / "chronograph" / ("_native.pyd" if os.name == "nt" else "_native.abi3.so")
+module = site / "chronograph" / extension_name()
 shutil.copy2(library, module)
 # This proves that the instrumented module loads. The tests compare the version with the metadata of the
 # distribution, which the installation of a wheel would have written.
@@ -1970,7 +1979,8 @@ def install_instrumented(r: Runner, py: Path, library: Path, tmp: Path, env: dic
     script = tmp / "install.py"
     script.write_text(INSTALL_INSTRUMENTED, encoding="utf-8")
     name = "coverage: install the package with the instrumented extension"
-    return r.run(name, [py, "-I", script, ROOT / "python" / "chronograph", library], env=env).status == "PASS"
+    command = [py, "-I", script, Path(__file__).resolve().parent, ROOT / "python" / "chronograph", library]
+    return r.run(name, command, env=env).status == "PASS"
 
 
 def native_library(directory: Path) -> Path:

@@ -2008,9 +2008,6 @@ def _(size: Size) -> Result:
     u.add_nodes_from(range(size.nodes))
     u.add_edges_from([(a, b, w) for (a, b), w in undirected(size).items()])
 
-    def three(u: Any) -> int:
-        return int(sum(rx.core_number(u).values()) and rx.transitivity(u) * _open(size) / 3 + 0.5)
-
     return measured(
         {
             "BFS": (lambda: rx.digraph_bfs_layers(d, [0]), by_layer),

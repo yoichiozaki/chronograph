@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEST = ROOT / "crates" / "chronograph-core" / "tests" / "data" / "shacl"
 SUITE = Path("data-shapes-test-suite") / "tests"
 PARTS = ("core", "sparql")
-# A proposed test that no manifest names.
+# test_vendoring.py checks that this proposed test is the only file no manifest names.
 UNLISTED = Path("sparql") / "component" / "nodeValidator-001.ttl"
 
 # A manifest includes others and the tests, and a test names its graphs (`<>`: the file itself).
