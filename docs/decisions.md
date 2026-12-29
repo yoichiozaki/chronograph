@@ -3978,3 +3978,12 @@ order.
        and the guide says so.
      - **Limits count while facts are collected.** An update can collect more changes than it keeps, because some cancel each other. If
        these alone are more than the limit, it starts afresh, and the fresh evaluation decides whether the limit is passed.
+133. **What people miss first, third part (0.5, #862, #887, #909).**
+     - **A plan comes from the code that runs the query.** `explain` calls the function that chooses the lookups, and the counts are noted
+       by the matcher and the operators themselves, so it cannot say anything else than what happens. The names and types of its fields
+       are public API. Its text and the steps that a query has are not, because better choices must stay possible. An index that the
+       choice needs is built for the plan and dropped, so asking about a query does not make the next one faster.
+     - **Git merges prefer the merge of lines to the text of one side.** This changes decision 122: the text of a side can say what the
+       merge says and lack a comment that the other side has written. So the merge of lines and that of statements come first.
+     - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
+       it has seen, and sends a decision for each.

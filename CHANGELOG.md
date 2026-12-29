@@ -1231,8 +1231,14 @@ Versioned knowledge graphs, live queries and exact optimization
   `sparqlUpdate`, `sparqlQueryHistory`, `shaclValidate`, `datalog` and `linearProgram` (#908).
 - **Stops**: with 200,000 elements, an index, a linear program, an import or an export looks at least every 25 milliseconds whether it is
   cancelled, as far as we have measured. A maximum flow took 204 (#857).
+- **How a query is answered**: `cg.explain` and `sparql.explain` show in which order the parts of a query are searched, how each finds its
+  candidates and how many there are, with `run=True` also how many each step looked at and gave, and whether a standing query of the
+  text is maintained. The plan comes from the code that runs the query. [Slow queries](docs/slow-queries.md) reads three plans and
+  makes the queries fast. In Rust `query::explain` and `sparql::explain`, in WebAssembly `query_explain` and `sparql_explain` (#862).
 - **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as
-  before then. The six formats of RDF can be opened and saved (#832).
+  before then. The six formats of RDF can be opened and saved (#832). Every index of the library and standing queries can follow a
+  branch, the conflicts of a merge can be settled one by one, by a side or a value of your own, and half characters are refused where
+  they are typed (#909).
 - **Ontology Studio**: the engine runs in a worker, so a long computation can be stopped, and the history is restored. SPARQL
   queries can be watched like those in Cypher, *Over time* shows since when and until when each row of an answer was there, and
   documents in all six formats can be imported and exported (#833). SPARQL takes numbers and booleans as parameters, too. A watch can
