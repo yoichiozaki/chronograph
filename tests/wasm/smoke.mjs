@@ -1213,6 +1213,16 @@ check("a linear program changes and is solved again from its basis", () => {
   assert.deepEqual(cg.call("handles"), before);
 });
 
+check("an integer program comes with its tree, and a limit with the best answer so far", () => {
+  const program = { objective: [5, 4], constraints: [[[6, 5], "<=", 9]], maximize: true, integers: [0, 1n] };
+  const { objective, x, tree, stats } = cg.call("linear_program", program);
+  assert.deepEqual([objective, x], ["5/1", ["1/1", "0/1"]]);
+  assert.deepEqual([tree[0].kind, tree[0].variable, tree[0].at], ["branch", 0, "1/1"]);
+  assert.ok(stats.nodes >= tree.length);
+  assert.throws(() => cg.call("linear_program", { ...program, max_nodes: 1 }),
+    (e) => e.name === "ConvergenceError" && e.details.bound === "15/2" && e.details.best_objective === "5/1");
+});
+
 check("names, ranges and the start of a flow cross as they are", () => {
   const plan = cg.call("linear_program", {
     objective: { x: 3, y: 2 },
