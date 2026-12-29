@@ -202,10 +202,25 @@ pair_binding!(
     /// ``(length, path)`` of a shortest path by bidirectional search, None if unreachable.
     bidirectional_dijkstra
 );
-pair_binding!(
-    /// Every shortest simple path from ``source`` to ``target``, sorted.
-    all_shortest_paths
-);
+
+/// Shortest simple paths from ``source`` to ``target`` in lexicographic ID order,
+/// stopping after ``limit`` paths (default: all).
+#[pyfunction]
+#[pyo3(signature = (snapshot, source, target, *, weighted = true, limit = None))]
+fn all_shortest_paths<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    source: &Bound<'_, PyAny>,
+    target: &Bound<'_, PyAny>,
+    weighted: bool,
+    #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let (s, t) = (check_id(source, "source")?, check_id(target, "target")?);
+    py.compute(move || alg::all_shortest_paths_with_limit(&g, &s, &t, weighted, limit))
+        .py()?
+        .to_py(py)
+}
 
 macro_rules! from_one_binding {
     ($(#[$doc:meta])* $name:ident, $arg:literal) => {

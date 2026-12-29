@@ -768,20 +768,21 @@ optional_node!(
     source
 );
 
-/// Every simple path from ``source`` to ``target`` (a node or an iterable of nodes) with at most
-/// ``cutoff`` edges, in depth-first order.
+/// Simple paths from ``source`` to ``target`` (a node or an iterable of nodes) with at most
+/// ``cutoff`` edges, in depth-first order, stopping after ``limit`` paths (default: all).
 #[pyfunction]
-#[pyo3(signature = (snapshot, source, target, *, cutoff = None))]
+#[pyo3(signature = (snapshot, source, target, *, cutoff = None, limit = None))]
 fn all_simple_paths<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     source: &Bound<'_, PyAny>,
     target: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<usize>,
+    #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, t) = (check_id(source, "source")?, one_or_many(target, "target")?);
-    py.compute(move || alg::all_simple_paths(&g, &s, &refs(&t), cutoff))
+    py.compute(move || alg::all_simple_paths_with_limit(&g, &s, &refs(&t), cutoff, limit))
         .py()?
         .to_py(py)
 }
@@ -1040,10 +1041,20 @@ with_nodes!(
 // ---------------------------------------------------------------------------------------------
 // Cliques, coloring, covers
 
-plain!(
-    /// Every maximal clique, sorted.
-    find_cliques
-);
+/// Maximal cliques in lexicographic order (at most ``limit``).
+#[pyfunction]
+#[pyo3(signature = (snapshot, limit = None))]
+fn find_cliques<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    py.compute(move || alg::find_cliques_with_limit(&g, limit))
+        .py()?
+        .to_py(py)
+}
+
 plain!(
     /// One maximum clique, sorted.
     max_clique

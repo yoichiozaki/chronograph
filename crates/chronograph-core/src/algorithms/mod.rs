@@ -116,7 +116,9 @@ pub use bipartite::*;
 pub use centrality::*;
 pub use chordal::*;
 pub use classification::*;
-pub use cliques::{clique_number, find_cliques, max_clique, node_clique_number};
+pub use cliques::{
+    clique_number, find_cliques, find_cliques_with_limit, max_clique, node_clique_number,
+};
 pub use clustering::{
     average_clustering, average_degree_connectivity, average_neighbor_degree, clustering,
     generalized_degree, rich_club_coefficient, square_clustering, transitivity, triangles,

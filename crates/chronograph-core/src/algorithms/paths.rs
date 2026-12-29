@@ -475,12 +475,12 @@ pub fn floyd_warshall(snapshot: &Snapshot, weighted: bool) -> Result<NodeMap<Nod
 /// unreachable. The number of paths can grow exponentially with the graph; `LimitExceeded` when
 /// there is no memory for the next one.
 ///
-/// The paths are enumerated backwards from `target` through tight predecessors (`d(x) + w(x, y)
-/// = d(y)`). A positive tight arc leads to a node closer to `source` than every node on the
-/// path, from which a tight path to `source` always remains. Zero-cost tight arcs join nodes at
-/// one distance and may form cycles, so a zero-cost predecessor is only taken if `source` stays
-/// reachable without revisiting the path, as a search of that distance level from its nodes
-/// with a positive tight predecessor shows. Such a search is kept and reused while the path
+/// The paths are enumerated from `source` in ID order through tight successors (`w(y, x) + d(x)
+/// = d(y)` for distances to `target`). A positive tight arc leads to a node closer to `target`
+/// than every node on the path, from which a tight path to `target` always remains. Zero-cost tight
+/// arcs join nodes at one distance and may form cycles, so a zero-cost successor is only taken
+/// if `target` stays reachable without revisiting the path, as a search of that level from nodes
+/// with a positive tight successor shows. Such a search is kept and reused while the path
 /// changes (see below), so a long run of zero-cost steps takes one search, not one per step.
 /// Every partial path thus completes, and each node of an output path costs `O(n + m)` at
 /// most.
@@ -490,36 +490,48 @@ pub fn all_shortest_paths(
     target: &str,
     weighted: bool,
 ) -> Result<Vec<Path>> {
+    all_shortest_paths_with_limit(snapshot, source, target, weighted, None)
+}
+
+/// Like [`all_shortest_paths`], stopping after the first `limit` paths (`None` for all).
+pub fn all_shortest_paths_with_limit(
+    snapshot: &Snapshot,
+    source: &str,
+    target: &str,
+    weighted: bool,
+    limit: Option<usize>,
+) -> Result<Vec<Path>> {
     let g = snapshot.frozen();
     let (s, t) = (g.index(source)?, g.index(target)?);
-    let tree = search(&g, &[s], weighted, false, None, None);
-    let dist = &tree.dist;
-    if dist[t] == INF {
+    let limit = limit.unwrap_or(usize::MAX);
+    if limit == 0 {
         return Ok(Vec::new());
     }
     if s == t {
         return Ok(vec![ids_path(&g, &[s])]);
     }
+    let tree = search(&g, &[t], weighted, g.directed, None, None);
+    let dist = &tree.dist;
+    if dist[s] == INF {
+        return Ok(Vec::new());
+    }
     let n = g.n();
-    // Every node on a shortest path to t has distance <= dist(t); its tight predecessors are
-    // the in-neighbors x with dist(x) + w(x, y) = dist(y). `zero[x]` lists the heads of the
-    // zero-cost tight arcs out of x; `exit[y]` holds for s and for nodes with a positive tight
-    // predecessor.
-    let limit = dist[t];
-    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    // `zero[x]` lists the tails of zero-cost tight arcs into x; `exit[y]` holds for t and
+    // for nodes with a positive tight successor.
+    let mut successors: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut zero: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut exit = vec![false; n];
-    exit[s] = true;
+    exit[t] = true;
     for y in 0..n {
         let dy = dist[y];
-        if dy == INF || dy > limit || y == s {
+        if dy > dist[s] || y == t {
             continue;
         }
-        let (to, ws) = g.adj(y, g.directed);
+        let (to, ws) = g.adj(y, false);
         for (&x, &w) in to.iter().zip(ws) {
             let dx = dist[x as usize];
             if dx != INF && dx + step(weighted, w) == dy {
-                preds[y].push(x);
+                successors[y].push(x);
                 if dx == dy {
                     zero[x as usize].push(y as u32);
                 } else {
@@ -528,10 +540,10 @@ pub fn all_shortest_paths(
             }
         }
     }
-    let mut exits: Vec<usize> = (0..n).filter(|&x| exit[x] && dist[x] <= limit).collect();
+    let mut exits: Vec<usize> = (0..n).filter(|&x| exit[x]).collect();
     exits.sort_by_key(|&x| dist[x]);
-    // Enumerate simple paths backwards from t. Each frame is (node, start of its candidate
-    // predecessors in `cands`, next candidate); the top frame's candidates end `cands`.
+    // Enumerate simple paths forwards from s. Each frame is (node, start of its candidate
+    // successors in `cands`, next candidate); the top frame's candidates end `cands`.
     //
     // The kept level search (stamp `search`) gives every node it reaches a witness: `depth`
     // zero-cost arcs back to an exit through nodes of smaller depth, all off the path when it
@@ -547,17 +559,17 @@ pub fn all_shortest_paths(
     let mut queue: Vec<usize> = Vec::new();
     let mut cands: Vec<u32> = Vec::new();
     let mut stack: Vec<(usize, usize, usize)> = Vec::new();
-    let mut enter = Some(t);
+    let mut enter = Some(s);
     loop {
         g.tick();
         if let Some(y) = enter.take() {
-            if y == s {
+            if y == t {
                 g.tick_by(stack.len() / 64);
-                out.push(
-                    std::iter::once(s)
-                        .chain(stack.iter().rev().map(|f| f.0))
-                        .collect(),
-                )?;
+                let path = stack.iter().map(|f| f.0).chain(std::iter::once(t));
+                out.push(path.collect())?;
+                if out.lists.len() == limit {
+                    break;
+                }
             } else {
                 on_path[y] = true;
                 let added = if search != 0 && reached[y] == search && blocked[y] != search {
@@ -571,7 +583,7 @@ pub fn all_shortest_paths(
                     search != 0 && reached[x] == search && depth[x] <= trust
                 };
                 let top = trust[trust.len() - 1];
-                if preds[y].iter().any(|&x| {
+                if successors[y].iter().any(|&x| {
                     let x = x as usize;
                     dist[x] == dy && !on_path[x] && !witnessed(x, top)
                 }) {
@@ -584,7 +596,7 @@ pub fn all_shortest_paths(
                     blocked[y] = search;
                     trust.fill(usize::MAX);
                     let mut pending = 0;
-                    for &x in &preds[y] {
+                    for &x in &successors[y] {
                         let x = x as usize;
                         if dist[x] == dy && !on_path[x] && want[x] != search {
                             want[x] = search;
@@ -620,7 +632,7 @@ pub fn all_shortest_paths(
                 }
                 let top = trust[trust.len() - 1];
                 let start = cands.len();
-                for &x in &preds[y] {
+                for &x in &successors[y] {
                     let xu = x as usize;
                     if dist[xu] < dy
                         || (!on_path[xu]
@@ -647,7 +659,6 @@ pub fn all_shortest_paths(
             stack.pop();
         }
     }
-    cancel::sort(&mut out.lists);
     out.ids(&g)
 }
 
