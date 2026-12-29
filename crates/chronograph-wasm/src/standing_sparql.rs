@@ -83,14 +83,8 @@ pub(crate) fn changes(c: &QueryChanges) -> Json {
 #[cfg(test)]
 mod tests {
     use crate::Session;
-    use crate::json::{Json, parse};
-
-    fn ok(s: &mut Session, text: &str) -> Json {
-        let r = parse(&s.handle(text)).unwrap();
-        r.get("ok")
-            .unwrap_or_else(|| panic!("{text}: {}", r.to_text()))
-            .clone()
-    }
+    use crate::json::Json;
+    use crate::testing::ok;
 
     #[test]
     fn changes_and_results_use_rdf_terms() {

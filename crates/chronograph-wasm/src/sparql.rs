@@ -31,13 +31,18 @@ fn owned(s: Option<&str>) -> Option<String> {
     s.map(str::to_owned)
 }
 
-pub(crate) fn query_options(a: &Args) -> Result<QueryOptions, ApiError> {
+fn bindings(a: &Args) -> Result<Vec<(String, Term)>, ApiError> {
     let mut bindings = Vec::new();
     for (name, id) in a.opt_labels("params")?.unwrap_or_default() {
         let term = Term::from_node_id(id)
             .map_err(|e| ApiError::request(format!("{}.{name}: {e}", a.field("params"))))?;
         bindings.push((name.to_owned(), term));
     }
+    Ok(bindings)
+}
+
+pub(crate) fn query_options(a: &Args) -> Result<QueryOptions, ApiError> {
+    let bindings = bindings(a)?;
     Ok(QueryOptions {
         base: owned(a.opt_str("base")?),
         bindings,
@@ -120,6 +125,7 @@ pub(crate) fn update(parent: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<
     let text = a.str("update")?;
     let options = UpdateOptions {
         base: owned(a.opt_str("base")?),
+        bindings: bindings(a)?,
         now: owned(a.opt_str("now")?),
         seed: seed(a)?,
         max_solutions: max_solutions(a)?,
@@ -148,35 +154,8 @@ pub(crate) fn update(parent: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<
 #[cfg(test)]
 mod tests {
     use crate::Session;
-    use crate::json::{self, Json};
-
-    fn call(s: &mut Session, request: &str) -> Json {
-        json::parse(&s.handle(request)).expect("JSON response")
-    }
-
-    fn ok(s: &mut Session, request: &str) -> Json {
-        let r = call(s, request);
-        r.get("ok").unwrap_or_else(|| panic!("{r:?}")).clone()
-    }
-
-    fn err(s: &mut Session, request: &str) -> Json {
-        let r = call(s, request);
-        r.get("error").unwrap_or_else(|| panic!("{r:?}")).clone()
-    }
-
-    fn int(j: &Json) -> i128 {
-        match j {
-            Json::Int(i) => *i,
-            other => panic!("not an integer: {other:?}"),
-        }
-    }
-
-    fn text(j: &Json) -> &str {
-        match j {
-            Json::Str(s) => s,
-            other => panic!("not a string: {other:?}"),
-        }
-    }
+    use crate::json::Json;
+    use crate::testing::{err, int, ok, text};
 
     const DATA: &str = r#"<http://ex/a> <http://ex/knows> <http://ex/b> .\n<http://ex/b> <http://ex/knows> <http://ex/c> .\n<http://ex/c> <http://ex/age> \"41\"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
 
@@ -367,6 +346,35 @@ mod tests {
             ok(&mut s, &format!(r#"{{"op":"info","snapshot":{h}}}"#)).at("digest")
         );
         assert_eq!(s.live_handles(), (3, 0));
+    }
+
+    #[test]
+    fn update_parameters_apply_to_every_operation() {
+        let mut s = Session::new();
+        let h = load(&mut s);
+        let updated = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_update","parent":{h},"update":"INSERT DATA {{ GRAPH ?g {{ ?s <urn:p> ?o }} }} ; MOVE GRAPH ?g TO DEFAULT","params":{{"g":"urn:g","?s":"urn:a","o":"\"hello\"@en"}}}}"#
+            ),
+        );
+        let child = int(updated.at("snapshot"));
+        let result = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{child},"query":"ASK {{ <urn:a> <urn:p> \"hello\"@en }}"}}"#
+            ),
+        );
+        assert_eq!(result.at("boolean"), &Json::Bool(true));
+        let error = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_update","parent":{h},"update":"CLEAR GRAPH ?g","params":{{"g":"\"literal\""}}}}"#
+            ),
+        );
+        assert_eq!(text(error.at("name")), "QuerySyntaxError");
+        assert_eq!(int(error.at("position")), 12);
+        assert_eq!(s.live_handles(), (2, 0));
     }
 
     #[test]

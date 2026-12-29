@@ -210,6 +210,7 @@ pub(crate) enum BinOp {
     Mul,
     Div,
     Mod,
+    Pow,
 }
 
 /// `all`, `any`, `none` and `single` over a list.
@@ -302,9 +303,9 @@ pub(crate) fn syntax_error(message: impl Into<String>, position: usize) -> Error
 }
 
 /// Multi-character symbols first, so the longest match wins.
-const SYMBOLS: [&str; 24] = [
+const SYMBOLS: [&str; 25] = [
     "<>", "!=", "<=", ">=", "+=", "..", "<", ">", "(", ")", "[", "]", "{", "}", ",", ":", ".", "|",
-    "*", "+", "-", "/", "%", "=",
+    "*", "+", "-", "/", "%", "=", "^",
 ];
 
 struct Lexer<'a> {
@@ -325,7 +326,8 @@ impl<'a> Lexer<'a> {
                 out.push((Tok::End, start, start));
                 return Ok(out);
             };
-            let tok = if c.is_ascii_digit() {
+            let digit = |c: char| c.is_ascii_digit();
+            let tok = if digit(c) || c == '.' && src[start + 1..].starts_with(digit) {
                 lx.number()?
             } else if c.is_alphabetic() || c == '_' {
                 Tok::Ident(
@@ -441,10 +443,26 @@ impl<'a> Lexer<'a> {
             }
             return Ok(Tok::Float(value));
         }
-        if self.peek().is_some_and(|c| c.is_alphabetic() || c == '_') {
-            return Err(syntax_error("malformed number", start));
-        }
-        match self.src[start..self.pos].parse::<u64>() {
+        let digits = &self.src[start..self.pos];
+        let radix = match self.peek() {
+            Some('x' | 'X') if digits == "0" => 16,
+            Some('o' | 'O') if digits == "0" => 8,
+            Some(c) if c.is_alphabetic() || c == '_' => {
+                return Err(syntax_error("malformed number", start));
+            }
+            _ => 10,
+        };
+        let digits = if radix == 10 {
+            digits
+        } else {
+            self.pos += 1;
+            let digits = self.take_while(|c| c.is_alphanumeric() || c == '_');
+            if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+                return Err(syntax_error("malformed number", start));
+            }
+            digits
+        };
+        match u64::from_str_radix(digits, radix) {
             Ok(n) if n <= i64::MAX as u64 => Ok(Tok::Int(n as i64)),
             Ok(n) if n == 1 << 63 => Ok(Tok::MinMagnitude),
             _ => Err(syntax_error(
@@ -1479,7 +1497,7 @@ impl Parser<'_> {
             self.deepest = self.depth;
             let mut operand = self.unary()?;
             // Arithmetic binds tighter than `IS NULL`, so none can follow it.
-            let mut tightest = Level::Multiplicative;
+            let mut tightest = Level::Power;
             while self.keyword("is") {
                 operand = self.null_test(&mut open, operand)?;
                 tightest = Level::Predicate;
@@ -1566,6 +1584,7 @@ impl Parser<'_> {
                 "*" => (Level::Multiplicative, BinOp::Mul),
                 "/" => (Level::Multiplicative, BinOp::Div),
                 "%" => (Level::Multiplicative, BinOp::Mod),
+                "^" => (Level::Power, BinOp::Pow),
                 _ => return Ok(None),
             },
             Tok::Ident(s) => {
@@ -1898,6 +1917,7 @@ enum Level {
     Predicate,
     Additive,
     Multiplicative,
+    Power,
 }
 
 /// Something whose last operand is still being read (see [`Parser::operators`]).

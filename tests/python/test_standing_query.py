@@ -220,6 +220,34 @@ class StandingQueryTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             pickle.dumps(sq)
 
+    def test_row_limit_follows_the_query_not_just_its_result(self) -> None:
+        g = cg.Graph()
+        g.add_node("a")
+        base = g.commit()
+        g.add_node("b")
+        larger = g.commit()
+        g.remove_node("b")
+        back = g.commit()
+
+        text = "MATCH (n) RETURN count(*) AS total"
+        limited = cg.standing_query(base, text, max_rows=1)
+        with self.assertRaises(cg.LimitExceededError):
+            cg.standing_query(larger, text, max_rows=1)
+        for watch in (limited, limited.with_policy("dynamic"), copy.copy(limited), copy.deepcopy(limited)):
+            with self.assertRaises(cg.LimitExceededError):
+                watch.at(larger)
+            self.assertEqual(watch.result.rows, ((1,),))
+        other = cg.standing_query(larger, text, max_rows=2)
+        changes = limited.changes(other)
+        self.assertEqual((changes.added.rows, changes.removed.rows), (((2,),), ((1,),)))
+        with self.assertRaises(cg.LimitExceededError):
+            cg.query_history(back, text, max_rows=1)
+        recent = cg.query_history(back, text, since=back.version_id, max_rows=1)
+        self.assertEqual([span.row for span in recent.spans], [(1,)])
+
+        page = cg.standing_query(base, "MATCH (n) RETURN n LIMIT 1", max_rows=1)
+        self.assertEqual(page.at(larger).result.rows, (("a",),))
+
     def test_recomputed_queries(self) -> None:
         g = cg.Graph(directed=True)
         g.add_nodes(["a", "b"])

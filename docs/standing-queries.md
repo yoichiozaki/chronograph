@@ -3,11 +3,11 @@
 This page covers Cypher. For RDF snapshots, [standing SPARQL queries](sparql.md#standing-queries)
 offer the same operations for `SELECT` and `ASK`.
 
-`cg.standing_query(snapshot, text, params=None, *, policy="conservative")` (Rust
+`cg.standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)` (Rust
 `chronograph_core::StandingQuery`) evaluates a [query](query.md) once and returns a
 `StandingQuery` that follows versions like an index: `at(target)` moves it to a descendant
-version by evaluating only the matches that involve changed elements. Its `result` always equals
-`cg.query(target, text, params)` — the same rows in the same order — and `changes(other)` lists
+version, normally by evaluating only the matches that involve changed elements. Its `result` always equals
+`cg.query(target, text, params, max_rows=max_rows)` — the same rows in the same order — and `changes(other)` lists
 the rows that appeared and disappeared between two versions. A result is the caller's: one whose
 rows hold lists or dicts (relationships, `labels(n)`, `collect(...)`, maps) is made anew every time
 `result` is read, so changing a value in it changes neither the standing query nor what others read.
@@ -74,12 +74,15 @@ assert busier.result.rows == (("Osaka", 2, ["Osaka", "Tokyo"]), ("Kyoto", 1, ["K
 Every change between the two versions is followed: added and removed nodes and edges, weights
 (when the query reads `weight(r)`), the attributes the query reads (labels are the `label` and
 `labels` attributes, relationship types the `type` attribute; `properties`, `keys` and computed
-indexes read every attribute) and, when it reads a degree, the edges at a node. A multigraph is
+indexes read every attribute) and, when it reads a degree, the edges at a node. In
+`MATCH (n) RETURN n.x` that is the attribute `x` of nodes, and in `MATCH ()-[r]->() RETURN r.x`
+that of edges. Where the text of the query does not say what a value is (a parameter, an item of a
+list, the result of a function), `.x` reads the attribute of both. A multigraph is
 read through its projected edges, as `query` reads it. Changes the query does not read (another
 attribute, or a weight it does not use) leave its matches alone.
 
 `count(*)`, `count(x)` and `sum(x)` of integers are maintained through counts. `min`, `max`,
-`avg`, `collect`, aggregates with `DISTINCT` and `sum` of floats are computed again for the
+`avg`, `collect`, `stDev`, `stDevP`, the percentiles, aggregates with `DISTINCT` and `sum` of floats are computed again for the
 groups whose matches changed, from the group's matches in the order of the query, so a `collect`
 lists its values in the order `query` lists them and a float `sum` rounds the same way.
 Aggregates are evaluated only where `query` evaluates them (inside a `CASE`, only in the branch
@@ -89,8 +92,8 @@ are applied when the rows are read, by the caller or by what follows a `WITH`.
 **Recomputed.** Pattern predicates and `EXISTS` subqueries make a query that standing queries do
 not maintain: it is evaluated from scratch on every version, `maintained` is `False`, and every
 `at` reports `mode == "rebuild"` with the construct in `stats["reason"]`. So is a query one of whose
-parts has more than 128 nodes and relationships in its patterns, an `UNWIND` or a `WITH` counting
-like one. `OPTIONAL MATCH` often says the same as a subquery:
+parts has more than 128 steps: the start of each pattern is one, and so is each hop from there (a
+relationship together with the node after it), each `UNWIND` and each `WITH`. `OPTIONAL MATCH` often says the same as a subquery:
 
 ```python
 dead_ends = cg.standing_query(v1, "MATCH (a) WHERE NOT (a)-->() RETURN a", policy="dynamic")
@@ -104,6 +107,29 @@ assert same.result == dead_ends.result and same.result.rows == (("Kyoto",),)
 assert same.at(v2).mode == "incremental" and same.at(v2).result == moved.result
 ```
 
+### Row limits
+
+`max_rows` bounds each step of a [fresh query](query.md), not just the result. For example, counting
+the three cities needs three matches even though the result has one row. Asking for just the first
+city stops after one match:
+
+```python
+first = cg.standing_query(v1, "MATCH (n:City) RETURN n LIMIT 1", max_rows=1)
+assert len(first.result.rows) == 1
+try:
+    cg.standing_query(v1, "MATCH (n:City) RETURN count(*)", max_rows=1)
+except cg.LimitExceededError as error:
+    assert "max_rows" in str(error)
+else:
+    raise AssertionError("the count needs all three matches")
+```
+
+With a limit, the query runs from scratch on each new version. Delta queries would visit different
+rows, including matches beyond a `LIMIT`. So `maintained` is `False`, and `at` reports `"rebuild"`
+with `max_rows` in the reason under either policy. Copies and `with_policy` keep the limit. If an
+update exceeds it, the previous version stays usable. `changes` can compare results even when the
+limits differ.
+
 ## Moving to a version: `at`
 
 `at(target)` takes the same version (the same standing query) or a descendant in the same
@@ -115,6 +141,7 @@ lineage (`LineageError` otherwise), like the other indexes. The result is identi
 | only insertions on the way (new nodes and edges, with their attributes) | `"incremental"` under both policies |
 | a removed node or edge, or a changed weight or attribute the query reads, `policy="conservative"` | `"rebuild"`; `stats["reason"]` names the first such change |
 | the same, `policy="dynamic"` | `"incremental"` |
+| the graph gets as many edges as a variable-length relationship needs at least (two or more, like `*2`), and a property in its pattern can raise an error | `"rebuild"` with that reason under both policies: `query` looks at none of the edges before |
 | an update whose work exceeds that of the last full evaluation in the query's history (at least 4,096 units) | `"rebuild"` with that reason |
 | a query that standing queries recompute | `"rebuild"` with the construct as the reason |
 
@@ -170,7 +197,7 @@ assert moved.result.value() == 2 and counted.changes(moved).added.rows == ()
 
 ## What a query has returned: `query_history`
 
-`cg.query_history(snapshot, text, params=None, *, since=None)` (Rust `chronograph_core::query_history`) looks
+`cg.query_history(snapshot, text, params=None, *, since=None, max_rows=None)` (Rust `chronograph_core::query_history`) looks
 back: it tells for every row that the query has had in the history of `snapshot` with which version it came
 and with which one it went.
 
@@ -202,7 +229,9 @@ assert history.stats["versions"] == 3 and history.stats["incremental"] == 2
   them the result was moved (`incremental`) or `evaluated` from scratch, and says the `reason` of the first
   such evaluation after the first version. A query that is not [maintained](#what-is-maintained) runs on every
   version.
-- If the query fails on one of the versions, the call raises its error.
+- With `max_rows`, every version in the requested history is [evaluated from scratch](#row-limits)
+  with its own allowance. The limit does not bound the total number of spans. If the query fails
+  on one of the versions, the call raises its error.
 
 ## How it works
 
@@ -275,7 +304,7 @@ add up both.
 | `delta_rows` | Matches that the stages lost on the previous version plus those they gained on the target. |
 | `added_rows`, `removed_rows` | Rows of the change feed from the previous version (of the page, for a paged query); a build counts its rows as added. |
 | `affected_groups` | Groups (aggregation or `DISTINCT`) whose row was evaluated again. |
-| `work` | Candidate nodes and edges the matcher examined, and seeds: in the update, and in the evaluation of a build or rebuild. The update budget is the `work` of the last full evaluation. |
+| `work` | Candidate nodes and edges the matcher examined, and seeds: in the update, and in the evaluation of a build or rebuild, also of a query that is evaluated from scratch on every version. The update budget is the `work` of the last full evaluation. |
 | `copied_blocks` | Nodes of the persistent result (of every stage) copied or allocated by an update; every other node is shared with the previous version. 0 for builds and rebuilds. |
 
 ## Rust and WebAssembly
@@ -294,11 +323,15 @@ let past = chronograph_core::query_history(&v2, "MATCH (a)-->(b) RETURN b", &BTr
 for span in &past.spans {}                // RowSpan { row, since, until, since_time, until_time }
 ```
 
+In Rust, set `StandingOptions::new().with_max_rows(Some(1000))` for `build_with`. For history,
+pass `&chronograph_core::query::QueryOptions { max_rows: Some(1000) }` as the last argument to
+`chronograph_core::query_history_with`, after `since`.
+
 In the [WebAssembly protocol](wasm.md#operations) a standing query is an index of kind
-`"standing_query"` (`query`, `params`, `policy`), moved with `index_at` and read with
+`"standing_query"` (`query`, `params`, `policy`, `max_rows`), moved with `index_at` and read with
 `index_read` (`{columns, rows}`); `standing_changes` (`index`, `other`) and `standing_timeline`
 (`index`, `snapshots`) return `{version, added, removed}` feeds, and `query_history` (`snapshot`, `query`,
-`params`, `since`) returns `{columns, spans, stats}`. Integral floats in the rows of an index are `$float`
+`params`, `since`, `max_rows`) returns `{columns, spans, stats}`. Integral floats in the rows of an index are `$float`
 tags, `Float64` objects in the JavaScript wrapper, so that a feed tells `1.0` from `1` and applies to
 the rows read before it.
 

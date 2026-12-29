@@ -86,10 +86,17 @@ fn check(case: &Json, to_rdf: bool, options: &mut Options) -> Result<(), String>
     let result = if to_rdf {
         let url = format!("{ROOT}{input}");
         let base = option("base").map_or(url.as_str(), Json::str);
+        options.dropped = Some(rdf::Dropped::default());
         options.parse_dataset(&text, Some(base)).map(|got| {
             if let Some(output) = case.get("expect") {
                 let expected =
                     rdf::parse_dataset(&read(output.str()), Format::NQuads, None).unwrap();
+                if expected.is_empty()
+                    && !text.trim().is_empty()
+                    && options.dropped.as_ref().unwrap().count() == 0
+                {
+                    return Err("empty result but no drop reported".into());
+                }
                 if !got.is_isomorphic(&expected, &Default::default()).unwrap() {
                     return Err(format!(
                         "got {}expected {}",

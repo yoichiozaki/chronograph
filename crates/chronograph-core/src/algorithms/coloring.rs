@@ -237,10 +237,7 @@ pub fn greedy_color(snapshot: &Snapshot, strategy: &str, seed: u64) -> Result<No
 /// ignored). Nodes missing from the coloring make it invalid.
 pub fn is_proper_coloring(snapshot: &Snapshot, coloring: &[(&str, usize)]) -> Result<bool> {
     let g = snapshot.frozen();
-    let mut color = vec![None; g.n()];
-    for (v, c) in coloring {
-        color[g.index(v)?] = Some(*c);
-    }
+    let color = super::node_values(&g, coloring)?;
     if color.iter().any(Option::is_none) {
         return Ok(false);
     }

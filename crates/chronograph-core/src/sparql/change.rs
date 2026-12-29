@@ -59,7 +59,7 @@ pub(crate) fn append(g: &mut Graph, document: &Dataset, work_limit: Option<u64>)
     let quads: Vec<Quad> = quads.collect();
     g.transaction(|g| {
         let store = Store::of_graph(g);
-        change(g, &store, &[], &quads, work_limit).map(drop)
+        change(g, &store, &[], &quads, work_limit, &mut HashMap::new()).map(drop)
     })
 }
 
@@ -73,6 +73,7 @@ pub(super) fn change(
     deleted: &[Quad],
     inserted: &[Quad],
     work_limit: Option<u64>,
+    parameters: &mut HashMap<Arc<str>, Arc<str>>,
 ) -> Result<(usize, usize)> {
     let mut counts = (0, 0);
     let kept: HashSet<&Quad> = inserted.iter().collect();
@@ -129,7 +130,7 @@ pub(super) fn change(
             .partition(|(q, ..)| region.annotated.contains(*q));
         concerned.extend(inside.into_iter().map(|(q, there, _)| (q, there)));
         plain = outside;
-        edits = region.edits(concerned)?;
+        edits = region.edits(concerned, parameters)?;
     }
     let plain = plain.into_iter();
     edits.extend(plain.map(|(_, there, edge)| (edge, there.then(plain_record))));
@@ -161,24 +162,25 @@ fn triple_term(q: &Quad) -> String {
     Term::from(Triple::unchecked(s, p, o)).to_node_id()
 }
 
+pub(super) fn replace_term(t: &Term, f: &dyn Fn(&Arc<str>) -> Term) -> Term {
+    match t {
+        Term::BlankNode(b) => f(b.label_arc()),
+        Term::Triple(t) => Term::from(Triple::unchecked(
+            replace_term(t.subject(), f),
+            t.predicate().clone(),
+            replace_term(t.object(), f),
+        )),
+        _ => t.clone(),
+    }
+}
+
 /// `q` with every blank node, also inside triple terms, replaced by what `f` makes of its label.
 fn replace_blanks(q: &Quad, f: &dyn Fn(&Arc<str>) -> Term) -> Quad {
-    fn term(t: &Term, f: &dyn Fn(&Arc<str>) -> Term) -> Term {
-        match t {
-            Term::BlankNode(b) => f(b.label_arc()),
-            Term::Triple(t) => Term::from(Triple::unchecked(
-                term(t.subject(), f),
-                t.predicate().clone(),
-                term(t.object(), f),
-            )),
-            _ => t.clone(),
-        }
-    }
     Quad {
-        subject: term(&q.subject, f),
+        subject: replace_term(&q.subject, f),
         predicate: q.predicate.clone(),
-        object: term(&q.object, f),
-        graph: q.graph.as_ref().map(|g| term(g, f)),
+        object: replace_term(&q.object, f),
+        graph: q.graph.as_ref().map(|g| replace_term(g, f)),
     }
 }
 
@@ -432,7 +434,11 @@ impl<'a> Region<'a> {
 
     /// Changes quads of the region (`true`: the quad is added) and gives the parallel edges that
     /// differ then.
-    fn edits(mut self, changes: Vec<(&Quad, bool)>) -> Result<Edits> {
+    fn edits(
+        mut self,
+        changes: Vec<(&Quad, bool)>,
+        parameters: &mut HashMap<Arc<str>, Arc<str>>,
+    ) -> Result<Edits> {
         let mut quads = std::mem::take(&mut self.quads);
         for (q, there) in changes {
             poll();
@@ -455,7 +461,7 @@ impl<'a> Region<'a> {
                 )));
             }
         }
-        let names = self.labels(&mut quads)?;
+        let names = self.labels(&mut quads, parameters)?;
         let kept: Vec<&Old> = self
             .edges
             .iter()
@@ -513,7 +519,11 @@ impl<'a> Region<'a> {
     /// The labels that change: every blank node of `quads` gets the one that loading the dataset
     /// would give it, unless its component has something that RDF does not see. If numbers of copies
     /// of a component are free then, this adds the last copies to `quads`, which take them.
-    fn labels(&mut self, quads: &mut HashSet<Quad>) -> Result<HashMap<Arc<str>, Arc<str>>> {
+    fn labels(
+        &mut self,
+        quads: &mut HashSet<Quad>,
+        parameters: &mut HashMap<Arc<str>, Arc<str>>,
+    ) -> Result<HashMap<Arc<str>, Arc<str>>> {
         let fixed = self.fixed(quads);
         let mut free: HashSet<Arc<str>> = self
             .blanks
@@ -563,6 +573,15 @@ impl<'a> Region<'a> {
                         .iter()
                         .map(|(old, n)| (old.clone(), label(copy, *n))),
                 );
+            }
+        }
+        for (original, label) in parameters {
+            let old = self.reifiers.get(label).unwrap_or(label);
+            if let Some(new) = names.get(old) {
+                *label = new.clone();
+            } else if free.contains(old) {
+                // Gone from the workspace: an equal copy can take its label, not its identity.
+                *label = format!("parameter {original}").into();
             }
         }
         Ok(names)

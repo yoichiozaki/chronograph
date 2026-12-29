@@ -109,7 +109,8 @@ assert closed.mode == "incremental" and routes.distance_to("harbor") == 9
 <!-- ALTERNATIVES scenarios:END -->
 
 [See it live](https://yoichiozaki.github.io/chronograph/demo/beside/): a program written by hand and Chronograph close
-every road of a town, side by side in your browser.
+every road of a town, side by side in your browser. Use the arrow keys on the slider to inspect any open road,
+even before the comparison starts. With reduced motion on, press **Go on** to start the comparison.
 
 **Take the other tool** for a graph of a few thousand edges or a handful of scenarios (a copy is fast enough), and for
 changes that concern most of the graph ([where indexes do not pay](performance.md)).

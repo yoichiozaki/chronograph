@@ -8,6 +8,11 @@
     "52f49b0d8626b5b5874af77b0fd80c3e9334d071767c85cceea0d34ff865cb14",
     "2fcbcae1b1bf25574725a53707c6ed061ccdb535f37b08e45151f4ada75e1b2d"
   ],
+  "ground_km": [
+    ["Tokyo", "London", 9561.241765],
+    ["Tokyo", "Tokyo", 0],
+    ["Tokyo", "antipode", 20015.086796]
+  ],
   "old_table": {
     "source": "Tokyo",
     "period": 15,

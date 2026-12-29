@@ -15,6 +15,7 @@ import html
 import json
 import re
 import subprocess
+import sys
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -71,7 +72,22 @@ def _graph(document: Document, base: str | None, root: cg.Snapshot | None = None
             work = cg.Graph(directed=True, multigraph=True) if root is None else root.branch()
             # Git gives an empty file for one that is not there, which is no document in XML and JSON.
             empty = not document.data.strip()
-            rdf.load_into(work, b"" if empty else document.data, "nquads" if empty else document.format, base=base)
+            reports: list[dict[str, str | int]] = []
+            rdf.load_into(
+                work,
+                b"" if empty else document.data,
+                "nquads" if empty else document.format,
+                base=base,
+                dropped=reports.append,
+            )
+            if reports:
+                first = reports[0]
+                noun = "statement" if first["count"] == 1 else "statements"
+                print(
+                    f"warning: {document.name}: dropped {first['count']} {noun}; "
+                    f"first at {first['line']}:{first['column']}: {first['reason']} {first['value']!r}",
+                    file=sys.stderr,
+                )
             return work.commit()
         own = cg.Snapshot.from_bytes(document.data)
         if root is None:

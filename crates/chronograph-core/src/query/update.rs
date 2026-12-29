@@ -1250,6 +1250,17 @@ fn apply(
         plan,
         layout: op.layout(),
     };
+    if program.options.max_rows == Some(0) && !rows.is_empty() {
+        let clause = match op {
+            WriteOp::Create { .. } => "CREATE",
+            WriteOp::Merge { .. } => "MERGE",
+            WriteOp::Set { .. } => "SET",
+            WriteOp::Remove { .. } => "REMOVE",
+            WriteOp::Delete { .. } => "DELETE",
+            WriteOp::Foreach { .. } => "FOREACH",
+        };
+        program.options.check(rows.len() as u64, clause)?;
+    }
     match op {
         WriteOp::Create { patterns, .. } => {
             for row in rows.iter_mut() {
@@ -1305,11 +1316,16 @@ fn merge_rows(
         {
             let cx = at.cx(store);
             let mut matches = Matcher::new(&cx, matcher, at.slots());
-            while matches.next(&mut row)? {
+            let mut paths = Vec::new();
+            while matches.next(&mut row, &mut paths)? {
+                at.program
+                    .options
+                    .check((out.len() + found.len()) as u64 + 1, "MERGE")?;
                 found.push(row.clone());
             }
         }
         if found.is_empty() {
+            at.program.options.check(out.len() as u64 + 1, "MERGE")?;
             create_row(store, at, pattern, &mut row, true)?;
             set_rows(store, at, on_create, std::slice::from_ref(&row))?;
             out.push(row);

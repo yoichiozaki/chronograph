@@ -519,6 +519,8 @@ class Arguments(unittest.TestCase):
                 too_small = [-(2**128), -(10**5000)]
                 if ("", parameter.name) not in SIGNED:
                     too_small.append(-1)
+                if place in UNBOUNDED:
+                    too_large, too_small = [], []
                 for value, leaf in itertools.product(too_large + too_small, INTEGERS):
                     for _, run in self.wrong(leaf, [value], call, parameter):
                         found.add(place)
@@ -553,6 +555,10 @@ class Arguments(unittest.TestCase):
             for value, leaf in itertools.product((10**400, -(10**400), 10**5000), FLOATS):
                 for parameter, run in self.wrong(leaf, [value], call):
                     found.add((call.label, parameter.name))
+                    if call.label == "algorithms.numeric_assortativity_coefficient" and parameter.name == "values":
+                        # One plain integer is exact but leaves no edge with two measurements.
+                        self.assertTrue(math.isnan(cast(float, run())))
+                        run = self.arguments(call, parameter, {"a": value, "b": 0.0})
                     limit = self.assertRaisesRegex(cg.LimitExceededError, " must be in ")
                     with self.subTest(call.label, parameter=parameter.name, bits=value.bit_length()), limit:
                         run()
@@ -1036,6 +1042,10 @@ class Arguments(unittest.TestCase):
                 lambda x: algorithms.is_proper_coloring(u, x),
                 {"0": 0, "1": 1, "2": 2},
             ),
+            ("algorithms.max_weight_clique", "weights"): (
+                lambda x: algorithms.max_weight_clique(u, x),
+                {"0": 1, "1": 2, "2": 3},
+            ),
             ("algorithms.min_cost_flow", "demand"): (
                 lambda x: algorithms.min_cost_flow(s, x),
                 {"a": -1, "b": 0, "c": 1},
@@ -1088,8 +1098,13 @@ class Arguments(unittest.TestCase):
             ("sparql.query", "params"),
             ("sparql.query_history", "params"),
             ("sparql.standing_query", "params"),
+            ("sparql.update", "params"),
         }
-        fixed |= {("algorithms.relabel_nodes", "mapping"), ("algorithms.max_weight_clique", "weights")}
+        fixed.add(("algorithms.relabel_nodes", "mapping"))
+        fixed |= {
+            (f"algorithms.{f}", "matching")
+            for f in ("is_matching", "is_maximal_matching", "is_perfect_matching", "bipartite_vertex_cover")
+        }
         fixed |= {
             (f"algorithms.{f}", "labels")
             for f in ("attribute_assortativity_coefficient", "harmonic_function", "local_and_global_consistency")
@@ -1299,6 +1314,11 @@ class Arguments(unittest.TestCase):
             graph.add_edge("a", "b", 1, data)
             return graph.commit().edges(data=True)
 
+        def updated(data: Mapping[Any, Any]) -> object:
+            graph = cg.Graph(multigraph=True)
+            sparql.update(graph, "INSERT DATA { <http://ex/s> <http://ex/p> ?a, ?A }", data)
+            return rdf.serialize(graph.commit())
+
         iris = {"a": "http://ex/1#", "A": "http://ex/2#", "RDF": "http://ex/3#"}
         mappings: list[tuple[str, Callable[[Any], object], dict[str, Any]]] = [
             ("expand a", lambda x: rdf.expand("a:x", x), iris),
@@ -1308,6 +1328,7 @@ class Arguments(unittest.TestCase):
             ("query", lambda x: list(cast(Any, sparql.query(zoo, "SELECT ?a ?A {}", x))), {"a": 1, "A": 2}),
             ("standing", lambda x: sparql.standing_query(zoo, "SELECT ?a ?A {}", x).result, {"a": 1, "A": 2}),
             ("history", lambda x: sparql.query_history(zoo, "SELECT ?a ?A {}", x).spans, {"a": 1, "A": 2}),
+            ("update", updated, {"a": 1, "A": 2}),
             ("add_edge", edited, {"k": 1, "K": {"k": 1, "K": 2}}),
             ("from_edges", lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), {"k": 1, "K": 2}),
             ("within", lambda x: cg.from_edges([("a", "b", 1, {"x": [x]})]).edges(data=True), {"k": 1, "K": 2}),
@@ -1374,13 +1395,15 @@ LISTS = 'r(X, Y) :- eattr(U, V, "x", X), eattr(U, V, "y", Y).'
 """A Datalog program whose facts hold the lists of a snapshot."""
 RESULTS = {"ExecuteResult", "RepositoryServer"}
 """The classes that the sweeps leave out: a QueryResult, and a server that would have to run."""
-SIGNED = {("", name) for name in ("timestamp", "start", "end", "demand", "subset_key", "offsets")}
+SIGNED = {("", name) for name in ("timestamp", "start", "end", "demand", "subset_key")}
 """The integer parameters that take negative values."""
 WIDE = {
-    *(("", name) for name in ("capacity", "demand", "cutoff", "offsets")),
+    *(("", name) for name in ("capacity", "demand", "cutoff")),
     *(("ego_graph", "radius"), ("power", "k")),
 }
 """The integer parameters of 128 bits, by function (or ``""``) and name."""
+UNBOUNDED = {("circulant_graph", "offsets")}
+"""The integer parameters that take every int."""
 DOCUMENTED: dict[tuple[str, str], tuple[type[Exception], bool]] = {
     **{("", w): (cg.InvalidWeightError, False) for w in ("weight", "default_weight", "weights", "weight_changes")},
     **{("", w): (cg.InvalidWeightError, False) for w in ("edges", "added_edges", "removed_edges")},

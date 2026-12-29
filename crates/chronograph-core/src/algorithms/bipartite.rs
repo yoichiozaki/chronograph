@@ -84,8 +84,8 @@ fn side_of(g: &Frozen, nodes: &[&str]) -> Result<Vec<bool>> {
     Ok(side)
 }
 
-/// Resolves the top side: from `top_nodes` (validated), else from the unique two-coloring
-/// (the smallest node is top) when `require_unique`, else from any two-coloring.
+/// Resolves the top side: from `top_nodes` (validated), else from a two-coloring with the smallest
+/// node of each component on top. There may be only one component if `require_unique`.
 fn top_side(g: &Frozen, top_nodes: Option<&[&str]>, require_unique: bool) -> Result<Vec<bool>> {
     if let Some(top) = top_nodes {
         let side = side_of(g, top)?;
@@ -101,17 +101,20 @@ fn top_side(g: &Frozen, top_nodes: Option<&[&str]>, require_unique: bool) -> Res
         return Ok(side);
     }
     let color = two_color(g).ok_or_else(not_bipartite)?;
-    if require_unique && super::components::weak_components(g).len() > 1 {
+    let components = super::components::weak_components(g);
+    if require_unique && components.len() > 1 {
         return Err(Error::InvalidArgument(
             "the bipartition of a disconnected graph is ambiguous; pass top_nodes".into(),
         ));
     }
-    let top = if require_unique && !color.is_empty() {
-        color[0]
-    } else {
-        1
-    };
-    Ok(color.into_iter().map(|c| c == top).collect())
+    let mut side = vec![false; g.n()];
+    for nodes in components {
+        let top = color[nodes[0]];
+        for v in nodes {
+            side[v] = color[v] == top;
+        }
+    }
+    Ok(side)
 }
 
 /// The two sides `(top, bottom)` of a bipartite graph, each sorted: `top_nodes` and the rest,
@@ -132,8 +135,8 @@ fn nbrs(g: &Frozen, v: usize) -> Vec<usize> {
 }
 
 /// Maximum-cardinality matching of a bipartite graph (Hopcroft–Karp, `O(m sqrt(n))`), as
-/// `(top, bottom)` pairs sorted by the top node. Without `top_nodes` each component's sides come
-/// from a two-coloring.
+/// `(top, bottom)` pairs sorted by the top node. Without `top_nodes` the
+/// smallest node of each component is on top.
 pub fn hopcroft_karp_matching(
     snapshot: &Snapshot,
     top_nodes: Option<&[&str]>,
@@ -236,7 +239,7 @@ fn hopcroft_karp(g: &Frozen, top: &[bool]) -> Vec<(usize, usize)> {
 /// [`hopcroft_karp_matching`]): `InvalidArgument` if a pair is not an edge, a node is matched
 /// twice, or an alternating path from an unmatched top node reaches an unmatched bottom node
 /// (the matching is not maximum, so König's construction would not give a minimum cover).
-/// Sorted.
+/// Sorted. Without `top_nodes` the sides are those of [`hopcroft_karp_matching`].
 pub fn bipartite_vertex_cover(
     snapshot: &Snapshot,
     matching: &[(&str, &str)],

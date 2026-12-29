@@ -903,7 +903,7 @@ fresh build's and are not exposed.
   fact the program reads, and rebuilds with a reason otherwise; dynamic maintains every change.
   Either way an update rebuilds with a reason when what the version loses is [expected to cost
   more](datalog.md#when-an-update-gives-up) than a full evaluation, or its work exceeds `max_work`.
-- **`StandingQuery`** (`standing_query(snapshot, text, params=None, *, policy="conservative")`,
+- **`StandingQuery`** (`standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)`,
   both graph kinds; see [standing queries](standing-queries.md)) holds the result of a
   [query](query.md): `result` (equal to `query` on the version, row for row and in order),
   `changes(other)` (the rows added and removed between two versions of the query, a multiset
@@ -912,7 +912,8 @@ fresh build's and are not exposed.
   gained on the target, each once; `count` and integer `sum` are maintained through counts and
   the other aggregates recomputed for the groups whose matches changed. Conservative maintains
   insertions and rebuilds, with the first such change as the reason, on any removal or change of
-  a weight or attribute the query reads; dynamic maintains every change. Queries with pattern
+  a weight or attribute the query reads; dynamic maintains every change. Queries with a
+  [row limit](query.md#results-and-errors) (`max_rows`), pattern
   predicates or `EXISTS` are evaluated from scratch on every version (`maintained` is `False`,
   every `at` a rebuild with the reason). An update raises an error exactly when `query` does on
   the target.
@@ -1450,10 +1451,14 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   [JSON-LD 1.1](rdf.md#json-ld-11) as directed multigraphs (every triple a parallel edge keyed by its
   predicate), converts graphs of rdflib in both directions and canonicalizes with RDFC-1.0; see
   [RDF](rdf.md) for the mapping.
-  JSON-LD expansion uses only the contexts supplied by the caller. The writer uses full IRIs and
+  JSON-LD expansion uses only the contexts supplied by the caller. JSON-LD and RDF/XML readers
+  ignore omitted statements by default, or report the total and first 100 omissions or reject the
+  first as a syntax error before importing anything. The writer uses full IRIs and
   rejects triple terms and directional language-tagged literals, which JSON-LD 1.1 cannot express.
   `chronograph.sparql` queries such snapshots and updates such workspaces with SPARQL 1.1,
-  atomically; see [SPARQL](sparql.md).
+  atomically. Query parameters also bind variables in every operation of an update, including
+  ground data and graph names. Date functions and casts extend SPARQL to `xsd:date` where the
+  requested part exists; see [SPARQL](sparql.md).
 - Ontologies: `chronograph.ontology` reasons over such snapshots with RDFS and OWL 2 RL (a
   `Reasoner` is a Datalog index with the same `at(target)` rules), aligns and repairs ontologies
   and integrates them with provenance; see [Ontologies](ontology.md).
@@ -1564,6 +1569,10 @@ hashes or formatting. A constant of a class that inherits from `str` and `Enum`,
 and the plain text name the same node, also in `PageRankResult.score`, in the `column` of a result
 and as the keys of a mapping, and what is returned is always a plain `str`.
 
+Static algorithms reject repeated mapping keys after conversion to node IDs, ordered pairs
+of IDs or integer layers (`InvalidArgument` in Rust, `InvalidValueError` in Python). This
+also applies to the node IDs in `PageRankResult` and `LabelPropagationResult`.
+
 The items of an iterable and the entries of a mapping are read one by one: each is converted, with
 everything in it, before the next one is asked for. So a generator, a sequence or a mapping of your own
 may make them all in one list, dict or number. A `dict` counts as it is when its reading begins, unless its
@@ -1592,6 +1601,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
 | Invalid serialized data, corrupted repository object or ref | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
 | Malformed [query](query.md) text, or a clause that changes the graph in `query` (rather than `execute`) | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
+| A step of a [Cypher query or statement](query.md#results-and-errors) above `max_rows` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Malformed, unsafe or unstratifiable [Datalog](datalog.md) program | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Datalog evaluation above `max_facts` or `max_work` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Malformed [RDF](rdf.md) document (or one that is not UTF-8) | `RdfSyntax { message, line, column, offset }` | `RdfSyntaxError` (`InvalidValueError`, `ValueError`; `.line`, `.column`, `.offset`) |

@@ -166,6 +166,14 @@ const until = (network, time) => time - network.line.timeOf(network.version);
 const everywhere = ["London", "New York", "São Paulo", "Sydney", "Johannesburg", "Mumbai", "Los Angeles", "Singapore"].map(city);
 const start = (options = {}) => new Network(cg, net, { source: city("Tokyo"), targets: everywhere, window: 60 * SECOND, ...options });
 
+await check("ground distances agree with Python to a metre, even at the antipode", () => {
+  for (const [source, target, km] of parity.ground_km) {
+    const a = earth.cities[city(source)];
+    const b = target === "antipode" ? [target, -a[1], a[2] - 180] : earth.cities[city(target)];
+    assert.ok(Math.abs(overGround(a, b) - km) < 0.001, `${source} to ${target}`);
+  }
+});
+
 await check("the shells are the authorized ones, and orbits obey Kepler", () => {
   assert.equal(net.satellites, 4408);
   assert.deepEqual(SHELLS.map((s) => s.planes * s.slots), [1584, 1584, 720, 348, 172]);

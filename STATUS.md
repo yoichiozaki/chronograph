@@ -20,9 +20,9 @@ whole library", grouped by files, so that several people and cloud agents can co
   126), and `from_edges` had refused the rows of a NumPy array (#757).
 - Two naive interpreters, for SPARQL and for Cypher, came out of the first round and are tests now (decision 127). Before
   that, they agreed with the engine in 260,000 random cases.
-- In the second round the reviewers have exchanged their parts. The query languages had 49 findings (#807 to #814, #823 and
-  #824), most of them small. Agents work on them; #812 is done. The algorithms had 14. The engine is still being read, and
-  bindings, knowledge graphs and the browser come next.
+- In the second round the reviewers have exchanged their parts. The query languages and formats had 49 findings (#807 to #814,
+  #823 and #824), most of them small. All are corrected (decision 128). The algorithms had 14 (#827 and #828, agents
+  work on them). The engine, the bindings and the knowledge graphs are being read, and the browser comes next.
 - Then: what the reviewers think is missing, and what they would simplify.
 
 ## Beside other tools (2026-12-29)

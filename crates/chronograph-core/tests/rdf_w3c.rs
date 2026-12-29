@@ -145,7 +145,7 @@ fn isomorphic(a: &Dataset, b: &Dataset) -> bool {
 fn round_trip(input: &str, format: Format, base: &str, raw: &Dataset) -> Result<(), String> {
     let options = ParseOptions {
         base: Some(base.to_string()),
-        work_limit: None,
+        ..ParseOptions::default()
     };
     let s = rdf::parse(input, format, &options, "").map_err(|e| format!("parse: {e}"))?;
     let back = rdf::to_dataset(&s).map_err(|e| format!("to_dataset: {e}"))?;
@@ -216,7 +216,13 @@ fn json_map(text: &str) -> BTreeMap<String, String> {
 fn run(t: &Test, round_trips: &mut usize) -> Result<(), String> {
     let format = format_of(&t.kind);
     let input = read(&t.action);
-    let parsed = rdf::parse_dataset(&input, format, Some(&t.action));
+    let dropped = rdf::Dropped::default();
+    let parsed = ParseOptions {
+        base: Some(t.action.clone()),
+        dropped: Some(dropped.clone()),
+        ..ParseOptions::default()
+    }
+    .parse_dataset(&input, format);
     let kind = t.kind.as_str();
     if kind.ends_with("NegativeSyntax") || kind.ends_with("NegativeEval") {
         return match parsed {
@@ -237,6 +243,17 @@ fn run(t: &Test, round_trips: &mut usize) -> Result<(), String> {
             };
             let expected = rdf::parse_dataset(&read(result), result_format, None)
                 .map_err(|e| format!("result file: {e}"))?;
+            if t.action.ends_with("rdf12-xml-tt-01.rdf") {
+                assert!(expected.quads().is_empty());
+                assert_eq!(dropped.count(), 1);
+                let entry = &dropped.entries()[0];
+                assert_eq!(entry.reason, rdf::DropReason::UnknownParseType);
+                assert_eq!(entry.value, "Triple");
+                assert_eq!((entry.line, entry.column), (6, 14));
+                assert_eq!(entry.offset, input.find("rdf:parseType").unwrap());
+            } else {
+                assert_eq!(dropped.count(), 0, "{}", t.action);
+            }
             if !isomorphic(&dataset, &expected) {
                 return Err(format!(
                     "not isomorphic to the expected result:\n{}\nexpected:\n{}",

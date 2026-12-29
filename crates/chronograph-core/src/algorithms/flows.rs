@@ -470,8 +470,8 @@ fn node_connectivity_with_pair(g: &Frozen) -> (usize, Option<(usize, usize)>) {
 }
 
 /// A minimum node cut separating `t` from `s` (which must not be adjacent), or of the whole
-/// graph without `s` and `t`; sorted. `InvalidArgument` when no node cut exists (adjacent `s`
-/// and `t`, a disconnected graph, or a complete graph).
+/// graph without `s` and `t`; sorted. `InvalidArgument` when no node cut exists (equal or adjacent
+/// `s` and `t`, a disconnected graph, or a complete graph).
 pub fn minimum_node_cut(
     snapshot: &Snapshot,
     s: Option<&str>,
@@ -491,6 +491,7 @@ pub fn minimum_node_cut(
     let cut = match (s, t) {
         (Some(s), Some(t)) => {
             let (a, b) = (g.index(s)?, g.index(t)?);
+            distinct(a, b)?;
             cut_between(a, b).ok_or_else(|| {
                 Error::InvalidArgument("there is no node cut between adjacent nodes".into())
             })?
@@ -638,8 +639,8 @@ pub fn gomory_hu_tree(snapshot: &Snapshot) -> Result<Vec<FlowEdge>> {
 /// Minimum-cost flow meeting node demands (negative demand = supply): edge weights are costs
 /// per unit, `capacity(u, v)` the capacity of each edge (`None` = unbounded; both directions
 /// of an undirected edge). Successive shortest paths with potentials. Returns the total cost
-/// and the positive flows `(u, v, flow)`, sorted. `InvalidArgument` if the demands do not sum
-/// to zero or cannot be met; `Overflow` if a node's demand, the total supply or the total cost
+/// and the positive flows `(u, v, flow)`, sorted. `InvalidArgument` if the demands repeat a node,
+/// do not sum to zero or cannot be met; `Overflow` if the total supply or the total cost
 /// does not fit its type.
 pub fn min_cost_flow(
     snapshot: &Snapshot,
@@ -649,9 +650,13 @@ pub fn min_cost_flow(
     let g = snapshot.frozen();
     let n = g.n();
     let mut need = vec![0i128; n];
+    let mut seen = vec![false; n];
     for (v, d) in demand {
         let i = g.index(v)?;
-        need[i] = need[i].checked_add(*d).ok_or(Error::Overflow("demand"))?;
+        if std::mem::replace(&mut seen[i], true) {
+            return Err(super::duplicate_node(v));
+        }
+        need[i] = *d;
     }
     // Total supply and total demand, each `None` if it exceeds u128.
     let total = |positive: bool| {
@@ -825,6 +830,17 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_demand_keys_are_rejected() {
+        let s = snapshot(true, &["a", "b"], &[("a", "b", 1)]);
+        for (x, y) in [(0, -1), (-1, 0), (i128::MAX, 1)] {
+            assert!(matches!(
+                min_cost_flow(&s, &[("a", x), ("b", 1), ("a", y)], &unbounded),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
     fn min_cost_flow_checks_its_arithmetic() {
         let half = 1i128 << 126;
         for directed in [true, false] {
@@ -846,7 +862,7 @@ mod tests {
                 assert_eq!(flows, [(Arc::from("a"), Arc::from("b"), f as u128)]);
             }
         }
-        let s = snapshot(true, &["a", "b", "c"], &[]);
+        let s = snapshot(true, &["a", "b", "c", "d", "e"], &[]);
         // Positive demands only, summing to 2**128: unbalanced, not zero.
         let max = i128::MAX;
         assert!(matches!(
@@ -861,17 +877,12 @@ mod tests {
                     ("a", i128::MIN),
                     ("b", i128::MIN),
                     ("c", max),
-                    ("c", max),
-                    ("a", 0)
+                    ("d", max),
+                    ("e", 2)
                 ],
                 &unbounded
             )
             .unwrap_err(),
-            Error::Overflow("demand")
-        );
-        // A repeated node whose total demand leaves i128.
-        assert_eq!(
-            min_cost_flow(&s, &[("a", max), ("a", 1)], &unbounded).unwrap_err(),
             Error::Overflow("demand")
         );
         // i128::MIN as a supply.

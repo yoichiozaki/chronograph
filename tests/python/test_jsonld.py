@@ -28,6 +28,51 @@ CONTEXTS: dict[str, rdf.JsonLdContext] = {
 
 
 class Documents(unittest.TestCase):
+    def test_dropped_statements(self) -> None:
+        doc = '{\n  "@id":"urn:a", "urn:p":"é", "missing":1}'
+        start = doc.index('"missing"')
+        offset = len(doc[:start].encode())
+        expected = {
+            "reason": "unmapped_property",
+            "value": "missing",
+            "line": 2,
+            "column": start - 1,
+            "offset": offset,
+            "count": 1,
+        }
+        reports: list[dict[str, str | int]] = []
+        snapshot = rdf.parse(doc, "jsonld", dropped=reports.append)
+        quads = [rdf.Quad("urn:a", "urn:p", '"é"', None)]
+        self.assertEqual(rdf.quads(snapshot), quads)
+        self.assertEqual(rdf.parse_dataset(doc, "jsonld", contexts={}, dropped=reports.append), quads)
+        self.assertEqual(rdf.canonicalize(doc, "jsonld", dropped=reports.append), '<urn:a> <urn:p> "é" .\n')
+        self.assertEqual(reports, [expected] * 3)
+        with self.assertRaises(cg.RdfSyntaxError) as caught:
+            rdf.parse(doc, "jsonld", contexts={}, dropped="error")
+        error = caught.exception
+        self.assertEqual((error.line, error.column, error.offset), (2, start - 1, offset))
+        with self.assertRaisesRegex(cg.InvalidValueError, "dropped"):
+            rdf.parse(doc, "jsonld", dropped="warn")  # type: ignore[arg-type]
+
+        many = json.dumps([{"missing": n} for n in range(105)])
+        reports.clear()
+        self.assertEqual(rdf.parse_dataset(many, "jsonld", dropped=reports.append), [])
+        self.assertEqual([item["count"] for item in reports], [105] * 100)
+
+    def test_dropped_callback_can_abort_an_import(self) -> None:
+        def reject(item: dict[str, str | int]) -> None:
+            raise RuntimeError(item["value"])
+
+        doc = '{"@id":"urn:a","urn:p":1,"missing":2}'
+        before = rdf.parse('<urn:b> <urn:p> "old" .', "nt")
+        work = before.branch()
+        for method in (rdf.load_into, rdf.append_into):
+            with self.assertRaisesRegex(RuntimeError, "missing"):
+                method(work, doc, "jsonld", expand_context={}, dropped=reject)
+            with self.assertRaises(cg.RdfSyntaxError):
+                method(work, doc, "jsonld", dropped="error")
+            self.assertEqual(rdf.quads(work.commit()), rdf.quads(before))
+
     def test_offline_contexts_paths_and_named_graphs(self) -> None:
         doc = '{"@context":"terms/context","@id":"g","@graph":[{"@id":"a","label":"Ann","score":2}]}'
         quads = [

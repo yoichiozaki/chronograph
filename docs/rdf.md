@@ -493,6 +493,51 @@ mark; XML element nesting deeper than 256 levels; and nesting of triple terms, c
 node property lists or annotations deeper than 64 levels together (`MAX_NESTING`), where the triple
 term of an annotated or reified triple counts too.
 
+## Dropped statements
+
+Some valid documents say less in RDF than their authors might expect. For example, without
+a context `{"name":"Ada"}` gives no triple. `rdf.parse`, `rdf.parse_dataset`, `rdf.load_into`,
+`rdf.append_into` and `rdf.canonicalize` on documents take `dropped="ignore"` (the default),
+`dropped="error"` (raise `RdfSyntaxError` at the first omission), or a callable such as
+`dropped=warnings.append` for a list `warnings`. The callable gets a dictionary for each of
+the first 100 omissions, with `reason`, `value`, `line`, `column`, `offset` and `count`
+(the total, including those beyond 100). Positions are as for syntax errors, at the start
+of the key or value (the opening quote for a string). The order is that of processing,
+not necessarily the order in the file: [expansion](https://www.w3.org/TR/json-ld11-api/#expansion-algorithm)
+precedes [conversion to RDF](https://www.w3.org/TR/json-ld11-api/#deserialize-json-ld-to-rdf-algorithm).
+
+| Step | `reason` | What was left out |
+|---|---|---|
+| JSON-LD expansion | `unmapped_property` | A property whose name expands to null or to neither a keyword nor a name containing `:`. The report points to the key, not to the contents of the property. |
+| JSON-LD expansion | `null_value` | A JSON `null`, including one in an array, a language map or an `@value` object. Null in an `@json` literal is data and stays. |
+| JSON-LD expansion | `free_floating` | A scalar, value object, list or bare node reference with no property to attach it to, for example a top-level `{"@id":"urn:x"}`, or an object with just `@language`. |
+| JSON-LD expansion or conversion to RDF | `invalid_iri` | An identifier or type that cannot be expanded, or a malformed IRI in a graph name, subject, predicate, type or object. |
+| JSON-LD conversion to RDF | `relative_iri` | A resource still relative after expansion. Supply a `base` for the document. |
+| JSON-LD conversion to RDF | `blank_predicate` | A blank node used as a predicate. RDF permits blank nodes as subjects, objects and graph names, not as predicates. |
+| JSON-LD conversion to RDF | `invalid_language` | A literal with an ill-formed language tag. |
+| RDF/XML | `unknown_parse_type` | `rdf:parseType="Triple"` where RDF 1.2 is not in scope. Other unrecognized spellings read as XML literals are not omissions. |
+
+The count is of decisions to omit, not a guess at the number of triples a corrected document
+would have. One rejected property or graph name can stand for many values. Statements about
+embedded nodes or nested graphs that can still be expressed in RDF are kept. Comments,
+`@context`, `@index`, the default handling of `@direction` and duplicate triples are not
+dropped statements. Turtle, TriG, N-Triples and N-Quads report none.
+
+In Rust, set `rdf::ParseOptions::dropped` or `rdf::jsonld::Options::dropped` to
+`Some(rdf::Dropped::default())` to collect, `Some(rdf::Dropped::error())` to reject, or
+`None` to ignore. The JSON-LD option, if set, takes precedence. Use a fresh collector for
+each document; clones share it. `count()` gives the total and `entries()` the first 100
+`rdf::DroppedStatement` records, with `reason` (`rdf::DropReason`, spellings above via `as_str()`),
+`value` (the name or value concerned), `line`, `column` and `offset`.
+For a dataset use the `parse_dataset` method of the options. To inspect the report before
+editing a workspace, pass that dataset to `rdf::replace_dataset` or `rdf::append_dataset`.
+For streaming reads use `ParseOptions::parse_quads`; a later error cannot undo calls to the sink.
+
+In WebAssembly use `dropped: "ignore"`, `"error"` or `"collect"`; collection adds `dropped`
+(the first 100 records) and `dropped_count` to the result, with positions as for JavaScript
+syntax errors. `python -m chronograph` warns on standard error with the total and the first
+omission and continues.
+
 ## JSON-LD 1.1
 
 Read a [JSON-LD 1.1](https://www.w3.org/TR/json-ld11/) document as a dataset, not as a tree
@@ -538,7 +583,8 @@ scoped and protected contexts, expand terms, lists, maps, `@reverse`, `@included
 named `@graph` objects, then make the RDF dataset. As in those algorithms, a property without
 an IRI mapping, a blank predicate, a resource left relative (also by an `@base` that is no
 valid IRI) or an ill-formed language tag can
-give **no triple**, not an error. Give an `@vocab` or define the terms; JSON without a context
+give **no triple**, not an error. [Ask for a report](#dropped-statements) to find them.
+Give an `@vocab` or define the terms; JSON without a context
 is not a generic graph import. Duplicate object keys are invalid, even if one is escaped.
 Syntax errors have positions as above; processing errors include the JSON-LD error code.
 

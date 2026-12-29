@@ -564,6 +564,36 @@ class Queries(unittest.TestCase):
             sparql.query(s, text)
         self.assertEqual(caught.exception.position, text.index(")>>"))
 
+    def test_date_parts_and_casts(self) -> None:
+        s = _snapshot()
+        query = f"""PREFIX xsd: <{XSD}>
+            SELECT (YEAR(?d) AS ?y) (MONTH(?d) AS ?m) (DAY(?d) AS ?day)
+                   (TZ(?d) AS ?tz) (TIMEZONE(?d) AS ?offset)
+                   (xsd:dateTime(?d) AS ?midnight) (xsd:date(?t) AS ?date)
+                   (HOURS(?d) AS ?h) (MINUTES(?d) AS ?min) (SECONDS(?d) AS ?sec)
+            WHERE {{ BIND(xsd:date(?text) AS ?d) BIND(xsd:dateTime(?timestamp) AS ?t) }}"""
+        for zone, duration in (("", None), ("Z", "PT0S"), ("-03:30", "-PT3H30M"), ("+14:00", "PT14H")):
+            text = "2024-02-29" + zone
+            params = {"text": rdf.literal(" " + text + " "), "timestamp": rdf.literal("2024-02-28T24:00:00" + zone)}
+            midnight = datetime.datetime.fromisoformat("2024-02-29T00:00:00" + zone)
+            expected = (
+                rdf.literal(midnight.year),
+                rdf.literal(midnight.month),
+                rdf.literal(midnight.day),
+                rdf.literal(zone),
+                rdf.literal(duration, datatype=XSD + "dayTimeDuration") if duration else None,
+                rdf.literal(midnight.isoformat().replace("+00:00", "Z"), datatype=XSD + "dateTime"),
+                rdf.literal(text, datatype=XSD + "date"),
+                None,
+                None,
+                None,
+            )
+            self.assertEqual(_solutions(sparql.query(s, query, params=params)).rows, (expected,), zone)
+        invalid = f"""PREFIX xsd: <{XSD}> SELECT (xsd:date("2023-02-29") AS ?d)
+            (xsd:dateTime("2024-02-29") AS ?t) (YEAR("2024-02-29") AS ?y)
+            (xsd:date("2024-02-29T12:00:00"^^xsd:dateTimeStamp) AS ?bad) {{}}"""
+        self.assertEqual(_solutions(sparql.query(s, invalid)).rows, ((None, None, None, None),))
+
     def test_now_rand_and_uuid_are_options(self) -> None:
         s = _snapshot()
         with self.assertRaisesRegex(cg.InvalidValueError, "NOW"):

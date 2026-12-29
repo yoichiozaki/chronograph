@@ -233,26 +233,7 @@ pub(crate) fn evaluate(s: &Snapshot, a: &Args<'_>) -> Result<Json, ApiError> {
 mod tests {
     use crate::Session;
     use crate::json::{Json, parse};
-
-    fn reply(s: &mut Session, request: &str) -> Json {
-        parse(&s.handle(request)).expect("responses are valid JSON")
-    }
-
-    fn ok(s: &mut Session, request: &str) -> Json {
-        let r = reply(s, request);
-        match r.get("ok") {
-            Some(v) => v.clone(),
-            None => panic!("{request} failed: {}", r.to_text()),
-        }
-    }
-
-    fn err(s: &mut Session, request: &str) -> Json {
-        let r = reply(s, request);
-        match r.get("error") {
-            Some(e) => e.clone(),
-            None => panic!("{request} unexpectedly succeeded: {}", r.to_text()),
-        }
-    }
+    use crate::testing::{err, ok};
 
     const TC: &str = r#"tc(X, Y) :- edge(X, Y).  tc(X, Z) :- tc(X, Y), edge(Y, Z)."#;
 

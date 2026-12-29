@@ -253,7 +253,7 @@ fn filtered(actual: &Dataset, expected: &Dataset) -> Dataset {
 fn snapshot(iri: &str) -> chronograph_core::Snapshot {
     let options = ParseOptions {
         base: Some(iri.to_string()),
-        work_limit: None,
+        ..ParseOptions::default()
     };
     rdf::parse(&read(iri), Format::Turtle, &options, iri).unwrap_or_else(|e| panic!("{iri}: {e}"))
 }

@@ -101,6 +101,26 @@ def history(generator: Generator, length: int, *, branches: bool = True) -> list
 
 
 class AgainstTheGuide(unittest.TestCase):
+    def test_smallest_row_limit(self) -> None:
+        for seed in seeds(1000):
+            generator = Generator(random.Random(seed), exhaustive=True)
+            graph = generator.graph()
+            model = Model(graph)
+            clauses = generator.query()
+            text = write_query(clauses)
+            try:
+                rows = model.rows(clauses, [{}])
+            except QueryError:
+                continue
+            peak = model.peak_rows
+            snapshot = stored(graph).commit()
+            want = exact([[returned(x) for x in row] for row in rows])
+            with self.subTest(seed=seed, text=text, peak=peak):
+                self.assertEqual(exact(cg.query(snapshot, text, max_rows=peak).rows), want)
+                if peak:
+                    with self.assertRaises(cg.LimitExceededError):
+                        cg.query(snapshot, text, max_rows=peak - 1)
+
     def test_random_queries(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()
         for seed in seeds(4000):
@@ -126,10 +146,11 @@ class AgainstTheGuide(unittest.TestCase):
                 kinds["rows" if rows else "none"] += 1
         self.assertGreater(kinds["rows"], kinds["none"] // 3, kinds)
 
-    def test_standing_queries_follow_random_histories(self) -> None:
+    def follow(self, cases: int, *, failing: bool) -> collections.Counter[str]:
+        """Moves standing queries through random histories, and counts how they got to the answers."""
         kinds: collections.Counter[str] = collections.Counter()
-        for seed in seeds(500):
-            generator = Generator(random.Random(seed))
+        for seed in seeds(cases):
+            generator = Generator(random.Random(seed), failing=failing)
             versions = history(generator, 6)
             text = fruitful(generator, versions[-1][0])
             fresh = [answer(snapshot, text) for snapshot, _ in versions]
@@ -158,12 +179,20 @@ class AgainstTheGuide(unittest.TestCase):
                     old, new = (collections.Counter(fresh[k]) for k in (j, i))
                     self.assertEqual(collections.Counter(exact(delta.added.rows)), new - old, context)
                     self.assertEqual(collections.Counter(exact(delta.removed.rows)), old - new, context)
+        return kinds
+
+    def test_standing_queries_follow_random_histories(self) -> None:
+        kinds = self.follow(500, failing=False)
         self.assertGreater(kinds["incremental"], kinds["rebuild"], kinds)
+
+    def test_standing_queries_raise_the_errors_of_fresh_ones(self) -> None:
+        kinds = self.follow(2000, failing=True)
+        self.assertTrue(kinds["error"] and kinds["incremental"], kinds)
 
     def test_histories_are_the_answers_of_every_version(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()
         for seed in seeds(500):
-            generator = Generator(random.Random(seed))
+            generator = Generator(random.Random(seed), failing=seed % 2 == 1)
             versions = [snapshot for snapshot, _ in history(generator, generator.rng.randint(1, 8), branches=False)]
             text = fruitful(generator, versions[-1])
             answers = [answer(snapshot, text) for snapshot in versions]

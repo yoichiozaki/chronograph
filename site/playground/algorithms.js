@@ -71,6 +71,8 @@ export function template(name, { ids, selected = [], snapshot, optional = false 
     case "bfs_layers": return { sources: nodes };
     case "maximum_flow": case "maximum_flow_value": case "minimum_cut": return { source: a, sink: b };
     case "multicommodity_flow": return { commodities: [[a, b]] };
+    // One unit from the first node to the second; a node alone needs none.
+    case "min_cost_flow": return { demand: Object.fromEntries(a === b ? [[a, 0]] : [[a, -1], [b, 1]]) };
     case "voronoi_cells": return { centers: chosen || selected.length > 1 ? nodes : [...new Set([a, b])] };
     case "steiner_tree": return { terminals: chosen || selected.length > 1 ? nodes : [...new Set([a, b, ids[Math.floor(ids.length / 2)] ?? a])] };
     case "common_neighbors": return { u: a, v: b };
@@ -235,7 +237,7 @@ export function visualize(name, result, args, { ids, directed, version }) {
     else if (r.partition) r = r.partition;
     else if (r.flows) {
       for (const [u, v, f] of r.flows) if (f > 0) marks.edgeLabels.set(markFlow(marks, u, v, directed), `flow ${f}`);
-      marks.label = `${name}: value ${r.value}`;
+      marks.label = r.cost === undefined ? `${name}: value ${r.value}` : `${name}: cost ${r.cost}`;
       return marks;
     } else if (r.path) r = r.path;
     else if (r.nodes) r = r.nodes;

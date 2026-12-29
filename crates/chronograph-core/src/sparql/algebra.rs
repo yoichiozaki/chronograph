@@ -1207,6 +1207,7 @@ fn cast_target(iri: &str) -> Option<&'static str> {
         xsd::INTEGER => xsd::INTEGER,
         xsd::FLOAT => xsd::FLOAT,
         xsd::DOUBLE => xsd::DOUBLE,
+        xsd::DATE => xsd::DATE,
         xsd::DATE_TIME => xsd::DATE_TIME,
         _ => return None,
     })

@@ -28,7 +28,7 @@ def assemble(library: Path, packages: Path) -> None:
     package = packages / "chronograph"
     shutil.rmtree(package, ignore_errors=True)
     shutil.copytree(ROOT / "python" / "chronograph", package, ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copy2(library, package / ("_native.pyd" if os.name == "nt" else "_native.abi3.so"))
+    shutil.copy2(library, package / verify.extension_name())
 
 
 def main(arguments: list[str]) -> int:

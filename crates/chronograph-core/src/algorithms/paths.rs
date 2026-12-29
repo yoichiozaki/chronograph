@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, BinaryHeap, HashSet, VecDeque};
 use super::components::{Pairs, check_pairs, path_ids};
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search, step};
-use super::{NodeMap, Nodes, Path, square, to_ids, to_map};
+use super::{Lists, NodeMap, Nodes, Path, square, to_ids, to_map};
 use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -472,7 +472,8 @@ pub fn floyd_warshall(snapshot: &Snapshot, weighted: bool) -> Result<NodeMap<Nod
 }
 
 /// Every shortest simple path `source → target`, sorted by their ID sequences; empty if
-/// unreachable. The number of paths can grow exponentially with the graph.
+/// unreachable. The number of paths can grow exponentially with the graph; `LimitExceeded` when
+/// there is no memory for the next one.
 ///
 /// The paths are enumerated backwards from `target` through tight predecessors (`d(x) + w(x, y)
 /// = d(y)`). A positive tight arc leads to a node closer to `source` than every node on the
@@ -537,7 +538,7 @@ pub fn all_shortest_paths(
     // ran (`blocked` marks that path). A witness still avoids the current path if no node added
     // to the path since, other than in `blocked`, has a smaller depth: `trust` holds, per frame,
     // the smallest depth of such a node up to it.
-    let mut out: Large<Vec<Vec<usize>>> = Large::new(Vec::new());
+    let mut out: Lists<usize> = Lists::new("shortest paths");
     let mut on_path = vec![false; n];
     let mut search = 0usize;
     let (mut reached, mut depth, mut blocked) = (vec![0usize; n], vec![0usize; n], vec![0usize; n]);
@@ -556,7 +557,7 @@ pub fn all_shortest_paths(
                     std::iter::once(s)
                         .chain(stack.iter().rev().map(|f| f.0))
                         .collect(),
-                );
+                )?;
             } else {
                 on_path[y] = true;
                 let added = if search != 0 && reached[y] == search && blocked[y] != search {
@@ -646,8 +647,8 @@ pub fn all_shortest_paths(
             stack.pop();
         }
     }
-    cancel::sort(&mut out);
-    Ok(out.iter().map(|p| ids_path(&g, p)).collect())
+    cancel::sort(&mut out.lists);
+    out.ids(&g)
 }
 
 #[cfg(test)]
@@ -1008,7 +1009,9 @@ pub fn k_shortest_paths(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
+    use super::super::cliques::find_cliques;
     use super::super::cycles::all_simple_paths;
+    use super::super::generators::complete_multipartite_graph;
     use super::super::rng::Rng;
     use super::super::{
         MEMORY, all_pairs_bellman_ford_path_length, all_pairs_dijkstra_path_length, johnson,
@@ -1549,6 +1552,35 @@ mod tests {
                     .collect();
                 assert_eq!(got, want, "round {round}, cutoff {cutoff:?}");
             }
+        }
+    }
+
+    /// 13 diamonds in a row: 8,192 paths of 27 nodes, and as many maximal cliques in the graph of 13
+    /// pairs.
+    #[test]
+    fn lists_that_grow_exponentially_are_refused_when_memory_ends() {
+        let mut arcs = Vec::new();
+        for i in 0..13 {
+            for side in ["x", "y"] {
+                arcs.push((format!("{i:02}"), format!("{i:02}{side}"), 1));
+                arcs.push((format!("{i:02}{side}"), format!("{:02}", i + 1), 1));
+            }
+        }
+        let arcs: Vec<(&str, &str, u64)> = arcs.iter().map(|(u, v, w)| (&**u, &**v, *w)).collect();
+        let s = snapshot(true, &[], &arcs);
+        let pairs = complete_multipartite_graph(&[2; 13]).unwrap();
+        type Lists = Result<Vec<Vec<std::sync::Arc<str>>>>;
+        let enumerations: [&dyn Fn() -> Lists; 3] = [
+            &|| all_shortest_paths(&s, "00", "13", true),
+            &|| all_simple_paths(&s, "00", &["13"], None),
+            &|| find_cliques(&pairs),
+        ];
+        for (i, f) in enumerations.iter().enumerate() {
+            assert_eq!(f().unwrap().len(), 1 << 13, "{i}");
+            MEMORY.set(3 << 19);
+            let refused = f();
+            MEMORY.set(u128::MAX);
+            assert!(matches!(refused, Err(Error::LimitExceeded(_))), "{i}");
         }
     }
 }

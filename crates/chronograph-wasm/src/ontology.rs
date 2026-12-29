@@ -527,27 +527,8 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use crate::Session;
-    use crate::json::{Json, parse};
-
-    fn reply(s: &mut Session, request: &str) -> Json {
-        parse(&s.handle(request)).expect("responses are valid JSON")
-    }
-
-    fn ok(s: &mut Session, request: &str) -> Json {
-        let r = reply(s, request);
-        match r.get("ok") {
-            Some(v) => v.clone(),
-            None => panic!("{request} failed: {}", r.to_text()),
-        }
-    }
-
-    fn err(s: &mut Session, request: &str) -> Json {
-        let r = reply(s, request);
-        match r.get("error") {
-            Some(e) => e.clone(),
-            None => panic!("{request} unexpectedly succeeded: {}", r.to_text()),
-        }
-    }
+    use crate::json::Json;
+    use crate::testing::{err, ok};
 
     const DOC: &str = r#"PREFIX : <http://ex/>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n:Cat rdfs:subClassOf :Animal ; owl:disjointWith :Dog .\n:CatDog rdfs:subClassOf :Cat, :Dog .\n:tom a :Cat ."#;
 
