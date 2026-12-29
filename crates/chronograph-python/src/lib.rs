@@ -2817,19 +2817,21 @@ fn revert(
 }
 
 /// Runs a query (see ``chronograph.query``) and returns ``(columns, rows)``. A syntax error
-/// reports the character position in ``text``.
+/// reports the character position in ``text``. ``max_rows`` bounds the rows of each step.
 #[pyfunction]
-#[pyo3(signature = (snapshot, text, params = None))]
+#[pyo3(signature = (snapshot, text, params = None, max_rows = None))]
 fn _query<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     text: &str,
     params: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = arg::max_rows)] max_rows: Option<u64>,
 ) -> PyResult<(Vec<String>, Bound<'py, PyList>)> {
     let values = query::params(params)?;
+    let options = core::QueryOptions { max_rows };
     let (snap, owned) = (snapshot.inner.clone(), text.to_owned());
     let result = py
-        .compute(move || core::query(&snap, &owned, &values))?
+        .compute(move || core::query_with(&snap, &owned, &values, &options))?
         .map_err(|e| query::error(text, e))?;
     let objects = Objects::default();
     let rows = query::rows(py, &result.rows, &|| objects.next(py))?;

@@ -9,10 +9,10 @@ use chronograph_core::ontology::Reasoner;
 use chronograph_core::query::{ColumnKind, column_kinds};
 use chronograph_core::{
     Attrs, Components, ConnectivityOptions, Direction, Error, Graph, MergeOptions, Nodes,
-    PageRankIndex, Resolution, SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot,
-    SsspOptions, UpdateMode, UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend_with,
-    common_ancestor, diff, diff_by_content, execute, merge_bases, merge_changes_with, merge_with,
-    query, rebase_with, revert_with,
+    PageRankIndex, QueryOptions, Resolution, SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths,
+    Snapshot, SsspOptions, UpdateMode, UpdatePolicy, VERSION, Value, ValueChange, VersionId,
+    amend_with, common_ancestor, diff, diff_by_content, execute_with, merge_bases,
+    merge_changes_with, merge_with, query_with, rebase_with, revert_with,
 };
 
 use crate::args::{Args, What};
@@ -476,6 +476,12 @@ pub(crate) fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
             a.field("policy")
         ))),
     }
+}
+
+pub(crate) fn query_options(a: &Args<'_>) -> Result<QueryOptions, ApiError> {
+    Ok(QueryOptions {
+        max_rows: a.opt_u64("max_rows")?,
+    })
 }
 
 /// A query syntax error with the position as a UTF-16 offset (JavaScript string index).
@@ -1070,7 +1076,8 @@ impl Session {
                     .transpose()?
                     .unwrap_or_default();
                 let write = values(a)?;
-                let result = query(&s, text, &params).map_err(|e| query_error(text, e))?;
+                let result = query_with(&s, text, &params, &query_options(a)?)
+                    .map_err(|e| query_error(text, e))?;
                 let table = table(text, &params, result.columns, &result.rows, write)?;
                 Out::Value(Json::Obj(table))
             }
@@ -1089,7 +1096,8 @@ impl Session {
                     .transpose()?
                     .unwrap_or_default();
                 let write = values(a)?;
-                let result = execute(&mut g, text, &params).map_err(|e| query_error(text, e))?;
+                let result = execute_with(&mut g, text, &params, &query_options(a)?)
+                    .map_err(|e| query_error(text, e))?;
                 let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
                 let unchanged = !g.has_uncommitted_edits();
                 let child = commit(&mut g, message, t)?;

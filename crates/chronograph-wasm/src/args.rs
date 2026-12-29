@@ -200,6 +200,10 @@ impl<'a> Args<'a> {
         self.int(key, "an unsigned 64-bit integer")
     }
 
+    pub(crate) fn opt_u64(&self, key: &str) -> Result<Option<u64>, ApiError> {
+        self.opt_int(key, "an unsigned 64-bit integer")
+    }
+
     pub(crate) fn i64(&self, key: &str) -> Result<i64, ApiError> {
         self.int(key, "a signed 64-bit integer")
     }
@@ -227,9 +231,7 @@ impl<'a> Args<'a> {
     }
 
     pub(crate) fn u64_or(&self, key: &str, default: u64) -> Result<u64, ApiError> {
-        Ok(self
-            .opt_int(key, "an unsigned 64-bit integer")?
-            .unwrap_or(default))
+        Ok(self.opt_u64(key)?.unwrap_or(default))
     }
 
     pub(crate) fn opt_u128(&self, key: &str) -> Result<Option<u128>, ApiError> {

@@ -68,16 +68,19 @@ pub(crate) fn rows<'py>(
 
 /// Runs a statement on the workspace ``graph`` (see ``chronograph.execute``) and returns
 /// ``result(columns, rows, counters)``. On any error, one of ``result`` included, the workspace is
-/// unchanged.
+/// unchanged. ``max_rows`` bounds the rows of each step.
 #[pyfunction]
+#[pyo3(signature = (graph, text, params, result, max_rows = None))]
 fn _execute(
     py: Python<'_>,
     graph: PyRef<'_, PyGraph>,
     text: &str,
     params: Option<&Bound<'_, PyAny>>,
     result: Py<PyAny>,
+    #[pyo3(from_py_with = crate::arg::max_rows)] max_rows: Option<u64>,
 ) -> PyResult<Py<PyAny>> {
     let values = self::params(params)?;
+    let options = core::QueryOptions { max_rows };
     let owned = text.to_owned();
     // The changes are the last step, so whatever stops the call has come before them.
     let prepare = |done: core::ExecuteResult| {
@@ -97,7 +100,7 @@ fn _execute(
         })
     };
     let done = graph.taken(py, |g| {
-        py.compute(move || core::query::execute_after(g, &owned, &values, prepare))
+        py.compute(move || core::query::execute_after_with(g, &owned, &values, &options, prepare))
     })?;
     done.map_err(|e| match e {
         Failure::Core(e) => error(text, e),
