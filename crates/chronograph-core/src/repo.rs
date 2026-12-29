@@ -2293,6 +2293,7 @@ impl Repository {
                 checked = Some(snap.clone());
             }
             let id = self.store(&snap)?;
+            snap.keep_names();
             #[cfg(test)]
             tests::step("publish: stored");
             match self.update_ref(name, Some(id), expected) {
@@ -2352,7 +2353,8 @@ impl Repository {
     }
 
     /// The commits that `snapshot` adds to `theirs`, the tip of a ref as this handle loads it, on
-    /// top of it (see [`Repository::publish`]).
+    /// top of it (see [`Repository::publish`]). Until [`Snapshot::keep_names`], their new IDs live only as
+    /// long as they do.
     fn replay_on(
         &self,
         theirs: &Snapshot,
@@ -2376,7 +2378,7 @@ impl Repository {
         }
         own.reverse();
         // `snapshot` may belong to another lineage: merges are made with the versions of `theirs`.
-        replay(snapshot, &own, theirs, options, |version| {
+        replay(snapshot, &own, &theirs.tentatively(), options, |version| {
             let id = known_id(version);
             let (snapshot, version) = self.version(id)?;
             match lowest_common_ancestor(tip, &version) {
@@ -3873,6 +3875,77 @@ mod tests {
             },
             || repo.publish("main", snapshot, base.map(Snapshot::commit_id)),
         )
+    }
+
+    /// A replay that nobody gets takes back the names that it was the first to use, in the lineage that
+    /// the handle loads. Whoever holds on to a refused version can still use it.
+    #[test]
+    fn a_failed_publish_takes_back_the_ids_of_its_first_commits() {
+        let tmp = TempDir::new("refused");
+        let service = Repository::init(tmp.0.join("r")).unwrap();
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b"]).unwrap();
+        g.add_edge("a", "b", 1).unwrap();
+        let start = service.publish("main", &g.commit("start"), None).unwrap();
+        g = start.branch();
+        g.set_weight("a", "b", 2).unwrap();
+        let base = Some(start.commit_id());
+        service.publish("main", &g.commit("slower"), base).unwrap();
+        // Through another handle, so in a lineage of its own.
+        let made = |weight: Option<u64>| {
+            let other = Repository::open(service.path()).unwrap();
+            let mut g = other.load(start.commit_id()).unwrap().branch();
+            g.add_node("new").unwrap();
+            g.commit("new");
+            match weight {
+                Some(weight) => g.set_weight("a", "b", weight).unwrap(),
+                None => g.add_node("last").unwrap(),
+            }
+            g.commit("last")
+        };
+        let tip = || service.checkout("main").unwrap();
+        let known = |name: &str| tip().inner.lineage.symbols.lookup(name).is_some();
+
+        let failed = service.publish("main", &made(Some(3)), base);
+        assert!(
+            matches!(failed, Err(Error::ReplayConflict { .. })),
+            "{failed:?}"
+        );
+        assert!(!known("new"));
+
+        let mut held = Vec::new();
+        let refused = service.publish_checked("main", &made(None), base, Nodes::Explicit, |v| {
+            held.push(v.clone());
+            match v.parent_id() {
+                Some(_) if v.weight("a", "b")? == 2 => Err(Error::InvalidArgument("no".into())),
+                _ => Ok(()),
+            }
+        });
+        assert!(
+            matches!(refused, Err(Error::InvalidArgument(_))),
+            "{refused:?}"
+        );
+        let refused = held.pop().unwrap();
+        assert!(refused.inner.lineage.symbols.lookup("new").is_some());
+        let names = ["a", "b", "last", "new"];
+        let alone = refused.without_history();
+        let before = refused.parent().unwrap();
+        let mut g = refused.branch();
+        drop((refused, held));
+        assert!(names.iter().all(|n| alone.has_node(n)) && before.has_node("new"));
+        drop((alone, before));
+        g.add_node("later").unwrap();
+        let later = g.commit("later");
+        drop(g);
+        assert!(names.iter().all(|n| later.has_node(n)));
+        drop(later);
+        assert!(!known("new") && !known("last") && !known("later"));
+
+        // The same without a refusal stays.
+        let published = service.publish("main", &made(None), base).unwrap();
+        drop(published);
+        assert!(known("new") && known("last"));
+        assert_eq!(tip().node_count(), 4);
     }
 
     #[test]
