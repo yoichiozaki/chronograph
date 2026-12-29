@@ -244,7 +244,8 @@ pair_scores!(
     jaccard_coefficient
 );
 pair_scores!(
-    /// ``[(u, v, score)]``: Adamic-Adar index.
+    /// ``[(u, v, score)]``: Adamic-Adar index. A pair ``(u, u)`` raises ``InvalidValueError`` if ``u`` has a
+    /// neighbor of degree 1.
     adamic_adar_index
 );
 pair_scores!(
@@ -292,26 +293,28 @@ fn simrank_similarity<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, t) = (opt_id(source, "source")?, opt_id(target, "target")?);
-    for id in s.iter().chain(&t) {
-        if !g.has_node(id) {
-            return Err(crate::exc::NodeNotFoundError::new_err((id.clone(),)));
-        }
-    }
-    let all = py
+    let one = (s.is_some(), t.is_some());
+    let found = py
         .compute(move || {
-            alg::simrank_similarity(&g, importance_factor, max_iterations, tolerance, weighted)
+            alg::simrank_similarity_of(
+                &g,
+                s.as_deref(),
+                t.as_deref(),
+                importance_factor,
+                max_iterations,
+                tolerance,
+                weighted,
+            )
         })
         .py()?;
-    match (s, t) {
-        (None, None) => all.to_py(py),
-        (Some(s), None) => all[s.as_str()].to_py(py),
-        (Some(s), Some(t)) => all[s.as_str()][t.as_str()].to_py(py),
-        (None, Some(t)) => {
-            let col: alg::NodeMap<f64> = all
-                .iter()
-                .map(|(u, row)| (u.clone(), row[t.as_str()]))
-                .collect();
-            col.to_py(py)
+    match one {
+        (false, false) => found.to_py(py),
+        (true, false) => found.into_values().next().to_py(py),
+        (true, true) => found.into_values().flat_map(|row| row.into_values()).next().to_py(py),
+        (false, true) => {
+            let column = |(u, row): (_, alg::NodeMap<f64>)| Some((u, row.into_values().next()?));
+            let column: alg::NodeMap<f64> = found.into_iter().filter_map(column).collect();
+            column.to_py(py)
         }
     }
 }
@@ -935,7 +938,8 @@ with_top!(
     bipartite_sets
 );
 with_top!(
-    /// Maximum-cardinality bipartite matching (Hopcroft-Karp) as ``(top, bottom)`` pairs.
+    /// Maximum-cardinality bipartite matching (Hopcroft-Karp) as ``(top, bottom)`` pairs. The smallest node
+    /// of each component is on top unless ``top_nodes`` says otherwise.
     hopcroft_karp_matching
 );
 

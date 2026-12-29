@@ -423,6 +423,11 @@ pub fn neighborhood_function(
     seed: u64,
     max_distance: Option<usize>,
 ) -> Result<Vec<f64>> {
+    if !(4..=16).contains(&log2m) {
+        return Err(Error::InvalidArgument(format!(
+            "log2m must be in 4..=16, got {log2m}"
+        )));
+    }
     let g = snapshot.frozen();
     let n = g.n();
     let limit = max_distance.unwrap_or(usize::MAX);
@@ -460,11 +465,6 @@ pub fn neighborhood_function(
                 acc as f64
             })
             .collect());
-    }
-    if !(4..=16).contains(&log2m) {
-        return Err(Error::InvalidArgument(format!(
-            "log2m must be in 4..=16, got {log2m}"
-        )));
     }
     let salt = splitmix(seed);
     let mut counters: Vec<Hll> = (0..n)

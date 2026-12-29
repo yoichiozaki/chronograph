@@ -54,6 +54,12 @@ fn directed_eccentricities(g: &Frozen, weighted: bool) -> Result<Vec<u128>> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The searches of [`bounding`].
+    static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Takes–Kosters bounding (undirected graphs): alternately searches from the candidate with
 /// the smallest lower bound and the one with the largest upper bound (ties: higher degree,
 /// then smaller ID) and drops candidates that can no longer affect `goal`.
@@ -63,7 +69,6 @@ fn bounding(g: &Frozen, weighted: bool, goal: Goal) -> Result<Bounds> {
     let mut upper = vec![INF; n];
     let mut candidates: Vec<usize> = (0..n).collect();
     let deg: Vec<usize> = (0..n).map(|v| g.degree(v)).collect();
-    let (mut min_lower, mut max_lower, mut min_upper, mut max_upper) = (INF, 0u128, INF, 0u128);
     let mut high = false;
     let mut next_low = (0..n)
         .max_by_key(|&v| (deg[v], std::cmp::Reverse(v)))
@@ -72,17 +77,21 @@ fn bounding(g: &Frozen, weighted: bool, goal: Goal) -> Result<Bounds> {
     while !candidates.is_empty() {
         let current = if high { next_high } else { next_low };
         high = !high;
+        #[cfg(test)]
+        SEARCHES.set(SEARCHES.get() + 1);
         let tree = search(g, &[current], weighted, false, None, None);
         let ecc = ecc_from(&tree.dist).ok_or_else(|| not_connected(g))?;
         for &i in &candidates {
             let d = tree.dist[i];
             lower[i] = lower[i].max(d.max(ecc - d));
             upper[i] = upper[i].min(ecc + d);
-            min_lower = min_lower.min(lower[i]);
-            max_lower = max_lower.max(lower[i]);
-            min_upper = min_upper.min(upper[i]);
-            max_upper = max_upper.max(upper[i]);
         }
+        let range = |bounds: &[u128]| {
+            bounds
+                .iter()
+                .fold((INF, 0), |(min, max), &b| (b.min(min), b.max(max)))
+        };
+        let ((min_lower, max_lower), (min_upper, max_upper)) = (range(&lower), range(&upper));
         candidates.retain(|&i| {
             if lower[i] == upper[i] {
                 return false;

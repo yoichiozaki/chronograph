@@ -1066,7 +1066,7 @@ fn spanning(snapshot: &Snapshot, weight: &str, maximum: bool) -> Result<Vec<Real
         let (a, b) = (find(&mut parent, u), find(&mut parent, v));
         if a != b {
             parent[a.max(b)] = a.min(b);
-            chosen.push((u, v, c.float));
+            chosen.push((u, v, c.float + 0.0)); // Not -0.0.
         }
     }
     cancel::sort_by(&mut chosen, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));

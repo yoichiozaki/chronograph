@@ -747,17 +747,18 @@ pub fn could_be_isomorphic(a: &Snapshot, b: &Snapshot) -> Result<bool> {
     if sorted(la.clone()) != sorted(lb.clone()) {
         return Ok(false);
     }
-    let with_cliques = |g: &Frozen, local: Vec<(usize, usize)>| {
+    let with_cliques = |g: &Frozen, local: Vec<(usize, usize)>| -> Result<_> {
         let mut cliques = vec![0usize; g.n()];
         super::cliques::visit_maximal_cliques(&super::cliques::simple_adj(g), &mut |c| {
             g.tick();
             for &v in c {
                 cliques[v] += 1;
             }
-        });
-        sorted(local.into_iter().zip(cliques).collect())
+            Ok(())
+        })?;
+        Ok(sorted(local.into_iter().zip(cliques).collect()))
     };
-    Ok(with_cliques(&ga, la) == with_cliques(&gb, lb))
+    Ok(with_cliques(&ga, la)? == with_cliques(&gb, lb)?)
 }
 
 #[cfg(test)]

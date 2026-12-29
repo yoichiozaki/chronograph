@@ -380,11 +380,24 @@ pub fn disjoint_union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     attributed_snapshot(ga.directed, &nodes, &edges, "disjoint union")
 }
 
+/// `CapacityExceeded` unless one version can hold the nodes of both graphs. To be asked before anything
+/// is built.
+fn nodes_union(a: &Frozen, b: &Frozen) -> Result<usize> {
+    let ticker = Ticker::new();
+    let shared = b
+        .ids
+        .iter()
+        .inspect(|_| ticker.tick())
+        .filter(|v| a.find(v).is_some());
+    nodes_sum(a.n(), b.n() - shared.count())
+}
+
 /// Composition: all nodes and edges of both graphs; edges of `b` keep `b`'s weight, and the
 /// attributes of a shared node or edge are `a`'s updated by `b`'s (as NetworkX's `compose`).
 pub fn compose(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
+    nodes_union(&ga, &gb)?;
     let (aa, ab) = (Attributes::of(a, &ga), Attributes::of(b, &gb));
     let ids: BTreeSet<Arc<str>> = ga.ids.iter().chain(&gb.ids).cloned().collect();
     let nodes: Vec<AttrNode> = ids
@@ -454,6 +467,7 @@ pub fn symmetric_difference(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let ticker = Ticker::new();
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
+    nodes_union(&ga, &gb)?;
     let (ea, eb) = (edge_map(&ga), edge_map(&gb));
     let nodes: BTreeSet<Arc<str>> = ga.ids.iter().chain(&gb.ids).cloned().collect();
     let mut edges: Large<Edges> = Large::new(Vec::new());

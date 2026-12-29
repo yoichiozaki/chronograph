@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, BinaryHeap, HashSet, VecDeque};
 use super::components::{Pairs, check_pairs, path_ids};
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search, step};
-use super::{NodeMap, Nodes, Path, square, to_ids, to_map};
+use super::{Lists, NodeMap, Nodes, Path, square, to_ids, to_map};
 use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -472,7 +472,8 @@ pub fn floyd_warshall(snapshot: &Snapshot, weighted: bool) -> Result<NodeMap<Nod
 }
 
 /// Every shortest simple path `source → target`, sorted by their ID sequences; empty if
-/// unreachable. The number of paths can grow exponentially with the graph.
+/// unreachable. The number of paths can grow exponentially with the graph; `LimitExceeded` when
+/// there is no memory for the next one.
 ///
 /// The paths are enumerated backwards from `target` through tight predecessors (`d(x) + w(x, y)
 /// = d(y)`). A positive tight arc leads to a node closer to `source` than every node on the
@@ -537,7 +538,7 @@ pub fn all_shortest_paths(
     // ran (`blocked` marks that path). A witness still avoids the current path if no node added
     // to the path since, other than in `blocked`, has a smaller depth: `trust` holds, per frame,
     // the smallest depth of such a node up to it.
-    let mut out: Large<Vec<Vec<usize>>> = Large::new(Vec::new());
+    let mut out: Lists<usize> = Lists::new("shortest paths");
     let mut on_path = vec![false; n];
     let mut search = 0usize;
     let (mut reached, mut depth, mut blocked) = (vec![0usize; n], vec![0usize; n], vec![0usize; n]);
@@ -556,7 +557,7 @@ pub fn all_shortest_paths(
                     std::iter::once(s)
                         .chain(stack.iter().rev().map(|f| f.0))
                         .collect(),
-                );
+                )?;
             } else {
                 on_path[y] = true;
                 let added = if search != 0 && reached[y] == search && blocked[y] != search {
@@ -646,8 +647,8 @@ pub fn all_shortest_paths(
             stack.pop();
         }
     }
-    cancel::sort(&mut out);
-    Ok(out.iter().map(|p| ids_path(&g, p)).collect())
+    cancel::sort(&mut out.lists);
+    out.ids(&g)
 }
 
 #[cfg(test)]

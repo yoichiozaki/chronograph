@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use super::frozen::Frozen;
-use super::{NodeMap, check_dense, require_undirected, to_groups, to_ids, to_map};
-use crate::cancel::{Large, Ticker};
+use super::{Lists, NodeMap, check_dense, require_undirected, to_ids, to_map};
+use crate::cancel::{self, Ticker};
 use crate::error::Result;
 use crate::graph::Snapshot;
 
@@ -141,14 +141,14 @@ fn bron_kerbosch(
     r: &mut Vec<usize>,
     p: Vec<usize>,
     mut x: Vec<usize>,
-    visit: &mut dyn FnMut(&[usize]),
+    visit: &mut dyn FnMut(&[usize]) -> Result<()>,
     ticker: &Ticker,
-) {
+) -> Result<()> {
     if p.is_empty() {
         if x.is_empty() {
-            visit(r);
+            visit(r)?;
         }
-        return;
+        return Ok(());
     }
     let (mut pivot, mut most) = (p[0], None);
     for (k, &u) in p.iter().chain(&x).enumerate() {
@@ -172,10 +172,10 @@ fn bron_kerbosch(
         if p2.is_empty() {
             // R + v is maximal unless an excluded node is adjacent to v.
             if !intersects(&x, &adj[v]) {
-                visit(r);
+                visit(r)?;
             }
         } else {
-            bron_kerbosch(adj, r, p2, intersect(&x, &adj[v], ticker), visit, ticker);
+            bron_kerbosch(adj, r, p2, intersect(&x, &adj[v], ticker), visit, ticker)?;
         }
         r.pop();
         if let Ok(i) = p.binary_search(&v) {
@@ -184,10 +184,7 @@ fn bron_kerbosch(
         let i = x.binary_search(&v).unwrap_or_else(|i| i);
         x.insert(i, v);
     }
-}
-
-fn maximal_cliques(g: &Frozen) -> Vec<Vec<usize>> {
-    maximal_cliques_of(&simple_adj(g))
+    Ok(())
 }
 
 /// A degeneracy ordering in `O(n + m)` (Batagelj–Zaversnik bucket sort; unlike
@@ -240,27 +237,20 @@ fn bucket_degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
 thread_local! {
     /// Maximal cliques that [`visit_maximal_cliques`] found.
     pub(super) static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Maximal cliques that [`maximal_cliques_of`] held.
+    /// Maximal cliques that [`find_cliques`] held.
     pub(super) static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Maximal cliques of a simple graph given as sorted adjacency lists (in no particular order).
-pub(crate) fn maximal_cliques_of(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let mut out = Large::new(Vec::new());
-    visit_maximal_cliques(adj, &mut |c| {
-        #[cfg(test)]
-        HELD.with(|n| n.set(n.get() + 1));
-        out.push(c.to_vec());
-    });
-    out.into_inner()
-}
-
-/// Calls `visit` with each clique of [`maximal_cliques_of`], holding only one at a time.
-pub(crate) fn visit_maximal_cliques(adj: &[Vec<usize>], visit: &mut dyn FnMut(&[usize])) {
+/// Calls `visit` with each maximal clique of a simple graph given as sorted adjacency lists (in no
+/// particular order), holding only one at a time. The first error of `visit` ends the search.
+pub(crate) fn visit_maximal_cliques(
+    adj: &[Vec<usize>],
+    visit: &mut dyn FnMut(&[usize]) -> Result<()>,
+) -> Result<()> {
     let mut visit = |c: &[usize]| {
         #[cfg(test)]
         VISITED.with(|n| n.set(n.get() + 1));
-        visit(c);
+        visit(c)
     };
     let ticker = Ticker::new();
     let order = bucket_degeneracy_order(adj);
@@ -280,16 +270,27 @@ pub(crate) fn visit_maximal_cliques(adj: &[Vec<usize>], visit: &mut dyn FnMut(&[
             .copied()
             .filter(|&u| pos[u] < pos[v])
             .collect();
-        bron_kerbosch(adj, &mut vec![v], p, x, &mut visit, &ticker);
+        bron_kerbosch(adj, &mut vec![v], p, x, &mut visit, &ticker)?;
     }
+    Ok(())
 }
 
 /// Every maximal clique of an undirected graph, each sorted, sorted by members. Isolated nodes
-/// are cliques of size 1. The number of maximal cliques can grow exponentially.
+/// are cliques of size 1. The number of maximal cliques can grow exponentially; `LimitExceeded` when
+/// there is no memory for the next one.
 pub fn find_cliques(snapshot: &Snapshot) -> Result<Vec<Vec<Arc<str>>>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    Ok(to_groups(&g, maximal_cliques(&g)))
+    let mut out = Lists::new("maximal cliques");
+    visit_maximal_cliques(&simple_adj(&g), &mut |c| {
+        #[cfg(test)]
+        HELD.with(|n| n.set(n.get() + 1));
+        let mut c = c.to_vec();
+        cancel::sort(&mut c);
+        out.push(c)
+    })?;
+    cancel::sort(&mut out.lists);
+    out.ids(&g)
 }
 
 /// Size of the largest maximal clique containing each node (1 for isolated nodes).
@@ -297,11 +298,12 @@ pub fn node_clique_number(snapshot: &Snapshot) -> Result<NodeMap<usize>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let mut best = vec![0usize; g.n()];
-    for c in maximal_cliques(&g) {
-        for &v in &c {
+    visit_maximal_cliques(&simple_adj(&g), &mut |c| {
+        for &v in c {
             best[v] = best[v].max(c.len());
         }
-    }
+        Ok(())
+    })?;
     Ok(to_map(&g, best.into_iter().enumerate()))
 }
 
