@@ -58,6 +58,17 @@ enum Rule<'r> {
     Ask(Box<Resolver<'r>>),
 }
 
+/// What becomes of the timestamp of a commit that is replayed on a version with a later time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Times {
+    /// It stays, so the commit does not fit there: [`Error::TimeOrder`].
+    #[default]
+    Keep,
+    /// The commit gets the time of the version that it follows, and one that is late enough keeps its
+    /// own. Then a timestamp says that the commit was not published before that moment.
+    Move,
+}
+
 /// How the functions that bring the changes of two sides together do it: [`crate::merge_with`],
 /// [`crate::merge_changes_with`], [`Graph::apply_diff_with`], [`crate::rebase_with`],
 /// [`crate::amend_with`], [`crate::revert_with`] and [`crate::Repository::publish_with`]. Where they
@@ -105,6 +116,7 @@ enum Rule<'r> {
 /// ```
 pub struct MergeOptions<'r> {
     pub(crate) nodes: Nodes,
+    pub(crate) times: Times,
     rule: Rule<'r>,
 }
 
@@ -112,6 +124,7 @@ impl Default for MergeOptions<'_> {
     fn default() -> Self {
         MergeOptions {
             nodes: Nodes::Explicit,
+            times: Times::Keep,
             rule: Rule::Always(Resolution::Unresolved),
         }
     }
@@ -126,7 +139,7 @@ impl From<Nodes> for MergeOptions<'_> {
 impl fmt::Debug for MergeOptions<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut out = f.debug_struct("MergeOptions");
-        out.field("nodes", &self.nodes);
+        out.field("nodes", &self.nodes).field("times", &self.times);
         match &self.rule {
             Rule::Always(resolution) => out.field("resolution", resolution),
             Rule::Ask(_) => out.field("resolver", &format_args!("..")),
@@ -144,6 +157,13 @@ impl<'r> MergeOptions<'r> {
     /// Whether nodes follow from their edges. Always [`Nodes::Implied`] for RDF.
     pub fn with_nodes(mut self, nodes: Nodes) -> Self {
         self.nodes = nodes;
+        self
+    }
+
+    /// What becomes of the timestamps of commits that are replayed ([`crate::rebase_with`],
+    /// [`crate::Repository::publish_with`]). Functions that replay nothing do not read it.
+    pub fn with_times(mut self, times: Times) -> Self {
+        self.times = times;
         self
     }
 

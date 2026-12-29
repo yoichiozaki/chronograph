@@ -16,7 +16,7 @@ use pyo3::types::{PyDict, PyList, PyString};
 
 use crate::arg::{self, Items};
 use crate::cancel::{self, Compute, Failure, list, program};
-use crate::resolve::Resolve;
+use crate::resolve::{self, Resolve};
 use crate::{IntoPyResult, PyGraph, PySnapshot, cannot_pickle, exc, type_name};
 
 fn parse_id(id: &str) -> PyResult<core::CommitId> {
@@ -533,12 +533,18 @@ impl PyRepository {
     /// last writer wins). If yet another writer moves the ref during the replay, that starts again on the
     /// newest tip, and a function is called again, also for conflicts that it has seen.
     ///
+    /// ``times`` says what becomes of a commit whose timestamp is earlier than the time of the version it
+    /// follows after a replay, as happens to writers who record when they have made a commit. With
+    /// ``"keep"`` that is a TimeOrderError, which names the commit. With ``"move"`` the commit gets the
+    /// time of that version; one that is late enough keeps its own. A time then means: not published
+    /// before this moment.
+    ///
     /// ``check`` is called with every version before the ref moves to it: with ``snapshot`` itself, and
     /// whenever another writer was faster, with what comes out of the replay. If it raises, or returns
     /// False (InvalidValueError), the ref stays as it is. So a rule about the whole graph holds for
     /// every version that the ref gets like this, also where two changes keep it one by one and break
     /// it together. The commits that a version brings along are not checked one by one.
-    #[pyo3(signature = (name, snapshot, *, base, implied_nodes = false, resolve = None, check = None))]
+    #[pyo3(signature = (name, snapshot, *, base, implied_nodes = false, resolve = None, check = None, times = "keep"))]
     #[allow(clippy::too_many_arguments)]
     fn publish(
         &self,
@@ -549,11 +555,14 @@ impl PyRepository {
         implied_nodes: bool,
         resolve: Option<&Bound<'_, PyAny>>,
         check: Option<Py<PyAny>>,
+        times: &str,
     ) -> PyResult<PySnapshot> {
+        let times = resolve::times(times)?;
         let (base, snap, repo) = (parse_opt(base)?, snapshot.inner.clone(), &self.inner);
         let check = Check::read(py, name, check)?;
         let multi = snap.is_multigraph();
         let inner = Resolve::read(resolve)?.run_with(py, implied_nodes, multi, move |options| {
+            let options = options.with_times(times);
             repo.publish_checked(name, &snap, base, options, |version| check.ask(version))
         })?;
         Ok(PySnapshot::from(inner))
@@ -594,11 +603,11 @@ impl PyRepository {
     /// changes are combined, ReplayConflictError if they conflict). Nothing is written if the block
     /// raises or neither edits the graph nor commits it; an edit counts although it changes nothing
     /// (``Graph.uncommitted``). ``Transaction.snapshot`` is the published version afterwards.
-    /// ``implied_nodes``, ``resolve`` and ``check`` are those of ``publish``; the first one is always True
-    /// for RDF.
+    /// ``implied_nodes``, ``resolve``, ``check`` and ``times`` are those of ``publish``; the first one is
+    /// always True for RDF. ``times="move"`` holds for ``timestamp``, too, if the tip has a later time.
     #[pyo3(signature = (
         name, *, message = "", timestamp = None, directed = None, multigraph = None,
-        implied_nodes = false, resolve = None, check = None
+        implied_nodes = false, resolve = None, check = None, times = "keep"
     ))]
     #[allow(clippy::too_many_arguments)]
     fn transaction(
@@ -611,6 +620,7 @@ impl PyRepository {
         implied_nodes: bool,
         resolve: Option<&Bound<'_, PyAny>>,
         check: Option<Py<PyAny>>,
+        times: &str,
     ) -> PyResult<PyTransaction> {
         Ok(PyTransaction {
             repo: slf.clone().unbind(),
@@ -622,6 +632,7 @@ impl PyRepository {
             multigraph,
             implied_nodes,
             resolve: Resolve::read(resolve)?,
+            times: resolve::times(times)?,
             state: Mutex::new(TxState::Ready),
         })
     }
@@ -1236,6 +1247,7 @@ pub(crate) struct PyTransaction {
     multigraph: Option<bool>,
     implied_nodes: bool,
     resolve: Resolve,
+    times: core::Times,
     check: Check,
     /// Locked only to read or to replace it, never while other code runs: the check, a resolver and
     /// other threads may look at the transaction.
@@ -1346,7 +1358,7 @@ impl PyTransaction {
         }
         let repo = &self.repo.get().inner;
         let (name, message, timestamp) = (&self.name, &self.message, self.timestamp);
-        let (resolve, check) = (&self.resolve, &self.check);
+        let (resolve, check, times) = (&self.resolve, &self.check, self.times);
         let publish = |workspace: &mut core::Graph| {
             let multi = workspace.is_multigraph();
             resolve.run_with(py, self.implied_nodes, multi, move |options| {
@@ -1361,13 +1373,14 @@ impl PyTransaction {
                     Some(b) if b.version_id() == next.version_id() => Ok(next.clone()),
                     base => {
                         let base = base.as_ref().map(core::Snapshot::commit_id);
+                        let options = options.with_times(times);
                         repo.publish_checked(name, next, base, options, |v| check.ask(v))
                     }
                 };
                 // If it is not published, the graph of the block has not been committed either.
                 let published = match workspace.head() {
                     Some(head) => publish(&head)?,
-                    None => workspace.commit_if(message, timestamp, publish)?,
+                    None => workspace.commit_if(message, timestamp, times, publish)?,
                 };
                 Ok(Some(published))
             })

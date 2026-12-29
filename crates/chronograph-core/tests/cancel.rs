@@ -13,7 +13,8 @@ use chronograph_core::query::execute_after;
 use chronograph_core::rdf::{self, Format, ParseOptions};
 use chronograph_core::sparql;
 use chronograph_core::{
-    Error, ErrorKind, Graph, GraphDiff, Repository, Snapshot, UpdateMode, Value, execute, query,
+    Error, ErrorKind, Graph, GraphDiff, Repository, Snapshot, Times, UpdateMode, Value, execute,
+    query,
 };
 
 const CANCELLED: Error = Error::Cancelled { timed_out: false };
@@ -464,13 +465,15 @@ fn what_a_change_is_made_for_can_still_prevent_it() {
     assert_eq!(g.node_count(), 3);
 
     let mut refused = None;
-    let out: Result<(), Error> = g.commit_if("next", Some(5), |version| {
+    let out: Result<(), Error> = g.commit_if("next", Some(5), Times::Keep, |version| {
         refused = Some(version.commit_id());
         Err(failure())
     });
     assert_eq!(out, Err(failure()));
     assert!(g.has_uncommitted_edits() && g.parent_id() == Some(start.version_id()));
-    let next = g.commit_if("next", Some(5), |version| Ok::<_, Error>(version.clone()));
+    let next = g.commit_if("next", Some(5), Times::Keep, |version| {
+        Ok::<_, Error>(version.clone())
+    });
     let next = next.unwrap();
     assert_eq!(Some(next.commit_id()), refused);
     assert!(!g.has_uncommitted_edits() && g.parent_id() == Some(next.version_id()));

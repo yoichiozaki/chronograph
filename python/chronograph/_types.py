@@ -74,6 +74,10 @@ Mode: TypeAlias = Literal["build", "incremental", "rebuild"]
 Policy: TypeAlias = Literal["conservative", "dynamic"]
 """Whether ``at`` rebuilds after removals and unfavourable weight changes, or repairs them too."""
 
+Times: TypeAlias = Literal["keep", "move"]
+"""Whether a commit that is replayed on a version with a later time stays as it is, which is an error, or
+gets that time."""
+
 Direction: TypeAlias = Literal["forward", "reverse"]
 """Whether :func:`chronograph.sssp` measures from its source, or towards it."""
 

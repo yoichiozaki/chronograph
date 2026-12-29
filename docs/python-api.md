@@ -326,8 +326,9 @@ assert [t for _, t, _ in closure.timeline()] == [20_260_401, 20_260_701, 20_260_
 assert cg.diff(in_august, closure).removed_edges == [("Tokyo", "Osaka", 150)]
 ```
 
-Timestamps must not decrease along history (`InvalidValueError`); a commit without one takes its
-parent's time for `as_of`. Rebuilding costs time proportional to the changes undone.
+Timestamps must not decrease along history (`TimeOrderError`); a commit without one takes its
+parent's time for `as_of`. Several programs that publish to one ref with clocks of their own pass
+`times="move"` ([repositories](#repositories-durable-shared-histories)). Rebuilding costs time proportional to the changes undone.
 
 ### Endless histories: `without_history`
 
@@ -385,7 +386,8 @@ assert not cg.revert(with_kobe, kobe.version_id).has_node("Kobe")               
 ```
 
 `rebase(snapshot, onto)` replays the commits that `onto` does not contain on top of it; one that
-does not apply raises `ReplayConflictError` with its `version_id` and `conflicts`.
+does not apply raises `ReplayConflictError` with its `version_id` and `conflicts`, and one that is earlier than its new parent
+`TimeOrderError`, unless `times="move"` gives it the time of the parent.
 `revert(snapshot, version_id, message="revert")` undoes a commit of `snapshot`'s history or one that
 a merge brought into it (the merge commit records the version it merged, also in a
 [repository](#repositories-durable-shared-histories)); any other commit raises `LineageError`
@@ -1183,9 +1185,9 @@ with tempfile.TemporaryDirectory() as tmp:
 | `is_ancestor(ancestor, descendant)` | Whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
 | `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
 | `update_ref(name, commit_id, *, expected)` | Compare-and-swap (`commit_id=None` deletes); `RefConflictError` if the ref does not hold `expected`. Names that differ only in letter case cannot coexist (`InvalidValueError`). |
-| `publish(name, snapshot, *, base, implied_nodes=False, resolve=None, check=None)` | Store and move the ref from `base`; replays the snapshot's own commits on a moved tip (concurrent changes combine like `merge`; for RDF, pass `implied_nodes=True`). `resolve` [settles conflicts](semantics.md#settling-conflicts), and `check(version)` sees each version before it becomes the tip and can refuse it ([checks](semantics.md#repositories)). `RefConflictError` if the ref was deleted meanwhile. |
+| `publish(name, snapshot, *, base, implied_nodes=False, resolve=None, check=None, times="keep")` | Store and move the ref from `base`; replays the snapshot's own commits on a moved tip (concurrent changes combine like `merge`; for RDF, pass `implied_nodes=True`). `resolve` [settles conflicts](semantics.md#settling-conflicts), and `check(version)` sees each version before it becomes the tip and can refuse it ([checks](semantics.md#repositories)). `times="move"` gives a replayed commit that is too early the time of its new parent, instead of a `TimeOrderError` ([times of several writers](semantics.md#repositories)). `RefConflictError` if the ref was deleted meanwhile. |
 | `update(name, edit)` | `edit(tip) -> Snapshot`, re-run when the ref moved meanwhile: serializable updates. |
-| `transaction(name, *, message="", timestamp=None, directed=None, multigraph=None, implied_nodes=False, resolve=None, check=None)` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result), with `resolve` and `check` as for `publish`. `directed` and `multigraph` choose the graph for a ref that does not exist yet. |
+| `transaction(name, *, message="", timestamp=None, directed=None, multigraph=None, implied_nodes=False, resolve=None, check=None, times="keep")` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result), with `resolve`, `check` and `times` as for `publish`. `directed` and `multigraph` choose the graph for a ref that does not exist yet. |
 | `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)`, `Repository.clone_from(remote, path, *, lock_timeout=10.0)` | Replication with another `Repository` or a `RemoteRepository`, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). Cloning into a repository that exists checks every ref before it moves the first ([details](semantics.md#repositories)). |
 | `serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. The host must not be empty. `read_token` allows reading only; `GET /healthz` tells without a token whether the server is ready. |
 | `verify(*, commit_id=None, progress=None)` | Read and check every commit that a ref (or `commit_id`) reaches, and change nothing. Returns a `VerifyReport`: `ok`, `intact` (a number), `missing` (commit IDs), `damaged` (commit ID to what is wrong), `refs` (ref to the commits it lacks). `progress(n)` is told how many were looked at ([details](semantics.md#check-and-repair)). |
@@ -1311,6 +1313,7 @@ built-in exception that matches, if there is one:
 | `RdfSyntaxError` | `ValueError` | a malformed [RDF](rdf.md) document, or bytes that are not UTF-8 (an `InvalidValueError`) | `.line`, `.column`, `.offset` |
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
+| `TimeOrderError` | `ValueError` | a commit earlier than its parent: a decreasing timestamp, or a replay in `publish`, `transaction` or `rebase` without `times="move"` | `.version_id` (`None` for a new commit), `.timestamp`, `.parent_time` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
 | `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter`, a PageRank index build that cannot certify its tolerance, an exact optimization that needs more than `max_pivots` or `max_nodes`, or a community search that needs more than `max_moves` | `.iterations` (the limit; for a PageRank index, the pushes); for an [integer program](linear-programming.md#limits) `.best_objective`, `.best_x` and `.bound`, otherwise `None` |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit, a dense matrix that does not fit into memory, a transfer of more than 2²⁴ commits between repositories | |

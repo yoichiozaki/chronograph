@@ -72,6 +72,7 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, ConvergenceError);
     pyo3::import_exception!(chronograph._errors, NegativeCycleError);
     pyo3::import_exception!(chronograph._errors, ReplayConflictError);
+    pyo3::import_exception!(chronograph._errors, TimeOrderError);
     pyo3::import_exception!(chronograph._errors, RepositoryError);
     pyo3::import_exception!(chronograph._errors, RepositoryLockedError);
     pyo3::import_exception!(chronograph._errors, CommitNotFoundError);
@@ -146,6 +147,11 @@ fn to_py_err(e: core::Error) -> PyErr {
             let details: Vec<ConflictTuple> = conflicts.into_iter().map(conflict_tuple).collect();
             exc::ReplayConflictError::new_err((msg, details, version))
         }
+        E::TimeOrder {
+            version,
+            timestamp,
+            parent,
+        } => exc::TimeOrderError::new_err((msg, version, timestamp, parent)),
         E::Io {
             raw_os_error: Some(code),
             ..
@@ -2690,24 +2696,27 @@ fn common_ancestor(
 /// nothing to replay). Those are the commits after the common ancestor, without the ones that
 /// ``onto`` has got through a merge. A merge among them is made again and brings what the new base
 /// does not have yet. ReplayConflictError (with ``.version_id`` and ``.conflicts``) names the first
-/// commit that does not apply; InvalidValueError if a replayed timestamp would precede the new
-/// base. The original versions are unchanged. ``implied_nodes=True`` (always for RDF) lets nodes
+/// commit that does not apply; TimeOrderError the first whose timestamp would precede the time of its new
+/// parent, unless ``times="move"`` gives it that time (see ``Repository.publish``). The original versions
+/// are unchanged. ``implied_nodes=True`` (always for RDF) lets nodes
 /// follow from their edges, see ``Graph.apply_diff``; a merge that needs it is made again like that
 /// in any case. ``resolve`` settles the conflicts of each commit as in ``merge``: ``"ours"`` is what the
 /// new base has by then, and ``"theirs"`` the commit that is replayed.
 #[pyfunction]
-#[pyo3(signature = (snapshot, onto, *, implied_nodes = false, resolve = None))]
+#[pyo3(signature = (snapshot, onto, *, implied_nodes = false, resolve = None, times = "keep"))]
 fn rebase(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     onto: PyRef<'_, PySnapshot>,
     implied_nodes: bool,
     resolve: Option<&Bound<'_, PyAny>>,
+    times: &str,
 ) -> PyResult<PySnapshot> {
+    let times = resolve::times(times)?;
     let (a, b) = (snapshot.inner.clone(), onto.inner.clone());
     let inner =
         Resolve::read(resolve)?.run(py, implied_nodes, a.is_multigraph(), move |options| {
-            core::rebase_with(&a, &b, options)
+            core::rebase_with(&a, &b, options.with_times(times))
         })?;
     Ok(PySnapshot::from(inner))
 }

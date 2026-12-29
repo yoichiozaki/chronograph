@@ -95,6 +95,10 @@ impl Repository {
     /// The options can also settle conflicts ([`MergeOptions`]): `ours` is what the ref holds by then,
     /// `theirs` the commit of `snapshot` that is replayed. If yet another writer moves the ref during the
     /// replay, that starts again on the newest tip, and a function is asked again.
+    ///
+    /// Without [`crate::Times::Move`], a commit of `snapshot` with a timestamp earlier than the time of the
+    /// version it would follow after a replay ends the call with [`Error::TimeOrder`]. That happens to
+    /// writers who record when they have made a commit and are not alone.
     pub fn publish_with<'r>(
         &self,
         name: &str,

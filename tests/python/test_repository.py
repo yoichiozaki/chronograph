@@ -9,6 +9,7 @@ import errno
 import hashlib
 import http.server
 import io
+import itertools
 import json
 import math
 import os
@@ -28,6 +29,7 @@ import unittest
 import urllib.error
 import urllib.request
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest import mock
 
@@ -304,7 +306,9 @@ class RepositoryCommands(RepoTest):
         self.assertRegex(out[1], f"^damaged {cut} .")
         self.assertEqual(out[2:], [f"ref main {lost}", f"ref old {cut}", "2 intact commits, 1 missing, 1 damaged"])
         found = json.loads(self.cli("verify", "repo", "--json", "--commit", line[1].commit_id, status=1))
-        self.assertEqual((found["ok"], found["intact"], found["missing"], list(found["damaged"])), (False, 0, [], [cut]))
+        self.assertEqual(
+            (found["ok"], found["intact"], found["missing"], list(found["damaged"])), (False, 0, [], [cut])
+        )
         self.cli("verify", "repo", "--commit", line[0].commit_id)
         self.cli("verify", "repo", "--commit", "main", status=2)
         self.cli("verify", "gone", status=1)
@@ -798,6 +802,76 @@ class Publish(RepoTest):
         with self.assertRaises(cg.ReplayConflictError):
             repo.publish("main", x.commit("x"), base=tip)
         self.assertEqual(repo.get_ref("main"), moved)
+
+    def test_a_slower_writer_can_let_its_times_move(self) -> None:
+        for choice, timestamp in itertools.product(("move", "keep", None), (1001, 1003)):
+            with self.subTest(times=choice, timestamp=timestamp):
+                repo = cg.Repository.init(self.root / f"{choice}-{timestamp}")
+                work = cg.Graph()
+                work.add_nodes("abc")
+                base = repo.publish("main", work.commit("start", timestamp=1000), base=None)
+                slow = base.branch()
+                slow.set_node_attr("a", "x", 1)
+                first = slow.commit("first", timestamp=timestamp)
+                slow.set_node_attr("b", "x", 2)
+                second = slow.commit("second", timestamp=1005)
+                with repo.transaction("main", message="fast", timestamp=1002) as g:
+                    g.set_node_attr("c", "x", 3)
+                fast = repo.checkout("main")
+                options: Any = {} if choice is None else {"times": choice}
+
+                def rebase() -> cg.Snapshot:
+                    return cg.rebase(second, fast, **options)  # noqa: B023
+
+                def publish() -> cg.Snapshot:
+                    return repo.publish("main", second, base=base.commit_id, **options)  # noqa: B023
+
+                for replay in (rebase, publish):
+                    if timestamp > 1002 or choice == "move":
+                        line = [(message, t) for _, t, message in replay().timeline()]
+                        moved = max(timestamp, 1002)
+                        self.assertEqual(line, [("start", 1000), ("fast", 1002), ("first", moved), ("second", 1005)])
+                        continue
+                    with self.assertRaises(cg.TimeOrderError) as caught:
+                        replay()
+                    e = caught.exception
+                    self.assertEqual((e.version_id, e.timestamp, e.parent_time), (first.version_id, 1001, 1002))
+                    self.assertIn(f"version {first.version_id} ", str(e))
+                    self.assertIn("timestamp 1001 is earlier than 1002, the time of the parent", str(e))
+                    self.assertEqual(repo.get_ref("main"), fast.commit_id)
+                    again = pickle.loads(pickle.dumps(e))
+                    self.assertEqual((again.version_id, str(again)), (e.version_id, str(e)))
+
+    def test_transactions_with_clocks_of_their_own(self) -> None:
+        path = self.root / "clocks"
+        repo = cg.Repository.init(path)
+        repo.publish("main", cg.Graph().commit("start", timestamp=0), base=None)
+        asked: dict[str, int] = {}
+
+        def write(writer: int) -> None:
+            mine = cg.Repository(path)
+            clock = random.Random(writer)
+            for i in range(12):
+                name = f"{writer}-{i}"
+                asked[name] = 10 * i + clock.randrange(40)
+                with mine.transaction("main", message=name, timestamp=asked[name], times="move") as g:
+                    g.add_node(name)
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(write, range(4)))
+        tip = cg.Repository(path).checkout("main")
+        self.assertEqual(set(tip.nodes()), set(asked))
+        latest = 0
+        for _, at, message in tip.timeline()[1:]:
+            latest = max(latest, asked[message])
+            self.assertEqual(at, latest, message)
+
+        with self.assertRaises(cg.TimeOrderError) as caught, repo.transaction("main", timestamp=latest - 1) as g:
+            g.add_node("late")
+        self.assertIsNone(caught.exception.version_id)
+        self.assertEqual(repo.get_ref("main"), tip.commit_id)
+        with self.assertRaisesRegex(cg.InvalidValueError, "times must be 'keep' or 'move', not 'now'"):
+            repo.transaction("main", times="now")  # type: ignore[arg-type]
 
     def test_two_writers_of_rdf_conflict_about_triples_only(self) -> None:
         repo = self.repo()
@@ -1819,7 +1893,9 @@ class Repairs(RepoTest):
         repo.publish("main", history(1, 3)[-1], base=None)
         with self.assertRaisesRegex(TypeError, "progress must be a function, not int"):
             repo.verify(progress=3)  # type: ignore[arg-type]
-        with self.assertRaisesRegex(TypeError, "source must be a Repository, a RemoteRepository or a Snapshot, not str"):
+        with self.assertRaisesRegex(
+            TypeError, "source must be a Repository, a RemoteRepository or a Snapshot, not str"
+        ):
             repo.repair("copy")  # type: ignore[arg-type]
         with self.assertRaises(cg.InvalidValueError):
             repo.verify(commit_id="main")

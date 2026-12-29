@@ -24,6 +24,7 @@ use crate::error::{AttrTarget, Error, Result};
 use crate::lookup::{self, Kind, Lookups};
 use crate::once::Once;
 use crate::pvec::{CopyStats, PVec, Slot};
+use crate::resolve::Times;
 use crate::sha256::{Sha256, hex};
 use crate::slots::{NodeRanks, PerNode, Slots};
 use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
@@ -2138,7 +2139,7 @@ impl Graph {
 
     /// Like [`Graph::commit`], with a caller-supplied timestamp (any `i64` scale, for example
     /// Unix milliseconds; Chronograph never reads a clock). Timestamps must not decrease along
-    /// history: `InvalidArgument` if `timestamp` is earlier than the parent's time (its own
+    /// history: [`Error::TimeOrder`] if `timestamp` is earlier than the parent's time (its own
     /// timestamp or that of its nearest timestamped ancestor), and then nothing changes. See
     /// [`Snapshot::as_of`].
     pub fn commit_at(&mut self, message: &str, timestamp: i64) -> Result<Snapshot> {
@@ -2158,12 +2159,22 @@ impl Graph {
             && let Some(timestamp) = timestamp
             && timestamp < previous
         {
-            return Err(Error::InvalidArgument(format!(
-                "timestamp {timestamp} is earlier than {previous}, the time of the parent \
-                 version; timestamps must not decrease along history"
-            )));
+            return Err(Error::TimeOrder {
+                version: None,
+                timestamp,
+                parent: previous,
+            });
         }
         Ok(self.seal(message, timestamp, after))
+    }
+
+    /// The timestamp of a commit made now that asks for `timestamp`.
+    pub(crate) fn time_for(&self, timestamp: Option<i64>, times: Times) -> Option<i64> {
+        let parent = self.parent.as_ref().and_then(|p| p.time());
+        match times {
+            Times::Keep => timestamp,
+            Times::Move => timestamp.map(|own| parent.map_or(own, |parent| own.max(parent))),
+        }
     }
 
     /// [`Graph::commit`], or [`Graph::commit_at`], if `then` succeeds with the version. If it fails or
@@ -2174,6 +2185,7 @@ impl Graph {
         &mut self,
         message: &str,
         timestamp: Option<i64>,
+        times: Times,
         then: impl FnOnce(&Snapshot) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
         let mut committed = Graph {
@@ -2189,6 +2201,7 @@ impl Graph {
             tentative: self.tentative.clone(),
             mode: self.mode,
         };
+        let timestamp = committed.time_for(timestamp, times);
         let version = committed.commit_again(message, timestamp, None)?;
         let out = then(&version)?;
         *self = committed;

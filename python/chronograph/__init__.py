@@ -76,6 +76,7 @@ from chronograph._errors import (
     SinkMissingError,
     SnapshotFormatError,
     SourceMissingError,
+    TimeOrderError,
 )
 from chronograph._execute import ExecuteResult, UpdateCounters, execute
 from chronograph._interop import from_edges, from_networkx, load, save, to_networkx
@@ -226,6 +227,7 @@ __all__ = [
     "SpanningForest",
     "StandingQuery",
     "StrongComponents",
+    "TimeOrderError",
     "Transaction",
     "Triangles",
     "UpdateCounters",

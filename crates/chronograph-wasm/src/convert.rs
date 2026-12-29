@@ -177,6 +177,18 @@ impl From<Error> for ApiError {
                     ("conflicts", conflicts_json(conflicts)),
                 ],
             ),
+            Error::TimeOrder {
+                version,
+                timestamp,
+                parent,
+            } => (
+                "TimeOrderError",
+                vec![
+                    ("version", version.clone().map_or(Json::Null, Json::Str)),
+                    ("timestamp", Json::Int(i128::from(*timestamp))),
+                    ("parent_time", Json::Int(i128::from(*parent))),
+                ],
+            ),
             other => (
                 match other.kind() {
                     ErrorKind::NotFound => "NotFoundError",

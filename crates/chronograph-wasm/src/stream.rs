@@ -512,7 +512,7 @@ mod tests {
         );
         let e = fails(
             r#""parent":1,"commits":[{"timestamp":5},{"timestamp":4}]"#,
-            "InvalidValueError",
+            "TimeOrderError",
             "timestamp",
         );
         assert_eq!(int(e.at("commit")), 1);

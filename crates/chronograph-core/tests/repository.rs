@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use chronograph_core::{
-    CommitId, Error, GcOptions, GcReport, Graph, Nodes, Remote, RemoteRepository, Repository,
-    RepositoryServer, Snapshot, Value, VerifyReport, VersionId, common_ancestor, diff, merge,
-    merge_at, rebase, revert,
+    CommitId, Error, GcOptions, GcReport, Graph, MergeOptions, Nodes, Remote, RemoteRepository,
+    Repository, RepositoryServer, Resolution, Snapshot, Times, Value, VerifyReport, VersionId,
+    common_ancestor, diff, merge, merge_at, merge_with, rebase, rebase_with, revert,
 };
 use common::Rng;
 
@@ -293,6 +293,140 @@ fn concurrent_publishers_never_lose_updates() {
     let log = fresh.log(tip.commit_id()).unwrap();
     assert_eq!(log.len(), 1 + writers * rounds);
     assert_eq!(log[0].id, start_id);
+}
+
+/// Writers with clocks of their own, who begin at an older tip as often as not, publish one to four
+/// commits, some of them merges. A second repository gets the same without times.
+#[test]
+fn times_of_several_writers_can_move() {
+    let tmp = TempDir::new("times");
+    let (mut moved, mut kept, mut refused) = (0, 0, 0);
+    for seed in 0..12 {
+        let mut rng = Rng::new(seed);
+        let paths = [tmp.path(&format!("t{seed}")), tmp.path(&format!("p{seed}"))];
+        for path in &paths {
+            let repo = Repository::init(path).unwrap();
+            let mut g = Graph::directed();
+            g.add_nodes(["a", "b", "c", "d"]).unwrap();
+            repo.publish("main", &g.commit("start"), None).unwrap();
+        }
+        let handles = || paths.each_ref().map(|p| Repository::open(p).unwrap());
+        // Each writer: its handles, what it has seen last and how far its clock is off.
+        let mut writers: Vec<_> = (0..4)
+            .map(|_| {
+                let repos = handles();
+                let at = repos.each_ref().map(|r| r.checkout("main").unwrap());
+                (repos, at, rng.below(60))
+            })
+            .collect();
+        // What each commit asked for, by its message.
+        let mut asked: BTreeMap<String, i64> = BTreeMap::new();
+        for round in 0..30 {
+            let (repos, at, off) = &mut writers[rng.below(4) as usize];
+            if rng.below(2) == 0 {
+                *at = repos.each_ref().map(|r| r.checkout("main").unwrap());
+            }
+            let mut tips = at.clone();
+            let mut time = tips[0].timeline().iter().filter_map(|e| e.1).next_back();
+            for k in 0..1 + rng.below(4) {
+                let now = (10 * round + *off + rng.below(8)) as i64;
+                let now = time.map_or(now, |t| t.max(now));
+                time = Some(now);
+                let message = format!("{round}-{k}");
+                asked.insert(message.clone(), now);
+                let (u, v) = (
+                    *rng.pick(&["a", "b", "c", "d"]),
+                    *rng.pick(&["a", "b", "c"]),
+                );
+                let (weight, joins) = (rng.below(9), rng.below(4) == 0);
+                for (tip, timestamp) in tips.iter_mut().zip([Some(now), None]) {
+                    let mut w = tip.branch();
+                    if joins {
+                        w.add_node(&message).unwrap();
+                        let side = w.commit("side");
+                        *tip =
+                            merge_with(tip, &side, &message, timestamp, Nodes::Explicit).unwrap();
+                        continue;
+                    }
+                    if w.has_edge(u, v) {
+                        w.set_weight(u, v, weight).unwrap();
+                    } else {
+                        w.add_edge(u, v, weight).unwrap();
+                    }
+                    *tip = match timestamp {
+                        Some(t) => w.commit_at(&message, t).unwrap(),
+                        None => w.commit(&message),
+                    };
+                }
+            }
+            let options = || MergeOptions::new().with_resolution(Resolution::Theirs);
+            let base = at[0].commit_id();
+
+            // Without the option it fails exactly if one of the commits would go back.
+            let before = repos[0].checkout("main").unwrap();
+            let own = tips[0].timeline().split_off(at[0].timeline().len());
+            let mut latest = before.timeline().iter().filter_map(|e| e.1).next_back();
+            let late = own.iter().find(|(_, t, _)| {
+                let late = latest > *t;
+                latest = latest.max(*t);
+                late
+            });
+            let strict = rebase_with(&tips[0], &before, options());
+            match late {
+                None => assert!(strict.is_ok()),
+                Some((id, t, _)) => {
+                    refused += 1;
+                    let Err(Error::TimeOrder {
+                        version,
+                        timestamp,
+                        parent,
+                    }) = strict
+                    else {
+                        panic!("seed {seed}, round {round}: {strict:?}")
+                    };
+                    assert_eq!((version, Some(timestamp)), (Some(id.to_string()), *t));
+                    assert!(parent > timestamp);
+                    let published = repos[0].publish_with("main", &tips[0], Some(base), options());
+                    assert!(
+                        matches!(published, Err(Error::TimeOrder { version: Some(v), .. })
+                        if v == id.to_string())
+                    );
+                    assert_eq!(repos[0].get_ref("main").unwrap(), Some(before.commit_id()));
+                }
+            }
+
+            let moving = options().with_times(Times::Move);
+            let timed = repos[0].publish_with("main", &tips[0], Some(base), moving);
+            let plain = repos[1].publish_with("main", &tips[1], Some(at[1].commit_id()), options());
+            *at = [timed.unwrap(), plain.unwrap()];
+            assert_eq!(at[0].content_digest(), at[1].content_digest());
+        }
+
+        let [timed, plain] = handles().map(|r| {
+            assert!(r.verify(None).unwrap().is_ok());
+            r.checkout("main").unwrap()
+        });
+        assert_eq!(timed.content_digest(), plain.content_digest());
+        let line = timed.timeline();
+        let messages = line.iter().map(|e| e.2);
+        assert!(messages.eq(plain.timeline().iter().map(|e| e.2)));
+        let mut latest = i64::MIN;
+        for (_, time, message) in &line[1..] {
+            let (time, asked) = (time.unwrap(), asked[&**message]);
+            assert_eq!(time, asked.max(latest), "seed {seed}, commit {message}");
+            *(if time == asked { &mut kept } else { &mut moved }) += 1;
+            latest = time;
+        }
+        for t in 0..latest + 2 {
+            let newest = line.iter().rfind(|e| e.1.is_none_or(|time| time <= t));
+            let found = timed.as_of(t).map(|s| s.version_id());
+            assert_eq!(found, newest.map(|e| e.0));
+        }
+    }
+    assert!(
+        moved > 30 && kept > 30 && refused > 30,
+        "{moved} {kept} {refused}"
+    );
 }
 
 type Edit = fn(&mut Graph);
@@ -2764,7 +2898,7 @@ fn merged_history(rng: &mut Rng, steps: usize) -> Vec<Made> {
                             parent = made.len() - 1;
                         }
                     }
-                    Err(Error::ReplayConflict { .. } | Error::InvalidArgument(_)) => {}
+                    Err(Error::ReplayConflict { .. } | Error::TimeOrder { .. }) => {}
                     Err(e) => panic!("{e}"),
                 }
             }

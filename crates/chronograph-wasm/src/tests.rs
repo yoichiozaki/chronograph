@@ -268,6 +268,30 @@ fn conflicts_are_reported_and_nothing_is_registered() {
 }
 
 #[test]
+fn times_that_go_back_are_an_error_of_their_own() {
+    let mut s = Session::default();
+    ok(
+        &mut s,
+        r#"{"op":"create","timestamp":10,"edits":[{"op":"add_node","id":"a"}]}"#,
+    );
+    let commit = |on: u32, node: &str, time: i64| {
+        format!(
+            r#"{{"op":"commit","parent":{on},"timestamp":{time},"edits":[{{"op":"add_node","id":"{node}"}}]}}"#
+        )
+    };
+    let slow = ok(&mut s, &commit(1, "b", 11));
+    ok(&mut s, &commit(1, "c", 12));
+    let details = |e: &Json| ["version", "timestamp", "parent_time"].map(|key| e.at(key).to_text());
+    let e = err(&mut s, r#"{"op":"rebase","snapshot":2,"onto":3}"#);
+    assert_eq!(name(&e), "TimeOrderError");
+    let version = slow.at("version").to_text();
+    assert_eq!(details(&e), [version, "11".into(), "12".into()]);
+    let e = err(&mut s, &commit(1, "d", 9));
+    assert_eq!(name(&e), "TimeOrderError");
+    assert_eq!(details(&e), ["null", "9", "10"].map(String::from));
+}
+
+#[test]
 fn decisions_are_checked_even_without_a_conflict() {
     let mut s = Session::new();
     let root = ok(&mut s, r#"{"op":"create"}"#);
@@ -1914,7 +1938,7 @@ fn rejected_requests_leave_no_trace() {
             (&typo, "RequestError"),
             (&digest, "RequestError"),
             (&late, "NodeNotFoundError"),
-            (&earlier, "InvalidValueError"),
+            (&earlier, "TimeOrderError"),
             (&entry, "NodeExistsError"),
             (&index, "SourceMissingError"),
             (&advance, "RequestError"),

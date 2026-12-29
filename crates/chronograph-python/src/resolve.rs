@@ -41,6 +41,18 @@ fn side(name: &Bound<'_, PyString>, what: &str) -> PyResult<core::Resolution> {
     }
 }
 
+/// The argument ``times`` of the functions that replay commits.
+pub(crate) fn times(name: &str) -> PyResult<core::Times> {
+    match name {
+        "keep" => Ok(core::Times::Keep),
+        "move" => Ok(core::Times::Move),
+        other => Err(exc::InvalidValueError::new_err((format!(
+            "times must be 'keep' or 'move', not {}",
+            quoted(other)
+        ),))),
+    }
+}
+
 impl Resolve {
     pub(crate) fn read(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Resolve> {
         const EXPECTED: &str = "resolve must be 'ours', 'theirs' or a function";

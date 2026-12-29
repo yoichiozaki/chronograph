@@ -10,7 +10,7 @@ use crate::attrs::Value;
 use crate::cancel::poll;
 use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, zigzag};
 use crate::diff::{GraphDiff, commit_diff};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, too_early};
 use crate::graph::{Graph, Merging, Snapshot};
 use crate::merge::{RULES, make_merge};
 use crate::sha256::{Sha256, hex};
@@ -401,7 +401,9 @@ pub(super) fn remake(
             commit(&mut w).map_err(|e| {
                 // A stored history that cannot be replayed is corrupted, not a bad argument.
                 let why = match e {
-                    Error::InvalidArgument(m) => m,
+                    Error::TimeOrder {
+                        timestamp, parent, ..
+                    } => too_early(timestamp, parent),
                     other => other.to_string(),
                 };
                 invalid(format!("commit {id} cannot follow its parent: {why}"))
@@ -605,7 +607,11 @@ mod tests {
         // Committing with an early timestamp yourself is still an argument error.
         assert!(matches!(
             root.branch().commit_at("child", 1),
-            Err(Error::InvalidArgument(_))
+            Err(Error::TimeOrder {
+                version: None,
+                timestamp: 1,
+                parent: 3
+            })
         ));
     }
 }

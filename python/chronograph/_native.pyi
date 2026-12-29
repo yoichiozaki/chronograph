@@ -44,6 +44,7 @@ from chronograph._types import (
     StandingSparqlStats,
     StandingStats,
     StrongStats,
+    Times,
     TriangleStats,
     TspMethod,
 )
@@ -1196,6 +1197,7 @@ class Repository:
         implied_nodes: bool = False,
         resolve: Resolve | None = None,
         check: Callable[[Snapshot], bool | None] | None = None,
+        times: Times = "keep",
     ) -> Snapshot: ...
     def update(self, name: str, edit: Callable[[Snapshot | None], Snapshot]) -> Snapshot: ...
     def transaction(
@@ -1209,6 +1211,7 @@ class Repository:
         implied_nodes: bool = False,
         resolve: Resolve | None = None,
         check: Callable[[Snapshot], bool | None] | None = None,
+        times: Times = "keep",
     ) -> Transaction: ...
     def push(self, remote: Repository | RemoteRepository, name: str) -> str: ...
     def fetch(self, remote: Repository | RemoteRepository, name: str) -> str: ...
@@ -1390,7 +1393,12 @@ def merge_changes(
     ours: Snapshot, theirs: Snapshot, *, implied_nodes: bool = False, resolve: Resolve | None = None
 ) -> Diff: ...
 def rebase(
-    snapshot: Snapshot, onto: Snapshot, *, implied_nodes: bool = False, resolve: Resolve | None = None
+    snapshot: Snapshot,
+    onto: Snapshot,
+    *,
+    implied_nodes: bool = False,
+    resolve: Resolve | None = None,
+    times: Times = "keep",
 ) -> Snapshot: ...
 def amend(
     snapshot: Snapshot,
