@@ -19,6 +19,7 @@ from _sparql_model import Dataset, Generator, Model, TooMuch, position, write_da
 from chronograph import rdf, sparql
 
 Rows = collections.Counter[tuple[Any, ...]]
+TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 
 
 def stored(text: str) -> tuple[cg.Snapshot, Dataset]:
@@ -218,6 +219,42 @@ class AgainstTheRecommendation(unittest.TestCase):
             kinds["solutions" if want else "none"] += 1
         self.assertGreater(kinds["solutions"], sum(kinds.values()) // 5, kinds)
         self.assertLess(kinds["too much"], sum(kinds.values()) // 20, kinds)
+
+    def test_plans_count_what_the_model_counts(self) -> None:
+        compared = 0
+        for seed in seeds(300):
+            rng = random.Random(seed)
+            generator = Generator(rng)
+            snapshot, data = stored(write_dataset(generator.dataset()))
+            facts = [f for f in sorted(data.get(None, ())) if not any(t.startswith(("_:", '"', "<<")) for t in f)]
+            if facts:
+                # Patterns that some triples fit, with variables that they may share.
+                patterns: dict[str, Any] = {}
+                for _ in range(3):
+                    terms = [("var", rng.choice("xyz")) if rng.random() < 0.6 else ("const", t) for t in rng.choice(facts)]
+                    patterns[" ".join(f"?{t}" if kind == "var" else f"<{t}>" for kind, t in terms)] = terms
+                plan = sparql.explain(snapshot, f"SELECT * {{ {' . '.join(patterns)} }}", run=True)
+                steps = [step for step in plan.steps if step.kind == "triple"]
+                self.assertEqual({step.part.replace(" a ", f" <{TYPE}> ") for step in steps}, {*patterns})
+                model, ordered = Model(data), []
+                for step in steps:
+                    ordered.append(patterns[step.part.replace(" a ", f" <{TYPE}> ")])
+                    want = len(model.pattern(("triples", ordered), None))
+                    self.assertEqual(step.rows, want, f"seed {seed}\n{plan}")
+                    compared += want > 0
+                    if want == 0:
+                        break
+                if steps[0].access == "all triples":
+                    self.assertEqual(steps[0].tried, len(data[None]), f"seed {seed}\n{plan}")
+
+            text = write_query(generator.query())
+            before = answer(snapshot, text, {})
+            planned, counted = sparql.explain(snapshot, text), sparql.explain(snapshot, text, run=True)
+            self.assertEqual(counted.steps[-1].rows, len(before[1]), f"seed {seed}\n{text}\n{counted}")
+            # What explaining needed is not there for the queries after it.
+            self.assertEqual(answer(snapshot, text, {}), before, f"seed {seed}\n{text}")
+            self.assertEqual(sparql.explain(snapshot, text), planned, f"seed {seed}\n{text}")
+        self.assertGreater(compared, 100)
 
     def test_update_parameters_reuse_workspace_blank_nodes_in_triple_terms(self) -> None:
         snapshot = rdf.parse("_:b <urn:p> <urn:o> .", "turtle")

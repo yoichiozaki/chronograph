@@ -722,6 +722,26 @@ class Queries(unittest.TestCase):
         self.assertEqual(results, [400 * 401 // 2] * 4)
 
 
+class Plans(unittest.TestCase):
+    def test_explain_takes_the_arguments_of_query(self) -> None:
+        s = rdf.parse("<http://e/a> <http://e/p> <http://e/b> , <http://e/c> .", "turtle")
+        text = "SELECT ?o { ?s <p> ?o }"
+        plan = sparql.explain(s, text, {"s": "http://e/a"}, run=True, base="http://e/")
+        step = next(step for step in plan.steps if step.kind == "triple")
+        self.assertEqual((step.access, step.estimate, step.binds, step.rows, step.tried), ("subject", 2, ("o",), 2, 2))
+        self.assertEqual(plan, sparql.explain(s, text, {"s": "http://e/a"}, run=True, base="http://e/"))
+        now = "SELECT (NOW() AS ?t) {}"
+        self.assertIsNone(sparql.explain(s, now).steps[-1].rows)
+        with self.assertRaises(cg.InvalidValueError):
+            sparql.explain(s, now, run=True)
+        self.assertEqual(sparql.explain(s, now, run=True, now=datetime.datetime(2026, 1, 1)).steps[-1].rows, 1)
+        with self.assertRaises(cg.LimitExceededError):
+            sparql.explain(s, "SELECT * { ?s ?p ?o }", run=True, max_solutions=1)
+        with self.assertRaises(cg.GraphKindError):
+            sparql.explain(cg.Graph().commit(), "SELECT * { ?s ?p ?o }")
+        self.assertIsInstance(plan, cg.QueryPlan)
+
+
 class Updates(unittest.TestCase):
     def test_update_operations(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)

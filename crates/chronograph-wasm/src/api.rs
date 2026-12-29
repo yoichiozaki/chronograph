@@ -6,14 +6,14 @@ use std::fmt;
 
 use chronograph_core::lp::LinearProgram;
 use chronograph_core::ontology::Reasoner;
-use chronograph_core::query::{ColumnKind, column_kinds};
+use chronograph_core::query::{ColumnKind, ExplainOptions, column_kinds, explain_with};
 use chronograph_core::{
     Attrs, Components, ConnectivityOptions, CoreNumbers, Direction, Dominators, Error, Graph,
-    MaxFlow, MergeOptions, Nodes, PageRankIndex, QueryOptions, Resolution, SNAPSHOT_FORMAT_VERSION,
-    Savepoint, ShortestPaths, Snapshot, SpanningForest, SsspOptions, StrongComponents, Triangles,
-    UpdateMode, UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend_with, common_ancestor,
-    diff, diff_by_content, execute_with, merge_bases, merge_changes_with, merge_with, query_with,
-    rebase_with, revert_with,
+    MaxFlow, MergeOptions, Nodes, PageRankIndex, PlanStep, QueryOptions, QueryPlan, Resolution,
+    SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SpanningForest, SsspOptions,
+    StrongComponents, Triangles, UpdateMode, UpdatePolicy, VERSION, Value, ValueChange, VersionId,
+    amend_with, common_ancestor, diff, diff_by_content, execute_with, merge_bases,
+    merge_changes_with, merge_with, query_with, rebase_with, revert_with,
 };
 
 use crate::args::{Args, What};
@@ -508,6 +508,38 @@ pub(crate) fn query_options(a: &Args<'_>) -> Result<QueryOptions, ApiError> {
     Ok(QueryOptions {
         max_rows: a.opt_u64("max_rows")?,
     })
+}
+
+/// `{steps, maintained, reason, text}` of a plan.
+fn plan_json(plan: &QueryPlan) -> Json {
+    json::obj([
+        ("steps", steps_json(&plan.steps)),
+        ("maintained", Json::Bool(plan.maintained)),
+        ("reason", plan.reason.clone().map_or(Json::Null, Json::Str)),
+        ("text", Json::Str(plan.to_string())),
+    ])
+}
+
+fn steps_json(steps: &[PlanStep]) -> Json {
+    let text = |s: &str| Json::Str(s.into());
+    let count = |n: Option<u64>| n.map_or(Json::Null, |n| Json::Int(n.into()));
+    let step = |step: &PlanStep| {
+        json::obj([
+            ("kind", text(step.kind)),
+            ("part", text(&step.part)),
+            (
+                "binds",
+                Json::Arr(step.binds.iter().map(|s| text(s)).collect()),
+            ),
+            ("access", step.access.map_or(Json::Null, text)),
+            ("lookup", text(&step.lookup)),
+            ("estimate", count(step.estimate)),
+            ("rows", count(step.rows)),
+            ("tried", count(step.tried)),
+            ("steps", steps_json(&step.steps)),
+        ])
+    };
+    Json::Arr(steps.iter().map(step).collect())
 }
 
 /// A query syntax error with the position as a UTF-16 offset (JavaScript string index).
@@ -1113,6 +1145,21 @@ impl Session {
                 let table = table(text, &params, result.columns, &result.rows, write)?;
                 Out::Value(Json::Obj(table))
             }
+            "query_explain" => {
+                let (s, text) = (self.snapshot(a, "snapshot")?, a.str("query")?);
+                let params = a
+                    .opt("params")
+                    .map(read_params)
+                    .transpose()?
+                    .unwrap_or_default();
+                let options = ExplainOptions {
+                    run: a.bool_or("run", false)?,
+                    max_rows: query_options(a)?.max_rows,
+                };
+                let plan =
+                    explain_with(&s, text, &params, &options).map_err(|e| query_error(text, e))?;
+                Out::Value(plan_json(&plan))
+            }
             "query_history" => {
                 let (s, write) = (self.snapshot(a, "snapshot")?, values(a)?);
                 Out::Value(standing::history(&s, a, write)?)
@@ -1374,6 +1421,14 @@ impl Session {
             "sparql_query_history" => {
                 let s = self.snapshot(a, "snapshot")?;
                 Out::Value(crate::standing_sparql::history(&s, a)?)
+            }
+            "sparql_explain" => {
+                let (s, text) = (self.snapshot(a, "snapshot")?, a.str("query")?);
+                let options = crate::sparql::query_options(a)?;
+                let run = a.bool_or("run", false)?;
+                let plan = chronograph_core::sparql::explain(&s, text, &options, run)
+                    .map_err(|e| query_error(text, e))?;
+                Out::Value(plan_json(&plan))
             }
             "sparql_query" => {
                 match crate::sparql::query(&self.snapshot(a, "snapshot")?, a, &query_error)? {

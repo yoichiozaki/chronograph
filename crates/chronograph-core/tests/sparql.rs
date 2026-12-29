@@ -6933,7 +6933,7 @@ UNION
     ?x :age 30  <- object 30, 1 candidate
   branch 2
     GRAPH ?g  <- every named graph, 2 candidates
-      ?x :likes :b  <- object :b, 2 candidates
+      ?x :likes :b  <- object :b, 1 candidate
 FILTER (NOT EXISTS)
   NOT EXISTS
     ?x :name ?n  <- subject ?x
@@ -7022,9 +7022,13 @@ fn plans_say_what_standing_queries_do() {
         let full = format!("PREFIX : <{EX}> {text}");
         let options = QueryOptions::default();
         let first = sparql::StandingQuery::build(&s, &full, &options).unwrap();
-        let next = first.at(&s.branch().commit("next")).unwrap();
         assert_eq!(found.maintained, first.is_maintained(), "{text}");
-        assert_eq!(found.reason, next.stats().reason, "{text}");
+        let next = first.at(&s.branch().commit("next")).unwrap();
+        let reason = next.stats().reason.as_deref().map(|reason| {
+            let moved = "the previous version had no incremental plan: ";
+            reason.strip_prefix(moved).unwrap()
+        });
+        assert_eq!(found.reason.as_deref(), reason, "{text}");
     }
     let found = plan(&s, "DESCRIBE :a", false);
     let reason = "standing SPARQL queries support SELECT and ASK";

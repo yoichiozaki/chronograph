@@ -8,6 +8,8 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
+use crate::PySnapshot;
+
 use crate::attrs::{entries_of, to_value, value_to_py_each};
 use crate::cancel::{Compute, Failure, Objects, program};
 use crate::{PyGraph, exc, to_py_err, type_name};
@@ -108,8 +110,61 @@ fn _execute(
     })
 }
 
-/// Adds ``_execute`` to the extension module.
+/// ``(steps, maintained, reason)`` of a plan, each step as the arguments of
+/// ``chronograph.PlanStep``, and the text of the plan.
+pub(crate) type Plan<'py> = (Bound<'py, PyTuple>, bool, Option<String>, String);
+
+pub(crate) fn plan<'py>(py: Python<'py>, plan: &core::QueryPlan) -> PyResult<Plan<'py>> {
+    let steps = steps(py, &plan.steps)?;
+    Ok((
+        steps,
+        plan.maintained,
+        plan.reason.clone(),
+        plan.to_string(),
+    ))
+}
+
+fn steps<'py>(py: Python<'py>, from: &[core::PlanStep]) -> PyResult<Bound<'py, PyTuple>> {
+    let step = |step: &core::PlanStep| {
+        (
+            step.kind,
+            &step.part,
+            PyTuple::new(py, &step.binds)?,
+            step.access,
+            &step.lookup,
+            step.estimate,
+            step.rows,
+            step.tried,
+            steps(py, &step.steps)?,
+        )
+            .into_pyobject(py)
+    };
+    PyTuple::new(py, from.iter().map(step).collect::<PyResult<Vec<_>>>()?)
+}
+
+/// The plan of a query (see ``chronograph.explain``). ``run`` counts what its steps do.
+#[pyfunction]
+#[pyo3(signature = (snapshot, text, params = None, run = false, max_rows = None))]
+fn _explain<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    text: &str,
+    params: Option<&Bound<'_, PyAny>>,
+    run: bool,
+    #[pyo3(from_py_with = crate::arg::max_rows)] max_rows: Option<u64>,
+) -> PyResult<Plan<'py>> {
+    let values = self::params(params)?;
+    let options = core::query::ExplainOptions { run, max_rows };
+    let (snap, owned) = (snapshot.inner.clone(), text.to_owned());
+    let found = py
+        .compute(move || core::query::explain_with(&snap, &owned, &values, &options))?
+        .map_err(|e| error(text, e))?;
+    plan(py, &found)
+}
+
+/// Adds ``_execute`` and ``_explain`` to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_execute, m)?)?;
+    m.add_function(wrap_pyfunction!(_explain, m)?)?;
     Ok(())
 }

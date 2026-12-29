@@ -1,20 +1,20 @@
 """The graph query language: a read-only subset of openCypher evaluated on one snapshot.
 
-See :func:`query` and ``docs/query.md`` for the supported syntax.
+See :func:`query`, :func:`explain` and ``docs/query.md`` for the supported syntax.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
-from typing import SupportsIndex
+from dataclasses import dataclass, field
+from typing import Any, SupportsIndex
 
 from chronograph._errors import InvalidValueError, NotFoundError, _ExactPickle
 from chronograph._interop import _exact_id, _text
-from chronograph._native import Snapshot, _query
+from chronograph._native import Snapshot, _explain, _query
 from chronograph._types import AttrInput, AttrValue
 
-__all__ = ["QueryResult", "query"]
+__all__ = ["PlanStep", "QueryPlan", "QueryResult", "explain", "query"]
 
 
 def _index(names: tuple[str, ...], name: str, kind: str) -> int:
@@ -83,3 +83,73 @@ def query(
     """
     columns, rows = _query(snapshot, text, params, max_rows)
     return QueryResult(tuple(columns), tuple(rows))
+
+
+@dataclass(frozen=True)
+class PlanStep:
+    """One step of a :class:`QueryPlan`: its ``kind`` (``"match"``, ``"start"``, ``"triple"``, ...),
+    the ``part`` of the query that it stands for, and the variables that it ``binds``. A step that
+    looks for something says how: ``access`` is one word for it (``"label"``, ``"neighbors"``,
+    ``"predicate"``, ...), ``lookup`` says it with the names of the query, and ``estimate`` is the
+    number of candidates that the choice was based on, if it is known before the query runs.
+
+    Of a plan with ``run=True``, ``rows`` is how many rows the step gave and ``tried`` how many
+    candidates it looked at. ``steps`` are the steps inside this one."""
+
+    kind: str
+    part: str
+    binds: tuple[str, ...]
+    access: str | None
+    lookup: str
+    estimate: int | None
+    rows: int | None
+    tried: int | None
+    steps: tuple[PlanStep, ...]
+
+
+@dataclass(frozen=True)
+class QueryPlan:
+    """How a query is answered, from :func:`explain` or :func:`chronograph.sparql.explain`: the
+    ``steps`` in the order in which they run, whether a standing query of it is ``maintained``, and
+    the ``reason`` if it is not. ``str(plan)`` is the plan as text, one line for each step; the
+    wording can change with any release."""
+
+    steps: tuple[PlanStep, ...]
+    maintained: bool
+    reason: str | None
+    _text: str = field(repr=False, compare=False)
+
+    def __str__(self) -> str:
+        return self._text
+
+
+def _plan(found: tuple[tuple[tuple[Any, ...], ...], bool, str | None, str]) -> QueryPlan:
+    steps, maintained, reason, text = found
+    return QueryPlan(_steps(steps), maintained, reason, text)
+
+
+def _steps(found: tuple[tuple[Any, ...], ...]) -> tuple[PlanStep, ...]:
+    return tuple(PlanStep(*step, _steps(steps)) for *step, steps in found)
+
+
+def explain(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, AttrInput | None] | None = None,
+    *,
+    run: bool = False,
+    max_rows: SupportsIndex | None = None,
+) -> QueryPlan:
+    """How :func:`query` answers ``text`` on ``snapshot``: the steps in their order, how each finds
+    its candidates and how many there are. ``print`` the plan to read it. The query itself does not
+    run, unless ``run`` is true: then every step also has the number of rows that it gave and of
+    candidates that it looked at. Neither way changes or keeps anything that a later query sees.
+
+    The errors are those of :func:`query`; without ``run`` only those for a query that is refused
+    before it runs. ``max_rows`` is that of :func:`query`. See ``docs/slow-queries.md``.
+
+    Example::
+
+        print(cg.explain(s, "MATCH (a:City)-->(b) RETURN b"))
+    """
+    return _plan(_explain(snapshot, text, params, run, max_rows))
