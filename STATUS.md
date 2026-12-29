@@ -9,10 +9,10 @@ to be corrected. Each reviewer has a part of the library: the engine, the query 
 browser with the tools. They only read and run small examples. What they find becomes an issue of the milestone "Checks of the
 whole library", grouped by files, so that several people and cloud agents can correct at the same time.
 
-- So far 135 findings in 27 issues: #750 to #764, #768 and #773 to #783. The query languages are still being read.
-- Corrected first: wrong answers of SPARQL (#750), a publish that could replace a history (#758), and names that a discarded
-  edit leaves behind (#759). The harness for the W3C suites had skipped manifests without a name, and therefore all of SPARQL
-  1.0. Its 484 tests are vendored and pass now.
+- 158 findings in 29 issues: #750 to #764, #768, #773 to #783, #786 and #787.
+- Corrected first: wrong answers of SPARQL (#750), a publish that could replace a history (#758), names that a discarded
+  edit leaves behind (#759), and statements that got lost in the new formats (#786). The harness for the W3C suites had
+  skipped manifests without a name, and therefore all of SPARQL 1.0. Its 484 tests are vendored and pass now.
 - Next: the other issues, in pull requests of their own; then a second round with the parts exchanged, what the reviewers
   think is missing, and what they would simplify.
 
@@ -73,19 +73,20 @@ tools and compares the answers; CI does that with every push. The guide of each 
   excused what followed. The reviewer found eight more kinds of histories. Now lines of commits merge each other with any
   decisions, and four rules must hold whatever has happened: beside something unrelated everything comes out as it was and
   nobody is asked, an answer stands, what nobody has known does not go without a question, and what the caller has refused
-  does not come back. That is a strong test. In nine campaigns on the machines of the CI, with more than eighty million
-  histories (runs 52463648697, 52475115634, 52479490814, 52483078533, 52489976206, 52498794600, 52513947705, 52527423727 and
-  52537982106), it found eleven more mistakes in the new code, most of them one in a million, and one in merges without any
-  conflict (#747). The last of them is #772.
+  does not come back. That is a strong test. In ten campaigns on the machines of the CI, with more than eighty million
+  histories (runs 52463648697, 52475115634, 52479490814, 52483078533, 52489976206, 52498794600, 52513947705, 52527423727,
+  52537982106 and 52544941870), it found twelve more mistakes in the new code, most of them one in a million, and one in
+  merges without any conflict (#747). The last two are #772: the correction of one was the other. With both corrected, the
+  same histories pass (run 52554982659).
 - **The models from before** (decision 101) had run with 160 histories. With 100,000 (runs 52509089515 and 52518754338) they
   found six more kinds of cases (#749), of which two are older than this work: a merge that a repository loads could take part
   in later merges in another way than the one in memory. In the runs 52527414493 and 52537971972, 108,000 more histories for
-  each of the four models agree. CI has 2,000 now.
+  each of the four models agree, and 30,000 in run 52554991880, after one of the run before had shown that a property of the
+  model excused too little. CI has 2,000 now.
 
 **Evidence.** Commit `b92e7811` has passed CI (run 52532242020, 18 of 18 jobs: the comparison with all fifteen tools, wheels
 for three systems, and every mutation control among them) and the checks of the site in a browser (run 52532241985). The runs
-of the commits after it are named in pull request [#727](https://github.com/yoichiozaki/chronograph/pull/727), and so are the
-last two campaigns, with the correction of #772.
+of the commits after it are named in pull request [#727](https://github.com/yoichiozaki/chronograph/pull/727).
 
 ## Faster tests and CI (complete, 2026-12-29)
 

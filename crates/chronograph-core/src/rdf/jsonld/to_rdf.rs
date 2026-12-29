@@ -22,6 +22,7 @@ pub(super) fn convert(processor: &Processor<'_>, nodes: Vec<Item>) -> Result<Dat
         indexes: BTreeMap::new(),
         compounds: BTreeSet::new(),
         iris: lex::Interner::default(),
+        is_left_out: false,
         quads: Vec::new(),
     };
     collect_labels(&nodes, &mut builder.labels);
@@ -72,6 +73,9 @@ struct Builder<'a, 'b> {
     indexes: BTreeMap<(Option<Term>, Term), &'a str>,
     compounds: BTreeSet<Compound<'a>>,
     iris: lex::Interner,
+    /// Whether RDF cannot have the name of the graph that is being read. Its statements are left out then, but not
+    /// the named graphs in it.
+    is_left_out: bool,
     quads: Vec<Quad>,
 }
 
@@ -125,6 +129,9 @@ impl<'a> Builder<'a, '_> {
         predicate: Iri,
         object: Term,
     ) -> Result<()> {
+        if self.is_left_out {
+            return Ok(());
+        }
         self.processor
             .spend(key_size(graph, subject).saturating_add(predicate.as_str().len()))?;
         self.quads.push(Quad {
@@ -136,10 +143,24 @@ impl<'a> Builder<'a, '_> {
         Ok(())
     }
 
+    /// The nodes of a graph. A list that belongs to nothing goes with everything in it.
     fn nodes(&mut self, items: &'a [Item], graph: Option<&Term>) -> Result<()> {
         for item in items {
             if let Item::Node(node) = item {
                 self.node(node, graph)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The nodes in the values of a property of which nothing can be said in RDF. The node map has them, whatever
+    /// they stand in.
+    fn embedded(&mut self, values: &'a [Item], graph: Option<&Term>) -> Result<()> {
+        for item in values {
+            match item {
+                Item::Node(node) => drop(self.node(node, graph)?),
+                Item::List(items) => self.embedded(items, graph)?,
+                Item::Value(_) => {}
             }
         }
         Ok(())
@@ -151,37 +172,38 @@ impl<'a> Builder<'a, '_> {
             None => Some(self.blank()),
             Some(id) => self.resource(id),
         };
-        if let Some(s) = &subject {
-            if let Some(index) = &node.index {
-                self.processor.spend(key_size(graph, s))?;
-                if let Some(previous) = self.indexes.insert((graph.cloned(), s.clone()), index)
-                    && previous != index
-                {
-                    return Err(lex::syntax_error(
-                        self.processor.text,
-                        node.at,
-                        "conflicting indexes",
-                    ));
-                }
+        if let Some((s, index)) = subject.as_ref().zip(node.index.as_deref()) {
+            self.processor.spend(key_size(graph, s))?;
+            let of = (graph.cloned(), s.clone());
+            if (self.indexes.insert(of, index)).is_some_and(|previous| previous != index) {
+                return Err(lex::syntax_error(
+                    self.processor.text,
+                    node.at,
+                    "conflicting indexes",
+                ));
             }
-            if let Some(named) = &node.graph {
-                self.nodes(named, Some(s))?;
-            }
-            for ty in &node.types {
-                cancel::poll();
-                if let Some(object) = self.resource(ty) {
-                    let predicate = Iri::unchecked(self.iris.intern(RDF_TYPE));
-                    self.emit(graph, s, predicate, object)?;
-                }
+        }
+        if let Some(named) = &node.graph {
+            let name = match (&subject, &node.id) {
+                (None, Some(id)) => Some(Term::iri_unchecked(id.as_str().into())),
+                _ => subject.clone(),
+            };
+            let outer = std::mem::replace(&mut self.is_left_out, subject.is_none());
+            self.nodes(named, name.as_ref())?;
+            self.is_left_out = outer;
+        }
+        for ty in &node.types {
+            cancel::poll();
+            if let Some((s, object)) = subject.as_ref().zip(self.resource(ty)) {
+                let predicate = Iri::unchecked(self.iris.intern(RDF_TYPE));
+                self.emit(graph, s, predicate, object)?;
             }
         }
         self.nodes(&node.included, graph)?;
         for property in &node.properties {
             cancel::poll();
             let Some((s, predicate)) = subject.as_ref().zip(self.iri(&property.name)) else {
-                // The node map still contains embedded nodes, even if this
-                // subject or predicate cannot be represented in RDF.
-                self.nodes(&property.values, graph)?;
+                self.embedded(&property.values, graph)?;
                 continue;
             };
             for item in &property.values {

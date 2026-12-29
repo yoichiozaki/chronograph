@@ -48,10 +48,15 @@ order, the layout, the prefixes or the comments is no change of the graph and sh
 --- a/zoo.ttl
 +++ b/zoo.ttl
 @@ -1,6 +1,6 @@
--ex:leo ex:age "7"^^xsd:integer .
-+ex:leo ex:age "8"^^xsd:integer .
- ex:leo ex:livesIn ex:savanna .
+-<http://zoo/leo> <http://zoo/age> "7"^^xsd:integer .
++<http://zoo/leo> <http://zoo/age> "8"^^xsd:integer .
+ <http://zoo/leo> <http://zoo/livesIn> <http://zoo/savanna> .
 ```
+
+Git asks for the text of each version alone, so the lines do not use the prefixes of the file: another prefix
+would change all of them. With `python -m chronograph text --compact` as the `textconv` they do, and are
+shorter (`ex:leo ex:age "8"^^xsd:integer .`). A version that is no graph, because of a syntax error or of the
+markers of a conflict, is shown as it is.
 
 Two files can also be compared directly, in different formats if need be. That is useful for a comment on a pull
 request, and to check that a conversion has changed nothing:
@@ -60,7 +65,7 @@ request, and to check that a conversion has changed nothing:
 python -m chronograph diff old.ttl new.nt
 ```
 
-prints the statements that only one of them has, after `-` or `+`. The exit status is 0 if the graphs are
+prints the statements that only one of them has, after `-` or `+`, with the prefixes of both. The exit status is 0 if the graphs are
 equal, 1 if they are not, and 2 if a file could not be read. A blank node has a label that follows from what is
 said about it, so the same one has the same label in both files.
 
@@ -111,7 +116,7 @@ markers. Any other error, such as shapes that cannot be read, stops the merge.
 
 | Command | |
 |---|---|
-| `text FILE` | Prints the graph with a line per statement, in a fixed order. For a snapshot file, a line per node and edge. |
+| `text [--compact] FILE` | Prints the graph with a line per statement, in a fixed order. For a snapshot file, a line per node and edge. `--compact` shortens IRIs with the prefixes of the file. A file that is no graph is printed as it is, with the reason on the standard error. |
 | `diff OLD NEW` | Prints the lines of `text` that only one of the two files has. |
 | `merge [-p] [--ours \| --theirs \| --union] [--shapes FILE] [--path NAME] CURRENT BASE OTHER` | Merges what `OTHER` has changed since `BASE` into `CURRENT`, or prints the result with `-p`. The exit status is the number of conflicts, at most 127, and 129 if the command failed. `--path` is the name for messages and for the format, as Git gives the command files with other names. |
 

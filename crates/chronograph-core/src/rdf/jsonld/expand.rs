@@ -450,7 +450,13 @@ impl Processor<'_> {
         {
             self.index_map(ctx, key, map, depth)?
         } else {
-            self.element(ctx, key, value, depth, false)?
+            let items = self.element(ctx, key, value, depth, false)?;
+            // What expands to null is no value, not even an empty list. An empty set is one.
+            let is_set = |name: &String| name == "@set" || ctx.keyword(name) == Some("@set");
+            if items.is_empty() && value.object().is_some_and(|map| !map.keys().any(is_set)) {
+                return Ok(items);
+            }
+            items
         };
         if has("@list") && !(value.object().is_some() && matches!(&items[..], [Item::List(_)])) {
             items = vec![Item::List(items)];

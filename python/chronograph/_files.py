@@ -191,9 +191,11 @@ def _text(graph: cg.Snapshot, format: str, prefixes: Mapping[str, str]) -> list[
     return lines
 
 
-def text(document: Document, *, base: str | None = None) -> list[str]:
-    """What the graph says, a line per statement or element in a fixed order: equal for equal graphs."""
-    return _text(_graph(document, base), document.format, _prefixes(document))
+def text(document: Document, *, base: str | None = None, compact: bool = False) -> list[str]:
+    """What the graph says, a line per statement or element in a fixed order: equal for equal graphs. If
+    ``compact``, IRIs are written with the prefixes of the document, on which the lines depend then."""
+    prefixes = _prefixes(document) if compact else rdf.PREFIXES
+    return _text(_graph(document, base), document.format, prefixes)
 
 
 def diff(old: Document, new: Document, *, base: str | None = None) -> list[str]:

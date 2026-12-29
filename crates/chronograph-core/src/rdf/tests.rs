@@ -440,3 +440,27 @@ fn rdf12_xml_constructs_follow_version_scoping() {
          <http://ex/s> <http://ex/label> \"hi\"@en--rtl .\n"
     );
 }
+
+/// A line of the document ends with a line feed, whatever the file has. A carriage return that an entity stands for
+/// comes from a reference and stays. In an attribute, both are spaces.
+#[test]
+fn line_ends_are_normalized_in_the_document_and_not_in_entities() {
+    let document = |used: &str| {
+        format!(
+            "<!DOCTYPE rdf:RDF [\r\n<!ENTITY cr \"&#13;\"><!ENTITY crlf \"&#13;&#10;\"><!ENTITY raw \"x\r\ny\">\
+             <!ENTITY cdata \"<![CDATA[&#13;]]>\"><!ENTITY broken \"&none;\"> ]>\r\n\
+             <rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:e=\"http://e/\"><rdf:Description rdf:about=\"http://e/s\" \
+             e:a=\"[&cr;|&crlf;|&raw;|&#13;|\r\n]\"><e:p>[&cr;|&crlf;|&raw;|&#13;|\r\n|&cdata;]{used}</e:p>\
+             </rdf:Description></rdf:RDF>"
+        )
+    };
+    let read = |used: &str| parse_dataset(&document(used), Format::RdfXml, None);
+    assert_eq!(
+        read("").unwrap().to_nquads(),
+        "<http://e/s> <http://e/a> \"[ |  |x y|\\r| ]\" .\n\
+         <http://e/s> <http://e/p> \"[\\r|\\r\\n|x\\ny|\\r|\\n|\\r]\" .\n"
+    );
+    // An entity that refers to nothing is an error where it is used.
+    let error = read("&broken;").unwrap_err().to_string();
+    assert!(error.contains("undeclared entity '&none;'"), "{error}");
+}

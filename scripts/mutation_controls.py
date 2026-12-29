@@ -3067,6 +3067,22 @@ MUTATIONS = [
         target="implied_nodes",
     ),
     Mutation(
+        "a node in a list is lost if the statement about the list cannot be said in RDF (JSON-LD)",
+        f"{JSONLD}/to_rdf.rs",
+        "                Item::List(items) => self.embedded(items, graph)?,",
+        "                Item::List(_) => {}",
+        "nodes_and_graphs_are_kept_whatever_they_stand_in",
+        target="jsonld",
+    ),
+    Mutation(
+        "a carriage return that an entity stands for becomes a line feed (RDF/XML)",
+        RDF_XML,
+        "        if c != '\\r' || !self.is_in_document() {",
+        "        if c != '\\r' {",
+        "rdf::tests::line_ends_are_normalized_in_the_document_and_not_in_entities",
+        target="lib",
+    ),
+    Mutation(
         "JSON-LD writes a 21-digit integer as a double",
         f"{JSONLD}/to_rdf.rs",
         "if places > 21 || places < significant.len()",

@@ -424,7 +424,8 @@ RDF/XML):
   node elements, property attributes (including `rdf:type`), `rdf:about`, `rdf:ID` (checked for
   uniqueness per resolved base IRI), `rdf:nodeID`, `rdf:resource`, `rdf:datatype`, `rdf:li` and
   `rdf:_n`, `rdf:parseType` `Resource`, `Collection`, `Literal` (Exclusive XML Canonicalization)
-  and `Triple` (when `rdf:version="1.2"` is in scope), statement reification via `rdf:ID` on
+  and `Triple` (when `rdf:version="1.2"` is in scope; otherwise the statement is left out, as the W3C
+  test `rdf12-xml-tt-01` has it), statement reification via `rdf:ID` on
   property elements, `rdf:annotation` and `rdf:annotationNodeID`, `xml:lang`, and `its:dir` (when
   `rdf:version` is `"1.2"` or `"1.2-basic"`), plus rejection of withdrawn and misplaced `rdf:`
   syntax terms;
@@ -536,7 +537,9 @@ Syntax errors have positions as above; processing errors include the JSON-LD err
   stream in source order. Blank nodes get stable labels on the way into a snapshot as usual.
 - A boolean becomes `xsd:boolean`. An integral JSON number of magnitude below 10²¹ becomes an
   exact `xsd:integer`, even above 2⁵³. Other numbers and numbers coerced to `xsd:double`
-  use canonical double notation. An explicit datatype overrides the inferred one.
+  use canonical double notation, with all digits that tell the number from its neighbours (the
+  algorithms round `0.30000000000000004` to `3.0E-1`, and so do other processors, whose canonical
+  forms differ then). An explicit datatype overrides the inferred one.
   `@json` gives `rdf:JSON` with [JCS](https://www.rfc-editor.org/rfc/rfc8785) lexical form:
   keys ordered by UTF-16, compact escaping and binary64 numbers. Overflow to infinity is an error.
 - JSON-LD 1.1 ignores `@direction` by default. To retain it, use the same `rdf_direction` on
