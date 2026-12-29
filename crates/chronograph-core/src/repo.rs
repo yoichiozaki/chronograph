@@ -659,29 +659,87 @@ fn transient(e: &io::Error) -> bool {
     }
 }
 
-/// Repeats `f`, which works on the file or directory at `path`, while the platform reports a
-/// [`transient`] error: for as long as a deletion can take, or briefly if there is nothing at `path`.
+/// How long the deletion of a file can take.
 ///
 /// Windows deletes in two steps, and nobody can open what is being deleted between them. A writer that
 /// loses the processor there keeps everybody out until it goes on, which takes seconds on a busy
-/// machine. Where nothing is there, however, the access is denied for good.
+/// machine.
+const DELETION: Duration = Duration::from_secs(10);
+
+/// How long to wait for others, and how long to pause between two attempts.
+struct Patience {
+    begun: Instant,
+    limit: Duration,
+    pause: Duration,
+    longest: Duration,
+    /// How many attempts in a row have found nothing that somebody could be at work on.
+    for_nothing: u32,
+}
+
+impl Patience {
+    /// Waits for `limit` from now on, with pauses of `pause` first and then longer ones, up to `longest`.
+    fn new(limit: Duration, pause: Duration, longest: Duration) -> Patience {
+        Patience {
+            begun: Instant::now(),
+            limit,
+            pause,
+            longest,
+            for_nothing: 0,
+        }
+    }
+
+    /// Whether to give up after another failed attempt. If the access to `path` was denied, somebody may
+    /// be deleting it. But where nothing is for 200 attempts in a row, the access is denied for good,
+    /// however long the limit is.
+    fn is_over(&mut self, path: Option<&Path>) -> bool {
+        // Something in a directory that is being deleted is not "not found" but denied, too.
+        let nothing = path.is_some_and(|path| {
+            fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        });
+        if nothing {
+            self.for_nothing += 1;
+            return self.for_nothing > 200;
+        }
+        self.for_nothing = 0;
+        self.left().is_zero()
+    }
+
+    fn left(&self) -> Duration {
+        self.limit.saturating_sub(self.begun.elapsed())
+    }
+
+    /// Pauses before the next attempt, for a random part of the time if `at_random`.
+    fn pause(&mut self, at_random: bool) {
+        use std::hash::BuildHasher;
+        cancel::check();
+        let mut pause = self.pause;
+        if self.for_nothing > 0 {
+            pause = pause.min(Duration::from_millis(5));
+        }
+        if at_random {
+            let random = std::hash::RandomState::new().hash_one(self.begun);
+            pause = pause.mul_f64(random as f64 / u64::MAX as f64);
+        }
+        std::thread::sleep(pause);
+        self.pause = (self.pause * 2).min(self.longest);
+    }
+}
+
+/// Repeats `f`, which works on the file or directory at `path`, while the platform reports a
+/// [`transient`] error: for as long as a deletion can take, or briefly if there is nothing at `path`.
 fn retrying<T>(path: &Path, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    const DELETION: Duration = Duration::from_secs(10);
-    let (mut begun, mut for_nothing) = (None, 0);
+    const PAUSE: Duration = Duration::from_millis(5);
+    let mut patience = None;
     loop {
         cancel::check();
         match f() {
             Err(e) if transient(&e) => {
-                let begun: Instant = *begun.get_or_insert_with(Instant::now);
-                // Something in a directory that is being deleted is not "not found" but denied, too.
-                let there = fs::symlink_metadata(path);
-                if there.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-                    for_nothing += 1;
-                }
-                if for_nothing > 200 || begun.elapsed() >= DELETION {
+                let patience =
+                    patience.get_or_insert_with(|| Patience::new(DELETION, PAUSE, PAUSE));
+                if patience.is_over(Some(path)) {
                     return Err(e);
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                patience.pause(false);
             }
             other => return other,
         }
@@ -709,15 +767,47 @@ fn write_atomic(
     keep_existing: bool,
     ready: impl Fn() -> Result<()>,
 ) -> Result<bool> {
+    try_write_atomic(path, data, keep_existing, ready).map_err(|e| e.error)
+}
+
+/// Why a file was not written.
+struct Unwritten {
+    error: Error,
+    /// What the file system said, if it was that.
+    kind: Option<io::ErrorKind>,
+}
+
+impl Unwritten {
+    fn new(path: &Path, e: io::Error) -> Unwritten {
+        Unwritten {
+            kind: Some(e.kind()),
+            error: io_error(path, e),
+        }
+    }
+}
+
+impl From<Error> for Unwritten {
+    fn from(error: Error) -> Unwritten {
+        Unwritten { error, kind: None }
+    }
+}
+
+/// [`write_atomic`] for callers that act on the kind of the error.
+fn try_write_atomic(
+    path: &Path,
+    data: &[u8],
+    keep_existing: bool,
+    ready: impl Fn() -> Result<()>,
+) -> std::result::Result<bool, Unwritten> {
     let _finish = Aside::new();
     let dir = parent_dir(path);
     let mut restarts = 0;
     loop {
         // Only a temporary file this call created is ever removed.
-        let (tmp, mut file) = create_temp(path).map_err(|e| io_error(dir, e))?;
+        let (tmp, mut file) = create_temp(path).map_err(|e| Unwritten::new(dir, e))?;
         #[cfg(test)]
         tests::step("write: begun");
-        let written = ready().and_then(|()| {
+        let written = ready().map_err(Unwritten::from).and_then(|()| {
             #[cfg(test)]
             tests::step("write: ready");
             let written = file.write_all(data).and_then(|()| {
@@ -728,7 +818,7 @@ fn write_atomic(
                 }
                 flush(&file)
             });
-            written.map_err(|e| io_error(&tmp, e))
+            written.map_err(|e| Unwritten::new(&tmp, e))
         });
         drop(file);
         if let Err(e) = written {
@@ -737,15 +827,17 @@ fn write_atomic(
         }
         let renamed = retrying(&tmp, || {
             if keep_existing && path.exists() {
-                return Ok(false);
+                return Ok(Ok(false));
             }
             match fs::rename(&tmp, path) {
                 // Windows only says that the access is denied, as it does for other reasons.
                 Err(_) if path.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
-                renamed => renamed.map(|()| true),
+                // It denies for good to replace a file that is read-only.
+                Err(e) if cfg!(windows) && is_read_only(path) => Ok(Err(e)),
+                renamed => renamed.map(|()| Ok(true)),
             }
         });
-        match renamed {
+        match renamed.and_then(|renamed| renamed) {
             Ok(true) => {
                 #[cfg(test)]
                 tests::observe(tests::Event::Renamed(path.to_path_buf()));
@@ -762,14 +854,19 @@ fn write_atomic(
                 let _ = fs::remove_file(&tmp);
                 return match e.kind() {
                     io::ErrorKind::IsADirectory => Ok(false),
-                    _ => Err(io_error(path, e)),
+                    _ => Err(Unwritten::new(path, e)),
                 };
             }
         }
     }
     #[cfg(test)]
     tests::step("write: done");
-    sync_dir(dir).map(|()| true)
+    try_sync_dir(dir).map_err(|e| Unwritten::new(dir, e))?;
+    Ok(true)
+}
+
+fn is_read_only(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly())
 }
 
 /// A ref file as it was read. Writers replace or delete such a file, but never change it.
@@ -836,8 +933,22 @@ impl RefFile {
     fn commit(&self, name: &str) -> Result<CommitId> {
         let text = std::str::from_utf8(&self.content).ok();
         text.and_then(|text| text.trim_end().parse().ok())
-            .ok_or_else(|| invalid(format!("ref {name:?} is corrupted")))
+            .ok_or_else(|| {
+                // A server tells this to its clients, which need not know where the repository is.
+                invalid(format!(
+                    "ref {name:?} is corrupted: the file refs/{name} of the repository holds no \
+                     commit ID (if another program has put it there, delete it)"
+                ))
+            })
     }
+}
+
+/// Whether other programs leave files of this name in the directories that they show.
+fn is_foreign(name: &str) -> bool {
+    let file = name.rsplit('/').next().unwrap_or(name);
+    ["desktop.ini", "thumbs.db", "ehthumbs.db"]
+        .iter()
+        .any(|foreign| file.eq_ignore_ascii_case(foreign))
 }
 
 /// `name` with the case of every letter swapped.
@@ -918,13 +1029,18 @@ fn try_sync_dir(dir: &Path) -> io::Result<()> {
 /// creates (see [`sync_dir`]), so that each new directory is durable before anything is written
 /// into it.
 fn create_dirs(dir: &Path) -> Result<()> {
-    try_create_dirs(dir).map_err(|(at, e)| io_error(at, e))
+    try_create_dirs(dir, Path::new("")).map_err(|(at, e)| io_error(at, e))
 }
 
-/// [`create_dirs`] for callers that act on the kind of the error.
-fn try_create_dirs(dir: &Path) -> std::result::Result<(), (&Path, io::Error)> {
+/// [`create_dirs`] for callers that act on the kind of the error. If `top`, one of the ancestors, is
+/// missing, that is an error, too.
+fn try_create_dirs<'a>(
+    dir: &'a Path,
+    top: &Path,
+) -> std::result::Result<(), (&'a Path, io::Error)> {
     let is_there = |dir: &Path| dir.as_os_str().is_empty() || dir.is_dir();
-    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !is_there(d)).collect();
+    let is_missing = |d: &&Path| *d != top && !is_there(d);
+    let missing: Vec<&Path> = dir.ancestors().take_while(is_missing).collect();
     let mut from_above = missing.into_iter().rev();
     from_above.try_for_each(|d| create_dir(d).map_err(|e| (d, e)))
 }
@@ -996,7 +1112,8 @@ enum Held {
 /// Removes directory `dir`, where the refs below `name` are, with all directories in it if none of
 /// them holds a file. Otherwise keeps those that hold one, and returns what it is.
 fn clear_dirs(dir: &Path, name: &str) -> io::Result<Option<Held>> {
-    let mut attempts = 0;
+    let (pause, longest) = (Duration::from_millis(1), Duration::from_millis(20));
+    let mut patience = Patience::new(DELETION, pause, longest);
     loop {
         let mut held = None;
         for (entry, is_dir) in entries_in(dir)? {
@@ -1021,8 +1138,8 @@ fn clear_dirs(dir: &Path, name: &str) -> io::Result<Option<Held>> {
         }
         match retrying(dir, || remove_empty_dir(dir)) {
             // Another writer has put something in it.
-            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty && attempts < 100 => {
-                attempts += 1;
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty && !patience.is_over(None) => {
+                patience.pause(true);
             }
             // Another writer has removed it.
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1059,31 +1176,33 @@ fn is_lock(path: &Path) -> bool {
     path.extension().is_some_and(|end| end == "lock")
 }
 
-/// An exclusive lock file, removed on drop.
-struct LockFile(PathBuf);
+/// An exclusive lock file, removed on drop. Windows needs it open (see [`LockFile::create`]).
+struct LockFile(PathBuf, #[allow(dead_code)] fs::File);
 
 impl LockFile {
-    /// Creates the lock file `path`, waiting for others that hold it (`Locked` after `timeout`).
-    /// `None` if there is no directory to create it in.
+    /// Creates the lock file `path`, waiting for others that hold it (`Locked` after `timeout`), unless
+    /// they are known to run no more. `None` if there is no directory to create it in.
     fn acquire(path: PathBuf, timeout: Duration) -> Result<Option<LockFile>> {
-        let start = Instant::now();
-        let mut pause = Duration::from_millis(1);
+        let (pause, longest) = (Duration::from_millis(1), Duration::from_millis(20));
+        let mut patience = Patience::new(timeout, pause, longest);
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "{}", std::process::id());
-                    let lock = LockFile(path);
+            match LockFile::create(&path) {
+                Ok(lock) => {
                     // Called off while it was waiting: then nothing begins.
                     cancel::check();
                     return Ok(Some(lock));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists || transient(&e) => {
-                    if start.elapsed() >= timeout {
-                        return Err(Error::Locked(path.display().to_string()));
+                    if LockFile::remove_dead(&path) {
+                        continue;
                     }
-                    cancel::check();
-                    std::thread::sleep(pause);
-                    pause = (pause * 2).min(Duration::from_millis(20));
+                    if patience.is_over(transient(&e).then_some(&path)) {
+                        return Err(match patience.for_nothing {
+                            0 => Error::Locked(path.display().to_string()),
+                            _ => io_error(&path, e), // Nobody holds it.
+                        });
+                    }
+                    patience.pause(false);
                 }
                 Err(e)
                     if matches!(
@@ -1096,6 +1215,110 @@ impl LockFile {
                 Err(e) => return Err(io_error(&path, e)),
             }
         }
+    }
+
+    /// Creates the lock file `path` if there is none, and writes into it who holds it.
+    fn create(path: &Path) -> io::Result<LockFile> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const DELETE: u32 = 0x0001_0000;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            // Windows deletes the file when this process ends, whatever ends it.
+            options
+                .access_mode(GENERIC_WRITE | DELETE)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        }
+        let mut file = options.open(path)?;
+        let id = std::process::id();
+        let holder = match (start_of(id), place()) {
+            (Ok(Some(start)), Some(place)) => format!("{id}\n{start} {place}\n"),
+            _ => format!("{id}\n"),
+        };
+        let _ = file.write_all(holder.as_bytes());
+        Ok(LockFile(path.to_path_buf(), file))
+    }
+
+    /// Removes the lock file `path` if the process that created it is known to run no more, and returns
+    /// whether it did.
+    fn remove_dead(path: &Path) -> bool {
+        let is_dead = || fs::read_to_string(path).is_ok_and(|holder| is_gone(&holder));
+        if !is_dead() {
+            return false;
+        }
+        // Of several writers that see this, a slow one must not remove the lock that a fast one has
+        // created since. So whoever removes a lock holds another one, and looks again.
+        let mut guard = path.as_os_str().to_owned();
+        guard.push(".lock");
+        let guard = Path::new(&guard);
+        match LockFile::create(guard) {
+            Ok(_held) => is_dead() && fs::remove_file(path).is_ok(),
+            Err(_) => {
+                LockFile::remove_dead(guard);
+                false
+            }
+        }
+    }
+}
+
+/// Whether the process that wrote `holder` into its lock file runs no more. `false` if that is not
+/// certain: the lock is from another machine, from before a restart of this one, or from a version that
+/// wrote less, or this system does not tell.
+fn is_gone(holder: &str) -> bool {
+    let parts = || {
+        let (id, rest) = holder.strip_suffix('\n')?.split_once('\n')?;
+        let (start, place) = rest.split_once(' ')?;
+        Some((id.parse().ok()?, start, place))
+    };
+    let Some((id, start, its_place)) = parts() else {
+        return false;
+    };
+    // Mounted with `hidepid`, `/proc` does not show the processes of others.
+    let shows_all = || {
+        let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
+        let mut mounts = mounts.lines().map(|line| line.split(' '));
+        let mut mount = mounts.rfind(|mount| mount.clone().nth(1) == Some("/proc"))?;
+        Some(!mount.nth(3)?.contains("hidepid="))
+    };
+    place().as_deref() == Some(its_place)
+        && shows_all() == Some(true)
+        // Another process may have its number now.
+        && start_of(id).is_ok_and(|now| now.as_deref() != Some(start))
+}
+
+/// Where the number and the start of a process tell it from all others: the name of the machine, its
+/// boot, and the namespaces of this process. `None` where the system does not tell.
+fn place() -> Option<String> {
+    let text = |path: &str| Some(fs::read_to_string(path).ok()?.trim_end().to_owned());
+    let link = |path: &str| Some(fs::read_link(path).ok()?.to_string_lossy().into_owned());
+    // Otherwise `/proc` belongs to another namespace.
+    if link("/proc/self")? != std::process::id().to_string() {
+        return None;
+    }
+    Some(format!(
+        "{} {} {} {}",
+        text("/proc/sys/kernel/hostname")?,
+        text("/proc/sys/kernel/random/boot_id")?,
+        link("/proc/self/ns/pid")?,
+        link("/proc/self/ns/time").unwrap_or_default(),
+    ))
+}
+
+/// When process `id` started, in ticks since the boot; `None` if there is no such process.
+fn start_of(id: u32) -> io::Result<Option<String>> {
+    let stat = match fs::read(format!("/proc/{id}/stat")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        stat => stat?,
+    };
+    // The name of the program, in parentheses, can hold everything.
+    let stat = String::from_utf8_lossy(&stat);
+    let (_, fields) = stat.rsplit_once(')').unwrap_or_default();
+    match fields.split_ascii_whitespace().nth(19) {
+        Some(start) => Ok(Some(start.to_owned())),
+        None => Err(io::ErrorKind::InvalidData.into()),
     }
 }
 
@@ -1314,18 +1537,34 @@ impl Repository {
         if self.secure(id)? {
             Ok(())
         } else {
-            Err(Error::CommitNotFound(id.to_string()))
+            Err(self.not_stored(id))
         }
     }
 
+    /// `CommitNotFound` for `id`, or `Io` if the whole repository has gone.
+    fn not_stored(&self, id: CommitId) -> Error {
+        let gone = self.check().err();
+        gone.unwrap_or_else(|| Error::CommitNotFound(id.to_string()))
+    }
+
     /// Makes commit `id` count as used just now, which is what the minimum age of a garbage
-    /// collection is measured from; `false` if it is not stored.
+    /// collection is measured from; `false` if it is not stored. Without the right to do that, it is
+    /// stored all the same (`true`).
     fn touch(&self, id: CommitId) -> Result<bool> {
         let path = self.object_path(id);
         while self.secure(id)? {
             #[cfg(test)]
             tests::step("touch: found");
-            let file = OpenOptions::new().write(true).open(&path);
+            let mut options = OpenOptions::new();
+            options.write(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+                // Windows grants this for a file that is read-only, too.
+                options.access_mode(FILE_WRITE_ATTRIBUTES);
+            }
+            let file = options.open(&path);
             #[cfg(test)]
             tests::step("touch: opened");
             match file.and_then(|f| f.set_modified(SystemTime::now())) {
@@ -1336,8 +1575,14 @@ impl Repository {
                     // write to the directory can put an equal file in its place.
                     let bytes = self.read_checked(id)?;
                     let links = links_in(id, &bytes)?;
-                    self.write_new(&path, links, &bytes, false)?;
-                    return Ok(true);
+                    use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+                    return match self.try_write_new(&path, links, &bytes, false) {
+                        Err(Unwritten {
+                            kind: Some(PermissionDenied | ReadOnlyFilesystem),
+                            ..
+                        }) => Ok(true),
+                        written => written.map(|()| true).map_err(|e| e.error),
+                    };
                 }
                 _ => {}
             }
@@ -1355,7 +1600,7 @@ impl Repository {
                 other => return other.map_err(|e| io_error(path, e)),
             }
         }
-        Err(Error::CommitNotFound(id.to_string()))
+        Err(self.not_stored(id))
     }
 
     /// The bytes of object `id`, checked against the ID.
@@ -1390,23 +1635,27 @@ impl Repository {
             // Another writer got there first and may not have synced it yet.
             return sync_dir(dir);
         }
-        create_dirs(dir)?;
-        self.write_new(&path, links, bytes, true)
+        if let Err((at, e)) = try_create_dirs(dir, &self.root.join("objects")) {
+            self.check()?;
+            return Err(io_error(at, e));
+        }
+        let written = self.try_write_new(&path, links, bytes, true);
+        written.map_err(|e| e.error)
     }
 
-    fn write_new(
+    fn try_write_new(
         &self,
         path: &Path,
         links: Links,
         bytes: &[u8],
         keep_existing: bool,
-    ) -> Result<()> {
-        let written = write_atomic(path, bytes, keep_existing, || {
+    ) -> std::result::Result<(), Unwritten> {
+        let written = try_write_atomic(path, bytes, keep_existing, || {
             links.iter().try_for_each(|link| self.require(link))
         })?;
         match written {
             true => Ok(()),
-            false => Err(io_error(path, io::ErrorKind::IsADirectory.into())),
+            false => Err(Unwritten::new(path, io::ErrorKind::IsADirectory.into())),
         }
     }
 
@@ -1474,13 +1723,15 @@ impl Repository {
     pub fn store(&self, snapshot: &Snapshot) -> Result<CommitId> {
         let id = snapshot.commit_id();
         // A garbage collection may remove the stored commits that the new ones build on.
-        for _ in 0..PUBLISH_ATTEMPTS {
-            if self.store_missing(snapshot, id)? {
-                self.remember(snapshot);
-                return Ok(id);
-            }
-        }
-        Err(Error::CommitNotFound(id.to_string()))
+        let collected = |e: &Error| matches!(e, Error::CommitNotFound(_));
+        again(collected, || {
+            Ok::<_, Error>(match self.store_missing(snapshot, id)? {
+                true => Ok(()),
+                false => Err(self.not_stored(id)),
+            })
+        })?;
+        self.remember(snapshot);
+        Ok(id)
     }
 
     /// One attempt of [`Repository::store`]; `false` if a commit was removed meanwhile.
@@ -1488,8 +1739,7 @@ impl Repository {
         // Every version comes before those it links to.
         let missing = contained_until(&snapshot.inner.meta, |meta| self.contains(known_id(meta)));
         if missing.is_empty() {
-            // Without the right to touch it, the commit is stored all the same.
-            return Ok(self.touch(id).unwrap_or(true));
+            return self.touch(id);
         }
         for meta in missing.into_iter().rev() {
             cancel::check();
@@ -1657,7 +1907,7 @@ impl Repository {
     /// round in circles.
     pub fn is_ancestor(&self, ancestor: CommitId, descendant: CommitId) -> Result<bool> {
         if !self.contains(ancestor) {
-            return Err(Error::CommitNotFound(ancestor.to_string()));
+            return Err(self.not_stored(ancestor));
         }
         let mut walk = Walk::default();
         let mut cur = descendant;
@@ -1750,6 +2000,10 @@ impl Repository {
             }
             files = moved;
         }
+        if out.contains(&None) {
+            // There is no such ref, or no repository any more: its volume is not mounted, say.
+            self.check()?;
+        }
         Ok(out)
     }
 
@@ -1804,14 +2058,17 @@ impl Repository {
     /// (`InvalidArgument`). Nor can a ref be nested below another (`Io`). `Locked` if there is no
     /// such ref, but somebody holds the lock of one and may be about to create it.
     fn check_new_ref(&self, name: &str) -> Result<()> {
-        match self.obstacle(name)? {
-            None => Ok(()),
-            Some(Obstacle::Name(why)) => Err(Error::InvalidArgument(why)),
-            Some(Obstacle::Nested(path, message)) => Err(Error::Io {
-                path: path.display().to_string(),
-                message,
-            }),
-            Some(Obstacle::Lock(path)) => Err(Error::Locked(path.display().to_string())),
+        loop {
+            return match self.obstacle(name)? {
+                None => Ok(()),
+                Some(Obstacle::Name(why)) => Err(Error::InvalidArgument(why)),
+                Some(Obstacle::Nested(path, message)) => Err(Error::Io {
+                    path: path.display().to_string(),
+                    message,
+                }),
+                Some(Obstacle::Lock(path)) if LockFile::remove_dead(&path) => continue,
+                Some(Obstacle::Lock(path)) => Err(Error::Locked(path.display().to_string())),
+            };
         }
     }
 
@@ -1970,6 +2227,14 @@ impl Repository {
         #[cfg(test)]
         tests::step("refs: listed");
         names.retain(|name| check_ref_name(name).is_ok());
+        for i in (0..names.len()).rev() {
+            if is_foreign(&names[i])
+                && let Some(file) = RefFile::read(&self.ref_path(&names[i])?)?
+                && file.commit(&names[i]).is_err()
+            {
+                names.swap_remove(i);
+            }
+        }
         names.sort();
         let mut out = Vec::new();
         for names in names.chunks(REFS_AT_ONCE) {
@@ -2004,11 +2269,11 @@ impl Repository {
         new: Option<CommitId>,
         expected: Option<CommitId>,
     ) -> Result<()> {
-        let begun = Instant::now();
-        let (mut pause, mut disturbed) = (1000, 0);
+        let (pause, longest) = (Duration::from_millis(1), Duration::from_millis(20));
+        let mut patience = Patience::new(self.lock_timeout, pause, longest);
+        let mut disturbed = 0;
         loop {
-            let patience = self.lock_timeout.saturating_sub(begun.elapsed());
-            match self.try_update_ref(name, new, expected, patience) {
+            match self.try_update_ref(name, new, expected, patience.left()) {
                 Ok(Attempt::Done) => return Ok(()),
                 Ok(Attempt::Disturbed(_)) if disturbed < 3 => {
                     disturbed += 1;
@@ -2016,19 +2281,15 @@ impl Repository {
                 }
                 Ok(Attempt::Disturbed(_)) if disturbed < 100 => disturbed += 1,
                 Ok(Attempt::Disturbed(e)) => return Err(e),
-                Err(Error::Locked(_)) if begun.elapsed() < self.lock_timeout => {}
+                Err(Error::Locked(_)) if !patience.is_over(None) => {}
                 Err(e) => return Err(e),
             }
             // Two writers that create refs that exclude each other have given way to each other, or
             // one removes the empty directories of the other as fast as they are created. Pauses of
             // random length let one of them go first.
-            use std::hash::BuildHasher;
-            let random = std::hash::RandomState::new().hash_one(name);
-            cancel::check();
             #[cfg(test)]
             tests::step("ref: pause");
-            std::thread::sleep(Duration::from_micros(random % pause));
-            pause = (pause * 2).min(20_000);
+            patience.pause(true);
         }
     }
 
@@ -2046,7 +2307,7 @@ impl Repository {
         if let Some(id) = new
             && !self.contains(id)
         {
-            return Err(Error::CommitNotFound(id.to_string()));
+            return Err(self.not_stored(id));
         }
         let conflict = |actual: Option<CommitId>| Error::RefConflict {
             name: name.into(),
@@ -2061,7 +2322,12 @@ impl Repository {
                 // the check that counts is under the lock.
                 self.check_new_ref(name)?;
             }
-            if let Err((at, e)) = try_create_dirs(dir) {
+            let refs = self.root.join("refs");
+            if !refs.is_dir() {
+                self.check()?;
+                return Err(io_error(&refs, io::ErrorKind::NotFound.into()));
+            }
+            if let Err((at, e)) = try_create_dirs(dir, &refs) {
                 return match e.kind() {
                     // Another writer has removed a directory with the last ref in it, or has
                     // created a ref in its place.
@@ -2077,6 +2343,7 @@ impl Repository {
         let mut lock = path.clone().into_os_string();
         lock.push(".lock");
         let Some(held) = LockFile::acquire(PathBuf::from(lock), patience)? else {
+            self.check()?;
             let gone = || io_error(dir, io::ErrorKind::NotFound.into());
             return match expected {
                 _ if creates => Ok(Attempt::Disturbed(gone())),
@@ -2286,8 +2553,7 @@ impl Repository {
         let mut snap = snapshot.clone();
         let mut checked: Option<Snapshot> = None;
         let mut expected = base;
-        let mut last = None;
-        for _ in 0..PUBLISH_ATTEMPTS {
+        again(is_faster, || {
             if !checked.as_ref().is_some_and(|c| c.same_version(&snap)) {
                 check(&snap)?;
                 checked = Some(snap.clone());
@@ -2297,19 +2563,14 @@ impl Repository {
             #[cfg(test)]
             tests::step("publish: stored");
             match self.update_ref(name, Some(id), expected) {
-                Ok(()) => return Ok(snap),
                 Err(e @ Error::RefConflict { .. }) => {
-                    last = Some(e);
                     let tip = self.tip(name)?;
                     // Every attempt starts from `snapshot`: the last replay holds commits of a
                     // tip that its writer may have withdrawn since.
                     snap = match &tip {
                         Some((_, tip)) => match self.replay_on(tip, snapshot, base, &mut options) {
                             // Something that `snapshot` merged is gone: stored again above.
-                            Err(e @ Error::CommitNotFound(_)) => {
-                                last = Some(e);
-                                continue;
-                            }
+                            Err(e @ Error::CommitNotFound(_)) => return Ok(Err(e)),
                             replayed => replayed?,
                         },
                         None if base.is_none() => snapshot.clone(),
@@ -2323,13 +2584,11 @@ impl Repository {
                         }
                     };
                     expected = tip.map(|(id, _)| id);
+                    Ok(Err(e))
                 }
-                // A garbage collection without a minimum age removed what was just stored.
-                Err(e @ Error::CommitNotFound(_)) => last = Some(e),
-                Err(e) => return Err(e.into()),
+                moved => Ok(moved.map(|()| snap.clone())),
             }
-        }
-        Err(last.expect("at least one attempt failed").into())
+        })
     }
 
     /// `UnrelatedLineage` if `snapshot` has no commit in common with `base`, which it is to replace.
@@ -2421,14 +2680,13 @@ impl Repository {
         E: From<Error>,
         F: FnMut(Option<&Snapshot>) -> std::result::Result<Snapshot, E>,
     {
-        let mut last = None;
-        for _ in 0..PUBLISH_ATTEMPTS {
+        again(is_faster, || {
             let (tip_id, tip) = self.tip(name)?.unzip();
             let next = edit(tip.as_ref())?;
             if let Some(tip) = &tip {
                 let (new, old) = (next.commit_id(), tip.commit_id());
                 if new == old {
-                    return Ok(next);
+                    return Ok(Ok(next));
                 }
                 let held = newest_held(tip.meta(), next.meta()).ok_or(Error::UnrelatedLineage)?;
                 if known_id(held) != old {
@@ -2440,13 +2698,9 @@ impl Repository {
                 }
             }
             let id = self.store(&next)?;
-            match self.update_ref(name, Some(id), tip_id) {
-                Ok(()) => return Ok(next),
-                Err(e @ (Error::RefConflict { .. } | Error::CommitNotFound(_))) => last = Some(e),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Err(last.expect("at least one attempt failed").into())
+            let moved = self.update_ref(name, Some(id), tip_id);
+            Ok(moved.map(|()| next))
+        })
     }
 
     /// Shortens the history of ref `name`: the versions before the last `keep_last` commits are
@@ -2490,8 +2744,7 @@ impl Repository {
     /// # Ok::<(), Error>(())
     /// ```
     pub fn compact_ref(&self, name: &str, keep_last: usize) -> Result<Snapshot> {
-        let mut last = None;
-        for _ in 0..PUBLISH_ATTEMPTS {
+        again(is_faster, || {
             let (tip_id, tip) = self
                 .tip(name)?
                 .ok_or_else(|| Error::RefNotFound(name.into()))?;
@@ -2504,24 +2757,20 @@ impl Repository {
                 left -= 1;
             }
             if cut.parent.is_none() {
-                return Ok(tip);
+                return Ok(Ok(tip));
             }
             let next = shortened(&tip, cut)?;
             let id = self.store(&next)?;
-            match self.update_ref(name, Some(id), Some(tip_id)) {
-                Ok(()) => return Ok(next),
-                Err(e @ (Error::RefConflict { .. } | Error::CommitNotFound(_))) => last = Some(e),
-                Err(e) => return Err(e),
-            }
-        }
-        Err(last.expect("at least one attempt failed"))
+            let moved = self.update_ref(name, Some(id), Some(tip_id));
+            Ok(moved.map(|()| next))
+        })
     }
 
     /// Stores a commit object received from elsewhere after checking it: its content must hash
     /// to `id`, decode as a commit object, and the commits it links to (whose presence implies
-    /// that of their histories) must already be stored. Storing a present object again is a no-op.
+    /// that of their histories) must already be stored. An object that is there counts as stored now.
     pub(crate) fn receive_object(&self, id: CommitId, bytes: &[u8]) -> Result<()> {
-        if self.contains(id) {
+        if self.touch(id)? {
             return Ok(());
         }
         let links = verify_object(id, bytes)?;
@@ -2554,19 +2803,16 @@ impl Repository {
     /// history of `id` holds its commit). If another writer moves the ref meanwhile, the check is
     /// repeated against the new tip, so concurrent pushes see `NotFastForward`, never a conflict.
     pub(crate) fn fast_forward(repo: &Repository, name: &str, id: CommitId) -> Result<CommitId> {
-        let mut last = None;
-        for _ in 0..PUBLISH_ATTEMPTS {
+        // Whoever sends a commit that has gone since has to send it again.
+        let has_moved = |e: &Error| matches!(e, Error::RefConflict { .. });
+        again(has_moved, || {
             let current = repo.check_fast_forward(name, id)?;
             if current == Some(id) {
-                return Ok(id);
+                return Ok(Ok(id));
             }
-            match repo.update_ref(name, Some(id), current) {
-                Ok(()) => return Ok(id),
-                Err(e @ Error::RefConflict { .. }) => last = Some(e),
-                Err(e) => return Err(e),
-            }
-        }
-        Err(last.expect("at least one attempt failed"))
+            let moved = repo.update_ref(name, Some(id), current);
+            Ok(moved.map(|()| id))
+        })
     }
 
     /// Sends ref `name` to `remote` (another repository, or one served over HTTP: see
@@ -2599,8 +2845,8 @@ impl Repository {
     /// and without a ref that reaches it, it counts as stored now.
     fn receive<R: Remote + ?Sized>(&self, remote: &R, id: CommitId) -> Result<()> {
         copying(remote, self, id, false, || match self.touch(id) {
-            Ok(false) => Err(Error::CommitNotFound(id.to_string())),
-            _ => Ok(()), // Without the right to touch it, it is here all the same.
+            Ok(false) => Err(self.not_stored(id)),
+            touched => touched.map(drop),
         })
     }
 
@@ -2672,6 +2918,27 @@ impl Repository {
             })?;
         }
         Ok(())
+    }
+}
+
+/// Whether an update of a ref failed because another writer was faster: it has moved the ref, or a
+/// garbage collection without a minimum age has removed what was just stored.
+fn is_faster(e: &Error) -> bool {
+    matches!(e, Error::RefConflict { .. } | Error::CommitNotFound(_))
+}
+
+/// Makes `attempt` up to 1000 times, again after every error inside of `Ok` that `starts_again` accepts.
+/// All other errors end it.
+fn again<T, E: From<Error>>(
+    starts_again: impl Fn(&Error) -> bool,
+    mut attempt: impl FnMut() -> std::result::Result<Result<T>, E>,
+) -> std::result::Result<T, E> {
+    let mut attempts = 1;
+    loop {
+        match attempt()? {
+            Err(e) if attempts < PUBLISH_ATTEMPTS && starts_again(&e) => attempts += 1,
+            made => return made.map_err(E::from),
+        }
     }
 }
 
@@ -3829,6 +4096,80 @@ mod tests {
         });
         assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(attempts <= 201, "{attempts}");
+    }
+
+    /// Nobody may add files to `dir`; `false` if this user may all the same.
+    fn forbid_new_files(dir: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let user = std::env::var("USERNAME").unwrap_or_default();
+            let mut icacls = std::process::Command::new("icacls");
+            let icacls = icacls.arg(dir).arg("/deny").arg(format!("{user}:(WD,AD)"));
+            let _ = icacls.stdout(std::process::Stdio::null()).status();
+        }
+        let probe = dir.join("probe");
+        let forbidden = fs::write(&probe, "").is_err();
+        let _ = fs::remove_file(probe);
+        forbidden
+    }
+
+    fn allow_new_files(dir: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let user = std::env::var("USERNAME").unwrap_or_default();
+            let mut icacls = std::process::Command::new("icacls");
+            let icacls = icacls.arg(dir).arg("/remove:d").arg(user);
+            let _ = icacls.stdout(std::process::Stdio::null()).status();
+        }
+    }
+
+    /// Who may not create a lock file is not told to wait for somebody else, or to delete it.
+    #[test]
+    fn a_lock_that_may_not_be_created_is_not_held_by_others() {
+        let tmp = TempDir::new("no-right-to-lock");
+        let begun = Instant::now();
+        if forbid_new_files(&tmp.0) {
+            let lock = LockFile::acquire(tmp.0.join("main.lock"), Duration::from_secs(60));
+            allow_new_files(&tmp.0);
+            assert!(matches!(lock, Err(Error::Io { .. })), "{:?}", lock.err());
+            assert!(begun.elapsed() < Duration::from_secs(30));
+        }
+    }
+
+    /// Object files never change, so some mark them read-only.
+    #[test]
+    fn a_commit_whose_file_is_read_only_costs_no_time() {
+        let tmp = TempDir::new("read-only");
+        let repo = Repository::init(&tmp.0).unwrap();
+        let (root, child) = two_commits();
+        repo.publish("main", &root, None).unwrap();
+        let path = repo.object_path(root.commit_id());
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        let writable = fs::metadata(&path).unwrap().permissions();
+        let mut permissions = writable.clone();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        let begun = Instant::now();
+        repo.store(&root).unwrap();
+        repo.publish("main", &child, Some(root.commit_id()))
+            .unwrap();
+        let elapsed = begun.elapsed();
+        assert!(fs::metadata(&path).unwrap().modified().unwrap() > old);
+        fs::set_permissions(&path, writable).unwrap();
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     }
 
     /// The time of a ref file tells it from others where numbers do not.

@@ -271,7 +271,7 @@ impl Repository {
         };
         // By the clock of the file system, which also sets the times of new objects.
         let now = match &lock {
-            Some(LockFile(path)) => time_and_size(path)?.map(|(now, _)| now),
+            Some(LockFile(path, _)) => time_and_size(path)?.map(|(now, _)| now),
             None => None,
         };
         let now = now.unwrap_or_else(SystemTime::now);
