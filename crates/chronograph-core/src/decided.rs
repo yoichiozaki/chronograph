@@ -17,13 +17,16 @@
 //! * The commits before the merge are in conflict with what it has merged if the new base has that already. The
 //!   merge has decided about it, but after all of them. So they go on with what they have, and the merge
 //!   makes of it what it has made of it before.
+//! * A merge in which nodes have followed from their edges can have conflicts because they are entities now, and one
+//!   in which somebody has settled these can have the same content. Nobody can tell which one it is. Either way it is
+//!   made again by its own rule: edges and values as above, and nodes follow from them.
 //!
 //! Every other conflict is a new one, and the caller has to decide. So does a merge without conflicts leave it
 //! to the caller what becomes of the commits before it: it has decided nothing. An answer of the caller counts
 //! more than what a merge has decided. It is about the values that were in conflict, and about no others. But an
 //! edge that the caller takes away does not stay for something that has been decided about it before.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -32,10 +35,10 @@ use crate::cancel::poll;
 use crate::diff::{GraphDiff, diff};
 use crate::error::Result;
 use crate::graph::{Graph, Snapshot};
-use crate::merge::{Conflict, Nodes, make_merge_and};
+use crate::merge::{Conflict, Nodes, RULES, explain};
+use crate::merge_base::incoming;
 use crate::rdf::annotations::{Reader, says_the_same, triple_of};
 use crate::resolve::{Content, Element, MergeOptions, Pair, Resolution, Theirs, pair};
-use crate::rewrite::merge_again;
 use crate::travel::Rewound;
 use crate::version::VersionMeta;
 
@@ -148,30 +151,27 @@ struct Merge {
     edges: HashSet<Pair>,
     /// The nodes and edges that they are about and that one of the two does not have, with their conflicts.
     absent: HashMap<Element, Vec<usize>>,
+    /// The same merge by the other rule, if that is how it is made again.
+    by_rule: Option<Box<Merge>>,
 }
 
 impl Merge {
     /// `made`, a merge of `theirs` into `ours`. `nodes` is the rule for nodes in its conflicts.
     fn new(at: usize, [ours, theirs, made]: [Snapshot; 3], nodes: Nodes) -> Result<Merge> {
-        let (mut conflicts, mut rows) = (Vec::new(), Vec::new());
-        let has_conflicts = Cell::new(false);
+        let mut conflicts = Vec::new();
         let mut options = MergeOptions::from(nodes).with_resolver(|conflict| {
-            has_conflicts.set(true);
             conflicts.push(conflict.clone());
             Ok(Resolution::Ours)
         });
-        let multi = ours.is_multigraph();
-        let look = |_: &mut Graph, changes: &GraphDiff, _: &mut MergeOptions<'_>| {
-            if multi && has_conflicts.get() {
-                rows.clone_from(&changes.edge_attr_changes);
-            }
-            Ok(false)
-        };
-        let commit = |w: &mut Graph| Ok(w.commit(""));
-        let plain = make_merge_and(&ours, None, &theirs, &mut options, look, commit)?;
+        let changes = incoming(&ours, None, &theirs, nodes)?.changes(&ours, &theirs);
+        let mut plain = ours.branch();
+        plain.apply_settled(&changes, Theirs::Version(&|| theirs.clone()), &mut options)?;
+        let plain = plain.commit("");
         drop(options);
         let directed = ours.is_directed();
-        let rows = rows.into_iter().map(|(u, v, key, before, after)| {
+        let rows = changes.edge_attr_changes.into_iter();
+        let rows = rows.filter(|_| ours.is_multigraph() && !conflicts.is_empty());
+        let rows = rows.map(|(u, v, key, before, after)| {
             let part = (edge(&pair(&u, &v, directed)), Some(key));
             (part, [before, after])
         });
@@ -192,6 +192,7 @@ impl Merge {
             values: HashSet::new(),
             edges: HashSet::new(),
             absent: HashMap::new(),
+            by_rule: None,
         };
         for conflict in conflicts {
             poll();
@@ -532,20 +533,22 @@ impl Decisions {
             }
             let [made, ours, theirs] =
                 [meta, parent, merged].map(|version| rewound.version(snapshot, version));
-            rule = rule.or_else(|| Some(merge_again(snapshot, meta, &ours, &theirs)?.1));
+            rule = rule.or_else(|| Some(explain(&meta.delta, &ours, &theirs, &RULES)?.0));
             if is_plain(rule) {
                 decisions.rules.insert(at, nodes);
                 continue;
             }
             let sides = [ours, theirs, made];
-            let merge = Merge::new(at, sides.clone(), nodes)?;
             let is_settled = rule.is_none();
-            if is_settled && nodes == Nodes::Explicit && !merge.is_explained() {
+            let mut merge = Merge::new(at, sides.clone(), nodes)?;
+            if nodes == Nodes::Explicit && !(is_settled && merge.is_explained()) {
                 let implied = Merge::new(at, sides, Nodes::Implied)?;
-                rule = implied.is_explained().then_some(Nodes::Implied);
+                if implied.is_explained() {
+                    rule = Some(Nodes::Implied);
+                    merge.by_rule = Some(Box::new(implied));
+                }
             }
             decisions.rules.insert(at, rule.unwrap_or(nodes));
-            // One that comes out by the other rule for nodes has decided nothing else.
             if is_settled || !merge.conflicts.is_empty() {
                 decisions.merges.push(merge);
             }
@@ -567,9 +570,11 @@ impl Decisions {
         self.merges.is_empty()
     }
 
+    /// The merge number `at`, by the rule with which it is made again.
     fn merge(&self, at: usize) -> Option<&Merge> {
         let found = self.merges.binary_search_by_key(&at, |merge| merge.at);
-        Some(&self.merges[found.ok()?])
+        let merge = &self.merges[found.ok()?];
+        Some(merge.by_rule.as_deref().unwrap_or(merge))
     }
 
     /// `options` for the commit number `at`, which makes the changes of `theirs` on `tip`. They are asked where
@@ -731,7 +736,9 @@ impl Decisions {
         if !amended.is_empty() {
             w.apply_elements(&amended, nodes)?;
         }
-        retain_new(&mut own, &Content::of_graph(w));
+        // (An annotation can move from one parallel edge to another one, which is more than two changes.)
+        let is_annotated = w.is_multigraph() && w.is_directed() && nodes == Nodes::Implied;
+        retain_new(&mut own, &Content::of_graph(w), !is_annotated);
         if !own.is_empty() {
             // What the caller has decided is not there again with something else.
             let answered = again::with(&merge.made, &self.answers.borrow().current.made, nodes)?;
@@ -741,8 +748,8 @@ impl Decisions {
     }
 }
 
-/// Leaves out what is in `now` already.
-fn retain_new(changes: &mut GraphDiff, now: &Content<'_>) {
+/// Leaves out what is in `now` already, and of the `values` of edges as well if they are changes by themselves.
+fn retain_new(changes: &mut GraphDiff, now: &Content<'_>, values: bool) {
     let is_there = |u: &Arc<str>, v: &Arc<str>| now.has(&(u.clone(), Some(v.clone())));
     let weight = |u: &Arc<str>, v: &Arc<str>| now.weight(&(u.clone(), v.clone()));
     let d = changes;
@@ -755,6 +762,6 @@ fn retain_new(changes: &mut GraphDiff, now: &Content<'_>) {
     d.node_attr_changes
         .retain(|(id, key, _, value)| now.attr(&node(id), key) != value.as_ref());
     d.edge_attr_changes.retain(|(u, v, key, _, value)| {
-        now.attr(&(u.clone(), Some(v.clone())), key) != value.as_ref()
+        !values || now.attr(&(u.clone(), Some(v.clone())), key) != value.as_ref()
     });
 }

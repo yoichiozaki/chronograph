@@ -268,6 +268,14 @@ impl CommitDelta {
         self
     }
 
+    /// Whether both change the same, whoever has made it.
+    pub(crate) fn changes_the_same(&self, other: &CommitDelta) -> bool {
+        self.nodes == other.nodes
+            && self.edges == other.edges
+            && self.node_attrs() == other.node_attrs()
+            && self.edge_attrs() == other.edge_attrs()
+    }
+
     pub(crate) fn node_attrs(&self) -> &[NodeAttrChange] {
         self.rest.as_ref().map_or(&[], |rest| &rest.node_attrs)
     }
@@ -392,7 +400,9 @@ pub(crate) struct VersionMeta {
     /// them alone contains. Then only commits have changed anything, and none of its own is in the
     /// merge, except for [`CommitDelta::own_nodes`] and [`CommitDelta::own_edges`]. True of almost all
     /// merges that these functions have made without a conflict to settle ([`crate::MergeOptions`]); a
-    /// repository can hold others, too. See `merge_base`.
+    /// repository can hold others, too. How somebody has come to the content does not matter
+    /// ([`crate::merge::explain`]), so a version from a repository is like the one that was stored. See
+    /// `merge_base`.
     pub(crate) explained: bool,
     /// For a root made by [`crate::Snapshot::without_history`], the version whose content it
     /// took over ([`VersionMeta::successor`]); that version itself is not kept alive.

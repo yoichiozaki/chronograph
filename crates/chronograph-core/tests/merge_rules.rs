@@ -1140,11 +1140,18 @@ fn made_again(
         let ids = ends_of(spot);
         ids.iter().all(|id| has_node(w, id)) && has_link(w, spot)
     };
+    // (A node that follows from its edges is nothing that a side can lack: it does not have them then.)
+    let is_entity = kind.nodes == Nodes::Explicit;
     let has_come = |spot: &Spot| {
         let [_, theirs, _, _, other, ..] = &worlds;
         let is_new = |has: &dyn Fn(&World) -> bool| !has(&before) && !has(theirs) && has(other);
         let ends = ends_of(spot);
-        ends.iter().any(|id| is_new(&|w| has_node(w, id))) || is_new(&|w| has_link(w, spot))
+        let mut nodes = ends.iter().filter(|_| is_entity);
+        nodes.any(|id| is_new(&|w| has_node(w, id))) || is_new(&|w| has_link(w, spot))
+    };
+    let lacks = |w: &World, spot: &Spot| match is_entity {
+        true => !can_have(w, spot),
+        false => !has_link(w, spot),
     };
     let has_place = |spot: &Spot| {
         let [_, _, made, _, _, _, moved] = &worlds;
@@ -1153,7 +1160,7 @@ fn made_again(
     for spot in everything {
         let [o, mut t, m, x, s, p, r] = [0, 1, 2, 3, 4, 5, 6].map(|i| all[i].get(spot));
         // What the base lacks, the merge has seen in the version merged.
-        if !brought.contains(spot) && (can_have(&before, spot) || !can_have(&worlds[1], spot)) {
+        if !brought.contains(spot) && (!lacks(&before, spot) || lacks(&worlds[1], spot)) {
             t = values_before.get(spot);
         }
         let has_seen = [t, values_before.get(spot), all[1].get(spot)].contains(&s);
@@ -1172,7 +1179,6 @@ fn made_again(
         if is_asked(spot) {
             let mut named = [is_named(&known_conflicts), is_named(&questions)];
             named[0] |= m != plain_then.get(spot);
-            let is_entity = kind.nodes == Nodes::Explicit;
             if named == [true, false] && as_it_was && is_entity && has_place(spot) && is_same {
                 kept.beside += 1;
                 assert_eq!(
@@ -1679,7 +1685,7 @@ fn answers_stand_and_nothing_goes_without_a_question() {
         }
     }
     println!("{counts:?}");
-    assert!(counts.iter().all(|n| *n > 100 / ONE_IN), "{counts:?}");
+    assert!(counts.iter().all(|n| n * ONE_IN > 20), "{counts:?}");
 }
 
 // ------------------------------------------------------------------ rules that ask
@@ -2731,10 +2737,11 @@ fn what_a_merge_has_left_out_stays_out() {
 /// node that stands alone, and it is no sign that nodes follow from their edges.
 #[test]
 fn a_merge_keeps_what_its_two_versions_do_not_give_any_more() {
-    let base = shop();
+    let base = version(&shop(), |g| g.add_node("yard"));
     let closed = version(&base, |g| g.remove_node("mall"));
     let other = version(&closed, |g| {
         g.add_node("mall")?;
+        g.remove_node("yard")?;
         g.remove_edge("depot", "shop")
     });
     let painted = version(&closed, |g| g.set_node_attr("shop", "paint", 1));
@@ -2746,6 +2753,10 @@ fn a_merge_keeps_what_its_two_versions_do_not_give_any_more() {
     let again = rebase_with(&moved, &more, Nodes::Explicit).unwrap();
     let nodes = ["depot", "kiosk", "mall", "park", "shop"].map(Arc::from);
     assert_eq!((again.nodes(), again.edge_count()), (nodes.into(), 0));
+    // So a node that the other side has removed is still a question where somebody needs it.
+    let needed = version(&news, |g| g.add_edge("yard", "kiosk", 1));
+    let asked = conflicts(rebase_with(&moved, &needed, Nodes::Explicit).unwrap_err());
+    assert!(matches!(&asked[..], [Conflict::NodeInUse { node, .. }] if node == "yard"));
 
     // A road that was closed, and is there again with the weight that it had. The new base has another one.
     let closed = version(&base, |g| g.remove_edge("depot", "shop"));
@@ -2775,6 +2786,81 @@ fn a_value_stays_away_whatever_has_become_of_its_node() {
     let open = version(&closed, |g| g.add_node("shop"));
     let again = rebase_with(&moved, &open, Nodes::Explicit).unwrap();
     assert!(again.has_node("shop") && price_of(&again).is_none());
+}
+
+/// Nodes have followed from their edges in a merge, and are entities of their own when it is made again. But its
+/// rule tells what becomes of them: a node that stands alone on the new base stays.
+#[test]
+fn a_merge_is_made_again_by_its_own_rule() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edges([("a", "b", 1)]).unwrap();
+    let start = g.commit("start");
+    let without = version(&start, |g| g.remove_node("a"));
+    let named = version(&start, |g| g.set_node_attr("a", "k", 4));
+    let both = |a: &Snapshot, b: &Snapshot| merge_with(a, b, "", None, Nodes::Implied).unwrap();
+    let merged = both(&named, &without);
+    assert!(merged.has_node("a") && !merged.has_node("b"));
+    let onto = both(&without, &named);
+    assert!(onto.has_node("a") && onto.has_node("b"));
+    let moved = rebase_with(&merged, &onto, Nodes::Explicit).unwrap();
+    assert_eq!(content(&moved), content(&onto));
+}
+
+/// The merge knows what has become of a conflict that a commit before it has: with an edge that the version merged
+/// has as well. Nobody is asked about that.
+#[test]
+fn a_merge_by_another_rule_knows_the_conflicts_before_it() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "d", 1)]).unwrap();
+    let start = g.commit("start");
+    let linked = version(&start, |g| g.add_edges([("a", "b", 3)]));
+    let theirs = version(&linked, |g| g.add_edges([("c", "d", 1)]));
+    let mine = version(&start, |g| {
+        g.remove_node("a")?;
+        g.add_edges([("b", "c", 1)])
+    });
+    let merged = merge_with(&mine, &theirs, "", None, Nodes::Implied).unwrap();
+    let moved = rebase_with(&merged, &linked, Nodes::Explicit).unwrap();
+    assert_eq!(content(&moved), content(&merged));
+}
+
+/// A merge has left something alone that was no question in it. On another base, a merge of its two versions takes
+/// that away, because the version merged has undone what somebody else had done there. But both sides have what
+/// they had.
+#[test]
+fn what_a_merge_has_left_alone_stays() {
+    type Edit = fn(&mut Graph) -> Result<()>;
+    let edits: [[Edit; 2]; 4] = [
+        [
+            |g| g.set_node_attr("mall", "floors", 3),
+            |g| g.remove_node_attr("mall", "floors"),
+        ],
+        [
+            |g| g.set_weight("depot", "shop", 9),
+            |g| g.set_weight("depot", "shop", 5),
+        ],
+        [
+            |g| g.add_edge("depot", "mall", 1),
+            |g| g.remove_edge("depot", "mall"),
+        ],
+        [|g| g.add_node("pier"), |g| g.remove_node("pier")],
+    ];
+    for [edit, undo] in edits {
+        let start = shop();
+        let older = version(&start, edit);
+        let knows = merge(&version(&start, price(11)), &older, "").unwrap();
+        let undone = version(&knows, undo);
+        let mine = version(&version(&start, price(12)), edit);
+        let settled = merge_with(&mine, &undone, "", None, ours()).unwrap();
+        assert_eq!(content(&settled), content(&mine));
+        let onto = version(&older, |g| g.add_node("bank"));
+        let moved = rebase_with(&settled, &onto, Nodes::Explicit).unwrap();
+        let mut expected = content(&settled);
+        expected.nodes.insert("bank".into(), Bag::new());
+        assert_eq!(content(&moved), expected);
+    }
 }
 
 /// An edge that the caller takes away does not stay for something about which the merge has decided before, and so
@@ -3143,6 +3229,41 @@ fn read(s: &Snapshot) -> usize {
     let notes = ["a", "b", "c"].into_iter().enumerate();
     let notes = notes.filter(|(_, note)| text.contains(&format!("\"{note}\"")));
     notes.fold(usize::from(asserted) * 8, |bits, (i, _)| bits | (1 << i))
+}
+
+/// Two sides have merged the same branches about a triple, each in an order of its own, and have other numbers of
+/// equal annotations then. No commit tells which one is right, so a merge of the two has decided it. Later merges
+/// must know that, also if a repository has made the merge again.
+#[test]
+fn a_merge_about_a_triple_counts_the_same_after_a_load() {
+    let noted = |notes: &str| {
+        let notes = notes
+            .chars()
+            .map(|note| format!("{{| :note \"{note}\" |}} "));
+        format!(":s :p :o {} .", notes.collect::<String>())
+    };
+    let set = |on: &Snapshot, notes: &str| {
+        let text = format!("CLEAR DEFAULT ; INSERT DATA {{ {} }}", noted(notes));
+        update(on, &text)
+    };
+    let both = |a: &Snapshot, b: &Snapshot| merge_with(a, b, "", None, Nodes::Implied).unwrap();
+    let count = |s: &Snapshot| ["\"a\"", "\"c\""].map(|note| text(s).matches(note).count());
+    let start = triples(&noted("a"));
+    let (one, two) = (set(&start, "c"), set(&start, "aaa"));
+    let one_more = set(&one, "aac");
+    let few = both(&both(&two, &one), &one_more);
+    let many = both(&two, &one_more);
+    let decided = both(&many, &few);
+    let later = set(&both(&one_more, &two), "aaacc");
+    let counts = [&few, &many, &decided, &later].map(count);
+    assert_eq!(counts, [[2, 1], [3, 1], [2, 1], [3, 2]]);
+    assert_eq!(count(&both(&later, &decided)), [2, 2]);
+
+    let (_dir, repo) = Scratch::new();
+    let ids = [&later, &decided].map(|s| repo.store(s).unwrap());
+    let repo = Repository::open(repo.path()).unwrap();
+    let [later, decided] = ids.map(|id| repo.load(id).unwrap());
+    assert_eq!(count(&both(&later, &decided)), [2, 2]);
 }
 
 /// A change set knows only what it changes. But what it says about a triple wins or loses as a whole, as

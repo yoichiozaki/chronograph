@@ -12,7 +12,8 @@ use crate::decided::Decisions;
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Merging, Snapshot};
-use crate::merge::{Nodes, make_merge, make_merge_and};
+use crate::merge::{Nodes, RULES, explain, make_merge_and};
+use crate::merge_base::First;
 use crate::resolve::{MergeOptions, Theirs};
 use crate::travel::Rewound;
 use crate::version::{VersionId, VersionMeta, contained, line_beyond};
@@ -118,7 +119,11 @@ pub(crate) fn replay(
                 decisions.amend(at, w, [&tip, onto, &theirs], brought, options)
             };
             let commit = |w: &mut Graph| commit_like(w, meta);
-            make_merge_and(&tip, Some(&first), &theirs, options, own, commit)
+            let first = First {
+                parent: &first,
+                commits: at,
+            };
+            make_merge_and(&tip, Some(first), &theirs, options, own, commit)
         };
         let nodes = options.nodes;
         let replayed = if decisions.is_empty() {
@@ -138,29 +143,9 @@ pub(crate) fn replay(
     Ok(tip)
 }
 
-/// Makes the merge commit `meta` of `snapshot`'s lineage again as a merge of `merged` into `parent`,
-/// if that changes the same. A repository can hold merges that somebody has made in another way.
-/// Neither a repository nor the version itself knows whether nodes followed from their edges when it
-/// was made; so that is the case if only then the same comes out.
-pub(crate) fn merge_again(
-    snapshot: &Snapshot,
-    meta: &VersionMeta,
-    parent: &Snapshot,
-    merged: &Snapshot,
-) -> Option<(Snapshot, Nodes)> {
-    let changes = commit_diff(snapshot, meta);
-    [Nodes::Explicit, Nodes::Implied]
-        .into_iter()
-        .find_map(|nodes| {
-            let commit = |w: &mut Graph| commit_like(w, meta);
-            let again = make_merge(parent, None, merged, &mut nodes.into(), commit).ok()?;
-            (commit_diff(&again, again.meta()) == changes).then_some((again, nodes))
-        })
-}
-
 /// Makes the changes of commit `meta` of `snapshot`'s lineage again on top of `onto`, which has the
 /// content that it was made on, with its message and timestamp and with `merged`, a version that shares
-/// an ancestor with `onto`, as the one it merged. If a merge of the two gives the same, it is that merge.
+/// an ancestor with `onto`, as the one it merged.
 pub(crate) fn copy_commit(
     snapshot: &Snapshot,
     meta: &VersionMeta,
@@ -169,10 +154,11 @@ pub(crate) fn copy_commit(
 ) -> Result<Snapshot> {
     let mut w = onto.branch();
     w.apply_diff(&commit_diff(snapshot, meta))?;
-    w.merging = merged.map(Merging::unexplained);
-    let made = commit_like(&mut w, meta)?;
-    let again = merged.and_then(|merged| merge_again(&made, made.meta(), onto, merged));
-    Ok(again.map_or(made, |(again, _)| again))
+    w.merging = merged.map(|merged| {
+        let explained = explain(&w.delta(), onto, merged, &RULES);
+        Merging::new(merged, explained.and_then(|(_, own)| own))
+    });
+    commit_like(&mut w, meta)
 }
 
 /// Commits `w` with the message and the timestamp of `meta`.

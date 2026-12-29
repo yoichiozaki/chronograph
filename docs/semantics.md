@@ -268,8 +268,9 @@ edges](#nodes-implied-by-their-edges)). `resolve` [settles](#settling-conflicts)
   `onto` has got through a [merge](#changes-and-merges). Each commit's own changes are applied with
   the three-way rule of `apply_diff` and committed with the original message and timestamp. A merge
   is made again, with the same merged version: it brings what the new base does not have of that
-  version yet, and decides [as it did](#settling-conflicts). The call returns the new tip (`onto`
-  itself when there is nothing to replay).
+  version yet, and decides [as it did](#settling-conflicts). Commits that this version knows are
+  nothing new for it when they are replayed. The call returns the new tip (`onto` itself when there
+  is nothing to replay).
   `ReplayConflictError` (a `MergeConflictError` with `.version_id` and `.conflicts`) names the first
   commit that does not apply; `InvalidValueError` if a replayed timestamp would precede the new base.
 - `amend(snapshot, version_id, changes, message="amend")` corrects an earlier version (the root
@@ -637,7 +638,9 @@ The merge that comes out is a commit like any other, and what it has decided sta
 the two branches begins after it, and loading it asks nothing. When `rebase`, `amend` or `publish` make it
 again, a decision holds wherever both sides have what they had: the version on which the merge is made now,
 and the merged version with what the new base has made of it since. So nobody is asked twice, also where the
-commits before the merge meet what it has merged, and what the new base has taken back does not return:
+commits before the merge meet what it has merged, and what the new base has taken back does not return. (In
+RDF, that goes for each annotation of a triple, unless the merge has had a conflict about the triple: then it
+goes for the triple as a whole.)
 
 ```python
 later = right.branch()

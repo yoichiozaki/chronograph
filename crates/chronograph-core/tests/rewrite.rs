@@ -718,3 +718,50 @@ fn revert_of_merged_commits_on_random_undirected_histories() {
         0x0002_680D,
     );
 }
+
+/// Two branches change the same, and one of them takes it back and knows what the other one has done. A rebase makes
+/// copies of the commits of the other one. That is nothing new for a merge of the two, which brings back what was taken
+/// back.
+#[test]
+fn copies_of_commits_that_the_other_side_knows_are_no_news() {
+    type Edit = fn(&mut Graph) -> chronograph_core::Result<()>;
+    let edits: [[Edit; 2]; 3] = [
+        [
+            |g| g.set_node_attr("a", "x", 2),
+            |g| g.set_node_attr("a", "x", 1),
+        ],
+        [|g| g.set_weight("a", "b", 2), |g| g.set_weight("a", "b", 1)],
+        [|g| g.remove_edge("a", "b"), |g| g.add_edge("a", "b", 1)],
+    ];
+    for [change, undo] in edits {
+        for before in 0..3 {
+            let mut g = Graph::undirected();
+            g.add_nodes(["a", "b"]).unwrap();
+            g.set_node_attr("a", "x", 1).unwrap();
+            g.add_edge("a", "b", 1).unwrap();
+            let root = g.commit("root");
+            let commit = |on: &Snapshot, edit: &dyn Fn(&mut Graph)| {
+                let mut w = on.branch();
+                edit(&mut w);
+                w.commit("commit")
+            };
+            let change = |on: &Snapshot| commit(on, &|g| change(g).unwrap());
+            // Other commits of the first branch come before.
+            let start = (0..before).fold(root.clone(), |on, i| {
+                commit(&on, &|g| g.set_node_attr("b", "i", i).unwrap())
+            });
+            let (mine, theirs) = (change(&start), change(&root));
+            let both = merge(&theirs, &mine, "both").unwrap();
+            let undone = commit(&theirs, &|g| undo(g).unwrap());
+            let mine = merge(&mine, &undone, "changed here, and not there in the end").unwrap();
+            let theirs = merge(&undone, &both, "taken back after both").unwrap();
+            let end = merge(&mine, &theirs, "taken back").unwrap();
+            assert_eq!(end.node_attrs("a"), root.node_attrs("a"));
+            assert_eq!(end.edges(), root.edges());
+            let news = commit(&root, &|g| g.add_node("news").unwrap());
+            let moved = rebase(&end, &news).unwrap();
+            assert_eq!(moved.node_attrs("a"), root.node_attrs("a"));
+            assert_eq!(moved.edges(), root.edges());
+        }
+    }
+}

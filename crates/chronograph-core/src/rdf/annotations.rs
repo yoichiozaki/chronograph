@@ -281,6 +281,24 @@ impl Statement {
         })
     }
 
+    /// What makes `version`, which keeps the statement like `held`, say this about it. `None` if one of the
+    /// blank nodes that this takes is more than an annotation there.
+    pub(crate) fn make(
+        &self,
+        version: &Reader<'_>,
+        held: &Held,
+        said: &Said,
+    ) -> Option<Vec<EdgeAttrDiff>> {
+        let then = said.loaded();
+        let mut new = then.loose().filter(|(label, _)| !held.is_loose(label));
+        if new.any(|(label, _)| version.find(&format!("_:{label}")).is_some()) {
+            return None;
+        }
+        let mut edits = Vec::new();
+        self.edits(held, &then, &mut edits);
+        Some(edits)
+    }
+
     /// The changes that lead from one way to keep the statement to another one.
     fn edits(&self, from: &Held, to: &Held, out: &mut Vec<EdgeAttrDiff>) {
         if from.record != to.record {
@@ -406,6 +424,47 @@ impl Said {
             self.notes.extend(others);
         }
     }
+}
+
+/// What a merge that is made again makes of a statement that it has put together from what its two sides say. Each
+/// part comes out as it did if both sides have it like then. What neither of them has said is a change of the merge
+/// itself, which it makes again. The first four are the versions of the merge, with `before` for the other side as a
+/// whole. It is made on `tip` now, with what the merge brings that gives `now`, and `other` is the other side.
+pub(crate) fn put_together(
+    [ours, theirs, made, before]: [&Said; 4],
+    [tip, now, other]: [&Said; 3],
+) -> Said {
+    let (moved, brought) = (tip.differing(ours), now.differing(tip));
+    let others = [before, theirs].map(|seen| other.differing(seen));
+    let holds = |part: &Part<'_>| {
+        let is_seen = others.iter().any(|differing| !differing.contains(part));
+        !moved.contains(part) && (is_seen || brought.contains(part))
+    };
+    let parts = now.differing(made).into_iter().filter(holds);
+    let parts: Vec<_> = parts.map(|part| (part, made)).collect();
+    let mut then = now.clone();
+    then.take_over(&parts);
+
+    let sides = [theirs, before].map(|side| made.differing(side));
+    let mut own = made.differing(ours);
+    own.retain(|part| sides.iter().all(|differing| differing.contains(part)));
+    if own.contains(&Part::Asserted) {
+        then.asserted = made.asserted;
+    }
+    let only = |of: &Notes, other: &Notes| -> Notes {
+        let is_own = |label: &Arc<str>| {
+            !other.contains_key(label) && own.contains(&Part::Notes(says(label)))
+        };
+        let only = of.iter().filter(|(label, _)| is_own(label));
+        only.map(|(label, attrs)| (label.clone(), attrs.clone()))
+            .collect()
+    };
+    let [gone, come] = [
+        only(&ours.notes, &made.notes),
+        only(&made.notes, &ours.notes),
+    ];
+    exchange(&mut then.notes, &gone, &come);
+    then
 }
 
 /// One thing that a version says about a statement: whether it is asserted, or its annotations that say

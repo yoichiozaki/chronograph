@@ -685,13 +685,17 @@ pub(crate) struct Merging {
 }
 
 impl Merging {
-    /// For a merge of `version` that is not explained.
-    pub(crate) fn unexplained(version: &Snapshot) -> Merging {
+    /// For a merge of `version`, with what it has changed itself if it is explained.
+    pub(crate) fn new(version: &Snapshot, own: Option<Own>) -> Merging {
         Merging {
             version: version.inner.meta.clone(),
-            explained: false,
-            own: Own::default(),
+            explained: own.is_some(),
+            own: own.unwrap_or_default(),
         }
+    }
+
+    pub(crate) fn unexplained(version: &Snapshot) -> Merging {
+        Merging::new(version, None)
     }
 }
 
@@ -2085,6 +2089,12 @@ impl Graph {
             .edge_attr_map(edge)
             .cloned()
             .unwrap_or_else(empty_attrs))
+    }
+
+    /// What a commit would record now as the changes since the parent.
+    pub(crate) fn delta(&self) -> CommitDelta {
+        let pending = self.pending.clone();
+        pending.map(Pending::into_delta).unwrap_or_default()
     }
 
     /// Freezes the working state into a new immutable version and makes it this workspace's

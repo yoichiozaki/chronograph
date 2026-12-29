@@ -2278,10 +2278,17 @@ def campaigns(r: Runner) -> None:
         parse=cargo_test_counts,
         timeout=LONG_STEP_LIMIT,
     )
-    models = ["merges_of_annotated_triples", "versions_of_rdf"]
+    models = ["merge_base::tests::merges", "merge_base::tests::crossed_merges"]
     r.run(
-        "models of merges (400 histories of annotated triples each)",
-        [*cargo, "--lib", "--test", "implied_nodes", "--", *models],
+        "merges against their definition (2,000 histories each)",
+        [*cargo, "--lib", "--", *models],
+        env=dict(r.env, CHRONOGRAPH_PROPTEST_CASES="2000", CHRONOGRAPH_PROPTEST_SEED="20261229"),
+        parse=cargo_test_counts,
+        timeout=LONG_STEP_LIMIT,
+    )
+    r.run(
+        "versions of RDF as sets of triples (400 histories)",
+        [*cargo, "--test", "implied_nodes", "--", "versions_of_rdf"],
         env=dict(r.env, CHRONOGRAPH_PROPTEST_CASES="400"),
         parse=cargo_test_counts,
         timeout=LONG_STEP_LIMIT,

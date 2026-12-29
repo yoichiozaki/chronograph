@@ -68,7 +68,7 @@ use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, 
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Merging, Snapshot};
-use crate::merge::{Nodes, make_merge};
+use crate::merge::{Nodes, RULES, make_merge};
 use crate::resolve::MergeOptions;
 use crate::rewrite::{copy_commit, replay};
 use crate::sha256::{Sha256, hex};
@@ -494,7 +494,7 @@ fn remake(
     // later merges cheaper (`VersionMeta::explained`). The object need not have been made like that,
     // and it does not say whether nodes followed from their edges then.
     if let (Some(parent), Some(merged)) = (&parent, &merged) {
-        for nodes in [Nodes::Explicit, Nodes::Implied] {
+        for nodes in RULES {
             if let Ok(version) = make_merge(parent, None, merged, &mut nodes.into(), commit)
                 && version.commit_id() == id
             {

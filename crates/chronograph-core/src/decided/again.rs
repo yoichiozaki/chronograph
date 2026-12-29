@@ -14,6 +14,8 @@
 //!   that it has is a value by itself. So is what the merge has left out of it.
 //! * A node or an edge that is not there in the merge goes, with what hangs on it. If something of that is new,
 //!   it is a conflict.
+//! * What is said about a triple is one value if the merge has had a conflict about it. Otherwise each annotation is
+//!   one, and whether the triple is asserted.
 //!
 //! What neither side had is a change of the merge itself. If it does not come out like that, it is made by the
 //! three-way rule, as on a commit after the merge. If the first side had removed what has such a value, the
@@ -31,7 +33,10 @@ use crate::error::Result;
 use crate::graph::{Graph, Snapshot};
 use crate::merge::Nodes;
 use crate::merge_base::incoming;
-use crate::rdf::annotations::{Place, Reader, made_equal, says_the_same, triple_of};
+use crate::rdf::annotations::{
+    Held as Kept, Place, Reader, Said, Statement, made_equal, put_together, says_the_same,
+    triple_of,
+};
 use crate::resolve::{Content, Element, MergeOptions, Pair, Resolution, Theirs, pair};
 
 /// The parts that a change set changes. For what it takes away, that is with what was there.
@@ -475,11 +480,11 @@ impl Making<'_, '_> {
     /// Nodes that follow from their edges and attributes come and go with these. Others stand alone.
     fn alone(&mut self) -> Result<()> {
         let (again, amended) = (self.again, &self.again.merge.amended);
-        let come = amended.added_nodes.iter().map(|id| (id, true));
-        let go = amended.removed_nodes.iter().map(|id| (id, false));
-        for (id, comes) in come.chain(go) {
+        let made = amended.added_nodes.iter().chain(&amended.removed_nodes);
+        for id in made.chain(&again.brought.nodes).collect::<BTreeSet<_>>() {
             poll();
             let part = (node(id), None);
+            let comes = again.made.has(&part.0);
             if comes && !again.made.is_alone(id) {
                 continue; // it comes with what it has
             }
@@ -497,7 +502,8 @@ impl Making<'_, '_> {
         let made = [&merge.amended, &merge.changed].into_iter();
         let made = made.flat_map(|d| d.added_nodes.iter().chain(&d.removed_nodes));
         let absent = merge.absent.keys().filter(|(_, v)| v.is_none());
-        let decided: BTreeSet<&Arc<str>> = made.chain(absent.map(|(id, _)| id)).collect();
+        let named = absent.map(|(id, _)| id).chain(&again.brought.nodes);
+        let decided: BTreeSet<&Arc<str>> = made.chain(named).collect();
         let stays = |id: &&Arc<str>| again.made.has(&node(id));
         let (stay, go): (Vec<_>, Vec<_>) = decided.into_iter().partition(stays);
         for id in stay {
@@ -521,11 +527,10 @@ impl Making<'_, '_> {
         let had = again.ours.has(&of);
         if !had && !again.had(&of)? {
             self.own.added_nodes.push(id.clone());
-        } else if self.now.has(&of) {
-            if !had {
-                self.leave_out(&of)?;
-            }
-        } else if had == Content::of_snapshot(again.tip).has(&of) && again.speaks_for(&of)? {
+        } else if !self.now.has(&of)
+            && had == Content::of_snapshot(again.tip).has(&of)
+            && again.speaks_for(&of)?
+        {
             self.out.nodes.insert(id.clone(), true);
             match had {
                 true => self.restore(&of),
@@ -726,42 +731,6 @@ impl Making<'_, '_> {
         Ok(())
     }
 
-    /// Takes away what the merge has left out of a node or an edge that the other side had, where this is there
-    /// without having come with the merge.
-    fn leave_out(&mut self, of: &Element) -> Result<()> {
-        let again = self.again;
-        let before = again.before()?;
-        let attrs = [again.theirs.attrs(of), before.attrs(of)];
-        let keys = attrs.into_iter().flatten().flat_map(|attrs| attrs.keys());
-        for key in keys.collect::<BTreeSet<_>>() {
-            let part = (of.clone(), Some(key.clone()));
-            let is_answered = again.answers.current.values.contains(&part);
-            let is_left_out = again.made.attr(of, key).is_none() && !is_answered;
-            if is_left_out && again.is_ours(&part) && again.is_theirs(&part)? {
-                self.out.values.insert((of.clone(), key.clone()), None);
-            }
-        }
-        if ends(of).is_some() {
-            return Ok(());
-        }
-        let edges = [&again.theirs, &before].map(|version| version.edges_at(&of.0));
-        for ends in edges.into_iter().flatten().collect::<BTreeSet<Pair>>() {
-            poll();
-            let part = (edge(&ends), None);
-            let of = &part.0;
-            if self.now.is_multi() {
-                self.leave_out(of)?;
-            } else if !again.made.has(of)
-                && !again.answers.current.kept.contains(of)
-                && again.is_ours(&part)
-                && again.is_theirs(&part)?
-            {
-                self.out.remove(of, &self.now);
-            }
-        }
-        Ok(())
-    }
-
     /// Whether an edge comes with one of its ends.
     fn follows(&self, (u, v): &Pair) -> bool {
         self.come.contains(u) || self.come.contains(v)
@@ -790,7 +759,8 @@ impl Making<'_, '_> {
             let changed = d.weight_changes.iter();
             edges.chain(changed.map(|(u, v, ..)| (u.clone(), v.clone())))
         });
-        let decided: BTreeSet<Pair> = edges.chain(merge.edges.iter().cloned()).collect();
+        let named = merge.edges.iter().chain(self.again.brought.edges.keys());
+        let decided: BTreeSet<Pair> = edges.chain(named.cloned()).collect();
         for ends in &decided {
             poll();
             self.edge(ends)?;
@@ -830,8 +800,6 @@ impl Making<'_, '_> {
                     self.link(ends, again.other()?.has(of))?;
                 }
             }
-        } else if is_there && !had && had_they {
-            self.leave_out(of)?;
         }
         if is_there && again.is_ours(&part) && again.is_theirs(&part)? {
             self.out.weights.insert(ends.clone(), m);
@@ -883,7 +851,9 @@ impl Making<'_, '_> {
             }))
         });
         let named = merge.values.iter().filter(|(_, key)| key.is_some());
-        let decided: BTreeSet<Part> = values.chain(named.cloned()).collect();
+        let brought = self.again.brought.values.keys();
+        let brought = brought.map(|(of, key)| (of.clone(), Some(key.clone())));
+        let decided: BTreeSet<Part> = values.chain(named.cloned()).chain(brought).collect();
         for part in decided {
             poll();
             self.value(part)?;
@@ -957,6 +927,26 @@ impl Making<'_, '_> {
         }
     }
 
+    /// A triple that the merge has put together from what both sides say about it. For the versions see
+    /// [`put_together`]. `None` if it is one thing, which its parallel edge says.
+    fn parts(&mut self, place: &Place, versions: [&Reader<'_>; 7]) -> Option<()> {
+        let statement = Statement::of([&*place.0, &*place.1, &*place.2], |_| true)?;
+        let kept = versions.iter().map(|version| version.held(&statement));
+        let kept: Vec<Kept> = kept.collect::<Option<_>>()?;
+        let said: Vec<Said> = kept.iter().map(Kept::said).collect();
+        let [ours, theirs, made, before, tip, now, other] = &said[..] else {
+            unreachable!("one for each version");
+        };
+        if [ours, theirs, made].into_iter().all(Said::is_simple) {
+            return None;
+        }
+        let then = put_together([ours, theirs, made, before], [tip, now, other]);
+        for (u, v, key, _, after) in statement.make(versions[5], &kept[5], &then)? {
+            self.out.values.insert(((u, Some(v)), key), after);
+        }
+        Some(())
+    }
+
     /// Triples with all of their annotations, in whichever form a version keeps them.
     fn triples(&mut self) -> Result<()> {
         let (again, merge) = (self.again, self.again.merge);
@@ -967,7 +957,9 @@ impl Making<'_, '_> {
             let (v, key) = (v.as_ref()?, key.as_ref()?);
             triple_of([u, v, key])
         });
-        let decided: BTreeSet<Place> = made.chain(named).collect();
+        let brought = again.brought.values.keys();
+        let brought = brought.filter_map(|((u, v), key)| triple_of([u, v.as_ref()?, key]));
+        let decided: BTreeSet<Place> = made.chain(named).chain(brought).collect();
         if decided.is_empty() {
             return Ok(());
         }
@@ -987,21 +979,34 @@ impl Making<'_, '_> {
             let edge = [&*place.0, &*place.1, &*place.2];
             let (u, v, key) = place.clone();
             let part = ((u, Some(v)), Some(key));
-            self.done.extend(changed(&place, &plain, &made).0);
+            // By themselves, the edges in which one of the versions keeps it are nothing.
+            let mut places = changed(&place, &ours, &theirs).0;
+            let values = &again.brought.values;
+            let is_brought = (places.iter()).any(|(u, v, key)| {
+                values.contains_key(&((u.clone(), Some(v.clone())), key.clone()))
+            });
+            places.extend(changed(&place, &plain, &made).0);
+            places.extend(changed(&place, &tip, &now).0);
+            self.done.extend(places);
             self.done.insert(place.clone());
             if again.answers.current.values.contains(&part) {
                 continue;
             }
-            let values = &again.brought.values;
-            let mut places = changed(&place, &ours, &theirs).0.into_iter();
-            let is_brought = places.any(|(u, v, key)| values.contains_key(&((u, Some(v)), key)));
+            let versions = [&ours, &theirs, &made, &before, &tip, &now, &other];
+            if !merge.values.contains(&part) && self.parts(&place, versions).is_some() {
+                continue;
+            }
             let is_of_theirs = says_the_same(edge, &made, &theirs);
+            // The merge brings all that the version merged says, or what it has brought then.
+            let is_as_then = |v| says_the_same(edge, &now, v);
+            let is_all = is_brought && (is_as_then(&plain) || is_as_then(&theirs));
             // If the merge brings only a part of what the version merged says, the new base has taken back the rest,
             // unless the caller has decided against all that the new base says.
             let holds = match says_the_same(edge, &tip, &ours) {
-                true if [&before, &theirs]
-                    .iter()
-                    .any(|v| says_the_same(edge, &other, v)) =>
+                true if is_all
+                    || [&before, &theirs]
+                        .iter()
+                        .any(|v| says_the_same(edge, &other, v)) =>
                 {
                     Some(&made)
                 }

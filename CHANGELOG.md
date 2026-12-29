@@ -421,7 +421,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 303 new mutation controls (355 in all), each caught by a named test, and
+- **Verification in 0.5**: 309 new mutation controls (361 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -470,7 +470,8 @@ Versioned knowledge graphs, live queries and exact optimization
   a merge changes before it is made, and `merge_bases(a, b)` (Python, Rust and WebAssembly).
   `common_ancestor` and `diff_since_common_ancestor` follow the parents, as they did. `rebase` leaves
   out the commits that the new base has got through a merge, and `rebase`, `amend` and `publish`
-  make merges again instead of replaying their changes.
+  make merges again instead of replaying their changes. What the merged version knows of the commits
+  before the merge is known to it in their copies, too (#747).
 - **SPARQL stops when it has its answer** (#269): solutions are computed as they are asked for, so `LIMIT`,
   `ASK` and `EXISTS` read what they need and not everything that matches ([Stopping
   early](docs/sparql.md#stopping-early); [decision 95](docs/decisions.md)). `LIMIT 10` of a chain of
