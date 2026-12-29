@@ -454,12 +454,12 @@ the tests of deep nesting, which make do with a stack of 1 MiB otherwise, have 1
 | a publish that loses a race compares versions, not commits (removed content comes back) | `a_stale_publish_never_replays_what_its_base_holds` (repository) |
 | a publish creates a ref again that was deleted meanwhile | `repo::tests::a_publish_that_loses_races_adds_its_own_commits_only` (core unit) |
 | a ref is created beside one whose name differs only in letter case | `names_that_differ_only_in_case_never_share_a_ref` (repository) |
-| a ref is not created if another writer removes one of its directories meanwhile | `repo::tests::a_ref_is_created_whoever_removes_its_directories` (core unit) |
-| two writers remove and create the directories of a new ref as fast as they can until one gives up | `repo::tests::two_writers_do_not_keep_each_other_busy_with_directories` (core unit) |
-| two writers create refs whose names differ only in letter case at the same moment | `repo::tests::a_ref_is_not_created_beside_one_that_is_being_created` (core unit) |
+| a ref is not created if another writer removes one of its directories meanwhile | `repo::refs::tests::a_ref_is_created_whoever_removes_its_directories` (core unit) |
+| two writers remove and create the directories of a new ref as fast as they can until one gives up | `repo::refs::tests::two_writers_do_not_keep_each_other_busy_with_directories` (core unit) |
+| two writers create refs whose names differ only in letter case at the same moment | `repo::refs::tests::a_ref_is_not_created_beside_one_that_is_being_created` (core unit) |
 | a ref does not wait for the lock of a ref above it | `refs_beside_everything_that_there_can_be_of_another` (repository) |
 | the lock of a ref below a new one counts as a ref | `a_new_ref_is_refused_for_the_strongest_reason` (repository) |
-| a look at a ref counts although another file has taken its place | `repo::tests::a_look_at_a_ref_finds_what_it_held_at_some_moment` (core unit) |
+| a look at a ref counts although another file has taken its place | `repo::refs::tests::a_look_at_a_ref_finds_what_it_held_at_some_moment` (core unit) |
 | a clone moves refs before it has checked all of them | `a_clone_into_an_existing_repository_moves_all_refs_or_none` (repository) |
 | a garbage collection does not wait for writers that have begun (an object loses its history) | `repo::gc::tests::an_object_is_never_stored_without_its_history_during_a_collection` (core unit) |
 | a garbage collection does not look at the refs again (a ref loses its commit) | `repo::gc::tests::a_ref_can_be_pointed_at_an_unreachable_commit_during_a_collection` (core unit) |

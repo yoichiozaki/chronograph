@@ -121,6 +121,7 @@ ORDERED_BETWEENNESS = "crates/chronograph-core/src/algorithms/ordered/betweennes
 REPO = "crates/chronograph-core/src/repo.rs"
 FILES = "crates/chronograph-core/src/repo/files.rs"
 OBJECTS = "crates/chronograph-core/src/repo/objects.rs"
+REFS = "crates/chronograph-core/src/repo/refs.rs"
 GC = "crates/chronograph-core/src/repo/gc.rs"
 REMOTE = "crates/chronograph-core/src/remote.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
@@ -474,7 +475,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref update ignores the expected commit (no compare-and-swap)",
-        REPO,
+        REFS,
         "        let refused = if actual != expected {",
         "        let refused = if false && actual != expected {",
         "ref_updates_compare_and_swap",
@@ -860,7 +861,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref is created beside one whose name differs only in letter case",
-        REPO,
+        REFS,
         "                found.eq_ignore_ascii_case(part)\n",
         "                found == part\n",
         "names_that_differ_only_in_case_never_share_a_ref",
@@ -868,31 +869,31 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref is not created if another writer removes one of its directories meanwhile",
-        REPO,
+        REFS,
         "                    io::ErrorKind::NotFound\n                    | io::ErrorKind::AlreadyExists\n",
         "                    io::ErrorKind::AlreadyExists\n",
-        "repo::tests::a_ref_is_created_whoever_removes_its_directories",
+        "repo::refs::tests::a_ref_is_created_whoever_removes_its_directories",
         target="lib",
     ),
     Mutation(
         "two writers remove and create the directories of a new ref as fast as they can until one gives up",
-        REPO,
+        REFS,
         "                Ok(Attempt::Disturbed(_)) if disturbed < 3 => {\n",
         "                Ok(Attempt::Disturbed(_)) if disturbed < 100 => {\n",
-        "repo::tests::two_writers_do_not_keep_each_other_busy_with_directories",
+        "repo::refs::tests::two_writers_do_not_keep_each_other_busy_with_directories",
         target="lib",
     ),
     Mutation(
         "two writers create refs whose names differ only in letter case at the same moment",
-        REPO,
+        REFS,
         "                    (locked != part || !is_last).then_some(Held::Lock(path))\n",
         "                    (locked == part && !is_last).then_some(Held::Lock(path))\n",
-        "repo::tests::a_ref_is_not_created_beside_one_that_is_being_created",
+        "repo::refs::tests::a_ref_is_not_created_beside_one_that_is_being_created",
         target="lib",
     ),
     Mutation(
         "a ref does not wait for the lock of a ref above it",
-        REPO,
+        REFS,
         "                    (locked != part || !is_last).then_some(Held::Lock(path))\n",
         "                    (locked != part).then_some(Held::Lock(path))\n",
         "refs_beside_everything_that_there_can_be_of_another",
@@ -908,10 +909,10 @@ MUTATIONS = [
     ),
     Mutation(
         "a look at a ref counts although another file has taken its place",
-        REPO,
+        REFS,
         "        self.id == other.id && self.content == other.content\n",
         "        self.id == other.id && self.content == other.content || true\n",
-        "repo::tests::a_look_at_a_ref_finds_what_it_held_at_some_moment",
+        "repo::refs::tests::a_look_at_a_ref_finds_what_it_held_at_some_moment",
         target="lib",
     ),
     Mutation(
