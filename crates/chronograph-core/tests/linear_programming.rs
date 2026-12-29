@@ -1328,3 +1328,61 @@ fn a_rejected_change_changes_nothing() {
     }
     assert_eq!(format!("{lp:?}"), before);
 }
+
+#[test]
+fn a_name_stands_for_one_variable_or_constraint() {
+    let mut lp = LinearProgram::maximize();
+    let x = lp
+        .add_named_variable("x", r(3), Some(r(0)), Some(r(3)))
+        .unwrap();
+    let plain = lp.add_variable(r(2), Some(r(0)), None).unwrap();
+    let row = [(x, r(1)), (plain, r(1))];
+    let limit = lp
+        .add_named_constraint("x", row, Relation::LessEqual, r(4))
+        .unwrap();
+    assert_eq!(
+        (lp.variable_named("x"), lp.constraint_named("x")),
+        (Some(x), Some(limit))
+    );
+    assert_eq!(
+        (lp.variable_name(x), lp.variable_name(plain)),
+        (Some("x"), None)
+    );
+    assert_eq!(
+        (lp.variable_named("y"), lp.constraint_name(7)),
+        (None, None)
+    );
+
+    // Whatever is refused leaves nothing behind, neither the variable nor its name.
+    let twice = lp.add_named_variable("x", r(1), None, None).unwrap_err();
+    assert_eq!(
+        twice.to_string(),
+        "invalid argument: the name \"x\" is that of variable 0 already"
+    );
+    let twice = lp
+        .add_named_constraint("x", [(x, r(1))], Relation::Equal, r(0))
+        .unwrap_err();
+    assert_eq!(
+        twice.to_string(),
+        "invalid argument: the name \"x\" is that of constraint 0 already"
+    );
+    assert!(
+        lp.add_named_variable("y", r(1), Some(r(2)), Some(r(1)))
+            .is_err()
+    );
+    assert!(
+        lp.add_named_constraint("y", [(9, r(1))], Relation::Equal, r(0))
+            .is_err()
+    );
+    assert_eq!((lp.variable_count(), lp.constraint_count()), (2, 1));
+
+    let mut other = lp.clone();
+    let y = other
+        .add_named_variable("y", r(1), Some(r(0)), None)
+        .unwrap();
+    assert_eq!(
+        (other.variable_named("y"), lp.variable_named("y")),
+        (Some(y), None)
+    );
+    assert_eq!(lp.solve().unwrap().objective(), Some(&r(11)));
+}

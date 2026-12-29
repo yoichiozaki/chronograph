@@ -45,6 +45,7 @@ mod range;
 pub(crate) mod simplex;
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -119,10 +120,47 @@ impl Constraint {
     }
 }
 
+/// The names of the variables or of the constraints of a program. Those without one take no part.
+#[derive(Clone, Debug, Default)]
+struct Names {
+    names: BTreeMap<usize, Arc<str>>,
+    positions: HashMap<Arc<str>, usize>,
+}
+
+impl Names {
+    /// Refuses a name that something has already; `what` says what has names here.
+    fn check(&self, what: &str, name: &str) -> Result<()> {
+        match self.positions.get(name) {
+            None => Ok(()),
+            Some(other) => Err(Error::InvalidArgument(format!(
+                "the name {name:?} is that of {what} {other} already"
+            ))),
+        }
+    }
+
+    fn insert(&mut self, position: usize, name: &str) {
+        let name: Arc<str> = name.into();
+        self.names.insert(position, Arc::clone(&name));
+        self.positions.insert(name, position);
+    }
+
+    fn get(&self, position: usize) -> Option<&str> {
+        self.names.get(&position).map(|name| &**name)
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.positions.get(name).copied()
+    }
+}
+
 /// A linear program over rational numbers: an objective to minimize or maximize, variables
 /// with optional lower and upper bounds, and linear constraints. Costs, bounds and right-hand sides
 /// can be changed, and [`LinearProgram::solve_from`] solves the changed program from the basis of an
-/// earlier solution. A clone shares the coefficients of the constraints with the original.
+/// earlier solution. A clone shares the coefficients of the constraints and the names with the original.
+///
+/// Variables and constraints are numbered from 0 in the order in which they are added. They can have
+/// names besides ([`LinearProgram::add_named_variable`], [`LinearProgram::add_named_constraint`]), and
+/// [`LinearProgram::variable_named`] and [`LinearProgram::constraint_named`] find the numbers.
 #[derive(Clone, Debug)]
 pub struct LinearProgram {
     goal: Goal,
@@ -132,6 +170,8 @@ pub struct LinearProgram {
     rows: Vec<Constraint>,
     /// The number of coefficients in all of them.
     nonzeros: usize,
+    variable_names: Arc<Names>,
+    constraint_names: Arc<Names>,
 }
 
 /// Where a variable or a constraint stands in an [`LpBasis`]. A constraint stands for its
@@ -372,6 +412,8 @@ impl LinearProgram {
             upper: Vec::new(),
             rows: Vec::new(),
             nonzeros: 0,
+            variable_names: Arc::default(),
+            constraint_names: Arc::default(),
         }
     }
 
@@ -400,6 +442,21 @@ impl LinearProgram {
         self.lower.push(lower);
         self.upper.push(upper);
         Ok(self.costs.len() - 1)
+    }
+
+    /// [`LinearProgram::add_variable`] with a name for the variable; [`Error::InvalidArgument`] also if
+    /// another variable has it. A constraint can have the same name.
+    pub fn add_named_variable(
+        &mut self,
+        name: &str,
+        cost: Rational,
+        lower: Option<Rational>,
+        upper: Option<Rational>,
+    ) -> Result<usize> {
+        self.variable_names.check("variable", name)?;
+        let j = self.add_variable(cost, lower, upper)?;
+        Arc::make_mut(&mut self.variable_names).insert(j, name);
+        Ok(j)
     }
 
     /// Adds the constraint `Σ coefficient · x[variable]  relation  rhs`; returns its index.
@@ -438,6 +495,41 @@ impl LinearProgram {
             rhs,
         });
         Ok(row)
+    }
+
+    /// [`LinearProgram::add_constraint`] with a name for the constraint; [`Error::InvalidArgument`] also
+    /// if another constraint has it. A variable can have the same name.
+    pub fn add_named_constraint(
+        &mut self,
+        name: &str,
+        coefficients: impl IntoIterator<Item = (usize, Rational)>,
+        relation: Relation,
+        rhs: Rational,
+    ) -> Result<usize> {
+        self.constraint_names.check("constraint", name)?;
+        let i = self.add_constraint(coefficients, relation, rhs)?;
+        Arc::make_mut(&mut self.constraint_names).insert(i, name);
+        Ok(i)
+    }
+
+    /// The name of variable `j`, if it has one.
+    pub fn variable_name(&self, j: usize) -> Option<&str> {
+        self.variable_names.get(j)
+    }
+
+    /// The name of constraint `i`, if it has one.
+    pub fn constraint_name(&self, i: usize) -> Option<&str> {
+        self.constraint_names.get(i)
+    }
+
+    /// The variable with this name.
+    pub fn variable_named(&self, name: &str) -> Option<usize> {
+        self.variable_names.position(name)
+    }
+
+    /// The constraint with this name.
+    pub fn constraint_named(&self, name: &str) -> Option<usize> {
+        self.constraint_names.position(name)
     }
 
     /// Changes the objective coefficient of variable `j`. [`Error::InvalidArgument`] for an unknown
