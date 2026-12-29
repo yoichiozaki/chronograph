@@ -1092,8 +1092,9 @@ let with_rules = Reasoner::build_with_rules(&dataset, &graphs, Profile::OwlRl, r
   and property hierarchies, every OWL 2 RL construct, individuals) and compares the reasoner
   with [owlrl] 7.6.2 on rdflib, a pinned test dependency: the RDFS entailments of 150 ontologies,
   the OWL 2 RL entailments and inconsistencies of 150 more, and the types owlrl derives for a
-  fresh individual of each class against `is_subclass` (60 ontologies, equal; 15 more with
-  `owl:hasValue`, where the reasoner must be sound). The comparisons leave out what owlrl does
+  fresh individual of each class against `is_subclass` (62 ontologies, equal; 15 more with
+  `owl:hasValue`, where the reasoner must be sound). As owlrl creates no individuals, the fresh
+  ones get the values that their restrictions require, and these values theirs. The comparisons leave out what owlrl does
   differently and check it separately: it adds `rdf:type rdfs:Resource` only for the triples of
   its first round, and skips the last list member in `prp-key`, `eq-diff2`, `eq-diff3` and
   `prp-adp`. The tests skip when owlrl is not installed.
@@ -1136,7 +1137,8 @@ let with_rules = Reasoner::build_with_rules(&dataset, &graphs, Profile::OwlRl, r
   per class without following its interactions with other individuals (above). Of the value that a
   restriction requires they know the types that follow from its class, the hierarchy of properties
   and inverses, but not those from `owl:allValuesFrom`, from an intersection that it is a member of
-  by its conjuncts, or from the existence of a value for an inverse in a class other than `owl:Thing`.
+  by its conjuncts, from the existence of a value for an inverse in a class other than `owl:Thing`, or
+  from its being the same as another value of a functional property or under a maximum cardinality.
 - The datatype rules cover the datatypes that `chronograph.rdf` supports; nothing is concluded about
   the values of literals of others. The class-level rules do not follow the types of literals: a
   class whose instances need a value of two disjoint datatypes is not reported as unsatisfiable.
