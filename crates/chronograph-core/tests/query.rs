@@ -1744,14 +1744,50 @@ fn cypher_unary_plus_requires_a_number() {
 }
 
 #[test]
-fn cypher_logical_operators_check_both_operands() {
-    for text in ["RETURN false AND 1", "RETURN true OR 1"] {
+fn cypher_logical_operators_refuse_other_literals_and_guard_what_follows() {
+    // What cannot be a boolean is an error before the statement runs, wherever it stands.
+    for text in [
+        "RETURN false AND 1",
+        "RETURN true OR 'a'",
+        "RETURN null XOR 1.5",
+        "RETURN NOT []",
+        "MATCH (n) WHERE false AND ({a: 1} OR true) RETURN n",
+        "UNWIND [] AS x RETURN x AND [1]",
+    ] {
         assert!(
             matches!(
                 query(&random_graph(1), text, &BTreeMap::new()),
-                Err(Error::InvalidArgument(_))
+                Err(Error::InvalidArgument(m)) if m.contains("needs a boolean, got a")
             ),
             "{text}"
+        );
+    }
+    // Any other operand is evaluated only if those before it leave the result open.
+    let rows = |text: &str| run(&random_graph(1), text).rows;
+    let guarded = "UNWIND [0, 2, null] AS x RETURN x <> 0 AND 6 / x = 3, x = 0 OR 6 / x = 3";
+    assert_eq!(
+        rows(guarded),
+        [
+            [Value::Bool(false), Value::Bool(true)],
+            [Value::Bool(true), Value::Bool(true)],
+            [Value::Null, Value::Null]
+        ]
+    );
+    let within = "RETURN [x IN [0, 2] WHERE NOT (x = 0 OR 6 / x = 3)] AS none";
+    assert_eq!(rows(within), [[Value::List([].into())]]);
+    for open in [
+        "true AND 1 / 0 = 1",
+        "null AND 1 / 0 = 1",
+        "false OR 1 / 0 = 1",
+    ] {
+        assert!(
+            query(
+                &random_graph(1),
+                &format!("RETURN {open}"),
+                &BTreeMap::new()
+            )
+            .is_err(),
+            "{open}"
         );
     }
 }

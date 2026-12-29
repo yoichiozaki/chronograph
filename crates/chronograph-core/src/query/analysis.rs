@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::syntax::{BinOp, Clause, ClauseKind, Expr, NodePat, Pattern, RemoveItem, SetItem};
-use super::value::err;
+use super::value::{V, err};
 use crate::attrs::Value;
 use crate::error::{Error, Result};
 
@@ -322,9 +322,35 @@ pub(crate) fn missing_param<'e>(e: &'e Expr, params: &BTreeMap<String, Value>) -
     }
 }
 
+/// The name of the logical operator of `e`, if that is one.
+fn logical(e: &Expr) -> Option<&'static str> {
+    match e {
+        Expr::Not(_) => Some("NOT"),
+        Expr::Chain(_, rest) => match rest.first()?.0 {
+            BinOp::And => Some("AND"),
+            BinOp::Or => Some("OR"),
+            BinOp::Xor => Some("XOR"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The type of `e`, if that is a number, a string, a list or a map as it stands there.
+fn literal_kind(e: &Expr) -> Option<&'static str> {
+    match e {
+        Expr::Lit(Value::Bool(_)) => None,
+        Expr::Lit(value) => Some(V::from_value(value).type_name()),
+        Expr::List(_) => Some("list"),
+        Expr::Map(_) => Some("map"),
+        _ => None,
+    }
+}
+
 /// `Error` for a call of an unknown function anywhere in `e`, a call with the wrong number of
-/// arguments or a `*` or `DISTINCT` the function does not take, and an aggregate inside another
-/// one or repeated by a comprehension: checked before any row is evaluated.
+/// arguments or a `*` or `DISTINCT` the function does not take, an aggregate inside another
+/// one or repeated by a comprehension, and an operand that no logical operator takes: checked before
+/// any row is evaluated.
 pub(crate) fn check_functions(e: &Expr) -> Result<()> {
     if let Expr::Call {
         name,
@@ -372,7 +398,14 @@ pub(crate) fn check_functions(e: &Expr) -> Result<()> {
     {
         return Err(err("aggregates are not allowed in a list predicate"));
     }
-    children(e).into_iter().try_for_each(check_functions)
+    let operator = logical(e);
+    for x in children(e) {
+        check_functions(x)?;
+        if let Some((operator, kind)) = operator.zip(literal_kind(x)) {
+            return Err(err(format!("{operator} needs a boolean, got a {kind}")));
+        }
+    }
+    Ok(())
 }
 
 /// How many operators of the chain `first rest...` the chain `e` covers, if the longer one

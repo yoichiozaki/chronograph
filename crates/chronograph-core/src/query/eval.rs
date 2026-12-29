@@ -9,8 +9,9 @@ use super::lists::{ListSet, Side};
 use super::matcher::Condition;
 use super::syntax::{BinOp, Expr, Nth, Quantifier};
 use super::value::{
-    Key, Shared, Slots, V, among, attrs_map, bool_or_null, cmp_with, combined, decimal_to_int,
-    equal, err, float_to_int, has_label, labels, mean, negated, related, sum, truth,
+    Key, Shared, Slots, V, among, attrs_map, bool_or_null, cmp_with, combined, decides,
+    decimal_to_int, equal, err, float_to_int, has_label, labels, mean, negated, related, sum,
+    truth,
 };
 use super::view::GraphView;
 use crate::algorithms::portable;
@@ -140,7 +141,8 @@ impl<'e> Operands<'e> {
     }
 
     /// Takes the value of the operand that was evaluated and returns the next one to evaluate,
-    /// or `None` once `value` is the value of the chain.
+    /// or `None` once `value` is the value of the chain. An operand is skipped if the value
+    /// before it decides the result, so a condition can guard the next one (`x <> 0 AND 1 / x > y`).
     #[inline(never)]
     fn take(&mut self, operand: V) -> Result<Option<&'e Expr>> {
         let op = self.op.take();
@@ -163,10 +165,12 @@ impl<'e> Operands<'e> {
                 }
             };
         }
-        if let Some(((op, next), rest)) = self.rest.split_first() {
+        while let Some(((op, next), rest)) = self.rest.split_first() {
             self.rest = rest;
-            self.op = Some(*op);
-            return Ok(Some(next));
+            if self.comparison || !decides(*op, &self.value)? {
+                self.op = Some(*op);
+                return Ok(Some(next));
+            }
         }
         if self.comparison {
             self.value = bool_or_null(self.related);

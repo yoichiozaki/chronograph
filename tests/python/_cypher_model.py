@@ -262,6 +262,11 @@ class Model:
                 return set(labels) <= set(self.graph.labels(x.id))
             case ("list", operands):
                 return [value(x) for x in operands]
+            case ("bin", "AND" | "OR" as operator, a, b):
+                # The second operand counts only if the first one leaves the result open.
+                first = checked(value(a))
+                decided = operator == "OR"
+                return decided if first is decided else binary(operator, first, value(b))
             case ("bin", operator, a, b):
                 return binary(operator, value(a), value(b))
             case ("index", operand, position):
@@ -532,6 +537,11 @@ def binary(operator: str, a: Any, b: Any) -> Any:
         return b in a if operator == "CONTAINS" else a.startswith(b) if operator == "STARTS WITH" else a.endswith(b)
     if a is None or b is None:
         return None
+    if operator in "/%":
+        if b == 0:
+            raise QueryError("division by zero")
+        quotient = abs(a) // abs(b) * sign(a, 0) * sign(b, 0)
+        return quotient if operator == "/" else a - quotient * b
     result = {"+": a + b, "-": a - b, "*": a * b}[operator]
     if isinstance(result, int) and not -(2**63) <= result < 2**63:
         raise QueryError("overflow")
@@ -717,7 +727,7 @@ class Generator:
         what = self.pick(
             numbers=25, strings=5, text=4, label=5 * bool(node), nodes=4 * bool(node), null=2,
             connect=20 * inner, negate=5 * inner, member=8 * inner, node_in=2 * bool(inner and node and nodes),
-            quantifier=5 * inner, joined=7 * bool(inner and node), exists=5 * inner,
+            quantifier=5 * inner, joined=7 * bool(inner and node), exists=5 * inner, guard=5 * inner,
         )  # fmt: skip
         operators = ["=", "<>", "<", "<=", ">", ">="]
         match what:
@@ -735,6 +745,13 @@ class Generator:
             case "connect":
                 sides = [self.boolean(scope, depth - 1, where=where) for _ in range(2)]
                 return ("bin", rng.choice(["AND", "AND", "OR", "XOR"]), *sides)
+            case "guard":
+                # Without the first condition, the second one would divide by zero.
+                divisor = self.integer(scope, depth - 1)
+                share = ("bin", rng.choice("/%"), ("lit", 6), divisor)
+                condition = ("cmp", share, [(rng.choice(operators), ("lit", rng.randint(-1, 3)))])
+                connective, relation = rng.choice([("AND", "<>"), ("OR", "=")])
+                return ("bin", connective, ("cmp", divisor, [(relation, ("lit", 0))]), condition)
             case "negate":
                 return ("not", self.boolean(scope, depth - 1, where=where))
             case "member":

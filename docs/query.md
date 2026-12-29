@@ -145,7 +145,9 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   errors; `/` truncates); `+` also concatenates strings (with numbers and booleans as text) and
   lists.
 - **Null and logic**: comparisons involving `null` are `null`, `AND`/`OR`/`XOR`/`NOT` use
-  three-valued logic and require boolean or null operands even in `false AND x` and `true OR x`.
+  three-valued logic on booleans. `AND` and `OR` go from left to right and stop when the result is certain,
+  so a condition can guard the next one: `n.y <> 0 AND n.x / n.y > 1`. A number, a string, a list or a map
+  that stands there as such (`false AND 1`) is an error before the query runs.
   `x IN list` is `true` if an item equals `x` and otherwise `null` if comparing
   `x` with an item is `null` (as for a `null` in the list), and `WHERE` keeps only `true`.
   Numbers compare by their exact values across integers and floats

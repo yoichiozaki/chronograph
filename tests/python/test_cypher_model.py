@@ -113,9 +113,6 @@ class AgainstTheGuide(unittest.TestCase):
                 union = generator.rng.choice(["UNION", "UNION ALL"])
                 text = f" {union} ".join(map(write_query, parts))
                 context = f"seed {seed}, directed={graph.directed}\n{graph.nodes}\n{graph.edges}\n{text}"
-                got = answer(snapshot, text)
-                if isinstance(got, tuple) and " BY " in text and ("EXISTS" in text or "]->" in text or "-->" in text):
-                    continue  # (#787)
                 try:
                     rows = [row for part in parts for row in Model(graph).rows(part, [{}])]
                 except QueryError:
