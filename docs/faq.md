@@ -16,7 +16,7 @@ separate notions of time: optional commit timestamps order the versions themselv
 (`commit(message, timestamp=t)`, `snapshot.timestamp`, `timeline()`, `as_of(t)`; see
 [timestamps and time travel](semantics.md#timestamps-and-time-travel)), while time-respecting
 paths read contact times from the `time` (and `duration`) edge attributes of one version:
-`earliest_arrival_times`, `earliest_arrival_path`, `latest_departure_times`,
+`earliest_arrival_times`, `earliest_arrival_path`, `earliest_arrival_legs`, `latest_departure_times`,
 `fastest_temporal_durations`, `shortest_temporal_distances` and `time_window` in
 `chronograph.algorithms` ([temporal paths](library.md#temporal-paths-and-time-windows)).
 

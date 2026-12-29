@@ -564,7 +564,8 @@ class FunctionsAndIndexes(unittest.TestCase):
                     for _ in range(rng.choice([0, 0, 1, 1, 2]) if multigraph else rng.randint(0, 1)):
                         # Weights of 0 and loops too, but no loop where the cores are compared.
                         if u != v or seed % 2:
-                            add(*rng.sample([u, v], 2), rng.randint(0, 5))
+                            x, y = rng.sample([u, v], 2)
+                            add(x, y, weight=rng.randint(0, 5))
                 s = g.commit("random")
                 with self.subTest(seed=seed, directed=directed, multigraph=multigraph):
                     near = cg.sssp(s, "0")

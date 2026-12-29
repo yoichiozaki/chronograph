@@ -251,6 +251,8 @@ flights.add_edge("CTS", "HND", 1, {"time": 420, "duration": 95})
 day = flights.commit("timetable")
 assert alg.earliest_arrival_times(day, "HND", 480) == {"FUK": 675, "HND": 480, "ITM": 550}
 assert alg.earliest_arrival_path(day, "HND", "FUK", 480) == [("HND", "ITM", 480), ("ITM", "FUK", 600)]
+# No parallel edges (None), the second of the times (1), and when the flight lands.
+assert alg.earliest_arrival_legs(day, "HND", "ITM", 490) == [("HND", "ITM", None, 1, 780, 850)]
 assert alg.fastest_temporal_durations(day, "HND") == {"FUK": 120, "HND": 0, "ITM": 70}
 assert alg.latest_departure_times(day, "FUK", 1000) == {"CTS": 420, "FUK": 1000, "HND": 840, "ITM": 900}
 morning = alg.time_window(day, 0, 720)

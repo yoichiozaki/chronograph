@@ -628,7 +628,7 @@ class SpectralTests(unittest.TestCase):
                 x, y = Decimal(p), Decimal(q)
                 value = x + y - (x * x - x * y + y * y).sqrt()
                 row = {"a": Decimal(1), "b": x / (x - value), "c": y / (y - value)}
-                length = sum(t * t for t in row.values()).sqrt()
+                length = sum((t * t for t in row.values()), Decimal(0)).sqrt()
                 return {v: t / length for v, t in row.items()}
 
         for exponent in range(1, 16):
