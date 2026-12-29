@@ -1145,7 +1145,9 @@ mod tests {
         g.add_node("hub").unwrap();
         let first = g.commit("");
         for i in 0..200 {
-            g.add_edge("hub", &format!("n{i}"), 1).unwrap();
+            let leaf = format!("n{i}");
+            g.add_node(&leaf).unwrap();
+            g.add_edge("hub", &leaf, 1).unwrap();
         }
         let second = g.commit("");
         for text in [
