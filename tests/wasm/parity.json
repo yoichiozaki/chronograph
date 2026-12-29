@@ -7,7 +7,7 @@
   {"function": "laplacian_spectrum", "args": {"normalized": true}, "digest": "f8e0d8dc1cbcfae2b91897f3b186ecb1d8677b6dbb69258af7df1b3e3ba88fdd"},
   {"function": "adjacency_spectrum", "args": {"weighted": true}, "digest": "2e358d7b5f53d2d46063d0c1bf1dedb3c42b908b5cb95187baaf47d2b3fef417"},
   {"function": "clustering", "args": {"weighted": true}, "digest": "45d93dccd7d467ee33262ee3c265b66fd68ea10fec062a83555537253dd92e1e"},
-  {"function": "adamic_adar_index", "args": {}, "digest": "a6f17b0092761e0c95f189f2d7fe6231d29fae286b160c98d8962db96aaaa25c"},
+  {"function": "adamic_adar_index", "args": {}, "digest": "2d90dceb4d46b45198fc65a4ad26e3e5c2b0e500302705709c493cb44845adb3"},
   {"function": "effective_diameter", "args": {"log2m": 4, "seed": 1}, "digest": "76bf019fe95696421b36966875eb28e4f2afee2fcab769b4aa4e0417f33ceb08"},
   {"function": "leiden_communities", "args": {"metric": "modularity", "theta": 1.5, "seed": 5}, "digest": "a7252cb061ded13d6ce2ba6a53878d1a4081ff38896155f63eab337694740f1a"},
   {"function": "traveling_salesman_problem", "args": {"method": "simulated_annealing", "seed": 2}, "digest": "f7cfedd80c8b133147daa2c8045b94d509ffb8ae1f0ab0403d910be94e4dd9fa"},

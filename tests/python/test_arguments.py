@@ -519,6 +519,8 @@ class Arguments(unittest.TestCase):
                 too_small = [-(2**128), -(10**5000)]
                 if ("", parameter.name) not in SIGNED:
                     too_small.append(-1)
+                if place in UNBOUNDED:
+                    too_large, too_small = [], []
                 for value, leaf in itertools.product(too_large + too_small, INTEGERS):
                     for _, run in self.wrong(leaf, [value], call, parameter):
                         found.add(place)
@@ -1393,13 +1395,15 @@ LISTS = 'r(X, Y) :- eattr(U, V, "x", X), eattr(U, V, "y", Y).'
 """A Datalog program whose facts hold the lists of a snapshot."""
 RESULTS = {"ExecuteResult", "RepositoryServer"}
 """The classes that the sweeps leave out: a QueryResult, and a server that would have to run."""
-SIGNED = {("", name) for name in ("timestamp", "start", "end", "demand", "subset_key", "offsets")}
+SIGNED = {("", name) for name in ("timestamp", "start", "end", "demand", "subset_key")}
 """The integer parameters that take negative values."""
 WIDE = {
-    *(("", name) for name in ("capacity", "demand", "cutoff", "offsets")),
+    *(("", name) for name in ("capacity", "demand", "cutoff")),
     *(("ego_graph", "radius"), ("power", "k")),
 }
 """The integer parameters of 128 bits, by function (or ``""``) and name."""
+UNBOUNDED = {("circulant_graph", "offsets")}
+"""The integer parameters that take every int."""
 DOCUMENTED: dict[tuple[str, str], tuple[type[Exception], bool]] = {
     **{("", w): (cg.InvalidWeightError, False) for w in ("weight", "default_weight", "weights", "weight_changes")},
     **{("", w): (cg.InvalidWeightError, False) for w in ("edges", "added_edges", "removed_edges")},

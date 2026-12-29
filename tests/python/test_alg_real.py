@@ -208,6 +208,18 @@ def chain(costs: Sequence[float]) -> cg.Snapshot:
     return g.commit()
 
 
+class SignedZeros(unittest.TestCase):
+    def test_spanning_edges_do_not_show_the_order_of_parallel_edges(self) -> None:
+        for keys, forest in itertools.product(("xy", "yx"), (alg.minimum_spanning_edges, alg.maximum_spanning_edges)):
+            g = cg.Graph(directed=False, multigraph=True)
+            g.add_nodes(["a", "b"])
+            for key, weight in zip(keys, (-0.0, 0.0), strict=True):
+                g.add_parallel_edge("a", "b", 1, {"weight": weight}, key=key)
+            ((_, _, weight),) = forest(g.commit())
+            with self.subTest(forest.__name__, keys=keys):
+                self.assertEqual(math.copysign(1.0, weight), 1.0)
+
+
 class LargeCosts(unittest.TestCase):
     def test_integer_cutoffs_are_exact(self) -> None:
         for cost in (2**53, 2**53 + 1, 2**53 + 4, 2**60 + 129, 2**64 - 1):

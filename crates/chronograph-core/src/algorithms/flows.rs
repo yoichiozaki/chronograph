@@ -470,8 +470,8 @@ fn node_connectivity_with_pair(g: &Frozen) -> (usize, Option<(usize, usize)>) {
 }
 
 /// A minimum node cut separating `t` from `s` (which must not be adjacent), or of the whole
-/// graph without `s` and `t`; sorted. `InvalidArgument` when no node cut exists (adjacent `s`
-/// and `t`, a disconnected graph, or a complete graph).
+/// graph without `s` and `t`; sorted. `InvalidArgument` when no node cut exists (equal or adjacent
+/// `s` and `t`, a disconnected graph, or a complete graph).
 pub fn minimum_node_cut(
     snapshot: &Snapshot,
     s: Option<&str>,
@@ -491,6 +491,7 @@ pub fn minimum_node_cut(
     let cut = match (s, t) {
         (Some(s), Some(t)) => {
             let (a, b) = (g.index(s)?, g.index(t)?);
+            distinct(a, b)?;
             cut_between(a, b).ok_or_else(|| {
                 Error::InvalidArgument("there is no node cut between adjacent nodes".into())
             })?
