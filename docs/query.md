@@ -489,8 +489,8 @@ order.
   node that the pattern names before it (`MERGE (a:A {k: 1})-[:OF {k: a.k}]->(:B)`), since creating
   something leaves these alone. But it changes how nodes are connected:
   `MERGE (a:A)-[:R {d: out_degree(a)}]->(:B)` would ask for 0, create the relationship, and ask for
-  1 the next time. So a property that uses `degree`, `in_degree`, `out_degree`, a pattern predicate
-  or an `EXISTS` subquery is an error before the statement runs, whatever the graph. Compute the
+  1 the next time. So a property that uses `degree`, `in_degree`, `out_degree`, a pattern predicate,
+  an `EXISTS` subquery or a pattern comprehension is an error before the statement runs, whatever the graph. Compute the
   value before the clause if the statement does not change it, as in
   `MATCH (h:Hub) WITH h, degree(h) AS d MERGE (:Report {hub: id(h), roads: d})`, or set it
   afterwards: `MERGE (a:A)-[r:R]->(:B) ON CREATE SET r.d = out_degree(a)`. A `SET` may change what

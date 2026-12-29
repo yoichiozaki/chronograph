@@ -914,7 +914,7 @@ fresh build's and are not exposed.
   insertions and rebuilds, with the first such change as the reason, on any removal or change of
   a weight or attribute the query reads; dynamic maintains every change. Queries with a
   [row limit](query.md#results-and-errors) (`max_rows`), pattern
-  predicates or `EXISTS` are evaluated from scratch on every version (`maintained` is `False`,
+  predicates, `EXISTS`, named or shortest paths or pattern comprehensions are evaluated from scratch on every version (`maintained` is `False`,
   every `at` a rebuild with the reason). An update raises an error exactly when `query` does on
   the target.
   An update whose work exceeds its [work budget](#work-budgets) rebuilds with a reason.

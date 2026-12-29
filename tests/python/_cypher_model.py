@@ -17,8 +17,8 @@ Values are those of Python; a node is a :class:`Node` and an edge an :class:`Edg
   ``comprehension name e where map``, ``quantifier which name e where``, ``exists [clause]``, ``pattern pattern`` and
   ``gather pattern where e`` (a pattern comprehension).
 
-The dictionary of the first node of a pattern can also have the name of its ``path`` and be ``shortest``: ``shortestPath``
-or ``allShortestPaths``.
+The dictionary of the first node of a pattern can also have the name of its ``path`` and be ``shortest``:
+``shortestPath`` or ``allShortestPaths``.
 """
 
 from __future__ import annotations
@@ -438,9 +438,7 @@ class Model:
                 longer = Path(path.nodes[:-1] + nodes, path.edges + tuple(edges))
                 yield from self.follow(first, others, longer, joined, used | {*trail}, rest)
 
-    def shortest(
-        self, which: str, relationship: dict[str, Any], at: str, row: Row
-    ) -> Iterator[tuple[str, list[Key]]]:
+    def shortest(self, which: str, relationship: dict[str, Any], at: str, row: Row) -> Iterator[tuple[str, list[Key]]]:
         """The shortest of all trails to each node, the nearest nodes first."""
         low, high = relationship["hops"] or (1, 1)
         trails = [*self.trails({**relationship, "hops": (0, None)}, at, row, frozenset(), [])]
@@ -735,6 +733,8 @@ class Generator:
         self.rng = rng
         self.failing = failing
         self.exhaustive = exhaustive
+        # The variables that a grouped or distinct projection returns. Its ORDER BY and WHERE see them still.
+        self.projected: set[str] = set()
 
     def pick(self, **weights: float) -> str:
         return self.rng.choices(list(weights), list(weights.values()))[0]
@@ -857,7 +857,8 @@ class Generator:
         name, node = self.known(scope, "ints"), self.known(scope, "node")
         what = self.pick(
             constant=20, name=50 * bool(name), property=15 * bool(node), range=5,
-            gather=10 * (depth > 0 and not self.exhaustive), comprehension=15 * (depth > 0), slice=8 * (depth > 0), reverse=4 * (depth > 0),
+            gather=10 * (depth > 0 and not self.exhaustive), comprehension=15 * (depth > 0),
+            slice=8 * (depth > 0), reverse=4 * (depth > 0),
         )  # fmt: skip
         match what:
             case "name":
@@ -956,7 +957,8 @@ class Generator:
         node, nodes, edge = (self.known(scope, kind) for kind in ("node", "nodes", "edge"))
         inner = depth > 0
         what = self.pick(
-            numbers=25, strings=5, text=4, label=5 * bool(node), type=3 * bool(edge), convert=2, nodes=4 * bool(node), null=2,
+            numbers=25, strings=5, text=4, label=5 * bool(node), type=3 * bool(edge), convert=2, nodes=4 * bool(node),
+            null=2,
             connect=20 * inner, negate=5 * inner, member=8 * inner, node_in=2 * bool(inner and node and nodes),
             quantifier=5 * inner, joined=7 * bool(inner and node and not self.exhaustive),
             exists=5 * (inner and not self.exhaustive), guard=5 * inner,
@@ -1065,7 +1067,9 @@ class Generator:
                 lengths += [(2, 2), (2, 3), (3, 3)]
             if shortest:
                 lengths = [(1, None), (1, None), (0, None), (1, 2), (0, 2), (1, 3), (0, 0)]
-            variable = self.chance(0.9) if shortest else not self.exhaustive and self.chance(0.4 if self.failing else 0.2)
+            variable = (
+                self.chance(0.9) if shortest else not self.exhaustive and self.chance(0.4 if self.failing else 0.2)
+            )
             hops = rng.choice(lengths) if variable else None
             kind = "trail" if hops else "edge"
             # An edge of another type can make a graph large enough for a trail that fails at the edges before it.
@@ -1092,7 +1096,7 @@ class Generator:
         if shortest:
             first["shortest"] = shortest
         if new and self.chance(0.6 if shortest else 0.12):
-            first["path"] = self.fresh(scope)
+            first["path"] = self.fresh({*scope, *self.projected})
             scope[first["path"]] = "path"
         return (first, others)
 
@@ -1230,6 +1234,8 @@ class Generator:
         # After grouping or DISTINCT only the columns are left.
         visible = after if grouped or only_distinct else {**scope, **after}
         hidden = {name for e, name in items if e != ("var", name)}
+        if grouped or only_distinct:
+            self.projected = {e[1] for e, _ in items if e[0] == "var"}
         order = []
         for _ in range(rng.randint(1, 2) if self.chance(0.5) else 0):
             what = self.pick(column=60, special=20, other=20)
@@ -1257,6 +1263,7 @@ class Generator:
                     projection["where"] = self.over_item(item, alias, predicate=True)
                 else:
                     order.append((self.over_item(item, alias, predicate=self.chance(0.35)), self.chance(0.4)))
+        self.projected = set()
         return projection, after
 
     def query(self, width: int | None = None) -> list[Tree]:

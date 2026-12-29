@@ -29,7 +29,8 @@ def _index(names: tuple[str, ...], name: str, kind: str) -> int:
 class QueryResult(_ExactPickle):
     """The result of :func:`query`: column names (distinct) and rows of values. Nodes are
     returned as their IDs, edges as ``[u, v]`` lists, variable-length relationships as lists of
-    edges and null as ``None``. Iterating yields one ``{column: value}`` dict per row. The lists and
+    edges, paths as ``{"nodes": [...], "relationships": [...]}`` and null as ``None``.
+    Iterating yields one ``{column: value}`` dict per row. The lists and
     dicts among the values belong to whoever asked for the result."""
 
     columns: tuple[str, ...]
@@ -66,7 +67,8 @@ def query(
 ) -> QueryResult:
     """Runs a read-only query (a subset of openCypher: ``MATCH``, ``OPTIONAL MATCH``, ``WHERE``,
     ``WITH``, ``UNWIND``, ``RETURN``, ``UNION``, ``ORDER BY``, ``SKIP``, ``LIMIT``, aggregation,
-    ``CASE``, list comprehensions, pattern predicates, variable-length patterns) on ``snapshot``;
+    ``CASE``, list and pattern comprehensions, pattern predicates, variable-length patterns, named
+    and shortest paths) on ``snapshot``;
     ``params`` supplies ``$name`` values. The clauses that change the graph raise
     :class:`~chronograph.QuerySyntaxError`: run them with :func:`~chronograph.execute`. Labels
     are the ``label`` / ``labels`` node attributes, relationship types the ``type`` edge
