@@ -1096,6 +1096,7 @@ class Arguments(unittest.TestCase):
             ("sparql.query", "params"),
             ("sparql.query_history", "params"),
             ("sparql.standing_query", "params"),
+            ("sparql.update", "params"),
         }
         fixed.add(("algorithms.relabel_nodes", "mapping"))
         fixed |= {
@@ -1311,6 +1312,11 @@ class Arguments(unittest.TestCase):
             graph.add_edge("a", "b", 1, data)
             return graph.commit().edges(data=True)
 
+        def updated(data: Mapping[Any, Any]) -> object:
+            graph = cg.Graph(multigraph=True)
+            sparql.update(graph, "INSERT DATA { <http://ex/s> <http://ex/p> ?a, ?A }", data)
+            return rdf.serialize(graph.commit())
+
         iris = {"a": "http://ex/1#", "A": "http://ex/2#", "RDF": "http://ex/3#"}
         mappings: list[tuple[str, Callable[[Any], object], dict[str, Any]]] = [
             ("expand a", lambda x: rdf.expand("a:x", x), iris),
@@ -1320,6 +1326,7 @@ class Arguments(unittest.TestCase):
             ("query", lambda x: list(cast(Any, sparql.query(zoo, "SELECT ?a ?A {}", x))), {"a": 1, "A": 2}),
             ("standing", lambda x: sparql.standing_query(zoo, "SELECT ?a ?A {}", x).result, {"a": 1, "A": 2}),
             ("history", lambda x: sparql.query_history(zoo, "SELECT ?a ?A {}", x).spans, {"a": 1, "A": 2}),
+            ("update", updated, {"a": 1, "A": 2}),
             ("add_edge", edited, {"k": 1, "K": {"k": 1, "K": 2}}),
             ("from_edges", lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), {"k": 1, "K": 2}),
             ("within", lambda x: cg.from_edges([("a", "b", 1, {"x": [x]})]).edges(data=True), {"k": 1, "K": 2}),
