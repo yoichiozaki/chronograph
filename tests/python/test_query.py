@@ -196,7 +196,8 @@ class Plans(unittest.TestCase):
         self.assertEqual(cg.explain(s, text, {"id": "b"}, run=True).steps[-1].rows, 1)
         with self.assertRaises(cg.InvalidValueError):
             cg.explain(s, text)
-        self.assertFalse(cg.explain(s, "MATCH (n) RETURN n", max_rows=2).maintained)
+        # A standing query is maintained within its limit.
+        self.assertTrue(cg.explain(s, "MATCH (n) RETURN n", max_rows=2).maintained)
         with self.assertRaises(cg.LimitExceededError):
             cg.explain(s, "MATCH (n) RETURN n", run=True, max_rows=2)
         with self.assertRaises(cg.QuerySyntaxError) as caught:

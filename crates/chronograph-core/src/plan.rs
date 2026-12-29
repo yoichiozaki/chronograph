@@ -22,7 +22,7 @@ pub struct QueryPlan {
 /// One step of a [`QueryPlan`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlanStep {
-    /// What the step does, such as `"match"`, `"start"` or `"expand"` (the guides list them all).
+    /// What the step does, such as `"match"`, `"start"` or `"expand"` (`docs/slow-queries.md` lists them).
     pub kind: &'static str,
     /// The part of the query that it stands for.
     pub part: String,
@@ -38,7 +38,8 @@ pub struct PlanStep {
     pub estimate: Option<u64>,
     /// How many rows the step gave, if the query was run.
     pub rows: Option<u64>,
-    /// How many candidates it looked at, if the query was run and the step has any.
+    /// How many candidates it looked at, if the query was run and the step has any. For a `"service"`:
+    /// how many requests it sent.
     pub tried: Option<u64>,
     /// The steps that it consists of.
     pub steps: Vec<PlanStep>,
@@ -70,6 +71,10 @@ impl fmt::Display for PlanStep {
             write!(f, ", {}", counted(n, "candidate"))?;
         }
         match (self.rows, self.tried) {
+            (Some(rows), Some(tried)) if self.kind == "service" => {
+                let requests = counted(tried, "request");
+                write!(f, "  [{} from {requests}]", counted(rows, "row"))
+            }
             (Some(rows), Some(tried)) => {
                 write!(f, "  [{} from {tried}]", counted(rows, "row"))
             }

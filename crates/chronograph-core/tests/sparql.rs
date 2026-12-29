@@ -7398,6 +7398,90 @@ fn a_service_gives_what_one_query_over_both_graphs_gives() {
 }
 
 #[test]
+fn plans_say_what_a_service_is_asked_for() {
+    let near = parse(
+        "PREFIX : <http://example.org/> :a :p :b, :c . :b :p :d . :far :is <urn:far> .",
+        Format::Turtle,
+    );
+    let far = parse(
+        "PREFIX : <http://example.org/> :b :q 1, 2 . :z :q 3 .",
+        Format::Turtle,
+    );
+    let (options, asked) = remote(&far);
+    let explain = |text: &str, options: &QueryOptions, run| {
+        sparql::explain(&near, &format!("PREFIX : <{EX}> {text}"), options, run)
+    };
+    for (text, expected) in [
+        (
+            "SELECT * { ?s :p ?o SERVICE <urn:far> { ?o :q ?x } }",
+            "\
+?s :p ?o  <- predicate :p, 3 candidates  [3 rows from 3]
+SERVICE <urn:far>  <- asked for ?o ?x, with the values of ?o  [2 rows from 1 request]
+SELECT ?s ?o ?x  [2 rows]
+standing query: not maintained, WHY",
+        ),
+        (
+            "SELECT * { ?s :p ?o OPTIONAL { SERVICE SILENT <urn:far> { ?o :q ?x } FILTER(?x > 1) } }",
+            "\
+?s :p ?o  <- predicate :p, 3 candidates  [3 rows from 3]
+OPTIONAL SERVICE SILENT <urn:far>  <- asked for ?o ?x, with the values of ?o  [3 rows from 1 request]
+  FILTER (?x > 1)
+SELECT ?s ?o ?x  [3 rows]
+standing query: maintained",
+        ),
+        (
+            "SELECT * { :far :is ?g SERVICE ?g { :b :q 1 } }",
+            "\
+:far :is ?g  <- subject :far, 1 candidate  [1 row from 1]
+SERVICE ?g  <- asked whether there are solutions  [1 row from 1 request]
+SELECT ?g  [1 row]
+standing query: not maintained, WHY",
+        ),
+    ] {
+        asked.lock().unwrap().clear();
+        let plan = explain(text, &options, false).unwrap();
+        assert!(asked.lock().unwrap().is_empty(), "{text}");
+        assert!(plan.steps.iter().all(|step| step.rows.is_none()));
+        let plan = explain(text, &options, true).unwrap();
+        let step = &plan.steps[1];
+        assert_eq!((step.kind, step.access), ("service", Some("service")));
+        assert_eq!(step.tried, Some(asked.lock().unwrap().len() as u64));
+        let reason = plan.reason.clone().unwrap_or_default();
+        assert_eq!(plan.to_string(), expected.replace("WHY", &reason));
+        // Without a function it fails as the query does, and so does the standing query.
+        if !text.contains("SILENT") {
+            let none = QueryOptions::default();
+            let full = format!("PREFIX : <{EX}> {text}");
+            let e = sparql::query(&near, &full, &none).unwrap_err().to_string();
+            assert_eq!(explain(text, &none, false).unwrap_err().to_string(), e);
+            assert_eq!(format!("invalid argument: {reason}"), e);
+            let standing = sparql::StandingQuery::build(&near, &full, &none).unwrap_err();
+            assert_eq!(standing.to_string(), e);
+        }
+    }
+    // With SILENT the service is one solution without bindings then.
+    let text = "SELECT * { ?s :p ?o SERVICE SILENT <urn:far> { ?o :q ?x } }";
+    let plan = explain(text, &QueryOptions::default(), true).unwrap();
+    assert_eq!(
+        plan.to_string(),
+        "\
+SERVICE SILENT <urn:far>  <- no function to ask, one solution without bindings  [1 row from 0 requests]
+?s :p ?o  <- predicate :p, 3 candidates  [3 rows from 3]
+SELECT ?s ?o ?x  [3 rows]
+standing query: maintained"
+    );
+    // Each solution that is asked about, in requests of a limited size.
+    let many: String = (0..2500).map(|i| format!(":a :p :n{i} . ")).collect();
+    let near = parse(&format!("PREFIX : <{EX}> {many}"), Format::Turtle);
+    let text = format!("PREFIX : <{EX}> SELECT * {{ ?s :p ?o SERVICE <urn:far> {{ ?o :q ?x }} }}");
+    asked.lock().unwrap().clear();
+    let plan = sparql::explain(&near, &text, &options, true).unwrap();
+    let requests = asked.lock().unwrap().len() as u64;
+    assert!(requests > 1);
+    assert_eq!(plan.steps[1].tried, Some(requests));
+}
+
+#[test]
 fn a_service_gets_a_query_with_the_values_that_are_bound() {
     let near = parse(
         "PREFIX : <http://example.org/> :a :p :x, \"1\"@en--ltr . :b :p :x, _:b, <<( :a :b \"\\n\" )>> .",

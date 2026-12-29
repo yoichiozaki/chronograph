@@ -126,7 +126,7 @@ first query that reads a predicate without a subject or object (`?s :age ?a`) bu
 the snapshot's edge keys, which is kept with the snapshot for the next queries.
 
 `sparql.explain(snapshot, text, ...)` takes the arguments of `query` and shows the plan: the order in which the
-patterns are matched, and how each finds its triples. [Slow queries](slow-queries.md) says how to read it.
+patterns are matched, how each finds its triples, and what a [`SERVICE`](#other-endpoints-service) is asked for. [Slow queries](slow-queries.md) says how to read it.
 
 ### Results formats
 

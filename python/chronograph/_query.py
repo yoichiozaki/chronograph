@@ -96,7 +96,8 @@ class PlanStep:
     number of candidates that the choice was based on, if it is known before the query runs.
 
     Of a plan with ``run=True``, ``rows`` is how many rows the step gave and ``tried`` how many
-    candidates it looked at. ``steps`` are the steps inside this one."""
+    candidates it looked at (for a subquery how often it was evaluated, for a ``"service"`` how many
+    requests it sent). ``steps`` are the steps inside this one."""
 
     kind: str
     part: str

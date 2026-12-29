@@ -666,6 +666,11 @@ impl Walk<'_> {
             kind: "filter",
             ..PlanStep::default()
         };
+        // (The condition of an OPTIONAL is a conjunction, even of one filter.)
+        let fs = match fs {
+            [CExpr::And(es)] if es.len() == 1 => es,
+            fs => fs,
+        };
         let mut texts = Vec::with_capacity(fs.len());
         for f in fs {
             self.exists(f, vars, &mut step.steps)?;

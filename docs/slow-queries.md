@@ -41,7 +41,8 @@ whether a [standing query](standing-queries.md#what-is-maintained) of this text 
 in the way.
 
 The query does not run for this. With `run=True` it does, and each step also says how many rows it gave and
-how many candidates it looked at, as `[15 rows from 30]`. **A step that looks at many candidates and gives few
+how many candidates it looked at, as `[15 rows from 30]`. A subquery (`EXISTS` or a pattern comprehension) and a
+`SERVICE` say how often they were asked instead. **A step that looks at many candidates and gives few
 rows is where the time goes.** So is one that gives many rows of which a later step keeps few.
 
 The plan is a frozen dataclass, `cg.QueryPlan`, with `steps`, `maintained` and `reason`. Each `cg.PlanStep` has
@@ -55,6 +56,13 @@ assert (start.access, start.estimate, start.rows, start.tried) == ("neighbors", 
 assert plan.maintained and plan.reason is None
 ```
 
+The kinds of steps in Cypher are the clauses `"match"`, `"optional match"`, `"unwind"`, `"with"`, `"return"` and
+`"union"`, and inside them `"start"` and `"expand"` (a node of a pattern, and a relationship with the node behind it),
+`"exists"` and `"collect"` (a pattern comprehension). In SPARQL they are `"triple"`, `"path"` and `"term"` (the parts of
+a triple term), `"filter"`, `"join"`, `"optional"`, `"minus"`, `"union"` and its `"branch"`, `"graph"`, `"service"`,
+`"bind"`, `"values"`, `"exists"`, `"group"`, `"order"`, `"distinct"`, `"limit"`, and the form of the query: `"select"`,
+`"ask"`, `"construct"` or `"describe"`.
+
 | `access` in Cypher | Candidates |
 |---|---|
 | `"all nodes"` | every node |
@@ -63,12 +71,48 @@ assert plan.maintained and plan.reason is None
 | `"bound"` | the node that an earlier step has bound |
 | `"per row"` | decided for each row, because the value comes from the row |
 
+`shortestPath` and `allShortestPaths` have the access `"neighbors"` too, and say `a shortest path from a to b`, or
+`to every node` if nothing before them has bound the end. A search to one node stops when it is there, a search to
+every node goes through everything that can be reached, whatever is asked of the end. So bind both ends first:
+
+```python
+ends = "MATCH (a {name: 'Person 0'}), (b {name: 'Person 3'}) MATCH p = shortestPath((a)-[:KNOWS*]->(b)) RETURN length(p)"
+every = "MATCH (a {name: 'Person 0'}) MATCH p = shortestPath((a)-[:KNOWS*]->(b)) WHERE b.age = 23 RETURN length(p)"
+one, all_of_them = (cg.explain(people, text, run=True).steps[1].steps[-1] for text in (ends, every))
+assert (one.lookup, one.tried) == ("a shortest path from a to b", 6)
+assert (all_of_them.lookup, all_of_them.tried) == ("a shortest path from a to every node", 600)
+```
+
 | `access` in SPARQL | Candidates |
 |---|---|
 | `"subject"`, `"object"`, `"ends"` | the triples at a bound subject, object, or both; the number counts the neighbors of the node, in all graphs |
 | `"predicate"` | the triples with this predicate, from an index |
 | `"all triples"` | every triple |
 | `"path"`, `"parts"`, `"graph"` | the ends of a property path, the parts of a triple term, the named graphs |
+| `"service"` | what another endpoint answers: `asked for ?who ?room, with the values of ?who` |
+
+A plan with [`SERVICE`](sparql.md#other-endpoints-service) takes the same `service=function` as the query, and calls it only
+with `run=True`:
+
+```python
+near = rdf.parse("@prefix : <http://ex/> . :ann :age 40 . :bob :age 50 .", "turtle")
+far = rdf.parse("@prefix : <http://ex/> . :ann :office 'A1' . :eve :office 'B2' .", "turtle")
+text = """PREFIX : <http://ex/>
+SELECT ?who ?room { ?who :age ?age SERVICE <http://far/sparql> { ?who :office ?room } }"""
+plan = sparql.explain(near, text, run=True, service=lambda service, query: sparql.select(far, query))
+assert plan.steps[1].tried == 1
+print("\n".join(str(plan).splitlines()[:3]))
+```
+
+```text
+?who :age ?age  <- predicate :age, 2 candidates  [2 rows from 2]
+SERVICE <http://far/sparql>  <- asked for ?who ?room, with the values of ?who  [1 row from 1 request]
+SELECT ?who ?room  [1 row]
+```
+
+`tried` is the number of requests. Without a function, `explain` fails as the query does, and `SERVICE SILENT` is a step
+with one solution and no request. A standing query asks no service: `reason` is the error that it gives, and with `SILENT` it is maintained,
+with that one solution.
 
 ## A condition that hides a lookup
 
@@ -204,7 +248,7 @@ as here, there is no difference.
   that needs the index builds it, and later ones use it: a plan does not show this difference.
 - Without `run=True`, an error that comes from the data, such as text plus a number, does not appear.
 - The last line is about the text of the query. A maintained query is still evaluated again when an update is
-  too large; `stats["reason"]` of the [standing query](standing-queries.md#stats) says so.
+  too large, or while one of its steps gives more rows than [`max_rows`](standing-queries.md#row-limits); `stats["reason"]` of the [standing query](standing-queries.md#stats) says so.
 - The wording of the text can change with any release ([stability](stability.md#what-is-covered)). Programs should read
   the fields.
 
