@@ -182,7 +182,7 @@ fn _rdf_parse(
             })
         })?
         .map_err(rdf_err)?;
-    Ok(PySnapshot { inner })
+    Ok(PySnapshot::from(inner))
 }
 
 /// Reads a document into a workspace with `import` ([`rdf::load_into`] or
@@ -515,7 +515,7 @@ fn _rdf_from_terms(
     let inner = py
         .compute(move || rdf::from_dataset(&Dataset::from_quads(read), work_limit, &message))?
         .map_err(rdf_err)?;
-    Ok(PySnapshot { inner })
+    Ok(PySnapshot::from(inner))
 }
 
 /// A term for rdflib: `(kind, text, language tag, datatype)`, the last `None` for a plain string.

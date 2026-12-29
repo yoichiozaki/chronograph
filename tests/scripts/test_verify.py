@@ -290,7 +290,7 @@ class TestRequirements(unittest.TestCase):
             installed = {name for name, test, bound in pins if test is None or holds[test](minor, int(bound))}
             for row in self.rows:
                 for package in re.findall(
-                    r"\b(NetworkX|rdflib|owlrl|pyshacl|NumPy|SciPy|PyArrow|Polars|pandas)\b", row[0]
+                    r"\b(NetworkX|rdflib|owlrl|pyshacl|NumPy|SciPy|PyArrow|Polars|pandas|pytest)\b", row[0]
                 ):
                     with self.subTest(version, package=package):
                         self.assertEqual(row[column] == "required", package.lower() in installed)
@@ -460,12 +460,13 @@ class RepositoryFiles(unittest.TestCase):
                 )
 
     def test_the_package_has_what_it_imports(self) -> None:
-        files = verify.repository_files("python/chronograph")
+        files = verify.repository_files(*verify.PY_PACKAGES)
         self.assertIn("python/chronograph/py.typed", files)
         for name, text in files.items():
-            for module in re.findall(rb"^from \.(\w+) import|^from chronograph\.(\w+) import", text, re.MULTILINE):
-                found = f"python/chronograph/{b''.join(module).decode()}.py"
-                self.assertTrue({found, f"{found}i"} & files.keys(), f"{name}: {found}")
+            for module in re.findall(rb"^from \.(\w+) import|^from chronograph\.([\w.]+) import", text, re.MULTILINE):
+                found = f"python/chronograph/{b''.join(module).decode().replace('.', '/')}"
+                places = {f"{found}.py", f"{found}.pyi", f"{found}/__init__.py"}
+                self.assertTrue(places & files.keys(), f"{name}: {found}")
 
 
 def record(files: dict[str, bytes], path: str) -> bytes:
@@ -498,6 +499,7 @@ class ArtifactMetadata(unittest.TestCase):
             "Description-Content-Type: text/markdown; charset=UTF-8; variant=GFM",
             *(f"Project-URL: {label}, {url}" for label, url in project["urls"].items()),
         ]
+        self.entry_points = verify.entry_points_text()
         package = ("__init__.py", "_arrow.py", "_native.pyi", "py.typed", "sub/__init__.py")
         core = ("Cargo.toml", "src/lib.rs", "tests/tck.rs", "tests/data/tck/LICENSE", "tests/data/tck/Match1.feature")
         top = ("pyproject.toml", "Cargo.lock", "Cargo.toml", "python/README.md")
@@ -505,6 +507,7 @@ class ArtifactMetadata(unittest.TestCase):
             name: f"{name}\n".encode()
             for name in (
                 *(f"python/chronograph/{name}" for name in package),
+                "python/_chronograph_networkx/__init__.py",
                 *(f"crates/chronograph-core/{name}" for name in core),
                 "crates/chronograph-python/src/lib.rs",
                 *top,
@@ -540,12 +543,13 @@ class ArtifactMetadata(unittest.TestCase):
         body = "\n".join(self.metadata) if description is None else description
         wheel = ["Wheel-Version: 1.0", "Generator: maturin (1.16.0)", "Root-Is-Purelib: false"]
         files: dict[str, bytes | None] = {
-            **{name.removeprefix("python/"): x for name, x in self.at("python/chronograph").items()},
+            **{name.removeprefix("python/"): x for name, x in self.at(*verify.PY_PACKAGES).items()},
             f"chronograph/{module}": b"machine code",
             f"{info}/METADATA": f"{headers}\n\n{body}\n".encode(),
             f"{info}/WHEEL": "\n".join([*wheel, *(f"Tag: {tag}" for tag in tags), ""]).encode(),
             **{f"{info}/licenses/{name}": x for name, x in self.at(*verify.LICENSE_FILES).items()},
             f"{info}/sboms/chronograph-python.cyclonedx.json": b"{}",
+            f"{info}/entry_points.txt": self.entry_points.encode(),
         }
         files |= changed or {}
         written = {name: x for name, x in files.items() if x is not None}
@@ -695,7 +699,7 @@ class ArtifactMetadata(unittest.TestCase):
     def test_a_wheel_has_exactly_the_files_of_the_package(self) -> None:
         self.assertIsNone(self.wheel())
         names = list(self.files)
-        self.assertEqual(len(names), len(self.at("python/chronograph")) + 1 + 3 + len(verify.LICENSE_FILES) + 1)
+        self.assertEqual(len(names), len(self.at(*verify.PY_PACKAGES)) + 1 + 4 + len(verify.LICENSE_FILES) + 1)
         for name in names:
             with self.subTest(missing=name):
                 what = "the extension module" if name == "chronograph/_native.pyd" else name
@@ -706,7 +710,8 @@ class ArtifactMetadata(unittest.TestCase):
             "chronograph/sub/spare.py",
             "chronograph/__pycache__/__init__.cpython-313.pyc",
             "chronograph/_native.pyd.bak",
-            f"{self.info}/entry_points.txt",
+            "_chronograph_networkx/spare.py",
+            f"{self.info}/top_level.txt",
             f"{self.info}/licenses/LICENSE",
             f"{self.release}.data/scripts/chronograph",
             "chronograph_vg.libs/other.dll",
@@ -722,6 +727,25 @@ class ArtifactMetadata(unittest.TestCase):
             with self.subTest(stale=name):
                 problem = f"PROBLEMS: {name} is not that of the repository"
                 self.assertEqual(self.wheel(changed={name: b"old\n"}), problem)
+
+    def test_the_entry_points_are_those_of_the_project(self) -> None:
+        self.assertIn("[networkx.backends]\nchronograph = chronograph._networkx:backend\n", self.entry_points)
+        project = tomllib.loads((REAL_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        packages = project["tool"]["maturin"]["python-packages"]
+        self.assertEqual(verify.PY_PACKAGES, tuple(f"python/{name}" for name in packages))
+        path = f"{self.info}/entry_points.txt"
+        lines = self.entry_points.splitlines()
+        self.assertIsNone(self.wheel(changed={path: "\n\n".join(lines).replace(" = ", "=").encode()}))
+        for changed in (
+            "\n".join(lines[:-1]),
+            self.entry_points.replace(":backend", ":Backend"),
+            self.entry_points.replace("chronograph = ", "Chronograph = "),
+            self.entry_points + "[console_scripts]\nchronograph = chronograph:main\n",
+            "chronograph\n",
+        ):
+            with self.subTest(changed):
+                found = self.wheel(changed={path: changed.encode()}) or ""
+                self.assertRegex(found, "^PROBLEMS: entry_points.txt")
 
     def test_the_record_lists_every_file_with_its_digest(self) -> None:
         self.assertIsNone(self.wheel())
@@ -829,7 +853,7 @@ class ArtifactMetadata(unittest.TestCase):
                 if name not in ("Cargo.toml", "PKG-INFO"):
                     problem = f"PROBLEMS: {name} is not that of the repository"
                     self.assertEqual(self.sdist(changed={name: b"old\n"}), problem)
-        for name in ("STATUS.md", "target/x", "python/chronograph/spare.py", "crates/chronograph-core/notes.txt"):
+        for name in ("STATUS.md", "target/x", "python/other/spare.py", "crates/chronograph-core/notes.txt"):
             with self.subTest(unexpected=name):
                 self.assertEqual(self.sdist(changed={name: b""}), f"PROBLEMS: unexpected {name}")
 
@@ -1328,9 +1352,14 @@ class RunnerGate(unittest.TestCase):
 
     def test_the_instrumented_extension_is_installed_with_the_package(self) -> None:
         package, library = verify.ROOT / "python" / "chronograph", verify.ROOT / "built module"
+        points = '[project.entry-points."tools"]\nfirst = "chronograph:tool"\n'
+        (verify.ROOT / "pyproject.toml").write_text(points, encoding="utf-8")
         (package / "__pycache__").mkdir(parents=True)
         (package / "__pycache__" / "x.pyc").touch()
         (package / "__init__.py").write_text("__version__ = '1.2'\n", encoding="utf-8")
+        other = verify.ROOT / "python" / "_chronograph_networkx"
+        other.mkdir()
+        (other / "__init__.py").write_text("name = 'other'\n", encoding="utf-8")
         library.write_bytes(b"machine code")
         venv.create(verify.ROOT / "venv")
         py = verify.venv_python(verify.ROOT / "venv")
@@ -1341,15 +1370,18 @@ class RunnerGate(unittest.TestCase):
                     done, expected, (verify.ROOT / self.runner.results[-1].log).read_text(encoding="utf-8")
                 )
         look = (
-            "import chronograph, importlib.metadata, pathlib\n"
+            "import _chronograph_networkx, chronograph, importlib.metadata, pathlib\n"
+            "(point,) = importlib.metadata.entry_points(group='tools')\n"
             "print(importlib.metadata.version('chronograph-vg'), chronograph.__version__)\n"
+            "print(_chronograph_networkx.name, point.name, point.value)\n"
             "for file in sorted(pathlib.Path(chronograph.__file__).parent.iterdir()):\n"
             "    print(file.stem, file.read_bytes() if file.is_file() else '')\n"
         )
         native = "_native" if os.name == "nt" else "_native.abi3"
         self.assertEqual(
             verify.capture([py, "-I", "-B", "-c", look]).stdout.replace("__pycache__ \n", ""),
-            f"1.2 1.2\n__init__ {(package / '__init__.py').read_bytes()!r}\n{native} b'machine code'\n",
+            "1.2 1.2\nother first chronograph:tool\n"
+            f"__init__ {(package / '__init__.py').read_bytes()!r}\n{native} b'machine code'\n",
         )
 
 

@@ -430,8 +430,10 @@ def from_networkx(
     ``networkx.MultiGraph`` or ``networkx.MultiDiGraph`` becomes a multigraph whose parallel edges
     keep their keys (converted with ``str``).
     """
-    # hasattr, unlike isinstance and the protocol, also finds what a proxy forwards.
-    if not all(hasattr(graph, name) for name in ("nodes", "edges", "is_directed", "is_multigraph")):
+    # hasattr, unlike isinstance and the protocol, also finds what a proxy forwards. (A version has all of
+    # these names, too, but nodes and edges are methods there.)
+    names = ("nodes", "edges", "is_directed", "is_multigraph")
+    if isinstance(graph, Snapshot) or not all(hasattr(graph, name) for name in names):
         raise TypeError(f"graph must be a NetworkX graph, not {type(graph).__name__}")
     weight, attributes = _text_or_none("weight", weight), _switch("attributes", attributes)
     if not (node_id is None or callable(node_id)):

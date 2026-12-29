@@ -308,7 +308,7 @@ impl PyRepository {
     fn load(&self, py: Python<'_>, commit_id: &str) -> PyResult<PySnapshot> {
         let (repo, id) = (&self.inner, parse_id(commit_id)?);
         let inner = py.compute(move || repo.load(id)).py()?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     /// The commits of ``commit_id``'s history, oldest first: every commit once and after those it
@@ -385,7 +385,7 @@ impl PyRepository {
     fn checkout(&self, py: Python<'_>, name: &str) -> PyResult<PySnapshot> {
         let repo = &self.inner;
         let inner = py.compute(move || repo.checkout(name)).py()?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     /// Stores ``snapshot`` and points ref ``name`` at it, provided the ref still points at
@@ -432,7 +432,7 @@ impl PyRepository {
         let inner = Resolve::read(resolve)?.run_with(py, implied_nodes, move |options| {
             repo.publish_checked(name, &snap, base, options, |version| check.ask(version))
         })?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     /// Serializable read-modify-write of ref ``name``: ``edit(tip)`` receives the ref's tip
@@ -447,7 +447,7 @@ impl PyRepository {
         let repo = &self.inner;
         let edit = |tip: Option<&core::Snapshot>| {
             program(|py| {
-                let arg = tip.map(|t| PySnapshot { inner: t.clone() });
+                let arg = tip.map(|t| PySnapshot::from(t.clone()));
                 let out = edit.bind(py).call1((arg,))?;
                 match out.cast::<PySnapshot>() {
                     Ok(snap) => Ok(snap.get().inner.clone()),
@@ -459,7 +459,7 @@ impl PyRepository {
             })
         };
         let inner = py.compute(|| repo.update(name, edit))??;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     /// A context manager for one change of ref ``name``: entering returns a Graph branched
@@ -682,7 +682,7 @@ impl PyRepository {
     ) -> PyResult<PySnapshot> {
         let repo = &self.inner;
         let inner = py.compute(move || repo.compact_ref(name, keep_last)).py()?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     /// Forgets the versions this handle remembers (see the class documentation), releasing
@@ -989,9 +989,7 @@ impl Check {
             return Ok(());
         };
         program(|py| {
-            let version = PySnapshot {
-                inner: version.clone(),
-            };
+            let version = PySnapshot::from(version.clone());
             let answer = function.bind(py).call1((version,))?;
             match answer.cast::<PyBool>() {
                 Ok(answer) if answer.is_true() => Ok(()),
@@ -1147,7 +1145,7 @@ impl PyTransaction {
     #[getter]
     fn snapshot(&self) -> Option<PySnapshot> {
         match &self.state {
-            TxState::Committed(Some(s)) => Some(PySnapshot { inner: s.clone() }),
+            TxState::Committed(Some(s)) => Some(PySnapshot::from(s.clone())),
             _ => None,
         }
     }

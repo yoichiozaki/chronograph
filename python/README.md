@@ -73,6 +73,23 @@ The baseline stays as it is, and so does every other version. The
 same jobs are done with NetworkX, igraph, NetworKit, SciPy, Git, rdflib, Oxigraph and others, what is hard about
 that, what you gain here, and when to take the other tool.
 
+## Code written for NetworkX
+
+Installed next to NetworkX, the package is a [backend](https://yoichiozaki.github.io/chronograph/docs/networkx.html) of it:
+247 functions run natively in code that stays as it is, and give what NetworkX gives. A version is a graph for them, too.
+
+```python
+import chronograph as cg
+import networkx as nx
+
+roads = nx.Graph([("a", "b"), ("b", "c"), ("a", "c"), ("c", "d")])
+assert nx.shortest_path(roads, "a", "d", backend="chronograph") == ["a", "c", "d"]
+
+closed = cg.from_networkx(roads).branch()
+closed.remove_edge("a", "c")
+assert nx.shortest_path(closed.commit("closed"), "a", "d") == ["a", "b", "c", "d"]
+```
+
 ## What you get
 
 - **Versions**: [diffs and three-way merges](https://yoichiozaki.github.io/chronograph/docs/semantics.html)

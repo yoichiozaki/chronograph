@@ -24,11 +24,17 @@ PACKAGES = ROOT / "build" / "devpkg"
 
 
 def assemble(library: Path, packages: Path) -> None:
-    """Puts the Python files and the extension module together as an importable package."""
-    package = packages / "chronograph"
-    shutil.rmtree(package, ignore_errors=True)
-    shutil.copytree(ROOT / "python" / "chronograph", package, ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copy2(library, package / ("_native.pyd" if os.name == "nt" else "_native.abi3.so"))
+    """Puts the Python files and the extension module together as an importable package, with the metadata by
+    which other packages find its entry points."""
+    for package in verify.PY_PACKAGES:
+        target = packages / Path(package).name
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(ROOT / package, target, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy2(library, packages / "chronograph" / ("_native.pyd" if os.name == "nt" else "_native.abi3.so"))
+    metadata = packages / "chronograph_dev.dist-info"
+    metadata.mkdir(exist_ok=True)
+    (metadata / "METADATA").write_text("Metadata-Version: 2.1\nName: chronograph-dev\nVersion: 0\n", encoding="utf-8")
+    (metadata / "entry_points.txt").write_text(verify.entry_points_text(), encoding="utf-8")
 
 
 def main(arguments: list[str]) -> int:

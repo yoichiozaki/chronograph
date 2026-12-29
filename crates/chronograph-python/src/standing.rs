@@ -125,9 +125,7 @@ impl PyStandingQuery {
     /// The snapshot this standing query describes.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// The standing query for a descendant snapshot (or the same version).

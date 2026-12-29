@@ -43,9 +43,7 @@ impl PySpanningForest {
     /// The snapshot this index describes.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// Number of edges in the forest: nodes minus trees (connected components).

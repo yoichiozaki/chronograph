@@ -8,7 +8,8 @@ seeded random graphs. Where the [incremental indexes](algorithms.md) keep a few 
 across versions, this library answers any question about one version: every call recomputes from
 the snapshot, which never changes. On 22 functions measured against NetworkX 3.7 on the same
 graphs it returned the same results 3.1–152× faster
-([performance](performance.md#algorithm-library-against-networkx-03)). The parameters, defaults and
+([performance](performance.md#algorithm-library-against-networkx-03)). Code that calls NetworkX itself
+can run on Chronograph as it is: that is the [NetworkX backend](networkx.md). The parameters, defaults and
 return types are in the API reference of
 [algorithms](https://yoichiozaki.github.io/chronograph/docs/reference/algorithms.html) and
 [generators](https://yoichiozaki.github.io/chronograph/docs/reference/generators.html). NetworKit
@@ -280,7 +281,7 @@ not undo a reachable pair. `effective_diameter` interpolates on that same sequen
 | `biconnected_components`, `biconnected_component_edges`, `is_biconnected`, `articulation_points`, `bridges` | Iterative Hopcroft–Tarjan | `O(n + m)` for the search; add `O(m log n)` to sort the biconnected node or edge lists |
 | `isolates`, `is_isolate`, `number_of_isolates` | Degree scan | `O(n)` |
 | `edge_connectivity`, `minimum_edge_cut` | Unit-capacity flows from one node to every other (`n - 1`; `n` around a cycle of all nodes if directed), or one flow between `s` and `t` | `O(n · maxflow)` |
-| `node_connectivity`, `minimum_node_cut` | Flows on the split network: Esfahanian–Hakimi on undirected graphs (`n - 1 - δ + δ(δ - 1)/2` pairs for the minimum degree `δ`), every ordered non-adjacent pair on directed ones, or one flow between `s` and `t` | `O((n + δ^2) · maxflow)` undirected, `O(n^2 · maxflow)` directed |
+| `node_connectivity`, `minimum_node_cut` | Flows on the split network: Esfahanian–Hakimi (`n - 1 - δ + δ(δ - 1)/2` pairs for the minimum degree `δ`, at most `2n + δ^2/4` on directed graphs, where `δ` counts both directions), or one flow between `s` and `t` | `O((n + δ^2) · maxflow)` |
 
 ## Centrality
 
@@ -604,7 +605,8 @@ assert cost == 7 and flow == [("a", "t", 1), ("s", "a", 1), ("s", "t", 1)]
 
 The library follows NetworkX's definitions and, where its implementation is deterministic, its
 exact results. It departs from it where NetworkX depends on hash order or randomness, raises on
-inputs with a sensible answer, or has a bug:
+inputs with a sensible answer, or has a bug. (The [NetworkX backend](networkx.md) does not: it offers
+only what gives the results of NetworkX, in the same order.)
 
 - Ties are broken by node ID where NetworkX depends on set or dict iteration order
   (`greedy_tsp`, `tournament_hamiltonian_path`, `treewidth_min_degree`, Girvan–Newman edge

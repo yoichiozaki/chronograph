@@ -45,25 +45,26 @@ other tools"):
 | what web services send | JSON-LD 1.1, without a network connection (#723) |
 | standing queries in Cypher only | in SPARQL as well (#724) |
 | Git merges graphs by lines | `python -m chronograph` `text`, `diff` and `merge` (#725) |
-| code for NetworkX has to be rewritten | a backend (#720), in a pull request of its own |
+| code for NetworkX has to be rewritten | a backend for 247 of its functions, for which every version is a graph (#720) |
 
-**Shown** on [a page](docs/alternatives.md) with eighteen jobs: how others do each, what is hard about that, what this library
+**Shown** on [a page](docs/alternatives.md) with nineteen jobs: how others do each, what is hard about that, what this library
 does instead, what one gains, and when to take the other tool. `scripts/bench_alternatives.py` does most of them with fifteen
 tools and compares the answers; CI does that with every push. The guide of each feature leads to its job. A
 [live page](https://yoichiozaki.github.io/chronograph/demo/beside/) does one job twice at the same time in the browser.
 
-**Measured** in run 52422334076 (AMD EPYC 7763, medians of five processes), each against the fastest of the others:
+**Measured** in run 52532748241 (AMD EPYC 9V74, medians of five processes), each against the fastest of the others:
 
 | | Chronograph | The best of the others |
 |---|---:|---|
-| a scenario of ten changes, and which distances change | 0.051 ms | NetworKit 0.12 ms |
-| one change of a stream, and a distance after it | 5.8 µs | NetworKit 4.9 µs |
+| a scenario of ten changes, and which distances change | 0.043 ms | NetworKit 0.085 ms |
+| one change of a stream, and a distance after it | 4.9 µs | NetworKit 4.1 µs |
 | memory for one more version | 15 KiB | pyrsistent 13 KiB |
-| what has changed between two versions | 0.0033 ms | SciPy 1.5 ms |
-| one more version on disk | 1.3 ms | DoltLite 0.49 ms |
-| the answer of a query after a change: SPARQL, Cypher | 0.13 ms, 0.054 ms | Oxigraph 1.8 ms, Ladybug 2.7 ms |
-| all inferences (OWL 2 RL), a SHACL report after a change | 0.58 ms, 0.018 ms | reasonable 167 ms, pySHACL 281 ms |
-| all distances, PageRank in a graph that does not change | 8.9 ms, 14 ms | NetworKit 5.4 ms, 3.4 ms |
+| what has changed between two versions | 0.0030 ms | SciPy 1.1 ms |
+| one more version on disk | 1.4 ms | DoltLite 0.44 ms |
+| betweenness from 100 nodes in a program for NetworkX | 90 ms | nx-parallel 3,607 ms |
+| the answer of a query after a change: SPARQL, Cypher | 0.10 ms, 0.038 ms | Oxigraph 1.5 ms, Ladybug 2.1 ms |
+| all inferences (OWL 2 RL), a SHACL report after a change | 0.51 ms, 0.011 ms | reasonable 128 ms, pySHACL 181 ms |
+| all distances, PageRank in a graph that does not change | 7.5 ms, 11 ms | NetworKit 5.2 ms, 2.5 ms |
 
 - **What others do better** stands on the page with the names of the tools: age, size beyond memory, SQL, clusters, speed on
   one graph that does not change (NetworKit), OWL 2 DL, integer programs, drawing.

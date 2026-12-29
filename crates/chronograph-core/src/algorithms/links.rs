@@ -246,6 +246,26 @@ pub fn simrank_similarity(
 ) -> Result<NodeMap<NodeMap<f64>>> {
     check_probability("importance_factor", importance_factor)?;
     super::check_positive("tolerance", tolerance)?;
+    let close = |old: f64, new: f64| (new - old).abs() <= tolerance * (1.0 + old.abs());
+    let sim = simrank(snapshot, importance_factor, max_iterations, weighted, close)?;
+    let sim = sim.ok_or(Error::NoConvergence(max_iterations))?;
+    let g = snapshot.frozen();
+    let n = g.n();
+    Ok(to_map(
+        &g,
+        (0..n).map(|u| (u, to_map(&g, (0..n).map(|v| (v, sim[u * n + v]))))),
+    ))
+}
+
+/// The similarities of [`simrank_similarity`] as the rows of a matrix, once `close` holds for every old and new
+/// value. None if that takes more iterations.
+pub(super) fn simrank(
+    snapshot: &Snapshot,
+    importance_factor: f64,
+    max_iterations: u32,
+    weighted: bool,
+    close: impl Fn(f64, f64) -> bool,
+) -> Result<Option<Vec<f64>>> {
     let g = snapshot.frozen();
     let n = g.n();
     // Normalized in-weights per node: a node's in-neighbors and their shares.
@@ -272,7 +292,9 @@ pub fn simrank_similarity(
     }
     let mut tmp = vec![0.0f64; n * n];
     let mut next = vec![0.0f64; n * n];
-    let mut converged = n == 0;
+    if n == 0 {
+        return Ok(Some(sim));
+    }
     for _ in 0..max_iterations {
         // tmp[a][v] = sum over b in I(v) of share(b) * sim[a][b]
         for a in 0..n {
@@ -297,21 +319,11 @@ pub fn simrank_similarity(
                 };
             }
         }
-        let close = next
-            .iter()
-            .zip(&sim)
-            .all(|(new, old)| (new - old).abs() <= tolerance * (1.0 + old.abs()));
+        let settled = sim.iter().zip(&next).all(|(&old, &new)| close(old, new));
         std::mem::swap(&mut sim, &mut next);
-        if close {
-            converged = true;
-            break;
+        if settled {
+            return Ok(Some(sim));
         }
     }
-    if !converged {
-        return Err(Error::NoConvergence(max_iterations));
-    }
-    Ok(to_map(
-        &g,
-        (0..n).map(|u| (u, to_map(&g, (0..n).map(|v| (v, sim[u * n + v]))))),
-    ))
+    Ok(None)
 }
