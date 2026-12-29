@@ -81,8 +81,10 @@ class Standing(unittest.TestCase):
         with self.assertRaises(cg.LimitExceededError):
             limited.at(child)
         self.assertEqual(limited.result, sparql.query(base, text))
+        same = limited.changes(sparql.standing_query(base, text))
+        self.assertEqual((same.added.rows, same.removed.rows), ((), ()))
         with self.assertRaises(cg.IndexMismatchError):
-            limited.changes(sparql.standing_query(base, text))
+            limited.changes(sparql.standing_query(base, text, max_solutions=1, now="2026-01-01T00:00:00Z"))
         with self.assertRaises(cg.LineageError):
             limited.at(rdf.parse("", "nt"))
         with self.assertRaises(cg.InvalidValueError):
