@@ -199,6 +199,7 @@ impl Processor<'_> {
             Json {
                 value: Value::Str(extra.into()),
                 at: 0,
+                key_at: 0,
                 size: extra.len(),
             }
         };

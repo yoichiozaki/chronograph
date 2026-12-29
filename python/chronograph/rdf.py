@@ -33,7 +33,7 @@ import pathlib
 import re
 import sys
 import types
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, SupportsIndex, TypeAlias, TypeVar, overload
 
@@ -310,6 +310,7 @@ def parse(
     contexts: Mapping[str, JsonLdContext] | None = None,
     expand_context: JsonLdContext | list[object] | None = None,
     rdf_direction: RdfDirection | None = None,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object] = "ignore",
 ) -> Snapshot:
     """The snapshot of an RDF document: the root of a new lineage (a directed multigraph),
     committed with ``message``. ``format`` may be omitted for a path with a known extension.
@@ -321,11 +322,17 @@ def parse(
     ``expand_context`` supplies an initial context (a URL, JSON text, dict or list).
     ``rdf_direction`` maps ``@direction`` to RDF; by default JSON-LD 1.1 ignores it.
 
+    JSON-LD and RDF/XML can silently omit statements. Set ``dropped="error"`` to raise
+    :class:`~chronograph.RdfSyntaxError` at the first omission, or pass a callable to receive
+    a dictionary for each of the first 100: ``reason``, ``value``, ``line``, ``column``,
+    ``offset`` and the total ``count``. The default ``"ignore"`` keeps the usual result.
+
     :class:`~chronograph.RdfSyntaxError` (with ``line``, ``column`` and ``offset``) for
     malformed input, :class:`~chronograph.LimitExceededError` when the work limit is exceeded.
     """
     data, fmt = _read(source, format)
-    return _rdf_parse(data, fmt, base, message, work_limit, _jsonld_read(contexts, expand_context, rdf_direction))
+    ld = _jsonld_read(contexts, expand_context, rdf_direction)
+    return _rdf_parse(data, fmt, base, message, work_limit, ld, dropped=dropped)
 
 
 def parse_dataset(
@@ -336,6 +343,7 @@ def parse_dataset(
     contexts: Mapping[str, JsonLdContext] | None = None,
     expand_context: JsonLdContext | list[object] | None = None,
     rdf_direction: RdfDirection | None = None,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object] = "ignore",
 ) -> list[Quad]:
     """The quads of an RDF document in document order, without building a snapshot. Blank
     nodes keep the document's labels (Turtle, TriG and RDF/XML label the others ``g0``, ``g1``,
@@ -344,7 +352,7 @@ def parse_dataset(
     quads. Options and errors as for :func:`parse`."""
     data, fmt = _read(source, format)
     ld = _jsonld_read(contexts, expand_context, rdf_direction)
-    return [Quad(*q) for q in _watched(_rdf_parse_quads(data, fmt, base, ld))]
+    return [Quad(*q) for q in _watched(_rdf_parse_quads(data, fmt, base, ld, dropped=dropped))]
 
 
 def load_into(
@@ -357,6 +365,7 @@ def load_into(
     contexts: Mapping[str, JsonLdContext] | None = None,
     expand_context: JsonLdContext | list[object] | None = None,
     rdf_direction: RdfDirection | None = None,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object] = "ignore",
 ) -> None:
     """Replaces the content of ``graph`` (a directed multigraph workspace) with a document,
     changing only what differs: the next commit's :func:`~chronograph.diff` is exactly the
@@ -364,7 +373,8 @@ def load_into(
     on error ``graph`` is unchanged. Arguments and errors as for :func:`parse`;
     :class:`~chronograph.GraphKindError` if ``graph`` is not a directed multigraph."""
     data, fmt = _read(source, format)
-    _rdf_load_into(graph, data, fmt, base, work_limit, _jsonld_read(contexts, expand_context, rdf_direction))
+    ld = _jsonld_read(contexts, expand_context, rdf_direction)
+    _rdf_load_into(graph, data, fmt, base, work_limit, ld, dropped=dropped)
 
 
 def append_into(
@@ -377,6 +387,7 @@ def append_into(
     contexts: Mapping[str, JsonLdContext] | None = None,
     expand_context: JsonLdContext | list[object] | None = None,
     rdf_direction: RdfDirection | None = None,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object] = "ignore",
 ) -> None:
     """Adds a document to the content of ``graph`` (a directed multigraph workspace). The result is
     the RDF merge of the two: blank nodes, ``base`` and prefixes are local to a document, so its
@@ -392,7 +403,8 @@ def append_into(
     the blank nodes that the document brings or concerns. Arguments and errors as for
     :func:`load_into`."""
     data, fmt = _read(source, format)
-    _rdf_append_into(graph, data, fmt, base, work_limit, _jsonld_read(contexts, expand_context, rdf_direction))
+    ld = _jsonld_read(contexts, expand_context, rdf_direction)
+    _rdf_append_into(graph, data, fmt, base, work_limit, ld, dropped=dropped)
 
 
 def _entries(name: str, mapping: Mapping[str, _V] | None) -> Iterable[tuple[str, _V]]:
@@ -533,20 +545,21 @@ def canonicalize(
     contexts: Mapping[str, JsonLdContext] | None = None,
     expand_context: JsonLdContext | list[object] | None = None,
     rdf_direction: RdfDirection | None = None,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object] = "ignore",
 ) -> str:
     """The RDFC-1.0 canonical N-Quads of a snapshot or a document: isomorphic datasets give
     equal text. ``hash`` is the RDFC-1.0 hash algorithm; ``work_limit`` bounds the work
     (default ``1_000_000 + 1_000`` per blank node) and :class:`~chronograph.LimitExceededError`
-    says when it is exceeded. ``format``, ``base`` and the JSON-LD options are for documents,
+    says when it is exceeded. ``format``, ``base``, ``dropped`` and the JSON-LD options are for documents,
     as for :func:`parse`."""
     ld = _jsonld_read(contexts, expand_context, rdf_direction)
     if isinstance(source, Snapshot):
         _no_document(format, base)
         if ld is not None:
             raise InvalidValueError("JSON-LD options are for documents, and a snapshot is given")
-        return _rdf_canonicalize(source, None, None, hash, work_limit)
+        return _rdf_canonicalize(source, None, None, hash, work_limit, dropped=dropped)
     data, fmt = _read(source, format)
-    return _rdf_canonicalize(data, fmt, base, hash, work_limit, ld)
+    return _rdf_canonicalize(data, fmt, base, hash, work_limit, ld, dropped=dropped)
 
 
 def quads(snapshot: Snapshot) -> list[Quad]:

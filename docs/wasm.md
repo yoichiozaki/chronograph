@@ -264,9 +264,18 @@ digest, as the content is the same.
 | `release` | `snapshots` ([]), `indexes` ([]), `programs` ([]) | `{released}` |
 | `handles` | | `{snapshots, indexes}`, and `programs` if there are any |
 
-For [JSON-LD 1.1](rdf.md#json-ld-11) (`jsonld`, `json-ld`, `application/ld+json`),
 `rdf_parse`, `rdf_parse_dataset`, `rdf_commit`, `rdf_append` and `rdf_canonicalize` on a
-document accept `contexts` (absolute URL → document with `@context`, as text or an object)
+document accept `dropped` for statements that [JSON-LD or RDF/XML](rdf.md) leaves out:
+
+- `"ignore"` (default): no change to the result.
+- `"error"`: stop with `RdfSyntaxError` at the first omission. No snapshot is registered.
+- `"collect"`: the result also has `dropped_count` (the total) and `dropped` (the first
+  100 entries, each `{reason, value, line, column, offset}`). As for syntax errors, line
+  and column start at one, offset at zero. Column and offset count UTF-16 code units in
+  `data`. If nothing was dropped, the count is zero and the list is empty.
+
+For [JSON-LD 1.1](rdf.md#json-ld-11) (`jsonld`, `json-ld`, `application/ld+json`),
+the same operations accept `contexts` (absolute URL → document with `@context`, as text or an object)
 and `expand_context` (an initial context). The module makes no requests. `rdf_serialize`
 writes expanded JSON-LD and accepts `use_native_types` and `use_rdf_type` (both false by
 default). Readers and writer accept `rdf_direction` (`"i18n-datatype"` or `"compound-literal"`).

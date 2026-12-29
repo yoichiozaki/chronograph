@@ -1339,8 +1339,8 @@ impl Session {
             }
             op if op.starts_with("rdf_") => match crate::rdf::run(op, a, &|k| self.snapshot(a, k))?
             {
-                library::Output::Value(v) => Out::Value(v),
-                library::Output::Snapshot(s) => Out::Snapshot(s),
+                crate::rdf::Output::Fields(fields) => Out::Value(Json::Obj(fields)),
+                crate::rdf::Output::Snapshot(s, extra) => Out::Executed(s, None, extra),
             },
             other => return Err(ApiError::request(format!("unknown op {other:?}"))),
         })

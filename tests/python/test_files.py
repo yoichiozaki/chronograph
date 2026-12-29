@@ -396,6 +396,13 @@ class Files(unittest.TestCase):
         )
         self.assertEqual((rdf.canonicalize(data, "rdfxml"), conflicts), (rdf.canonicalize(theirs, "rdfxml"), []))
 
+    def test_warns_once_about_dropped_statements(self) -> None:
+        path = self.write("lost.jsonld", '{"@id":"urn:s","missing":1,"other":2,"urn:p":"kept"}')
+        text, warning = run("text", path)
+        self.assertEqual(text, '<urn:s> <urn:p> "kept" .\n')
+        self.assertEqual(len(warning.splitlines()), 1)
+        self.assertRegex(warning, r"warning: .*dropped 2 .*unmapped_property.*missing")
+
     def test_json_ld(self) -> None:
         base = """{
   "@context": {"zoo": "http://zoo/", "label": "zoo:label", "near": {"@id": "zoo:near", "@type": "@id"}},

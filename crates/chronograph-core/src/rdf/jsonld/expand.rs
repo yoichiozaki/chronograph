@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::super::{BaseDirection, iri};
 use super::context::{Context, keyword};
 use super::json::{Json, Object, Value};
-use super::{MAX_STEPS, Processor};
+use super::{DropReason, MAX_STEPS, Processor};
 use crate::{Result, cancel};
 
 pub(super) enum Item {
@@ -19,9 +19,9 @@ pub(super) enum Item {
 #[derive(Default)]
 pub(super) struct Node {
     pub at: usize,
-    pub id: Option<String>,
+    pub id: Option<(String, usize)>,
     pub index: Option<String>,
-    pub types: Vec<String>,
+    pub types: Vec<(String, usize)>,
     pub graph: Option<Vec<Item>>,
     pub included: Vec<Item>,
     pub properties: Vec<Property>,
@@ -38,6 +38,7 @@ impl Node {
 
 pub(super) struct Property {
     pub name: String,
+    pub at: usize,
     pub reverse: bool,
     pub values: Vec<Item>,
 }
@@ -47,6 +48,7 @@ pub(super) struct ValueObject {
     pub index: Option<String>,
     pub ty: Option<Rc<str>>,
     pub language: Option<Rc<str>>,
+    pub language_at: usize,
     pub direction: Option<BaseDirection>,
 }
 
@@ -57,6 +59,7 @@ impl ValueObject {
             index: None,
             ty: None,
             language: None,
+            language_at: value.at,
             direction: None,
         }
     }
@@ -94,6 +97,17 @@ struct Entry<'a> {
 }
 
 impl Processor<'_> {
+    pub(super) fn free_floating(&self, value: &Json) -> Result<()> {
+        let text = match &value.value {
+            Value::Str(s) | Value::Number(s) => s.as_ref(),
+            Value::Bool(true) => "true",
+            Value::Bool(false) => "false",
+            Value::Null => "null",
+            Value::Array(_) | Value::Object(_) => "@value",
+        };
+        self.drop_statement(value.at, DropReason::FreeFloating, text)
+    }
+
     pub(super) fn expand(&mut self, doc: &Json) -> Result<Vec<Item>> {
         let context = self.initial()?;
         let mut items = self.element(&context, "", doc, 0, false)?.items();
@@ -121,7 +135,10 @@ impl Processor<'_> {
         }
         self.spend(active.len().saturating_add(8))?;
         match &value.value {
-            Value::Null => Ok(Expanded::Null),
+            Value::Null => {
+                self.drop_statement(value.at, DropReason::NullValue, "null")?;
+                Ok(Expanded::Null)
+            }
             Value::Array(array) => {
                 let mut result = Vec::new();
                 let lists = ctx.has(active, "@list");
@@ -136,7 +153,10 @@ impl Processor<'_> {
                 Ok(Expanded::Array(result))
             }
             Value::Object(map) => self.object(ctx, active, value, map, depth, from_map),
-            _ if active.is_empty() || active == "@graph" => Ok(Expanded::Null),
+            _ if active.is_empty() || active == "@graph" => {
+                self.free_floating(value)?;
+                Ok(Expanded::Null)
+            }
             _ => {
                 let scoped = self.scoped(ctx.clone(), ctx.scope(active), true, value, depth)?;
                 Ok(self.scalar(&scoped, active, value)?.into())
@@ -151,9 +171,12 @@ impl Processor<'_> {
             && let Some(text) = source.string()
         {
             let id = self.iri(ctx, text, ty == Some("@vocab"), true)?;
+            if id.is_none() {
+                self.drop_statement(source.at, DropReason::InvalidIri, text)?;
+            }
             return Ok(id.map(|id| {
                 Item::Node(Box::new(Node {
-                    id: Some(id),
+                    id: Some((id, source.at)),
                     at: source.at,
                     ..Node::default()
                 }))
@@ -226,6 +249,7 @@ impl Processor<'_> {
                     continue;
                 }
                 let Some(name) = self.iri(ctx, key, true, false)? else {
+                    self.drop_statement(value.key_at, DropReason::UnmappedProperty, key)?;
                     continue;
                 };
                 if keyword(&name) {
@@ -258,6 +282,7 @@ impl Processor<'_> {
                         return Err(self.error(value, "colliding keywords"));
                     }
                 } else if !name.contains(':') {
+                    self.drop_statement(value.key_at, DropReason::UnmappedProperty, key)?;
                     continue;
                 }
                 entries.push(Entry {
@@ -292,6 +317,9 @@ impl Processor<'_> {
             .transpose()?;
         if let Some(value) = find("@value") {
             let item = self.value_object(&before_types, value, &entries)?;
+            if active.is_empty() && item.is_some() {
+                self.free_floating(value)?;
+            }
             return Ok(item.filter(|_| !active.is_empty()).into());
         }
         if let Some(set) = find("@set").or_else(|| find("@list")) {
@@ -299,6 +327,9 @@ impl Processor<'_> {
                 return Err(self.error(set, "invalid set or list object"));
             }
             if find("@list").is_some() {
+                if active.is_empty() || active == "@graph" {
+                    self.drop_statement(set.key_at, DropReason::FreeFloating, "@list")?;
+                }
                 if active.is_empty() {
                     return Ok(Expanded::Null);
                 }
@@ -307,10 +338,13 @@ impl Processor<'_> {
             }
             return self.element(&ctx, active, set, depth + 1, false);
         }
-        if entries.len() == 1 && find("@language").is_some() {
-            if let Some(v) = find("@language").filter(|v| v.string().is_none()) {
-                return Err(self.error(v, "invalid language-tagged string"));
+        if entries.len() == 1
+            && let Some(language) = find("@language")
+        {
+            if language.string().is_none() {
+                return Err(self.error(language, "invalid language-tagged string"));
             }
+            self.drop_statement(language.key_at, DropReason::FreeFloating, "@language")?;
             return Ok(Expanded::Null);
         }
         let mut node = Box::new(Node {
@@ -332,10 +366,18 @@ impl Processor<'_> {
                     let id = value
                         .string()
                         .ok_or_else(|| self.error(value, "invalid @id value"))?;
-                    node.id = self.iri(ctx, id, false, true)?;
-                    if node.id.is_none() {
+                    let Some(expanded) = self.iri(ctx, id, false, true)? else {
+                        self.drop_statement(value.at, DropReason::InvalidIri, id)?;
                         return Ok(Expanded::Null);
+                    };
+                    if self.dropped.is_some()
+                        && matches!(active, "" | "@graph" | "@included")
+                        && map.len() == 1 + usize::from(map.contains_key("@context"))
+                        && (expanded.starts_with("_:") || iri::is_absolute(&expanded))
+                    {
+                        self.free_floating(value)?;
                     }
+                    node.id = Some((expanded, value.at));
                 }
                 "@type" => {
                     for item in value.items() {
@@ -343,7 +385,9 @@ impl Processor<'_> {
                             .string()
                             .ok_or_else(|| self.error(item, "invalid type value"))?;
                         if let Some(ty) = self.iri(before_types, ty, true, true)? {
-                            node.types.push(ty);
+                            node.types.push((ty, item.at));
+                        } else {
+                            self.drop_statement(item.at, DropReason::InvalidIri, ty)?;
                         }
                     }
                 }
@@ -392,6 +436,7 @@ impl Processor<'_> {
                         &mut node,
                         Property {
                             name,
+                            at: value.key_at,
                             reverse,
                             values,
                         },
@@ -433,6 +478,7 @@ impl Processor<'_> {
                         .string()
                         .ok_or_else(|| self.error(item, "invalid language-tagged string"))?;
                     v.language = Some(lang.to_ascii_lowercase().into());
+                    v.language_at = item.at;
                 }
                 "@direction" => {
                     let dir = item
@@ -459,6 +505,7 @@ impl Processor<'_> {
                 return Err(self.error(value, "invalid value object value"));
             }
             if value.is_null() {
+                self.drop_statement(value.at, DropReason::NullValue, "null")?;
                 return Ok(None);
             }
             if v.language.is_some() && value.string().is_none() {
@@ -519,6 +566,7 @@ impl Processor<'_> {
             for value in values.items() {
                 cancel::poll();
                 if value.is_null() {
+                    self.drop_statement(value.at, DropReason::NullValue, "null")?;
                     continue;
                 }
                 if value.string().is_none() {
@@ -526,6 +574,7 @@ impl Processor<'_> {
                 }
                 items.push(Item::Value(ValueObject {
                     language: language.clone(),
+                    language_at: values.key_at,
                     direction,
                     ..ValueObject::new(value)
                 }));
@@ -571,12 +620,14 @@ impl Processor<'_> {
                         self.spend(index.len())?;
                         let raw = Json {
                             value: Value::Str(index.as_str().into()),
-                            at: values.at,
+                            at: values.key_at,
+                            key_at: values.key_at,
                             size: index.len(),
                         };
                         if let Some(property_name) = self.iri(ctx, property, true, false)? {
                             node.properties.push(Property {
                                 name: property_name,
+                                at: values.key_at,
                                 reverse: false,
                                 values: self.scalar(ctx, property, &raw)?.into_iter().collect(),
                             });
@@ -592,10 +643,12 @@ impl Processor<'_> {
                             self.spend(index.len())?;
                             node.index = Some(index.clone());
                         } else if has("@id") && node.id.is_none() {
-                            node.id = self.iri(ctx, index, false, true)?;
+                            node.id = self
+                                .iri(ctx, index, false, true)?
+                                .map(|id| (id, values.key_at));
                         } else if has("@type") {
                             self.spend(name.len())?;
-                            node.types.push(name.into());
+                            node.types.push((name.into(), values.key_at));
                         }
                     }
                 }

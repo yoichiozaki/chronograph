@@ -610,6 +610,32 @@ check("JSON-LD uses only supplied contexts and expands named graphs", () => {
   cg.release([snapshot, next.snapshot, more.snapshot, tagged.snapshot]);
 });
 
+check("RDF readers report dropped properties at JavaScript string positions", () => {
+  const data = '{\n"@id":"urn:s","urn:p":"😀","lost":0}';
+  const offset = data.indexOf('"lost"');
+  const column = offset - data.indexOf("\n");
+  const doc = { format: "jsonld", data };
+  const { snapshot } = cg.call("rdf_parse", doc);
+  const handles = [snapshot];
+  for (const op of ["rdf_parse", "rdf_commit", "rdf_append", "rdf_parse_dataset", "rdf_canonicalize"]) {
+    const request = op === "rdf_commit" || op === "rdf_append" ? { ...doc, parent: snapshot } : doc;
+    const result = cg.call(op, { ...request, dropped: "collect" });
+    if (result.snapshot) handles.push(result.snapshot);
+    assert.equal(result.dropped_count, 1);
+    assert.deepEqual(result.dropped, [{ reason: "unmapped_property", value: "lost", line: 2, column, offset }]);
+    assert.throws(() => cg.call(op, { ...request, dropped: "error" }), (e) =>
+      e.name === "RdfSyntaxError" && e.details.line === 2 && e.details.column === column && e.details.offset === offset);
+  }
+  const xml = '<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:">\n' +
+    '<e:p rdf:parseType="Triple"><rdf:Description><e:q>v</e:q></rdf:Description></e:p></rdf:Description>';
+  const parsed = cg.call("rdf_parse_dataset", { format: "rdfxml", data: xml, dropped: "collect" });
+  assert.deepEqual(parsed.quads, []);
+  assert.deepEqual(parsed.dropped, [
+    { reason: "unknown_parse_type", value: "Triple", line: 2, column: 6, offset: xml.indexOf("rdf:parseType") },
+  ]);
+  cg.release(handles);
+});
+
 check("versions of RDF are merged by their triples", () => {
   const nt = (snapshot) => cg.call("rdf_serialize", { snapshot, format: "nt" }).data;
   const v1 = cg.call("rdf_parse", { format: "turtle", data: '<urn:x> <urn:p> "a", "b" . <urn:y> <urn:p> "c" .' });
