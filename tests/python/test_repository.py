@@ -289,6 +289,40 @@ class RepositoryCommands(RepoTest):
             self.cli("push", "copy", server.url, "second", "--token-env", "CHRONOGRAPH_TOKEN")
             self.assertEqual(repo.get_ref("second"), repo.get_ref("main"))
 
+    def test_verify_and_repair(self) -> None:
+        repo = self.repo()
+        line = history(3, 6)
+        repo.publish("main", line[-1], base=None)
+        repo.publish("old", line[1], base=None)
+        copy = repo.clone_to(self.root / "copy")
+        lost, cut = line[3].commit_id, line[1].commit_id
+        self.assertEqual(self.cli("verify", "repo"), "6 intact commits, 0 missing, 0 damaged\n")
+        object_file(repo, lost).unlink()
+        object_file(repo, cut).write_bytes(b"CHRC")
+        out = self.cli("verify", "repo", status=1).splitlines()
+        self.assertEqual(out[0], f"missing {lost}")
+        self.assertRegex(out[1], f"^damaged {cut} .")
+        self.assertEqual(out[2:], [f"ref main {lost}", f"ref old {cut}", "2 intact commits, 1 missing, 1 damaged"])
+        found = json.loads(self.cli("verify", "repo", "--json", "--commit", line[1].commit_id, status=1))
+        self.assertEqual((found["ok"], found["intact"], found["missing"], list(found["damaged"])), (False, 0, [], [cut]))
+        self.cli("verify", "repo", "--commit", line[0].commit_id)
+        self.cli("verify", "repo", "--commit", "main", status=2)
+        self.cli("verify", "gone", status=1)
+        self.cli("repair", "repo", "gone", status=1)
+
+        # The copy lacks one of them, too, and a server has it.
+        object_file(copy, cut).unlink()
+        self.assertEqual(
+            self.cli("repair", "repo", "copy", status=1).splitlines()[0],
+            f"mended {lost}",
+        )
+        whole = self.repo("whole")
+        whole.publish("other", line[-1], base=None)
+        with whole.serve(token="test") as server, mock.patch.dict(os.environ, CHRONOGRAPH_TOKEN="test"):
+            done = json.loads(self.cli("repair", "repo", server.url, "--json"))
+        self.assertEqual((done["mended"], done["ok"], done["intact"], done["refs"]), ([cut], True, 6, {}))
+        self.assertEqual(object_file(repo, cut).read_bytes(), object_file(whole, cut).read_bytes())
+
     def test_closed_pipe(self) -> None:
         repo = self.repo()
         repo.publish("main", cg.Graph().commit(), base=None)
@@ -1726,6 +1760,83 @@ def ref_files(repo: cg.Repository) -> set[str]:
 def everything(repo: cg.Repository) -> dict[pathlib.Path, tuple[bytes, int]]:
     files = [f for f in repo.path.rglob("*") if f.is_file()]
     return {f: (f.read_bytes(), f.stat().st_mtime_ns) for f in files}
+
+
+class Repairs(RepoTest):
+    def test_reports(self) -> None:
+        repo = self.repo()
+        base = cg.Graph().commit("base")
+        side = base.branch().commit("side")
+        tip = cg.merge(base.branch().commit("other"), side, "merge")
+        repo.publish("main", tip, base=None)
+        repo.publish("side", side, base=None)
+        copy = repo.clone_to(self.root / "copy")
+        report = repo.verify()
+        self.assertEqual((report.ok, report.intact, report.missing, report.damaged, report.refs), (True, 4, [], {}, {}))
+        path = object_file(repo, side.commit_id)
+        path.unlink()
+        path.mkdir()
+        looked: list[int] = []
+        report = repo.verify(progress=looked.append)
+        self.assertEqual(looked, [1, 2, 3, 4])
+        self.assertEqual((report.ok, report.intact, report.missing), (False, 3, []))
+        self.assertIn("directory", report.damaged[side.commit_id])
+        self.assertEqual(report.refs, {"main": [side.commit_id], "side": [side.commit_id]})
+        self.assertEqual(report, repo.verify(commit_id=tip.commit_id))
+        self.assertEqual(
+            repr(report), "VerifyReport(intact=3, missing=<0 commits>, damaged=<1 commits>, refs=<2 refs>)"
+        )
+        for source in (tip, copy):
+            with self.subTest(source=type(source)):
+                done = repo.repair(source)
+                self.assertEqual(done.mended, [side.commit_id] if source is tip else [])
+                self.assertEqual(done.left, repo.verify())
+                self.assertTrue(done.left.ok)
+        self.assertEqual(path.read_bytes(), object_file(copy, side.commit_id).read_bytes())
+        self.assertFalse(repo.repair(base).mended)
+
+    def test_a_server_with_a_damaged_repository(self) -> None:
+        line = history(4, 9)
+        served, whole = self.repo("served"), self.repo("whole")
+        for repo in (served, whole):
+            repo.publish("main", line[-1], base=None)
+        lost = [line[2].commit_id, line[6].commit_id]
+        object_file(served, lost[0]).write_bytes(b"")
+        object_file(served, lost[1]).unlink()
+        mine = whole.clone_to(self.root / "mine")
+        for s in (line[4], line[6]):
+            object_file(mine, s.commit_id).unlink()
+        with served.serve() as server:
+            remote = cg.RemoteRepository(server.url)
+            done = mine.repair(remote)
+            self.assertEqual((done.mended, done.left.missing), ([], [lost[1]]))
+            self.assertEqual(mine.repair(whole).mended, sorted([line[4].commit_id, lost[1]]))
+            self.assertEqual(served.repair(mine).mended, sorted(lost))
+            self.assertEqual(cg.Repository.clone_from(remote, self.root / "new").verify().intact, 9)
+
+    def test_arguments_and_exceptions(self) -> None:
+        repo = self.repo()
+        repo.publish("main", history(1, 3)[-1], base=None)
+        with self.assertRaisesRegex(TypeError, "progress must be a function, not int"):
+            repo.verify(progress=3)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(TypeError, "source must be a Repository, a RemoteRepository or a Snapshot, not str"):
+            repo.repair("copy")  # type: ignore[arg-type]
+        with self.assertRaises(cg.InvalidValueError):
+            repo.verify(commit_id="main")
+
+        def stop(looked: int) -> None:
+            if looked == 2:
+                raise KeyError(looked)
+
+        with self.assertRaises(KeyError):
+            repo.verify(progress=stop)
+        with cg.cancellation() as token:
+
+            def cancel(looked: int) -> None:
+                token.cancel()
+
+            with self.assertRaises(cg.ComputationCancelledError):
+                repo.verify(progress=cancel)
 
 
 class GarbageCollection(RepoTest):

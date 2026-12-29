@@ -1156,7 +1156,7 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
   objects of the pickle are shared after loading as well. (In a plain `dict` or `list`, Python's protocol 0
   writes every NaN as `nan`, also in one that such a result inside it shares.)
 - `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes, exact optimization
-  results and the records `DatalogChanges`, `CommitInfo` and `GcReport` return the same object (they
+  results and the records `DatalogChanges`, `CommitInfo`, `GcReport`, `VerifyReport` and `RepairReport` return the same object (they
   are immutable), also inside a container.
 
 ## Repositories
@@ -1181,9 +1181,11 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   `repo.path` is absolute, and the handle, its pickles and its servers keep addressing that
   directory when the working directory changes. The
   [layout and object encoding](format.md#repositories) are documented.
-- `store(snapshot)` writes every commit of the snapshot's history that the repository lacks, each
+- `store(snapshot)` writes the commits of the snapshot's history that the repository lacks, each
   after those it builds on, as an immutable object file named by its commit ID, and returns the
-  commit ID. `load(commit_id)` reads a version back, checking every object it reads against its ID
+  commit ID. It goes back only to the first commit that is stored, because a stored commit has its whole
+  history; if the disk has lost a file, [`repair`](#check-and-repair) puts it back, and `store` does not.
+  `load(commit_id)` reads a version back, checking every object it reads against its ID
   and every rebuilt commit against its object (`SnapshotFormatError` for corrupted data,
   `CommitNotFoundError` for a missing commit). It reads only what the handle does not remember (see
   below): a version stored or loaded through the handle is returned from memory, and a history is
@@ -1202,7 +1204,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   the history of `b` holds `a`, by reading only the headers of the objects in between, without
   checking their hashes; headers that lead round in circles, which only corruption can make them do,
   raise `SnapshotFormatError` here, in replication and from a server. Objects are never modified,
-  and only [garbage collection](#garbage-collection) deletes them.
+  only [garbage collection](#garbage-collection) deletes them, and only [`repair`](#check-and-repair)
+  replaces one that is damaged.
 - A handle remembers the versions it stored or loaded and keeps **one lineage per history**: loading
   a version that shares a stored commit with a remembered one continues the remembered lineage
   (newer commits are rebuilt on it), so versions loaded through one handle can be diffed, merged and
@@ -1319,7 +1322,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   The remote is another `Repository` (a directory on a local, shared or network file system) or
   a `RemoteRepository` reached over HTTP (see [below](#replication-over-http)). Every copied
   object is checked against its ID and against the history the source listed, and objects
-  arrive after those they build on. A ref moves only to a commit whose history holds the one it
+  arrive after those they build on. Nothing is copied that a stored commit builds on, so a transfer does not
+  mend a [damaged repository](#check-and-repair). A ref moves only to a commit whose history holds the one it
   points to (a **fast-forward**), so nothing that was published gets lost; any other move raises
   `NotFastForwardError` (`.current`, `.new`): load the fetched tip, then merge the two or
   `rebase(local, remote_tip)`, publish and push again. `merge(remote_tip, local)` is a child of the
@@ -1413,6 +1417,40 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   shorten every ref whose history holds it, and collect with `min_age_seconds=0`; then do the same
   in every copy of the repository. This deletes files and does not overwrite the storage they were
   in.
+
+### Check and repair
+
+A stored commit has its whole history, and `store`, `publish` and all transfers rely on that: they stop at the
+first commit that is there. A disk can lose a file or change it all the same. Then these functions report
+success, and the hole stays until somebody reads that commit.
+
+- `verify(*, commit_id=None, progress=None)` reads every commit that a ref reaches, or the history of
+  `commit_id`, and checks each: its content against its ID, its format, and whether the commits that it
+  builds on are stored. It changes nothing and returns a `VerifyReport`: `ok`, the number of `intact`
+  commits, the IDs that are `missing` (sorted), the `damaged` ones (a dict from the ID to what is wrong), and
+  in `refs` which refs lead to which of them. A `commit_id` that is not stored is one that is missing.
+  A check takes as long as reading all these files. `progress(n)` is called after each commit with the number
+  of commits looked at so far, and its exception ends the call, as does a
+  [cancelled block](#cancellation-and-time-limits).
+- **What is behind a hole is not known.** Nothing tells what a missing or damaged commit builds on. What only
+  that leads to is neither counted nor checked until the commit is mended.
+- **What it does not check.** A commit can be intact and still not fit its parent, if a program has forged
+  it: only `load` through a fresh handle tries that. Commits that no ref reaches are checked only with
+  `commit_id`. A damaged ref raises `SnapshotFormatError`, and a file that cannot be read for a reason that says
+  nothing about its content (a missing right) raises `RepositoryError`.
+- `repair(source)` puts back what `verify` finds on the histories of the refs and `source` has: another
+  `Repository`, a `RemoteRepository`, or a `Snapshot`, which has its own history. The refs of `source` do not
+  matter, and it may be damaged itself, in other places. Every commit is checked before it is written, and
+  then the commits it builds on are checked and mended, too, so one call mends what is behind a hole. The
+  file of a damaged commit is replaced in one step and never deleted before the good one is there. No
+  ref moves. The `RepairReport` has the IDs in `mended`, and in `left` the report of what is still missing or
+  damaged.
+- Others can read and write during both. A repair and a garbage collection wait for each other
+  (`RepositoryLockedError` after `lock_timeout`): `gc` deletes nothing while a commit that it needs is
+  missing or damaged. A repair that is stopped has mended a part, and the next one does the rest.
+- From a shell: `python -m chronograph verify PATH [--commit COMMIT] [--json]` and
+  `python -m chronograph repair PATH SOURCE [--json]`, where `SOURCE` is a path or a URL. The exit status is 1 if
+  something is wrong and stays wrong.
 
 ### Replication over HTTP
 

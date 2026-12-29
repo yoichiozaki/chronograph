@@ -1,6 +1,6 @@
 //! Bindings of durable repositories: ``Repository`` (commits stored under content-addressed IDs,
 //! compare-and-swap refs, replication, garbage collection), its ``Transaction`` context manager,
-//! ``CommitInfo`` and ``GcReport`` records, and replication over HTTP (``RemoteRepository``,
+//! ``CommitInfo``, ``GcReport``, ``VerifyReport`` and ``RepairReport`` records, and replication over HTTP (``RemoteRepository``,
 //! ``RepositoryServer``). File-system and network work runs with the interpreter detached.
 
 use std::path::PathBuf;
@@ -190,6 +190,117 @@ impl PyGcReport {
     }
 }
 
+/// What ``Repository.verify`` has found.
+#[pyclass(name = "VerifyReport", module = "chronograph", frozen, eq)]
+#[derive(PartialEq)]
+pub(crate) struct PyVerifyReport {
+    inner: core::VerifyReport,
+}
+
+#[pymethods]
+impl PyVerifyReport {
+    /// Whether nothing is missing or damaged.
+    #[getter]
+    fn ok(&self) -> bool {
+        self.inner.is_ok()
+    }
+
+    /// The number of commits that are intact.
+    #[getter]
+    fn intact(&self) -> usize {
+        self.inner.intact
+    }
+
+    /// The IDs of the commits that are not stored although a commit or a ref leads to them, sorted.
+    #[getter]
+    fn missing(&self) -> Vec<String> {
+        self.inner.missing.iter().map(ToString::to_string).collect()
+    }
+
+    /// The IDs of the commits whose files are damaged, sorted, each with what is wrong with it.
+    #[getter]
+    fn damaged<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let damaged = self.inner.damaged.iter();
+        cancel::dict(py, damaged.map(|(id, why)| (id.to_string(), why.as_str())))
+    }
+
+    /// The refs whose histories lead to missing or damaged commits, sorted, each with the IDs of those
+    /// commits.
+    #[getter]
+    fn refs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let ids = |ids: &[core::CommitId]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let refs = self.inner.refs.iter();
+        cancel::dict(py, refs.map(|(name, broken)| (name.as_str(), ids(broken))))
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
+    fn __repr__(&self) -> String {
+        let r = &self.inner;
+        format!(
+            "VerifyReport(intact={}, missing=<{} commits>, damaged=<{} commits>, refs=<{} refs>)",
+            r.intact,
+            r.missing.len(),
+            r.damaged.len(),
+            r.refs.len(),
+        )
+    }
+}
+
+/// What ``Repository.repair`` has done.
+#[pyclass(name = "RepairReport", module = "chronograph", frozen, eq)]
+#[derive(PartialEq)]
+pub(crate) struct PyRepairReport {
+    inner: core::RepairReport,
+}
+
+#[pymethods]
+impl PyRepairReport {
+    /// The IDs of the commits whose files were put back or replaced, sorted.
+    #[getter]
+    fn mended(&self) -> Vec<String> {
+        self.inner.mended.iter().map(ToString::to_string).collect()
+    }
+
+    /// What ``Repository.verify`` finds now: the commits that the source does not have intact, either.
+    #[getter]
+    fn left(&self) -> PyVerifyReport {
+        PyVerifyReport {
+            inner: self.inner.left.clone(),
+        }
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RepairReport(mended=<{} commits>, left={})",
+            self.inner.mended.len(),
+            self.left().__repr__(),
+        )
+    }
+}
+
 /// A repository of version histories on disk. Commits are stored under content-addressed
 /// commit IDs (``Snapshot.commit_id``: equal histories have equal IDs in every process) and
 /// named refs are updated with compare-and-swap under lock files, so several threads and
@@ -288,8 +399,9 @@ impl PyRepository {
         py.compute(move || repo.contains(id))
     }
 
-    /// Stores every commit of ``snapshot``'s history that is not stored yet, with those of the
-    /// versions merged into it, and returns its commit ID. Does not move any ref (see
+    /// Stores the commits of ``snapshot``'s history that are not stored yet, with those of the
+    /// versions merged into it, and returns its commit ID. What a stored commit builds on is taken to
+    /// be stored, too: ``repair`` puts back what the disk has lost there. Does not move any ref (see
     /// ``publish``): until one reaches the commit, ``gc`` keeps it for its minimum age, counted
     /// from now.
     fn store(&self, py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<String> {
@@ -519,7 +631,8 @@ impl PyRepository {
     /// remote moved to a commit that the history of the local one does not hold: fetch, merge the
     /// two or rebase the local work onto the remote tip, publish and push again. Indexes of the
     /// remote tip can follow to ``merge(remote_tip, local)``, which is its child, but not to
-    /// ``merge(local, remote_tip)``. Returns the commit ID pushed.
+    /// ``merge(local, remote_tip)``. Returns the commit ID pushed. Like every transfer, this copies
+    /// nothing that a stored commit builds on (see ``repair`` for what a disk has lost).
     fn push(&self, py: Python<'_>, remote: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
         let repo = &self.inner;
         Ok(with_remote(py, remote, move |r| repo.push(r, name))?.to_string())
@@ -665,6 +778,64 @@ impl PyRepository {
         let repo = &self.inner;
         let inner = py.compute(move || repo.gc(&options)).py()?;
         Ok(PyGcReport { inner })
+    }
+
+    /// Reads every commit that a ref reaches, or ``commit_id`` if it is given, and checks it: its content
+    /// against its ID, its format, and whether the commits that it builds on are stored. Changes nothing
+    /// and returns a VerifyReport. ``store`` and the transfers stop at the first commit that is stored, so
+    /// only this finds a file that the disk has lost or damaged further back.
+    ///
+    /// Nothing tells what a damaged commit builds on, so what only that leads to is not looked at: it is
+    /// checked as soon as ``repair`` has mended the commit. A ``commit_id`` that is not stored is
+    /// reported as missing. Other threads and processes can read and write meanwhile. SnapshotFormatError
+    /// for a damaged ref, RepositoryError if a file cannot be read for a reason that says nothing about its
+    /// content.
+    ///
+    /// ``progress`` is called with the number of commits looked at so far, after each of them; its exception
+    /// ends the call.
+    #[pyo3(signature = (*, commit_id = None, progress = None))]
+    fn verify(
+        &self,
+        py: Python<'_>,
+        commit_id: Option<&str>,
+        progress: Option<Py<PyAny>>,
+    ) -> PyResult<PyVerifyReport> {
+        let (repo, id) = (&self.inner, parse_opt(commit_id)?);
+        let progress = function("progress", progress.as_ref().map(|f| f.bind(py)))?;
+        let tell = |looked: usize| match &progress {
+            None => Ok(()),
+            Some(f) => program(|py| f.bind(py).call1((looked,)).map(drop)),
+        };
+        let inner = py.compute(|| repo.verify_with(id, tell))??;
+        Ok(PyVerifyReport { inner })
+    }
+
+    /// Puts back the commits that ``verify`` finds missing or damaged on the histories of the refs, as far
+    /// as ``source`` has them: a Repository, a RemoteRepository or a Snapshot, which has its own history.
+    /// Each is checked before it is written, and then what it builds on is checked and mended, too. A
+    /// damaged file is replaced in one step and never deleted before the good one is there. ``source`` may be damaged
+    /// itself, in other places. No ref moves. Returns a RepairReport: ``mended``, and in ``left`` what is
+    /// still missing or damaged.
+    ///
+    /// Other threads and processes can read and write meanwhile, but a repair and a ``gc`` wait for each
+    /// other (RepositoryLockedError after ``lock_timeout``). A repair that is stopped has mended a part, and
+    /// the next one does the rest.
+    fn repair(&self, py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<PyRepairReport> {
+        let repo = &self.inner;
+        let inner = if let Ok(snapshot) = source.cast::<PySnapshot>() {
+            let snapshot = snapshot.get().inner.clone();
+            py.compute(move || repo.repair_from(&snapshot)).py()?
+        } else if source.is_instance_of::<PyRepository>()
+            || source.is_instance_of::<PyRemoteRepository>()
+        {
+            with_remote(py, source, move |r| repo.repair(r))?
+        } else {
+            return Err(PyTypeError::new_err(format!(
+                "source must be a Repository, a RemoteRepository or a Snapshot, not {}",
+                type_name(source)
+            )));
+        };
+        Ok(PyRepairReport { inner })
     }
 
     /// Shortens the history of ref ``name``: drops the versions before its last ``keep_last``
@@ -990,6 +1161,17 @@ impl PyRepositoryServer {
     }
 }
 
+/// The argument `name`, which must be a function if it is given.
+fn function(name: &str, value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Py<PyAny>>> {
+    match value {
+        Some(value) if !value.is_callable() => Err(PyTypeError::new_err(format!(
+            "{name} must be a function, not {}",
+            type_name(value)
+        ))),
+        value => Ok(value.map(|value| value.clone().unbind())),
+    }
+}
+
 /// The argument ``check`` of a function that publishes: a function that sees each version before the ref
 /// moves to it.
 struct Check {
@@ -999,16 +1181,8 @@ struct Check {
 
 impl Check {
     fn read(py: Python<'_>, name: &str, function: Option<Py<PyAny>>) -> PyResult<Check> {
-        if let Some(function) = &function
-            && !function.bind(py).is_callable()
-        {
-            return Err(PyTypeError::new_err(format!(
-                "check must be a function, not {}",
-                type_name(function.bind(py))
-            )));
-        }
         Ok(Check {
-            function,
+            function: self::function("check", function.as_ref().map(|f| f.bind(py)))?,
             name: name.to_owned(),
         })
     }

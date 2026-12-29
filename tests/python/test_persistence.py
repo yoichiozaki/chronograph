@@ -273,6 +273,7 @@ class Pickling(unittest.TestCase):
             *(algorithms.linear_program([1]), algorithms.multicommodity_flow(s, [("a", "b")])),
             *(algorithms.LinearProgram([1, 2], [([1, 1], ">=", 3)]), algorithms.LinearProgramBasis("BL", "L")),
             *(repository, *repository.log(s.commit_id), repository.gc(dry_run=True), server),
+            *(repository.verify(), repository.repair(s)),
             *(repository.transaction("main"), cg.RemoteRepository("http://127.0.0.1:1/", token="secret", timeout=5)),
             *(cg.CancellationToken(), cg.cancellation(timeout=1.5)),
             *(cg.pagerank(s), cg.label_propagation(s), cg.query(s, "RETURN $x AS x", {"x": NAN})),
@@ -298,7 +299,8 @@ class Pickling(unittest.TestCase):
     def unpicklable(self) -> set[type]:
         """The classes whose objects nothing can make again."""
         return {type(index) for index in self.indexes()} | {
-            *(cg.Graph, cg.DatalogChanges, cg.CommitInfo, cg.GcReport, cg.RepositoryServer, cg.Transaction),
+            *(cg.Graph, cg.DatalogChanges, cg.CommitInfo, cg.RepositoryServer, cg.Transaction),
+            *(cg.GcReport, cg.VerifyReport, cg.RepairReport),
             *(cg.CancellationToken, cg.cancellation),
             *(algorithms.LinearProgram, shacl.Shapes),
             *(c for c in classes() if c.__module__ == "chronograph._native"),

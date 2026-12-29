@@ -3517,6 +3517,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<repo::PyTransaction>()?;
     m.add_class::<repo::PyCommitInfo>()?;
     m.add_class::<repo::PyGcReport>()?;
+    m.add_class::<repo::PyVerifyReport>()?;
+    m.add_class::<repo::PyRepairReport>()?;
     m.add_class::<repo::PyRemoteRepository>()?;
     m.add_class::<repo::PyRepositoryServer>()?;
     m.add_class::<cancel::PyCancellationToken>()?;
