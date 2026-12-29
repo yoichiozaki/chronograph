@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term, Triple};
 use chronograph_core::sparql::{self, Query, QueryOptions, QueryResult, Update, UpdateOptions};
-use chronograph_core::{Error, Graph, Snapshot, Value, diff};
-use common::ONE_IN;
+use chronograph_core::{Error, Graph, Nodes, Snapshot, Value, diff, merge_with};
+use common::{ONE_IN, small_stack};
 
 const EX: &str = "http://example.org/";
 
@@ -3113,12 +3113,7 @@ fn errors_name_their_cause() {
 /// Runs `f` on a thread with the stack of a WebAssembly instance, 1 MiB. A build without
 /// optimizations, whose stack frames are several times larger, must do with it too.
 fn on_a_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    std::thread::Builder::new()
-        .stack_size(1 << 20)
-        .spawn(f)
-        .unwrap()
-        .join()
-        .unwrap()
+    small_stack(1).spawn(f).unwrap().join().unwrap()
 }
 
 /// Texts that nest one construct: what comes before, what opens a level, the innermost part,
@@ -3857,9 +3852,136 @@ fn a_string_casts_to_the_number_it_denotes() {
 }
 
 #[test]
+fn a_time_casts_to_the_string_of_its_value() {
+    let s = parse("", Format::Turtle);
+    let columns = |time: &str, datatype: &str| {
+        let literal = format!("'{time}'^^xsd:{datatype}");
+        ["STR", "xsd:string", "DAY"].map(|f| value(&s, &format!("{f}({literal})")))
+    };
+    for (time, datatype, string, day) in [
+        (
+            "2022-01-01T24:00:00+00:00",
+            "dateTime",
+            "2022-01-02T00:00:00Z",
+            "2",
+        ),
+        (
+            "2022-12-31T24:00:00-05:00",
+            "dateTimeStamp",
+            "2023-01-01T00:00:00-05:00",
+            "1",
+        ),
+        (
+            "2022-05-03T10:07:59.000+00:00",
+            "dateTime",
+            "2022-05-03T10:07:59Z",
+            "3",
+        ),
+        (
+            "2022-05-03T10:07:59.120",
+            "dateTime",
+            "2022-05-03T10:07:59.12",
+            "3",
+        ),
+    ] {
+        let expected = [
+            format!("\"{time}\""),
+            format!("\"{string}\""),
+            format!("\"{day}\"^^<integer>"),
+        ];
+        assert_eq!(columns(time, datatype), expected);
+    }
+    assert_eq!(
+        value(&s, "xsd:string('2022-05-03-00:00'^^xsd:date)"),
+        "\"2022-05-03Z\""
+    );
+    // What has no value casts to nothing, as for numbers. Other datatypes keep their text.
+    assert_eq!(value(&s, "xsd:string('2022-02-30'^^xsd:date)"), "-");
+    assert_eq!(value(&s, "xsd:string('x'^^xsd:dateTime)"), "-");
+    assert_eq!(
+        value(&s, "xsd:string('24:00:00'^^xsd:time)"),
+        "\"24:00:00\""
+    );
+}
+
+#[test]
+fn group_concat_takes_the_strings_that_concat_takes() {
+    let s = parse("", Format::Turtle);
+    let q = |values: &str| {
+        format!(
+            "SELECT (GROUP_CONCAT(?x) AS ?a) (CONCAT('', SAMPLE(?x)) AS ?b)
+                    (GROUP_CONCAT(STR(?x)) AS ?c) {{ VALUES ?x {{ {values} }} }}"
+        )
+    };
+    for (one, text) in [
+        ("1", None),
+        ("<urn:x>", None),
+        ("true", None),
+        (
+            "'2022-01-01'^^<http://www.w3.org/2001/XMLSchema#date>",
+            None,
+        ),
+        ("'a'", Some("\"a\"")),
+        ("'a'@en", Some("\"a\"")),
+    ] {
+        let row = &select(&s, &q(one))[0];
+        assert_eq!(row[0], text.unwrap_or("-"), "{one}");
+        assert_eq!(row[0] == "-", row[1] == "-", "{one}");
+        assert_ne!(row[2], "-", "{one}");
+    }
+    // One that is no string is enough.
+    assert_eq!(
+        select(&s, &q("'a' 1 <urn:x>")),
+        [["-", "\"a\"", "\"a 1 urn:x\""]]
+    );
+    assert_eq!(select(&s, &q("'a' 'b'@en"))[0][0], "\"a b\"");
+}
+
+#[test]
+fn substr_adds_integers_exactly() {
+    let s = parse("", Format::Turtle);
+    let long = "9007199254740992"; // 2^53, above which a double rounds
+    for (arguments, expected) in [
+        // As doubles the lengths are ...996 and ...996: one too long and one too short.
+        (format!("'12345', -{long}, 9007199254740995"), "12"),
+        (format!("'12345', -{long}, 9007199254740997"), "1234"),
+        (format!("'日本🎉語です', -{long}, 9007199254740995"), "日本"),
+        (
+            format!("'日本🎉語です', -{long}, 9007199254740997"),
+            "日本🎉語",
+        ),
+        (format!("'12345', -{long}.0, 9007199254740995.0"), "12"),
+        ("'12345', -1e0, 3e0".into(), "1"),
+        // Beyond every machine integer.
+        (
+            format!("'12345', -{long}{long}{long}, {long}{long}{long}"),
+            "",
+        ),
+        (format!("'12345', 2, {long}{long}{long}"), "2345"),
+        (format!("'12345', -{long}{long}{long}"), "12345"),
+        (format!("'12345', {long}{long}{long}"), ""),
+        ("'12345', 3, -1".into(), ""),
+        // The examples of XPath with rounding, infinities and NaN.
+        ("'12345', 1.5, 2.6".into(), "234"),
+        ("'12345', 0, 3".into(), "12"),
+        ("'12345', 5, -3".into(), ""),
+        ("'12345', -3, 5".into(), "1"),
+        ("'12345', xsd:double('NaN'), 3".into(), ""),
+        ("'12345', 1, xsd:double('NaN')".into(), ""),
+        ("'12345', xsd:double('NaN')".into(), ""),
+        ("'12345', -42, xsd:double('INF')".into(), "12345"),
+        ("'12345', xsd:double('-INF'), xsd:double('INF')".into(), ""),
+        ("'12345', xsd:float('-INF')".into(), "12345"),
+    ] {
+        let found = value(&s, &format!("SUBSTR({arguments})"));
+        assert_eq!(found, format!("\"{expected}\""), "{arguments}");
+    }
+}
+
+#[test]
 fn an_unbound_value_is_a_value_to_an_aggregate() {
     let s = parse("", Format::Turtle);
-    let columns = "(MIN(?x) AS ?a) (MAX(?x) AS ?b) (GROUP_CONCAT(?x) AS ?c) (SUM(?x) AS ?d)
+    let columns = "(MIN(?x) AS ?a) (MAX(?x) AS ?b) (GROUP_CONCAT(STR(?x)) AS ?c) (SUM(?x) AS ?d)
                    (SAMPLE(?x) AS ?e) (COUNT(?x) AS ?f)";
     for (values, expected) in [
         ("1 2", ["1", "2", "1 2", "3", "1", "2"]),
@@ -4281,6 +4403,31 @@ fn a_list_is_evaluated_up_to_the_first_equal_item() {
 }
 
 #[test]
+fn the_name_of_a_block_has_letters_digits_and_hyphens() {
+    let s = parse("", Format::Turtle);
+    for (name, flags, valid) in [
+        ("IsBasicLatin", "", true),
+        ("IsLatin-1Supplement", "", true),
+        ("IsBasic_Latin", "", false),
+        ("IsBasic Latin", "", false),
+        ("IsBasic_Latin", "x", false),
+        // The flag removes the space before the pattern is read.
+        ("IsBasic Latin", "x", true),
+    ] {
+        let arguments = |rest: &str| format!("('A\u{e9}', '\\\\p{{{name}}}'{rest}, '{flags}')");
+        let matches = value(&s, &format!("REGEX{}", arguments("")));
+        let replaced = value(&s, &format!("REPLACE{}", arguments(", '-'")));
+        if !valid {
+            assert_eq!([matches, replaced], ["-", "-"], "{name} {flags}");
+            continue;
+        }
+        assert_eq!(matches, "\"true\"^^<boolean>", "{name} {flags}");
+        let expected = if name.contains('1') { "A-" } else { "-\u{e9}" };
+        assert_eq!(replaced, format!("\"{expected}\""), "{name} {flags}");
+    }
+}
+
+#[test]
 fn regex_and_replace_are_xpath_functions() {
     let s = parse(
         r#"PREFIX : <http://example.org/>
@@ -4696,7 +4843,8 @@ fn in_order(r: &QueryResult) -> Vec<String> {
         }
         QueryResult::Boolean(b) => vec![b.to_string()],
         QueryResult::Graph(g) => {
-            let triple = |t: &Triple| format!("{} {} {}", t.subject(), t.predicate(), t.object());
+            let triple =
+                |t: &sparql::Assertion| format!("{} {} {}", t.subject(), t.predicate(), t.object());
             g.iter().map(triple).collect()
         }
     }
@@ -5913,6 +6061,199 @@ fn copies_are_counted_by_the_blank_nodes_that_are_there() {
         assert_eq!(same_as_loading(&mut g, "one copy more"), size / 5 * 3);
     }
     assert_eq!(hidden, BTreeSet::from([0, 1]));
+}
+
+#[test]
+fn new_blank_nodes_are_no_nodes_that_are_not_rdf() {
+    let bnode = "WHERE { BIND(BNODE() AS ?b) }";
+    // The names that a new blank node has until it gets its label, as IDs of nodes that are no terms.
+    let in_term = |label: &str| format!("<<( {label} <urn:p> <urn:o> )>>");
+    for name in ["_:new 1", "_:new 2", "_:sparql 1", "_:reifier 0"] {
+        let (inner, outer) = (in_term(name), in_term("<urn:s>"));
+        let outer = outer.replace("<urn:o>", &inner);
+        let mut base = Graph::new_multi(true);
+        base.add_nodes(["urn:o", "urn:s", name, &inner, &outer])
+            .unwrap();
+        for (s, o) in [(name, "urn:o"), ("urn:s", &inner), ("urn:s", &outer)] {
+            base.add_parallel_edge(s, o, Some("urn:p"), 1, tags())
+                .unwrap();
+        }
+        base.add_parallel_edge(name, &inner, Some(REIFIES), 1, tags())
+            .unwrap();
+        let key = format!("urn:p {name}");
+        base.add_parallel_edge("urn:s", "urn:o", Some(&key), 1, tags())
+            .unwrap();
+        let base = base.commit("not RDF");
+        let held = base.parallel_edges().unwrap();
+        for quad in [
+            "_ <urn:p> <urn:o>".to_string(),
+            "<urn:s> <urn:p> <<( _ <urn:p> <urn:o> )>>".to_string(),
+            format!("<urn:s> <urn:p> {}", outer.replace(name, "_")),
+            format!("_ {REIFIES} <<( _ <urn:p> <urn:o> )>>"),
+            "GRAPH _ { <urn:s> <urn:p> <urn:o> }".to_string(),
+        ] {
+            let with = |blank: &str| quad.replace("_ ", &format!("{blank} "));
+            let nquads = match quad.strip_prefix("GRAPH _ { ") {
+                Some(triple) => triple.replace('}', "_:1 ."),
+                None => with("_:1") + " .",
+            };
+            let expected = parse(&nquads, Format::NQuads).parallel_edges().unwrap();
+            for text in [
+                None,
+                Some(format!("INSERT DATA {{ {} }}", with("_:x"))),
+                Some(format!("INSERT {{ {} }} {bnode}", with("?b"))),
+                Some(format!(
+                    "DELETE {{ {0} }} INSERT {{ {0} }} {bnode}",
+                    with("?b")
+                )),
+            ] {
+                // (The grammar has no blank node there.)
+                if text.as_ref().is_some_and(|t| t.contains("GRAPH _:x")) {
+                    continue;
+                }
+                let mut g = base.branch();
+                let shown = format!("{name}: {quad} {text:?}");
+                match text {
+                    None => {
+                        let options = ParseOptions::default();
+                        rdf::append_into(&mut g, &nquads, Format::NQuads, &options).unwrap();
+                    }
+                    Some(text) => {
+                        let stats = sparql::update(&mut g, &text, &UpdateOptions::default());
+                        let stats = stats.unwrap_or_else(|e| panic!("{e}: {shown}"));
+                        assert_eq!((stats.deleted, stats.inserted), (0, 1), "{shown}");
+                    }
+                }
+                let mut all = g.commit("").parallel_edges().unwrap();
+                for e in &held {
+                    let i = all.iter().position(|other| other == e);
+                    all.remove(i.unwrap_or_else(|| panic!("{e:?} is gone: {shown}")));
+                }
+                assert_eq!(all, expected, "{shown}");
+            }
+            // Nothing has a new blank node, so there is nothing to delete.
+            let mut g = base.branch();
+            let text = format!("DELETE {{ {} }} {bnode}", with("?b"));
+            let stats = sparql::update(&mut g, &text, &UpdateOptions::default()).unwrap();
+            assert_eq!((stats.deleted, g.has_uncommitted_edits()), (0, false));
+        }
+    }
+}
+
+#[test]
+fn holes_in_the_numbers_of_copies_are_closed() {
+    const COPIES: usize = 5;
+    // A merge keeps the numbers that its sides have given.
+    let one = "_:b <urn:p> <urn:o> .";
+    let more = "[] <urn:p> <urn:o> . ".repeat(2);
+    let base = parse(&more, Format::Turtle);
+    let side = |doc: &str| {
+        let mut g = base.branch();
+        rdf::load_into(&mut g, doc, Format::Turtle, &ParseOptions::default()).unwrap();
+        g.commit("side")
+    };
+    let three = side(&"[] <urn:p> <urn:o> . ".repeat(3));
+    let merged = merge_with(&side(""), &three, "merged", None, Nodes::Implied).unwrap();
+    let numbers = |s: &Snapshot| -> BTreeSet<usize> {
+        let nodes = s.nodes();
+        let labels = nodes.iter().filter_map(|n| n.strip_prefix("_:b"));
+        let number = |label: &str| match label.split('_').next().unwrap().split_once('x') {
+            Some((_, copy)) => copy.parse().unwrap(),
+            None => 0,
+        };
+        labels.map(number).collect()
+    };
+    assert_eq!(numbers(&merged), BTreeSet::from([2]));
+    let insert = format!("INSERT DATA {{ {one} }}");
+    let append = |g: &mut Graph, doc: &str| {
+        rdf::append_into(g, doc, Format::NTriples, &ParseOptions::default()).unwrap();
+    };
+    let update = |g: &mut Graph, text: &str| {
+        let stats = sparql::update(g, text, &UpdateOptions::default()).unwrap();
+        assert!(stats.deleted + stats.inserted > 0, "{text}");
+    };
+    for by_update in [false, true] {
+        let mut g = merged.branch();
+        if by_update {
+            update(&mut g, &insert);
+        } else {
+            append(&mut g, one);
+        }
+        let s = g.commit("one more");
+        assert_eq!(s.content_digest(), base.content_digest());
+    }
+
+    // Any copies can be there, of one blank node or of two, and one of them may have to stay.
+    for (doc, ends) in [
+        (one, &[""][..]),
+        ("_:b <urn:p> _:c . _:c <urn:q> \"1\" .", &["_0", "_1"]),
+    ] {
+        let doc = doc.replace(" . ", " .\n");
+        let copies = |n: usize| -> String {
+            let copy = |i| doc.replace("_:b", &format!("_:b{i}")) + "\n";
+            (0..n)
+                .map(|i| copy(i).replace("_:c", &format!("_:c{i}")))
+                .collect()
+        };
+        let all = parse(&copies(COPIES), Format::NTriples);
+        let first = all
+            .nodes()
+            .iter()
+            .find(|n| n.starts_with("_:"))
+            .unwrap()
+            .to_string();
+        let key = first.split('_').nth(1).unwrap()[1..].to_string();
+        let id = |copy: usize, end: &str| match copy {
+            0 => format!("_:{key}{end}"),
+            n => format!("_:{key}x{n}{end}"),
+        };
+        for there in 1..1usize << COPIES {
+            let there: Vec<usize> = (0..COPIES).filter(|n| there >> n & 1 == 1).collect();
+            let mut g = all.branch();
+            for n in (0..COPIES).filter(|n| !there.contains(n)) {
+                for end in ends {
+                    g.remove_node(&id(n, end)).unwrap();
+                }
+            }
+            let holes = g.commit("holes");
+            for stays in there.iter().copied().map(Some).chain([None]) {
+                for deleted in there.iter().copied().map(Some).chain([None]) {
+                    if deleted.is_some() && deleted == stays {
+                        continue;
+                    }
+                    let mut g = holes.branch();
+                    if let Some(n) = stays {
+                        g.set_node_attr(&id(n, ends[0]), "v", 1).unwrap();
+                    }
+                    let left = match deleted {
+                        Some(n) => {
+                            let i = there.iter().position(|t| *t == n).unwrap();
+                            let query = format!(
+                                "DELETE {{ ?b ?p ?o . ?o ?q ?r }} WHERE {{
+                                     {{ SELECT ?b {{ ?b <urn:p> ?x }} ORDER BY ?b OFFSET {i} LIMIT 1 }}
+                                     ?b ?p ?o OPTIONAL {{ ?o ?q ?r }} }}"
+                            );
+                            update(&mut g, &query);
+                            there.len() - 1
+                        }
+                        None => {
+                            append(&mut g, &doc);
+                            there.len() + 1
+                        }
+                    };
+                    let s = g.commit("closed");
+                    let shown = format!("{there:?}, {deleted:?} deleted, {stays:?} stays");
+                    if stays.is_none() {
+                        let loaded = parse(&copies(left), Format::NTriples);
+                        assert_eq!(s.content_digest(), loaded.content_digest(), "{shown}");
+                    }
+                    let others = (0..).filter(|n| Some(*n) != stays);
+                    let others = others.take(left - usize::from(stays.is_some()));
+                    assert_eq!(numbers(&s), others.chain(stays).collect(), "{shown}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

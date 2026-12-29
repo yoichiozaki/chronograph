@@ -30,7 +30,7 @@ use crate::rdf::check::{Ends, Kind, NO_PREDICATE, check_edge, why_no_triple};
 use crate::rdf::mapping::{
     attribute_triples, key_of, mark_blanks, reifier, split_key, with_predicate,
 };
-use crate::rdf::{Graphs, Iri, Quad, RDF_REIFIES, Term, Triple};
+use crate::rdf::{Graphs, Iri, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple};
 use crate::symbols::{Handle, NamesView};
 use crate::version::Lineage;
 
@@ -91,6 +91,15 @@ pub(crate) fn triple_id([s, p, o]: [&str; 3]) -> Option<String> {
     Some(id)
 }
 
+/// [`triple_id`], but `LimitExceeded` for a term that would nest deeper than any can.
+pub(super) fn checked_triple_id(parts: [&str; 3]) -> Result<Option<String>> {
+    let id = triple_id(parts);
+    if id.is_some() && nesting(parts[2]) >= MAX_NESTING {
+        return Err(super::expr::too_deep());
+    }
+    Ok(id)
+}
+
 /// The node IDs of the parts of a triple term, given its own (known to be canonical); `None` for
 /// any other term.
 pub(crate) fn triple_parts(id: &str) -> Option<[&str; 3]> {
@@ -138,6 +147,23 @@ pub(crate) fn with_labels(id: &str, new: &mut dyn FnMut(&str) -> Option<String>)
         (None, None) => None,
         (a, b) => triple_id([a.as_deref().unwrap_or(s), p, b.as_deref().unwrap_or(o)]),
     }
+}
+
+/// Whether the blank node with this label is a new one of an update (see [`super::change::new_label`]).
+pub(super) fn is_new(label: &str) -> bool {
+    label.contains(' ')
+}
+
+/// Whether the node ID is that of a new blank node, or of a triple term with one in it.
+fn has_new_blank(mut id: &str) -> bool {
+    let new = |id: &str| id.strip_prefix("_:").is_some_and(is_new);
+    while let Some([s, _, o]) = triple_parts(id) {
+        if new(s) {
+            return true;
+        }
+        id = o;
+    }
+    new(id)
 }
 
 /// The term with a node ID that an evaluation has. Its blank nodes may be new ones, which an update
@@ -720,9 +746,14 @@ impl Store {
         check_edge(self.src.names.get(s), self.src.names.get(o), key)
     }
 
+    /// The node of a term. A node that is no term can have the ID of a new blank node, but is not it.
+    fn node(&self, id: &str) -> Option<Handle> {
+        self.src.find(id).filter(|_| !has_new_blank(id))
+    }
+
     /// The ID of the term with node ID `id`.
     pub(crate) fn intern_id(&mut self, id: &str) -> Tid {
-        if let Some(h) = self.src.find(id) {
+        if let Some(h) = self.node(id) {
             return Tid::node(h);
         }
         if let Some(t) = self.extra_index.get(id) {
@@ -791,13 +822,17 @@ impl Store {
     /// The triple term with these parts; `None` if RDF has no such term or, for an `object` of a
     /// triple pattern, if no triple of the data has it as its object.
     pub(crate) fn triple(&mut self, parts: [Tid; 3], object: bool) -> Result<Option<Tid>> {
-        let Some(id) = triple_id(parts.map(|t| self.id(t))) else {
+        let texts = parts.map(|t| self.id(t));
+        if object && nesting(texts[2]) >= MAX_NESTING {
+            return Ok(None); // no triple of any data has such an object
+        }
+        let Some(id) = checked_triple_id(texts)? else {
             return Ok(None);
         };
         if !object || self.standing.is_some() {
             return Ok(Some(self.intern_id(&id)));
         }
-        if let Some(h) = self.src.find(&id) {
+        if let Some(h) = self.node(&id) {
             return Ok(Some(Tid::node(h)));
         }
         // It may be that of an annotation. In a merge its blank nodes can have other labels than in
@@ -863,6 +898,29 @@ impl Store {
     /// The named graphs of the store, sorted by node ID.
     pub(crate) fn named_graphs(&self) -> Vec<Arc<str>> {
         self.graph_names().to_vec()
+    }
+
+    /// A graph suffix alone is not evidence of a triple. If none of the edges is RDF,
+    /// report the first one, without making unrelated bad edges affect selective reads.
+    pub(super) fn has_graph(&mut self, name: &Arc<str>) -> Result<bool> {
+        let index = self.index();
+        let Some(keys) = index.keys_by_graph.get(&Some(name.clone())) else {
+            return Ok(false);
+        };
+        for key in keys {
+            self.tick();
+            if crate::rdf::iri::is_absolute(split_key(key).0) {
+                for &(s, o) in index.by_key[key].iter() {
+                    self.tick();
+                    if index.fit(s, o) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        let (s, o) = index.by_key[&keys[0]][0];
+        check_edge(self.src.names.get(s), self.src.names.get(o), &keys[0])?;
+        Ok(true)
     }
 
     pub(super) fn graph_names(&self) -> Arc<[Arc<str>]> {
@@ -1162,8 +1220,7 @@ impl Store {
 
     /// The ID of a term if the store or the query already knows it, without adding it.
     pub(crate) fn find_term(&self, id: &str) -> Option<Tid> {
-        self.src
-            .find(id)
+        self.node(id)
             .map(Tid::node)
             .or_else(|| self.lookup_extra(id))
     }

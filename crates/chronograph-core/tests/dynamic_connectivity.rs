@@ -243,6 +243,66 @@ fn random_version_trees_match_traversal_for_every_policy() {
 }
 
 #[test]
+fn weak_reconnection_visits_neighbors_in_id_order() {
+    // Each search reads a's only neighbor c, then c before y at b, in either direction.
+    // Reading outgoing arcs first would spend 1,025 entries for the last case (budget 1,024).
+    let mut observed = Vec::new();
+    for (copies, reversed) in [(1, 0), (1, 1), (342, 340), (342, 341)] {
+        let mut g = Graph::directed();
+        let mut cuts = Vec::new();
+        let mut expected: Vec<Vec<std::sync::Arc<str>>> = Vec::new();
+        for i in 0..copies {
+            let [a, b, c, y] = ["a", "b", "c", "y"].map(|id| format!("{id}{i:03}"));
+            g.add_nodes([&y, &c, &b, &a]).unwrap();
+            let (u, v) = if i < reversed { (&c, &b) } else { (&b, &c) };
+            g.add_edges([(&*a, &*b, 1), (&*a, &*c, 1), (u, v, 1), (&*b, &*y, 1)])
+                .unwrap();
+            cuts.push((a.clone(), b.clone()));
+            expected.push(vec![a.into(), b.into(), c.into(), y.into()]);
+        }
+        let index =
+            Components::build_with(&g.commit("base"), opts(UpdatePolicy::Dynamic, true)).unwrap();
+        for (a, b) in cuts {
+            g.remove_edge(&a, &b).unwrap();
+        }
+        let moved = index.at(&g.commit("cut")).unwrap();
+        assert_eq!(moved.components(), expected);
+        let s = moved.stats();
+        observed.push((s.mode, s.verified_removals, s.scanned_edges));
+    }
+    let incremental = UpdateMode::Incremental;
+    assert_eq!(
+        observed,
+        [
+            (incremental, 1, 2),
+            (incremental, 1, 2),
+            (incremental, 342, 684),
+            (incremental, 342, 684)
+        ]
+    );
+}
+
+#[test]
+fn projected_work_ties_favor_the_first_endpoint() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c", "d", "e"]).unwrap();
+    g.add_edges([
+        ("a", "b", 1),
+        ("a", "c", 1),
+        ("c", "b", 1),
+        ("b", "d", 1),
+        ("b", "e", 1),
+    ])
+    .unwrap();
+    let index =
+        Components::build_with(&g.commit("base"), opts(UpdatePolicy::Dynamic, false)).unwrap();
+    g.remove_edge("a", "b").unwrap();
+    let moved = index.at(&g.commit("cut")).unwrap();
+    // After a reads c, both sides project three entries. The first reads a and b at c.
+    assert_eq!(moved.stats().scanned_edges, 3);
+}
+
+#[test]
 fn reconnection_searches_charge_every_entry_they_examine() {
     // Removing every hub -> leaf arc of a reciprocal star: each search finds the leaf's arc to the
     // hub, its only entry, before it touches the hub's 1,200. The successful searches count too,

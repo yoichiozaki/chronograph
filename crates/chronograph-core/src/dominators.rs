@@ -50,7 +50,7 @@
 //! than half of the previous version's reachable nodes, the index rebuilds with a reason.
 //!
 //! One update rebuilds with a reason when its work (adjacency entries examined plus nodes
-//! written) exceeds `max(4096, ⌊(n + 2m) / 4⌋)`: a unit of incremental work over persistent
+//! whose entry it writes, unchanged ones not included) would exceed `max(4096, ⌊(n + 2m) / 4⌋)`: a unit of incremental work over persistent
 //! structures costs about three times a step of a fresh build, which examines about `n + 2m`
 //! entries, so past a quarter of them the update would gain little. Dominator trees are unique,
 //! so every incremental result equals a fresh build on the target version.
@@ -395,7 +395,8 @@ pub struct DominatorStats {
     pub moved_nodes: u64,
     /// Nodes that became reachable from the root.
     pub reached_nodes: u64,
-    /// Subtrees recomputed after removals (dynamic policy).
+    /// Subtrees recomputed after removals (dynamic policy), those included that a larger subtree
+    /// replaced or whose update then rebuilt.
     pub recomputed_regions: u64,
     /// Nodes in those subtrees.
     pub recomputed_nodes: u64,
@@ -431,7 +432,7 @@ struct DomInner {
     root: Handle,
     policy: UpdatePolicy,
     nodes: PVec<Node>,
-    stats: DominatorStats,
+    stats: Arc<DominatorStats>,
 }
 
 /// Immutable dominator-tree index of one version from one root. Cloning is `O(1)`.
@@ -560,7 +561,17 @@ impl Update<'_> {
 
     /// Charges adjacency entries and counts them as examined.
     fn scan(&mut self, entries: usize) -> std::result::Result<(), OverBudget> {
-        self.charge(entries as u64)?;
+        self.scan_and_write(entries, 0)
+    }
+
+    /// Charges adjacency entries together with the node writes that follow from them. Only the
+    /// entries count as examined, and none of them if the writes do not fit in the budget.
+    fn scan_and_write(
+        &mut self,
+        entries: usize,
+        writes: u64,
+    ) -> std::result::Result<(), OverBudget> {
+        self.charge(entries as u64 + writes)?;
         self.stats.scanned_edges += entries as u64;
         Ok(())
     }
@@ -570,15 +581,18 @@ impl Update<'_> {
         entry(&self.nodes, h)
     }
 
-    /// Writes `node` for `h` unless it is already there.
-    fn write(&mut self, h: Handle, node: Node) {
-        if self
-            .nodes
+    /// Whether the entry of `h` is not `node`.
+    fn differs(&self, h: Handle, node: Node) -> bool {
+        self.nodes
             .get(h as usize)
             .copied()
             .unwrap_or_else(Node::vacant)
             != node
-        {
+    }
+
+    /// Writes `node` for `h` unless it is already there.
+    fn write(&mut self, h: Handle, node: Node) {
+        if self.differs(h, node) {
             self.nodes.set(h as usize, node, &mut self.copies);
         }
     }
@@ -628,8 +642,7 @@ impl Update<'_> {
             while let Some((depth, u)) = stack.pop() {
                 moved.push((depth, u));
                 let out = self.flow.out(u);
-                self.scan(out.len())?;
-                self.charge(1)?;
+                self.scan_and_write(out.len(), 1)?;
                 let hidden = self.pending.hides_from(u);
                 for a in out {
                     let z = a.node;
@@ -900,27 +913,30 @@ impl Update<'_> {
         );
         self.scan(scanned as usize)?;
         let (order, dom) = run.ok_or(OverBudget)?;
+        self.stats.recomputed_regions += 1;
+        self.stats.recomputed_nodes += region.members.len() as u64;
         Ok((order, dom, numbers))
     }
 
     /// Writes the recomputed dominators of `region`: parents first, then the members that
-    /// became unreachable.
+    /// became unreachable. Only entries that change are written and charged.
     fn apply(&mut self, region: &Region, run: &Run) -> std::result::Result<(), OverBudget> {
         let (order, dom, numbers) = run;
-        self.charge(region.members.len() as u64)?;
         for (i, &v) in order.iter().enumerate().skip(1) {
             let node = self.child_of(order[dom[i] as usize]);
-            self.write(v, node);
+            if self.differs(v, node) {
+                self.charge(1)?;
+                self.nodes.set(v as usize, node, &mut self.copies);
+            }
         }
         for &t in &region.members {
             if !numbers.reached(t) {
+                self.charge(1)?;
                 self.nodes.set(t as usize, Node::vacant(), &mut self.copies);
                 // Removed nodes are gone rather than unreachable.
                 self.stats.lost_nodes += u64::from(self.flow.state.contains(t));
             }
         }
-        self.stats.recomputed_regions += 1;
-        self.stats.recomputed_nodes += region.members.len() as u64;
         Ok(())
     }
 }
@@ -1003,7 +1019,7 @@ impl Dominators {
                 root,
                 policy,
                 nodes: PVec::from_dense(&dense),
-                stats,
+                stats: Arc::new(stats),
             }),
         }
     }
@@ -1145,7 +1161,7 @@ impl Dominators {
                 root: old.root,
                 policy: old.policy,
                 nodes: cx.nodes,
-                stats: cx.stats,
+                stats: Arc::new(cx.stats),
             }),
         })
     }
@@ -1476,7 +1492,7 @@ mod tests {
                     root: index.inner.root,
                     policy: index.inner.policy,
                     nodes: cx.nodes,
-                    stats: cx.stats,
+                    stats: Arc::new(cx.stats),
                 }),
             };
             moved.check_invariants().unwrap();

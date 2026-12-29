@@ -189,6 +189,24 @@ class Parsing(unittest.TestCase):
         with self.assertRaises(cg.RdfSyntaxError) as ctx:
             rdf.parse('<http://a> <http://b> "é" x', "nt")
         self.assertEqual((ctx.exception.column, ctx.exception.offset), (27, 27))
+        # They are the bytes of the input, also in UTF-16.
+        for value in ("", "\U0001f600"):
+            text = f'<e:A xmlns:e="urn:" e:p="{value}"></e:B>'
+            before = text[: text.index("</")]
+            graph = cg.Graph(directed=True, multigraph=True)
+            readers = (
+                lambda data: rdf.parse(data, "xml"),
+                lambda data: rdf.parse_dataset(data, "xml"),
+                lambda data: rdf.canonicalize(data, "xml"),
+                lambda data, graph=graph: rdf.load_into(graph, data, "xml"),
+            )
+            for encoding in ("utf-16-le", "utf-16-be"):
+                data = ("\ufeff" + text).encode(encoding)
+                expected = len(("\ufeff" + before).encode(encoding))
+                for read in readers:
+                    with self.assertRaises(cg.RdfSyntaxError) as ctx:
+                        read(data)
+                    self.assertEqual((ctx.exception.column, ctx.exception.offset), (len(before) + 1, expected))
 
     def test_random_and_malformed_input_fails_cleanly(self) -> None:
         rng = random.Random(259)
@@ -588,6 +606,22 @@ class Terms(unittest.TestCase):
         self.assertEqual(rdf.compare(utc, rdf.literal(datetime.datetime(2024, 1, 1, 9, tzinfo=TOKYO))), 0)
         self.assertIsNone(rdf.compare(utc, rdf.literal(datetime.datetime(2024, 1, 1, 1))))
         self.assertEqual(rdf.compare(utc, rdf.literal(datetime.datetime(2024, 1, 2, 1))), -1)
+
+    def test_years_at_their_limits(self) -> None:
+        zero, signed = rdf.literal("0000-01-01", XSD + "date"), rdf.literal("-0000-01-01", XSD + "date")
+        self.assertIs(rdf.is_well_formed(signed), True)
+        self.assertEqual(rdf.compare(signed, zero), 0)
+        midnight = rdf.literal("999999999999999999-12-31T24:00:00Z", XSD + "dateTime")
+        same = rdf.literal("1000000000000000000-01-01T00:00:00Z", XSD + "dateTime")
+        self.assertIs(rdf.is_well_formed(same), True)
+        self.assertEqual(rdf.compare(midnight, same), 0)
+        # A year that needs more than 64 bits is well-formed, and its value is not known.
+        beyond = rdf.literal(f"{2**63}-01-01", XSD + "date")
+        self.assertIs(rdf.is_well_formed(beyond), True)
+        self.assertIsNone(rdf.compare(beyond, zero))
+        for node in (zero, signed, midnight, beyond):
+            with self.subTest(node), self.assertRaisesRegex(cg.InvalidValueError, "the year is outside 1 to 9999"):
+                rdf.value(node)
 
     def test_prefixed_names(self) -> None:
         self.assertEqual(rdf.expand("xsd:integer"), XSD + "integer")

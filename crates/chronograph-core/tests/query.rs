@@ -9,7 +9,7 @@ use chronograph_core::query::{ColumnKind, column_kinds};
 use chronograph_core::{
     BigInt, Error, Graph, QueryResult, Rational, Snapshot, Value, execute, query,
 };
-use common::Rng;
+use common::{Rng, small_stack};
 
 fn run(s: &Snapshot, text: &str) -> QueryResult {
     query(s, text, &BTreeMap::new()).unwrap_or_else(|e| panic!("{text}: {e}"))
@@ -1633,16 +1633,205 @@ fn labels_types_properties_ordering_and_paging() {
 }
 
 #[test]
+fn cypher_repeated_exists_orders_by_the_distinct_item() {
+    for seed in 0..20 {
+        let snap = random_graph(seed);
+        for item in [
+            "EXISTS { MATCH (a)-->(b) }",
+            "EXISTS { MATCH (n) WHERE n = a }",
+            "NOT EXISTS { MATCH (b)-->(a) }",
+            "a.x",
+        ] {
+            let q = format!("MATCH (a)-->(b) RETURN DISTINCT {item} AS x ORDER BY");
+            assert_eq!(
+                run(&snap, &format!("{q} {item}")).rows,
+                run(&snap, &format!("{q} x")).rows
+            );
+        }
+    }
+}
+
+#[test]
+fn cypher_integer_limits_agree_with_wider_arithmetic() {
+    let snap = random_graph(1);
+    for x in [i128::from(i64::MIN), i128::from(i64::MAX)] {
+        for y in [-1, 0, 1] {
+            for (op, exact) in [
+                ("+", Some(x + y)),
+                ("-", Some(x - y)),
+                ("*", Some(x * y)),
+                ("/", x.checked_div(y)),
+                ("%", x.checked_rem(y)),
+            ] {
+                let text = format!("UNWIND [{x}] AS x RETURN x {op} {y}");
+                let result = query(&snap, &text, &BTreeMap::new());
+                if let Some(n) = exact.and_then(|n| i64::try_from(n).ok()) {
+                    assert_eq!(result.unwrap().rows, [vec![Value::Int(n)]], "{text}");
+                } else {
+                    assert!(matches!(result, Err(Error::InvalidArgument(_))), "{text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cypher_float_literals_must_be_finite() {
+    let snap = random_graph(1);
+    assert_eq!(
+        run(&snap, "RETURN 1.7976931348623157e308").rows,
+        [vec![Value::Float(f64::MAX)]]
+    );
+    for text in ["RETURN 1e999", "RETURN -1.8e308"] {
+        assert!(
+            matches!(
+                query(&snap, text, &BTreeMap::new()),
+                Err(Error::QuerySyntax { .. })
+            ),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn cypher_empty_hop_ranges_match_nothing() {
+    let snap = one_edge();
+    for range in ["3..1", "2..1", "1..0", "..0"] {
+        assert!(
+            run(&snap, &format!("MATCH (a)-[*{range}]->(b) RETURN a"))
+                .rows
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn cypher_two_arrowheads_match_either_direction() {
+    let snap = one_edge();
+    for rel in ["<-->", "<-[e]->", "<-[*1..2]->"] {
+        let q = |r: &str| run(&snap, &format!("MATCH (a){r}(b) RETURN a, b ORDER BY a, b")).rows;
+        assert_eq!(q(rel), q(&rel[1..rel.len() - 1]));
+    }
+}
+
+#[test]
+fn cypher_list_can_start_with_membership() {
+    assert_eq!(
+        run(&random_graph(1), "WITH 1 AS x RETURN [x IN [1, 2], 3]").rows,
+        [vec![Value::List([Value::Bool(true), Value::Int(3)].into())]]
+    );
+}
+
+#[test]
+fn cypher_doubled_backticks_quote_a_backtick() {
+    assert_eq!(
+        run(&random_graph(1), "RETURN {`b``c`: 1}.`b``c` AS `a``b`").columns,
+        ["a`b"]
+    );
+}
+
+#[test]
+fn cypher_unary_plus_requires_a_number() {
+    let snap = random_graph(1);
+    assert!(matches!(
+        query(&snap, "RETURN +'a'", &BTreeMap::new()),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(
+        run(&snap, "RETURN +-9223372036854775808, +null").rows,
+        [vec![Value::Int(i64::MIN), Value::Null]]
+    );
+}
+
+#[test]
+fn cypher_logical_operators_refuse_other_literals_and_guard_what_follows() {
+    // What cannot be a boolean is an error before the statement runs, wherever it stands.
+    for text in [
+        "RETURN false AND 1",
+        "RETURN true OR 'a'",
+        "RETURN null XOR 1.5",
+        "RETURN NOT []",
+        "MATCH (n) WHERE false AND ({a: 1} OR true) RETURN n",
+        "UNWIND [] AS x RETURN x AND [1]",
+    ] {
+        assert!(
+            matches!(
+                query(&random_graph(1), text, &BTreeMap::new()),
+                Err(Error::InvalidArgument(m)) if m.contains("needs a boolean, got a")
+            ),
+            "{text}"
+        );
+    }
+    // Any other operand is evaluated only if those before it leave the result open.
+    let rows = |text: &str| run(&random_graph(1), text).rows;
+    let guarded = "UNWIND [0, 2, null] AS x RETURN x <> 0 AND 6 / x = 3, x = 0 OR 6 / x = 3";
+    assert_eq!(
+        rows(guarded),
+        [
+            [Value::Bool(false), Value::Bool(true)],
+            [Value::Bool(true), Value::Bool(true)],
+            [Value::Null, Value::Null]
+        ]
+    );
+    let within = "RETURN [x IN [0, 2] WHERE NOT (x = 0 OR 6 / x = 3)] AS none";
+    assert_eq!(rows(within), [[Value::List([].into())]]);
+    for open in [
+        "true AND 1 / 0 = 1",
+        "null AND 1 / 0 = 1",
+        "false OR 1 / 0 = 1",
+    ] {
+        assert!(
+            query(
+                &random_graph(1),
+                &format!("RETURN {open}"),
+                &BTreeMap::new()
+            )
+            .is_err(),
+            "{open}"
+        );
+    }
+}
+
+#[test]
+fn cypher_relationship_variables_reject_booleans() {
+    assert!(matches!(
+        query(
+            &one_edge(),
+            "WITH true AS r MATCH ()-[r]-() RETURN r",
+            &BTreeMap::new()
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn cypher_round_uses_the_exact_half() {
+    let snap = random_graph(1);
+    for sign in [1.0, -1.0] {
+        for (x, expected) in [
+            (0.5_f64.next_down(), 0.0),
+            (0.5, 1.0),
+            (0.5_f64.next_up(), 1.0),
+        ] {
+            assert_eq!(
+                with(&snap, "RETURN round($x)", &[("x", Value::Float(sign * x))]).rows,
+                [vec![Value::Float(sign * expected)]]
+            );
+        }
+    }
+}
+
+#[test]
 fn syntax_and_runtime_errors() {
     let snap = random_graph(1);
     let syntax = [
         ("MATCH (a RETURN a", 9),
         ("RETURN 'abc", 7),
-        ("MATCH (a)<-[e]->(b) RETURN a", 16),
+        ("MATCH (a)<-[e]->>(b) RETURN a", 16),
         ("CREATE (a) RETURN a", 0),
         ("MATCH (a) RETURN a LIMIT", 24),
         ("RETURN 1 +", 10),
-        ("MATCH (a)-[*3..1]->(b) RETURN a", 12),
+        ("MATCH (a)-[*-3..1]->(b) RETURN a", 12),
         ("RETURN 99999999999999999999", 7),
         ("RETURN $", 7),
         ("RETURN 1 ;; 2", 9),
@@ -2239,8 +2428,7 @@ fn operators_bind_as_documented() {
 /// the stack and takes about three times as much.
 fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
     let mib = if cfg!(debug_assertions) { 3 } else { 1 };
-    let thread = std::thread::Builder::new().stack_size(mib << 20);
-    thread.spawn(f).unwrap().join().unwrap();
+    small_stack(mib).spawn(f).unwrap().join().unwrap();
 }
 
 /// A graph with the edge a -> b.

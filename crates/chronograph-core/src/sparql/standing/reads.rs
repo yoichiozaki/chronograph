@@ -155,8 +155,9 @@ impl Reads {
 
     pub(super) fn select(&self, g: &Name, p: &str, ends: Option<[&str; 2]>) -> u8 {
         let mut masks = self.graphs.get(g).map_or(0, |s| s.masks(p, ends));
-        if g.is_some()
-            && let Some(s) = &self.wildcard
+        // The name can also be that of the default graph (a single FROM).
+        if let (Some(g), Some(s)) = (g, &self.wildcard)
+            && self.admits(g)
         {
             masks |= s.masks(p, ends);
         }
@@ -168,12 +169,13 @@ impl Reads {
     }
 
     pub(super) fn named(&self, g: &Id) -> bool {
-        (self.wildcard.is_some() || self.graphs.contains_key(&Some(g.clone())))
-            && self
-                .dataset
-                .named
-                .as_ref()
-                .is_none_or(|names| names.contains(g))
+        (self.wildcard.is_some() || self.graphs.contains_key(&Some(g.clone()))) && self.admits(g)
+    }
+
+    /// Whether `GRAPH` can read the graph with this name.
+    fn admits(&self, g: &Id) -> bool {
+        let named = self.dataset.named.as_ref();
+        named.is_none_or(|names| names.contains(g))
     }
 
     pub(super) fn presence(&self, g: &Name) -> bool {
@@ -233,7 +235,13 @@ impl Reads {
             }
             Op::Graph(t, inner) => {
                 let scope = match t {
-                    PTerm::Const(t) => Scope::One(Some(store.id_arc(*t))),
+                    PTerm::Const(t) => {
+                        let g = store.id_arc(*t);
+                        if !self.admits(&g) {
+                            return Ok(());
+                        }
+                        Scope::One(Some(g))
+                    }
                     PTerm::Var(_) => Scope::AnyNamed,
                 };
                 self.op(inner, &scope, store, d, outer)?;

@@ -1,12 +1,12 @@
 //! Persistent triangle counts of an undirected graph, maintained across versions.
 //!
 //! The index stores the number of triangles at every node in a persistent trie
-//! ([`crate::pvec`]) plus the total. Self-loops never belong to a triangle and are ignored
-//! (they do not count towards degrees either). Builds use the degree-ordered "forward"
-//! algorithm: every edge is directed from the endpoint of smaller `(degree, ID)` to the
+//! ([`crate::pvec`]) plus the total. Self-loops never belong to a triangle or count towards
+//! clustering degrees. Builds use the "forward" algorithm: every non-loop edge is directed
+//! from the endpoint of smaller `(adjacency length, ID)` (a loop counts once) to the
 //! larger one (one pass over the adjacency builds these forward lists), and each triangle is
 //! found once from its smallest vertex by intersecting forward lists, which hold at most
-//! `√(2m)` entries each: `O(n + m^{3/2})` in total, `O(n + m)` on a star.
+//! `√(2m)` entries each: `O(bound + m^{3/2})`, `O(bound + m)` on a star, plus ID ranking.
 //!
 //! Advancing to a descendant processes the changed edges one at a time, each against the graph
 //! "previous version, minus the removals processed so far, plus the insertions processed so
@@ -15,7 +15,7 @@
 //! smaller neighborhood and binary-searching the larger one, so each edge costs
 //! `O(min(deg u, deg v) · log max(deg u, deg v))`; only nodes whose count changes are written.
 //! `Conservative` (default) rebuilds on any node or edge removal with a reason; `Dynamic`
-//! repairs removals the same way. An update whose adjacency scans exceed
+//! repairs removals the same way. An update whose adjacency scans would exceed
 //! `max(4096, 2 (n + 2m))` entries rebuilds with a reason instead. The changed edges are
 //! processed in ID order (see [`crate::order`]).
 //!
@@ -84,7 +84,7 @@ struct TrianglesInner {
     policy: UpdatePolicy,
     per_node: PVec<Option<u64>>,
     total: u64,
-    stats: TriangleStats,
+    stats: Arc<TriangleStats>,
 }
 
 /// Immutable triangle-count index of one undirected version. Cloning is `O(1)`.
@@ -137,7 +137,8 @@ fn present(
     !skip.contains(&key(a, b)) && state.edge_weight(a, b, names).is_some()
 }
 
-/// Common neighbors `w ∉ {u, v}` of `u` and `v` in `state` without the edges in `skip`.
+/// Common neighbors `w ∉ {u, v}` of `u` and `v` in `state` without the edges in `skip`, or `None`
+/// if the shorter list does not fit in what `scanned` leaves of `budget`: it is not read then.
 fn common_neighbors(
     state: &GraphState,
     names: &NamesView,
@@ -145,20 +146,28 @@ fn common_neighbors(
     u: Handle,
     v: Handle,
     scanned: &mut u64,
-) -> Vec<Handle> {
+    budget: u64,
+) -> Option<Vec<Handle>> {
     let (small, large) = if state.out(u).len() <= state.out(v).len() {
         (u, v)
     } else {
         (v, u)
     };
     let adj = state.out(small);
+    if adj.len() as u64 > budget - *scanned {
+        return None;
+    }
     *scanned += adj.len() as u64;
-    adj.iter()
+    let common = adj
+        .iter()
         .map(|a| a.node)
         .filter(|&w| w != u && w != v)
-        .filter(|&w| !skip.contains(&key(small, w)) && present(state, names, skip, large, w))
-        .collect()
+        .filter(|&w| !skip.contains(&key(small, w)) && present(state, names, skip, large, w));
+    Some(common.collect())
 }
+
+/// Why an update whose work does not fit in its budget rebuilds.
+const OVER_BUDGET: &str = "triangle updates scanned more than twice the graph";
 
 /// Degree without the self-loop, if any.
 fn simple_degree(state: &GraphState, h: Handle) -> u64 {
@@ -237,7 +246,7 @@ impl Triangles {
                 policy,
                 per_node: PVec::from_dense(&dense),
                 total,
-                stats,
+                stats: Arc::new(stats),
             }),
         })
     }
@@ -333,7 +342,10 @@ impl Triangles {
             if u == v {
                 continue;
             }
-            let common = common_neighbors(old, &names, &gone, u, v, &mut stats.scanned_edges);
+            let scanned = &mut stats.scanned_edges;
+            let Some(common) = common_neighbors(old, &names, &gone, u, v, scanned, budget) else {
+                return self.rebuild(target, stats, OVER_BUDGET.to_string());
+            };
             gone.insert(key(u, v));
             stats.removed_edges += 1;
             stats.changed_triangles += common.len() as u64;
@@ -342,10 +354,6 @@ impl Triangles {
             *delta.entry(v).or_default() -= common.len() as i64;
             for w in common {
                 *delta.entry(w).or_default() -= 1;
-            }
-            if stats.scanned_edges > budget {
-                let reason = "triangle updates scanned more than twice the graph".to_string();
-                return self.rebuild(target, stats, reason);
             }
         }
         // Insertions against the target minus the insertions not processed yet.
@@ -357,7 +365,11 @@ impl Triangles {
                 continue;
             }
             pending.remove(&key(u, v));
-            let common = common_neighbors(state, &names, &pending, u, v, &mut stats.scanned_edges);
+            let scanned = &mut stats.scanned_edges;
+            let Some(common) = common_neighbors(state, &names, &pending, u, v, scanned, budget)
+            else {
+                return self.rebuild(target, stats, OVER_BUDGET.to_string());
+            };
             stats.inserted_edges += 1;
             stats.changed_triangles += common.len() as u64;
             total += common.len() as i128;
@@ -365,10 +377,6 @@ impl Triangles {
             *delta.entry(v).or_default() += common.len() as i64;
             for w in common {
                 *delta.entry(w).or_default() += 1;
-            }
-            if stats.scanned_edges > budget {
-                let reason = "triangle updates scanned more than twice the graph".to_string();
-                return self.rebuild(target, stats, reason);
             }
         }
         let mut per_node = self.inner.per_node.clone();
@@ -402,7 +410,7 @@ impl Triangles {
                 policy: self.inner.policy,
                 per_node,
                 total,
-                stats,
+                stats: Arc::new(stats),
             }),
         })
     }

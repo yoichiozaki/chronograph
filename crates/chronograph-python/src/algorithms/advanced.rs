@@ -12,22 +12,21 @@ use crate::cancel::{Compute, Objects, entries};
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
 /// What `read` makes of the key and the value of each entry of any mapping, in its order (see
-/// [`entries`]), with a [`crate::cancel::check`] now and then.
+/// [`entries`]), as long as nothing stops the call.
 pub(super) fn mapping<'py, T>(
     obj: &Bound<'py, PyAny>,
     what: &str,
     mut read: impl FnMut(&Bound<'py, PyAny>, Bound<'py, PyAny>) -> PyResult<T>,
 ) -> PyResult<Vec<T>> {
-    let entries =
+    let mut entries =
         entries(obj)?.ok_or_else(|| PyTypeError::new_err(format!("{what} must be a mapping")))?;
     let objects = Objects::default();
-    entries
-        .map(|entry| {
-            objects.next(obj.py())?;
-            let (key, value) = entry?;
-            read(&key, value)
-        })
-        .collect()
+    let mut out = Vec::new();
+    while let Some(entry) = objects.read(obj.py(), &mut entries)? {
+        let (key, value) = entry?;
+        out.push(read(&key, value)?);
+    }
+    Ok(out)
 }
 
 /// `(node, float)` pairs of a mapping keyed by node ID.
@@ -341,7 +340,8 @@ fn approximate_personalized_pagerank<'py>(
     .to_py(py)
 }
 
-/// ``(conductance, nodes)`` of the best prefix of the nodes ordered by decreasing score.
+/// ``(conductance, nodes)`` of the best prefix of nodes with positive scores, ordered by
+/// decreasing score.
 #[pyfunction]
 #[pyo3(signature = (snapshot, scores, *, weighted = false))]
 fn sweep_cut<'py>(

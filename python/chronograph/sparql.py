@@ -325,7 +325,8 @@ class StandingQuery:
     def changes(self, other: StandingQuery) -> QueryChanges:
         """The added and removed rows from here to ``other``, even between siblings.
         Both queries must have the same text and options (:class:`~chronograph.IndexMismatchError`)
-        and lineage (:class:`~chronograph.LineageError`). Positions alone do not count."""
+        and lineage (:class:`~chronograph.LineageError`); policies and ``max_solutions`` may differ.
+        Positions alone do not count."""
         if not isinstance(other, StandingQuery):
             raise TypeError(f"other must be a SPARQL StandingQuery, not {type(other).__name__}")
         return self._changes(*self._native.changes(other._native))

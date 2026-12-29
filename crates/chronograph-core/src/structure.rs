@@ -260,7 +260,9 @@ pub fn topological_sort(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
 /// Minimum spanning forest of an undirected graph (Kruskal). Edges of equal weight are taken in
 /// `(u, v)` ID order, which makes the forest unique. Returns `(u, v, weight)` with `u <= v`,
 /// sorted by `(u, v)`; self-loops never belong to a forest. `RequiresUndirected` for directed
-/// graphs. `O(m log m)`.
+/// graphs. Scans all `n` nodes and initializes `bound` parents, where `bound` is one past
+/// the highest handle in the version's history. Allow `O(bound + n log n)` for uncached
+/// ID ranks and `O(m log m)` for sorting and processing the edges.
 ///
 /// ```
 /// use chronograph_core::{Graph, minimum_spanning_forest};
@@ -294,6 +296,8 @@ pub fn minimum_spanning_forest(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>>
     }
     cancel::sort(&mut edges);
     let mut parent: Vec<Handle> = (0..state.bound as Handle).collect();
+    #[cfg(test)]
+    crate::graph::work::add(&crate::graph::work::HANDLE_SLOTS, parent.len());
     fn root(parent: &mut [Handle], mut x: Handle) -> Handle {
         while parent[x as usize] != x {
             let up = parent[parent[x as usize] as usize];
@@ -441,7 +445,9 @@ pub fn articulation_points(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
 /// through `d`; the immediate dominator is the closest strict dominator, so the pairs form the
 /// dominator tree rooted at `root`. Returns `(node, immediate dominator)` sorted by node,
 /// without `root` and without unreachable nodes. Arcs are followed in their direction; on an
-/// undirected graph every edge is usable both ways. The tree is unique. `O(m log n)`.
+/// undirected graph every edge is usable both ways. The tree is unique. `O(bound + m log n)`:
+/// even if only the root is reachable, preorder numbers are initialized up to `bound`, one
+/// past the highest handle in the version's history.
 ///
 /// ```
 /// use chronograph_core::{Graph, dominator_tree};
@@ -461,6 +467,8 @@ pub fn dominator_tree(snapshot: &Snapshot, root: &str) -> Result<Vec<(Arc<str>, 
     let names = snapshot.names();
     // DFS preorder numbering from 1; 0 means unreachable (and "no ancestor" below).
     let mut dfn = vec![0u32; state.bound];
+    #[cfg(test)]
+    crate::graph::work::add(&crate::graph::work::HANDLE_SLOTS, dfn.len());
     let mut vertex: Vec<Handle> = vec![NO_HANDLE];
     let mut parent: Vec<u32> = vec![0];
     dfn[r as usize] = 1;

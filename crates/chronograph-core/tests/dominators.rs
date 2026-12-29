@@ -579,7 +579,8 @@ fn dynamic_removals_recompute_the_subtree_of_the_heads_dominator() {
 fn removals_that_disconnect_nodes_grow_the_region() {
     // h -> z -> x -> y -> v and h -> d -> v: v's immediate dominator is h. Removing x -> y makes
     // y unreachable; its arc y -> v leaves the subtree of x, so v is hit too and the region grows
-    // to the subtree of h, where v now hangs under d.
+    // to the subtree of h, where v now hangs under d. Both runs count their nodes: {x, y}, and the
+    // six nodes of the one that replaced it.
     let mut g = Graph::directed();
     long_prefix(&mut g, "h");
     g.add_nodes(["z", "x", "y", "v", "d"]).unwrap();
@@ -600,7 +601,7 @@ fn removals_that_disconnect_nodes_grow_the_region() {
     assert_eq!(s.mode, UpdateMode::Incremental, "{s:?}");
     assert_eq!(
         (s.recomputed_regions, s.recomputed_nodes, s.lost_nodes),
-        (1, 6, 1)
+        (2, 8, 1)
     );
     assert_eq!(next.idom("v").unwrap().as_deref(), Some("d"));
     assert!(!next.is_reachable("y").unwrap());
@@ -836,4 +837,86 @@ fn long_chains_do_not_overflow_the_stack() {
     let tree = next.tree();
     assert_eq!(tree.len(), 99_998);
     assert_eq!(tree, dominator_tree(next.snapshot(), &names[0]).unwrap());
+}
+
+#[test]
+fn recomputed_nodes_that_stay_the_same_cost_no_writes() {
+    // Every inner node has an arc from x, so removing one between two of them changes no entry.
+    // The enumeration (1,366 entries) and the local run (1,365 out and 1,365 in) spend the
+    // whole budget of 4,096.
+    let inside: Vec<String> = (0..37).map(|i| i.to_string()).collect();
+    let outside: Vec<String> = (0..37).map(|i| format!("a{i}")).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(["r", "x"]).unwrap();
+    g.add_nodes(inside.iter().chain(&outside)).unwrap();
+    g.add_edge("r", "x", 1).unwrap();
+    g.add_edges(outside.iter().map(|v| ("r", v.as_str(), 1)))
+        .unwrap();
+    g.add_edges(inside.iter().map(|v| ("x", v.as_str(), 1)))
+        .unwrap();
+    for u in &inside {
+        for v in &inside {
+            if u != v && !(u == "0" && ["2", "3", "4"].contains(&v.as_str())) {
+                g.add_edge(u, v, 1).unwrap();
+            }
+        }
+    }
+    let index = Dominators::build_with(&g.commit(""), "r", UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("0", "1").unwrap();
+    let next = index.at(&g.commit("redundant arc")).unwrap();
+    let s = next.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental, "{s:?}");
+    assert_eq!((s.scanned_edges, s.copied_blocks), (4_096, 0));
+    assert_eq!(next.tree(), index.tree());
+    check_static(next.snapshot(), "r", &next, "after the removal");
+}
+
+#[test]
+fn recomputed_regions_count_when_the_update_then_rebuilds() {
+    // Removing a -> b recomputes the subtree of a, {a, b}. b is lost, so c, the head of its arc,
+    // is hit under the root.
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a", "b", "c"]).unwrap();
+    g.add_edges([("s", "a", 1), ("a", "b", 1), ("b", "c", 1), ("s", "c", 1)])
+        .unwrap();
+    let index = Dominators::build_with(&g.commit(""), "s", UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("a", "b").unwrap();
+    let target = g.commit("cut");
+    let next = index.at(&target).unwrap();
+    let s = next.stats();
+    assert_eq!(s.mode, UpdateMode::Rebuild, "{s:?}");
+    assert_eq!((s.recomputed_regions, s.recomputed_nodes), (1, 2));
+    let fresh = dominators(&target, "s").unwrap();
+    assert_eq!((s.scanned_edges, fresh.stats().scanned_edges), (8, 5));
+    assert_eq!(next.tree(), fresh.tree());
+}
+
+#[test]
+fn a_row_that_an_insertion_does_not_read_is_not_counted() {
+    // The arcs r -> a00 ... r -> a64 move one node each. 64 moves use 4,031 entries and 64
+    // writes of the budget of 4,096; the last unit is not enough for the entry and the write of a64.
+    let a: Vec<String> = (0..65).map(|i| format!("a{i:02}")).collect();
+    let l: Vec<String> = (0..63).map(|i| i.to_string()).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(["r", "p"]).unwrap();
+    g.add_nodes(a.iter().chain(&l)).unwrap();
+    g.add_edges([("r", "p", 1), ("a64", "r", 1)]).unwrap();
+    g.add_edges(l.iter().map(|x| ("r", x.as_str(), 1))).unwrap();
+    g.add_edges(a.iter().map(|x| ("p", x.as_str(), 1))).unwrap();
+    for x in &a[..64] {
+        for v in &l {
+            if (x.as_str(), v.as_str()) != ("a00", "0") {
+                g.add_edge(x, v, 1).unwrap();
+            }
+        }
+    }
+    let index = dominators(&g.commit(""), "r").unwrap();
+    g.add_edges(a.iter().map(|x| ("r", x.as_str(), 1))).unwrap();
+    let target = g.commit("shortcuts");
+    let next = index.at(&target).unwrap();
+    let fresh = dominators(&target, "r").unwrap();
+    let s = next.stats();
+    assert_eq!((s.mode, s.moved_nodes), (UpdateMode::Rebuild, 64), "{s:?}");
+    assert_eq!(s.scanned_edges - fresh.stats().scanned_edges, 4_031);
+    assert_eq!(next.tree(), fresh.tree());
 }

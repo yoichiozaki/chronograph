@@ -237,6 +237,30 @@ fn dense_switch_counts_repeated_writes() {
     assert_eq!(q.distance_to(&chain[299]).unwrap(), Some(199));
 }
 
+#[test]
+fn sparse_repair_shares_a_restored_label_leaf() {
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a"]).unwrap();
+    // Reserve the rest of the first leaf on a sibling so b has its own leaf.
+    let mut sibling = g.commit("").branch();
+    for i in 0..30 {
+        sibling.add_node(&i.to_string()).unwrap();
+    }
+    g.add_node("b").unwrap();
+    g.add_edges([("s", "a", 2), ("a", "b", 1)]).unwrap();
+    let p = dynamic_paths(&g.commit(""), "s");
+    g.set_weight("s", "a", 1).unwrap();
+    g.set_weight("a", "b", 2).unwrap();
+    let q = p.at(&g.commit("")).unwrap();
+    assert_eq!(q.mode(), UpdateMode::Incremental);
+    assert!(!q.stats().densified);
+    assert_eq!(q.distance_to("a").unwrap(), Some(1));
+    assert_eq!(q.distance_to("b").unwrap(), Some(3));
+    assert_eq!(q.tree(), p.tree());
+    let sharing = q.label_sharing(&p);
+    assert_eq!((sharing.leaves, sharing.shared_leaves), (2, 1));
+}
+
 /// A densified dynamic repair reports every invalidated label as changed, also those restored
 /// exactly: `a` keeps its distance through `y`, so the 300 chain labels below it get their old
 /// labels back. 301 invalidations exceed the 256-write switch; the 400 leaves keep the region
@@ -473,7 +497,7 @@ fn only_sources_and_sinks_move_without_a_search() {
     g.add_edge("b", "d", 1).unwrap();
     let moved = index.at(&g.commit("sink")).unwrap();
     let s = moved.stats();
-    assert_eq!((s.searched_insertions, s.relabelled_components), (1, 2));
+    assert_eq!((s.searched_insertions, s.relabelled_components), (1, 1));
     assert!(moved.reaches("b", "d").unwrap());
     assert!(moved.reaches("a", "d").unwrap());
     assert!(moved.reaches("c", "d").unwrap());

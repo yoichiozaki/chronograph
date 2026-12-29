@@ -95,8 +95,8 @@ fn to_fact(fact: &Bound<'_, PyAny>) -> PyResult<Vec<Term>> {
         ));
     }
     let (mut out, objects) = (Vec::new(), Objects::default());
-    for item in fact.try_iter()? {
-        objects.next(fact.py())?;
+    let mut items = fact.try_iter()?;
+    while let Some(item) = objects.read(fact.py(), &mut items)? {
         out.push(to_term(&item?, &objects)?);
     }
     Ok(out)

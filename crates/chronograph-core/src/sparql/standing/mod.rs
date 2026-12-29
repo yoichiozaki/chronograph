@@ -188,7 +188,8 @@ struct Statement {
 
 impl Statement {
     /// Whether the other one has the same text, parameters and options. The order of the parameters counts
-    /// only where one can see it: in the columns of `SELECT *`.
+    /// only where one can see it: in the columns of `SELECT *`. A limit does not count: it can end a
+    /// query with an error, but not change an answer.
     fn asks_the_same(&self, other: &Self) -> bool {
         fn beside_bindings(of: &Statement) -> impl PartialEq + '_ {
             let QueryOptions {
@@ -196,9 +197,9 @@ impl Statement {
                 bindings: _,
                 now,
                 seed,
-                max_solutions,
+                max_solutions: _,
             } = &of.options;
-            (base, now, seed, max_solutions)
+            (base, now, seed)
         }
         let bindings =
             |of: &Statement| -> BTreeMap<ast::Var, Term> { of.bindings.iter().cloned().collect() };
@@ -644,8 +645,8 @@ impl StandingQuery {
     }
 
     /// Changes to `other`, in either direction or between siblings. Text and options must
-    /// match, whatever the order of the bindings, unless it is that of the columns of `SELECT *`. An
-    /// update keeps its own feed; other comparisons read both results.
+    /// match, except for `max_solutions` and the order of the bindings, unless it is that of the
+    /// columns of `SELECT *`. An update keeps its own feed; other comparisons read both results.
     pub fn changes(&self, other: &Self) -> Result<QueryChanges> {
         let (a, b) = (&self.version, &other.version);
         if !a.snapshot.same_lineage(&b.snapshot) {

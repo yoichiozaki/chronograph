@@ -478,6 +478,14 @@ check("Datalog indexes follow versions and explain their facts", () => {
   cg.release([next.snapshot], [index.index, moved.index]);
 });
 
+check("a relation of half a million facts is built with 32-bit sizes", () => {
+  const edits = Array.from({ length: 1024 }, (_, i) => ({ op: "add_node", id: String(i), attrs: i < 512 ? { label: "L" } : {} }));
+  const { snapshot } = cg.create({ edits });
+  const index = cg.call("index", { snapshot, kind: "datalog", program: 'pair(X, Y) :- node(X), label(Y, "L").' });
+  assert.deepEqual([index.facts, index.relations.pair], [1024 * 512, 1024 * 512]);
+  cg.release([snapshot], [index.index]);
+});
+
 check("Datalog facts and standing-query rows keep the type of their numbers", () => {
   const nested = { list: [float(1), 1, [float(2)]], map: { f: float(0), i: 0, $int: float(3) } };
   const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "a", attrs: { x: 1, zero: -0, half: 0.5, inf: Infinity, big: 2n ** 62n, nested } }] });
@@ -591,6 +599,13 @@ check("JSON-LD uses only supplied contexts and expands named graphs", () => {
     "@id": "urn:s", "urn:p": [label], "http://www.w3.org/1999/02/22-rdf-syntax-ns#type": [{ "@id": "urn:C" }],
   }]);
   assert.throws(() => cg.call("rdf_parse", { ...request, contexts: { "urn:c": 1 } }), (e) => e.name === "RequestError");
+  const terms = { format, data: '{"@id":"urn:s","$int":"o"}' };
+  for (const expand_context of ['{"$int":"urn:p"}', { $int: "urn:p" }, { "@context": { $int: "urn:p" } }]) {
+    assert.deepEqual(cg.call("rdf_parse_dataset", { ...terms, expand_context }).quads, [["urn:s", "urn:p", '"o"', null]]);
+  }
+  for (const expand_context of [3, 3n, Infinity]) {
+    assert.throws(() => cg.call("rdf_parse_dataset", { ...terms, expand_context }), (e) => e.name === "RequestError");
+  }
   assert.throws(() => cg.call("rdf_serialize", { format, snapshot, use_native_types: 1 }), (e) => e.name === "RequestError");
   cg.release([snapshot, next.snapshot, more.snapshot, tagged.snapshot]);
 });

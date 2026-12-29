@@ -6,6 +6,8 @@
 //! Then exact counters, policies, budgets, fallbacks, error fidelity and sharing on small
 //! graphs. The rows of the random queries also check what `column_kinds` says of their columns.
 
+mod common;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
@@ -17,6 +19,8 @@ use chronograph_core::{
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
+
+use common::small_stack;
 
 // ---------------------------------------------------------------------------------------------
 // Random queries.
@@ -1497,8 +1501,7 @@ fn the_longest_maintained_queries_fit_a_small_stack() {
             assert_fresh(&moved);
         }
     };
-    let small = std::thread::Builder::new().stack_size(1 << 20);
-    small.spawn(run).unwrap().join().unwrap();
+    small_stack(1).spawn(run).unwrap().join().unwrap();
 }
 
 /// What the commits changed is counted whether an update is maintained, refused by the policy or

@@ -112,7 +112,7 @@ pub use term::{
     Term, TermRef, Triple, is_blank_node_label, is_language_tag,
 };
 pub use view::{RdfQuad, RdfView};
-pub use xml::decode_xml;
+pub use xml::{decode_xml, utf16_error};
 
 /// The namespace of annotation properties for attribute keys that are not IRIs: the key
 /// `source` is the property `<https://yoichiozaki.github.io/chronograph/attr#source>` (other

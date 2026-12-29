@@ -936,7 +936,7 @@ order.
     - **Regular expressions.** `REGEX` and `REPLACE` are `fn:matches` and `fn:replace` on
       `chronograph_core::regex` (issue #264), the engine SHACL uses too: XML Schema patterns with
       the XPath extensions, linear-time matching, the flags `s`, `m`, `i`, `x` and `q`, and a
-      pattern compiled once per evaluation. An invalid pattern or flag, a `REPLACE` pattern that
+      pattern usually compiled once per evaluation. An invalid pattern or flag, a `REPLACE` pattern that
       matches the empty string and an invalid replacement are expression errors, as in XPath.
       Differences from the XPath 2.0 functions that SPARQL 1.1 cites: no back-references (an
       error; they would make matching exponential), and `q` and non-capturing groups (XPath 3.1,
@@ -3880,3 +3880,43 @@ order.
      pass as queries if we followed 1.1. We read 1.2 as well, with one parser for both, so its rule holds. It is also the
      safer one: an escaped quotation mark cannot end a string. Turtle has the same rule. Rejected: a parser that asks for the
      version first, for a spelling that we have not seen anybody use.
+125. **Where RDFC-1.0 leaves a choice, the content decides (0.5, #753).** The standard tries every order of blank nodes that
+     look the same and keeps the first of the smallest result. Two orders can have the same result by its rules and still
+     label different nodes, and which one came first depended on the labels in the file. So isomorphic data could have two
+     digests. Of such orders we take the one whose list of numbered quads is the smallest. Nothing changes where the standard
+     decides, and its tests pass as before. In the other cases, which need blank nodes that are symmetric in one respect and
+     not in another, another program may choose differently; the standard does not say which of them is right. Rejected: to
+     leave it, because a digest that depends on labels is what canonical forms are there to avoid.
+126. **`AND` and `OR` stop when the result is certain (0.5, #787).** `WHERE n.y <> 0 AND n.x / n.y > 1` is how everybody guards a
+     division, and Neo4j documents that it works. To check both operands of every row, which would find more mistakes, broke
+     it. What can be found without a row is found before the statement runs: a number, a text, a list or a map that is written
+     as an operand of a logical operator is an error, also where no row would have come that far. An operand from the data is
+     checked when it is needed.
+127. **Two naive interpreters judge the query languages (0.5).** The W3C tests and the TCK have one question for each rule. The
+     mistakes that reviewers found (#750, #752, #787) needed two rules at once. So `tests/python/_sparql_model.py` and
+     `_cypher_model.py` evaluate queries as the text of the standard, or of our own guide, says it, with nested loops, and random
+     queries on random data must have the same answers. They know nothing of the engine, not even its parser: the generator
+     makes a tree, and writes the text from it. Before they came into the repository they had agreed in 146,000 cases of
+     SPARQL and 114,000 of Cypher: a query on a graph, or on every version of a history. CI runs a few thousand;
+     `CHRONOGRAPH_PROPTEST_SEED` and `CHRONOGRAPH_PROPTEST_CASES` make it another sample, or a larger one. Rejected: a comparison with another engine alone, because each of them has rules of its
+     own exactly where the questions are difficult.
+128. **Small rules from the second check (0.5, #807 to #814, #823, #824).** The same models have read the library again, each
+     a part that another one had read before. Where a choice was open, we took these ways:
+     - **`GROUP_CONCAT` takes strings only.** The standard defines it by `CONCAT`, in 1.1 (section 18.5.1.7) and in the draft of
+       1.2, and `CONCAT` takes string literals. Jena, RDF4J and rdflib convert numbers and IRIs, Oxigraph does not. We follow
+       the text, as for unbound values (decision 123), and the guide says how to convert.
+     - **A year beyond 64 bits is a limit of ours**, not a mistake of the document. So the literal is well-formed, SHACL has
+       nothing against it, and only what needs its value fails.
+     - **An update or append closes gaps in the numbers of equal blank nodes, a merge does not.** Labels follow from the content,
+       but a merge that renamed nodes would touch what nobody has changed, and the next merge could not tell. So the first
+       writer that has to do with such a blank node puts it right, and pays for no other.
+     - **Default attributes of RDF/XML count against the limit for entities**: a short document cannot stand for a very long one,
+       whichever of the two ways it takes.
+     - **NaNs are after all numbers in Datalog**, as the documentation of `Term` says, not where the bits would put them.
+129. **Several agents, one run of the CI (0.5).** A run of the CI takes twenty jobs and one to two hours, and there are as many
+     runners. The corrections of agents come in ten or twenty at a time, so a run for each would take days. Now an agent works on
+     an issue of its own with the branch of the next batch as its base. Pull requests into such a branch start no CI. Somebody
+     reads each of them, corrects it if needed, merges it into the branch and runs the tests of what it touches. The batch
+     goes to `main` in one pull request with all required checks. What it costs: if a check fails, one has to find out which
+     of the changes it was. So far the message of the failing test said so. Rejected: fewer checks for small changes, because
+     several of the small ones had broken something far away.

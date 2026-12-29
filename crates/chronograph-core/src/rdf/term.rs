@@ -880,13 +880,17 @@ fn unescape_canonical(body: &str) -> String {
 }
 
 impl Literal {
-    /// The literal a borrowed view denotes.
-    pub fn from_ref(r: &LiteralRef<'_>) -> Literal {
-        Literal {
-            lexical: r.lexical.as_ref().into(),
-            datatype: r.datatype.into(),
-            language: r.language.map(Into::into),
-            direction: r.direction,
+    /// Checks a borrowed view and normalizes its language tag to lower case.
+    pub fn from_ref(r: &LiteralRef<'_>) -> Result<Literal> {
+        match (r.language, r.direction) {
+            (None, None) => Self::typed(&r.lexical, r.datatype),
+            (Some(tag), None) if r.datatype == RDF_LANG_STRING => Self::lang(&r.lexical, tag),
+            (Some(tag), Some(dir)) if r.datatype == RDF_DIR_LANG_STRING => {
+                Self::dir_lang(&r.lexical, tag, dir)
+            }
+            _ => Err(invalid(
+                "literal datatype, language and direction disagree".into(),
+            )),
         }
     }
 }

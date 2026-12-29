@@ -212,9 +212,9 @@ pub struct SsspStats {
     pub heap_pushes: u64,
     /// Priority-queue removals (including stale entries).
     pub heap_pops: u64,
-    /// Label-trie nodes newly allocated for this version: copies of shared nodes and new nodes,
-    /// new roots of a taller trie included (incremental only; every other block is shared with
-    /// the previous index).
+    /// Label-trie allocations during a sparse update (including blocks later pruned or
+    /// re-shared), or in the result of a densified update. Includes new roots of a taller
+    /// trie. Zero for builds and rebuilds.
     pub copied_blocks: u64,
     /// Labels invalidated because their tree path used a removed or more expensive arc
     /// (dynamic policy only).
@@ -257,7 +257,7 @@ struct PathsInner {
     source: Handle,
     options: SsspOptions,
     labels: PVec<Label>,
-    stats: SsspStats,
+    stats: Arc<SsspStats>,
 }
 
 /// Immutable single-source (or, with [`Direction::Reverse`], single-target) shortest-path index
@@ -460,7 +460,7 @@ impl ShortestPaths {
                 source,
                 options,
                 labels,
-                stats,
+                stats: Arc::new(stats),
             }),
         })
     }
@@ -593,24 +593,25 @@ impl ShortestPaths {
         let is_child =
             |tail: Handle, head: Handle| labels.get(head as usize).is_some_and(|l| l.pred == tail);
         let mut seen = HashSet::new();
+        // Found nodes in the order in which they are read, a queue whose head is `next`.
         let mut region = Vec::new();
-        let mut stack: Vec<Handle> = Vec::new();
+        let mut next = 0;
         for &(tail, head) in raised {
             if is_child(tail, head) && seen.insert(head) {
-                stack.push(head);
+                region.push(head);
             }
         }
-        while let Some(y) = stack.pop() {
+        while let Some(&y) = region.get(next) {
             ticker.tick();
-            region.push(y);
             if region.len() > limit {
                 return None;
             }
+            next += 1;
             let out = old.out(y);
             stats.scanned_edges += out.len() as u64;
             for adj in out {
                 if is_child(y, adj.node) && seen.insert(adj.node) {
-                    stack.push(adj.node);
+                    region.push(adj.node);
                 }
             }
         }
@@ -757,7 +758,7 @@ impl ShortestPaths {
                 source: self.inner.source,
                 options: self.inner.options,
                 labels: done.labels,
-                stats,
+                stats: Arc::new(stats),
             }),
         })
     }
@@ -975,14 +976,19 @@ impl Labels {
     /// The new labels. `affected` are the labels the update invalidated. Every other written
     /// label strictly improved, so on the dense path the labels that differ from `base` plus the
     /// invalidated labels restored unchanged are exactly the distinct labels written.
-    fn finish(self, affected: &[Handle]) -> Finished {
+    fn finish(mut self, affected: &[Handle]) -> Finished {
         match self.dense {
-            None => Finished {
-                labels: self.trie,
-                changed: self.touched.len() as u64,
-                copied: self.copies.copied + self.copies.created,
-                densified: false,
-            },
+            None => {
+                if !affected.is_empty() {
+                    self.trie.reshare_restored(&self.base);
+                }
+                Finished {
+                    labels: self.trie,
+                    changed: self.touched.len() as u64,
+                    copied: self.copies.copied + self.copies.created,
+                    densified: false,
+                }
+            }
             Some(dense) => {
                 let mut copies = CopyStats::default();
                 let (labels, differing) = PVec::from_dense_sharing(&dense, &self.base, &mut copies);

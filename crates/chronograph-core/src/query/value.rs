@@ -832,7 +832,8 @@ fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
             BinOp::Div if y == 0 => return Err(err("division by zero")),
             BinOp::Div => x.checked_div(y).ok_or_else(overflow)?,
             BinOp::Mod if y == 0 => return Err(err("division by zero")),
-            _ => x.checked_rem(y).ok_or_else(overflow)?,
+            // MIN / -1 overflows, but its remainder is exactly zero.
+            _ => x.wrapping_rem(y),
         }),
         (op, x, y) => match (x.number(), y.number()) {
             (Some(p), Some(q)) => V::Float(match op {

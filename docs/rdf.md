@@ -66,7 +66,8 @@ assert rdf.parse(turtle, "turtle").content_digest() == v2.content_digest()
 A snapshot holds RDF as a **directed multigraph**. The mapping is lossless in both directions
 with the RDF 1.2 formats:
 `parse(serialize(s))` gives `s` back for every snapshot that `parse`, `load_into` or `append_into`
-made, and a snapshot that RDF cannot represent is rejected with an error that says why.
+made (after a merge, an append can leave [gaps in the labels](#merging-versions) of blank nodes that it
+does not concern), and a snapshot that RDF cannot represent is rejected with an error that says why.
 
 **Nodes.** Every term that is the subject or the object of a triple is one node. Its node ID is
 the term's *node ID*, and the three kinds of terms cannot collide:
@@ -239,8 +240,9 @@ document with the statements of both:
 It is all or nothing, like `load_into`: after an error the workspace and its uncommitted changes are
 as before. Like a SPARQL [update](sparql.md#updates), an append writes only what the document changes
 and leaves alone what RDF does not see (weights, attributes of nodes, isolated nodes). Its cost
-follows the document and the blank nodes connected to its own; the first one with a blank node also
-makes an index of the workspace's blank nodes, which the workspace keeps.
+follows the document, the blank nodes connected to its own and the equal structures that have to take
+other numbers; the first one with a blank node also makes an index of the workspace's blank nodes, which
+the workspace keeps.
 
 ## Merging versions
 
@@ -369,6 +371,10 @@ A merge knows a blank node by its label, and the label [describes the node](#the
 - Blank nodes about which the same is said have the same label. So two branches that each add such a node
   have one in the merge, because a merge takes equal changes for one. Updates one after the other,
   `append_into` and [`ontology.integrate`](ontology.md#integration) keep the two apart.
+- A merge does not rename blank nodes. If one branch has removed some of several equal ones and the other
+  has added more, the numbers in their labels can have gaps, and loading the same triples gives other
+  labels. An update or append that adds or removes such a blank node closes the gaps among those equal to
+  it, and `rdf.parse(rdf.serialize(merged, "nt"), "nt")` closes all.
 
 `implied_nodes` makes no difference to either. Give an IRI to what several branches edit, and to things
 that are two although nothing tells them apart.
@@ -419,9 +425,9 @@ RDF/XML):
   and the [RDF 1.2 XML Syntax] Working Draft of 10 December 2026): a dependency-free XML 1.0
   (Fifth Edition) and Namespaces in XML 1.0 parser with the XML declaration, comments, processing
   instructions, CDATA sections, character and predefined entities, and general entities declared in
-  an internal `<!DOCTYPE ... [ <!ENTITY ...> ]>` subset (used heavily by `.owl` ontologies), with
-  depth and expansion bounds that stop "billion laughs" and quadratic blowup in linear time; typed
-  node elements, property attributes (including `rdf:type`), `rdf:about`, `rdf:ID` (checked for
+  an internal `<!DOCTYPE ... [ <!ENTITY ...> ]>` subset (used heavily by `.owl` ontologies), the
+  default values and types of attributes that `<!ATTLIST ...>` declares there, with depth and
+  expansion bounds that stop "billion laughs" and quadratic blowup in linear time; typed node elements, property attributes (including `rdf:type`), `rdf:about`, `rdf:ID` (checked for
   uniqueness per resolved base IRI), `rdf:nodeID`, `rdf:resource`, `rdf:datatype`, `rdf:li` and
   `rdf:_n`, `rdf:parseType` `Resource`, `Collection`, `Literal` (Exclusive XML Canonicalization)
   and `Triple` (when `rdf:version="1.2"` is in scope; otherwise the statement is left out, as the W3C
@@ -438,9 +444,10 @@ RDF/XML):
 [RDF 1.2 XML Syntax]: https://www.w3.org/TR/2026/WD-rdf12-xml-20261210/
 
 Input is UTF-8 (`str`, bytes, or a path; a leading byte order mark is skipped), and RDF/XML bytes
-or files may also be UTF-16 (`LE` or `BE`) with a byte order mark. Errors are `RdfSyntaxError` (an
-`InvalidValueError`) with `line`, `column` (in characters) and `offset` (in bytes of the input, a
-byte order mark included); malformed input never crashes.
+or files may also be UTF-16 (`LE` or `BE`) with a byte order mark; bytes that their XML declaration
+calls `us-ascii` must be ASCII. Errors are `RdfSyntaxError` (an `InvalidValueError`) with `line`,
+`column` (in characters) and `offset` (in bytes of the input, a byte order mark included); malformed
+input never crashes.
 
 ```python
 owl_xml = """<?xml version="1.0"?>
@@ -519,6 +526,8 @@ assert rdf.canonicalize(expanded, "jsonld") == rdf.canonicalize(book)
 same options. `expand_context` gives an initial context, before any in the document: a URL
 in `contexts`, a dictionary with or without the `@context` wrapper, a list or JSON text.
 For example, `rdf.parse('{"count":3}', "jsonld", expand_context={"count":"urn:count"})`.
+The position of a mistake in `expand_context` is the place in the document that needs it (the start,
+or where a scoped context is applied), and the message has the line and the column in `expand_context`.
 In Rust, `Format::JsonLd` uses the defaults. `rdf::jsonld::Options` supplies these options to
 its `parse`, `parse_dataset`, `load_into`, `append_into`, `write` and `serialize` methods;
 `contexts` holds JSON text, and the usual `ParseOptions` supplies `base` and `work_limit` for
@@ -545,6 +554,8 @@ Syntax errors have positions as above; processing errors include the JSON-LD err
 - JSON-LD 1.1 ignores `@direction` by default. To retain it, use the same `rdf_direction` on
   input and output: `"i18n-datatype"` (an IRI under `https://www.w3.org/ns/i18n#`) or
   `"compound-literal"` (a blank node with `rdf:value`, `rdf:direction` and optional `rdf:language`).
+  If several blank nodes would give the same value of one property, the writer keeps all
+  but one explicit so that reading the document does not merge them.
   These experimental encodings are **not** RDF 1.2 directional language tags. JSON-LD 1.1 has
   no syntax for those or for triple terms. Writing either, including an annotation that needs
   a triple term, raises `InvalidValueError`. Use TriG for these.
@@ -558,7 +569,8 @@ does not change its spelling. So does a JSON value that would nest too deeply in
 An invalid one is an error. Two options:
 
 - `use_native_types=True` writes booleans, integers and finite doubles as JSON values and
-  `rdf:JSON` as `@json`. Lexical forms and even datatypes can change, e.g. `1.0E0` becomes `1`.
+  `rdf:JSON` as `@json`. Integers that would overflow binary64 stay typed strings.
+  Lexical forms and even datatypes can change, e.g. `1.0E0` becomes `1`.
 - `use_rdf_type=True` writes `rdf:type` like other properties instead of as `@type`. Use it
   if the explicit type of a list cell matters: the standard `@list` conversion absorbs an
   optional `@type` of `rdf:List`.
@@ -579,7 +591,10 @@ See [decision 120](decisions.md).
 isomorphic datasets give equal text. `hash` selects SHA-256 (the default) or SHA-384. RDFC-1.0 is
 defined for RDF 1.1 datasets, which it handles exactly; for RDF 1.2 triple terms, blank nodes
 inside a triple term are related with their nested position (for example `os`, the subject of the
-object) and the predicates on the way.
+object) and the predicates on the way. RDFC-1.0 does not say which blank node comes first when its
+hashes are equal, although that can change the text (for example with blank nodes as graph names).
+Chronograph then takes the numbering with the smallest list of whole quads, never the order of the
+input; for such a dataset another implementation may give another text.
 
 Some datasets need a lot of work: RDFC-1.0 explores the permutations of blank nodes that it cannot
 tell apart by their neighbourhoods, which grows factorially for cliques and quadratically for long
@@ -626,7 +641,9 @@ subclass of `int`, `float` or `Decimal` is the number it stores.
 `rdf.compare` follows the XPath/SPARQL operator mapping: numbers are promoted and
 compared by value, strings by code point, `false < true`, dates and times on the time line, where
 a time without a time zone compares with one that has a time zone only when they are more than
-14 hours apart; incomparable values give `None`. The Rust `xsd` module is the same value space
+14 hours apart; incomparable values give `None`. The year zero may be written `0000` or `-0000`.
+A date or time whose year does not fit in 64 bits is well-formed, but its value is not known: `rdf.compare`
+gives `None` for it. The Rust `xsd` module is the same value space
 (`xsd::parse`, `is_well_formed`, `canonical_lexical`, `compare`, `equal`), shared by the features
 that build on RDF.
 
@@ -688,6 +705,9 @@ for q in view.quads_with_predicate("http://example.org/causedBy") {
 let nq = rdf::serialize(&s, Format::NQuads, &Prefixes::new())?;
 let canonical = rdf::canonicalize(&s, &Default::default())?;
 ```
+
+`Literal::from_ref(&view)?` checks that the datatype, language and direction of a `LiteralRef`
+agree and lowercases the language tag. It does not change the lexical form.
 
 `RdfView` gives triple access to a snapshot: all quads, the quads of a subject, an object, a
 predicate (indexed on first use) or a graph, membership tests and annotations. `Dataset` holds

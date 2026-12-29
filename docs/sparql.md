@@ -285,9 +285,16 @@ and `xsd:double` are IEEE 754. Numeric types are promoted as in XPath, and compu
 written in canonical form (`2.0`, not `2`). `=` and `!=` compare literals of the supported
 datatypes (strings, numbers, booleans, date-times, dates) by value: literals of different value
 spaces are different (`"a" = 2` is false). The value of a literal is not known if its datatype is
-unsupported or its text does not fit the datatype. Such a literal is equal to itself and different from
-every string with a language; it cannot be compared with any other literal (an error, so the `FILTER`
-rejects the solution).
+unsupported, its text does not fit the datatype, or the year of a date does not fit in 64 bits. Such a
+literal is equal to itself and different from every string with a language; it cannot be compared with
+any other literal (an error, so the `FILTER` rejects the solution).
+
+`STR` gives the text of a literal and `xsd:string` the canonical text of its value, for numbers, booleans,
+date-times and dates: `xsd:string("2022-01-01T24:00:00+00:00"^^xsd:dateTime)` is
+`"2022-01-02T00:00:00Z"`, and `DAY` of it is 2. If the value of such a literal is not known, the cast is
+an error. `SUBSTR` adds its start and its length exactly if they are integers or decimals, and as doubles
+if one of them is an `xsd:float` or an `xsd:double`.
+
 `?x IN (a, b)` is `?x = a || ?x = b`, and `NOT IN` is its negation. Constants in the list are
 looked up, so a long list costs a solution hardly more than a short one. Errors in
 expressions follow the specification: a `FILTER` that raises one rejects the solution, `BIND`
@@ -300,6 +307,9 @@ leaves them out, `MAX` and `SAMPLE` give another value if there is one, and `SUM
 an `OPTIONAL` found nothing for one of its solutions. If the aggregate is in a subquery inside the
 `OPTIONAL`, there are no such solutions.
 
+`GROUP_CONCAT` is defined by `CONCAT` (section 18.5.1.7), so it takes string literals only: with a number or
+an IRI among the values it gives none. Write `GROUP_CONCAT(STR(?x))` for these. The result has no language.
+
 `EXISTS` puts the values of the solution at hand in
 place of its variables in the whole pattern (section 18.6), also in triple terms and in subqueries,
 whether they project the variable or not; for a `MINUS` in the pattern they are constants, not variables
@@ -311,7 +321,8 @@ term to itself, whether the graph has it or not).
 `REGEX(text, pattern, flags)` and `REPLACE(text, pattern, replacement, flags)` are XPath's
 `fn:matches` and `fn:replace`, on the regular-expression engine Chronograph shares with SHACL
 (`chronograph_core::regex`). The pattern language is XML Schema's (`\p{Lu}`, `\d` as
-`\p{Nd}`, `\i`, `\c`, class subtraction `[a-z-[aeiou]]`) with the XPath anchors `^` and `$`,
+`\p{Nd}`, `\i`, `\c`, blocks such as `\p{IsBasicLatin}`, whose names have letters, digits and hyphens only,
+class subtraction `[a-z-[aeiou]]`) with the XPath anchors `^` and `$`,
 reluctant quantifiers and non-capturing groups; the flags are `s`, `m`, `i` and `x`, and `q`
 (the pattern is a plain string). The text may be any string literal, and `REPLACE` keeps its
 language tag. Matching takes time linear in the length of the text, also for `REPLACE` (which does not
@@ -334,8 +345,12 @@ an invalid replacement are errors of the expression (a `FILTER` rejects the solu
 leaves its variable unbound), not of the query. Two differences from the XPath 2.0 functions
 that SPARQL 1.1 cites: back-references (`(a)\1`) are not supported (such a pattern is an error;
 they would make matching exponential, and XML Schema has none), and the `q` flag and
-non-capturing groups `(?:...)`, which XPath 3.1 added (SPARQL 1.2 cites it), are accepted. A
-pattern is compiled once per query.
+non-capturing groups `(?:...)`, which XPath 3.1 added (SPARQL 1.2 cites it), are accepted.
+
+A query keeps the patterns that it has compiled, so a pattern is usually compiled once and not for each
+solution. Their bytes and the instructions of their programs may be 1,000,000 together. If the next
+pattern would go beyond that, the query forgets all earlier ones, and compiles one of them again when
+it needs it. That takes many different patterns or a very large one.
 
 ## Standing queries
 
@@ -375,9 +390,10 @@ pickled. Errors are the ones `query` raises on the target. An error or cancellat
 every earlier version usable.
 
 `changes(other)` works in either direction, including between siblings in one lineage. It
-requires the same text, parameters and query options (`IndexMismatchError` otherwise), but
-not the same policy. `sparql.QueryChanges` has the destination `version_id`, `added` and
-`removed`. Both are `Solutions` with the projected variables. They list the multiset
+requires the same text, parameters, `base`, `now` and `seed` (`IndexMismatchError` otherwise), but
+not the same policy or `max_solutions`: a limit can end a query with an error, but never changes an
+answer. `sparql.QueryChanges` has the destination `version_id`, `added` and `removed`. Both are
+`Solutions` with the projected variables. They list the multiset
 difference of the two result pages: two occurrences becoming one loses one, changing position
 alone loses none. The order is lexicographic by RDF node ID, `None` first, not the result's
 `ORDER BY`. `ASK` has zero columns and one empty row when true, none when false. The same
@@ -525,7 +541,9 @@ use [`rdf.append_into`](rdf.md#the-mapping).
 
 The workspace stays under the [RDF mapping](rdf.md#the-mapping): every blank node gets the
 label loading the resulting dataset would give it, so equal content has equal snapshots, and
-reifier triples fold into annotations (edge attributes) where they can. Templates with a blank
+reifier triples fold into annotations (edge attributes) where they can. (Only a merge can leave
+[gaps in the labels](rdf.md#merging-versions) of equal blank nodes; an update closes those that concern
+the blank nodes it adds or removes.) Templates with a blank
 node create a new one for each solution, with a label that nothing in the workspace uses, also not
 inside a triple term or as the name of a graph.
 
@@ -577,7 +595,7 @@ triples. The size of the workspace does not matter, except for two indexes:
 | `SELECT` (expressions, `*`), `ASK`, `CONSTRUCT` (and `CONSTRUCT WHERE`), `DESCRIBE` | supported |
 | `OPTIONAL`, `UNION`, `MINUS`, `FILTER`, `BIND`, `VALUES`, subqueries, `EXISTS`, `NOT EXISTS` | supported |
 | Property paths: `/`, `\|`, `^`, `*`, `+`, `?`, negated property sets | supported |
-| `GROUP BY`, `HAVING`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `SAMPLE`, `GROUP_CONCAT` | supported (`SAMPLE` is the first value, `GROUP_CONCAT` in solution order) |
+| `GROUP BY`, `HAVING`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `SAMPLE`, `GROUP_CONCAT` | supported (`SAMPLE` is the first value, `GROUP_CONCAT` in solution order and of string literals only) |
 | `ORDER BY`, `DISTINCT`, `REDUCED`, `LIMIT`, `OFFSET` | supported |
 | `FROM`, `FROM NAMED`, `GRAPH` | supported |
 | Functions: term tests and accessors, `sameTerm`, `IN`, comparisons, arithmetic, string functions, `ENCODE_FOR_URI`, `langMatches`, numeric, date and hash functions, `IRI`, `BNODE`, `STRDT`, `STRLANG`, `UUID`, `STRUUID`, `RAND`, `NOW`, `IF`, `COALESCE`, `BOUND`, XSD casts | supported |
@@ -619,6 +637,10 @@ let stats = sparql::update(&mut g, "DELETE WHERE { ?s <http://ex/obsolete> ?o }"
 `QueryResult` is `Solutions`, `Boolean` or `Graph` (triples), with `to_json`, `to_xml`, `to_csv`,
 `to_tsv`, `to_dataset` and `to_snapshot`; `Solutions::new` makes solutions of rows of terms. See the
 [Rust API](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/sparql/index.html).
+`QueryResult::triples()` returns a slice of `sparql::Assertion` for a graph. An assertion can
+have an object nested 64 levels deep. `Term::try_from(assertion)` adds a level and returns
+`InvalidArgument` if that would exceed the limit.
+
 `sparql::standing_query` and `StandingQuery::build` use the conservative policy.
 `Query::run_with_stats` returns `QueryStats` with the ordinary cursor's `scanned_triples` and
 `compared_rows`. In [WebAssembly](wasm.md#operations), the index kind is `"standing_sparql"`.
@@ -674,6 +696,12 @@ their own. The same module transcribes the definitions of property paths (sectio
 compares the multisets they give for 500 generated paths, alone, joined with bindings of their
 ends, in `OPTIONAL` and in `EXISTS`. The generated update requests run a second time on graphs with
 weights, attributes and isolated nodes, which must stay.
+
+What the comparison with rdflib avoids is in `tests/python/test_sparql_model.py`: 4,000 random queries against an
+evaluator that writes down sections 17 and 18 of the Recommendation as they read, with nested loops and
+without a plan. It covers patterns, paths, expressions, aggregates and subqueries, and above all errors, unbound
+variables and values that are equal but look different. The same queries follow random histories as standing
+queries and through `query_history`.
 
 Rust tests check that results do not depend on the history of a snapshot, atomicity, the
 regular-expression functions and the results formats, patterns with nested triple terms against a

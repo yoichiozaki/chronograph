@@ -166,6 +166,7 @@ PYSHACL_ACCEPTS = {
     "beyond/and-members-node",
     "beyond/node-node-literal",
     "beyond/flags-unknown",  # not a flag of SPARQL's REGEX
+    "beyond/flags-unknown-without-pattern",
     "beyond/NodeShape-path-maxCount-subclass",  # an instance of a subclass of sh:NodeShape
     "beyond/path-non-recursive-in-a-list",
     # It looks at a constraint component when a shape uses it, at a query when it runs it, and there
@@ -553,6 +554,25 @@ class ShaclApiTests(unittest.TestCase):
         self.assertEqual(repr(from_snapshot), "Shapes(shapes=1, targeted=1)")
         # A snapshot is accepted in place of compiled shapes.
         self.assertEqual(shacl.validator(base, rdf.parse(text, "turtle")).focus_node_count, 1)
+
+    def test_shapes_read_utf16_rdfxml_like_rdf_parse(self) -> None:
+        xml = (
+            '<?xml version="1.0" encoding="UTF-16"?>'
+            '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
+            f'xmlns:sh="{shacl.SH}"><sh:NodeShape rdf:about="{EX}S">'
+            f'<sh:targetNode rdf:resource="{EX}a"/></sh:NodeShape></rdf:RDF>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "shapes.owl"
+            for encoding in ("utf-16-le", "utf-16-be"):
+                data = ("\ufeff" + xml).encode(encoding)
+                expected = shacl.Shapes(rdf.parse(data, "rdfxml")).targeted_shapes
+                self.assertEqual(shacl.Shapes(data, "rdfxml").targeted_shapes, expected)
+                path.write_bytes(data)
+                self.assertEqual(shacl.Shapes(path).targeted_shapes, expected)
+        formats = '"ntriples", "nquads", "turtle", "trig", "rdfxml" or "jsonld"'
+        with self.assertRaisesRegex(cg.InvalidValueError, formats):
+            shacl.Shapes(b"\xff", "nope")
 
     def test_named_graphs(self) -> None:
         doc = (
@@ -1024,7 +1044,7 @@ class PyshaclOracleTests(unittest.TestCase):
             differs = name in (PYSHACL_REJECTS if accepted else PYSHACL_ACCEPTS)
             self.assertEqual(theirs, accepted != differs, name)
             counts[name.split("/")[0], theirs] += 1
-        self.assertEqual(sum(counts.values()), 182)
+        self.assertEqual(sum(counts.values()), 183)
         self.assertEqual((counts["ill-formed", True], counts["beyond", True]), (0, len(PYSHACL_ACCEPTS)))
         self.assertEqual(counts["well-formed", False], len(PYSHACL_REJECTS))
 

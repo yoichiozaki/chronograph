@@ -4,8 +4,9 @@
 use std::sync::Mutex;
 
 use chronograph_core::{
-    AttrChange, DeltaPath, Error, Graph, IncrementalAlgorithm, Index, Result, Snapshot, UpdateMode,
-    Updated, Value,
+    AttrChange, DeltaPath, Error, Graph, IncrementalAlgorithm, Index, Result, ShortestPaths,
+    Snapshot, UpdateMode, UpdatePolicy, Updated, Value, connectivity, core_numbers, dominators,
+    max_flow, spanning_forest, strong_components, triangles,
 };
 
 /// Total edge weight. It must not be advanced across any weight increase, even one that a
@@ -292,5 +293,64 @@ fn per_commit_attribute_changes_are_sorted_by_id_whatever_the_interning_order() 
         ];
         expected.sort();
         assert_eq!(net, expected);
+    }
+}
+
+/// Rebuilds after every change, with the first removed node in the reason.
+struct Count;
+
+impl IncrementalAlgorithm for Count {
+    type State = usize;
+
+    fn build(&self, view: &Snapshot) -> Result<usize> {
+        Ok(view.node_count())
+    }
+
+    fn advance(&self, _: &usize, delta: &DeltaPath<'_>, _: &Snapshot) -> Result<Updated<usize>> {
+        let nodes = delta.net_nodes();
+        Ok(Updated::rebuild(format!("{} changed", nodes[0].id)))
+    }
+}
+
+#[test]
+fn copies_of_an_index_share_its_reason() {
+    // The reason holds the whole ID of the removed node.
+    let long = "x".repeat(1_024);
+    for directed in [true, false] {
+        let mut g = if directed {
+            Graph::directed()
+        } else {
+            Graph::undirected()
+        };
+        g.add_nodes(["s", "t", &long]).unwrap();
+        let before = g.commit("before");
+        g.remove_node(&long).unwrap();
+        let after = g.commit("after");
+
+        let custom = Index::build(Count, &before).unwrap().at(&after).unwrap();
+        let reason = custom.reason().unwrap();
+        assert!(reason.len() > 1_024);
+        assert!(std::ptr::eq(reason, custom.clone().reason().unwrap()));
+
+        macro_rules! shares_stats {
+            ($index:expr) => {{
+                let index = $index.unwrap().at(&after).unwrap();
+                let other = index.with_policy(UpdatePolicy::Dynamic);
+                assert_eq!(other.policy(), UpdatePolicy::Dynamic);
+                assert!(index.stats().reason.as_deref().unwrap().contains(&long));
+                assert!(std::ptr::eq(index.stats(), other.stats()));
+            }};
+        }
+        shares_stats!(ShortestPaths::build(&before, "s"));
+        shares_stats!(max_flow(&before, "s", "t"));
+        shares_stats!(dominators(&before, "s"));
+        if directed {
+            shares_stats!(strong_components(&before));
+        } else {
+            shares_stats!(connectivity(&before));
+            shares_stats!(triangles(&before));
+            shares_stats!(core_numbers(&before));
+            shares_stats!(spanning_forest(&before));
+        }
     }
 }

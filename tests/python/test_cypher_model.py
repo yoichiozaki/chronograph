@@ -1,0 +1,191 @@
+"""Random queries of ``chronograph.query`` against a naive interpreter that follows docs/query.md, and what moves
+through versions against a query on each of them.
+
+``crates/chronograph-core/tests/query_model.rs`` does this for statements that change a graph. Here it is about reading:
+three-valued logic, lists and their local names, patterns of any length, ``EXISTS``, grouping, and names that come back
+or hide each other after a projection.
+"""
+
+from __future__ import annotations
+
+import collections
+import random
+import unittest
+from collections.abc import Sequence
+from typing import Any
+
+import chronograph as cg
+from _cases import seeds
+from _cypher_model import (
+    IDS,
+    Generator,
+    Model,
+    PropertyGraph,
+    QueryError,
+    distinct,
+    returned,
+    write_query,
+)
+
+
+def stored(graph: PropertyGraph) -> cg.Graph:
+    g = cg.Graph(directed=graph.directed)
+    for node, attributes in graph.nodes.items():
+        g.add_node(node, attributes)
+    for (u, v), (weight, attributes) in graph.edges.items():
+        g.add_edge(u, v, weight, attributes)
+    return g
+
+
+def exact(rows: Sequence[Sequence[Any]]) -> list[str]:
+    """Rows in which ``1``, ``1.0`` and ``True`` differ."""
+    return [repr([*row]) for row in rows]
+
+
+def answer(snapshot: cg.Snapshot, text: str) -> list[str] | tuple[type, str]:
+    try:
+        return exact(cg.query(snapshot, text).rows)
+    except cg.ChronographError as e:
+        return (type(e), str(e))
+
+
+def fruitful(generator: Generator, snapshot: cg.Snapshot) -> str:
+    """The text of a random query, if possible one that returns rows."""
+    for _ in range(4):
+        text = write_query(generator.query())
+        if answer(snapshot, text):
+            break
+    return text
+
+
+def change(generator: Generator, work: cg.Graph) -> None:
+    """One edit of the nodes, edges and attributes that the queries read."""
+    rng = generator.rng
+    nodes = [node for node in IDS if work.has_node(node)]
+    what = generator.pick(node=20, drop=8, edge=30, cut=12, attribute=22, detail=10) if nodes else "node"
+    u, v = (rng.choice(nodes), rng.choice(nodes)) if nodes else ("", "")
+    if what == "node":
+        new = [node for node in IDS if node not in nodes]
+        if new:
+            work.add_node(rng.choice(new), generator.node_attributes())
+    elif what == "drop":
+        work.remove_node(u)
+    elif what == "attribute":
+        key = rng.choice(["x", "y", "s", "l", "label", "labels"])
+        value = generator.node_attributes().get(key)
+        if value is not None:
+            work.set_node_attr(u, key, value)
+        elif key in work.node_attrs(u):
+            work.del_node_attr(u, key)
+    elif not work.has_edge(u, v):
+        work.add_edge(u, v, rng.randint(0, 4), generator.edge_attributes())
+    elif what == "cut":
+        work.remove_edge(u, v)
+    elif what == "detail":
+        work.set_edge_attr(u, v, "x", rng.randint(0, 3))
+    else:
+        work.set_weight(u, v, rng.randint(0, 4))
+
+
+def history(generator: Generator, length: int, *, branches: bool = True) -> list[tuple[cg.Snapshot, int]]:
+    """Versions with random changes, each with the position of its parent (-1 for the first version)."""
+    rng = generator.rng
+    versions = [(stored(generator.graph()).commit(), -1)]
+    for _ in range(length - 1):
+        parent = rng.randrange(len(versions)) if branches and generator.chance(0.2) else len(versions) - 1
+        work = versions[parent][0].branch()
+        for _ in range(rng.choice([0, 1, 1, 2, 3, 6])):
+            change(generator, work)
+        versions.append((work.commit(), parent))
+    return versions
+
+
+class AgainstTheGuide(unittest.TestCase):
+    def test_random_queries(self) -> None:
+        kinds: collections.Counter[str] = collections.Counter()
+        for seed in seeds(4000):
+            generator = Generator(random.Random(seed))
+            graph = generator.graph()
+            snapshot = stored(graph).commit()
+            for _ in range(2):
+                width = generator.rng.randint(1, 2) if generator.chance(0.12) else None
+                parts = [generator.query(width) for _ in range(2 if width else 1)]
+                union = generator.rng.choice(["UNION", "UNION ALL"])
+                text = f" {union} ".join(map(write_query, parts))
+                context = f"seed {seed}, directed={graph.directed}\n{graph.nodes}\n{graph.edges}\n{text}"
+                try:
+                    rows = [row for part in parts for row in Model(graph).rows(part, [{}])]
+                except QueryError:
+                    self.assertIsInstance(answer(snapshot, text), tuple, context)
+                    kinds["error"] += 1
+                    continue
+                if width and union == "UNION":
+                    rows = distinct(rows)
+                want = exact([[returned(x) for x in row] for row in rows])
+                self.assertEqual(answer(snapshot, text), want, context)
+                kinds["rows" if rows else "none"] += 1
+        self.assertGreater(kinds["rows"], kinds["none"] // 3, kinds)
+
+    def test_standing_queries_follow_random_histories(self) -> None:
+        kinds: collections.Counter[str] = collections.Counter()
+        for seed in seeds(500):
+            generator = Generator(random.Random(seed))
+            versions = history(generator, 6)
+            text = fruitful(generator, versions[-1][0])
+            fresh = [answer(snapshot, text) for snapshot, _ in versions]
+            followed: list[cg.StandingQuery | None] = []
+            for i, (snapshot, parent) in enumerate(versions):
+                policy = generator.rng.choice(["dynamic", "dynamic", "conservative"])
+                context = f"seed {seed}, version {i}, {policy}\n{text}"
+                before = followed[parent] if parent >= 0 else None
+                try:
+                    if before is None:
+                        now = cg.standing_query(snapshot, text, policy=policy)  # type: ignore[arg-type]
+                    else:
+                        now = before.with_policy(policy).at(snapshot)  # type: ignore[arg-type]
+                except cg.ChronographError as e:
+                    self.assertEqual((type(e), str(e)), fresh[i], context)
+                    followed.append(None)
+                    kinds["error"] += 1
+                    continue
+                followed.append(now)
+                kinds[now.mode if now.maintained else "not maintained"] += 1
+                self.assertEqual(exact(now.result.rows), fresh[i], context)
+                j = generator.rng.randrange(i + 1)
+                other = followed[j]
+                if other is not None:
+                    delta = other.changes(now)
+                    old, new = (collections.Counter(fresh[k]) for k in (j, i))
+                    self.assertEqual(collections.Counter(exact(delta.added.rows)), new - old, context)
+                    self.assertEqual(collections.Counter(exact(delta.removed.rows)), old - new, context)
+        self.assertGreater(kinds["incremental"], kinds["rebuild"], kinds)
+
+    def test_histories_are_the_answers_of_every_version(self) -> None:
+        kinds: collections.Counter[str] = collections.Counter()
+        for seed in seeds(500):
+            generator = Generator(random.Random(seed))
+            versions = [snapshot for snapshot, _ in history(generator, generator.rng.randint(1, 8), branches=False)]
+            text = fruitful(generator, versions[-1])
+            answers = [answer(snapshot, text) for snapshot in versions]
+            if any(isinstance(rows, tuple) for rows in answers):
+                with self.assertRaises(cg.ChronographError):
+                    cg.query_history(versions[-1], text)
+                kinds["error"] += 1
+                continue
+            place = {snapshot.version_id: i for i, snapshot in enumerate(versions)}
+            spans = cg.query_history(versions[-1], text).spans
+            for i, rows in enumerate(answers):
+                valid = [s.row for s in spans if place[s.since] <= i and (s.until is None or i < place[s.until])]
+                self.assertEqual(collections.Counter(exact(valid)), collections.Counter(rows), f"seed {seed}\n{text}")
+            # A span is as long as it can be: none begins where another one with the same row ends.
+            ends = collections.Counter((repr([*s.row]), s.until) for s in spans)
+            begins: collections.Counter[tuple[str, str | None]] = collections.Counter(
+                (repr([*s.row]), s.since) for s in spans
+            )
+            self.assertFalse(ends & begins, f"seed {seed}\n{text}")
+            kinds["spans" if spans else "none"] += 1
+        self.assertGreater(kinds["spans"], kinds["none"], kinds)
+
+
+if __name__ == "__main__":
+    unittest.main()

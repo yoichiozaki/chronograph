@@ -9,15 +9,21 @@ to be corrected. Each reviewer has a part of the library: the engine, the query 
 browser with the tools. They only read and run small examples. What they find becomes an issue of the milestone "Checks of the
 whole library", grouped by files, so that several people and cloud agents can correct at the same time.
 
-- 158 findings in 29 issues: #750 to #764, #768, #773 to #783, #786 and #787.
+- The first round had 158 findings, in 29 issues: #750 to #764, #768, #773 to #783, #786 and #787.
 - Corrected first: wrong answers of SPARQL (#750), a publish that could replace a history (#758), names that a discarded
   edit leaves behind (#759), and statements that got lost in the new formats (#786). The harness for the W3C suites had
   skipped manifests without a name, and therefore all of SPARQL 1.0. Its 484 tests are vendored and pass now.
-- Corrected by cloud agents (Claude Opus 5.6 and gpt-6.3-astra), each in a pull request of its own: #751, #752, #754, #755,
-  #760 to #762, #764, and #776 to #781. #753 is on its way. Their changes have been read, and are already in this branch, so
-  that one run of the CI sees all of them together.
-- Next: the other issues; then a second round with the parts exchanged, what the reviewers think is missing, and what they
-  would simplify.
+- Corrected by cloud agents (Claude Opus 5.6 and gpt-6.3-astra), each in a pull request of its own: all others. Their changes
+  have been read, some have been corrected, and they are merged into one branch, so that one run of the CI sees all of them
+  together. Pull requests into such a branch start no CI.
+- What came out of reading them: a check of both operands of `AND` had broken the usual guard of a division (#787, decision
+  126), and `from_edges` had refused the rows of a NumPy array (#757).
+- Two naive interpreters, for SPARQL and for Cypher, came out of the first round and are tests now (decision 127). Before
+  that, they agreed with the engine in 260,000 random cases.
+- In the second round the reviewers have exchanged their parts. The query languages had 49 findings (#807 to #814, #823 and
+  #824), most of them small. Agents work on them; #812 is done. The algorithms had 14. The engine is still being read, and
+  bindings, knowledge graphs and the browser come next.
+- Then: what the reviewers think is missing, and what they would simplify.
 
 ## Beside other tools (2026-12-29)
 

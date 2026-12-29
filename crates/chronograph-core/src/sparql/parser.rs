@@ -652,17 +652,7 @@ impl<'a> Parser<'a> {
             if long {
                 if c == quote && b.get(self.pos + 1) == Some(&q) && b.get(self.pos + 2) == Some(&q)
                 {
-                    // A long string may end with up to two more quotes than the delimiter.
-                    let mut k = self.pos + 3;
-                    let mut extra = 0;
-                    while extra < 2 && b.get(k) == Some(&q) {
-                        k += 1;
-                        extra += 1;
-                    }
-                    for _ in 0..extra {
-                        out.push(quote);
-                    }
-                    self.pos = k;
+                    self.pos += 3;
                     return Ok(out);
                 }
             } else if c == quote {
@@ -1970,7 +1960,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `'{' Quads '}'`: triples and `GRAPH` blocks.
-    fn quads(&mut self) -> Result<Vec<QuadPattern>> {
+    fn quads(&mut self, mut pattern: Option<&mut Vec<Elem>>) -> Result<Vec<QuadPattern>> {
         self.expect("{")?;
         let mut out = Vec::new();
         loop {
@@ -1993,6 +1983,14 @@ impl<'a> Parser<'a> {
                     self.triples_block(&mut triples, false)?;
                 }
                 self.expect("}")?;
+                if let Some(elems) = &mut pattern {
+                    let inner = if triples.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Elem::Triples(triples.clone())]
+                    };
+                    elems.push(Elem::Graph(name.clone(), Group::Elems(inner)));
+                }
                 out.extend(triples.into_iter().map(|t| QuadPattern {
                     graph: Some(name.clone()),
                     triple: template_triple(t),
@@ -2005,6 +2003,9 @@ impl<'a> Parser<'a> {
             }
             let mut triples = Vec::new();
             self.triples_block(&mut triples, false)?;
+            if let Some(elems) = &mut pattern {
+                elems.push(Elem::Triples(triples.clone()));
+            }
             out.extend(triples.into_iter().map(|t| QuadPattern {
                 graph: None,
                 triple: template_triple(t),
@@ -2013,9 +2014,18 @@ impl<'a> Parser<'a> {
     }
 
     fn quads_in(&mut self, blank: BlankMode, vars: VarMode) -> Result<Vec<QuadPattern>> {
+        self.read_quads(blank, vars, None)
+    }
+
+    fn read_quads(
+        &mut self,
+        blank: BlankMode,
+        vars: VarMode,
+        pattern: Option<&mut Vec<Elem>>,
+    ) -> Result<Vec<QuadPattern>> {
         let was_b = std::mem::replace(&mut self.blank_mode, blank);
         let was_v = std::mem::replace(&mut self.var_mode, vars);
-        let out = self.quads();
+        let out = self.quads(pattern);
         self.blank_mode = was_b;
         self.var_mode = was_v;
         out
@@ -2091,8 +2101,16 @@ impl<'a> Parser<'a> {
                 return Ok(UpdateOp::DeleteData(quads));
             }
             if self.eat_word("WHERE")? {
-                let quads = self.quads_in(BlankMode::Forbidden, VarMode::Allowed)?;
-                return Ok(UpdateOp::DeleteWhere(quads));
+                let mut elems = Vec::new();
+                let delete =
+                    self.read_quads(BlankMode::Forbidden, VarMode::Allowed, Some(&mut elems))?;
+                return Ok(UpdateOp::Modify {
+                    with: None,
+                    delete,
+                    insert: Vec::new(),
+                    using: None,
+                    pattern: Group::Elems(elems),
+                });
             }
             let delete = self.quads_in(BlankMode::Forbidden, VarMode::Allowed)?;
             let insert = if self.eat_word("INSERT")? {

@@ -2,15 +2,15 @@
 //! documented API is the Python module; these classes and functions are its native half.
 
 use chronograph_core as core;
-use core::rdf::{self, Format};
+use core::rdf;
 use core::shacl::{Path, ShaclStats, Shapes, ValidationResult, Validator};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyDict, PyList};
 
 use crate::cancel::{Compute, list};
 use crate::ontology::PyReasoner;
-use crate::rdf::{GraphNames, graph_names, graphs_arg};
-use crate::{IntoPyResult, PySnapshot, buffer_bytes, cannot_pickle, parse_policy, to_py_err};
+use crate::rdf::{Document, GraphNames, graph_names, graphs_arg};
+use crate::{IntoPyResult, PySnapshot, cannot_pickle, parse_policy, to_py_err};
 
 mod exc {
     pyo3::import_exception!(chronograph._errors, RdfSyntaxError);
@@ -59,8 +59,7 @@ impl PyShapes {
     }
 }
 
-/// The shapes of the graphs `graphs` of a snapshot, or of a document (`str` or UTF-8 bytes) in
-/// `format`.
+/// The shapes of the graphs `graphs` of a snapshot or a document read as by `rdf.parse`.
 #[pyfunction]
 fn _shacl_shapes(
     py: Python<'_>,
@@ -77,22 +76,11 @@ fn _shacl_shapes(
             .py()?;
         return Ok(PyShapes { inner });
     }
-    let name = format.unwrap_or("turtle");
-    let format = Format::from_name(name).ok_or_else(|| {
-        to_py_err(core::Error::InvalidArgument(format!(
-            "unknown RDF format {name:?} (expected \"ntriples\", \"nquads\", \"turtle\" or \"trig\")"
-        )))
-    })?;
-    let text = if let Ok(s) = source.cast::<PyString>() {
-        s.to_str()?.to_owned()
-    } else {
-        let bytes = buffer_bytes(py, source)?;
-        String::from_utf8(bytes)
-            .map_err(|e| shacl_err(rdf::decode(e.as_bytes()).expect_err("invalid UTF-8")))?
-    };
+    let document = Document::new(py, source, format.unwrap_or("turtle"))?;
     let inner = py
         .compute(move || {
-            let dataset = rdf::parse_dataset(&text, format, base.as_deref())?;
+            let dataset =
+                document.read(|text, format| rdf::parse_dataset(text, format, base.as_deref()))?;
             Shapes::from_dataset_graphs(&dataset, &graphs)
         })?
         .map_err(shacl_err)?;

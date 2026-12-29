@@ -345,6 +345,8 @@ fn arith(op: BinOp, a: &Term, b: &Term) -> Option<Term> {
         BinOp::Sub => x.checked_sub(*y),
         BinOp::Mul => x.checked_mul(*y),
         BinOp::Div => x.checked_div(*y),
+        // The quotient of the smallest integer overflows, its remainder does not.
+        BinOp::Mod if *y == -1 => Some(0),
         BinOp::Mod => x.checked_rem(*y),
     };
     r.map(Term::Int)
@@ -1413,7 +1415,6 @@ fn update_recursive(
                 }
                 if found {
                     fresh.entry(*r).or_default().insert(t.clone());
-                    ctx.c.rederived += 1;
                 }
             }
         }
@@ -1480,7 +1481,9 @@ fn update_recursive(
     for (r, set) in &gone {
         for h in set {
             ticker.tick();
-            if !new.rels[*r].facts.contains(h) {
+            if new.rels[*r].facts.contains(h) {
+                env.c.rederived += 1;
+            } else {
                 chg[*r].push((h.clone(), -1));
                 env.c.deleted += 1;
             }
@@ -1568,12 +1571,14 @@ fn update_aggregate(
             t.push(w);
             new.rels[agg.rel].remove(info, &t, &mut env.c.copies);
             chg[agg.rel].push((t, -1));
+            env.c.deleted += 1;
         }
         if let Some(v) = v {
             let mut t = g;
             t.push(v);
             new.rels[agg.rel].insert(info, &t, 1, &mut env.c.copies);
             chg[agg.rel].push((t, 1));
+            env.c.inserted += 1;
         }
     }
     Ok(())

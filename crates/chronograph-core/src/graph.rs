@@ -262,12 +262,15 @@ impl GraphState {
         self.nodes.len()
     }
 
-    /// The nodes in ID order. `O(n log n)`, or `O(n)` integer comparisons with a rank table.
+    /// The nodes in ID order. `O(n log n)` comparisons on every call, of integer ranks
+    /// instead of IDs when a rank table is available.
     pub(crate) fn sorted_nodes(&self, symbols: &SymbolTable, names: &NamesView) -> Vec<Handle> {
         let mut nodes: Vec<Handle> = self.nodes.iter().map(|(h, _)| h as Handle).collect();
         match self.ranks(symbols, true) {
             Some(ranks) => {
                 cancel::sort_by(&mut nodes, |&a, &b| {
+                    #[cfg(test)]
+                    work::add(&work::RANK_COMPARISONS, 1);
                     ranks[a as usize].cmp(&ranks[b as usize])
                 });
             }
@@ -307,8 +310,8 @@ pub struct StorageStats {
     /// Trie nodes allocated for previously empty regions, including the new roots of a trie
     /// that grows a level.
     pub trie_nodes_created: u64,
-    /// Adjacency bucket updates that allocated: a new array for a flat bucket, or a new block
-    /// list and the rewritten blocks for a chunked one (see `bucket_entries_written`).
+    /// Adjacency bucket replacements, including a switch to the shared empty array.
+    /// See `bucket_entries_written` for the number of entries written to new arrays.
     pub buckets_rebuilt: u64,
     /// Adjacency entries written into new arrays: a flat bucket's whole array, a chunked
     /// bucket's rewritten blocks only.
@@ -330,8 +333,12 @@ pub(crate) mod work {
         pub(crate) static ATTRIBUTE_MAPS_COMPARED: Cell<usize> = const { Cell::new(0) };
         /// Slots of the ID-rank tables computed for a lineage.
         pub(crate) static RANK_SLOTS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static RANK_COMPARISONS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static ENDPOINT_SEARCHES: Cell<usize> = const { Cell::new(0) };
         /// Slots of the maps from handles to the node indexes of dense views.
         pub(crate) static INDEX_SLOTS: Cell<usize> = const { Cell::new(0) };
+        /// Parent or preorder slots initialized by static forest and dominator builds.
+        pub(crate) static HANDLE_SLOTS: Cell<usize> = const { Cell::new(0) };
         /// Slots of the dense arrays that bulk node insertions build tries from.
         pub(crate) static DENSE_NODE_SLOTS: Cell<usize> = const { Cell::new(0) };
         /// Pending-change entries a transaction moved into its workspace's pending set.
@@ -1487,8 +1494,8 @@ impl Graph {
     }
 
     /// Adds edges atomically. Endpoints must exist; existing edges and duplicates within the
-    /// batch (either orientation for undirected graphs) are rejected before any change: unknown
-    /// endpoints and existing edges are reported in input order, then duplicates. Buckets touched
+    /// batch (either orientation for undirected graphs) are rejected before any change. The first
+    /// missing endpoint, existing edge or repeated pair in input order wins. Buckets touched
     /// by the batch are rebuilt once per node.
     pub fn add_edges<I, S>(&mut self, edges: I) -> Result<()>
     where
@@ -2824,7 +2831,9 @@ impl Snapshot {
     /// a canonical encoding (documented in `docs/format.md`). The commit message, version IDs
     /// and lineage are not part of it, so equal content gives equal digests across lineages
     /// and processes, and different content gives different digests (barring a SHA-256
-    /// collision). Computed once per snapshot in `O(n log n + m)`, then cached.
+    /// collision). Computed once per snapshot in `O(n log n + m + bytes)`, then cached.
+    /// The bytes hashed include both endpoint IDs for every edge. With attributes, also
+    /// allow `O(m log(d + 1))` for searches in attribute buckets of maximum length `d`.
     ///
     /// ```
     /// use chronograph_core::{Graph, Snapshot};

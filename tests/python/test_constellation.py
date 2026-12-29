@@ -321,6 +321,31 @@ class ConstellationExample(unittest.TestCase):
             self.assertIn(f"at {seconds / 2:g} s, ", text[-6])
             self.assertEqual(text[-5:], expected)
 
+    def test_a_storm_counts_the_cities_that_were_cut_off_before(self) -> None:
+        first = model.launch(self.net)
+        work = first.branch()
+        for satellite, _ in first.neighbors("Suva"):
+            work.remove_edge("Suva", satellite)
+        past = work.commit("Suva is cut off")
+        cities = [c for c in self.net.cities if c.name != "Tokyo"]
+        before = dijkstra(past.edges(), "Tokyo")
+        self.assertNotIn("Suva", before)
+        order = random.Random(1).sample(self.net.satellites, len(self.net.satellites))
+        for share, lost, extra in model.storms(past, self.net.satellites, "Tokyo", cities):
+            gone = set(order[: len(order) * share // 100])
+            after = dijkstra([e for e in past.edges() if gone.isdisjoint(e[:2])], "Tokyo")
+            longer = [after[c.name] - before[c.name] for c in cities if c.name in after]
+            self.assertEqual(lost, len(cities) - len(longer), f"{share} %")
+            self.assertAlmostEqual(extra, sum(longer) / len(longer) / 1000, msg=f"{share} %")
+
+    def test_a_city_is_no_way_from_itself_and_half_the_globe_from_its_antipode(self) -> None:
+        for city in self.net.cities:
+            opposite = model.City("opposite", -city.latitude, city.longitude + 180)
+            with self.subTest(city=city.name):
+                # The arc cosine is flat there: one rounding error in the cosine is 0.1 m of way.
+                self.assertAlmostEqual(model.over_ground(city, city), 0, delta=0.001)
+                self.assertAlmostEqual(model.over_ground(city, opposite), model.EARTH_RADIUS * math.pi, delta=0.001)
+
     def test_the_command_line_reports_what_it_ran(self) -> None:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):

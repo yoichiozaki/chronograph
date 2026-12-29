@@ -94,6 +94,7 @@ impl Options {
         let mut processor = Processor {
             options: self,
             text,
+            supplied: false,
             original: base.map(Rc::from),
             loaded: BTreeMap::new(),
             remote: Vec::new(),
@@ -136,7 +137,10 @@ impl Options {
 
 struct Processor<'a> {
     options: &'a Options,
+    /// What the positions of the JSON at hand refer to: the document, or `expand_context`.
     text: &'a str,
+    /// Whether `text` is `expand_context`.
+    supplied: bool,
     original: Option<Rc<str>>,
     loaded: BTreeMap<String, Json>,
     remote: Vec<Rc<str>>,
@@ -146,6 +150,34 @@ struct Processor<'a> {
 impl Processor<'_> {
     fn error(&self, value: &Json, message: impl Into<String>) -> Error {
         lex::syntax_error(self.text, value.at, message)
+    }
+
+    /// Lets `read` work on JSON of `expand_context`. A mistake there is reported at the offset `at` of
+    /// the document, as one of a remote context is, and its message says where it is.
+    fn in_expand_context<T>(
+        &mut self,
+        at: usize,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let document = self.text;
+        self.text = self.options.expand_context.as_deref().unwrap_or(document);
+        self.supplied = true;
+        let result = read(self);
+        self.text = document;
+        self.supplied = false;
+        result.map_err(|error| match error {
+            Error::RdfSyntax {
+                message,
+                line,
+                column,
+                ..
+            } => lex::syntax_error(
+                document,
+                at,
+                format!("{message}: in expand_context at line {line}, column {column}"),
+            ),
+            other => other,
+        })
     }
 
     // Charge *before* expanding a prefix, copying a term table or visiting a

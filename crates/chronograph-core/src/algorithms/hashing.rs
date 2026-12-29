@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::frozen::Frozen;
-use super::{NodeMap, to_map};
+use super::{NodeMap, known, to_map};
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -130,23 +130,28 @@ fn initial(
         ));
     }
     let labels: Vec<String> = match node_labels {
-        Some(map) => g
-            .ids
-            .iter()
-            .map(|id| {
-                g.tick();
-                map.get(&**id)
-                    .cloned()
-                    .ok_or_else(|| Error::InvalidArgument(format!("node {id:?} has no label")))
-            })
-            .collect::<Result<_>>()?,
+        Some(map) => {
+            known(g, map)?;
+            g.ids
+                .iter()
+                .map(|id| {
+                    g.tick();
+                    map.get(&**id)
+                        .cloned()
+                        .ok_or_else(|| Error::InvalidArgument(format!("node {id:?} has no label")))
+                })
+                .collect::<Result<_>>()?
+        }
         None if weighted => vec![String::new(); g.n()],
         None if g.directed => (0..g.n())
             .map(|v| format!("{}_{}", g.inc(v).len(), g.out(v).len()))
             .collect(),
         None => (0..g.n()).map(|v| g.degree(v).to_string()).collect(),
     };
-    let rounds = if node_labels.is_none() && !weighted {
+    let rounds = if g.n() == 0 {
+        // They would hash nothing, and poll nowhere.
+        0
+    } else if node_labels.is_none() && !weighted {
         iterations - 1
     } else {
         iterations
@@ -201,7 +206,8 @@ fn step(g: &Frozen, labels: &[String], weighted: bool, digest_size: usize) -> Ve
 /// `weisfeiler_lehman_graph_hash` for NetworkX 3.5 and later: isomorphic graphs hash equally;
 /// different hashes prove non-isomorphism. Initial labels are `node_labels`, or the empty
 /// string with edge weights (`weighted`) as edge labels, or degrees (`"in_out"` if
-/// directed). `iterations >= 1`; `digest_size` in `1..=64` bytes; a hex string.
+/// directed). `iterations >= 1`; `digest_size` in `1..=64` bytes; a hex string. `NodeNotFound` if
+/// `node_labels` names an unknown node, `InvalidArgument` if a node has no label there.
 pub fn weisfeiler_lehman_graph_hash(
     snapshot: &Snapshot,
     iterations: usize,

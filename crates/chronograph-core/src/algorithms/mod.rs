@@ -53,7 +53,7 @@
 // indexed loops read more clearly here than the iterator chains this lint suggests.
 #![allow(clippy::needless_range_loop)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::cancel;
@@ -362,6 +362,18 @@ pub(crate) fn to_groups(g: &Frozen, groups: Vec<Vec<usize>>) -> Vec<Vec<Arc<str>
         .collect();
     cancel::sort(&mut groups);
     groups.into_iter().map(|c| to_ids(g, c)).collect()
+}
+
+/// `NodeNotFound` for the smallest key of `values` that is no node.
+fn known<T>(g: &Frozen, values: &HashMap<String, T>) -> Result<()> {
+    let unknown = values.keys().filter(|id| {
+        g.tick();
+        g.find(id).is_none()
+    });
+    match unknown.min() {
+        Some(id) => Err(Error::NodeNotFound(id.clone())),
+        None => Ok(()),
+    }
 }
 
 /// A new root snapshot (a new lineage) with the given nodes and edges, for algorithms whose

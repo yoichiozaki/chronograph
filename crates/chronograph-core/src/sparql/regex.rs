@@ -15,7 +15,8 @@ use std::sync::Arc;
 use crate::regex::Regex;
 
 /// The patterns compiled during one evaluation, by pattern and flags (a pattern is usually a
-/// constant: it is compiled once, not once per solution). `None` records an invalid one.
+/// constant: it is compiled once, not once per solution). `None` records an invalid one. Before
+/// they get larger than [`MAX_SIZE`] together, all are forgotten, and compiled again when needed.
 #[derive(Default)]
 pub(crate) struct Patterns {
     compiled: HashMap<(String, String), Option<Arc<Regex>>>,
@@ -59,6 +60,8 @@ mod tests {
             let re = patterns.get(&format!("(a{{1000}}){{90}}{i}"), "").unwrap();
             assert!(re.size() > 90_000 && patterns.compiled.len() <= 12);
         }
-        assert!(patterns.get("a", "").unwrap().is_match("cat") && patterns.get("(", "").is_none());
+        let last = patterns.get("a", "").unwrap();
+        assert!(!Arc::ptr_eq(&first, &last), "forgotten, so compiled again");
+        assert!(last.is_match("cat") && patterns.get("(", "").is_none());
     }
 }

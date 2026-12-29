@@ -108,6 +108,7 @@ git config merge.chronograph.driver "python -m chronograph merge --shapes shapes
 RDF/XML and JSON-LD have no statements of their own in the text, so the third one is left out for them. A file
 that a program has written, in RDF/XML for example, loses nothing by that. JSON-LD does: what is written anew is
 its expanded form, without the context. So the configuration above uses the merge for the one and not for the other.
+A snapshot file keeps the message and the timestamp of the current branch.
 
 If one of the files is no graph, because of a syntax error, say, Git's own merge of the lines is used, with its
 markers. Any other error, such as shapes that cannot be read, stops the merge.

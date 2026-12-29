@@ -415,6 +415,8 @@ class Arguments(unittest.TestCase):
             if not leaf:
                 yield nx.Graph([("a", "b")])
             return
+        if ast.unparse(node.value) == "np.integer":  # stands beside int, which the values are of
+            return
         if name == leaf:
             yield wrong
         if name == "Literal":

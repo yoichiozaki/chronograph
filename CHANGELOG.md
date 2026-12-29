@@ -1124,9 +1124,67 @@ Versioned knowledge graphs, live queries and exact optimization
   and `quotient_graph` names the empty block. `treewidth_exact` no longer takes quadratic time for many components, and may
   return other bags if there are several. Coloring by independent sets takes `O(n²)` on a complete graph, and
   `could_be_isomorphic` and `k_clique_communities` do not keep every maximal clique (#781).
+- **RDF**: a space beyond ASCII where no space may stand is an `RdfSyntaxError`; it raised a `PanicException`. The canonical
+  form no longer depends on the labels of blank nodes where RDFC-1.0 leaves a choice, so digests of such data, which are rare,
+  can differ from those of earlier versions ([why](docs/decisions.md), #753).
+- **Cypher, numbers and patterns**: the smallest integer modulo `-1` is 0, `round(0.49999999999999994)` is 0, and a decimal
+  number beyond the range of a float is an error. `*2..1` matches nothing, `<-->` is either direction, a doubled backtick
+  stands for one, and a list may begin with a comparison by `IN`. A number, a text, a list or a map that is written as an
+  operand of `AND`, `OR`, `XOR` or `NOT` is an error before the statement runs. `ORDER BY` accepts an `EXISTS { }` that
+  `RETURN DISTINCT` returns (#787).
+- **Indexes keep within their work budgets**: those of triangles and of strong components rebuild before an update costs more,
+  the one of dominators no longer rebuilds for a change that it skips, and weak connectivity searches in the order of the
+  IDs, so the direction of an arc does not decide whether it rebuilds. Shortest paths share the blocks that a change has
+  restored. The counters are as documented (#763, #768).
+- **Static algorithms take the time that their documentation says**: components, traversals, condensation, planarity, triadic
+  census, link prediction, sweep cuts, tours and lowest common ancestors no longer sort or scan the graph once more for each
+  part. `preferential_attachment` is right with degrees above 65,535 in WebAssembly, too (#783).
+- **Algorithms and their arguments**: products and line graphs raise `InvalidValueError` if the `separator` gives two nodes the
+  same ID. Unknown nodes in `relabel_nodes`, in the values of the assortativity coefficients and in the labels of the
+  Weisfeiler–Lehman hashes raise `NodeNotFoundError`. A call that has been cancelled asks an iterator for no further item, and
+  the hash of an empty graph takes no time, however many iterations it has (#782).
+- **Edge lists**: an item of `from_edges` that is a text, a `set` or a mapping is a `TypeError`; `"ab"` was the edge from `a`
+  to `b`. The first wrong item is the one that the error is about. `default_weight` is checked also if no edge uses it, in
+  `from_networkx` as well (#757).
+- **SHACL and Datalog**: `sh:flags` is checked also without `sh:pattern`, and shapes may be RDF/XML in UTF-16. The reason of a
+  conservative rebuild names the smallest of the removed labels, whatever their order (#756).
+- **WebAssembly**: JSON-LD contexts may have terms such as `$int`, and `3n` and `Infinity` are refused where `3` is.
+  `linear_program` and `multicommodity_flow` refuse integers written as `"+5"`, `"01"` or `"-0"` (#774).
+- **Site and examples**: the Ontology Studio runs or commits any text of SPARQL, whichever example was chosen before. In
+  `examples/constellation.py` a city has a distance to itself and to its antipode, and storms count the cities that were cut
+  off before. The playground does not animate if reduced motion is asked for (#775).
+- **SPARQL, second check**: `DELETE WHERE` keeps the condition of an empty `GRAPH` block. A long string ends at the first three
+  quotes. A named graph exists if it has a triple, not if some edge has its name. The arguments of an unknown function are
+  checked for variables that are not grouped, and the variables of a `SERVICE SILENT` stay in scope. `EXISTS` makes no triple
+  term that nests too deep (#808). `xsd:string` of a date or time gives the canonical text of its value, `SUBSTR` adds whole
+  positions exactly, and only letters, digits and hyphens may follow `\p{Is` (#809).
+- **`GROUP_CONCAT` takes strings only**, as `CONCAT` does: with a number or an IRI among the values it gives none. Write
+  `GROUP_CONCAT(STR(?x))` ([why](docs/decisions.md), #809).
+- **Dates**: `-0000` is the year zero, and every year of 64 bits is read. A larger one is a limit, not a wrong literal
+  (`LimitExceededError` where its value is asked for) (#809).
+- **Cypher, names**: after `DISTINCT` or an aggregation, comprehensions and quantifiers may contain a returned expression, and
+  a local variable no longer hides that a value is not grouped. Unknown names in `SKIP` and `LIMIT` are errors. In
+  `CREATE (a {x: 1, x: null})` the last value counts. `SET r += {}` in a multigraph is a `GraphKindError` like any other `SET`
+  of such a relationship. The error of a `DELETE` or `SET a:Label` with several wrong rows is that of the first row (#823).
+- **RDF, blank nodes**: a new blank node of an update or of `append_into` was lost if the graph had a node, not one of RDF,
+  with an ID such as `_:new 1`. After a merge that left gaps in the numbers of equal blank nodes, an update or append closes
+  those that concern its own blank nodes (#810).
+- **RDF in Rust**: `Literal::from_ref` checks the parts of a `LiteralRef` and returns a `Result`. `CONSTRUCT` and `DESCRIBE`
+  give `sparql::Assertion`s, whose objects may nest one level deeper than a term may. An `RdfView` no longer sorts all nodes for
+  the first lookup by predicate. The work of a canonical form counts only what is hashed (#811).
 - **New in 0.5 and corrected before its release**: which literals differ where `owl:differentFrom` has another name (#754);
   conflicts of greedy repairs are minimal, and a taxonomy has no terms of RDF, RDFS, OWL and XSD (#755); linear programs and
-  flow networks beyond the limits of their positions are errors (#761).
+  flow networks beyond the limits of their positions are errors (#761); a merged snapshot file keeps the timestamp of the
+  current one (#757). In JSON-LD, a relative base may have a colon in its path, compound literals keep their index, `null` and
+  arrays in a `@set` are what they are outside, values between the nodes of `@included` are ignored, native integers beyond
+  the range of a double stay strings (#812), and a mistake in `expand_context` is reported at the place that needs it (#774).
+  RDF/XML reads the default attributes that an `<!ATTLIST>` in the document declares, keeps the text after an entity whose name
+  is not ASCII, and gives blank nodes labels that no attribute has, however it is written; its XML literals are never nested too
+  deep to be read again, and the errors of a document in UTF-16 have the offsets of its bytes (#813). In Datalog, relations of
+  half a million facts and more no longer overflow in WebAssembly, `inserted_facts` and `deleted_facts` count the facts of
+  aggregates, too, the smallest integer has a remainder by `-1`, a NaN comes after every other number whatever its sign, and a
+  variable needs a letter after its underscore (#807). Standing SPARQL queries follow `FROM NAMED`, and two of them with other
+  limits can be compared (#824).
 
 ## 0.4.0 — unreleased
 

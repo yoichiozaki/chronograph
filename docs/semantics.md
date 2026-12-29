@@ -773,10 +773,11 @@ of guessing between weak and strong connectivity.
   `Paths.at`. Weights never matter.
 - Conservative: any node or edge removal on the way rebuilds with a reason.
 - Dynamic: a removed edge keeps the update incremental if its endpoints are still connected in the
-  target (verified by a bounded search from both of them, which always continues on the side that
-  has read less, so removing an edge at a hub is no dearer than at its other end), and a removed
-  node does if it was isolated in the previous version (no edge to another node; a self-loop does
-  not count). A removal that disconnects a component, a removed node with an edge to another node,
+  target (verified by a bounded search from both endpoints). The search expands one node on the
+  side that would have read fewer entries after expanding its next node, breaking ties in favor
+  of the smaller endpoint ID. A node removal stays incremental if the node was isolated in
+  the previous version (no edge to another node; a self-loop does not count).
+  A removal that disconnects a component, a removed node with an edge to another node,
   or searches that exceed their [work budget](#work-budgets) rebuild with a reason.
 
 ### Analytics indexes
@@ -819,8 +820,9 @@ fresh build's and are not exposed.
   `clustering(node)` = `2t / (d (d - 1))` with `d` the number of neighbors other than the node
   itself (`0.0` when `d < 2`), `average_clustering()` (mean over all nodes, `0.0` without nodes)
   and `transitivity()` (three times the triangles divided by the connected triples, `0.0` without
-  triples). Self-loops and weights are ignored. Insertions are incremental under both policies and
-  removals under `"dynamic"`; an update whose adjacency scans exceed its
+  triples). Self-loops and weights do not affect these results. A loop counts once in the degree
+  used to orient edges during a build, so it can change the work. Insertions are incremental
+  under both policies and removals under `"dynamic"`; an update whose adjacency scans exceed its
   [work budget](#work-budgets) rebuilds with a reason.
 - **`CoreNumbers`** (undirected graphs): the core number of a node is the largest `k` such that it
   belongs to a subgraph in which every node has at least `k` neighbors (self-loops and weights
@@ -945,8 +947,9 @@ fresh build's and are not exposed.
 
 #### Work budgets
 
-Bounded searches and scans count adjacency entries: every edge has two, one in the list of each
-endpoint if undirected, one in the tail's outgoing and one in the head's incoming list if directed.
+Bounded searches and scans count adjacency entries. An undirected edge has one per distinct
+endpoint (one in total for a loop). A directed edge has one in the tail's outgoing list and
+one in the head's incoming list, even for a loop.
 The budgets are computed from the target version, `n` being its number of nodes and `m` its number
 of edges. One update rebuilds with a reason as soon as its work would exceed:
 
@@ -954,13 +957,13 @@ of edges. One update rebuilds with a reason as soon as its work would exceed:
 |---|---|---|
 | `Components` (dynamic) | entries examined by all reconnection searches | `max(1024, ⌊(n + m) / 4⌋)` |
 | `StrongComponents` | entries examined by the ordered searches of inserted arcs (including the checks for a source or sink end); separately, by the certificate repairs and bypass searches of removed arcs | `max(1024, ⌊(n + m) / 4⌋)` each |
-| `StrongComponents` (one inserted arc whose label interval spans at least a quarter of the labels in use) | entries examined by that arc's ordered searches | `max(1024, ⌊(n + m) / 64⌋)`, within the budget above |
-| `Triangles` | entries scanned | `max(4096, 2 (n + 2m))` |
+| `StrongComponents` (one inserted arc whose label interval spans at least a quarter of the labels in use) | entries examined by that arc's ordered searches (including the checks for a source or sink end) | `max(1024, ⌊(n + m) / 64⌋)`, within the budget above |
+| `Triangles` | entries scanned (the shorter list of each changed edge) | `max(4096, 2 (n + 2m))` |
 | `CoreNumbers` | entries scanned plus k-order positions reassigned | `max(4096, n + 2m)` |
 | `MaxFlow` (dynamic repairs) | entries examined by the rerouting searches | `max(4096, 4 (n + 2m))` |
-| `MaxFlow` (previous flow 0) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: an eighth of a level search over the old source side (`s` nodes) |
-| `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, n + 2m)` |
-| `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(n + 2m) / 4⌋)` |
+| `MaxFlow` (previous flow 0) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: from the average degree, an estimated eighth of a level search over the old source side (`s` nodes). It does not follow the actual size of the next search: see [maximum flow](algorithms.md#maximum-flow-and-minimum-cut-incremental) |
+| `SpanningForest` | entries read by the cut rule plus parent links read by path searches and re-rootings and links that re-rootings reverse. Setting the link of one node to cut, hang up or reweight an edge is not counted: at most two such writes per changed edge | `max(4096, n + 2m)` |
+| `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written (a recomputed node whose entry stays the same is not) | `max(4096, ⌊(n + 2m) / 4⌋)` |
 | `StandingQuery` | candidate nodes and edges examined by the delta queries in both versions (prefix searches and the query's own search), plus seeds | `max(4096, w)`, with `w` the work of the last full evaluation in the standing query's history |
 | `sparql.StandingQuery` | scan entries, triple candidates, pair comparisons, operator visits and occurrences emitted ([details](sparql.md#what-an-update-does)) | `max(4096, w)`, with `w` the work of the last full evaluation |
 | `shacl.Validator` | adjacency entries (or facts of a reasoner) examined by the search for the pairs to validate again, plus its steps; validating them has no budget, since a full validation validates them as well | `max(4096, ⌊w · f / (2 f₀)⌋)`: half of a full validation of the version that the update starts from, which has `f` (shape, focus node) pairs, with `w` the work of the last full validation (build or rebuild) in the validator's history and `f₀` its pairs, both with those pairs that updates added since, as long as the version has more of them than `f₀` |
@@ -1085,15 +1088,15 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
 | `changed_labels` | Distinct nodes whose label was written or invalidated (SSSP). |
 | `seed_checks` | Changed arcs examined as improvement seeds (SSSP). |
 | `heap_pushes`, `heap_pops` | Priority-queue operations; pops include stale entries (SSSP). |
-| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, certificates and boundary lists, per-node counts, the k-order and its table of levels, flows, cut sets, forest links, dominator-tree entries) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included; every other block is shared with the previous index. 0 for builds and rebuilds. For a densified SSSP update: the label-trie nodes of its result (working copies made before the switch to the dense array are dropped and not counted). |
+| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, certificates and boundary lists, per-node counts, the k-order and its table of levels, flows, cut sets, forest links, dominator-tree entries) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included. 0 for builds and rebuilds. Sparse SSSP counts even allocations later discarded when a block is pruned or shared again. Densified SSSP counts only allocations for the result, not working copies made before the switch to the dense array. |
 | `invalidated_labels`, `densified` | SSSP, dynamic policy: labels invalidated by removed or more expensive arcs. SSSP, both policies: whether the update reached `max(256, bound / 16)` label writes (repeated writes of a label included; `bound` is the length of a dense array, a slot for every ID that the lineage knew when the version's history got its newest one) and finished on such an array in the loop of a fresh build. It is still an incremental update (it starts from the previous labels and settles only the labels that improve or were invalidated), and results are identical either way. |
 | `added_nodes`, `removed_nodes`, `verified_removals`, `unions`, `find_steps` | Connectivity: singleton components added and removed, removed edges verified to keep their endpoints connected, successful unions, parent links followed. |
-| `ordered_insertions`, `searched_insertions`, `merged_components`, `relabelled_components`, `recomputed_components` | Strong components: inserted arcs that respected the topological order, and those against it (reordered by searches, or by moving a source or sink end), components absorbed by cycles, components whose topological label moved, components recomputed after removals (also `added_nodes`, `removed_nodes`, `verified_removals` — removed arcs shown to keep their component strongly connected, by its certificate or a bypass search —, `tree_repairs` — removed certificate-tree arcs replaced by another arc, one per tree —, `find_steps`). |
+| `ordered_insertions`, `searched_insertions`, `merged_components`, `relabelled_components`, `recomputed_components` | Strong components: inserted arcs that respected the topological order, and those against it (reordered by searches, or by moving a source or sink end), components absorbed by cycles, components whose topological label moved (not those that only gave up a part of their label interval), components recomputed after removals (also `added_nodes`, `removed_nodes`, `verified_removals` — removed arcs shown to keep their component strongly connected, by its certificate or a bypass search —, `tree_repairs` — removed certificate-tree arcs replaced by another arc, one per tree —, `find_steps`). |
 | `inserted_edges`, `removed_edges`, `changed_triangles`, `changed_nodes` | Triangles: edges processed, triangles created or destroyed, nodes whose count changed. |
 | `candidates`, `promoted`, `demoted`, `relabeled_nodes` | Core numbers: nodes that became candidates for a higher core number, core numbers raised and lowered by one, k-order positions reassigned. |
 | `phases`, `augmenting_paths`, `repaired_pairs`, `reused_cut` | Max flow: Dinic phases (including the one proving maximality), augmenting and rerouting paths, node pairs whose flow exceeded a reduced capacity, whether the previous cut was reused. |
-| `tree_steps`, `inserted_edges`, `removed_edges`, `swapped_edges`, `reconnected_edges` | Spanning forest: parent links read by path searches and re-rootings plus links rewritten (0 for builds), edges offered by the cycle rule (inserted edges and cheaper non-forest edges), forest edges cut by the cut rule (dynamic), offered edges that replaced the heaviest edge of their path, cuts reconnected by a crossing edge. `scanned_edges` counts the entries the cut rule read (and every entry for builds). |
-| `searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes` | Dominator trees: inserted arcs (or heads of arcs leaving newly reachable nodes) that needed a depth-based search, nodes whose immediate dominator those searches changed, nodes whose depth they changed (the subtrees of the affected nodes; both counted per search), nodes that became reachable, subtrees recomputed after removals and their nodes, nodes that became unreachable (removed nodes not included). |
+| `tree_steps`, `inserted_edges`, `removed_edges`, `swapped_edges`, `reconnected_edges` | Spanning forest: parent links read by path searches and re-rootings plus links that re-rootings reversed (0 for builds; the link that hangs a tree below its new parent is not counted), edges offered by the cycle rule (inserted edges and cheaper non-forest edges), forest edges cut by the cut rule (dynamic), offered edges that replaced the heaviest edge of their path, cuts reconnected by a crossing edge. `scanned_edges` counts the entries the cut rule read (and every entry for builds). |
+| `searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes` | Dominator trees: inserted arcs (or heads of arcs leaving newly reachable nodes) that needed a depth-based search, nodes whose immediate dominator those searches changed, nodes whose depth they changed (the subtrees of the affected nodes; both counted per search), nodes that became reachable, subtrees recomputed after removals and their nodes (each finished run counts, also when a larger subtree replaced it or the update then rebuilt), nodes that became unreachable (removed nodes not included). |
 | `touched_nodes`, `pushes`, `cleanup` | PageRank index: distinct nodes whose arcs, existence or residual the change itself altered (not those the pushes reach), push operations (including those of an update abandoned for a rebuild), whether a cleanup recomputed the residual and pushed every node. |
 | `changed_facts`, `inserted_facts`, `deleted_facts`, `overdeleted_facts`, `rederived_facts`, `derivations`, `iterations`, `work` | Datalog: snapshot facts changed by the commits, derived facts added and removed, recursive facts deleted and put back, rule instances enumerated, semi-naive rounds and work units (see [Datalog](datalog.md#incremental-maintenance)). |
 | `changed_nodes`, `changed_edges`, `seeds`, `delta_rows`, `added_rows`, `removed_rows`, `affected_groups`, `work` | Standing queries: nodes and edges whose state, as far as the query reads it, changed; seeds of the delta queries; matches they lost and gained; rows of the change feed; groups evaluated again; work units. `copied_blocks` counts the nodes of the persistent result (rows, groups, members) an update copied or allocated (see [standing queries](standing-queries.md#stats)). |
@@ -1415,7 +1418,10 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
 
 - `from_edges(edges, *, directed=True, nodes=(), default_weight=1, message="", multigraph=False)`
   builds the root of a new lineage from `(u, v)` pairs, `(u, v, weight)` triples and
-  `(u, v, weight, attrs)` quadruples (with `multigraph=True`, each one a parallel edge).
+  `(u, v, weight, attrs)` quadruples (with `multigraph=True`, each one a parallel edge). An item can
+  be any sequence, also a row of a NumPy array. A text, a `set` or a mapping is a `TypeError`: `"ab"` is
+  not the edge from `a` to `b`. The first item that is wrong is the one reported. As in `from_networkx`
+  and `from_arrow`, a wrong `default_weight` is an error even if no edge uses it.
 - `from_networkx(g, *, weight="weight", default_weight=1, node_id=None, attributes=False,
   message="")` converts a NetworkX `Graph`, `DiGraph`, `MultiGraph` or `MultiDiGraph` (the last two
   into multigraphs, keys converted with `str`); node IDs must
@@ -1716,8 +1722,9 @@ an [extension](extension.md), call `cancel::poll`.
 The [algorithm library](library.md) runs on a compressed adjacency view of a snapshot: node `i` is
 the `i`-th ID in UTF-8 byte order and every neighbor list is sorted the same way, which is what
 makes its tie-breaking deterministic. The view is built on the first library call on a snapshot
-(`O(n log n + m)` time; about `24(n + m)` bytes: 12 per adjacency entry, of which an undirected
-edge and a directed arc each have two, and about 28 per node), stored in the snapshot and shared
+(`O(n log n + m)` time; 12 bytes per adjacency entry, of which an undirected edge and a directed arc
+each have two, 28 per node of an undirected and 36 of a directed graph on a 64-bit machine, and the
+index described below), stored in the snapshot and shared
 by every later call and thread; it is never rebuilt, because a snapshot never changes, and it is
 freed with the snapshot. `copy.copy` and `copy.deepcopy` of a snapshot share it; a new version
 (even `branch().commit()` without edits) and a deserialized snapshot build their own, and
@@ -1729,9 +1736,10 @@ the lineage. The order comes from a table of ID ranks that the lineage caches (4
 handle), extended to the version's largest handle by sorting the missing ones only; a version of
 which fewer than a quarter of the handles up to there are nodes, such as a small branch after
 another branch brought in many IDs, sorts its own nodes instead. The index is an array over the
-same handles while that is at most 16 slots per node and edge, and a sorted list with binary
-search beyond, so building a view takes `O((n + m) log n)` time and at most about `64(n + m)`
-bytes of transient memory whatever other branches did.
+same handles (4 bytes each) while that is at most 16 slots per node and edge, and a sorted list with
+binary search beyond (8 bytes per node), so building a view takes `O((n + m) log n)` time whatever
+other branches did. The index stays with the view, because queries look nodes up in it: 4 bytes per
+node if every handle is a node, and at most `64(n + m)` bytes.
 
 ## Exact linear programs
 

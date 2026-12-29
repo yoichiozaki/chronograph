@@ -52,8 +52,8 @@ edits, message, timestamp)`, `merge(ours, theirs, message, timestamp, options)` 
 theirs, options)` (`options` are more fields, such as `{ implied_nodes: true }`, in a plain object or a
 `Map` like those of `call`; one that is an argument already, such as `message`, is a `TypeError`),
 `diff(old, new)`, `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`,
-`execute(parent, text, params, message, timestamp)`, `run(snapshot, algorithm, args)` and
-`release(snapshots, indexes)`.
+`queryHistory(snapshot, text, params, since)`, `execute(parent, text, params, message, timestamp)`,
+`run(snapshot, algorithm, args)` and `release(snapshots, indexes, programs)`.
 `memoryBytes` is the size of the module's memory.
 In Node.js:
 `load(await readFile("chronograph_wasm.wasm"))`.
@@ -100,7 +100,7 @@ exactly one key, that keep values exact where JSON or JavaScript cannot:
 |---|---|
 | `{"$int": "<decimal>"}` | an integer outside ±(2^53 − 1) (JavaScript's safe range), for example a `u64` weight or a distance; accepted on input for any integer |
 | `{"$float": "NaN" \| "inf" \| "-inf" \| "0x<16 hex digits>"}` | a non-finite float; the hex form carries exact IEEE 754 bits (output: NaNs with a nonstandard payload, and integral floats in change sets, conflicts, Datalog facts and standing queries; input: any float) |
-| `{"$map": {...}}` | an object whose only key is itself one of the three tag names: an attribute map at any depth, the `attrs` of an edit, query `params`, a map keyed by node IDs (`personalization`, `node_labels`) or an `args` object; the wrapper escapes every such object |
+| `{"$map": {...}}` | an object whose only key is itself one of the three tag names: an attribute map at any depth, the `attrs` of an edit, query `params`, a map keyed by node IDs (`personalization`, `node_labels`), an `args` object or a context of JSON-LD; the wrapper escapes every such object |
 
 The forms mean the same everywhere. Where an object belongs, `{"$int": "3"}` and `{"$float": "inf"}`
 are numbers, and refused like `3`, not objects with a key `$int` or `$float`.
@@ -175,7 +175,9 @@ lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per co
 query syntax errors the `position` (in
 `query`, or `update` for `sparql_update`) as a UTF-16 offset (a JavaScript string index), and
 for `RdfSyntaxError` the `line`, the `column` (UTF-16 code units, 1-based) and the `offset`
-(UTF-16 code units from the start of `data`).
+(UTF-16 code units from the start of `data`). For a mistake in `expand_context` they
+are the place in `data` that needs it (the start of `data`, or where a scoped context is applied), and
+the message has the line and the column in `expand_context` (in characters).
 
 ## Operations
 
@@ -246,7 +248,7 @@ digest, as the content is the same.
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
 | `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative") ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query`, with [typed values](#operations) |
 | `index` with `kind` `"standing_sparql"` | `snapshot`, `query` (a [standing SPARQL](sparql.md#standing-queries) `SELECT` or `ASK`), `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`; `policy` ("conservative") | index summary with `maintained`, `variables` and `rows` (the row count); `index_at` moves it, `index_read` returns the same SPARQL results JSON as `sparql_query` |
-| `standing_changes` | `index`, `other`: two `standing_query` or two `standing_sparql` indexes of one query with the same options (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: multiset difference of the result pages; SPARQL rows are arrays of RDF node IDs in `variables` order (`null` for unbound, one empty row for `ASK` true) |
+| `standing_changes` | `index`, `other`: two `standing_query` or two `standing_sparql` indexes of one query with the same options (`IndexMismatchError` otherwise; policies and `max_solutions` may differ) in one lineage | `{version, added, removed}`: multiset difference of the result pages; SPARQL rows are arrays of RDF node IDs in `variables` order (`null` for unbound, one empty row for `ASK` true) |
 | `standing_timeline` | `index` (either kind of standing query), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
 | `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner` (an index); `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
 | `shacl_changes` | `index`, `other`: two `shacl` indexes with the same shapes and data graph, or entailments of the same profile (`IndexMismatchError` otherwise), in one lineage | `{version, added, removed}`: the results that only `other` has and those that only `index` has |

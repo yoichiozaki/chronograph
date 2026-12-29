@@ -302,7 +302,8 @@ pub struct StrongStats {
     pub searched_insertions: u64,
     /// Components absorbed into another component by cycle-closing insertions.
     pub merged_components: u64,
-    /// Components whose topological label changed while reordering.
+    /// Components whose topological label changed while reordering. A component that only gives
+    /// up a part of its label interval keeps its label and is not counted.
     pub relabelled_components: u64,
     /// Removed arcs inside a component shown to keep it strongly connected, by its certificate
     /// or by a bypass search (dynamic policy).
@@ -360,7 +361,7 @@ struct StrongInner {
     self_loops: usize,
     /// Label of the next added node.
     next_label: u64,
-    stats: StrongStats,
+    stats: Arc<StrongStats>,
 }
 
 /// Immutable strongly-connected-components index of one directed version. Cloning is `O(1)`.
@@ -627,6 +628,9 @@ struct Ops {
     added_nodes: Vec<Handle>,
     inserted_arcs: Vec<(Handle, Handle)>,
 }
+
+/// The searches of an update exceeded their budget.
+struct OverBudget;
 
 /// Mutable state of one update.
 struct Cx<'a> {
@@ -1002,7 +1006,7 @@ impl Cx<'_> {
     }
 
     /// Components (root → root entry) of the nodes reachable from `start` (forward along arcs,
-    /// or backward against them) through components whose labels lie in `[lo, hi]`; `None`
+    /// or backward against them) through components whose labels lie in `[lo, hi]`; an error
     /// once the search budget is spent. A component with a boundary list is crossed once,
     /// through the list; the others node by node.
     fn region(
@@ -1011,7 +1015,7 @@ impl Cx<'_> {
         forward: bool,
         lo: u64,
         hi: u64,
-    ) -> Option<BTreeMap<Handle, Entry>> {
+    ) -> std::result::Result<BTreeMap<Handle, Entry>, OverBudget> {
         let state = self.state;
         let mut found = BTreeMap::new();
         let mut seen: Set<Handle> = [start].into_iter().collect();
@@ -1033,8 +1037,7 @@ impl Cx<'_> {
             for &m in &expand {
                 let adj = if forward { state.out(m) } else { state.inc(m) };
                 // The whole list is reserved first: one the budget cannot cover is not counted.
-                self.search_budget = self.search_budget.checked_sub(adj.len() as u64)?;
-                self.stats.scanned_edges += adj.len() as u64;
+                self.scan(adj.len())?;
                 for a in adj {
                     let w = a.node;
                     let arc = if forward { (m, w) } else { (w, m) };
@@ -1044,7 +1047,16 @@ impl Cx<'_> {
                 }
             }
         }
-        Some(found)
+        Ok(found)
+    }
+
+    /// Takes `entries` from the search budget and counts them as examined, or does neither if
+    /// they do not fit.
+    fn scan(&mut self, entries: usize) -> std::result::Result<(), OverBudget> {
+        let entries = entries as u64;
+        self.search_budget = self.search_budget.checked_sub(entries).ok_or(OverBudget)?;
+        self.stats.scanned_edges += entries;
+        Ok(())
     }
 
     /// Processes one inserted arc `x → y` (already removed from `pending`). Returns a rebuild
@@ -1061,22 +1073,23 @@ impl Cx<'_> {
             return Ok(None);
         }
         self.stats.searched_insertions += 1;
-        if self.move_end(rx, ex, ry, ey) {
-            self.note_arc(x, rx, y, ry);
-            return Ok(None);
-        }
         let (lo, hi) = (ey.label, ex.label);
         // An arc across a wide label interval may close a cycle through much of the graph: its
-        // searches get the smaller budget, so that such an update rebuilds after little work.
+        // searches, the checks of its ends included, get the smaller budget, so that such an
+        // update rebuilds after little work.
         let total = self.search_budget;
         let wide = self.is_wide(lo, hi) && self.wide_budget < total;
         if wide {
             self.search_budget = self.wide_budget;
         }
-        let regions = self
-            .region(y, true, lo, hi)
-            .and_then(|f| Some((f, self.region(x, false, lo, hi)?)));
-        let Some((forward, backward)) = regions else {
+        let searched = self.move_end(rx, ex, ry, ey).and_then(|moved| {
+            if moved {
+                return Ok(None);
+            }
+            let forward = self.region(y, true, lo, hi)?;
+            Ok(Some((forward, self.region(x, false, lo, hi)?)))
+        });
+        let Ok(regions) = searched else {
             return Ok(Some(if wide {
                 "ordered searches for an inserted arc across at least a quarter of the \
                  topological order exceeded their budget (a sixty-fourth of the graph)"
@@ -1089,6 +1102,10 @@ impl Cx<'_> {
         if wide {
             self.search_budget = total - (self.wide_budget - self.search_budget);
         }
+        let Some((forward, backward)) = regions else {
+            self.note_arc(x, rx, y, ry);
+            return Ok(None);
+        };
         let cycle = forward.contains_key(&rx);
         debug_assert!(
             cycle || forward.keys().all(|r| !backward.contains_key(r)),
@@ -1139,34 +1156,44 @@ impl Cx<'_> {
     /// Whether the component rooted at `root` has a neighbor outside itself along an arc that is
     /// not pending: a successor (`forward`) or a predecessor. Reads the adjacency of the node, or
     /// of the members on the matching boundary list, until it finds one, one budget unit per
-    /// entry; `None` without that list or once the search budget is spent.
-    fn has_outside(&mut self, root: Handle, forward: bool) -> Option<bool> {
+    /// entry; `None` without that list, an error once the search budget is spent.
+    fn has_outside(
+        &mut self,
+        root: Handle,
+        forward: bool,
+    ) -> std::result::Result<Option<bool>, OverBudget> {
         if root_entry(&self.dsu, root).size == 1 {
-            return self.leaves(root, root, forward);
+            return self.leaves(root, root, forward).map(Some);
         }
-        let list = self.list(root, forward)?;
+        let Some(list) = self.list(root, forward) else {
+            return Ok(None);
+        };
         for &m in list.iter() {
             if self.leaves(m, root, forward)? {
-                return Some(true);
+                return Ok(Some(true));
             }
         }
-        Some(false)
+        Ok(Some(false))
     }
 
     /// Whether the member `m` of the component rooted at `root` has an arc (not pending) to
     /// (`forward`) or from another component.
-    fn leaves(&mut self, m: Handle, root: Handle, forward: bool) -> Option<bool> {
+    fn leaves(
+        &mut self,
+        m: Handle,
+        root: Handle,
+        forward: bool,
+    ) -> std::result::Result<bool, OverBudget> {
         let state = self.state;
         let adj = if forward { state.out(m) } else { state.inc(m) };
         for a in adj {
-            self.search_budget = self.search_budget.checked_sub(1)?;
-            self.stats.scanned_edges += 1;
+            self.scan(1)?;
             let arc = if forward { (m, a.node) } else { (a.node, m) };
             if !self.pending.contains(&arc) && self.find(a.node) != root {
-                return Some(true);
+                return Ok(true);
             }
         }
-        Some(false)
+        Ok(false)
     }
 
     /// Reorders the processed back arc `x → y` (components rooted at `rx` and `ry`, with root
@@ -1177,21 +1204,27 @@ impl Cx<'_> {
     /// sink), `Y` moves into the upper half of `X`'s interval, above all its predecessors. Both
     /// halves stay inside the split interval, so every other arc keeps its order. `false` when
     /// neither end qualifies, a needed boundary list is missing or the interval to split has one
-    /// label.
-    fn move_end(&mut self, rx: Handle, ex: Entry, ry: Handle, ey: Entry) -> bool {
-        if ey.span >= 2 && self.has_outside(rx, false) == Some(false) {
+    /// label; an error once the search budget is spent.
+    fn move_end(
+        &mut self,
+        rx: Handle,
+        ex: Entry,
+        ry: Handle,
+        ey: Entry,
+    ) -> std::result::Result<bool, OverBudget> {
+        if ey.span >= 2 && self.has_outside(rx, false)? == Some(false) {
             let half = ey.span / 2;
             self.relabel(rx, ex, ey.label, half);
             self.relabel(ry, ey, ey.label + half, ey.span - half);
-            return true;
+            return Ok(true);
         }
-        if ex.span >= 2 && self.has_outside(ry, true) == Some(false) {
+        if ex.span >= 2 && self.has_outside(ry, true)? == Some(false) {
             let half = ex.span / 2;
             self.relabel(rx, ex, ex.label, ex.span - half);
             self.relabel(ry, ey, ex.label + ex.span - half, half);
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     /// Whether the label interval `[lo, hi]` of a searched arc covers at least a quarter of the
@@ -1247,7 +1280,7 @@ impl Cx<'_> {
     fn relabel(&mut self, root: Handle, e: Entry, label: u64, span: u64) {
         if (e.label, e.span) != (label, span) {
             self.set(root, Entry { label, span, ..e });
-            self.stats.relabelled_components += 1;
+            self.stats.relabelled_components += u64::from(e.label != label);
         }
     }
 
@@ -1394,7 +1427,7 @@ impl StrongComponents {
                 nontrivial,
                 self_loops,
                 next_label: c as u64 * GAP,
-                stats,
+                stats: Arc::new(stats),
             }),
         }
     }
@@ -1543,7 +1576,7 @@ impl StrongComponents {
                 nontrivial: cx.nontrivial,
                 self_loops: cx.self_loops,
                 next_label: cx.next_label,
-                stats: cx.stats,
+                stats: Arc::new(cx.stats),
             }),
         })
     }

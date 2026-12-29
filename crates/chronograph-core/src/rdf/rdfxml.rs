@@ -267,6 +267,30 @@ fn collect_g_numbers(s: &str, out: &mut HashSet<u64>) {
     }
 }
 
+/// Adds the numbers `n` of the blank nodes that the attributes of the document name `g<n>` when their references are
+/// replaced: `g&#48;` is `g0`.
+fn collect_expanded_g_numbers(text: &str, out: &mut HashSet<u64>) {
+    let Ok(mut xml) = XmlParser::new(text) else {
+        return;
+    };
+    // An error also ends the document for the parser that asks for the numbers.
+    while let Ok(event) = xml.next_event() {
+        match event {
+            XmlEvent::Start(start) => {
+                for a in &start.attrs {
+                    if a.namespace == RDF
+                        && matches!(a.local.as_str(), "nodeID" | "annotationNodeID")
+                    {
+                        collect_g_numbers(&a.value, out);
+                    }
+                }
+            }
+            XmlEvent::Eof => return,
+            XmlEvent::End { .. } | XmlEvent::Text { .. } => {}
+        }
+    }
+}
+
 impl<'a, F> Parser<'a, '_, F>
 where
     F: FnMut(Quad) -> Result<()>,
@@ -283,8 +307,13 @@ where
         if self.reserved.is_none() {
             let mut set = HashSet::new();
             collect_g_numbers(self.text, &mut set);
-            for val in self.xml.entity_values() {
-                collect_g_numbers(val, &mut set);
+            // The document is read twice only if it can have such an attribute: ontologies use entities for their
+            // namespaces, and seldom name a blank node.
+            let names_blank_nodes = |s: &str| s.contains("odeID");
+            if self.text.contains('&')
+                && (names_blank_nodes(self.text) || self.xml.entity_values().any(names_blank_nodes))
+            {
+                collect_expanded_g_numbers(self.text, &mut set);
             }
             self.reserved = Some(set);
         }
@@ -1977,7 +2006,7 @@ impl<'d> XmlWriter<'d> {
                 }
             }
             Term::Literal(l) => {
-                self.write_literal_tail(prop_tag, l);
+                self.write_literal_tail(prop_tag, l, level);
             }
             Term::Triple(tr) => {
                 self.used_rdf12 = true;
@@ -2043,7 +2072,7 @@ impl<'d> XmlWriter<'d> {
         self.body.push_str("</rdf:Description>\n");
     }
 
-    fn write_literal_tail(&mut self, prop_tag: &str, l: &Literal) {
+    fn write_literal_tail(&mut self, prop_tag: &str, l: &Literal, level: usize) {
         let lex = l.lexical();
         if let Some(lang) = l.language() {
             self.body.push_str(" xml:lang=\"");
@@ -2056,7 +2085,7 @@ impl<'d> XmlWriter<'d> {
                 self.body.push_str(dir.as_str());
                 self.body.push('"');
             }
-        } else if l.datatype() == RDF_XML_LITERAL && is_canonical_xml_literal(lex) {
+        } else if l.datatype() == RDF_XML_LITERAL && is_canonical_xml_literal(lex, level + 1) {
             self.body.push_str(" rdf:parseType=\"Literal\">");
             self.body.push_str(lex);
             self.body.push_str("</");

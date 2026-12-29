@@ -173,6 +173,8 @@ class Refresh(unittest.TestCase):
             suffix, empty, first = "manifest.ttl", b"# nothing\n<> a mf:Manifest .\n", "manifest.ttl"
             if module is vendor_w3c_jsonld:
                 suffix, empty, first = "-manifest.jsonld", b'{"sequence":[]}', r"(?:LICENSE\.md|context\.jsonld)"
+            elif module is vendor_w3c_sparql:
+                first = r"(?:LICENSE|manifest\.ttl)"  # which one comes first depends on the system
             # A valid checkout of something else: this repository.
             with self.subTest(module.__name__, source="another repository"):
                 with self.assertRaisesRegex(SystemExit, f"{first} is missing.*Nothing was changed"):

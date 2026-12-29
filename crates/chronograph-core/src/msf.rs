@@ -33,8 +33,9 @@
 //!   version's adjacency, which holds every edge the forest has during that phase.
 //!
 //! Neither rule has a polylogarithmic bound: a tree path or a cut side can hold most of the
-//! graph. The link reads and writes and the adjacency entries of one update share a budget of
-//! `max(4096, n + 2m)` units; an update that would exceed it rebuilds with a reason.
+//! graph. The link reads, the links that re-rootings reverse and the adjacency entries of one update
+//! share a budget of `max(4096, n + 2m)` units (the one link that a cut or a reattachment sets is
+//! not counted); an update that would exceed it rebuilds with a reason.
 //! `Conservative` (default) rebuilds with a reason on any node or edge removal or weight
 //! increase on the way; `Dynamic` repairs them with the cut rule. How the trees are rooted decides
 //! what later updates cost, so no handle decides that (see [`crate::order`]).
@@ -114,7 +115,8 @@ pub struct SpanningForestStats {
     /// rule read while searching for reconnecting edges.
     pub scanned_edges: u64,
     /// Parent links read by the path searches of the cycle rule and the re-rootings, plus the
-    /// links those re-rootings rewrote (incremental work only).
+    /// links those re-rootings reversed (incremental work only). The link that hangs a tree below its
+    /// new parent is not counted.
     pub tree_steps: u64,
     /// Edges offered to the forest by the cycle rule: inserted edges and non-forest edges that
     /// got cheaper.
@@ -160,7 +162,7 @@ struct ForestInner {
     edges: usize,
     /// Sum of the forest's edge weights.
     total: u128,
-    stats: SpanningForestStats,
+    stats: Arc<SpanningForestStats>,
 }
 
 /// Immutable minimum-spanning-forest index of one undirected version, equal to
@@ -440,7 +442,7 @@ impl Cx {
         u != v && (parent(u) == Some(v) || parent(v) == Some(u))
     }
 
-    /// Counts `scanned` adjacency entries and `steps` link reads or writes, unless that would
+    /// Counts `scanned` adjacency entries and `steps` link reads or reversals, unless that would
     /// exceed the budget.
     fn charge(&mut self, scanned: u64, steps: u64) -> Step<()> {
         self.ticker.tick();
@@ -520,7 +522,7 @@ impl Cx {
 
     /// Re-roots a tree along `path` (a node, then each node's parent; `weights[i]` is the
     /// weight of the edge `path[i]`–`path[i + 1]`): every `path[i + 1]` becomes a child of
-    /// `path[i]`. The caller then sets the link of `path[0]`.
+    /// `path[i]`. The caller then sets the link of `path[0]`, which is not charged.
     fn reverse(&mut self, path: &[Handle], weights: &[u64]) -> Step<()> {
         for (i, &w) in weights.iter().enumerate() {
             self.charge(0, 1)?;
@@ -781,7 +783,7 @@ impl SpanningForest {
                 links: PVec::from_dense(&links),
                 edges: forest.len(),
                 total,
-                stats,
+                stats: Arc::new(stats),
             }),
         }
     }
@@ -910,7 +912,7 @@ impl SpanningForest {
                         links: cx.links,
                         edges: cx.edges,
                         total: cx.total,
-                        stats,
+                        stats: Arc::new(stats),
                     }),
                 })
             }

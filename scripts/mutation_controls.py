@@ -357,8 +357,8 @@ MUTATIONS = [
     Mutation(
         "triangle insertions see edges of the same batch not processed yet",
         TRIANGLES,
-        "            let common = common_neighbors(state, &names, &pending, u, v, &mut stats.scanned_edges);",
-        "            let common = common_neighbors(state, &names, &HashSet::new(), u, v, &mut stats.scanned_edges);",
+        "            let Some(common) = common_neighbors(state, &names, &pending, u, v, scanned, budget)",
+        "            let Some(common) = common_neighbors(state, &names, &HashSet::new(), u, v, scanned, budget)",
         "triangle_formed_in_one_commit_counts_once",
     ),
     Mutation(
@@ -1080,15 +1080,15 @@ MUTATIONS = [
     Mutation(
         "a back arc moves its origin's component without checking that no arc enters it",
         STRONG,
-        "        if ey.span >= 2 && self.has_outside(rx, false) == Some(false) {",
-        "        if ey.span >= 2 && self.has_outside(rx, false).is_some() {",
+        "        if ey.span >= 2 && self.has_outside(rx, false)? == Some(false) {",
+        "        if ey.span >= 2 && self.has_outside(rx, false)?.is_some() {",
         "only_sources_and_sinks_move_without_a_search",
     ),
     Mutation(
         "a back arc moves its target's component without checking that no arc leaves it",
         STRONG,
-        "        if ex.span >= 2 && self.has_outside(ry, true) == Some(false) {",
-        "        if ex.span >= 2 && self.has_outside(ry, true).is_some() {",
+        "        if ex.span >= 2 && self.has_outside(ry, true)? == Some(false) {",
+        "        if ex.span >= 2 && self.has_outside(ry, true)?.is_some() {",
         "only_sources_and_sinks_move_without_a_search",
     ),
     Mutation(
@@ -1353,8 +1353,8 @@ MUTATIONS = [
     Mutation(
         "the conservative Datalog policy takes a label for deleted that the other label attribute still provides",
         DATALOG_EDB,
-        "before.into_iter().find(|l| !after.contains(l))?;",
-        "before.into_iter().find(|_| after.len() < usize::MAX)?;",
+        "before.into_iter().filter(|l| !after.contains(l)).min()?;",
+        "before.into_iter().filter(|_| after.len() < usize::MAX).min()?;",
         "conservative_rebuilds_follow_the_facts_that_commits_delete",
         target="datalog",
     ),
@@ -2161,16 +2161,16 @@ MUTATIONS = [
     Mutation(
         "a SPARQL update leaves a gap in the numbers of equal blank node structures",
         SPARQL_CHANGE,
-        "            if family.components.len() < family.free.len() {",
-        "            if false && family.components.len() < family.free.len() {",
+        "while let Some(copy) = family.last(from) {",
+        "while let Some(copy) = family.last(from).filter(|_| false) {",
         "random_updates_equal_loading_the_resulting_dataset",
         target="sparql",
     ),
     Mutation(
         "a SPARQL update looks for the copies of a structure by the first blank node, which can be an annotation",
-        SPARQL_CHANGE,
-        "family.nodes.insert(node);",
-        "family.nodes.insert(node.map(|_| 0));",
+        SPARQL_PLACES,
+        "        let entry = [a, b, c, d, copy, node];\n",
+        "        if node > 1 {\n            return;\n        }\n        let entry = [a, b, c, d, copy, node];\n",
         "copies_are_counted_by_the_blank_nodes_that_are_there",
         target="sparql",
     ),
@@ -3401,6 +3401,8 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path, chosen: S
     runner.extra["selected"] = f"{len(chosen)} of {len(MUTATIONS)}"
     # Nobody debugs these programs, and hardly anything is built twice.
     env = dict(env, CARGO_TARGET_DIR=str(tmp / "target"), CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0")
+    # A frame has room for every body of its function, too much for the tests of deep nesting on a small stack.
+    env["CHRONOGRAPH_TEST_STACK_KIB"] = str(16 << 10)
     env.pop(SWITCH, None)
     mutations: dict[int, Mutation] = {}
     originals: dict[str, str] = {}

@@ -58,6 +58,14 @@ class Traversal(OracleCase):
                         self.assertEqual(alg.dfs_predecessors(s, src, depth_limit=limit), nx.dfs_predecessors(g, **kw))
                         self.assertEqual(alg.dfs_successors(s, src, depth_limit=limit), nx.dfs_successors(g, **kw))
 
+    def test_depth_first_search_always_expands_its_root(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c")])
+        for limit in (0, 1):
+            self.assertEqual(alg.dfs_edges(s, "a", depth_limit=limit), [("a", "b")])
+            self.assertEqual(alg.dfs_preorder_nodes(s, "a", depth_limit=limit), ["a", "b"])
+            self.assertEqual(alg.dfs_postorder_nodes(s, "a", depth_limit=limit), ["a"])
+        self.assertEqual(alg.bfs_edges(s, "a", depth_limit=0), [])
+
     def test_reachability(self) -> None:
         for seed, directed in itertools.product(SEEDS, (False, True)):
             s, g = random_pair(seed, 20, 25, directed=directed)

@@ -460,8 +460,8 @@ fn read_coefficients(
     let mut read: Vec<(usize, Rational)> = Vec::new();
     if coefs.cast::<PyMapping>().is_ok() {
         let objects = Objects::default();
-        for entry in entries_of(coefs, "sparse coefficients must be a mapping")? {
-            objects.next(coefs.py())?;
+        let mut entries = entries_of(coefs, "sparse coefficients must be a mapping")?;
+        while let Some(entry) = objects.read(coefs.py(), &mut entries)? {
             let (key, value) = entry?;
             if key.is_instance_of::<PyBool>() || !arg::is_index(&key)? {
                 return Err(PyTypeError::new_err(format!(

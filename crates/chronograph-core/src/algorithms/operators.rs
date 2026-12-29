@@ -16,13 +16,13 @@
 //! checked before anything is built: more nodes than one version can hold (`2^32 - 2`) give
 //! [`Error::CapacityExceeded`], and nodes or edges that cannot be allocated [`Error::Overflow`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::frozen::{Frozen, HandleIndex};
 use super::generators::{edges_fit, nodes, nodes_product, nodes_sum, room};
 use super::search::{INF, search};
-use super::{new_snapshot, require_directed, require_undirected};
+use super::{known, new_snapshot, require_directed, require_undirected};
 use crate::attrs::Attrs;
 use crate::cancel::{self, Large, Ticker, poll};
 use crate::error::{Error, Result};
@@ -218,15 +218,29 @@ pub fn complement(snapshot: &Snapshot) -> Result<Snapshot> {
     let g = snapshot.frozen();
     edges_fit(complement_edges(&g))?;
     let mut edges: Large<Edges> = Large::new(Vec::new());
-    for u in 0..g.n() {
-        let start = if g.directed { 0 } else { u + 1 };
-        for v in start..g.n() {
-            if u != v && !g.has_edge(u, v) {
-                edges.push((g.id(u), g.id(v), 1));
-            }
-        }
+    for (u, v) in missing_pairs(&g) {
+        edges.push((g.id(u), g.id(v), 1));
     }
     new_snapshot(g.directed, &g.ids, &edges, "complement")
+}
+
+/// Walk the gaps between successive neighbors in each sorted row.
+pub(super) fn missing_pairs(g: &Frozen) -> impl Iterator<Item = (usize, usize)> + '_ {
+    (0..g.n()).flat_map(move |u| {
+        let mut start = if g.directed { 0 } else { u + 1 };
+        g.out(u)
+            .iter()
+            .map(|&v| v as usize)
+            .chain([g.n()])
+            .flat_map(move |end| {
+                let gap = start..end;
+                start = start.max(end.saturating_add(1));
+                gap.filter(move |&v| u != v).map(move |v| {
+                    g.tick();
+                    (u, v)
+                })
+            })
+    })
 }
 
 /// The number of edges that are not self-loops.
@@ -459,8 +473,25 @@ fn pair_id(u: &str, v: &str, separator: &str) -> Arc<str> {
     format!("{u}{separator}{v}").into()
 }
 
+/// `InvalidArgument` if two of the IDs made by [`pair_id`] are equal. The IDs themselves tell, and not
+/// whether a part contains the separator: longer separators can also overlap with the parts.
+fn distinct(ids: &[Arc<str>], separator: &str) -> Result<()> {
+    let ticker = Ticker::new();
+    let mut seen = HashSet::with_capacity(ids.len());
+    for id in ids {
+        ticker.tick();
+        if !seen.insert(&**id) {
+            return Err(Error::InvalidArgument(format!(
+                "the separator {separator:?} gives two nodes the ID {id:?}: choose a character that is in no node ID"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Line graph: a node `u<sep>v` per edge, adjacent when the edges share an endpoint (if
-/// directed: when the head of one is the tail of the other). Weights 1.
+/// directed: when the head of one is the tail of the other). Weights 1. `InvalidArgument` if two
+/// edges would get the same ID; a separator of one character that is in no ID always works.
 pub fn line_graph(snapshot: &Snapshot, separator: &str) -> Result<Snapshot> {
     let g = snapshot.frozen();
     nodes(g.edges)?;
@@ -473,6 +504,7 @@ pub fn line_graph(snapshot: &Snapshot, separator: &str) -> Result<Snapshot> {
             pair_id(&g.ids[u], &g.ids[v], separator)
         })
         .collect();
+    distinct(&ids, separator)?;
     let mut at: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, &(u, v, _)) in list.iter().enumerate() {
         g.tick();
@@ -619,6 +651,7 @@ fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result
             pair_id(x, y, separator)
         }));
     }
+    distinct(&ids, separator)?;
     let mut edges: Large<BTreeSet<(usize, usize)>> = Large::new(BTreeSet::new());
     let mut add = |u: usize, v: usize| {
         ticker.tick();
@@ -684,7 +717,8 @@ fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result
 }
 
 /// Cartesian product: `(a1, b1) ~ (a2, b2)` when one coordinate is equal and the other
-/// adjacent. Product nodes are `a<sep>b`.
+/// adjacent. Product nodes are `a<sep>b`. `InvalidArgument` if two of them would get the same ID; a
+/// separator of one character that is in no ID always works.
 pub fn cartesian_product(a: &Snapshot, b: &Snapshot, separator: &str) -> Result<Snapshot> {
     product(a, b, Product::Cartesian, separator)
 }
@@ -799,9 +833,11 @@ pub fn quotient_graph(
 }
 
 /// Renames nodes by `mapping` (unmapped nodes keep their IDs), keeping weights and attributes.
-/// `InvalidArgument` if two nodes would get the same name.
+/// `InvalidArgument` if two nodes would get the same name, `NodeNotFound` if `mapping` names an
+/// unknown node.
 pub fn relabel_nodes(snapshot: &Snapshot, mapping: &HashMap<String, String>) -> Result<Snapshot> {
     let g = snapshot.frozen();
+    known(&g, mapping)?;
     let names: Vec<Arc<str>> = g
         .ids
         .iter()
