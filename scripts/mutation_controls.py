@@ -769,8 +769,8 @@ MUTATIONS = [
     Mutation(
         "a repository stores a received object whose parent it lacks (history gap)",
         REPO,
-        "            links.iter().try_for_each(|link| self.require(link))\n",
-        "            links.iter().try_for_each(|_| Ok(()))\n",
+        "        let ready = || links.iter().try_for_each(|link| self.require(link));\n",
+        "        let ready = || links.iter().try_for_each(|_| Ok(()));\n",
         "malformed_and_hostile_requests_are_rejected",
         target="remote",
     ),
@@ -952,8 +952,8 @@ MUTATIONS = [
     Mutation(
         "a repository stores a merge without the version it merged",
         REPO,
-        "            links.iter().try_for_each(|link| self.require(link))\n",
-        "            links.parent.map_or(Ok(()), |link| self.require(link))\n",
+        "        let ready = || links.iter().try_for_each(|link| self.require(link));\n",
+        "        let ready = || links.parent.map_or(Ok(()), |link| self.require(link));\n",
         "repo::tests::malformed_merges_are_rejected",
         target="lib",
     ),

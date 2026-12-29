@@ -988,13 +988,17 @@ class Untouched(unittest.TestCase):
 
     def check(self, start: Callable[[int], tuple[Call, Callable[[], object]]]) -> None:
         """``start(size)`` gives a call and what must be the same after it if it is interrupted."""
-        size, seconds = 250, 0.0
-        while seconds < 0.03:
-            size *= 2
+
+        def duration() -> float:
             call, _ = start(size)
             begin = time.perf_counter()
             call()
-            seconds = time.perf_counter() - begin
+            return time.perf_counter() - begin
+
+        # Not much more than 30 ms: after 50 ms there is a look for signals in any case.
+        size = 500
+        while (seconds := min(duration(), duration())) < 0.03:
+            size = size * 5 // 4
         seen = 0
         for _ in range(100):
             call, state = start(size)
