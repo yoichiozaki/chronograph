@@ -284,7 +284,7 @@ struct Search<'c, 'a, 'q, G> {
 
 /// Binds `slot` to `value` in `row`, or checks it against an earlier binding: `None` if that
 /// differs, otherwise the slot if it was unbound.
-fn bind(row: &mut Row, slot: Option<usize>, value: V) -> Option<Option<usize>> {
+pub(super) fn bind(row: &mut Row, slot: Option<usize>, value: V) -> Option<Option<usize>> {
     let Some(s) = slot else {
         return Some(None);
     };
@@ -693,6 +693,17 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         Ok(())
     }
 
+    fn node_fits(&self, pat: &NodePat, v: u32, row: &Row) -> Result<bool> {
+        self.cx.node_fits(pat, v, row, self.slots)
+    }
+
+    fn edge_fits(&self, pat: &RelPat, edge: (u32, u32), row: &Row) -> Result<bool> {
+        self.cx
+            .edge_fits(pat, edge, row, self.slots, self.plan.weights)
+    }
+}
+
+impl<G: GraphView> Cx<'_, G> {
     /// Whether an element with the attributes `attrs` has the properties `props`; `edge` is the
     /// edge if it is one whose property `weight` is its weight.
     fn props_fit(
@@ -701,14 +712,15 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         attrs: Option<&Attrs>,
         edge: Option<(u32, u32)>,
         row: &Row,
+        slots: &Slots,
     ) -> Result<bool> {
-        let scope = Scope::new(row, self.slots);
+        let scope = Scope::new(row, slots);
         for (key, expr) in props {
-            let want = self.cx.eval(expr, &scope, None)?;
+            let want = self.eval(expr, &scope, None)?;
             let fits = match edge {
                 Some((tail, head)) if key == WEIGHT => match stored(&want, key)? {
                     None => false,
-                    weight => weight_of(&weight)? == self.cx.view.weight(tail, head),
+                    weight => weight_of(&weight)? == self.view.weight(tail, head),
                 },
                 _ => {
                     let have = attrs.and_then(|m| m.get(key.as_str()));
@@ -722,27 +734,40 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         Ok(true)
     }
 
-    fn node_fits(&self, pat: &NodePat, v: u32, row: &Row) -> Result<bool> {
+    pub(super) fn node_fits(
+        &self,
+        pat: &NodePat,
+        v: u32,
+        row: &Row,
+        slots: &Slots,
+    ) -> Result<bool> {
         if pat.labels.is_empty() && pat.props.is_empty() {
             return Ok(true);
         }
-        let attrs = self.cx.view.node_attrs(v);
+        let attrs = self.view.node_attrs(v);
         if !pat.labels.iter().all(|l| has_label(attrs, l)) {
             return Ok(false);
         }
-        self.props_fit(&pat.props, attrs, None, row)
+        self.props_fit(&pat.props, attrs, None, row, slots)
     }
 
-    fn edge_fits(&self, pat: &RelPat, (tail, head): (u32, u32), row: &Row) -> Result<bool> {
+    pub(super) fn edge_fits(
+        &self,
+        pat: &RelPat,
+        (tail, head): (u32, u32),
+        row: &Row,
+        slots: &Slots,
+        weights: bool,
+    ) -> Result<bool> {
         if pat.types.is_empty() && pat.props.is_empty() {
             return Ok(true);
         }
-        let attrs = self.cx.view.edge_attrs(tail, head);
+        let attrs = self.view.edge_attrs(tail, head);
         if !type_fits(pat, attrs) {
             return Ok(false);
         }
-        let edge = self.plan.weights.then_some((tail, head));
-        self.props_fit(&pat.props, attrs, edge, row)
+        let edge = weights.then_some((tail, head));
+        self.props_fit(&pat.props, attrs, edge, row, slots)
     }
 }
 
