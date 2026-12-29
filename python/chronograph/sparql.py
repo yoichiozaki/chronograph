@@ -24,7 +24,7 @@ import datetime
 import decimal
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any, NoReturn, SupportsIndex, TypeAlias
+from typing import Any, SupportsIndex, TypeAlias
 
 from chronograph import rdf
 from chronograph._errors import InvalidValueError
@@ -44,7 +44,7 @@ from chronograph._native import (
     _watched,
 )
 from chronograph._query import QueryPlan, _index, _plan
-from chronograph._standing import QueryHistory, _history
+from chronograph._standing import QueryHistory, _history, _Standing
 from chronograph._types import Mode, Policy, StandingSparqlStats
 
 __all__ = [
@@ -365,7 +365,7 @@ class QueryChanges:
     removed: Solutions
 
 
-class StandingQuery:
+class StandingQuery(_Standing):
     """An immutable SPARQL index. Create one with :func:`standing_query`, move a copy with
     :meth:`at`. Every version remains usable. Copies share state and cannot be pickled."""
 
@@ -464,15 +464,6 @@ class StandingQuery:
     ) -> QueryChanges:
         names = self.variables
         return QueryChanges(version, Solutions(names, tuple(added)), Solutions(names, tuple(removed)))
-
-    def __copy__(self) -> StandingQuery:
-        return self
-
-    def __deepcopy__(self, memo: object) -> StandingQuery:
-        return self
-
-    def __reduce__(self) -> NoReturn:
-        raise TypeError("cannot pickle 'StandingQuery' object")
 
     def __repr__(self) -> str:
         return (

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import collections
+import copy
 import datetime
+import pickle
 import random
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -55,6 +57,14 @@ class Standing(unittest.TestCase):
         self.assertEqual(rebuilt.mode, "rebuild")
         self.assertIn("removed", rebuilt.stats["reason"] or "")
         self.assertEqual(next_query.policy, "dynamic")
+        self.assertRegex(
+            repr(q), r"^sparql\.StandingQuery\(version_id='[^']+', rows=0, mode='build', policy='dynamic', "
+        )
+        self.assertIs(copy.copy(q), q)
+        self.assertIs(copy.deepcopy([q])[0], q)
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with self.assertRaisesRegex(TypeError, "^cannot pickle 'StandingQuery' object$"):
+                pickle.dumps(q, protocol)
 
     def test_ask_and_fallbacks(self) -> None:
         base = rdf.parse("", "nt")
