@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import random
 import re
@@ -598,6 +599,53 @@ class Files(unittest.TestCase):
             _files.text(_files.read(str(broken)))
         _, message = run("diff", old, broken, status=2)
         self.assertIn("broken.jsonld: RDF syntax error at line 1", message)
+
+    def test_json_ld_rewritten_with_the_current_context(self) -> None:
+        context = [{"zoo": "https://zoo/"}, {"name": "zoo:name", "near": {"@id": "zoo:near", "@type": "@id"}}]
+        current = {"@context": context, "@id": "zoo:leo", "name": "Leo"}
+        ours = self.write("ours.jsonld", json.dumps(current))
+        theirs = self.write("theirs.jsonld", '{"@id":"https://zoo/leo","https://zoo/near":{"@id":"https://zoo/tina"}}')
+        self.assertEqual(json.loads(run("text", "--context", ours)[0]), current)
+        # Both added the file on a single line, so neither side nor Git's merge of lines will do.
+        run("merge", ours, self.write("base", ""), theirs)
+        self.assertEqual(json.loads(ours.read_bytes()), {**current, "near": "zoo:tina"})
+        expected = '<https://zoo/leo> <https://zoo/name> "Leo" ; <https://zoo/near> <https://zoo/tina> .'
+        self.assertEqual(rdf.canonicalize(ours), rdf.canonicalize(expected, "turtle"))
+
+    def test_json_ld_is_written_anew_only_if_the_lines_do_not_merge(self) -> None:
+        text = '\ufeff{\r\n  "@context": {"@vocab": "https://zoo/"},\r\n  "@id": "https://zoo/leo",\r\n  "age": "7"\r\n}\r\n'
+        first, last = text.replace("{\r\n", '{\r\n  "name": "Leo",\r\n', 1), text.replace('"7"', '"7",\r\n  "near": "Tina"')
+        base = self.write("base.jsonld", text)
+        ours = self.write("ours.jsonld", first)
+        self.assertEqual(run("merge", ours, base, self.write("theirs.jsonld", last)), ("", ""))
+        both = last.replace("{\r\n", '{\r\n  "name": "Leo",\r\n', 1)
+        self.assertEqual(ours.read_bytes(), both.encode())
+
+        ours = self.write("ours.jsonld", text.replace('"7"', '"7",\r\n  "name": "Leo"'))
+        _, message = run("merge", ours, base, self.write("theirs.jsonld", last))
+        self.assertEqual(message, f"{ours}: written anew: comments and layout are lost\n")
+        data = ours.read_bytes()
+        self.assertEqual(json.loads(data), json.loads(both.encode()))
+        self.assertEqual((data[:3], data.count(b"\n")), (b"\xef\xbb\xbf", data.count(b"\r\n")))
+
+    def test_the_context_of_a_file_that_is_no_json_ld(self) -> None:
+        _, message = run("text", "--context", self.write("zoo.ttl", ZOO), status=2)
+        self.assertEqual(message, "error: --context is for JSON-LD files\n")
+
+    def test_json_ld_has_no_common_context_in_an_array(self) -> None:
+        nodes = [
+            {"@context": {"name": f"urn:{lang}"}, "@id": "urn:cat", "name": name}
+            for lang, name in (("en", "Cat"), ("fr", "Chat"))
+        ]
+        path = self.write("nodes", json.dumps(nodes))
+        text, _ = run("text", "--format", "json-ld", "--context", path)
+        expected = {"@id": "urn:cat", "urn:en": [{"@value": "Cat"}], "urn:fr": [{"@value": "Chat"}]}
+        self.assertEqual(json.loads(text), [expected])
+
+    def test_json_ld_context_that_needs_the_document_base(self) -> None:
+        path = self.write("cat.jsonld", '{"@context":{"@vocab":"./"},"@id":"leo","name":"Leo"}')
+        text, _ = run("text", "--context", "--base", "https://zoo/", path)
+        self.assertEqual(rdf.canonicalize(text, "jsonld"), '<https://zoo/leo> <https://zoo/name> "Leo" .\n')
 
     def test_files_that_are_no_graphs_are_merged_by_lines(self) -> None:
         broken = ZOO.replace("ex:tina a", "ex:tina a a")

@@ -13,7 +13,7 @@ use crate::{Result, cancel};
 pub(super) enum Item {
     Node(Box<Node>),
     Value(ValueObject),
-    List(Vec<Self>),
+    List(Vec<Self>, Option<String>),
 }
 
 #[derive(Default)]
@@ -110,7 +110,11 @@ impl Processor<'_> {
 
     pub(super) fn expand(&mut self, doc: &Json) -> Result<Vec<Item>> {
         let context = self.initial()?;
-        let mut items = self.element(&context, "", doc, 0, false)?.items();
+        self.expand_with(doc, &context)
+    }
+
+    pub(super) fn expand_with(&mut self, doc: &Json, context: &Context) -> Result<Vec<Item>> {
+        let mut items = self.element(context, "", doc, 0, false)?.items();
         if doc.object().is_some()
             && let [Item::Node(node)] = &mut items[..]
             && node.only_graph()
@@ -146,7 +150,7 @@ impl Processor<'_> {
                     match self.element(ctx, active, item, depth + 1, from_map)? {
                         Expanded::Null => {}
                         Expanded::One(item) => result.push(item),
-                        Expanded::Array(items) if lists => result.push(Item::List(items)),
+                        Expanded::Array(items) if lists => result.push(Item::List(items, None)),
                         Expanded::Array(items) => result.extend(items),
                     }
                 }
@@ -334,7 +338,10 @@ impl Processor<'_> {
                     return Ok(Expanded::Null);
                 }
                 let values = self.element(&ctx, active, set, depth + 1, false)?;
-                return Ok(Expanded::One(Item::List(values.items())));
+                return Ok(Expanded::One(Item::List(
+                    values.items(),
+                    index.map(str::to_owned),
+                )));
             }
             return self.element(&ctx, active, set, depth + 1, false);
         }
@@ -432,6 +439,9 @@ impl Processor<'_> {
                 k if keyword(k) => {}
                 _ => {
                     let values = self.property(ctx, key, value, depth + 1)?;
+                    if value.is_null() && values.is_empty() {
+                        continue;
+                    }
                     let reverse = ctx.term(key).is_some_and(|d| d.reverse);
                     self.add_property(
                         &mut node,
@@ -545,8 +555,8 @@ impl Processor<'_> {
         };
         let mut items = match expanded {
             Expanded::Null => return Ok(Vec::new()),
-            Expanded::One(list @ Item::List(_)) => vec![list],
-            expanded if has("@list") => vec![Item::List(expanded.items())],
+            Expanded::One(list @ Item::List(..)) => vec![list],
+            expanded if has("@list") => vec![Item::List(expanded.items(), None)],
             expanded => expanded.items(),
         };
         if has("@graph") && !has("@id") && !has("@index") {

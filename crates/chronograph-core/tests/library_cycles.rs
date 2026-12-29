@@ -189,6 +189,19 @@ fn searches_match_brute_force_and_limit_order() {
     assert!(cases > 200, "{cases}");
 }
 
+#[test]
+fn ten_of_factorially_many_orders() {
+    let s = graph(true, 30, &[]);
+    let orders = all_topological_sorts(&s, Some(10)).unwrap();
+    assert_eq!(orders.len(), 10);
+    assert!(orders.windows(2).all(|w| w[0] < w[1]));
+    for order in orders {
+        for (i, v) in order.iter().take(26).enumerate() {
+            assert_eq!(v.as_ref(), name(i));
+        }
+    }
+}
+
 /// A chain has one topological order, however many are asked for. Every step once read the nodes
 /// already placed: half a trillion of them here.
 #[test]

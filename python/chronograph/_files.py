@@ -18,7 +18,7 @@ from typing import Literal, NamedTuple
 
 import chronograph as cg
 from chronograph import _layout, rdf, shacl
-from chronograph._layout import REIFIES, Document, nquads, prefixes
+from chronograph._layout import REIFIES, Document, jsonld, nquads, prefixes
 from chronograph._native import _rdf_format
 from chronograph.rdf import Quad
 
@@ -141,9 +141,14 @@ def _text(graph: cg.Snapshot, format: str, known: Mapping[str, str]) -> list[str
     return lines
 
 
-def text(document: Document, *, base: str | None = None, compact: bool = False) -> list[str]:
+def text(document: Document, *, base: str | None = None, compact: bool = False, context: bool = False) -> list[str]:
     """What the graph says, a line per statement or element in a fixed order: equal for equal graphs. If
-    ``compact``, IRIs are written with the prefixes of the document, on which the lines depend then."""
+    ``compact``, IRIs are written with the prefixes of the document, on which the lines depend then.
+    ``context`` writes a JSON-LD document instead."""
+    if context:
+        if document.format != "jsonld":
+            raise cg.InvalidValueError("--context is for JSON-LD files")
+        return jsonld(_graph(document, base), document, base).removesuffix("\n").split("\n")
     known = prefixes(document, base=base) if compact else rdf.PREFIXES
     return _text(_graph(document, base), document.format, known)
 

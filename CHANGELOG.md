@@ -42,8 +42,9 @@ Versioned knowledge graphs, live queries and exact optimization
   and public ontologies.
 - **JSON-LD 1.1** ([RDF](docs/rdf.md#json-ld-11); [decision 120](docs/decisions.md); #723) in Rust, Python and WebAssembly:
   datasets with offline contexts, indexed and scoped terms, lists, named graphs and canonical JSON literals are read, and
-  expanded JSON-LD is written. Contexts come from the caller by their URL; nothing is ever fetched. The W3C `toRdf` and
-  `fromRdf` suites are vendored: all 502 cases of JSON-LD 1.1 pass, and the 20 exclusions require JSON-LD 1.0.
+  JSON-LD is written, expanded or with a context: `rdf.serialize(..., "jsonld", context=...)` shortens names and values by it
+  (#863). Contexts come from the caller by their URL; nothing is ever fetched. The W3C `toRdf`, `fromRdf` and `compact` suites
+  are vendored: all 736 cases of JSON-LD 1.1 pass, and the 33 exclusions require JSON-LD 1.0.
 - **SPARQL 1.1** ([SPARQL](docs/sparql.md); [decision 70](docs/decisions.md)): queries over
   snapshots that hold RDF and updates of workspaces, read directly from the RDF mapping.
   `SELECT`, `ASK`, `CONSTRUCT` and `DESCRIBE`; `OPTIONAL`, `UNION`, `MINUS`, `FILTER`, `BIND`,
@@ -217,7 +218,7 @@ Versioned knowledge graphs, live queries and exact optimization
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
 - Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0,
   `crates/chronograph-core/tests/data/tck`, run by `cargo test -p chronograph-core --test tck`) passes
-  535 of its 637 scenarios and lists the 102 others with reasons; a scenario that expects an error
+  1,255 of its 1,355 scenarios and lists the 100 others with reasons; a scenario that expects an error
   passes only with that error, in the phase the TCK names. A reference interpreter on map models checks
   random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
@@ -392,7 +393,7 @@ Versioned knowledge graphs, live queries and exact optimization
   Rust: `chronograph_core::cancel` (`CancelToken`, `run`, `run_while`, `shield`, `poll`) and
   `Error::Cancelled`.
 - **A comparison with other tools** ([Compared with other tools](docs/alternatives.md); [decision 114](docs/decisions.md);
-  #716, #726): eighteen jobs, each with how others do it, what is hard about that, what this library does instead and what
+  #716, #726): nineteen jobs, each with how others do it, what is hard about that, what this library does instead and what
   is gained, and when to take the other tool. `scripts/bench_alternatives.py` does most of them with NetworkX, igraph,
   rustworkx, NetworKit, SciPy, pyrsistent, Git, DoltLite, Ladybug, rdflib, Oxigraph, owlrl, reasonable, pySHACL and Fluree,
   and compares the answers; CI runs it at a small size. A new demo,
@@ -414,6 +415,18 @@ Versioned knowledge graphs, live queries and exact optimization
   `sparql.query_history` give every row that a query has had along a history, with the versions and times in which it came
   and went (`QueryHistory`, `RowSpan`). One standing query moves through the versions, so the cost follows the changes.
   Rust: `chronograph_core::query_history` and `sparql::query_history`. WebAssembly: `query_history`, `sparql_query_history`.
+- **NetworkX runs on Chronograph** ([NetworkX backend](docs/networkx.md); [decision 117](docs/decisions.md);
+  [#720](https://github.com/yoichiozaki/chronograph/issues/720)): the package registers itself as the backend
+  `chronograph` of NetworkX 3.6 and 3.7. With `backend="chronograph"` or the setting `backend_priority` of NetworkX,
+  247 functions of NetworkX (242 of 3.6) run natively in code that stays as it is, and give what NetworkX gives: the
+  same types, nodes, order, values and errors. What the backend cannot do in the same way it leaves to NetworkX, and
+  says why. A `Snapshot` is a graph for these functions without a conversion, so `nx.pagerank(version)`,
+  `nx.dijkstra_path(version.as_of(t), "a", "b")` and all the others answer for any version; for the functions that
+  the backend lacks, NetworkX converts a version once if `nx.config.fallback_to_nx` allows it.
+  `Snapshot.is_directed()` and `Snapshot.is_multigraph()` are new for that. `import networkx` loads nothing of
+  Chronograph but a list of names. Rust: `chronograph_core::algorithms::ordered`, searches that go through
+  neighbors in the order of given lists and choose among equal results as NetworkX does. NetworkX's own tests run
+  with the backend in CI (9,127 pass), and `scripts/bench_networkx.py` measures it.
 - **Arrays for other libraries** ([recipe](docs/recipes.md#hand-a-version-to-scipy-igraph-rustworkx-or-networkit);
   [decision 118](docs/decisions.md); #721): `cg.to_csr(snapshot, *, weight=None, reverse=False)` returns a version as
   `CsrArrays` in compressed sparse rows, plain read-only memory that NumPy reads in place, with `to_scipy()`. Rust:
@@ -422,7 +435,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 322 new mutation controls (374 in all), each caught by a named test, and
+- **Verification in 0.5**: 333 new mutation controls (385 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -448,6 +461,9 @@ Versioned knowledge graphs, live queries and exact optimization
   ([measurements](docs/performance.md#tables-and-rdflib-graphs-05)).
 - An update of a `MaxFlow` index shares every block of the cut's source side in which nothing changes
   with the previous version; it copied the whole side whenever the flow changed.
+- `node_connectivity` and `minimum_node_cut` take at most `2n + δ²/4` flows for a directed graph, where `δ` is the
+  least sum of a node's degrees; it was one for every pair of nodes without an edge. Of several smallest cuts,
+  `minimum_node_cut` can return another one than before.
 - Rust: `StandingQuery::changes` returns the new `Error::IndexMismatch` for another query, formerly
   `Error::InvalidArgument`.
 - **A repository keeps both sides of a merge** ([semantics](docs/semantics.md#repositories);
@@ -1143,12 +1159,40 @@ Versioned knowledge graphs, live queries and exact optimization
   `examples/constellation.py` a city has a distance to itself and to its antipode, and storms count the cities that were cut
   off before. The playground does not animate if reduced motion is asked for (#775). On the page *Side by side*, a slider goes
   through the roads by keyboard, and nothing moves before somebody asks for it if reduced motion is wanted (#834).
+- **Weights take what Python takes for an int**: `numpy.int64(3)` is a weight in every edit, batch, import and `Diff`, as it was for
+  sizes and seeds already. `True` and `3.0` are none (#854).
 - **More of Cypher**: the functions `substring`, `left`, `right`, `replace`, `split`, `ltrim`, `rtrim`, `toBoolean`, `log10`, the
   trigonometric functions, `pi` and `e`, the aggregates `stDev`, `stDevP`, `percentileDisc` and `percentileCont`, the operator
-  `^`, the numbers `.5`, `0x1F` and `0o17`, and `r:TYPE` as a test. The vendored part of the openCypher TCK has 1,337 scenarios now
-  instead of 637; 1,165 pass, and each of the others has its reason in a list (#839).
+  `^`, the numbers `.5`, `0x1F` and `0o17`, and `r:TYPE` as a test. The vendored part of the openCypher TCK is twice as large as
+  before (#839).
+- **Paths and pattern comprehensions in Cypher**: `p = (a)-[*]->(b)` with `nodes`, `relationships` and `length`, `shortestPath`,
+  `allShortestPaths`, and `[(a)-->(b) WHERE ... | ...]`. A path is returned as `{"nodes": [...], "relationships": [[u, v], ...]}`.
+  Standing queries evaluate them from scratch (#861).
+- **SPARQL asks other endpoints, through you**: `sparql.query(..., service=function)` and `sparql.update(..., service=, load=)` call your
+  function for `SERVICE` and `LOAD`. Chronograph still opens no connection. A service gets the values that are bound already, a
+  hundred solutions at a time. `sparql.read_results` reads what an endpoint sends, in JSON, XML or TSV (#842).
 - **A limit for the rows of a query**: `max_rows=` of `query`, `execute`, `standing_query` and `query_history` ends a query with
-  `LimitExceededError` once a step gives more rows, at the same point on every machine (#840).
+  `LimitExceededError` once a step gives more rows, at the same point on every machine (#840). A standing query is maintained as
+  long as every step is within the limit (#870).
+- **Exact answers can be checked again**: `verify` of a `LinearProgramResult` or a `MulticommodityFlowResult` proves the answer in
+  exact arithmetic and without the solver, also for a changed program or another version of the graph. Both results can be
+  pickled. `max_pivots` ends a computation that takes more pivots with a `ConvergenceError`, and `stats` counts `refinements` and
+  `exact_solves`. A linear program has at most 2³² − 1 coefficients that are not zero. In Rust, `LpStats` and
+  `MulticommodityStats` have two more fields (#858).
+- **The first answers, and no more**: `all_simple_paths`, `all_shortest_paths` and `find_cliques` take `limit=` and stop after so
+  many, in the order of the IDs. `louvain_communities` and `leiden_communities` take `max_moves=`. Distances and paths between all
+  pairs take `sources=` for a block of rows; in Rust there is an iterator over the rows. The search for cliques needs no deep
+  stack any more (#859).
+- **Journeys, rooted trees and cuts in detail**: `earliest_arrival_legs` tells which parallel edge and which of its times a journey
+  takes and when it arrives. `minimum_spanning_arborescence`, `maximum_spanning_arborescence` and `maximum_branching` take
+  `root=`. `maximum_flow_minimum_cut` gives the flow and the cut from one computation. `kamada_kawai_layout` puts nodes at
+  distance zero in one place. A table in the guide shows where a function and the index of the same measure differ. In Rust, the
+  three functions for trees have the new argument (#860).
+- **Arguments of Python**: a mapping, a set or a text where an order counts is a `TypeError` (the keys of a dict were taken for the
+  coefficients of an objective). Two keys with the same characters are an `InvalidValueError` in attributes, parameters of
+  queries and prefixes. `RepositoryError.errno` has the code of the operating system, and the first wrong item of an import is
+  the one that is reported, also if the iterator fails later. `sparql.select`, `ask` and `construct` return one type each. All
+  indexes, diffs and handles of repositories take weak references. In Rust, `Error::Io` has the field `raw_os_error` (#889).
 - **Readers of RDF say what they leave out**: JSON-LD and RDF/XML give no triple for some of what a document says, for example for a
   name without a context. `rdf.parse`, `parse_dataset`, `load_into`, `append_into` and `canonicalize` take `dropped=`: a function
   that gets each omission with its reason and position, or `"error"`. The command line warns. In WebAssembly `"dropped": "collect"`

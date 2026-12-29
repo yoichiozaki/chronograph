@@ -51,7 +51,7 @@ fn collect_labels<'a>(items: &'a [Item], labels: &mut BTreeSet<&'a str>) {
                     collect_labels(&property.values, labels);
                 }
             }
-            Item::List(items) => collect_labels(items, labels),
+            Item::List(items, _) => collect_labels(items, labels),
             Item::Value(_) => {}
         }
     }
@@ -167,7 +167,7 @@ impl<'a> Builder<'a, '_> {
             match item {
                 Item::Node(node) => drop(self.node(node, graph)?),
                 Item::Value(value) => self.processor.free_floating(&value.value)?,
-                Item::List(_) => {}
+                Item::List(..) => {}
             }
         }
         Ok(())
@@ -179,7 +179,7 @@ impl<'a> Builder<'a, '_> {
         for item in values {
             match item {
                 Item::Node(node) => drop(self.node(node, graph)?),
-                Item::List(items) => self.embedded(items, graph)?,
+                Item::List(items, _) => self.embedded(items, graph)?,
                 Item::Value(_) => {}
             }
         }
@@ -269,7 +269,7 @@ impl<'a> Builder<'a, '_> {
         match item {
             Item::Node(node) => self.node(node, graph),
             Item::Value(value) => self.value(value, graph),
-            Item::List(items) => {
+            Item::List(items, _) => {
                 let nil = Term::iri_unchecked(self.iris.intern(RDF_NIL));
                 if items.is_empty() {
                     return Ok(Some(nil));

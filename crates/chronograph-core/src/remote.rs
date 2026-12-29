@@ -159,6 +159,7 @@ fn io_err(target: &str, e: io::Error) -> Error {
     Error::Io {
         path: target.to_string(),
         message: e.to_string(),
+        raw_os_error: e.raw_os_error(),
     }
 }
 
@@ -829,6 +830,7 @@ impl RemoteRepository {
             Failure::Final(Error::Io {
                 path: url.clone(),
                 message: format!("invalid HTTP response: {why}"),
+                raw_os_error: None,
             })
         };
         let broken = |e: io::Error| Failure::io(&url, e);
@@ -912,6 +914,7 @@ impl RemoteRepository {
             wire::NESTED_REF => Error::Io {
                 path: self.url(),
                 message: fields.join("\n"),
+                raw_os_error: None,
             },
             wire::INVALID_FORMAT => Error::InvalidFormat(fields.join("\n")),
             wire::INVALID_ARGUMENT => Error::InvalidArgument(fields.join("\n")),
@@ -924,13 +927,16 @@ impl RemoteRepository {
             (401, _) => Error::Io {
                 path: self.url(),
                 message: "the server refused the request: missing or wrong token".into(),
+                raw_os_error: None,
             },
             wire::FORBIDDEN => Error::Io {
                 path: self.url(),
                 message: "the server refused the request: the token allows reading only".into(),
+                raw_os_error: None,
             },
             _ => Error::Io {
                 path: self.url(),
+                raw_os_error: None,
                 message: format!(
                     "HTTP {status}: {}",
                     text.lines().take(2).collect::<Vec<_>>().join(": ")
@@ -962,6 +968,7 @@ impl RemoteRepository {
         Error::Io {
             path: self.url(),
             message: format!("unexpected response: {what}"),
+            raw_os_error: None,
         }
     }
 
@@ -2172,6 +2179,7 @@ mod tests {
                 Error::Io { .. } => Error::Io {
                     path: remote.url(),
                     message: "HTTP 500: Io: the server could not complete the request".into(),
+                    raw_os_error: None,
                 },
                 _ => error,
             };
@@ -2198,6 +2206,7 @@ mod tests {
                 Error::Io {
                     path: remote.url(),
                     message: message.into(),
+                    raw_os_error: None,
                 }
             );
         }

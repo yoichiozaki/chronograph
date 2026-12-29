@@ -201,6 +201,11 @@ pub fn maximum_flow(
     distinct(s, t)?;
     let (mut net, arcs) = network(&g, false);
     let value = net.max_flow(s, t, u128::MAX);
+    Ok((value, flow_edges(&g, &net, arcs)))
+}
+
+/// The positive flow on each edge in the direction it runs, sorted.
+fn flow_edges(g: &Frozen, net: &Network, arcs: Vec<(usize, usize, usize)>) -> Vec<FlowEdge> {
     let mut flows = Vec::new();
     for (u, v, id) in arcs {
         // Net flow along u -> v: residual of the reverse arc minus its initial capacity.
@@ -217,7 +222,32 @@ pub fn maximum_flow(
         }
     }
     cancel::sort(&mut flows);
-    Ok((value, flows))
+    flows
+}
+
+/// The two sides of the cut around `s` in the residual network of a maximum flow.
+fn cut_sides(g: &Frozen, net: &Network, s: usize) -> Halves {
+    let side = net.source_side(s);
+    (
+        to_ids(g, (0..g.n()).filter(|&v| side[v])),
+        to_ids(g, (0..g.n()).filter(|&v| !side[v])),
+    )
+}
+
+/// The results of [`maximum_flow`] and [`minimum_cut`] from one computation: the value, which is
+/// also the capacity of the cut, the flow on each edge and the partition.
+pub fn maximum_flow_minimum_cut(
+    snapshot: &Snapshot,
+    source: &str,
+    sink: &str,
+) -> Result<(u128, Vec<FlowEdge>, Halves)> {
+    let g = snapshot.frozen();
+    let (s, t) = (g.index(source)?, g.index(sink)?);
+    distinct(s, t)?;
+    let (mut net, arcs) = network(&g, false);
+    let value = net.max_flow(s, t, u128::MAX);
+    let cut = cut_sides(&g, &net, s);
+    Ok((value, flow_edges(&g, &net, arcs), cut))
 }
 
 fn distinct(s: usize, t: usize) -> Result<()> {
@@ -244,14 +274,7 @@ pub fn minimum_cut(snapshot: &Snapshot, source: &str, sink: &str) -> Result<(u12
     distinct(s, t)?;
     let (mut net, _) = network(&g, false);
     let value = net.max_flow(s, t, u128::MAX);
-    let side = net.source_side(s);
-    Ok((
-        value,
-        (
-            to_ids(&g, (0..g.n()).filter(|&v| side[v])),
-            to_ids(&g, (0..g.n()).filter(|&v| !side[v])),
-        ),
-    ))
+    Ok((value, cut_sides(&g, &net, s)))
 }
 
 /// Edge connectivity: the fewest edges whose removal disconnects `t` from `s`, or with neither
@@ -432,22 +455,32 @@ fn node_connectivity_with_pair(g: &Frozen) -> (usize, Option<(usize, usize)>) {
             *pair = Some((a, b));
         }
     };
+    let v = (0..n).min_by_key(|&v| (deg(v), v)).unwrap_or(0);
+    let mut pair = None;
     if g.directed {
-        // Exact: the minimum over ordered non-adjacent pairs (n - 1 if complete).
+        // The minimum over the ordered pairs without an edge (n - 1 if there are none), of which these are enough: what a
+        // minimum cut leaves falls into A and B without an edge from A to B. The node v is in A, or in B, or in the cut.
+        // Then an edge comes to it from A and one leads to B, or the cut could do without it.
         let mut k = n - 1;
-        let mut pair = None;
-        for a in 0..n {
-            for b in 0..n {
-                if a != b && !g.has_edge(a, b) {
+        for w in (0..n).filter(|&w| w != v) {
+            for (a, b) in [(v, w), (w, v)] {
+                if !g.has_edge(a, b) {
                     consider(a, b, &mut k, &mut pair);
                 }
             }
         }
+        for (a, b) in g
+            .inc(v)
+            .iter()
+            .flat_map(|a| g.out(v).iter().map(move |b| (*a as usize, *b as usize)))
+        {
+            if a != b && a != v && b != v && !g.has_edge(a, b) {
+                consider(a, b, &mut k, &mut pair);
+            }
+        }
         return (k, pair);
     }
-    let v = (0..n).min_by_key(|&v| (deg(v), v)).unwrap_or(0);
     let mut k = deg(v);
-    let mut pair = None;
     let nv = all_nbrs(g, v);
     let mut is_nbr = vec![false; n];
     for &u in &nv {

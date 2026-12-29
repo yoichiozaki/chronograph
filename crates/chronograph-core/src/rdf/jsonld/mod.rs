@@ -2,8 +2,8 @@
 //!
 //! [`super::Format::JsonLd`] uses the defaults. Use [`Options`] to supply remote
 //! contexts or select a direction mapping. No operation dereferences an IRI.
-//! The writer produces deterministic, flattened expanded JSON-LD, not a compact
-//! or framed document. Triple terms and RDF 1.2 directional literals have no
+//! The writer produces deterministic, flattened JSON-LD, optionally compacted
+//! with a context. Triple terms and RDF 1.2 directional literals have no
 //! mapping in JSON-LD 1.1 and are rejected.
 //!
 //! ```
@@ -18,10 +18,12 @@
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 
+mod compact;
 mod context;
 mod expand;
 mod from_rdf;
-mod json;
+mod inverse;
+pub(crate) mod json;
 mod to_rdf;
 
 use std::cell::{Cell, RefCell};
@@ -76,6 +78,12 @@ pub struct Options {
     /// Initial context: a URL or JSON text (an object with or without
     /// `@context`, or an array of contexts).
     pub expand_context: Option<String>,
+    /// Output context: a URL in `contexts` or JSON text, as for `expand_context`.
+    pub context: Option<String>,
+    /// Collapse singleton arrays where allowed (default true).
+    pub compact_arrays: Option<bool>,
+    /// Use relative identifiers when compacting against a base (default true).
+    pub compact_to_relative: Option<bool>,
     /// Mapping for `@direction` in either direction. The JSON-LD 1.1 default
     /// (`None`) drops direction on input and does not interpret it on output.
     pub rdf_direction: Option<RdfDirection>,
@@ -99,11 +107,26 @@ impl Options {
         dropped: Option<&Dropped>,
         declared: Option<&mut Prefixes>,
     ) -> Result<Dataset> {
+        let mut processor = self.processor(text, base, dropped)?;
+        processor.declared = declared.is_some().then(RefCell::default);
+        let doc = json::parse(text)?;
+        let nodes = processor.expand(&doc)?;
+        if let (Some(declared), Some(found)) = (declared, processor.declared.take()) {
+            *declared = found.into_inner();
+        }
+        to_rdf::convert(&processor, nodes)
+    }
+
+    fn processor<'a>(
+        &'a self,
+        text: &'a str,
+        base: Option<&str>,
+        dropped: Option<&'a Dropped>,
+    ) -> Result<Processor<'a>> {
         if let Some(iri) = base {
             iri::check_absolute(iri)?;
         }
-        let doc = json::parse(text)?;
-        let mut processor = Processor {
+        Ok(Processor {
             options: self,
             dropped: self.dropped.as_ref().or(dropped),
             text,
@@ -112,13 +135,8 @@ impl Options {
             loaded: BTreeMap::new(),
             remote: Vec::new(),
             budget: Cell::new(4_000_000usize.saturating_add(text.len().saturating_mul(64))),
-            declared: declared.is_some().then(RefCell::default),
-        };
-        let nodes = processor.expand(&doc)?;
-        if let (Some(declared), Some(found)) = (declared, processor.declared.take()) {
-            *declared = found.into_inner();
-        }
-        to_rdf::convert(&processor, nodes)
+            declared: None,
+        })
     }
 
     /// Parses JSON-LD as a new root snapshot, with stable blank labels.
@@ -156,12 +174,25 @@ impl Options {
         super::append_dataset(graph, data, options.work_limit)
     }
 
-    /// Writes expanded JSON-LD for an RDF dataset.
-    pub fn write(&self, dataset: &Dataset) -> Result<String> {
-        from_rdf::write(dataset, self)
+    /// Expands and compacts a JSON-LD document without passing through RDF.
+    pub fn compact(&self, text: &str, base: Option<&str>) -> Result<String> {
+        let mut processor = self.processor(text, base, None)?;
+        let mut nodes = processor.expand(&json::parse(text)?)?;
+        nodes.retain(|item| matches!(item, expand::Item::Node(n) if !n.properties.is_empty() || !n.types.is_empty() || n.graph.is_some() || !n.included.is_empty() || n.index.is_some()));
+        processor.compact(compact::expanded(nodes), false)
     }
 
-    /// Writes expanded JSON-LD for the RDF of a snapshot.
+    /// Writes expanded JSON-LD unless an output context is supplied.
+    pub fn write(&self, dataset: &Dataset) -> Result<String> {
+        let expanded = from_rdf::write(dataset, self)?;
+        if self.context.is_none() {
+            return Ok(expanded);
+        }
+        let mut processor = self.processor(&expanded, None, None)?;
+        processor.compact(json::parse(&expanded)?.items().to_vec(), true)
+    }
+
+    /// Writes JSON-LD for the RDF of a snapshot, as in [`Self::write`].
     pub fn serialize(&self, snapshot: &Snapshot) -> Result<String> {
         self.write(&super::to_dataset(snapshot)?)
     }

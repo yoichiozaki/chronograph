@@ -198,6 +198,7 @@ impl Statement {
                 now,
                 seed,
                 max_solutions: _,
+                service: _,
             } = &of.options;
             (base, now, seed)
         }
@@ -503,7 +504,7 @@ impl Version {
             Delta::default()
         } else {
             let (plan, _) =
-                super::translate(&mut store, &q.ast, &q.bindings).map_err(Stop::failed)?;
+                super::translate(&mut store, &q.ast, &q.bindings, false).map_err(Stop::failed)?;
             run(&mut store, &plan, q, &mut live, Some(&edits), &mut w)?
         };
         Ok((Answer::Live(Box::new(live)), delta))
@@ -525,9 +526,10 @@ impl StandingQuery {
     ) -> Result<Self> {
         require_rdf_graph(snapshot.is_directed(), snapshot.is_multigraph())?;
         let ast = parser::parse_query(text, options.base.as_deref())?;
-        let (bindings, settings) = super::inputs(&ast, options)?;
+        let (bindings, mut settings) = super::inputs(&ast, options)?;
+        settings.service = None;
         let mut store = Store::of_snapshot(snapshot);
-        let (plan, dataset) = super::translate(&mut store, &ast, &bindings)?;
+        let (plan, dataset) = super::translate(&mut store, &ast, &bindings, false)?;
         let select = match &plan.output {
             Output::Select(columns) => Some(columns.clone()),
             Output::Ask => None,
@@ -604,7 +606,7 @@ impl StandingQuery {
                 });
                 let start = stats.work;
                 let mut store = Store::of_snapshot(target);
-                let (plan, dataset) = super::translate(&mut store, &q.ast, &q.bindings)?;
+                let (plan, dataset) = super::translate(&mut store, &q.ast, &q.bindings, false)?;
                 let answer = full(q, target, &mut stats, &mut store, &plan, dataset)?;
                 let feed = difference(old.answer.values(q), answer.values(q));
                 (answer, feed, (stats.work - start).max(4096))

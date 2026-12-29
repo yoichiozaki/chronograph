@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::rc::Rc;
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -254,6 +255,36 @@ fn what_a_version_keeps_is_computed_again_after_a_cancelled_attempt() {
     }
     assert!(stopped > 0);
     assert_eq!((alg::core_number(&s), s.content_digest()), expected);
+}
+
+#[test]
+fn a_cancelled_call_leaves_the_view_of_a_version_to_the_other_threads() {
+    // Both threads want the view of a new version at once, so that one waits for the other. Then
+    // it is made by the one that is stopped, or by the one that is not.
+    let bytes = make::gnm_random_graph(20_000, 60_000, 1, false)
+        .unwrap()
+        .to_bytes();
+    let fresh = || Snapshot::from_bytes(&bytes).unwrap();
+    let expected = alg::core_number(&fresh());
+    let mut stopped = 0;
+    for round in 0..16 {
+        let s = fresh();
+        let start = Barrier::new(2);
+        let token = CancelToken::with_timeout(Duration::from_micros(50 << (round % 8)));
+        std::thread::scope(|scope| {
+            let cancelled = scope.spawn(|| {
+                start.wait();
+                cancel::run(&token, || {
+                    (0..1_000).for_each(|_| drop(alg::core_number(&s)));
+                })
+            });
+            start.wait();
+            assert_eq!(alg::core_number(&s), expected, "round {round}");
+            stopped += usize::from(cancelled.join().unwrap() == Err(TIMED_OUT));
+        });
+        assert_eq!(alg::core_number(&s), expected, "round {round}");
+    }
+    assert_eq!(stopped, 16);
 }
 
 #[test]

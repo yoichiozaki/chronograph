@@ -44,7 +44,8 @@ enum Tv {
     Map(Vec<(String, Tv)>),
     Node(Vec<String>, Vec<(String, Tv)>),
     Rel(String, Vec<(String, Tv)>),
-    Path,
+    /// The first node, then each relationship, whether it points forwards, and the node after it.
+    Path(Box<Tv>, Vec<(Tv, bool, Tv)>),
 }
 
 struct Parser<'a> {
@@ -178,22 +179,20 @@ impl Parser<'_> {
                 Ok(Tv::Node(labels, props))
             }
             Some(b'<') => {
-                let mut depth = 0;
-                while self.i < self.s.len() {
-                    match self.s[self.i] {
-                        b'<' => depth += 1,
-                        b'>' if self.s.get(self.i.wrapping_sub(1)) != Some(&b'-') => {
-                            depth -= 1;
-                            if depth == 0 {
-                                self.i += 1;
-                                break;
-                            }
-                        }
-                        _ => {}
+                self.i += 1;
+                let start = Box::new(self.value()?);
+                let mut steps = Vec::new();
+                while !self.eat(b'>') {
+                    let backwards = self.eat(b'<');
+                    self.expect(b'-')?;
+                    let rel = self.value()?;
+                    self.expect(b'-')?;
+                    if !backwards {
+                        self.expect(b'>')?;
                     }
-                    self.i += 1;
+                    steps.push((rel, !backwards, self.value()?));
                 }
-                Ok(Tv::Path)
+                Ok(Tv::Path(start, steps))
             }
             Some(_) => {
                 let start = self.i;
@@ -335,6 +334,23 @@ fn matches(actual: &Value, expected: &Tv, s: &Snapshot, unordered: bool) -> bool
                 let found = (0..a.len()).find(|&i| !used[i] && matches(&a[i], y, s, unordered));
                 found.map(|i| used[i] = true).is_some()
             })
+        }
+        (Value::Map(path), Tv::Path(start, steps)) => {
+            let (Some(Value::List(nodes)), Some(Value::List(rels))) =
+                (path.get("nodes"), path.get("relationships"))
+            else {
+                return false;
+            };
+            nodes.len() == steps.len() + 1
+                && rels.len() == steps.len()
+                && matches(&nodes[0], start, s, unordered)
+                && steps.iter().enumerate().all(|(i, (rel, forwards, node))| {
+                    let (from, to) = (&nodes[i], &nodes[i + 1]);
+                    let ends = if *forwards { [from, to] } else { [to, from] };
+                    rels[i] == Value::from(ends.map(Value::clone).to_vec())
+                        && matches(&rels[i], rel, s, unordered)
+                        && matches(to, node, s, unordered)
+                })
         }
         (Value::Map(a), Tv::Map(b)) => {
             a.len() == b.len()
@@ -1117,6 +1133,10 @@ const EXCLUDED_FOR: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "conversions",
+        &["expected InvalidArgumentValue, got the rows [["],
+    ),
+    (
         "deleted elements",
         &[
             "no row matches [Str(\"T\")] in [[null]]",
@@ -1131,13 +1151,8 @@ const EXCLUDED_FOR: &[(&str, &[&str])] = &[
             "an expression in WITH needs a name",
         ],
     ),
-    ("named paths", &["named paths (p = ...) are not supported"]),
     ("nondeterminism", &["unknown function rand()"]),
     ("parallel edges", &[" already exists"]),
-    (
-        "pattern comprehensions",
-        &["a pattern can be used as a predicate only in WHERE"],
-    ),
     (
         "repeated relationships",
         &["expected RelationshipUniquenessViolation, got the rows []"],
@@ -1158,6 +1173,7 @@ const EXCLUDED_FOR: &[(&str, &[&str])] = &[
             "InvalidArgumentType is raised only when a row reaches it, not at compile time",
             "VariableTypeConflict is raised only when a row reaches it, not at compile time",
             // No row reaches it in the graph of the scenario.
+            "expected InvalidArgumentType, got the rows []",
             "expected VariableTypeConflict, got the rows []",
         ],
     ),
@@ -1465,7 +1481,7 @@ fn single_faults_are_reported_in_their_phase() {
             "VariableAlreadyBound",
             Phase::Compile,
         ),
-        // `nodes()` is not a function here.
+        // The scenario calls `nodes()` with the pattern, which no other function takes either.
         (
             "Pattern1 [24]",
             "MATCH (n) SET n.prop = (n)-[:REL]->()",
@@ -1478,7 +1494,7 @@ fn single_faults_are_reported_in_their_phase() {
             "UnexpectedSyntax",
             Phase::Compile,
         ),
-        // The pattern has a name, or is a comprehension.
+        // Without the comprehension and the named path of the scenarios.
         (
             "Aggregation6 [5]",
             "MATCH (n) RETURN percentileDisc(0.90, degree(n) + 1)",
@@ -1497,15 +1513,16 @@ fn single_faults_are_reported_in_their_phase() {
             panic!("{origin}: {query}: {why}");
         }
     }
-    // TypeConversion1 [5] and 4 [10], whose pattern has a name for the case of a path. (`toInteger` and
-    // `toFloat` give null, and `toString` the ID of a node, as documented.)
+    // TypeConversion1 [5] and what holds of 4 [10]. (`toInteger` and `toFloat` give null, and `toString`
+    // the ID of a node, as documented.)
     for (function, invalid) in [
-        ("toBoolean", "[], {}, 1.0, n, r"),
-        ("toString", "[], {}, r"),
+        ("toBoolean", "[], {}, 1.0, n, r, p"),
+        ("toString", "[], {}, r, p"),
     ] {
         for value in invalid.split(", ") {
-            let query =
-                format!("MATCH (n)-[r]->() RETURN [x IN [null, {value}] | {function}(x)] AS list");
+            let query = format!(
+                "MATCH p = (n)-[r]->() RETURN [x IN [null, {value}] | {function}(x)] AS list"
+            );
             let expected = Expected {
                 detail: "InvalidArgumentValue",
                 phase: Phase::Run,

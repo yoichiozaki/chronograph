@@ -38,7 +38,7 @@ pub(crate) struct Row {
 }
 
 impl Row {
-    fn new(terms: Vec<Tid>) -> Row {
+    pub(super) fn new(terms: Vec<Tid>) -> Row {
         Row { terms, scope: 0 }
     }
 
@@ -112,6 +112,10 @@ pub(crate) struct Settings {
     /// `xsd:dateTime` and as `xsd:dateTimeStamp`) in the order of their node IDs. Otherwise such
     /// solutions stay in the order in which they were found.
     pub(crate) exact_order: bool,
+    /// Who answers `SERVICE`.
+    pub(crate) service: Option<super::Service>,
+    /// Who fetches the documents of `LOAD`.
+    pub(crate) load: Option<super::Loader>,
 }
 
 /// The random numbers behind `RAND()`, `UUID()` and `STRUUID()`: a reproducible sequence

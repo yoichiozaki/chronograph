@@ -230,6 +230,10 @@ impl<'a> Args<'a> {
             .unwrap_or(default))
     }
 
+    pub(crate) fn opt_u32(&self, key: &str) -> Result<Option<u32>, ApiError> {
+        self.opt_int(key, "a nonnegative 32-bit integer")
+    }
+
     pub(crate) fn u64_or(&self, key: &str, default: u64) -> Result<u64, ApiError> {
         Ok(self.opt_u64(key)?.unwrap_or(default))
     }

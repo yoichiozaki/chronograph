@@ -7,6 +7,7 @@ layout and comments, among those that say what the merge says.
 from __future__ import annotations
 
 import codecs
+import json
 import re
 import subprocess
 import tempfile
@@ -61,6 +62,20 @@ def nquads(quads: Iterable[Quad]) -> str:
         return node if node.startswith(("_:", '"', "<<(")) else f"<{node}>"
 
     return "".join(" ".join(full(part) for part in quad if part is not None) + " .\n" for quad in quads)
+
+
+def jsonld(graph: cg.Snapshot, document: Document, base: str | None) -> str:
+    """Write with the context common to the document, never that of an individual node in an array."""
+    value = json.loads(document.data) if document.data.strip() else None
+    context = value.get("@context") if isinstance(value, dict) else None
+    try:
+        return rdf.serialize(graph, "jsonld", context=context)
+    except cg.RdfSyntaxError:
+        if base is None or context is None:
+            raise
+        # A relative @vocab or @base can need the document base that the reader had.
+        contexts = context if isinstance(context, list) else [context]
+        return rdf.serialize(graph, "jsonld", context=[{"@base": base}, *contexts])
 
 
 # --- bytes ------------------------------------------------------------------------------------------
@@ -119,7 +134,7 @@ def written(
 ) -> Written:
     """The merge as a text in the format of ``ours``, with the ``conflicts`` in comments: the first one that says it,
     of these: a merge of the lines, one of the statements, the text of a side, and the graph written anew with the
-    prefixes in ``known``."""
+    prefixes in ``known`` or, in JSON-LD, the context of ``ours``."""
     meant = rdf.canonicalize(merged)
     for text, form in _texts(merged, ours, base, theirs, known, iri, settled):
         try:
@@ -127,7 +142,10 @@ def written(
                 return Written(form.encoded(_noted(text, conflicts, ours.format)), False)
         except cg.ChronographError:
             continue  # it is no document at all
-    text = rdf.serialize(merged, ours.format, prefixes=known)
+    if ours.format == "jsonld":
+        text = jsonld(merged, ours, iri)
+    else:
+        text = rdf.serialize(merged, ours.format, prefixes=known)
     try:
         content, mark, encoding = _decoded(ours)
         form = _Form(mark, encoding, _newline(content))

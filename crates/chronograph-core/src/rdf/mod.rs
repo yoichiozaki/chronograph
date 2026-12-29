@@ -72,8 +72,8 @@
 //! §5.2; language tags must be well-formed (BCP 47) and are stored in lower case. Errors carry the
 //! line, column and byte offset ([`Error::RdfSyntax`]). Nesting of triple terms deeper than
 //! [`MAX_NESTING`] levels is rejected. Empty named graphs are not represented (a dataset is a set
-//! of quads). JSON-LD 1.1 reads a whole document and writes expanded form; see [`jsonld`] for
-//! offline contexts, options and the limits of this syntax. Generalized RDF (literals as subjects)
+//! of quads). JSON-LD 1.1 reads a whole document and writes expanded form by default; see [`jsonld`]
+//! for compaction, offline contexts and the limits of this syntax. Generalized RDF (literals as subjects)
 //! is not supported.
 
 pub(crate) mod annotations;
@@ -93,7 +93,7 @@ mod term;
 mod turtle;
 mod view;
 mod writer;
-mod xml;
+pub(crate) mod xml;
 pub mod xsd;
 
 use std::sync::{Arc, Mutex};

@@ -32,6 +32,13 @@
 //! * A **later stage** goes on from the rows of the one before. Those that this gained or lost are
 //!   run through the stage as a whole. The other ones hold only unchanged elements, and a search
 //!   back that ends at one of their columns finds the rows by an index of the nodes there.
+//!
+//! **Counting rows** (only with a row limit, see [`Rows`]). The rows that a clause gives are the
+//! matches of the query that ends behind it. So a search that finds the matches with a changed
+//! element, each once, also passes each such row of every clause once, if it counts only from the
+//! instruction that binds the first changed element: what comes before is in both versions. A
+//! trail counts before the node at its end is tested, as in the query's own matcher, and so it is
+//! a changed one at its own step only if one of its edges changed.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -61,6 +68,8 @@ pub(crate) enum Stop {
     Budget,
     /// The clause in question has a match (see [`Search::matches_unchanged`]).
     Matched,
+    /// A step gives more rows than the row limit allows.
+    Rows,
 }
 
 impl From<Error> for Stop {
@@ -122,6 +131,25 @@ pub(crate) struct Work {
     pub(crate) budget: u64,
     /// Seeds the delta queries started from.
     pub(crate) seeds: u64,
+}
+
+/// The rows that the steps of a stage give, counted as a query with a row limit counts them.
+#[derive(Clone)]
+pub(crate) struct Rows {
+    /// The most rows of a step, beyond which the search stops.
+    limit: u64,
+    /// By instruction: the rows of a clause at its first one, the trails of a variable-length
+    /// relationship at its step.
+    pub(crate) counts: Vec<u64>,
+}
+
+impl Rows {
+    pub(crate) fn new(stage: &Stage<'_, '_>, limit: u64) -> Rows {
+        Rows {
+            limit,
+            counts: vec![0; stage.code.len()],
+        }
+    }
 }
 
 /// A relationship of a trail: the node after it and the edge `(tail, head)`.
@@ -324,6 +352,10 @@ pub(crate) struct Search<'s, 'a, 'p, 'q> {
     probed: Option<usize>,
     noted: Vec<Prefix>,
     noted_keys: HashSet<MatchKey>,
+    /// The rows of every step, if they are counted.
+    rows: Option<&'s mut Rows>,
+    /// Only the rows of instructions from this one on count: those before are in both versions.
+    count_from: usize,
 }
 
 /// Receives every match found, with its key and row.
@@ -339,6 +371,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         changed: &'s Changed,
         touched: &'s HashSet<MatchKey>,
         work: &'s mut Work,
+        rows: Option<&'s mut Rows>,
     ) -> Self {
         let n = stage.code.len();
         Search {
@@ -360,7 +393,34 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             probed: None,
             noted: Vec::new(),
             noted_keys: HashSet::new(),
+            rows,
+            count_from: 0,
         }
+    }
+
+    /// Counts a row that instruction `t` gives, as one of the step at `at`.
+    #[inline]
+    fn count(&mut self, t: usize, at: usize) -> Res<()> {
+        if let Some(rows) = &mut self.rows
+            && t >= self.count_from
+        {
+            rows.counts[at] += 1;
+            if rows.counts[at] > rows.limit {
+                return Err(Stop::Rows);
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts the trail `hops` of step `t`. If the search starts from a change at this very step,
+    /// the trail is in both versions unless one of its edges changed.
+    fn count_trail(&mut self, t: usize, hops: &[Hop]) -> Res<()> {
+        let (view, changed) = (self.cx.view, self.changed);
+        let new = |(_, (a, b)): &Hop| changed.edge(view.key(*a, *b));
+        if self.forced[t].is_none() || hops.iter().any(new) {
+            self.count(t, t)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -775,6 +835,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         }
         self.forced[s] = Some(seed.clone());
         self.clean = s;
+        self.count_from = s;
         let out = match inputs {
             None => self.all(None, emit),
             Some(rows) => rows.each(&fixed.columns, &mut |at, values| {
@@ -791,6 +852,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         self.forced.fill(None);
         self.ends.fill(None);
         self.clean = 0;
+        self.count_from = 0;
     }
 
     /// Whether the `OPTIONAL MATCH` at `k` has a match after `prefix` that binds nothing that
@@ -817,6 +879,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
     fn unmatched(&mut self, k: usize, prefix: &Prefix, emit: &mut Emit<'_>) -> Res<()> {
         self.forced[..k].clone_from_slice(&prefix.path);
         self.forced[k] = Some(Choice::Matched(false));
+        self.count_from = k;
         let out = self.all(prefix.input.clone(), emit);
         self.free();
         out
@@ -843,7 +906,10 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                     }
                     Some(rel) => return self.hop(t, step, rel, cur, row, emit),
                 },
-                Some(Instr::End(k)) => self.found(*k)?,
+                Some(Instr::End(k)) => {
+                    self.found(*k)?;
+                    self.count(t, *k)?;
+                }
                 Some(Instr::Unwind { op, slots }) => {
                     return self.unwind(t, op, slots, row, emit);
                 }
@@ -904,6 +970,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 return Ok(());
             }
         }
+        self.count(k, k)?;
         row[op.binds.clone()].fill(Some(V::Null));
         self.choices.push(0);
         self.note(k, Choice::Matched(false));
@@ -956,6 +1023,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 continue;
             }
             self.tick()?;
+            self.count(t, t)?;
             row[op.slot] = Some(item);
             self.choices.push(i);
             self.note(t, Choice::Element(i));
@@ -980,6 +1048,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         let Some(values) = exec::projected(self.cx, op, slots, row)? else {
             return Ok(());
         };
+        self.count(t, t)?;
         let mut row = exec::into_row(values, width);
         self.advance(t + 1, 0, &mut row, emit)
     }
@@ -1009,7 +1078,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             None => {}
         }
         let access = step.access.expect("a pattern starts with its lookups");
-        let found = access.find(self.cx, row, step.slots, None);
+        let found = access.find(self.cx, row, step.slots, None, self.rows.is_some());
         let nodes: Box<dyn Iterator<Item = u32> + 'a> = match found {
             Some(Found::Nodes(nodes)) => Box::new(nodes.into_iter()),
             Some(Found::Run(nodes)) => Box::new(nodes),
@@ -1108,8 +1177,11 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         loop {
             if let Some(v) = end.take() {
                 let n = hops.len();
-                let given = n as u64 >= min
-                    && n >= fixed
+                let found = n as u64 >= min && n >= fixed;
+                if found && self.rows.is_some() {
+                    self.count_trail(t, &hops)?;
+                }
+                let given = found
                     && self.ends[t].is_none_or(|end| end == v)
                     && !(clean && step.new && self.changed.node(v));
                 if given {
@@ -1222,6 +1294,9 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             self.note(t, Choice::Node(v));
         }
         let outcome = if self.holds(step.after, step.slots, row)? {
+            if self.rows.is_some() && self.ends_match(t, step) {
+                self.count(t, step.clause)?;
+            }
             self.advance(t + 1, v, row, emit)
         } else {
             Ok(())
@@ -1229,6 +1304,13 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         self.choices.truncate(len);
         unbind(row, step.slot, previous);
         outcome
+    }
+
+    /// Whether step `t` is the last one of a `MATCH` (an `OPTIONAL MATCH` has an instruction for its
+    /// end).
+    fn ends_match(&self, t: usize, step: &NodeStep<'_, '_>) -> bool {
+        matches!(&self.stage.code[step.clause],
+            Instr::Clause { op, next, .. } if !op.optional && *next == t + 1)
     }
 
     fn props_fit(
@@ -1292,6 +1374,8 @@ fn turned(start: u32, hops: &[Hop]) -> Vec<Hop> {
 pub(crate) struct Side<'s, 'a> {
     pub(crate) cx: &'s Cx<'a, HandleView<'a>>,
     pub(crate) found: Vec<(MatchKey, Row)>,
+    /// The rows of every step that belong to this version only, if there is a row limit.
+    pub(crate) rows: Option<Rows>,
 }
 
 /// Finds the matches of `stage`, going on from the untouched rows `inputs`, that involve a changed
@@ -1313,7 +1397,8 @@ pub(crate) fn delta(
         let mut noted: [Vec<Prefix>; 2] = [Vec::new(), Vec::new()];
         let mut keys: [HashSet<MatchKey>; 2] = [HashSet::new(), HashSet::new()];
         for (i, side) in sides.iter_mut().enumerate() {
-            let mut search = Search::new(side.cx, stage, changed, &touched, work);
+            let mut search =
+                Search::new(side.cx, stage, changed, &touched, work, side.rows.as_mut());
             search.clause_delta(k, inputs, &mut |key, row| {
                 side.found.push((key, row.clone()));
                 Ok(())
@@ -1326,12 +1411,13 @@ pub(crate) fn delta(
                     continue;
                 }
                 // The clause has a changed match on this version and none on the other one.
-                let mut search = Search::new(sides[here].cx, stage, changed, &touched, work);
+                let mut search = Search::new(sides[here].cx, stage, changed, &touched, work, None);
                 if search.matches_unchanged(k, prefix)? {
                     continue;
                 }
                 let side = &mut sides[there];
-                let mut search = Search::new(side.cx, stage, changed, &touched, work);
+                let mut search =
+                    Search::new(side.cx, stage, changed, &touched, work, side.rows.as_mut());
                 search.unmatched(k, prefix, &mut |key, row| {
                     side.found.push((key, row.clone()));
                     Ok(())

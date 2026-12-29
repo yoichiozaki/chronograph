@@ -768,20 +768,21 @@ optional_node!(
     source
 );
 
-/// Every simple path from ``source`` to ``target`` (a node or an iterable of nodes) with at most
-/// ``cutoff`` edges, in depth-first order.
+/// Simple paths from ``source`` to ``target`` (a node or an iterable of nodes) with at most
+/// ``cutoff`` edges, in depth-first order, stopping after ``limit`` paths (default: all).
 #[pyfunction]
-#[pyo3(signature = (snapshot, source, target, *, cutoff = None))]
+#[pyo3(signature = (snapshot, source, target, *, cutoff = None, limit = None))]
 fn all_simple_paths<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     source: &Bound<'_, PyAny>,
     target: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<usize>,
+    #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, t) = (check_id(source, "source")?, one_or_many(target, "target")?);
-    py.compute(move || alg::all_simple_paths(&g, &s, &refs(&t), cutoff))
+    py.compute(move || alg::all_simple_paths_with_limit(&g, &s, &refs(&t), cutoff, limit))
         .py()?
         .to_py(py)
 }
@@ -839,16 +840,35 @@ fn number_of_spanning_trees(
         .py()
 }
 
-plain!(
-    /// Minimum-weight spanning arborescence (Chu-Liu/Edmonds).
+macro_rules! rooted {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[pyfunction]
+        #[pyo3(signature = (snapshot, *, root = None))]
+        fn $name<'py>(
+            py: Python<'py>,
+            snapshot: PyRef<'_, PySnapshot>,
+            root: Option<&Bound<'_, PyAny>>,
+        ) -> Out<'py> {
+            let g = snapshot.inner.clone();
+            let r = opt_id(root, "root")?;
+            py.compute(move || alg::$name(&g, r.as_deref())).py()?.to_py(py)
+        }
+    };
+}
+
+rooted!(
+    /// Minimum-weight spanning arborescence (Chu-Liu/Edmonds), over every root or from ``root``
+    /// (NotConnectedError if it does not reach every node).
     minimum_spanning_arborescence
 );
-plain!(
-    /// Maximum-weight spanning arborescence.
+rooted!(
+    /// Maximum-weight spanning arborescence, over every root or from ``root``
+    /// (NotConnectedError if it does not reach every node).
     maximum_spanning_arborescence
 );
-plain!(
-    /// Maximum-weight branching (Edmonds).
+rooted!(
+    /// Maximum-weight branching (Edmonds), with ``root`` one in which no edge enters that node.
     maximum_branching
 );
 
@@ -1040,10 +1060,20 @@ with_nodes!(
 // ---------------------------------------------------------------------------------------------
 // Cliques, coloring, covers
 
-plain!(
-    /// Every maximal clique, sorted.
-    find_cliques
-);
+/// Maximal cliques in lexicographic order (at most ``limit``).
+#[pyfunction]
+#[pyo3(signature = (snapshot, limit = None))]
+fn find_cliques<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    py.compute(move || alg::find_cliques_with_limit(&g, limit))
+        .py()?
+        .to_py(py)
+}
+
 plain!(
     /// One maximum clique, sorted.
     max_clique
@@ -1237,6 +1267,12 @@ source_sink!(
     /// ``(value, [(u, v, flow)])`` of a maximum flow with weights as capacities.
     maximum_flow,
     maximum_flow
+);
+source_sink!(
+    /// ``(value, [(u, v, flow)], (source side, sink side))``: the results of maximum_flow and
+    /// minimum_cut from one computation.
+    maximum_flow_minimum_cut,
+    maximum_flow_minimum_cut
 );
 source_sink!(
     /// Value of a maximum flow.
@@ -1576,6 +1612,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         k_truss,
         densest_subgraph,
         maximum_flow,
+        maximum_flow_minimum_cut,
         maximum_flow_value,
         minimum_cut,
         minimum_cut_value,

@@ -17,6 +17,7 @@ import struct
 import unittest
 import warnings
 from collections.abc import Callable, Iterable, Iterator
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
@@ -369,6 +370,23 @@ class CommunityTests(OracleCase):
                     counts[label[u]] = counts.get(label[u], 0) + 1
                 self.assertEqual(counts.get(label[v], 0), max(counts.values()), v)
 
+    def test_one_vote_more_decides_whatever_the_number_of_votes(self) -> None:
+        # Floats near 2**63 are 1,024 apart, so rounded sums of these weights would be ties.
+        h = 2**62
+        for seed in range(30):
+            rng = random.Random(seed)
+            pairs = [p for p in itertools.combinations("abcdefgh", 2) if rng.random() < 0.6]
+            s = cg.from_edges([(u, v, h + rng.randrange(3)) for u, v in pairs], nodes="abcdefgh", directed=False)
+            for method in (alg.asyn_lpa_communities, alg.fast_label_propagation_communities):
+                parts = method(s, seed=seed, weighted=True)
+                label = {v: i for i, p in enumerate(parts) for v in p}
+                for v in s.nodes():
+                    votes: dict[int, int] = {}
+                    for u, w in s.neighbors(v):
+                        votes[label[u]] = votes.get(label[u], 0) + w
+                    if votes:
+                        self.assertEqual(votes.get(label[v], 0), max(votes.values()), (method.__name__, seed, v))
+
 
 @needs_networkx
 class IsomorphismTests(OracleCase):
@@ -601,6 +619,31 @@ class SpectralTests(unittest.TestCase):
                 self.assertGreater(first, 0)
             order = alg.spectral_ordering(s, weighted=True)
             self.assertEqual(sorted(order), nodes)
+
+    def test_a_tiny_first_entry_decides_the_sign_until_it_is_rounding(self) -> None:
+        # On the path b - a - c with weights p and q, a is almost the middle: its entry is about
+        # 1 / p. The second eigenvalue is p + q - sqrt(p^2 - p q + q^2), which 60 digits give here.
+        def exact(p: int, q: int) -> dict[str, Decimal]:
+            with localcontext(prec=60):
+                x, y = Decimal(p), Decimal(q)
+                value = x + y - (x * x - x * y + y * y).sqrt()
+                row = {"a": Decimal(1), "b": x / (x - value), "c": y / (y - value)}
+                length = sum((t * t for t in row.values()), Decimal(0)).sqrt()
+                return {v: t / length for v, t in row.items()}
+
+        for exponent in range(1, 16):
+            for p, q in ((10**exponent, 10**exponent + 1), (10**exponent + 1, 10**exponent)):
+                with self.subTest(p=p, q=q):
+                    s = cg.from_edges([("a", "b", p), ("a", "c", q)], directed=False)
+                    want, got = exact(p, q), alg.fiedler_vector(s, weighted=True)
+                    if want["a"] < Decimal("1e-14"):  # as good as 0, so the next entry is positive
+                        want = {v: t.copy_sign(t * want["b"]) for v, t in want.items()}
+                    for v, t in want.items():
+                        self.assertAlmostEqual(got[v], float(t), delta=1e-14)
+                    order = sorted(want, key=lambda v: -want[v])
+                    self.assertEqual(alg.spectral_ordering(s, weighted=True), order)
+                    across = alg.spectral_layout(s, weighted=True)
+                    self.assertEqual(sorted(across, key=lambda v: -across[v][0]), order)
 
     def test_communicability_matches_the_matrix_exponential(self) -> None:
         for s in [gen.petersen_graph(), gen.path_graph(5), *self.cases()[-2:]]:

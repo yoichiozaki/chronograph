@@ -120,9 +120,7 @@ impl Standing {
     /// The indexed snapshot.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// Move to a descendant.
@@ -195,6 +193,7 @@ fn _standing_sparql(
         now,
         seed,
         max_solutions,
+        service: None,
     };
     let policy = parse_policy(policy)?;
     let (s, owned) = (snapshot.inner.clone(), text.to_owned());
@@ -224,6 +223,7 @@ fn _sparql_query_history<'py>(
         now,
         seed,
         max_solutions,
+        service: None,
     };
     let since = since.map(str::parse::<VersionId>).transpose().py()?;
     let (s, owned) = (snapshot.inner.clone(), text.to_owned());

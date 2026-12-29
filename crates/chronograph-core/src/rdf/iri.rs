@@ -20,17 +20,17 @@ use crate::error::{Error, Result};
 
 /// The components of an IRI reference (RFC 3986, Appendix B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Parts<'a> {
-    scheme: Option<&'a str>,
-    authority: Option<&'a str>,
-    path: &'a str,
-    query: Option<&'a str>,
-    fragment: Option<&'a str>,
+pub(super) struct Parts<'a> {
+    pub scheme: Option<&'a str>,
+    pub authority: Option<&'a str>,
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub fragment: Option<&'a str>,
 }
 
 /// Splits an IRI reference into its five components; never fails (every string matches the
 /// regular expression of RFC 3986, Appendix B).
-fn split(s: &str) -> Parts<'_> {
+pub(super) fn split(s: &str) -> Parts<'_> {
     let (rest, fragment) = match s.find('#') {
         Some(i) => (&s[..i], Some(&s[i + 1..])),
         None => (s, None),

@@ -11,18 +11,19 @@ job with each tool, compares the answers, and makes the tables ([how](#how-this-
 <!-- ALTERNATIVES summary:START -->
 | | Chronograph | The best of the others | |
 | --- | ---: | ---: | --- |
-| A what-if scenario: ten changes to a network, and which distances they change | 0.051 ms | NetworKit: 0.12 ms | **2.3 times** less |
-| One change of a stream, and a distance after it | 5.8 µs | NetworKit: 4.9 µs | 1.2 times more |
+| A what-if scenario: ten changes to a network, and which distances they change | 0.043 ms | NetworKit: 0.085 ms | **2.0 times** less |
+| One change of a stream, and a distance after it | 4.9 µs | NetworKit: 4.1 µs | 1.2 times more |
 | Memory for one more version | 15 KiB | pyrsistent: 13 KiB | 1.2 times more |
-| What has changed between two versions | 0.0033 ms | SciPy: 1.5 ms | **440 times** less |
-| Another version in a repository on disk | 1.3 ms | DoltLite: 0.49 ms | 2.5 times more |
-| The answer of a SPARQL query after a change | 0.13 ms | Oxigraph: 1.8 ms | **13 times** less |
-| The answer of a Cypher query after a change | 0.054 ms | Ladybug: 2.7 ms | **50 times** less |
-| All inferences (OWL 2 RL) after a change | 0.58 ms | reasonable: 167 ms | **290 times** less |
-| A SHACL report after a change | 0.018 ms | pySHACL: 281 ms | **16,000 times** less |
-| Reading a Turtle file | 9.0 ms | Oxigraph: 14 ms | **1.6 times** less |
-| All distances in a graph that does not change | 8.9 ms | NetworKit: 5.4 ms | 1.6 times more |
-| PageRank of a graph that does not change | 14 ms | NetworKit: 3.4 ms | 4.0 times more |
+| What has changed between two versions | 0.0030 ms | SciPy: 1.1 ms | **370 times** less |
+| Another version in a repository on disk | 1.4 ms | DoltLite: 0.44 ms | 3.1 times more |
+| Code for NetworkX as it is: betweenness from 100 nodes | 90 ms | nx-parallel: 3,607 ms | **40 times** less |
+| The answer of a SPARQL query after a change | 0.10 ms | Oxigraph: 1.5 ms | **15 times** less |
+| The answer of a Cypher query after a change | 0.038 ms | Ladybug: 2.1 ms | **54 times** less |
+| All inferences (OWL 2 RL) after a change | 0.51 ms | reasonable: 128 ms | **250 times** less |
+| A SHACL report after a change | 0.011 ms | pySHACL: 181 ms | **17,000 times** less |
+| Reading a Turtle file | 7.7 ms | Oxigraph: 12 ms | **1.6 times** less |
+| All distances in a graph that does not change | 7.5 ms | NetworKit: 5.2 ms | 1.4 times more |
+| PageRank of a graph that does not change | 11 ms | NetworKit: 2.5 ms | 4.6 times more |
 <!-- ALTERNATIVES summary:END -->
 
 The pattern: **what follows a change is much cheaper, and computing something once is not.** On one graph that does
@@ -36,6 +37,7 @@ not change, there are [faster libraries](#one-graph-that-does-not-change).
 | [merge the work of several](#merges) | Git on text files, a three-way merge of your own, Dolt | false conflicts, links to nothing, wrong answers when branches are merged again | a merge that knows nodes, edges and attributes |
 | [share versions](#versions-that-several-programs-share) | files, a database server | whole graphs for each version, writers who overwrite each other | a directory: small versions, and changes are replayed |
 | [ask since when something is so](#since-when) | a temporal database, a table of changes | they keep the history of facts, not that of answers | the history of any query |
+| [speed up code for NetworkX](#code-written-for-networkx) | write it again for igraph or NetworKit, or a backend for some functions | numbers for nodes, other names and defaults, another one of two shortest paths | the code stays, and so do its results |
 | [read and query RDF](#rdf-and-sparql) | Oxigraph, rdflib | nothing, until there is a second version | the same, with versions |
 | [keep an answer up to date](#answers-that-stay-up-to-date) | ask again, or RDFox, Materialize, Feldera | the whole query each time, or another server | the index moves, and says which rows came and went |
 | [keep inferences up to date](#inferences-when-something-is-taken-back) | owlrl, reasonable; RDFox, GraphDB | what was inferred stays when its reason goes | only what depends on the change |
@@ -99,13 +101,13 @@ assert closed.mode == "incremental" and routes.distance_to("harbor") == 9
 <!-- ALTERNATIVES scenarios:START -->
 |  | a scenario, ms |
 | --- | ---: |
-| **Chronograph**: an index that moves to a branch | 0.051 |
-| NetworKit: dynamic Dijkstra, edits and then their inverses | 0.12 |
-| NetworKit: a copy and Dijkstra | 12 |
-| SciPy: a changed matrix and Dijkstra | 6.2 |
-| rustworkx: a copy and Dijkstra | 17 |
-| igraph: a copy and Dijkstra | 38 |
-| NetworkX: edits, Dijkstra, and the edits taken back | 140 |
+| **Chronograph**: an index that moves to a branch | 0.043 |
+| NetworKit: dynamic Dijkstra, edits and then their inverses | 0.085 |
+| NetworKit: a copy and Dijkstra | 14 |
+| SciPy: a changed matrix and Dijkstra | 5.4 |
+| rustworkx: a copy and Dijkstra | 15 |
+| igraph: a copy and Dijkstra | 31 |
+| NetworkX: edits, Dijkstra, and the edits taken back | 132 |
 <!-- ALTERNATIVES scenarios:END -->
 
 [See it live](https://yoichiozaki.github.io/chronograph/demo/beside/): a program written by hand and Chronograph close
@@ -138,10 +140,10 @@ cost more than a new computation, the index [computes anew and says so](semantic
 <!-- ALTERNATIVES stream:START -->
 |  | a change, µs | one in twenty takes longer than, µs | versions kept |
 | --- | ---: | ---: | ---: |
-| **Chronograph**: every change is a version, and the index moves to it | 5.8 | 11 | all |
-| NetworKit: dynamic Dijkstra | 4.9 | 12 | the last one |
-| NetworKit: Dijkstra up to the node | 2,168 | 2,227 | the last one |
-| rustworkx: Dijkstra up to the node | 4,218 | 4,772 | the last one |
+| **Chronograph**: every change is a version, and the index moves to it | 4.9 | 9.3 | all |
+| NetworKit: dynamic Dijkstra | 4.1 | 9.9 | the last one |
+| NetworKit: Dijkstra up to the node | 1,813 | 1,872 | the last one |
+| rustworkx: Dijkstra up to the node | 3,569 | 6,168 | the last one |
 <!-- ALTERNATIVES stream:END -->
 
 Which results can follow changes, removals included, without being computed anew:
@@ -220,13 +222,13 @@ assert changes.inverse() == cg.diff(tuesday, monday)
 <!-- ALTERNATIVES versions:START -->
 |  | a version, ms | a diff, ms | a version, KiB |
 | --- | ---: | ---: | ---: |
-| **Chronograph**: a commit | 0.033 | 0.0033 | 15 |
-| pyrsistent: nested persistent maps | 0.19 | 24 | 13 |
-| SciPy: the arrays of a matrix | 0.96 | 1.5 | 1,503 |
-| rustworkx: a copy | 2.0 | 110 | 3,128 |
-| igraph: a copy | 25 | 99 | 5,106 |
-| NetworKit: a copy | 5.0 | 111 | 6,573 |
-| NetworkX: a copy | 236 | 191 | 37,647 |
+| **Chronograph**: a commit | 0.029 | 0.0030 | 15 |
+| pyrsistent: nested persistent maps | 0.13 | 19 | 13 |
+| SciPy: the arrays of a matrix | 0.84 | 1.1 | 1,503 |
+| rustworkx: a copy | 1.7 | 96 | 3,128 |
+| igraph: a copy | 21 | 88 | 5,111 |
+| NetworKit: a copy | 4.8 | 93 | 6,573 |
+| NetworkX: a copy | 207 | 186 | 37,646 |
 <!-- ALTERNATIVES versions:END -->
 
 The persistent maps here have only the edges that leave a node. A version of Chronograph also has those that arrive, and
@@ -354,10 +356,10 @@ with tempfile.TemporaryDirectory() as directory:
 <!-- ALTERNATIVES shared:START -->
 |  | a version, ms | loading one, ms | a version on disk, KiB |
 | --- | ---: | ---: | ---: |
-| **Chronograph**: `publish` to a repository | 1.3 | 77 | 0.20 |
-| Git: a file with a line for each edge, and `git commit` | 297 | 116 | 764 |
-| NetworkX: a pickle for each version | 94 | 86 | 2,916 |
-| DoltLite: a table of edges, and `dolt_commit` | 0.49 | 133 | 86 |
+| **Chronograph**: `publish` to a repository | 1.4 | 64 | 0.20 |
+| Git: a file with a line for each edge, and `git commit` | 276 | 96 | 764 |
+| NetworkX: a pickle for each version | 106 | 77 | 2,916 |
+| DoltLite: a table of edges, and `dolt_commit` | 0.44 | 109 | 86 |
 <!-- ALTERNATIVES shared:END -->
 
 A version that `publish` returns is there after a power failure: it waits for the disk about five times for each. DoltLite
@@ -398,6 +400,74 @@ SPARQL queries [have it, too](sparql.md#what-a-query-has-returned-query_history)
 **Take the other tool** when a fact has two times, that at which it held and that at which it was recorded (XTDB), and for
 statistics over sliding windows (Raphtory).
 
+## Code written for NetworkX
+
+*The program works. It is only too slow, or somebody asks how things were last week.*
+
+**Elsewhere.** Write it again for igraph, rustworkx or NetworKit. Or leave it as it is, and let NetworkX hand its calls to
+[a backend](https://networkx.org/documentation/stable/backends.html): nx-parallel runs loops in several processes,
+nx-cugraph computes on cards of NVIDIA, nx-arangodb and nx-neptune in a database and in a service of AWS.
+
+**What is hard.**
+
+- In another library nodes are numbers, functions have other names, arguments and defaults, and of two shortest paths the
+  other one comes out. Then a test fails although nothing is wrong:
+
+```python
+import networkx as nx
+import rustworkx
+
+roads = nx.Graph([("home", "bridge"), ("home", "tunnel"), ("bridge", "work"), ("tunnel", "work")])
+assert nx.dijkstra_path(roads, "home", "work") == ["home", "bridge", "work"]
+
+again = rustworkx.PyGraph()
+number = {name: again.add_node(name) for name in roads}
+again.add_edges_from([(number[u], number[v], 1) for u, v in roads.edges])
+paths = rustworkx.dijkstra_shortest_paths(again, number["home"], number["work"])
+assert [again[i] for i in paths[number["work"]]] == ["home", "tunnel", "work"]
+```
+
+- nx-parallel has 39 functions, which do the same for many nodes or pairs. A single search stays as slow as it is.
+  nx-cugraph needs a card, and [was deprecated](https://docs.rapids.ai/api/cugraph/stable/nx_cugraph/supported-algorithms/)
+  in December 2026.
+- A graph of NetworkX has one state. Who asks for last week needs a copy from last week.
+
+**Here.** With `backend="chronograph"`, or with two variables in the environment for a program that nobody touches, [247
+functions](networkx.md) run natively. What they return is what NetworkX returns: the same nodes and types, the same one of
+two shortest paths, the same order. And every version is a graph for them, one from last week or from a branch:
+
+```python
+import networkx as nx
+
+import chronograph as cg
+
+roads = nx.Graph([("home", "bridge"), ("home", "tunnel"), ("bridge", "work"), ("tunnel", "work")])
+assert nx.dijkstra_path(roads, "home", "work", backend="chronograph") == ["home", "bridge", "work"]
+
+monday = cg.from_networkx(roads)
+work = monday.branch()
+work.remove_edge("home", "bridge")
+today = work.commit("the bridge is closed")
+assert nx.dijkstra_path(today, "home", "work") == ["home", "tunnel", "work"]
+assert nx.dijkstra_path(monday, "home", "work") == ["home", "bridge", "work"]
+```
+
+<!-- ALTERNATIVES networkx:START -->
+|  | betweenness from 100 nodes, ms | PageRank, ms | all distances from a node, ms |
+| --- | ---: | ---: | ---: |
+| **Chronograph**: `backend="chronograph"`, the first call | 90 | 65 | 72 |
+| Chronograph: the same call again, for the same graph | 55 | 3.8 | 6.8 |
+| nx-parallel: `backend="parallel"`, a process for each processor | 3,607 | – | – |
+| NetworkX by itself | 8,109 | 154 | 124 |
+<!-- ALTERNATIVES networkx:END -->
+
+The first call converts the graph. That takes about as long as NetworkX needs to go through it once
+([more numbers](networkx.md#numbers)).
+
+**Stay with NetworkX** for small graphs; the backend leaves them to it by itself, if NetworkX may choose. A program that
+changes its graph before each call converts it each time. The [library](library.md) and its [indexes](#what-if-scenarios) do
+without that. And NetworkX has several hundred functions more than any backend.
+
 ## RDF and SPARQL
 
 *Read a file, ask a question, write a file.*
@@ -408,13 +478,14 @@ Neither makes this hard.
 <!-- ALTERNATIVES rdf:START -->
 |  | reading Turtle, ms | groups, ms | triangles, ms | writing N-Triples, ms |
 | --- | ---: | ---: | ---: | ---: |
-| **Chronograph** | 9.0 | 2.1 | 0.55 | 5.7 |
-| Oxigraph (pyoxigraph), in memory | 14 | 1.9 | 2.3 | 3.6 |
-| rdflib | 312 | 261 | 55 | 32 |
+| **Chronograph** | 7.7 | 1.8 | 0.53 | 4.4 |
+| Oxigraph (pyoxigraph), in memory | 12 | 1.6 | 1.9 | 3.1 |
+| rdflib | 194 | 177 | 42 | 26 |
 <!-- ALTERNATIVES rdf:END -->
 
-**Take the other tool** if that is all you do, if the data do not fit into memory, or if you need `SERVICE`, GeoSPARQL or
-full-text search. From the second version on, the next sections begin.
+**Take the other tool** if that is all you do, if the data do not fit into memory, or if you need GeoSPARQL or
+full-text search. (For `SERVICE`, Chronograph calls [a function of yours](sparql.md#other-endpoints-service), which
+makes the request.) From the second version on, the next sections begin.
 [`rdf.from_rdflib` and `rdf.to_rdflib`](rdf.md#rdflib-graphs) lead there and back.
 
 ## Answers that stay up to date
@@ -454,10 +525,10 @@ assert change.removed.rows == (("http://example.org/desk",),)
 <!-- ALTERNATIVES answers:START -->
 |  | the change, ms | the answer after it, ms |
 | --- | ---: | ---: |
-| **Chronograph**: a standing query | 0.057 | 0.13 |
-| Chronograph: the query, asked again | 0.062 | 2.0 |
-| Oxigraph (pyoxigraph): the query, asked again | 0.028 | 1.8 |
-| rdflib: the query, asked again | 3.7 | 160 |
+| **Chronograph**: a standing query | 0.041 | 0.10 |
+| Chronograph: the query, asked again | 0.047 | 1.7 |
+| Oxigraph (pyoxigraph): the query, asked again | 0.021 | 1.5 |
+| rdflib: the query, asked again | 2.8 | 93 |
 <!-- ALTERNATIVES answers:END -->
 
 The same question to a property graph, in Cypher. The change is one statement, too:
@@ -465,9 +536,9 @@ The same question to a property graph, in Cypher. The change is one statement, t
 <!-- ALTERNATIVES patterns:START -->
 |  | the change, ms | the answer after it, ms |
 | --- | ---: | ---: |
-| **Chronograph**: a standing query | 0.079 | 0.054 |
-| Chronograph: the query, asked again | 0.095 | 1.2 |
-| Ladybug (successor of Kùzu): the query, asked again | 0.37 | 2.7 |
+| **Chronograph**: a standing query | 0.055 | 0.038 |
+| Chronograph: the query, asked again | 0.071 | 0.94 |
+| Ladybug (successor of Kùzu): the query, asked again | 0.26 | 2.1 |
 <!-- ALTERNATIVES patterns:END -->
 
 **Take the other tool** if the query is asked now and then, or concerns few data: then asking again is as fast. Take a
@@ -529,9 +600,9 @@ assert employee in reasoner                                                # the
 <!-- ALTERNATIVES reasoning:START -->
 |  | the first time, ms | the change, ms | the answer after it, ms |
 | --- | ---: | ---: | ---: |
-| **Chronograph**: `reasoner.at` | 150 | 0.16 | 0.58 |
-| reasonable: `update_graph` and `reason` | 174 | 3.8 | 167 |
-| owlrl: the closure again | 5,203 | 3.9 | 5,209 |
+| **Chronograph**: `reasoner.at` | 120 | 0.15 | 0.51 |
+| reasonable: `update_graph` and `reason` | 135 | 2.9 | 128 |
+| owlrl: the closure again | 3,931 | 3.0 | 3,932 |
 <!-- ALTERNATIVES reasoning:END -->
 
 Rules of your own follow the data in the same way, in [Datalog](datalog.md). Soufflé and Nemo evaluate a program as a
@@ -576,8 +647,8 @@ assert [result.focus_node for result in after.results] == ["http://example.org/b
 <!-- ALTERNATIVES validation:START -->
 |  | the first time, ms | the change, ms | the answer after it, ms |
 | --- | ---: | ---: | ---: |
-| **Chronograph**: `validator.at` | 4.4 | 0.048 | 0.018 |
-| pySHACL: the validation again | 282 | 3.7 | 281 |
+| **Chronograph**: `validator.at` | 3.3 | 0.030 | 0.011 |
+| pySHACL: the validation again | 182 | 2.8 | 181 |
 <!-- ALTERNATIVES validation:END -->
 
 **Take the other tool** for a store that runs on RDF4J already, and pySHACL for its rules and its extensions in Python
@@ -599,8 +670,8 @@ to the merged version. The [Ontology Studio](ontology-studio.md) shows all of it
 <!-- ALTERNATIVES branches:START -->
 |  | a branch, ms | its updates, ms | a query, ms | a merge, ms |
 | --- | ---: | ---: | ---: | ---: |
-| **Chronograph** | 0.0023 | 0.17 | 2.1 | 0.14 |
-| Fluree, in memory | 0.070 | 15 | 9.6 | 14 |
+| **Chronograph** | 0.0016 | 0.13 | 1.7 | 0.10 |
+| Fluree, in memory | 0.060 | 12 | 7.4 | 11 |
 <!-- ALTERNATIVES branches:END -->
 
 **Take Fluree** for data that do not fit into memory, for full-text and vector search, for access rights, or for a server.
@@ -751,15 +822,15 @@ Half a second after a long computation has begun, somebody presses Ctrl+C, or it
 <!-- ALTERNATIVES stop:START -->
 |  | it ends after Ctrl+C, ms | it ends after its time limit, ms |
 | --- | ---: | ---: |
-| **Chronograph**: the betweenness of all nodes | 1.6 | 0.84 |
-| igraph: the same | 1.2 | – |
-| NetworKit: the same | 26 | – |
-| NetworkX: the same | 0.12 | – |
-| rustworkx: the same | 29,533 | – |
-| SciPy: Dijkstra from a thousand nodes | 5,264 | – |
-| **Chronograph**: a SPARQL query with millions of rows | 0.56 | 0.84 |
-| Oxigraph (pyoxigraph): the same | 4,303 | – |
-| rdflib: the same | 0.17 | – |
+| **Chronograph**: the betweenness of all nodes | 1.1 | 0.83 |
+| igraph: the same | 0.83 | – |
+| NetworKit: the same | 21 | – |
+| NetworkX: the same | 0.13 | – |
+| rustworkx: the same | 22,762 | – |
+| SciPy: Dijkstra from a thousand nodes | 4,606 | – |
+| **Chronograph**: a SPARQL query with millions of rows | 0.65 | 0.81 |
+| Oxigraph (pyoxigraph): the same | 3,595 | – |
+| rdflib: the same | 0.15 | – |
 <!-- ALTERNATIVES stop:END -->
 
 **Take the other tool** if Ctrl+C is all that you need. igraph notices it at once, Chronograph looks twenty times a second.
@@ -809,16 +880,16 @@ everything, igraph at some things by far, and rustworkx is about as fast as Chro
 <!-- ALTERNATIVES static:START -->
 | ms | **Chronograph** | rustworkx | igraph | NetworKit |
 | --- | ---: | ---: | ---: | ---: |
-| breadth-first search, all levels | 3.6 | 3.2 | 2.3 | 1.9 |
-| Dijkstra, all distances | 8.9 | 12 | 12 | 5.4 |
-| strongly connected components | 4.8 | 5.4 | 0.84 | 1.9 |
-| PageRank to 10⁻⁹ | 14 | 14 | 13 | 3.4 |
-| connected components | 1.8 | 6.3 | 0.81 | 1.5 |
-| core numbers | 5.1 | 28 | 3.5 | 1.1 |
-| number of triangles | 8.6 | 16 | 4.8 | 5.1 |
-| minimum spanning tree | 14 | 8.8 | 25 | 10 |
-| bridges | 3.9 | 6.1 | 6.2 | 9.6 |
-| maximum flow between two nodes | 35 | – | 16 | 20 |
+| breadth-first search, all levels | 2.9 | 2.7 | 1.9 | 1.5 |
+| Dijkstra, all distances | 7.5 | 13 | 11 | 5.2 |
+| strongly connected components | 4.3 | 4.8 | 0.74 | 1.5 |
+| PageRank to 10⁻⁹ | 11 | 13 | 11 | 2.5 |
+| connected components | 1.5 | 5.4 | 0.71 | 1.3 |
+| core numbers | 4.2 | 25 | 2.2 | 1.00 |
+| number of triangles | 7.1 | 13 | 3.9 | 4.0 |
+| minimum spanning tree | 12 | 7.2 | 22 | 8.4 |
+| bridges | 3.1 | 4.9 | 4.5 | 8.2 |
+| maximum flow between two nodes | 30 | – | 14 | 16 |
 <!-- ALTERNATIVES static:END -->
 
 So use both: [`to_csr`](recipes.md#hand-a-version-to-scipy-igraph-rustworkx-or-networkit) hands a version to SciPy, igraph,
@@ -851,7 +922,7 @@ As we found them on 2026-12-29, in their documentation and source code. Those th
 
 | For | Tools |
 |---|---|
-| Graph algorithms | NetworkX 3.7 (BSD), igraph 1.0.0 (GPL), rustworkx 0.18.1 (Apache-2.0), NetworKit 11.3 (MIT), graph-tool 4.7 (LGPL), SciPy 1.18.1 (BSD), cuGraph 26.12 (Apache-2.0) |
+| Graph algorithms | NetworkX 3.7 (BSD) and nx-parallel 0.4 (BSD), igraph 1.0.0 (GPL), rustworkx 0.18.1 (Apache-2.0), NetworKit 11.3 (MIT), graph-tool 4.7 (LGPL), SciPy 1.18.1 (BSD), cuGraph 26.12 (Apache-2.0) |
 | Following changes | Differential Dataflow 0.26 (MIT), Feldera (MIT and commercial), Materialize (BSL), RisingWave (Apache-2.0), Drasi 0.9 (Apache-2.0), Quine (MIT with Commons Clause) |
 | Versions | Git, DVC 3.68 (Apache-2.0), lakeFS 1.89 (BSL), Dolt 2.9.1 (Apache-2.0), DoltLite 0.51.20 (Apache-2.0, beta), TerminusDB 12.0.9 (Apache-2.0), Fluree 5.0.3 (BSL), Datomic 1.0 (binaries under Apache-2.0), XTDB 2.2 (MPL), Raphtory 0.19.8 (GPL), pyrsistent (MIT) |
 | Graph databases | Neo4j 2026.11 (GPL and commercial), Memgraph 3.14 (BSL and commercial), Ladybug 0.24 (MIT, the successor of Kùzu, which was archived in 2025), FalkorDB 6.4 (SSPL or AGPL), ArangoDB 4.0 (BSL), Grafeo 0.6 (Apache-2.0) |
@@ -866,7 +937,7 @@ Something wrong or out of date? [An issue](https://github.com/yoichiozaki/chrono
 ## How this was measured
 
 <!-- ALTERNATIVES environment:START -->
-Measured on 2026-12-29 at commit `8d8d6537`: Linux x86_64, AMD EPYC 7763 64-Core Processor, 4 logical processors, CPython 3.13.18; medians of 5 processes. Versions: chronograph-vg 0.5.0, doltlite 0.51.20, fluree 5.0.3, igraph 1.0.0, ladybug 0.24.0, networkit 11.3, networkx 3.7, numpy 2.5.5, owlrl 7.6.2, pyoxigraph 0.5.14, pyrsistent 0.20.0, pyshacl 0.40.2, rdflib 7.6.0, reasonable 0.4.4, rustworkx 0.18.1, scipy 1.18.1, git 2.56.1.
+Measured on 2026-12-29 at commit `ad055696`: Linux x86_64, AMD EPYC 9V74 80-Core Processor, 4 logical processors, CPython 3.13.18; medians of 5 processes. Versions: chronograph-vg 0.5.0, doltlite 0.51.20, fluree 5.0.3, igraph 1.0.0, ladybug 0.24.0, networkit 11.3, networkx 3.7, numpy 2.5.5, nx-parallel 0.4, owlrl 7.6.2, pyoxigraph 0.5.14, pyrsistent 0.20.0, pyshacl 0.40.2, rdflib 7.6.0, reasonable 0.4.4, rustworkx 0.18.1, scipy 1.18.1, git 2.56.1.
 <!-- ALTERNATIVES environment:END -->
 
 - The network has 20,000 nodes and 120,000 edges with random weights, a scenario ten changes: new and closed roads, slower
@@ -876,7 +947,7 @@ Measured on 2026-12-29 at commit `8d8d6537`: Linux x86_64, AMD EPYC 7763 64-Core
   is there to be checked, and improved.
 - A job runs in a process of its own, alone on the machine. Building the graph is not part of the time. All answers are compared, and
   a difference stops the run.
-- Only NetworKit uses several threads.
+- NetworKit uses several threads, nx-parallel several processes, and Chronograph several threads for the betweenness.
 - The machine is one of GitHub's, which are shared with others. Compare the columns, not the digits.
 - [CI](verification.md) runs a small size of everything with every change, so the answers still agree.
 
