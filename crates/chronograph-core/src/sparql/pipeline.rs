@@ -502,7 +502,7 @@ struct Stage<'q> {
     matched: bool,
     /// How many solutions it has given.
     given: u64,
-    calls: Option<Calls<'q>>,
+    calls: Option<Box<Calls<'q>>>,
 }
 
 /// Where a join finds the solutions that go with the left one.
@@ -522,7 +522,7 @@ impl<'q> Stage<'q> {
             matched: false,
             given: 0,
             calls: match step {
-                Step::Service(call) => Some(Calls::new(call)),
+                Step::Service(call) => Some(Box::new(Calls::new(call))),
                 _ => None,
             },
         }

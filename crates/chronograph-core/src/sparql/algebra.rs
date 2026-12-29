@@ -508,14 +508,7 @@ impl<'s> Translator<'s> {
                 // Only the filters of the group itself see the solutions before it (section 18.2.2.6).
                 let (a, filters) = self.parts(p)?;
                 let condition = (!filters.is_empty()).then_some(CExpr::And(filters));
-                g.then(match only_service(a) {
-                    // So the values before it narrow the request.
-                    Ok(mut call) => {
-                        (call.optional, call.condition) = (true, condition);
-                        Step::Service(call)
-                    }
-                    Err(a) => Step::LeftJoin(a, condition),
-                });
+                g.then(left_join(a, condition));
             }
             Elem::Minus(p) => {
                 let a = self.group(p)?;
@@ -538,27 +531,7 @@ impl<'s> Translator<'s> {
                 group,
                 prologue,
                 text,
-            } if self.services => {
-                let mut vars = scope_vars_group(group);
-                g.in_scope.extend(name.var().cloned());
-                g.in_scope.extend(vars.iter().cloned());
-                vars.retain(|v| !v.starts_with("_:"));
-                let vars = vars.into_iter().map(|v| (v.clone(), self.slot(&v)));
-                let vars = vars.collect();
-                let call = Call::new(self.name(name), *silent, vars, prologue, text);
-                g.then(Step::Service(Box::new(call)));
-            }
-            // `SILENT` makes a service that cannot be called one solution that binds nothing.
-            Elem::Service {
-                silent: true,
-                name,
-                group,
-                ..
-            } => {
-                g.in_scope.extend(name.var().cloned());
-                g.in_scope.extend(scope_vars_group(group));
-            }
-            Elem::Service { name, .. } => self.refuse(name),
+            } => self.service(*silent, name, group, [prologue, text], g),
             Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g)?,
             Elem::Values(values) => {
                 g.in_scope.extend(values.vars.iter().cloned());
@@ -584,7 +557,31 @@ impl<'s> Translator<'s> {
         }
     }
 
-    /// Records that the query calls a service, which this engine does not.
+    /// `SERVICE`. If nobody answers it, `SILENT` makes it one solution that binds nothing.
+    fn service(
+        &mut self,
+        silent: bool,
+        name: &TermPat,
+        group: &Group,
+        [prologue, text]: [&str; 2],
+        g: &mut Partial,
+    ) {
+        if !self.services && !silent {
+            return self.refuse(name);
+        }
+        let mut vars = scope_vars_group(group);
+        g.in_scope.extend(name.var().cloned());
+        g.in_scope.extend(vars.iter().cloned());
+        if self.services {
+            vars.retain(|v| !v.starts_with("_:"));
+            let vars = vars.into_iter().map(|v| (v.clone(), self.slot(&v)));
+            let vars = vars.collect();
+            let call = Call::new(self.name(name), silent, vars, prologue, text);
+            g.then(Step::Service(Box::new(call)));
+        }
+    }
+
+    /// Records that the query calls a service that nobody answers.
     fn refuse(&mut self, service: &TermPat) {
         let service = match service {
             TermPat::Term(t) => t.to_string(),
@@ -1220,6 +1217,17 @@ fn join(a: Op, b: Op) -> Op {
             Ok(call) => then(a, Step::Service(call)),
             Err(b) => then(a, Step::Join(b)),
         },
+    }
+}
+
+/// `OPTIONAL { b }` with the filters that stand in it. The values before a service narrow the request.
+fn left_join(b: Op, condition: Option<CExpr>) -> Step {
+    match only_service(b) {
+        Ok(mut call) => {
+            (call.optional, call.condition) = (true, condition);
+            Step::Service(call)
+        }
+        Err(b) => Step::LeftJoin(b, condition),
     }
 }
 
