@@ -318,7 +318,7 @@ assert costs == {10: 375, 15: 385, 20: None}            # 70 units cannot serve 
 | `LinearProgram(objective, constraints=None, *, bounds=None, maximize=False, integers=None)` | the program, described as for `linear_program` |
 | `set_cost(variable, cost)`, `set_bounds(variable, lower, upper)`, `set_rhs(constraint, rhs)` | change numbers of it, by position or [name](#names) |
 | `set_integer(variable, integer)` | say whether a variable has to be an [integer](#integer-programs) |
-| `add_variable(cost, lower=0, upper=None, *, name=None, integer=False)`, `add_constraint(coefficients, relation, rhs, *, name=None)` | extend it and return the position of what is new |
+| `add_variable(cost, lower=0, upper=None, name=None, integer=False)`, `add_constraint(coefficients, relation, rhs, name=None)` | extend it and return the position of what is new |
 | `solve(*, basis=None, float_guidance=True, max_pivots=None, max_nodes=None)` | a `LinearProgramResult` for the program as it is now |
 | `cost(variable)`, `bounds(variable)`, `is_integer(variable)`, `constraint(constraint)`, `variable_count`, `constraint_count`, `variable_names`, `constraint_names`, `maximize` | read it; `constraint` gives the coefficients by position |
 | `copy()` | an independent program with the same contents, in constant time |
