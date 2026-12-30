@@ -421,6 +421,8 @@ def _branch(repo: cg.Repository, args: argparse.Namespace) -> None:
         repo.update_ref(args.name, None, expected=expected)
         _emit(args, f"deleted {args.name} {expected}", name=args.name, commit_id=expected, deleted=True)
     else:
+        if repo.get_ref(args.name) is not None:
+            raise _Failed(f'ref "{args.name}" exists already', 1)
         commit = _resolve(repo, "main" if args.commit is None else args.commit)
         repo.update_ref(args.name, commit, expected=None)
         _emit(args, f"{args.name} {commit}", name=args.name, commit_id=commit, deleted=False)

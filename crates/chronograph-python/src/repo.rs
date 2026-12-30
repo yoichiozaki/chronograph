@@ -680,7 +680,8 @@ impl PyRepository {
     /// Creates (or opens) a repository at ``path`` and copies every ref of ``remote`` (a
     /// Repository or a RemoteRepository) with its history into it (fast-forward only; see
     /// ``clone_to`` for what a failure leaves in a repository that exists).
-    /// ``lock_timeout`` applies to the ref updates of the copy and to the returned handle.
+    /// Lists remote refs before creating the destination. ``lock_timeout`` applies to the
+    /// ref updates of the copy and to the returned handle.
     #[staticmethod]
     #[pyo3(signature = (remote, path, *, lock_timeout = 10.0))]
     fn clone_from(
@@ -691,9 +692,7 @@ impl PyRepository {
     ) -> PyResult<PyRepository> {
         let duration = self::lock_timeout(lock_timeout)?;
         let inner = with_remote(py, remote, move |r| {
-            let dest = core::Repository::init(path)?.with_lock_timeout(duration);
-            dest.copy_refs_from(r)?;
-            Ok(dest)
+            core::Repository::clone_from_with_lock_timeout(r, path, Some(duration))
         })?;
         Ok(PyRepository {
             inner,

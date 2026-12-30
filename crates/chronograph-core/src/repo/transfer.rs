@@ -107,20 +107,31 @@ impl Repository {
     /// Creates (or opens) the repository at `path` and copies every ref of `remote` with its
     /// history into it, fast-forward only (see [`Repository::copy_refs_from`] for what a failure
     /// leaves in a repository that exists) — for example from a [`crate::RemoteRepository`].
-    /// The ref updates use the default lock timeout; to choose another, open the destination
-    /// with [`Repository::with_lock_timeout`] and call [`Repository::copy_refs_from`].
+    /// Lists remote refs before creating the destination.
     pub fn clone_from<R: Remote + ?Sized>(
         remote: &R,
         path: impl AsRef<Path>,
     ) -> Result<Repository> {
-        let dest = Repository::init(path)?;
-        dest.copy_refs_from(remote)?;
+        Self::clone_from_with_lock_timeout(remote, path, None)
+    }
+
+    /// Like [`Repository::clone_from`], with an optional lock timeout for the copy and its result.
+    pub fn clone_from_with_lock_timeout<R: Remote + ?Sized>(
+        remote: &R,
+        path: impl AsRef<Path>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Repository> {
+        let refs = remote.remote_refs()?;
+        let mut dest = Repository::init(path)?;
+        if let Some(timeout) = timeout {
+            dest = dest.with_lock_timeout(timeout);
+        }
+        dest.copy_refs(remote, refs)?;
         Ok(dest)
     }
 
     /// Copies every ref of `remote` with its history into this repository, fast-forward only,
-    /// with this handle's lock timeout for the ref updates. [`Repository::clone_from`] is
-    /// [`Repository::init`] followed by this.
+    /// with this handle's lock timeout for the ref updates.
     ///
     /// All commits are copied first and every move is checked before the first one is made, so
     /// a ref that diverged here (`NotFastForward`), or one that cannot be created beside the
@@ -129,7 +140,14 @@ impl Repository {
     /// process ends, some refs may have moved. Every ref then still holds a whole history, and
     /// calling this again continues.
     pub fn copy_refs_from<R: Remote + ?Sized>(&self, remote: &R) -> Result<()> {
-        let refs = remote.remote_refs()?;
+        self.copy_refs(remote, remote.remote_refs()?)
+    }
+
+    fn copy_refs<R: Remote + ?Sized>(
+        &self,
+        remote: &R,
+        refs: Vec<(String, CommitId)>,
+    ) -> Result<()> {
         for &(_, id) in &refs {
             self.receive(remote, id)?;
         }

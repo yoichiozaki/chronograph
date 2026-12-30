@@ -195,7 +195,24 @@ class RepositoryCommands(RepoTest):
         )
         self.assertEqual(done.returncode, status, done.stderr)
         self.assertNotIn(b"Traceback", done.stderr)
-        return (done.stderr if status == 2 else done.stdout).decode(errors=errors)
+        return (done.stderr if status == 2 or (status and not done.stdout) else done.stdout).decode(errors=errors)
+
+    def test_existing_branch_is_not_a_race(self) -> None:
+        repo = self.repo()
+        repo.publish("main", cg.Graph().commit(), base=None)
+        self.cli("branch", "repo", "b1")
+        self.assertEqual(self.cli("branch", "repo", "b1", status=1).strip(), 'error: ref "b1" exists already')
+
+    def test_export_names_the_requested_file(self) -> None:
+        self.repo().publish("main", rdf.parse("", "ntriples"), base=None)
+        error = self.cli("export", "repo", "main", "nowhere/a.nt", status=1)
+        self.assertIn("a.nt", error)
+        self.assertNotIn(".chronograph-", error)
+
+    def test_failed_ref_listing_does_not_create_clone(self) -> None:
+        with self.repo().serve(token="required") as server, mock.patch.dict(os.environ, CHRONOGRAPH_TOKEN="wrong"):
+            self.cli("clone", server.url, "copy", status=1)
+        self.assertFalse((self.root / "copy").exists())
 
     def test_guide_session(self) -> None:
         (self.root / "in.nt").write_text('<urn:s> <urn:p> "Kyoto" .\n', encoding="utf-8")
@@ -593,6 +610,41 @@ class Merges(RepoTest):
         self.assertEqual([c.message for c in repo.log(tip, limit=None)], ["base", "ours", "theirs", "merge"])
         with self.assertRaises(cg.LimitExceededError):
             repo.log(tip, limit=-1)
+
+    def test_log_pages_follow_both_sides_of_random_merges(self) -> None:
+        rng = random.Random(954)
+        repo = self.repo()
+        for seed in range(10):
+            versions = [cg.Graph().commit(f"root {seed}")]
+            for i in range(30):
+                a, b = rng.sample(versions, 2) if len(versions) > 1 else (versions[0], versions[0])
+                if a is not b and rng.random() < 0.5:
+                    versions.append(cg.merge(a, b, f"merge {i}"))
+                else:
+                    versions.append(a.branch().commit(f"commit {i}"))
+            tip = repo.store(cg.merge(versions[-1], versions[-2], "tip"))
+            history = {c.commit_id: c for c in repo.log(tip)}
+            order = [tip]
+            for commit in order:
+                info = history[commit]
+                for link in (info.parent, info.merged):
+                    if link is not None and link not in order:
+                        order.append(link)
+            expected = [history[c] for c in order]
+            pages: list[cg.CommitInfo] = []
+            after = None
+            while len(pages) < len(expected):
+                limit = rng.randint(1, 4)
+                page = repo.log(tip, limit=limit, after=after)
+                self.assertEqual(page, expected[len(pages) : len(pages) + limit])
+                pages.extend(page)
+                after = page[-1].commit_id
+            self.assertEqual(pages, expected)
+            self.assertEqual(repo.log(tip, after=after), [])
+            self.assertEqual(repo.log(tip, after=tip), expected[1:])
+            self.assertEqual(repo.log(tip, after=tip, limit=0), [])
+            with self.assertRaises(cg.InvalidValueError):
+                repo.log(versions[0].commit_id, after=tip)
 
     def test_merged_commits_can_be_reverted_after_a_reload(self) -> None:
         base, ours, theirs = self.branches()
