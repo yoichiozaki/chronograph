@@ -5,6 +5,7 @@ updates, transactions, replication, garbage collection, corruption detection and
 from __future__ import annotations
 
 import contextlib
+import copy
 import errno
 import hashlib
 import http.server
@@ -17,7 +18,10 @@ import pathlib
 import pickle
 import random
 import shlex
+import signal
 import socket
+import socketserver
+import ssl
 import struct
 import subprocess
 import sys
@@ -28,7 +32,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest import mock
@@ -1491,6 +1495,301 @@ class Replication(RepoTest):
                     self.assertEqual((clone.get_ref("main"), clone.lock_timeout), (tip, 0))
 
 
+CERTIFICATES = pathlib.Path(__file__).parent / "data"
+
+
+class TlsProxy(socketserver.ThreadingTCPServer):
+    """Passes on what it decrypts to ``target``, the address of a server. ``requests`` has what came first on each
+    connection, after the handshake."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, target: tuple[str, int], certificate: str = "localhost.pem") -> None:
+        super().__init__(("127.0.0.1", 0), TlsConnection)
+        self.target = target
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(CERTIFICATES / certificate, CERTIFICATES / "test-only.key")
+        self.requests: list[bytes] = []
+        self.connections = 0
+        #: Connections that say nothing: ``"handshake"`` from the beginning, ``"answer"`` after the handshake.
+        self.silent = ""
+        #: So many connections end without an answer from now on: ``"handshake"`` or ``"answer"``.
+        self.breaks: list[str] = []
+        #: How much of an answer passes until the connection breaks off without the end that TLS has.
+        self.cut: int | None = None
+        self.reached = threading.Event()
+        self.over = threading.Event()
+        self.url = f"https://localhost:{self.server_address[1]}"
+
+    def __enter__(self) -> TlsProxy:
+        self.thread = threading.Thread(target=self.serve_forever, args=(0.01,))
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.over.set()
+        self.shutdown()
+        self.thread.join()
+        self.server_close()
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        pass
+
+
+class TlsConnection(socketserver.BaseRequestHandler):
+    server: TlsProxy
+
+    def handle(self) -> None:
+        proxy = self.server
+        proxy.connections += 1
+        ends = proxy.breaks.pop(0) if proxy.breaks else ""
+        if ends == "handshake":
+            # With unread data, the end is a reset.
+            self.request.recv(1)
+            return
+        if proxy.silent == "handshake":
+            proxy.reached.set()
+            proxy.over.wait(60)
+            return
+        with proxy.context.wrap_socket(self.request, server_side=True) as client:
+            first = client.recv(65536)
+            proxy.requests.append(first)
+            if ends:
+                return
+            if proxy.silent:
+                proxy.reached.set()
+                proxy.over.wait(60)
+                return
+            with socket.create_connection(proxy.target) as server:
+                server.sendall(first)
+                self.pump(client, server)
+
+    def pump(self, client: ssl.SSLSocket, server: socket.socket) -> None:
+        """One thread for both directions: an SSLSocket is not for two of them."""
+        client.setblocking(False)
+        passed = 0
+        while True:
+            try:
+                data = client.recv(65536)
+                if not data:
+                    return
+                server.sendall(data)
+            except ssl.SSLWantReadError:
+                pass
+            server.settimeout(0.002)
+            try:
+                answer = server.recv(65536)
+            except TimeoutError:
+                continue
+            finally:
+                server.settimeout(60)
+            if self.server.cut is not None:
+                answer = answer[: self.server.cut - passed]
+            passed += len(answer)
+            if not answer:
+                if self.server.cut is None:
+                    client.settimeout(60)
+                    client.unwrap()
+                return
+            client.settimeout(60)
+            client.sendall(answer)
+            client.setblocking(False)
+
+
+class Https(RepoTest):
+    def setUp(self) -> None:
+        super().setUp()
+        self.authority = CERTIFICATES / "authority.pem"
+        self.origin = self.repo("origin")
+        self.base = self.origin.publish("main", cg.Graph().commit("base"), base=None)
+        server = self.origin.serve(token="s3cret")
+        self.addCleanup(server.stop)
+        self.address = server.address
+
+    def proxy(self, certificate: str = "localhost.pem") -> TlsProxy:
+        proxy = TlsProxy(self.address, certificate)
+        self.enterContext(proxy)
+        return proxy
+
+    def remote(self, proxy: TlsProxy, **options: Any) -> cg.RemoteRepository:
+        options.setdefault("context", ssl.create_default_context(cafile=self.authority))
+        return cg.RemoteRepository(proxy.url, token="s3cret", **options)
+
+    def big(self, repo: cg.Repository, name: str) -> str:
+        """Commits more than 1 MiB."""
+        with repo.transaction("main", message=name) as g:
+            g.add_nodes(f"{name}-a-rather-long-node-name-{i:06}" for i in range(60_000))
+        commit = repo.get_ref("main")
+        assert commit is not None
+        return commit
+
+    def test_replication(self) -> None:
+        proxy = self.proxy()
+        remote = self.remote(proxy)
+        self.assertEqual(remote.url, proxy.url)
+        clone = cg.Repository.clone_from(remote, self.root / "clone")
+        self.assertEqual(clone.refs(), {"main": self.base.commit_id})
+        # Large objects in both directions.
+        pushed = self.big(clone, "pushed")
+        self.assertEqual(clone.push(remote, "main"), pushed)
+        self.assertEqual(self.origin.get_ref("main"), pushed)
+        self.assertTrue(any(b"Expect: 100-continue" in request for request in proxy.requests))
+        pulled = self.big(self.origin, "pulled")
+        self.assertEqual(clone.fetch(remote, "main"), pulled)
+        self.assertEqual(clone.pull(remote, "main"), pulled)
+        self.assertEqual(clone.checkout("main").to_bytes(), self.origin.checkout("main").to_bytes())
+        self.assertIn(pushed, remote)
+        [damaged] = clone.path.glob(f"objects/{pulled[:2]}/{pulled[2:]}*")
+        damaged.unlink()
+        clone.forget()
+        self.assertFalse(clone.verify().ok)
+        clone.repair(remote)
+        self.assertTrue(clone.verify().ok)
+        with self.assertRaisesRegex(cg.RepositoryError, "token"):
+            cg.RemoteRepository(proxy.url, context=ssl.create_default_context(cafile=self.authority)).refs()
+
+    def test_arguments(self) -> None:
+        context = ssl.create_default_context()
+        with self.assertRaisesRegex(cg.InvalidValueError, "context is for https://"):
+            cg.RemoteRepository("http://localhost", context=context)
+        with self.assertRaisesRegex(TypeError, "context must be an ssl.SSLContext, not str"):
+            cg.RemoteRepository("https://localhost", context="default")  # type: ignore[arg-type]
+        remote = cg.RemoteRepository("https://localhost/team", token="t", timeout=5)
+        again = pickle.loads(pickle.dumps(remote))
+        self.assertEqual((again.url, again.timeout), ("https://localhost/team", 5))
+        remote = cg.RemoteRepository("https://localhost/team", context=context)
+        self.assertEqual(copy.copy(remote).url, remote.url)
+        with self.assertRaisesRegex(TypeError, "SSLContext"):
+            pickle.dumps(remote)
+
+    def test_the_library_does_not_import_ssl(self) -> None:
+        code = """
+            import sys, chronograph
+            chronograph.RemoteRepository("http://localhost")
+            assert "ssl" not in sys.modules
+            chronograph.RemoteRepository("https://localhost")
+            assert "ssl" in sys.modules
+        """
+        subprocess.run([sys.executable, "-c", textwrap.dedent(code)], check=True, timeout=120)
+
+    def test_certificates_that_do_not_fit_are_refused_before_anything_is_sent(self) -> None:
+        trusted = ssl.create_default_context(cafile=self.authority)
+        for certificate, context, reason in [
+            ("localhost.pem", None, "unable to get local issuer certificate"),
+            ("other-name.pem", trusted, "Hostname mismatch"),
+            ("expired.pem", trusted, "certificate has expired"),
+        ]:
+            with self.subTest(certificate=certificate):
+                proxy = self.proxy(certificate)
+                with self.assertRaisesRegex(cg.RepositoryError, reason):
+                    self.remote(proxy, context=context).refs()
+                self.assertEqual((proxy.connections, proxy.requests), (1, []))
+
+    def test_connections_that_break(self) -> None:
+        proxy = self.proxy()
+        remote = self.remote(proxy)
+        proxy.breaks = ["handshake", "answer", "handshake"]
+        self.assertEqual(remote.refs(), self.origin.refs())
+        self.assertEqual(proxy.connections, 4)
+        # An answer without its end is no answer.
+        proxy.cut = 150
+        with self.assertRaises(cg.RepositoryError):
+            remote.refs()
+        self.assertEqual(proxy.connections, 9)
+
+    def test_silence_ends(self) -> None:
+        def cancelled(remote: cg.RemoteRepository, proxy: TlsProxy) -> None:
+            with cg.cancellation() as token, ThreadPoolExecutor(1) as pool:
+                stopper = pool.submit(lambda: (proxy.reached.wait(60), token.cancel()))
+                try:
+                    remote.refs()
+                finally:
+                    stopper.result()
+
+        def in_a_thread(remote: cg.RemoteRepository, _: TlsProxy) -> None:
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(remote.refs).result()
+
+        ends: list[tuple[Callable[[cg.RemoteRepository, TlsProxy], object], float, type[Exception], str]] = [
+            (lambda remote, _: remote.refs(), 0.5, cg.RepositoryError, "timed out"),
+            (in_a_thread, 0.5, cg.RepositoryError, "timed out"),
+            (cancelled, 600, cg.ComputationCancelledError, ""),
+        ]
+        for silent in ("handshake", "answer"):
+            for end, timeout, error, reason in ends:
+                with self.subTest(silent=silent, error=error):
+                    proxy = self.proxy()
+                    proxy.silent = silent
+                    begin = time.monotonic()
+                    with self.assertRaisesRegex(error, reason):
+                        end(self.remote(proxy, timeout=timeout), proxy)
+                    self.assertLess(time.monotonic() - begin, 30)
+
+    @unittest.skipIf(sys.platform == "win32", "signals of other processes")
+    def test_a_signal_ends_the_silence(self) -> None:
+        code = """
+            import signal, sys, chronograph
+            class Stop(TimeoutError): pass
+            def stop(*_): raise Stop("by the handler")
+            signal.signal(signal.SIGUSR1, stop)
+            remote = chronograph.RemoteRepository(sys.argv[1], context=__import__("ssl")._create_unverified_context())
+            try:
+                remote.refs()
+            except Stop as e:
+                print(e)
+        """
+        for silent in ("handshake", "answer"):
+            with self.subTest(silent=silent):
+                proxy = self.proxy()
+                proxy.silent = silent
+                argv = [sys.executable, "-c", textwrap.dedent(code), proxy.url]
+                with subprocess.Popen(argv, stdout=subprocess.PIPE, text=True) as child:
+                    try:
+                        self.assertTrue(proxy.reached.wait(60))
+                        child.send_signal(signal.SIGUSR1)
+                        self.assertEqual(child.communicate(timeout=20)[0], "by the handler\n")
+                        self.assertEqual(child.returncode, 0)
+                    finally:
+                        child.kill()
+
+    def test_command_line(self) -> None:
+        proxy = self.proxy()
+        clone = self.root / "clone"
+
+        def run(*arguments: object) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"CHRONOGRAPH_TOKEN": "s3cret"}),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                status = command_line.main([str(argument) for argument in arguments])
+            return status, out.getvalue(), err.getvalue()
+
+        trust = ("--ca-file", self.authority)
+        self.assertEqual(run("clone", *trust, proxy.url, clone)[0], 0)
+        with cg.Repository(clone).transaction("main", message="next") as g:
+            g.add_node("a")
+        for command in ("push", "fetch", "pull"):
+            refs = ["main"] if command == "pull" else []
+            self.assertEqual(run(command, *trust, clone, proxy.url, *refs)[0], 0, command)
+        self.assertEqual(self.origin.refs(), cg.Repository(clone).refs())
+        self.assertEqual(run("repair", *trust, clone, proxy.url)[0], 0)
+        status, _, err = run("fetch", clone, proxy.url)
+        self.assertEqual(status, 1)
+        self.assertIn("certificate verify failed", err)
+        for remote in (self.origin.path, "http://localhost"):
+            status, _, err = run("fetch", *trust, clone, remote)
+            self.assertEqual(status, 2)
+            self.assertIn("--ca-file is for https:// URLs", err)
+        for file in (self.root / "nothing.pem", CERTIFICATES / "make_certificates.sh"):
+            status, _, err = run("fetch", "--ca-file", file, clone, proxy.url)
+            self.assertEqual(status, 2)
+            self.assertIn(file.name, err)
+
+
 class RemoteReplication(RepoTest):
     def test_return_from_repository_contexts(self) -> None:
         repo = self.repo()
@@ -1672,7 +1971,7 @@ class RemoteReplication(RepoTest):
     def test_arguments_are_validated(self) -> None:
         repo = self.repo()
         for url in [
-            "https://host",
+            "https://",
             "host:1",
             "http://",
             "http://host/a b",

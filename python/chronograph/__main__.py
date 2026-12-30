@@ -140,6 +140,11 @@ def _parser() -> argparse.ArgumentParser:
     http = _Parser(add_help=False)
     http.add_argument("--token-env", metavar="NAME", help=f"HTTP token variable (default: {TOKEN_VARIABLE})")
     http.add_argument("--timeout", type=float, default=30.0, metavar="SECONDS", help="HTTP timeout (default: 30)")
+    http.add_argument(
+        "--ca-file",
+        metavar="FILE",
+        help="for https:// URLs: trust the certificate authorities in this PEM file, and no others",
+    )
     repair = commands.add_parser(
         "repair",
         parents=[http],
@@ -153,7 +158,9 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("path", help="the repository directory")
         command.add_argument("--json", action="store_true", help="print the report as a JSON object")
     verify.add_argument("--commit", metavar="COMMIT", help="check this commit and its history, not those of the refs")
-    repair.add_argument("remote", metavar="SOURCE", help="the path or HTTP URL of the other repository")
+    repair.add_argument(
+        "remote", metavar="SOURCE", help="the path or the http:// or https:// URL of the other repository"
+    )
     reading = _Parser(add_help=False)
     reading.add_argument(
         "--format", metavar="NAME", help="the format of the files, if their names do not tell: turtle, ntriples, ..."
@@ -175,7 +182,7 @@ def _parser() -> argparse.ArgumentParser:
     output = _Parser(add_help=False)
     output.add_argument("--json", action="store_true", help="write one JSON object per line")
     for name, help_text in (
-        ("clone", "copy all refs from a path or HTTP URL"),
+        ("clone", "copy all refs from a path or an http:// or https:// URL"),
         ("push", "fast-forward remote refs (default: all local refs)"),
         ("fetch", "copy commits without moving refs (default: all remote refs)"),
         ("pull", "fetch and fast-forward one local ref"),
@@ -483,9 +490,19 @@ def _export(repo: cg.Repository, args: argparse.Namespace) -> None:
 
 
 def _remote(args: argparse.Namespace) -> cg.Repository | cg.RemoteRepository:
+    context = None
+    if args.ca_file is not None:
+        if not args.remote.startswith("https://"):
+            raise _Failed(f"--ca-file is for https:// URLs, not for {args.remote}")
+        import ssl
+
+        try:
+            context = ssl.create_default_context(cafile=args.ca_file)
+        except OSError as exc:
+            raise _Failed(f"--ca-file {args.ca_file}: {exc}") from exc
     if "://" in args.remote:
         token = _secret("--token-env", args.token_env, TOKEN_VARIABLE)
-        return cg.RemoteRepository(args.remote, token=token, timeout=args.timeout)
+        return cg.RemoteRepository(args.remote, token=token, timeout=args.timeout, context=context)
     return cg.Repository(args.remote)
 
 

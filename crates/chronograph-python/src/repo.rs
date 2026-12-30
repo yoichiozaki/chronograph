@@ -22,6 +22,7 @@ use crate::{IntoPyResult, PySnapshot, exc, type_name};
 mod remote;
 mod reports;
 mod server;
+mod tls;
 mod transaction;
 
 pub(crate) use remote::{_open_remote_repository, PyRemoteRepository};
