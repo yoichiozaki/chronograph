@@ -67,7 +67,9 @@ in a plain object or a `Map`. Results are the same as for `call`.
 | `sparqlQuery(snapshot, query, params, options)` | Query results or a graph, according to the query and options |
 | `sparqlUpdate(parent, update, params, options)` | Child snapshot with `operations`, `deleted` and `inserted` |
 | `sparqlQueryHistory(snapshot, query, params, since, options)` | Solution spans from `since` (default: the beginning) |
-| `shaclValidate(data, options)` | `{conforms, results}` for a data snapshot and `options.shapes` or `options.shapes_data`; pass `undefined` for `data` with `options.reasoner` |
+| `shaclValidate(data, options)` | `{conforms, results, missing_imports}` for a data snapshot and `options.shapes` or `options.shapes_data`, with `options.shapes_imports` for what these import; pass `undefined` for `data` with `options.reasoner` |
+| `shaclHistory(snapshot, options)` | `spans` of the validation results along the history of a snapshot, with the shapes as for `shaclValidate` |
+| `shaclReport(index, options)` | Snapshot of the report graph of a `shacl` index, with `sh:detail` for `{ details: true }` |
 | `datalog(snapshot, program, options)` | `{relations}` with the facts of each relation |
 | `linearProgram(objective, constraints, options)` | Status and exact solution of the program (default: no constraints) |
 
@@ -204,7 +206,8 @@ without integers), a list of `{kind: "branch", variable, at, children}`, `{kind:
 and `{kind: "infeasible", duals}` with `duals` as `{index: "p/q"}`. A `multicommodity_flow` result is `{objective, status, value, routed, flows,
 lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per commodity and
 `lengths` the certificate's `[u, v, length]` entries. The argument `start` takes such a result, from which
-the [search starts](linear-programming.md#a-flow-from-an-earlier-result); only its `flows` are read.
+the [search starts](linear-programming.md#a-flow-from-an-earlier-result); only its `flows`
+are used, but the other fields, which may be left out, must be of such a result.
 
 **Errors.** `name` is the error class of the [Python bindings](python-api.md#errors)
 (`NodeNotFoundError`, `MergeConflictError`, `QuerySyntaxError`, `GraphKindError`, …) plus
@@ -283,7 +286,7 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `sparql_query_history` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `since` | the same for the solutions of a SPARQL `SELECT` or `ASK`, with node IDs in the rows ([details](sparql.md#what-a-query-has-returned-query_history)) |
 | `datalog_history` | `snapshot`, `program`, `relation`, `since`, `policy`, `max_facts`, `max_work` | as for `query_history`, with a fact of the relation as `row` and columns `"0"`, `"1"`, … |
 | `ontology_history` | `snapshot`, `subject`, `predicate`, `object` (omit any to match all node IDs there), `since`, `profile`, `graph`, `policy`, `max_facts`, `max_work`, `rules` | as for `query_history`, with an entailed triple `[subject, predicate, object]` as `row`, including asserted triples |
-| `shacl_history` | `snapshot`, `graph`, `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `shapes_imports`, `since`, `policy`, `max_solutions` | as for `query_history`, with one column `"result"` and a validation result object as `row`; validates the asserted data against fixed shapes |
+| `shacl_history` | `snapshot`, `graph`, `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `shapes_imports`, `since`, `policy`, `max_solutions` | as for `query_history`, with one column `"result"` and a validation result object as `row`, and `missing_imports`; validates the asserted data against fixed shapes |
 | `execute` | `parent`, `query`, `params` ({}), `max_rows`, `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
 | `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis`, `max_pivots`, `integers` ([]), `max_nodes`, `rhs_ranges`, `cost_ranges` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats, tree}`, with `by_name` if it has names and the ranges asked for ([above](#protocol)) |
@@ -318,7 +321,7 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `datalog_timeline` | `index` (`datalog`), `snapshots` as for `standing_timeline` | one `datalog_changes` feed per version |
 | `shacl_timeline` | `index` (`shacl`), `snapshots` as for `standing_timeline` (also for a validator of entailments, which moves its reasoner itself) | one `shacl_changes` feed per version |
 | `ontology_timeline` | `index` (`reasoner`), `snapshots` as for `standing_timeline` | one `ontology_changes` feed per version |
-| `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner` (an index); `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_contexts`, `shapes_expand_context`, `shapes_rdf_direction`, `shapes_graph`, `shapes_imports`, `max_solutions` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
+| `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner` (an index); `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_contexts`, `shapes_expand_context`, `shapes_rdf_direction`, `shapes_graph`, `shapes_imports`, `max_solutions` | `{conforms, results, missing_imports}` ([SHACL](shacl.md#webassembly)) |
 | `shacl_changes` | `index`, `other`: two `shacl` indexes with the same shapes and data graph, or entailments of the same profile (`IndexMismatchError` otherwise), in one lineage | `{version, added, removed}`: the results that only `other` has and those that only `index` has |
 | `shacl_check` | `index` (a `shacl` index), `node`, `shape` | an array of the results of one node for one shape ([SHACL](shacl.md#one-node)) |
 | `shacl_explain` | `index` (a `shacl` index), `result` (one of its results) | an array of the results of the shapes inside ([SHACL](shacl.md#why-a-value-does-not-conform-to-a-nested-shape)) |
@@ -528,7 +531,9 @@ await run; // a StoppedError, unless it had an answer before; `g` is still there
 ```
 
 `engine.stop()` ends the worker and gives the next one the same history: it sends again the requests that
-have made the versions and the indexes in use, and of a graph that an algorithm has built its snapshot
+have made the versions, the indexes and the linear programs in use. An index that was moved is built and moved
+again, since a PageRank that was moved differs within its tolerance from one that is built anew. Of a new graph that was
+made of something else, such as the result of an algorithm or a validation report, it sends the snapshot
 bytes. Handles and version IDs are the same as before, so the page goes on as if the call had never been
 made. Meanwhile `engine.restarting` is `{done, total}`, and `engine.onrestart` is called when it changes. The calls
 that were waiting are answered after that. This works because equal requests give equal versions: a request
@@ -536,7 +541,7 @@ that fails, or succeeds without a new handle, uses up no version ID.
 
 `Engine` belongs to the Playground and is no part of the stable interface. It keeps every request that it needs
 for the history, so memory is used twice for large documents, and it takes as long to come back as the
-requests took in the first place, the runs of algorithms excepted.
+requests took in the first place, those excepted whose snapshot bytes it has.
 
 ## Limits
 

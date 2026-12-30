@@ -63,7 +63,22 @@ check("RDF, SPARQL, SHACL, Datalog and linear program shorthands", () => {
   const next = cg.sparqlUpdate(snapshot, "INSERT DATA { <urn:a> <urn:p> <urn:c> }", {}, { message: "add c" });
   assert.equal(cg.sparqlQuery(next.snapshot, query).boolean, true);
   assert.deepEqual(cg.sparqlQueryHistory(next.snapshot, query), cg.call("sparql_query_history", { snapshot: next.snapshot, query }));
-  assert.deepEqual(cg.shaclValidate(snapshot, { shapes_data: "" }), { conforms: true, results: [] });
+  assert.deepEqual(cg.shaclValidate(snapshot, { shapes_data: "" }), { conforms: true, results: [], missing_imports: [] });
+  // The shapes are in the graph that is imported, and that one imports another, which nobody has given.
+  const sh = "PREFIX sh: <http://www.w3.org/ns/shacl#> PREFIX owl: <http://www.w3.org/2002/07/owl#>";
+  const library = `${sh} <urn:lib> owl:imports <urn:more> . <urn:S> sh:targetNode <urn:a> ; sh:node [ sh:property [ sh:path <urn:p> ; sh:maxCount 0 ] ] .`;
+  const shapes = { shapes_data: `${sh} <urn:mine> owl:imports <urn:lib> .`, shapes_imports: { "urn:lib": { data: library, format: "turtle" } } };
+  const checked = cg.shaclValidate(snapshot, shapes);
+  assert.deepEqual([checked.conforms, checked.missing_imports], [false, ["urn:more"]]);
+  const spans = cg.shaclHistory(snapshot, shapes);
+  assert.deepEqual([spans.spans.map(({ row }) => row), spans.missing_imports], [checked.results, ["urn:more"]]);
+  const validator = cg.call("index", { kind: "shacl", snapshot, ...shapes });
+  for (const details of [false, true]) {
+    const report = cg.shaclReport(validator.index, { details });
+    assert.equal(cg.rdfSerialize(report.snapshot, "ntriples").data.includes("<http://www.w3.org/ns/shacl#detail>"), details);
+    cg.release([report.snapshot]);
+  }
+  cg.release([], [validator.index]);
   const program = "p(X) :- node(X).";
   assert.deepEqual(cg.datalog(snapshot, program), cg.call("datalog", { snapshot, program }));
   const constraints = [[[1], "<=", 3]];
@@ -915,7 +930,7 @@ check("SHACL indexes follow RDF versions", () => {
   assert.deepEqual(history.spans.map(s => [s.row, s.since, s.until]), [[result, v1.version, v2.version]]);
   const report = cg.call("shacl_report", { index: index.index });
   assert.equal(report.multigraph, true);
-  assert.deepEqual(cg.call("shacl_validate", { data: v2.snapshot, shapes_data: shapes }), { conforms: true, results: [] });
+  assert.deepEqual(cg.call("shacl_validate", { data: v2.snapshot, shapes_data: shapes }), { conforms: true, results: [], missing_imports: [] });
   assert.throws(() => cg.call("shacl_validate", { data: v2.snapshot, shapes_data: shapes.replace("^", "(") }), (e) => e.name === "InvalidValueError");
   cg.release([v1.snapshot, v2.snapshot, report.snapshot], [index.index, moved.index]);
 });

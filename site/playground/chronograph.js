@@ -318,6 +318,12 @@ export class Chronograph {
   shaclValidate(data, options = {}) {
     return this.#request({ op: "shacl_validate", data }, options);
   }
+  shaclHistory(snapshot, options = {}) {
+    return this.#request({ op: "shacl_history", snapshot }, options);
+  }
+  shaclReport(index, options = {}) {
+    return this.#request({ op: "shacl_report", index }, options);
+  }
   datalog(snapshot, program, options = {}) {
     return this.#request({ op: "datalog", snapshot, program }, options);
   }
