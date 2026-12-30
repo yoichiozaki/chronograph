@@ -4017,7 +4017,7 @@ order.
        an argument, which other users of the machine could read.
      - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
        it has seen, and sends a decision for each.
-134. **What people miss first, fourth part (0.5, #853, #895, #903, #904, #906, #939, #940).**
+134. **What people miss first, fourth part (0.5, #853, #895, #903, #904, #906, #939, #940, #946, #947, #953).**
      - **Rules of one's own join the fixpoint of a profile, and see its triples only.** A second program that reads the entailments could
        not feed them back: what `:uncle rdfs:range :Uncle` says about a derived `:uncle` would be missing. The relations with which the
        profiles compute stay closed, because their names and columns must be free to change. A rule that derives triples cannot
@@ -4061,3 +4061,27 @@ order.
        create none, and rules that do need not end. So `vtype(P, D, E)` says that whatever `P some D` requires is in `E`: its arguments are
        nodes of the graph, there are finitely many, and what follows for the class is sound. These facts are no triples, so the
        closure stays that of OWL 2 RL. What needs several values at once, or `owl:allValuesFrom`, is not followed, and the guide says so.
+     - **A shapes graph without a name of its own can be one that an import names, and nobody can know.** If the graph has several roots
+       (`owl:Ontology`), no warning says that one of the imports is missing or read twice (#947). An explanation of a result never holds a
+       result of the same shape and node: with cycles between nodes, the first way that is found counts, so names do not matter.
+     - **A stopped engine of a page moves its indexes again.** The page keeps what was asked, not the state: after a stop it makes each
+       index at its first version and moves it as before, so counters and answers are those of an engine that never stopped (#946).
+     - **A search for cliques with a limit begins with the fast search (#953).** The search in the order of the nodes gives the first cliques
+       soon and can look in vain for ever after the last one; the one with pivots has no order and always ends as soon as it can. So the second
+       one says first whether there are more than the limit, and after 256 steps without a clique the first one asks it about the
+       rest of the branch.
+135. **Long histories are kept in packs (0.5, #896).**
+     - **A pack is never changed.** It is written under a random name, synced, and then holds its commits for ever; what is joined or
+       collected is written into a new one, and the old one goes when the new one is durable. So readers need no lock, and whatever
+       stops a writer, every commit is in at least one place.
+     - **A record can be read without the index.** Each object has its ID, its time and its length before it. If the index is damaged,
+       `repair` finds the objects all the same.
+     - **The first pack changes the marker of the repository**, once and for ever, so that versions that do not know packs refuse it instead of
+       missing commits. Below 64 commits at once nothing is packed by itself, which keeps small repositories as they were.
+     - **`gc` writes a pack anew when a quarter of it is garbage**, which bounds what is lost to a third of what is needed, and what is written
+       to four times what is freed. With a minimum age of zero it always does. What stays counts in the report, because `gc` would
+       otherwise seem to have forgotten it.
+     - **There is no compression and no difference between objects.** An object holds the changes of one commit already, and the
+       bytes of an object are what its ID is made of.
+     - Rejected: packing by itself after every so many commits (a `publish` would sometimes take seconds, in a process that did not ask for
+       it), a file per ref (commits belong to many), a database file (a lock for every reader, or a dependency).

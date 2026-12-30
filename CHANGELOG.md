@@ -1343,6 +1343,17 @@ Versioned knowledge graphs, live queries and exact optimization
   `--timestamp`; `export` takes a commit, `compact` has `--keep-last`, `log` has `--after`, and `clone`, `push`, `fetch`, `pull` and `repair`
   have `--timeout`. `Repository.log(after=)` goes on behind a commit. A failed `clone` leaves no empty repository, and three messages say what
   has happened. A merge of JSON-LD says once whose text it has kept of what has no meaning in RDF (#954).
+- **Repositories keep long histories in packs**: `Repository.pack` and `python -m chronograph pack` move commits from a file each into
+  few files, and 64 or more commits that are stored or copied at once go there by themselves. Of 10,000 commits, a clone takes 0.3
+  instead of 4.3 seconds and 1.8 instead of 42 MB, `gc` 0.04 instead of 0.14 seconds. Commit IDs, refs and all answers stay as they are, and
+  others can read and write meanwhile. Versions before 0.5 refuse a repository with a pack. `gc` writes a pack anew when a quarter
+  of it is garbage (`GcReport.left_in_packs` says what stays for now), `verify` names damaged packs and `repair` replaces them
+  (`VerifyReport.files`, `RepairReport.files`; [guide](docs/semantics.md#packs-for-long-histories), #896).
+- **Algorithms, fourth check**: when memory runs out, `simple_cycles`, `all_topological_sorts`, matrices, products, line graphs,
+  complements and generators raise `LimitExceededError` instead of ending the process; in Rust, `simple_cycles` returns a `Result`.
+  `weisfeiler_lehman_subgraph_hashes`, `biconnected_components` and the first question about a whole version, which puts its nodes in
+  order, stop soon after their time is up. `find_cliques` with a limit that is not reached is no longer exponentially slower than without
+  one. When `max_moves` ends Louvain or Leiden, the `ConvergenceError` has the communities so far as `best_communities` (#953).
 - **Louvain and Leiden always come to an end**: with some small graphs, two moves that were equally good undid each other for ever, also with
   the default arguments. Louvain now compares gains as NetworkX 3.7 does, and where rounding is left, a level goes on only while its
   quality grows.
