@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chronograph_core::algorithms as alg;
-use chronograph_core::{Graph, Snapshot, Value};
+use chronograph_core::{Graph, PlanStep, Snapshot, Value};
 
 use crate::Session;
 use crate::json::{Json, parse};
@@ -3802,10 +3802,53 @@ fn flows_start_from_an_earlier_answer() {
         r#"{"flows":[["a"]]}"#,
         r#"{"flows":[[["a","b"]]]}"#,
         r#"{"flows":[[["a","b","x"]]]}"#,
+        r#"{"flows":[[]],"typo_field":999}"#,
+        r#"{"flows":[[]],"objective":1}"#,
+        r#"{"flows":[[]],"status":12345}"#,
+        r#"{"flows":[[]],"value":"x"}"#,
+        r#"{"flows":[[]],"bound":[]}"#,
+        r#"{"flows":[[]],"routed":"1/1"}"#,
+        r#"{"flows":[[]],"potentials":[true]}"#,
+        r#"{"flows":[[]],"lengths":[["a","b"]]}"#,
+        r#"{"flows":[[]],"stats":[]}"#,
+        r#"{"flows":[[]],"stats":{"rounds":-1}}"#,
+        r#"{"flows":[[]],"stats":{"turns":1}}"#,
     ] {
         let e = err(&mut s, &flow(&format!(r#","start":{bad}"#)));
         assert_eq!(name(&e), "RequestError", "{bad}");
     }
+}
+
+#[test]
+fn the_counts_of_a_plan_keep_all_their_digits() {
+    let safe = (1 << 53) - 1;
+    let inner = PlanStep {
+        rows: Some(safe),
+        tried: Some(u64::MAX),
+        ..PlanStep::default()
+    };
+    let step = PlanStep {
+        estimate: Some(safe + 1),
+        steps: vec![inner],
+        ..PlanStep::default()
+    };
+    let Json::Arr(steps) = crate::api::steps_json(&[step]) else {
+        panic!("steps")
+    };
+    let text = |j: &Json| j.to_text();
+    assert_eq!(
+        text(steps[0].at("estimate")),
+        r#"{"$int":"9007199254740992"}"#
+    );
+    assert_eq!(text(steps[0].at("rows")), "null");
+    let Json::Arr(inner) = steps[0].at("steps") else {
+        panic!("steps")
+    };
+    assert_eq!(text(inner[0].at("rows")), "9007199254740991");
+    assert_eq!(
+        text(inner[0].at("tried")),
+        r#"{"$int":"18446744073709551615"}"#
+    );
 }
 
 #[test]
