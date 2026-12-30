@@ -1970,8 +1970,8 @@ class Https(RepoTest):
         self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, "1\n", ""))
 
     def test_a_fork_does_not_share_the_connection(self) -> None:
-        if not hasattr(os, "fork"):  # Windows
-            return
+        if sys.platform in ("win32", "darwin"):
+            return  # Windows has no fork, and the libraries of macOS end a child that opens a connection.
         code = """
             import os, ssl, sys, chronograph
             context = ssl._create_unverified_context() if sys.argv[1].startswith("https") else None

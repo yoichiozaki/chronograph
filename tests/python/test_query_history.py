@@ -125,9 +125,11 @@ class QueryHistories(unittest.TestCase):
             "MATCH (a)-[r]->(b) RETURN b, weight(r)",
             "MATCH (a)-->(b)-->(a) RETURN a, count(*)",
             "MATCH (a) WHERE NOT (a)-->() RETURN a",
+            "MATCH (a) WHERE EXISTS { MATCH (a)-->(b) WHERE NOT (b)-->() } RETURN a",
         ):
             history = cg.query_history(versions[-1], text)
-            self.assertEqual(history.stats["evaluated"], 61 if "NOT" in text else 1)
+            # (A subquery within a subquery is asked again for every version.)
+            self.assertEqual(history.stats["evaluated"], 61 if "EXISTS" in text else 1)
             for i, version in enumerate(versions):
                 there = Counter(
                     span.row
