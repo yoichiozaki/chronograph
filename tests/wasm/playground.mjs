@@ -1158,7 +1158,7 @@ const KINDS = [
 /** Those that leave no handle. */
 const readers = new Set(`version info content history node_history edge_history node_attr_history edge_attr_history parallel_edge_history diff
   diff_by_content merge_changes merge_bases common_ancestor is_ancestor query query_explain query_history sparql_query_history datalog_history
-  ontology_history shacl_history linear_program lp_solve to_bytes rdf_parse_dataset rdf_serialize rdf_canonicalize sparql_explain
+  ontology_history shacl_history linear_program lp_solve to_bytes rdf_parse_dataset rdf_serialize rdf_canonicalize jsonld_expand jsonld_compact sparql_explain
   sparql_read_results index_read paths_changes components_changes datalog_changes explain datalog standing_changes standing_timeline
   datalog_timeline shacl_timeline ontology_timeline shacl_validate shacl_changes shacl_check shacl_explain ontology_changes ontology_rules
   ontology_align ontology_evaluate ontology_repair ontology_generate handles`.split(/\s+/));

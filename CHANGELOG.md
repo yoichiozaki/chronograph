@@ -1325,6 +1325,24 @@ Versioned knowledge graphs, live queries and exact optimization
   ends only where the line ends. Ctrl+C in a `push` counts until the request that moves the ref. A set or a mapping is a
   `TypeError` for versions, paths, degrees and block sizes, whose order counts, and a mapping for the edges of `from_edges`, whose
   values were dropped. The NetworkX backend knows `method="unweighted"` (#950).
+- **The Ontology Studio's clinic was wrong about injuries**: with the new rules about classes, the reasoner found eight classes of its own
+  that could have no member. A location was said to be that of a disease, and injuries, which are no diseases, have one, too.
+  The generator no longer says so. Of the deliberate errors, that about the appendix now also takes *Appendicitis* along.
+- **SHACL, fourth check**: imports of imports are no longer dropped because an earlier graph says something about them, and a shapes graph
+  is not read a second time when one of its imports names its IRI. In `report(details=True)` no result explains itself, whatever the
+  names of the nodes, and `explain` says nothing about a value that is gone. `shacl.history` takes a reasoner, so it says
+  since when a result holds for what follows from the data ([guide](docs/shacl.md#validating-what-an-ontology-entails), #947).
+- **JSON-LD and single graphs**: `rdf.serialize` and `rdf.canonicalize` take `graph=`, the default graph, a named one, several, or `"union"`, and write
+  one graph. `rdf.jsonld_expand` and `rdf.jsonld_compact` work on JSON-LD without RDF in between. Numbers and booleans no longer land
+  in maps of languages, and a context whose `@protected` terms leave no way to write an IRI is an `InvalidValueError` that says so (#945).
+- **WebAssembly and the pages, fourth check**: a Playground whose engine was stopped comes back with moved indexes, linear programs,
+  streams and reports as they were; a random test compares it with one that never stops. `shacl_explain`, and `start` of
+  `multicommodity_flow`, refuse what they do not know, counts in plans are exact above 2^53, and half characters in `exchange` are an
+  error. `shapes_imports` takes documents in every format, and the answers have `missing_imports` (#946).
+- **Commands for repositories, second part**: `import` makes no commit if nothing has changed (`--allow-empty` does) and takes `--message` and
+  `--timestamp`; `export` takes a commit, `compact` has `--keep-last`, `log` has `--after`, and `clone`, `push`, `fetch`, `pull` and `repair`
+  have `--timeout`. `Repository.log(after=)` goes on behind a commit. A failed `clone` leaves no empty repository, and three messages say what
+  has happened. A merge of JSON-LD says once whose text it has kept of what has no meaning in RDF (#954).
 - **Louvain and Leiden always come to an end**: with some small graphs, two moves that were equally good undid each other for ever, also with
   the default arguments. Louvain now compares gains as NetworkX 3.7 does, and where rounding is left, a level goes on only while its
   quality grows.

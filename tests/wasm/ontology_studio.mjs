@@ -119,7 +119,7 @@ check("labels, synonyms and superclasses come from a snapshot's triples", () => 
 const studio = new Studio(cg, bundle).run();
 const main = () => studio.head("main");
 const errata = (id) => m.errata.find((e) => e.id === id);
-const errataClasses = sorted(m.errata.flatMap((e) => e.classes));
+const errataClasses = sorted(m.errata.flatMap((e) => [...e.classes, ...e.dependents]));
 const integrated = main().version;
 
 check("the pipeline builds one lineage: clinic, case reports, integration", () => {
@@ -176,7 +176,7 @@ check("the reasoner finds exactly the classes the deliberate errors make unsatis
   assert.ok(dates.length > 0);
   assert.deepEqual(sorted(r.inconsistencies.map((i) => [i.rule, ...i.terms].join(" "))), sorted(new Set(dates)));
   for (const e of m.errata) {
-    for (const iri of e.classes) {
+    for (const iri of [...e.classes, ...e.dependents]) {
       const steps = studio.explainClass(integrated, iri);
       assert.equal(steps[0].relation, "unsat");
       assert.ok(acyclic(steps), "a derivation, not a cycle");
@@ -1315,17 +1315,17 @@ check("a merge is said to cause what neither of its two versions had, and no mor
   // the merge has those.
   const early = new Studio(cg, bundle).run();
   early.applyStep("alice", 0);
-  assert.deepEqual(effect(early, early.merge("main", "alice").record), [["main 6", "alice 4"], 0, 4, 2]);
+  assert.deepEqual(effect(early, early.merge("main", "alice").record), [["main 8", "alice 6"], 0, 6, 2]);
   // Bob starts from there. What his first step is about is done; it goes through, and so do the others.
   const { digest } = early.head();
   assert.equal(early.applyStep("bob", 0).digest, digest);
   for (const who of ["alice", "bob"]) for (const step of early.pendingSteps(who)) early.applyStep(who, step.index);
   assert.deepEqual([early.pendingSteps("alice"), early.pendingSteps("bob")], [[], []]);
-  assert.deepEqual(effect(early, early.merge("alice", "main").record), [["alice 4", "main 4"], 0, 4, 0], "the other way round");
+  assert.deepEqual(effect(early, early.merge("alice", "main").record), [["alice 6", "main 6"], 0, 6, 0], "the other way round");
   early.merge("main", "alice");
   // Now both work on: what has arisen stands beside what was there.
   const both = early.resolve(early.merge("main", "bob"), ["ours"]).record;
-  assert.deepEqual(effect(early, both), [["main 4", "bob 2"], 2, 2, 2]);
+  assert.deepEqual(effect(early, both), [["main 6", "bob 2"], 2, 2, 4]);
   assert.ok(early.mergeEffect(both.version).arisen.includes(pneumonitis));
   // The scenario as it is told, after the repair.
   const own = curated();

@@ -634,7 +634,7 @@ await browserChecks(page, async (t) => {
   await until(`location.search === "?again" && document.getElementById("status")?.textContent.startsWith("Ready")`, "the pipeline");
   await click("step-alice-0");
   await click("merge");
-  check("classes that were unsatisfiable before a merge are not laid to it", /^Merged alice into main .*4 classes were unsatisfiable before this merge:.*Appendix \(Clinic\), in main \(1:2\) and alice \(1:3\) · Explain.*2 classes that were unsatisfiable before are satisfiable now: Tuberculosis \(Clinic\), TB \(Registry\)\.$/.test(await outcome()) && !/coherent|axioms from both|Undo one/.test(await outcome()), await outcome());
+  check("classes that were unsatisfiable before a merge are not laid to it", /^Merged alice into main .*6 classes were unsatisfiable before this merge:.*Appendix \(Clinic\), in main \(1:2\) and alice \(1:3\) · Explain.*2 classes that were unsatisfiable before are satisfiable now: Tuberculosis \(Clinic\), TB \(Registry\)\.$/.test(await outcome()) && !/coherent|axioms from both|Undo one/.test(await outcome()), await outcome());
   await click("step-bob-0");
   await click("steps-bob");
   check("a curator who starts from a merge can do every step", (await evaluate(`studio.pendingSteps("bob").length`)) === 0 && (await alert()) === "", await alert());
