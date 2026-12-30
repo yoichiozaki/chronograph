@@ -12,7 +12,7 @@ use super::ast::{
     self, AggFunc, ArithOp, Builtin, CmpOp, Elem, Expr, Form, Group, Path, Pred, TermPat, Var,
 };
 use super::constants::Constants;
-use super::service::Call;
+use super::service::{Call, Inside};
 use super::store::{Store, Tid, UNBOUND};
 use crate::error::Error;
 use crate::rdf::{Term, xsd};
@@ -588,7 +588,9 @@ impl<'s> Translator<'s> {
         // The service gets the text of the group. What is wrong with it does not depend on the answer.
         let mut own = Translator::new(self.store);
         own.services = true;
+        own.open();
         own.group(group)?;
+        let names = own.scopes.pop().expect("a scope").into_keys();
         if !self.services && !silent {
             self.refuse(name);
             return Ok(());
@@ -600,7 +602,16 @@ impl<'s> Translator<'s> {
             vars.retain(|v| !v.starts_with("_:"));
             let vars = vars.into_iter().map(|v| (v.clone(), self.slot(&v)));
             let vars = vars.collect();
-            let call = Call::new(self.name(name), silent, vars, prologue, text);
+            let mut call = Call::new(self.name(name), silent, vars, prologue, text);
+            if !self.exists.is_empty() {
+                let mut names: Vec<Var> = names.filter(|v| !v.starts_with("_:")).collect();
+                names.sort_unstable();
+                let names = names.into_iter().map(|v| (v.clone(), self.slot(&v)));
+                call.inside = Some(Box::new(Inside {
+                    group: group.clone(),
+                    names: names.collect(),
+                }));
+            }
             g.then(Step::Service(Box::new(call)));
         } else {
             self.unasked.push(name.clone());
@@ -937,12 +948,7 @@ impl<'s> Translator<'s> {
             _ => None,
         };
         let items = items.unwrap_or_default();
-        let grouped = !q.group_by.is_empty()
-            || items
-                .iter()
-                .any(|item| item.expr.as_ref().is_some_and(Expr::has_aggregate))
-            || q.having.iter().any(|(e, _)| e.has_aggregate())
-            || q.order_by.iter().any(|o| o.expr.has_aggregate());
+        let grouped = q.is_grouped();
         let select_all = matches!(&q.form, Form::Select { projection, .. } if projection.is_none());
         if grouped && select_all {
             return err(

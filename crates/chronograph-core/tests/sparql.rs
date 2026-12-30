@@ -7947,6 +7947,130 @@ fn the_pattern_of_a_service_is_checked_like_a_group() {
     assert!(sparql::query(&s, text, &options).is_ok());
 }
 
+/// `EXISTS` replaces every occurrence of a variable by its value, whoever answers the pattern.
+#[test]
+fn a_service_inside_exists_gets_the_pattern_with_the_values() {
+    let doc = "PREFIX : <http://example.org/>
+        :a :p :b, :c ; :q :c ; :n 1 . :b :p :c ; :q 2, 1 . :c :n 2 ; :p :a . :p :q :a .
+        :d :said <<( :a :p :b )>>, \"a \\\"b\\\"\"@en . GRAPH :g { :a :p :g . :g :q :a }";
+    let s = parse(doc, Format::TriG);
+    let (options, asked) = remote(&s);
+    let bodies = [
+        "?a :p ?x MINUS { ?a :q ?y }",
+        "FILTER(?a = :a)",
+        "?x :p ?y FILTER(BOUND(?a) && ?y != ?a)",
+        "?x ?a ?y",
+        "?x ?a ?y OPTIONAL { ?y ?a ?z }",
+        "OPTIONAL { ?x ?a ?y } OPTIONAL { ?y :p ?z FILTER(?z = ?a) }",
+        "?x :said <<( ?a :p ?y )>>",
+        "?x :said <<( :a ?a ?y )>>",
+        "?x :said <<( :a :p ?a )>>",
+        "?x :said ?t FILTER(?t = <<( ?a :p :b )>> || LANG(?t) = 'en')",
+        "GRAPH ?a { ?x :p ?y }",
+        "GRAPH ?g { ?a :p ?y }",
+        "?x (:p|^:q)+ ?a . ?a :p*/:n? ?z FILTER(?z NOT IN (?a, 1))",
+        "?a !(:p|^:q) ?x",
+        "?x :n ?v BIND(?v + 1 AS ?a)",
+        "?x :n ?v FILTER(?v > 1) BIND(?v AS ?a) ?y :q ?w FILTER(?w >= ?v)",
+        "?x :p ?y BIND(1/0 AS ?a)",
+        "{ BIND(:a AS ?a) } UNION { ?a :p ?x } UNION { }",
+        "VALUES (?a ?x) { (:a 1) (UNDEF 2) (:b UNDEF) } ?y :n ?x",
+        "VALUES ?a { :a :b 1 :b }",
+        "?x :p ?y FILTER NOT EXISTS { ?y :p ?a }",
+        "?x :p ?y MINUS { ?y :p ?z FILTER EXISTS { ?a :q ?z } }",
+        "{ SELECT DISTINCT ?y { ?a :p ?x . ?x :p ?y } }",
+        "{ SELECT ?a { ?a :p ?x } LIMIT 1 }",
+        "{ SELECT ?x { ?x :p ?y FILTER(?y = ?a) } ORDER BY ?a DESC(?y) LIMIT 2 OFFSET 1 }",
+        "{ SELECT ?a (COUNT(?x) AS ?k) { ?a :p ?x } GROUP BY ?a HAVING(COUNT(*) > 1) }",
+        "{ SELECT ?a (MAX(?x) AS ?k) { ?a :p ?x } GROUP BY ?a } VALUES ?k { :c }",
+        "{ SELECT (?v + 1 AS ?w) (?w - 1 AS ?a) { ?x :n ?v } ORDER BY ?v LIMIT 1 }",
+        "{ SELECT (COUNT(*) AS ?a) ?y { ?x :p ?y } GROUP BY ?y ORDER BY DESC(?a) ?x LIMIT 2 VALUES ?y { :c :b } }",
+        "{ SELECT (COUNT(*) AS ?k) { ?x :q ?v } GROUP BY (?v AS ?z) (STR(?z) AS ?a) (?z = ?a) }",
+        "{ SELECT ?k (GROUP_CONCAT(DISTINCT STR(?v) ; SEPARATOR = '\"\\n') AS ?j) { ?k :n ?v } GROUP BY ?k }",
+        "{ SELECT * { ?x :n ?v } VALUES (?a ?v) { (:a 1) (1 2) (UNDEF 2) } }",
+        "?x :n ?v FILTER(IF(?a = :a, -?v < +1, !(?v * 2 - 1 / ?v IN ()))) ",
+        "_:x :n ?v ; :p _:y . _:y :q ?a FILTER(?v < 3) _:y :p []",
+        "?v1 :n ?v2 ; :p ?a BIND(ENCODE_FOR_URI(STR(IRI('x'))) AS ?v3) FILTER(isIRI(?v1))",
+        "?x :q ?v FILTER(<http://www.w3.org/2001/XMLSchema#string>(?v) = STR(?a))",
+    ];
+    let outer = "VALUES (?a ?k) { (:a 1) (:b 2) (:c 0) (:p 3) (:g UNDEF) (1 2) (2 1) (3 4) (UNDEF 2) (UNDEF UNDEF)
+        (\"1\" 0) (\"a \\\"b\\\"\"@en 1) (<<( :a :p :b )>> 1) } BIND(?k AS ?n)";
+    let base = "BASE <http://example.org/> PREFIX : <> ";
+    for body in bodies {
+        for body in [
+            body.to_string(),
+            // The same number of solutions, too.
+            format!("SELECT (COUNT(*) AS ?n) {{ {body} }}"),
+            format!("{{ SELECT ?a {{ {body} }} }} UNION {{ }}"),
+        ] {
+            for not in ["", "NOT "] {
+                let ask = |pattern: &str| {
+                    let text =
+                        format!("{base}SELECT * {{ {outer} FILTER {not}EXISTS {{ {pattern} }} }}");
+                    let rows = sparql::query(&s, &text, &options);
+                    sorted_rows(&rows.unwrap_or_else(|e| {
+                        panic!("{text}: {e}\n{:?}", asked.lock().unwrap().last())
+                    }))
+                };
+                let here = ask(&body);
+                let there = ask(&format!("SERVICE <urn:far> {{ {body} }}"));
+                assert_eq!(there, here, "{not}EXISTS {{ {body} }}");
+                let within = ask(&format!(
+                    "SELECT (1 AS ?one) {{ SERVICE <urn:far> {{ {body} }} }}"
+                ));
+                assert_eq!(within, here, "{not}EXISTS {{ {body} }} in a subquery");
+            }
+        }
+    }
+    // A service that the service asks gets the values as well.
+    asked.lock().unwrap().clear();
+    let text = format!(
+        "{base}ASK {{ VALUES ?a {{ :a }} FILTER EXISTS {{ SERVICE <urn:far> {{ SERVICE SILENT ?s {{ ?a ?s 1 }} }} }} }}"
+    );
+    sparql::query(&s, &text, &options).unwrap();
+    let last = asked.lock().unwrap().pop().unwrap();
+    let nested = "SERVICE SILENT ?s { <http://example.org/a> ?s \"1\"^^";
+    assert!(last.contains(nested), "{last}");
+    // What stands before it inside the pattern follows as `VALUES`, and an answer cannot take back a value.
+    asked.lock().unwrap().clear();
+    let text = format!(
+        "{base}ASK {{ VALUES ?a {{ :a }} FILTER EXISTS {{ ?a :p ?x SERVICE <urn:far> {{ ?x :p ?y FILTER(?y != ?a) }} }} }}"
+    );
+    sparql::query(&s, &text, &options).unwrap();
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            "BASE <http://example.org/>\nPREFIX : <http://example.org/>\n\
+          SELECT ?x ?y WHERE { ?x <http://example.org/p> ?y . FILTER ((?y != <http://example.org/a>)) }\n\
+          VALUES (?x) {\n  (<http://example.org/b>)\n  (<http://example.org/c>)\n}"
+        ]
+    );
+    let other = QueryOptions {
+        service: Some(Service::new(|_, _| {
+            let other = Some(Term::iri("urn:other").unwrap());
+            sparql::Solutions::new(vec!["a".into()], vec![vec![other]])
+        })),
+        ..QueryOptions::default()
+    };
+    let text = "ASK { VALUES ?a { <urn:a> } FILTER EXISTS { SERVICE <urn:far> { ?a <urn:p> 1 } } }";
+    assert_eq!(
+        sparql::query(&s, text, &other).unwrap(),
+        QueryResult::Boolean(true)
+    );
+    // A blank node cannot be sent: its variable stays, and the answers are joined.
+    let s = parse("[] <urn:p> 1 .", Format::Turtle);
+    let (options, asked) = remote(&s);
+    let text = "ASK { ?a <urn:p> 1 FILTER EXISTS { SERVICE <urn:far> { ?a <urn:p> ?x } } }";
+    assert_eq!(
+        sparql::query(&s, text, &options).unwrap(),
+        QueryResult::Boolean(false)
+    );
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["SELECT ?a ?x WHERE { ?a <urn:p> ?x }"]
+    );
+}
+
 #[test]
 fn a_service_is_asked_block_by_block() {
     let doc: String = (0..250)

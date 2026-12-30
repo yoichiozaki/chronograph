@@ -92,6 +92,7 @@ mod results;
 mod service;
 mod standing;
 pub(crate) mod store;
+mod substitute;
 mod update;
 
 use std::collections::{HashMap, HashSet};

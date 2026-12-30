@@ -11,7 +11,7 @@ use std::ptr;
 use super::algebra::{
     Agg, Atom, CExpr, Member, Op, Output, Over, PTerm, PathOp, Plan, Slot, Step, TriplePat,
 };
-use super::ast::{AggFunc, ArithOp, Builtin, CmpOp, TermPat};
+use super::ast::{AggFunc, ArithOp, CmpOp, TermPat};
 use super::eval::{Bound, Eval, Random, Row};
 use super::store::{GraphSel, Store, Tid, UNBOUND};
 use super::{QueryOptions, evaluate, inputs, parser, standing, translate};
@@ -931,11 +931,7 @@ impl Walk<'_> {
             }
             CExpr::Bound(s) => format!("BOUND({})", self.var(*s)),
             CExpr::Builtin(f, args) => {
-                let name = match f {
-                    Builtin::EncodeForUri => "ENCODE_FOR_URI".into(),
-                    f => format!("{f:?}").to_uppercase(),
-                };
-                format!("{name}({})", self.list(args, ", ")?)
+                format!("{}({})", f.name(), self.list(args, ", ")?)
             }
             CExpr::Cast(to, e) => format!("{}({})", self.iri(to), self.expr(e)?),
             CExpr::Unknown => "an unknown function".into(),

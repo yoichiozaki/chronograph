@@ -893,6 +893,22 @@ class Plans(unittest.TestCase):
             sparql.explain(cg.Graph().commit(), "SELECT * { ?s ?p ?o }")
         self.assertIsInstance(plan, cg.QueryPlan)
 
+    def test_a_service_inside_exists_gets_the_values_in_the_pattern(self) -> None:
+        s = rdf.parse("<urn:a> <urn:p> <urn:b> . <urn:a> <urn:q> <urn:c> .", "turtle")
+
+        def ask(_: str, query: str) -> sparql.Solutions:
+            return sparql.select(s, query)
+
+        for pattern in ("?a <urn:p> ?x MINUS { ?a <urn:q> ?y }", "FILTER(?a = <urn:a>)"):
+            for group in (pattern, f"SERVICE <urn:f> {{ {pattern} }}"):
+                for no, expected in (("", True), ("NOT ", False)):
+                    where = f"VALUES ?a {{ <urn:a> }} FILTER {no}EXISTS {{ {group} }}"
+                    with self.subTest(where=where):
+                        self.assertIs(sparql.ask(s, f"ASK {{ {where} }}", service=ask), expected)
+                        text = f"INSERT {{ ?a <urn:r> 1 }} WHERE {{ {where} }}"
+                        done = sparql.update(s.branch(), text, service=ask)
+                        self.assertEqual(done.inserted, int(expected))
+
     def test_explain_asks_a_service_only_in_a_run(self) -> None:
         near = rdf.parse("<urn:a> <urn:p> <urn:b>, <urn:c> .", "turtle")
         far = rdf.parse("<urn:b> <urn:q> 1, 2 .", "turtle")
