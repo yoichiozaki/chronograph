@@ -1044,12 +1044,10 @@ impl<'q> Access<'q> {
         if too_many(found.len()) {
             return None;
         }
-        let mut reached: Vec<u32> = match found {
-            Narrowed::Nodes(nodes) => nodes,
-            Narrowed::Runs(r) if let Target::Typed(rel) = &via.target => {
-                near_ends(view, rel.dir, &r)
-            }
-            Narrowed::Runs(r) => {
+        let mut reached: Vec<u32> = match (found, &via.target) {
+            (Narrowed::Nodes(nodes), _) => nodes,
+            (Narrowed::Runs(r), Target::Typed(rel)) => near_ends(view, rel.dir, &r),
+            (Narrowed::Runs(r), _) => {
                 let entries = r.runs.iter().flat_map(|run| r.index.nodes(run.clone()));
                 entries.map(|e| view.indexed(e)).collect()
             }
