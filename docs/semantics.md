@@ -1398,7 +1398,7 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   With `dry_run=True` it changes nothing and reports what it would delete; both wait for writers that are at work, for at most `lock_timeout` after a temporary file
   has last changed. `progress(n)` is called with the number of commits read so far, those that stay, and its
   exception ends the call. The same from a shell:
-  `python -m chronograph gc PATH [--min-age SECONDS] [--keep REF-or-COMMIT] [--dry-run] [--json]`.
+  `python -m chronograph gc REPO [--min-age SECONDS] [--keep REF-or-COMMIT] [--dry-run] [--json]`.
 - **Pack, too.** Every commit that was stored alone is a file, and thousands of them make copies and collections
   slow. Run [`pack`](#packs-for-long-histories) from time to time, for example with `gc`: nothing else does it
   for a history that grows by a few commits at a time.
@@ -1482,7 +1482,7 @@ take much less time.
   `PackReport`: how many commits it has `packed`, how many packs it has `joined` into the new one, and how many
   `packs` there are now. `progress(n)` is called with the number of commits written so far. Packs are joined so that each holds more commits than all smaller ones together,
   so there are few: at most 20 for a million commits. Call it now and then, for example every hour, before `gc`.
-  From a shell: `python -m chronograph pack PATH [--min-age SECONDS] [--json]`.
+  From a shell: `python -m chronograph pack REPO [--min-age SECONDS] [--json]`.
 - Others can read and write meanwhile, in all threads and processes, and a handle that was open before finds
   the commits in their new places. Only one of `pack`, `gc` and `repair` runs at a time
   (`RepositoryLockedError` after `lock_timeout`). A file is deleted only when the pack that holds its commit is
@@ -1535,8 +1535,8 @@ success, and the hole stays until somebody reads that commit.
 - Others can read and write during both. A repair and a garbage collection wait for each other
   (`RepositoryLockedError` after `lock_timeout`): `gc` deletes nothing while a commit that it needs is
   missing or damaged. A repair that is stopped has mended a part, and the next one does the rest.
-- From a shell: `python -m chronograph verify PATH [--commit COMMIT | --unreachable] [--json]` and
-  `python -m chronograph repair PATH SOURCE [--json]`, where `SOURCE` is a path or a URL. The exit status is 1 if
+- From a shell: `python -m chronograph verify REPO [--commit COMMIT | --unreachable] [--json]` and
+  `python -m chronograph repair REPO SOURCE [--json]`, where `SOURCE` is a path or a URL. The exit status is 1 if
   something is wrong and stays wrong. On a terminal these two, `gc` and `pack` write every few seconds to the standard
   error how many commits they have looked at.
 - **Backups.** `clone_to` copies a repository while others use it: every ref of the copy has its whole history. A copy
@@ -1566,7 +1566,7 @@ success, and the hole stays until somebody reads that commit.
   up to `timeout` seconds for the requests being executed, ref updates and lock files included,
   returning whether they all completed. `check` [decides about every push](#a-server-that-checks-what-is-pushed).
   From a shell,
-  `python -m chronograph serve PATH [--host H] [--port P] [--init]` drains on Ctrl+C, SIGTERM
+  `python -m chronograph serve REPO [--host H] [--port P] [--init]` drains on Ctrl+C, SIGTERM
   or, on Windows, Ctrl+Break or console close. It waits at most 30 seconds before it exits
   (exit status 1 if requests had to be abandoned; Windows may end the process earlier on
   console close). It prints the URL as its first line, and takes the token from the environment variable

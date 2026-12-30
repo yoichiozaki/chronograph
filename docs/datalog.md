@@ -475,14 +475,14 @@ The [WebAssembly protocol](wasm.md) has these operations:
 | `datalog_changes` | `index`, `other`: two versions of one program | `{version, added: {name: [facts]}, removed: {name: [facts]}}` |
 | `datalog_timeline` | `index`, `snapshots` | an array of `datalog_changes` feeds |
 | `datalog_history` | `snapshot`, `program`, `relation`, `pattern`, `since`, `policy` ("dynamic"), `max_facts`, `max_work` | `{columns, spans, stats}` for the facts |
-| `explain` | `index`, `relation`, `fact` | the steps above, or `null` |
+| `index_explain` | `index`, `relation`, `fact` | the steps above, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}`: a one-shot evaluation |
 | `datalog_explain` | `snapshot`, `program`, `run` (false), `max_facts`, `max_work` | `{rules, facts, work, rounds, text}`: [the plan](slow-queries.md#the-rules-of-a-datalog-program) of an evaluation |
 
 Facts are arrays of values in the protocol's encoding: `$int` tags for integers outside
 JavaScript's safe range (`BigInt` in the wrapper) and `$float` tags for integral floats (`Float64`),
 also inside lists and maps, so that `1` and `1.0` stay two values and a fact that was read can be sent
-back to `index_read` and `explain`. Program errors carry the position as a UTF-16 offset.
+back to `index_read` and `index_explain`. Program errors carry the position as a UTF-16 offset.
 
 ## Rust
 

@@ -1249,13 +1249,13 @@ check("exact rationals cross as p/q strings", () => {
 
 check("a linear program changes and is solved again from its basis", () => {
   const before = cg.call("handles");
-  const { program, variables, constraints } = cg.call("lp_create", {
+  const { program, variable_count, constraint_count } = cg.call("lp_create", {
     objective: [3, 2],
     constraints: [[[1, 1], "<=", 4], [{ 0: 1, 1: 3 }, "<=", 9]],
     bounds: [[0, 3], [0, null]],
     maximize: true,
   });
-  assert.deepEqual([variables, constraints], [2, 2]);
+  assert.deepEqual([variable_count, constraint_count], [2, 2]);
   assert.deepEqual(cg.call("handles"), { ...before, programs: 1 });
   const today = cg.call("lp_solve", { program });
   assert.deepEqual([today.objective, today.basis], ["11/1", { variables: "UB", constraints: "UB" }]);
@@ -1395,7 +1395,7 @@ check("the options of a merge are fields like those of call", () => {
   }
   for (const options of [undefined, {}, new Map(), { implied_nodes: undefined }, new Map([["implied_nodes", false]])]) {
     const made = cg.merge(ours, theirs, undefined, undefined, options);
-    assert.deepEqual([made.nodes, made.message, made.timestamp, cg.mergeChanges(ours, theirs, options).removed_nodes], [1, "merge", null, ["urn:b"]]);
+    assert.deepEqual([made.nodes, made.message, made.timestamp, cg.mergeChanges(ours, theirs, options).removed_nodes], [1, "", null, ["urn:b"]]);
     cg.release([made.snapshot]);
   }
   const before = cg.call("handles");

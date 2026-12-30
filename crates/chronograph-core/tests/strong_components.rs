@@ -693,12 +693,7 @@ fn a_component_that_keeps_its_label_is_not_relabelled() {
     let index = StrongComponents::build(&g.commit("")).unwrap();
     g.add_edge("b", "c", 1).unwrap();
     let moved = index.at(&g.commit("sink")).unwrap();
-    assert_eq!(
-        moved.stats().relabeled_components,
-        1,
-        "{:?}",
-        moved.stats()
-    );
+    assert_eq!(moved.stats().relabeled_components, 1, "{:?}", moved.stats());
     assert_eq!(ids(&moved), [["a"], ["b"], ["c"]]);
     // x is a source, and the build orders y < x < w: x takes the lower half of the interval of y,
     // and y the upper half.
@@ -708,11 +703,6 @@ fn a_component_that_keeps_its_label_is_not_relabelled() {
     let index = StrongComponents::build(&g.commit("")).unwrap();
     g.add_edge("x", "y", 1).unwrap();
     let moved = index.at(&g.commit("source")).unwrap();
-    assert_eq!(
-        moved.stats().relabeled_components,
-        2,
-        "{:?}",
-        moved.stats()
-    );
+    assert_eq!(moved.stats().relabeled_components, 2, "{:?}", moved.stats());
     assert!(moved.reaches("x", "y").unwrap());
 }

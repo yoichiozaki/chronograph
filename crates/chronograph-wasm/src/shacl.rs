@@ -958,8 +958,9 @@ mod tests {
             ("[7]", "RequestError"),
         ] {
             for field in ["graph", "shapes_graph"] {
-                let request =
-                    format!(r#"{{"op":"shacl_validate","snapshot":1,"shapes":1,"{field}":{graph}}}"#);
+                let request = format!(
+                    r#"{{"op":"shacl_validate","snapshot":1,"shapes":1,"{field}":{graph}}}"#
+                );
                 assert_eq!(err(&mut s, &request).at("name"), &Json::Str(name.into()));
             }
         }

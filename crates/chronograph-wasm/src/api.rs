@@ -11,8 +11,8 @@ use chronograph_core::{
     Attrs, Components, ConnectivityOptions, CoreNumbers, Direction, Dominators, Error, Graph,
     MaxFlow, MergeOptions, Nodes, PageRankIndex, PlanStep, QueryOptions, QueryPlan, Resolution,
     SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SpanningForest, SsspOptions,
-    StrongComponents, Times, Triangles, UpdateMode, UpdatePolicy, VERSION, Value, ValueChange, VersionId,
-    amend_with, common_ancestor, diff, diff_by_content, execute_with, merge_bases,
+    StrongComponents, Times, Triangles, UpdateMode, UpdatePolicy, VERSION, Value, ValueChange,
+    VersionId, amend_with, common_ancestor, diff, diff_by_content, execute_with, merge_bases,
     merge_changes_with, merge_with, query_with, rebase_with, revert_with,
 };
 
