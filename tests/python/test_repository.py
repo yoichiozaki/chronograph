@@ -1969,8 +1969,9 @@ class Https(RepoTest):
         ended = subprocess.run(argv, capture_output=True, encoding="utf-8", timeout=60, check=False)
         self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, "1\n", ""))
 
-    @unittest.skipUnless(hasattr(os, "fork"), "forks")
     def test_a_fork_does_not_share_the_connection(self) -> None:
+        if not hasattr(os, "fork"):  # Windows
+            return
         code = """
             import os, ssl, sys, chronograph
             context = ssl._create_unverified_context() if sys.argv[1].startswith("https") else None

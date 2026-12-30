@@ -1797,17 +1797,22 @@ fn idle_clients_make_room_for_others() {
     let tmp = TempDir::new();
     let (server, remote, v1) = serve(&tmp, None);
     let get = "GET /refs/main HTTP/1.1\r\n\r\n";
+    // (A connection is idle a moment after its answer has come, so the order needs some time between them.)
+    let pause = || std::thread::sleep(Duration::from_millis(200));
     let mut idle: Vec<_> = (0..64)
-        .map(|_| {
+        .map(|i| {
             let mut stream = TcpStream::connect(server.local_addr()).unwrap();
             ask(&mut stream, get);
+            if i == 1 {
+                pause();
+            }
             stream
         })
         .collect();
-    // The first one has been used again, so the second one has been idle for longest.
-    std::thread::sleep(Duration::from_millis(50));
+    // The first one is used again, so the second one has been idle for longest.
+    pause();
     ask(&mut idle[0], get);
-    std::thread::sleep(Duration::from_millis(50));
+    pause();
     let begun = std::time::Instant::now();
     assert_eq!(remote.remote_ref("main").unwrap(), Some(v1));
     assert!(begun.elapsed() < Duration::from_secs(10));
