@@ -204,6 +204,17 @@ class ReleaseCandidate(unittest.TestCase):
         for image in (*images, candidate.UV, candidate.SLIM, candidate.ALMA, candidate.DEBIAN, candidate.ALPINE):
             self.assertRegex(image, r"@sha256:[a-f0-9]{64}$")
 
+    def test_a_clean_runner_downloads_regular_315_before_selecting_it_alongside_315t(self) -> None:
+        with (
+            mock.patch.object(candidate, "run") as run,
+            mock.patch.object(verify, "check_interpreter", return_value=(True, "")),
+        ):
+            candidate.smoke("win_amd64")
+        commands = [call.args for call in run.call_args_list]
+        self.assertEqual(commands[0], ("uv", "python", "install", candidate.GIL_315))
+        requests = [cmd[4] for cmd in commands if cmd[:2] == ("uv", "venv")]
+        self.assertCountEqual(requests, [*candidate.PYTHONS.values(), candidate.GIL_315 + "+gil"])
+
     def test_bundle_checks_the_build_hashes_and_lists_only_the_distributions_and_provenance(self) -> None:
         root = temporary_directory(self)
         parts = root / "build" / "candidate"

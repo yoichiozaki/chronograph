@@ -35,6 +35,7 @@ SLIM = "python:3.13.18-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78
 PIP = "pip==26.3.1"
 TWINE = "twine==7.0.0"
 ABI_AUDIT = "abi3audit==0.0.27"
+AUDITWHEEL = "auditwheel==6.8.2"
 GIL_315 = "3.15.3"
 
 
@@ -121,13 +122,16 @@ def wheels(platform: str) -> None:
     policy = "pypi"
     if platform in IMAGES:
         policy = "_".join(platform.split("_")[:3])
+        installed = output("auditwheel", "--version")
+        if "==".join(installed.split()[:2]) != AUDITWHEEL:
+            raise ValueError(installed)
     elif platform.startswith("macosx"):
         os.environ["MACOSX_DEPLOYMENT_TARGET"] = "11.0"
     versions = {}
     with tempfile.TemporaryDirectory() as tmp:
-        tree = verify.unpack_sdist(sdist, Path(tmp))
+        tree = verify.unpack_sdist(sdist, Path(tmp)).resolve()
         cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-        roots = [tree, cargo, Path(output("rustc", "--print", "sysroot")), ROOT]
+        roots = [tree, cargo.resolve(), Path(output("rustc", "--print", "sysroot")), ROOT]
         os.environ["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(f"--remap-path-prefix={p}=." for p in roots)
         for family, version in PYTHONS.items():
             python, abi = verify.wheel_tags(family)
@@ -188,6 +192,8 @@ def check_source() -> None:
 
 
 def smoke(platform: str) -> None:
+    # uv can select an installed interpreter with +gil, but cannot download it by that name.
+    run("uv", "python", "install", GIL_315)
     for version in (*PYTHONS.values(), GIL_315):
         family = verify.wheel_family(version)
         python, abi = verify.wheel_tags(family)
@@ -274,7 +280,7 @@ def collect() -> None:
     manifest = {
         "commit": commit,
         "builds": builds,
-        "checks": [PIP, ABI_AUDIT, TWINE, "auditwheel==6.8.2"],
+        "checks": [PIP, ABI_AUDIT, TWINE, AUDITWHEEL],
         "install_images": [ALMA, DEBIAN, ALPINE, UV, SLIM],
         "install_python": [*PYTHONS.values(), GIL_315],
         "sizes": {p.name: p.stat().st_size for p in files},
