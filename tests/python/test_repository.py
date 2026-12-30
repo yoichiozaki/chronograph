@@ -185,7 +185,7 @@ class RepoTest(unittest.TestCase):
 
 
 class RepositoryCommands(RepoTest):
-    def cli(self, *args: str, status: int = 0) -> str:
+    def cli(self, *args: str, status: int = 0, errors: str = "strict") -> str:
         done = subprocess.run(
             [sys.executable, "-m", "chronograph", *args],
             cwd=self.root,
@@ -195,7 +195,7 @@ class RepositoryCommands(RepoTest):
         )
         self.assertEqual(done.returncode, status, done.stderr)
         self.assertNotIn(b"Traceback", done.stderr)
-        return (done.stderr if status == 2 else done.stdout).decode(errors="surrogateescape")
+        return (done.stderr if status == 2 else done.stdout).decode(errors=errors)
 
     def test_guide_session(self) -> None:
         (self.root / "in.nt").write_text('<urn:s> <urn:p> "Kyoto" .\n', encoding="utf-8")
@@ -296,11 +296,11 @@ class RepositoryCommands(RepoTest):
     def test_non_unicode_output_paths(self) -> None:
         name = "\ud800" if os.name == "nt" else os.fsdecode(b"\xff")
         data = '<urn:s> <urn:p> "value" .\n'
-        self.cli("init", name)
+        self.cli("init", name, errors="surrogateescape")
         repo = cg.Repository(self.root / name)
         repo.publish("main", rdf.parse(data, "ntriples"), base=None)
-        self.cli("clone", name, name + "-copy")
-        line = self.cli("export", name + "-copy", "main", name + ".nt")
+        self.cli("clone", name, name + "-copy", errors="surrogateescape")
+        line = self.cli("export", name + "-copy", "main", name + ".nt", errors="surrogateescape")
         self.assertIn((r"\ud800" if os.name == "nt" else name) + ".nt", line)
         self.assertEqual((self.root / (name + ".nt")).read_text("utf-8"), data)
 
