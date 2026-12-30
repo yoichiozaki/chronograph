@@ -81,9 +81,9 @@ mod state;
 mod subqueries;
 mod view;
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -92,7 +92,7 @@ pub use history::{query_history, query_history_with};
 
 use super::analysis::has_aggregate;
 use super::eval::Cx;
-use super::exec::{self, Layout, Program, ProjectOp, Row};
+use super::exec::{self, Answer, Kept, Layout, Program, ProjectOp, Row};
 use super::links::Links;
 use super::lists::Lists;
 use super::syntax::{self, Statement};
@@ -124,6 +124,8 @@ pub struct StandingOptions {
     pub policy: UpdatePolicy,
     /// The limit per step of a fresh query on each version (see [`QueryOptions::max_rows`]).
     pub max_rows: Option<u64>,
+    /// See [`StandingOptions::with_budgets`].
+    budgets: Option<[u64; 2]>,
 }
 
 impl StandingOptions {
@@ -142,6 +144,14 @@ impl StandingOptions {
     /// other versions are evaluated as fresh queries, which a `LIMIT` can stop early enough.
     pub fn with_max_rows(mut self, max_rows: Option<u64>) -> Self {
         self.max_rows = max_rows;
+        self
+    }
+
+    /// Sets how much work an update and a full evaluation may do, instead of what the last full evaluation and
+    /// the graph allow. For tests, which reach every place where the work can run out only with little.
+    #[doc(hidden)]
+    pub fn with_budgets(mut self, update: u64, full: u64) -> Self {
+        self.budgets = Some([update, full]);
         self
     }
 }
@@ -226,6 +236,8 @@ struct Compiled {
     text: String,
     params: BTreeMap<String, Value>,
     options: QueryOptions,
+    /// See [`StandingOptions::with_budgets`].
+    budgets: Option<[u64; 2]>,
     stmt: Statement,
     /// The right sides of the `IN`s of `stmt` with `params`, for every version.
     lists: Arc<Lists>,
@@ -240,12 +252,10 @@ struct Compiled {
 impl Compiled {
     /// The planned query for one version. It keeps the answers of the subqueries that take nothing from
     /// outside, of which the version has these `answers` already.
-    fn plan(&self, answers: &[Option<V>]) -> Result<Program<'_>> {
+    fn plan(&self, answers: &[Option<Answer>]) -> Result<Program<'_>> {
         let mut program = exec::plan(&self.stmt, &self.params, self.options)?;
         program.lists = self.lists.clone();
-        let known = answers.iter().cloned().chain(std::iter::repeat(None));
-        let kept = known.map(|answer| answer.map_or_else(OnceCell::new, OnceCell::from));
-        program.kept = Some(kept.take(program.subs.len()).collect());
+        program.kept = Some(Kept::new(program.subs.len(), answers));
         Ok(program)
     }
 }
@@ -290,7 +300,7 @@ struct State {
     /// `SKIP` and `LIMIT` of the `RETURN` of every part.
     pages: Vec<(usize, Option<usize>)>,
     /// What the subqueries that take nothing from outside answer, as far as a row has asked them.
-    answers: Vec<Option<V>>,
+    answers: Vec<Option<Answer>>,
 }
 
 impl State {
@@ -596,37 +606,44 @@ fn over_the_limit(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> 
 
 /// The most work of a full evaluation of `program` on `snapshot`, and the most of its subqueries: without a
 /// `LIMIT` a query runs all of them as well, and what they match is not kept.
-fn bound(program: &Program<'_>, snapshot: &Snapshot) -> (u64, u64) {
-    let bound = (snapshot.edge_count() as u64)
-        .saturating_mul(64)
-        .max(MIN_BOUND);
+fn bound(query: &Compiled, program: &Program<'_>, snapshot: &Snapshot) -> (u64, u64) {
+    let edges = snapshot.edge_count() as u64;
+    let bound = query
+        .budgets
+        .map_or_else(|| edges.saturating_mul(64).max(MIN_BOUND), |[_, full]| full);
     let subqueries = if program.has_limit() { bound } else { u64::MAX };
     (bound, subqueries)
 }
 
 /// A full evaluation of `query` on `snapshot`: maintained if possible, otherwise from scratch
-/// with the reason. Returns the data and the matching work. `program` is the query planned for this version, if
-/// somebody has begun with that.
+/// with the reason. Returns the data and the matching work, and how much of that an update has done already that
+/// has planned `begun` for this version.
 fn evaluate(
     query: &Compiled,
     snapshot: &Snapshot,
-    program: Option<&Program<'_>>,
-) -> Result<(Data, u64)> {
+    begun: Option<&Program<'_>>,
+) -> Result<(Data, u64, u64)> {
     if let Some(what) = query.unsupported {
         let reason = recomputed(what);
         let (rows, work) = fresh(query, snapshot)?;
-        return Ok((Data::Recomputed { rows, reason }, work));
+        return Ok((Data::Recomputed { rows, reason }, work, 0));
     }
-    let own;
-    let program = match program {
-        Some(program) => program,
-        None => {
-            own = query.plan(&[])?;
-            &own
-        }
-    };
-    let (bound, subqueries) = bound(program, snapshot);
-    program.work.set(0);
+    let program = query.plan(&[])?;
+    let kept = program.kept.as_ref().expect("a plan that keeps answers");
+    if let Some(begun) = begun.and_then(|program| program.kept.as_ref()) {
+        kept.take_found(begun);
+    }
+    let (data, work) = evaluate_with(query, &program, snapshot)?;
+    Ok((data, work, kept.spared.get()))
+}
+
+/// [`evaluate`] with the `program` for the version.
+fn evaluate_with(
+    query: &Compiled,
+    program: &Program<'_>,
+    snapshot: &Snapshot,
+) -> Result<(Data, u64)> {
+    let (bound, subqueries) = bound(query, program, snapshot);
     program.allowed.set(subqueries);
     let mut work = Work {
         done: 0,
@@ -823,13 +840,14 @@ impl StandingQuery {
             text: text.to_owned(),
             params,
             options: limits,
+            budgets: options.budgets,
             columns,
             unsupported: shape::unsupported(&stmt),
             reads: Reads::of(&stmt),
             late_trails,
             stmt,
         });
-        let (data, work) = evaluate(&query, snapshot, None)?;
+        let (data, work, _) = evaluate(&query, snapshot, None)?;
         let mut stats = StandingStats::new(UpdateMode::Build);
         stats.work = work;
         let me = Inner {
@@ -919,9 +937,12 @@ impl StandingQuery {
             );
             return self.rebuild(target, stats, reason, None);
         }
-        let budget = inner.fresh_work.max(MIN_BUDGET);
+        let budget = query
+            .budgets
+            .map_or_else(|| inner.fresh_work.max(MIN_BUDGET), |[update, _]| update);
         // An evaluation from scratch can go on with the answers that the update has found.
         let program = query.plan(&[])?;
+        program.kept.iter().for_each(Kept::note);
         match self.update(state, &program, target, &changed, budget, &mut stats) {
             Ok(next) => Ok(next),
             Err(Stop::Matched) => unreachable!("only a probe stops at a match"),
@@ -1047,7 +1068,9 @@ impl StandingQuery {
         let versions = [source, target];
         let marked = subqueries::mark([&old_cx, &new_cx], query, changed, versions, work)?;
         let changed = marked.as_ref().unwrap_or(changed);
-        // The answers that are the same for all rows are those from before: it would have stopped otherwise.
+        // What the rows have of the answers that are the same for all of them is from before: it would have
+        // stopped otherwise. (One within another may have changed all the same.)
+        let asked = program.answers();
         program.keep(&old.answers);
         let union = shape::union(program);
         let planned = Planned::new(program, union.as_ref(), &names, target.is_directed());
@@ -1143,20 +1166,29 @@ impl StandingQuery {
             state.union = Some(body);
         }
         state.check_results(&planned, limit)?;
-        // (Those from before are lists that rows hold already.)
-        let answers = old.answers.iter().zip(program.answers());
-        state.answers = answers.map(|(old, new)| old.clone().or(new)).collect();
+        let now = old.answers.iter().zip(asked).zip(program.answers());
+        let now = now.map(|((old, asked), now)| match (old, asked) {
+            // (Those from before are lists that rows hold already.)
+            (Some(Some(was)), Some(Some(is)))
+                if state::rows(slice::from_ref(was), slice::from_ref(&is)).is_eq() =>
+            {
+                old.clone()
+            }
+            _ => now,
+        });
+        state.answers = now.collect();
         Ok((state, result))
     }
 
     fn rebuild(
         &self,
         target: &Snapshot,
-        stats: StandingStats,
+        mut stats: StandingStats,
         reason: String,
         program: Option<&Program<'_>>,
     ) -> Result<Self> {
-        let (data, work) = evaluate(&self.inner.query, target, program)?;
+        let (data, work, spared) = evaluate(&self.inner.query, target, program)?;
+        stats.work -= spared;
         Ok(self.replaced(target, stats, reason, data, work))
     }
 

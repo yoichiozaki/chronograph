@@ -364,8 +364,9 @@ impl Writer {
         let key = self.rng.pick(&KEYS);
         let (x, y) = (self.operand(), self.operand());
         let label = self.rng.pick(&LABELS);
-        match self.rng.below(39) {
+        match self.rng.below(42) {
             35 | 36 => self.subquery(a),
+            39..42 => self.truth(a, 3),
             37 => format!("coalesce({a}.{key}, {x}) = {y}"),
             38 => match self.rng.below(3) {
                 0 => format!("CASE {a}.{key} WHEN {x} THEN {a}:{label} ELSE {y} IS NULL END"),
@@ -404,6 +405,97 @@ impl Writer {
             21 => format!("{a}.{key} + 1 > 1"),
             22 => format!("{a}.{key}"),
             _ => format!("exists(({a})-->(:{label}))"),
+        }
+    }
+
+    /// A truth value out of nested parts, most of which cannot fail whatever they are given.
+    fn truth(&mut self, a: &str, depth: usize) -> String {
+        if depth == 0 {
+            let label = self.rng.pick(&LABELS);
+            return self
+                .rng
+                .pick(&["true", "false", "null", "$null", "?:L", "?.x = 1"])
+                .replace('?', a)
+                .replace(":L", &format!(":{label}"));
+        }
+        let d = depth - 1;
+        match self.rng.below(12) {
+            0 | 1 => {
+                let op = self.rng.pick(&["AND", "OR", "OR", "XOR"]);
+                format!("({} {op} {})", self.truth(a, d), self.truth(a, d))
+            }
+            2 => format!("NOT {}", self.truth(a, d)),
+            3 | 4 => {
+                let op = self.rng.pick(&["=", "<>", "<", ">="]);
+                format!("({} {op} {})", self.part(a, d), self.part(a, d))
+            }
+            5 => format!("({}) IS NULL", self.part(a, d)),
+            6 => {
+                let op = self
+                    .rng
+                    .pick(&["STARTS WITH", "ENDS WITH", "CONTAINS", "IN"]);
+                format!("({} {op} {})", self.part(a, d), self.part(a, d))
+            }
+            7 => {
+                let list = self
+                    .rng
+                    .pick(&["$list", "$ids", "$null", "[1, null, ?]", "[]"]);
+                format!("({} IN {})", self.part(a, d), list.replace('?', a))
+            }
+            8 | 9 => {
+                // The variable hides the node, or has a name of its own.
+                let quantifier = self.rng.pick(&["any", "all", "none", "single"]);
+                let list = self.rng.pick(&["$list", "$types", "[?, null]", "[null]"]);
+                let var = if self.chance(2) { a } else { "i" };
+                let list = list.replace('?', a);
+                format!("{quantifier}({var} IN {list} WHERE {})", self.truth(a, d))
+            }
+            10 => {
+                let (when, then, other) = (self.truth(a, d), self.truth(a, d), self.truth(a, d));
+                format!("CASE WHEN {when} THEN {then} ELSE {other} END")
+            }
+            _ => format!("coalesce({}, {})", self.truth(a, d), self.truth(a, d)),
+        }
+    }
+
+    /// A value for `truth`.
+    fn part(&mut self, a: &str, depth: usize) -> String {
+        if depth == 0 || self.chance(3) {
+            return self.operand();
+        }
+        let d = depth - 1;
+        let r = match self.rels.last().cloned() {
+            Some(r) if !self.chance(4) => r,
+            _ => a.to_owned(),
+        };
+        match self.rng.below(14) {
+            0 => format!("type({r})"),
+            1 => format!("startNode({r}).x"),
+            2 => format!("id(endNode({r}))"),
+            3 => format!("labels(startNode({r}))"),
+            4 => format!(
+                "{}({a})",
+                self.rng.pick(&["labels", "id", "degree", "type"])
+            ),
+            5 => format!("{{k: {}}}", self.part(a, d)),
+            6 => format!("{{k: {}}}.k", self.part(a, d)),
+            7 => format!("[{}, {}]", self.part(a, d), self.part(a, d)),
+            8 => {
+                let (when, then) = (self.part(a, d), self.part(a, d));
+                format!("CASE {} WHEN {when} THEN {then} END", self.part(a, d))
+            }
+            9 => format!("coalesce({}, {})", self.part(a, d), self.part(a, d)),
+            10 => format!(
+                "[{a} IN [{a}, 1] WHERE {} | {}]",
+                self.truth(a, d),
+                self.part(a, d)
+            ),
+            11 => format!("COUNT {{ ({a})-->(q) WHERE {} }}", self.truth("q", d)),
+            12 => format!("[({a})-[t]-(q) | {}]", self.part("q", d)),
+            _ => format!(
+                "COLLECT {{ MATCH ({a})<--(q) WHERE {} RETURN q.x }}",
+                self.truth(a, d)
+            ),
         }
     }
 

@@ -37,7 +37,6 @@ use super::state::rows;
 use super::view::HandleView;
 use super::{Compiled, still_changed, touches};
 use crate::cancel;
-use crate::error::Result;
 use crate::graph::Snapshot;
 
 type View<'v> = Cx<'v, HandleView<'v>>;
@@ -528,7 +527,7 @@ pub(crate) fn mark(
         asked: &asked,
         within: &within,
         parents: &parents(&within),
-        most: super::bound(program, versions[1]).1,
+        most: super::bound(query, program, versions[1]).1,
     };
     let found = marks.level(None, &asked_in(&stmt.parts), changed)?;
     Ok(found.all.with(changed, versions[1]))
@@ -840,7 +839,7 @@ impl Marks<'_, '_> {
         program.allowed.set(allowed);
         // (An evaluation from scratch goes on with the answer, so the budget is not for that.)
         self.work.add_beside(program.work.take());
-        Ok(self.is_another(&Ok(old), &new, seeds))
+        Ok(self.is_another(old.as_ref(), new.as_ref().ok(), seeds))
     }
 
     /// Whether the answer of a subquery to a row with the variables `row` may be another one on the
@@ -861,17 +860,19 @@ impl Marks<'_, '_> {
             answers.push(exec::answer(cx, asked.kind, asked.k, &scope));
             self.work.subqueries(cx)?;
         }
-        Ok(self.is_another(&answers[0], &answers[1], seeds))
+        let [old, new] = [0, 1].map(|i| answers[i].as_ref().ok());
+        Ok(self.is_another(old, new, seeds))
     }
 
-    /// Whether `new`, the answer of the second version, is another one than `old`, or holds one of `seeds`.
-    fn is_another(&self, old: &Result<V>, new: &Result<V>, seeds: &Changed) -> bool {
+    /// Whether `new`, the answer of the second version, is another one than `old`, or holds one of `seeds`
+    /// (`None`: an error).
+    fn is_another(&self, old: Option<&V>, new: Option<&V>, seeds: &Changed) -> bool {
         match (old, new) {
-            (Ok(old), Ok(new)) => {
+            (Some(old), Some(new)) => {
                 rows(std::slice::from_ref(old), std::slice::from_ref(new)).is_ne()
                     || touches(old, seeds, self.cx[1].view)
             }
-            (old, new) => old.is_ok() != new.is_ok(),
+            (old, new) => old.is_some() != new.is_some(),
         }
     }
 }

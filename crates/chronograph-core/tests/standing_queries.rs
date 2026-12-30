@@ -1,5 +1,6 @@
 //! Standing queries: random queries on random version histories (insertions, deletions, weight,
-//! attribute, label and type changes, branches), checked at every version against a fresh
+//! attribute, label and type changes, parallel edges, branches, `merge`, `revert`, `rebase` and
+//! `amend`), checked at every version against a fresh
 //! `query` — row for row, in order, errors included — for updates under both policies and for
 //! jumps from the root, and every change feed against an independent multiset difference of
 //! fresh results (from the parent, from a retained sibling or ancestor, along a timeline).
@@ -16,7 +17,8 @@ use chronograph_core::query::{
     query_history, query_with,
 };
 use chronograph_core::{
-    Error, Graph, QueryResult, Snapshot, UpdateMode, UpdatePolicy, Value, query,
+    Error, Graph, QueryResult, Snapshot, UpdateMode, UpdatePolicy, Value, amend, cancel, diff,
+    merge, query, rebase, revert,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
@@ -913,6 +915,12 @@ enum Edit {
     SetType(u8, u8, u8),
     Commit,
     Branch(u8),
+    /// The version so far with another one merged into it, without one of its commits, or on another one.
+    Merge(u8),
+    Revert(u8),
+    Rebase(u8),
+    /// The same with a node more in one of its commits.
+    Amend(u8, u8),
 }
 
 fn edit() -> impl Strategy<Value = Edit> {
@@ -928,6 +936,10 @@ fn edit() -> impl Strategy<Value = Edit> {
         1 => (0u8..7, 0u8..7, 0u8..3).prop_map(|(a, b, t)| Edit::SetType(a, b, t)),
         3 => Just(Edit::Commit),
         1 => (0u8..32).prop_map(Edit::Branch),
+        1 => (0u8..32).prop_map(Edit::Merge),
+        1 => (0u8..32).prop_map(Edit::Revert),
+        1 => (0u8..32).prop_map(Edit::Rebase),
+        1 => (0u8..32, 0u8..7).prop_map(|(k, a)| Edit::Amend(k, a)),
     ]
 }
 
@@ -935,7 +947,68 @@ fn node(i: u8) -> String {
     format!("n{i}")
 }
 
+/// `apply` for the edges of a multigraph.
+fn apply_parallel(g: &mut Graph, e: &Edit) {
+    let (Edit::AddEdge(a, b, _)
+    | Edit::RemoveEdge(a, b)
+    | Edit::SetWeight(a, b, _)
+    | Edit::SetType(a, b, _)) = e
+    else {
+        return;
+    };
+    let (a, b) = (node(*a), node(*b));
+    let last = g.parallel_edges_between(&a, &b).unwrap_or_default().pop();
+    let _ = match (e, last) {
+        (Edit::AddEdge(_, _, w), _) => {
+            let types = [
+                vec![],
+                vec![("type", Value::from("T"))],
+                vec![("type", "U".into())],
+            ];
+            let attrs = types[usize::from(w % 3)].clone();
+            g.add_parallel_edge(&a, &b, None, u64::from(*w), attrs)
+                .map(drop)
+        }
+        (Edit::RemoveEdge(..), Some(last)) => g.remove_parallel_edge(&a, &b, &last.key),
+        (Edit::SetWeight(_, _, w), Some(last)) => {
+            let none: [(&str, Value); 0] = [];
+            g.set_parallel_edge(&a, &b, &last.key, u64::from(*w), none)
+        }
+        (Edit::SetType(_, _, t), Some(last)) => {
+            let ty = Value::from(["T", "U", "V"][usize::from(*t)]);
+            g.set_parallel_edge(&a, &b, &last.key, 1, [("type", ty)])
+        }
+        _ => Ok(()),
+    };
+}
+
+/// The version that `e` makes of `versions[current]`, or `None` if there is a conflict or nothing to do.
+fn rewritten(versions: &[Snapshot], current: usize, e: &Edit) -> Option<Snapshot> {
+    let tip = &versions[current];
+    let of = |k: &u8| &versions[usize::from(*k) % versions.len()];
+    let made = match e {
+        Edit::Merge(k) => merge(tip, of(k), "merge"),
+        Edit::Revert(k) => revert(tip, of(k).version_id(), "revert"),
+        Edit::Rebase(k) => rebase(tip, of(k)),
+        Edit::Amend(k, a) => {
+            let old = of(k);
+            let mut more = old.branch();
+            apply(&mut more, &Edit::AddNode(*a));
+            apply(&mut more, &Edit::SetAttr(*a, 1));
+            let changes = diff(old, &more.commit("more")).ok()?;
+            amend(tip, old.version_id(), &changes, "amend")
+        }
+        _ => return None,
+    };
+    let made = made.ok()?;
+    let known = versions.iter().any(|v| v.same_version(&made));
+    (!known).then_some(made)
+}
+
 fn apply(g: &mut Graph, e: &Edit) {
+    if g.is_multigraph() {
+        apply_parallel(g, e);
+    }
     let _ = match e {
         Edit::AddNode(a) => g.add_node(&node(*a)),
         Edit::RemoveNode(a) => g.remove_node(&node(*a)),
@@ -969,7 +1042,12 @@ fn apply(g: &mut Graph, e: &Edit) {
             1 => g.set_edge_attr(&node(*a), &node(*b), "type", "U"),
             _ => g.remove_edge_attr(&node(*a), &node(*b), "type"),
         },
-        Edit::Commit | Edit::Branch(_) => Ok(()),
+        Edit::Commit
+        | Edit::Branch(_)
+        | Edit::Merge(_)
+        | Edit::Revert(_)
+        | Edit::Rebase(_)
+        | Edit::Amend(..) => Ok(()),
     };
 }
 
@@ -986,6 +1064,11 @@ struct Tally {
     /// With a row limit: updates, and versions evaluated from scratch.
     limited: u64,
     over_the_limit: u64,
+    /// With small budgets: versions evaluated from scratch, and updates that were stopped.
+    poor: u64,
+    stopped: u64,
+    /// Versions of `merge`, `revert`, `rebase` and `amend`.
+    rewritten: u64,
 }
 
 thread_local! {
@@ -1122,6 +1205,83 @@ fn limited_history(
     Ok(())
 }
 
+/// Follows `versions` with updates and full evaluations that may do little work, down to none. A version
+/// evaluated from scratch then has to be the one that a build makes, and the next update from it as well.
+fn poor_history(
+    rng: &mut Rng,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+    versions: &[Snapshot],
+) -> Result<(), String> {
+    let rich = 1 << 40;
+    let full = StandingQuery::build(&versions[0], text, params).map_or(64, |sq| sq.stats().work);
+    let some = |rng: &mut Rng, most: u64| rng.below(most + 2);
+    for (update, bound) in [
+        (rng.below(8), rich),
+        (some(rng, full / 4), rich),
+        (some(rng, full), rich),
+        (some(rng, 2 * full), some(rng, 2 * full)),
+        (rich, some(rng, 2 * full)),
+    ] {
+        let options = StandingOptions::new()
+            .with_policy(UpdatePolicy::Dynamic)
+            .with_max_rows(rng.chance(30).then_some(1000))
+            .with_budgets(update, bound);
+        let label = format!("with the budgets {update} and {bound}");
+        let fresh = |s: &Snapshot| {
+            let max_rows = options.max_rows;
+            query_with(s, text, params, &QueryOptions { max_rows })
+        };
+        let build = |s: &Snapshot| StandingQuery::build_with(s, text, params, options);
+        // (With the version that a build made where the last one was evaluated from scratch.)
+        let mut moved: Vec<(Indexed, Option<StandingQuery>)> = Vec::new();
+        for (i, s) in versions.iter().enumerate() {
+            let before = moved.iter().zip(versions).rev();
+            let mut before = before.filter(|((sq, _), v)| sq.is_ok() && v.is_ancestor_of(s));
+            let (sq, twin) = match before.nth(usize::from(rng.chance(20))) {
+                Some(((Ok(sq), twin), _)) => {
+                    // (What an update that is stopped has begun with is not there for the next one.)
+                    let left = std::cell::Cell::new(rng.below(12));
+                    let go_on = move || left.replace(left.get().saturating_sub(1)) > 0;
+                    let pause = std::time::Duration::ZERO;
+                    match cancel::run_while(&[], pause, go_on, || sq.at(s)) {
+                        Ok(sq) => check(&label, &sq, &fresh(s))?,
+                        Err(_) => TALLY.with(|t| t.borrow_mut().stopped += 1),
+                    }
+                    (sq.at(s), twin.as_ref().map(|sq| sq.at(s)))
+                }
+                _ => (build(s), None),
+            };
+            check(&label, &sq, &fresh(s))?;
+            if let Some(twin) = twin {
+                check(&label, &twin, &fresh(s))?;
+                if let (Ok(sq), Ok(twin)) = (&sq, &twin)
+                    && sq.stats() != twin.stats()
+                {
+                    return Err(format!(
+                        "{label}: version {i} from one evaluated from scratch {:?}, from a build {:?}",
+                        sq.stats(),
+                        twin.stats()
+                    ));
+                }
+            }
+            let mut built = None;
+            if let Ok(sq) = &sq
+                && sq.mode() == UpdateMode::Rebuild
+            {
+                let new = build(s).map_err(|e| format!("{label}: {e}"))?;
+                if sq.is_maintained() != new.is_maintained() {
+                    return Err(format!("{label}: version {i} is maintained or not"));
+                }
+                TALLY.with(|t| t.borrow_mut().poor += 1);
+                built = Some(new);
+            }
+            moved.push((sq, built));
+        }
+    }
+    Ok(())
+}
+
 fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> {
     let text = random_query(seed);
     let params = BTreeMap::from([
@@ -1140,24 +1300,27 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
         ),
     ]);
     let ctx = |what: &str| format!("{what}\nquery: {text}");
-    let mut g = if directed {
-        Graph::directed()
-    } else {
-        Graph::undirected()
+    let mut rng = Rng(seed.rotate_left(29) | 1);
+    let mut g = match rng.chance(20) {
+        true => Graph::new_multi(directed),
+        false => Graph::new(directed),
     };
     // (Not in the order of their IDs.)
     for i in [3, 0, 4, 1, 2] {
         g.add_node(&node(i)).unwrap();
     }
     for i in 0..5u8 {
-        let _ = g.add_edge(&node(i), &node((i + 1) % 5), u64::from(i % 3 + 1));
+        apply(&mut g, &Edit::AddEdge(i, (i + 1) % 5, i % 3 + 1));
     }
-    let _ = g.add_edge(&node(0), &node(2), 2);
+    apply(&mut g, &Edit::AddEdge(0, 2, 2));
     g.set_node_attr("n0", "label", "A").unwrap();
     g.set_node_attr("n1", "k", 1).unwrap();
     g.set_node_attr("n2", "k", 2).unwrap();
-    g.set_edge_attr("n0", "n1", "type", "T").unwrap();
-    let root = g.commit("root");
+    apply(&mut g, &Edit::SetType(0, 1, 0));
+    let mut root = g.commit("root");
+    if rng.chance(20) {
+        root = root.without_history();
+    }
     let fresh = |s: &Snapshot| query(s, &text, &params);
     let build = |s: &Snapshot, policy| -> Indexed {
         StandingQuery::build_with(
@@ -1181,7 +1344,6 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
         root_dynamic.clone(),
         build(&root, UpdatePolicy::Conservative),
     )];
-    let mut rng = Rng(seed.rotate_left(29) | 1);
     let mut current = 0;
     let mut ws = root.branch();
     let mut edits_left = edits.to_vec();
@@ -1192,8 +1354,20 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
                 current = *k as usize % versions.len();
                 ws = versions[current].0.branch();
             }
-            Edit::Commit => {
-                let s = ws.commit("step");
+            Edit::Commit | Edit::Merge(_) | Edit::Revert(_) | Edit::Rebase(_) | Edit::Amend(..) => {
+                let s = if let Edit::Commit = e {
+                    ws.commit("step")
+                } else {
+                    let all: Vec<Snapshot> = versions.iter().map(|(s, ..)| s.clone()).collect();
+                    let Some(made) = rewritten(&all, current, e) else {
+                        continue;
+                    };
+                    TALLY.with(|t| t.borrow_mut().rewritten += 1);
+                    // (Not the version so far, if commits were made again.)
+                    let before = all.iter().rposition(|v| v.is_ancestor_of(&made));
+                    current = before.expect("the root");
+                    made
+                };
                 let want = fresh(&s);
                 let (_, parent_fresh, pd, pc) = &versions[current];
                 let step = |idx: &Indexed| -> Indexed {
@@ -1268,6 +1442,7 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
     }
     let snapshots: Vec<Snapshot> = versions.iter().map(|(s, ..)| s.clone()).collect();
     limited_history(&mut rng, &text, &params, &snapshots).map_err(|e| ctx(&e))?;
+    poor_history(&mut rng, &text, &params, &snapshots).map_err(|e| ctx(&e))?;
     // What the statement says of its columns, at every version. (Of a UNION, one part may give
     // nodes and the other, which gives something else, no rows.)
     for (_, result, ..) in &versions {
@@ -1338,7 +1513,7 @@ fn campaign(name: &str, directed: bool, default_seed: u64) {
         eprintln!(
             "[standing campaign] {name}: seed={seed} histories={} versions={} maintained={} \
              incremental={} rebuilds={} errors={} feeds={} changed_rows={} limited={} \
-             over_the_limit={}",
+             over_the_limit={} poor={} stopped={} rewritten={}",
             t.histories,
             t.versions,
             t.maintained,
@@ -1348,7 +1523,10 @@ fn campaign(name: &str, directed: bool, default_seed: u64) {
             t.feeds,
             t.changed_rows,
             t.limited,
-            t.over_the_limit
+            t.over_the_limit,
+            t.poor,
+            t.stopped,
+            t.rewritten
         );
     });
     if let Err(e) = result {
@@ -4150,4 +4328,61 @@ fn the_work_of_an_evaluation_does_not_depend_on_an_earlier_one() {
     let first = work();
     assert!(first > 0);
     assert_eq!((work(), work()), (first, first));
+}
+
+/// The outer answer stays the same while the inner one changes with something else that it reads. Only the inner
+/// one changes back then.
+#[test]
+fn an_answer_within_one_that_stays_the_same_is_kept_as_it_is_now() {
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("label", "A".into()), ("k", Value::from(1))])
+        .unwrap();
+    g.add_node_with_attrs("b", [("label", Value::from("B"))])
+        .unwrap();
+    let text = "MATCH (n:A) RETURN n, COUNT { MATCH (x:A) WHERE x.k = COUNT { MATCH (y:B) } } AS c";
+    let one = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
+    g.add_node_with_attrs("c", [("label", Value::from("B"))])
+        .unwrap();
+    g.set_node_attr("a", "k", 2).unwrap();
+    let two = one.at(&g.commit("")).unwrap();
+    assert_fresh(&two);
+    g.remove_node("c").unwrap();
+    let back = two.at(&g.commit("")).unwrap();
+    assert_fresh(&back);
+}
+
+/// What fails is needed only later: by then the answer that is the same for all rows does not fail any more.
+#[test]
+fn an_answer_that_fails_is_asked_for_again() {
+    let mut g = Graph::directed();
+    for (id, label, k) in [("a", "A", 0), ("b", "A", 1), ("x", "X", 0)] {
+        g.add_node_with_attrs(id, [("label", label.into()), ("k", Value::from(k))])
+            .unwrap();
+    }
+    let fails = "COUNT { MATCH (x:X) WHERE 1 / x.k > 0 }";
+    let texts = [
+        format!("MATCH (n:A) WITH n ORDER BY n.k LIMIT 1 WHERE n.k = 0 OR {fails} > 0 RETURN n"),
+        format!("MATCH (n:A) RETURN CASE WHEN count(*) < 2 THEN sum({fails}) ELSE 0 END AS s"),
+    ];
+    let mut each: Vec<_> = {
+        let s = g.commit("");
+        let build = |text: &String| standing(&s, text, UpdatePolicy::Dynamic);
+        texts.iter().map(build).collect()
+    };
+    g.set_node_attr("x", "k", 1).unwrap();
+    let mended = g.commit("");
+    g.remove_node("a").unwrap();
+    let fewer = g.commit("");
+    g.add_node_with_attrs("c", [("label", "A".into()), ("k", Value::from(3))])
+        .unwrap();
+    let more = g.commit("");
+    g.remove_node("b").unwrap();
+    for s in [mended, fewer, more, g.commit("")] {
+        for sq in &mut each {
+            *sq = sq.at(&s).unwrap();
+            assert_fresh(sq);
+            let reason = sq.stats().reason.clone().unwrap_or_default();
+            assert!(!reason.contains("met an error"), "{}: {reason}", sq.text());
+        }
+    }
 }
