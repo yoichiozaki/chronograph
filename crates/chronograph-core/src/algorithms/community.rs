@@ -342,6 +342,35 @@ impl MoveBudget {
     }
 }
 
+/// Ends local moves that lead nowhere. Where rounding decides which of two equal gains is larger, two
+/// moves can undo each other for ever. So after more rounds than usual, moving goes on only while the
+/// quality grows. It is computed from the communities alone: none of them comes twice then.
+pub(super) struct Patience {
+    rounds: u32,
+    best: f64,
+}
+
+impl Patience {
+    pub(super) fn new() -> Self {
+        Self {
+            rounds: 0,
+            best: f64::NEG_INFINITY,
+        }
+    }
+
+    /// Whether to go on, asked after every round.
+    pub(super) fn lasts(&mut self, quality: impl FnOnce() -> f64) -> bool {
+        self.rounds = self.rounds.saturating_add(1);
+        if self.rounds <= 16 {
+            return true;
+        }
+        let quality = quality();
+        let grows = quality > self.best;
+        self.best = quality;
+        grows
+    }
+}
+
 /// One Louvain level (NetworkX's `_one_level`): moves nodes, in a random order, to the
 /// neighboring community with the largest positive modularity gain until no move helps.
 /// Returns the community of every node (renumbered `0..k`), `k`, and whether anything moved.
@@ -363,8 +392,19 @@ fn one_level(
     let mut order: Vec<usize> = (0..n).collect();
     rng.shuffle(&mut order);
     let mut improvement = false;
+    // Gains are multiplied by m², as in NetworkX since 3.7: with whole weights and most resolutions
+    // both parts are exact then, and moves that are equally good look equally good. What a huge
+    // resolution makes of the second part has to stay in the range of a float.
+    let shrink = if resolution.abs() > 1e150 {
+        1e-160
+    } else {
+        1.0
+    };
+    let gamma = shrink * resolution * if level.directed { 1.0 } else { 0.5 };
+    let m = shrink * m;
     // Weights to each neighboring community, in first-seen order.
     let mut weights = Tally::new(n);
+    let mut patience = Patience::new();
     let ticker = Ticker::new();
     loop {
         let mut moved = false;
@@ -380,19 +420,18 @@ fn one_level(
             if level.directed {
                 stot_in[current] -= ind[u];
             }
-            // The share of the weight that is expected between `u` and community `c`, at most 1:
-            // the resolution multiplies it last, as in `modularity_of`.
-            let expected = |c: usize| {
-                if level.directed {
-                    (outd[u] * stot_in[c] + ind[u] * stot_out[c]) / (m * m)
+            // What `u` with weight `x` to community `c` adds there.
+            let gain = |c: usize, x: f64| {
+                let expected = if level.directed {
+                    outd[u] * stot_in[c] + ind[u] * stot_out[c]
                 } else {
-                    stot_out[c] * outd[u] / (2.0 * m * m)
-                }
+                    stot_out[c] * outd[u]
+                };
+                x * m - gamma * expected
             };
-            let remove_cost = -to_current / m + resolution * expected(current);
-            let mut best = (0.0f64, current);
+            let mut best = (gain(current, to_current), current);
             for &(c, x) in &weights.items {
-                let gain = remove_cost + x / m - resolution * expected(c);
+                let gain = gain(c, x);
                 if gain > best.0 {
                     best = (gain, c);
                 }
@@ -411,7 +450,22 @@ fn one_level(
                 improvement = true;
             }
         }
-        if !moved {
+        // What the gains add up to: the edges inside of the communities, each twice, less those that
+        // are expected there.
+        let quality = || {
+            let (mut out, mut inn) = (vec![0.0; n], vec![0.0; n]);
+            let mut inside = 0.0;
+            for (v, &c) in node2com.iter().enumerate() {
+                ticker.tick_by(1 + nbrs[v].len() / 64);
+                out[c] += outd[v];
+                inn[c] += ind[v];
+                let same = nbrs[v].iter().filter(|&&(u, _)| node2com[u] == c);
+                inside += same.map(|&(_, x)| x).sum::<f64>();
+            }
+            let expected: f64 = out.iter().zip(&inn).map(|(a, b)| a * b).sum();
+            inside * m - if level.directed { 2.0 } else { 1.0 } * gamma * expected
+        };
+        if !moved || !patience.lasts(quality) {
             break;
         }
     }

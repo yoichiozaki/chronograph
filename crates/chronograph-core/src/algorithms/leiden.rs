@@ -6,7 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use super::community::MoveBudget;
+use super::community::{MoveBudget, Patience};
 use super::portable::exp;
 use super::rng::Rng;
 use super::{check_positive, require_undirected, to_groups};
@@ -52,10 +52,19 @@ fn move_nodes(
     let mut to = vec![0.0f64; k];
     let mut mark = vec![false; k];
     let mut touched: Vec<usize> = Vec::new();
+    let mut patience = Patience::new();
+    let mut looked = 0;
     let ticker = Ticker::new();
     while let Some(v) = queue.pop_front() {
         ticker.tick_by(1 + level.adj[v].len() / 32);
         queued[v] = false;
+        if looked == k {
+            looked = 0;
+            if !patience.lasts(|| moves_quality(level, comm, gamma)) {
+                break;
+            }
+        }
+        looked += 1;
         let a = comm[v];
         csize[a] -= level.size[v];
         count[a] -= 1;
@@ -106,6 +115,21 @@ fn move_nodes(
         }
     }
     Ok(())
+}
+
+/// What the gains of [`move_nodes`] add up to: the edges inside of the communities, each twice, less those
+/// that are expected there.
+fn moves_quality(level: &Level, comm: &[usize], gamma: f64) -> f64 {
+    let ticker = Ticker::new();
+    let mut csize = vec![0.0f64; level.n()];
+    let mut inside = 0.0;
+    for (v, &c) in comm.iter().enumerate() {
+        ticker.tick_by(1 + level.adj[v].len() / 32);
+        csize[c] += level.size[v];
+        let same = level.adj[v].iter().filter(|&&(u, _)| comm[u] == c);
+        inside += same.map(|&(_, w)| w).sum::<f64>();
+    }
+    inside - gamma * csize.iter().map(|size| size * size).sum::<f64>()
 }
 
 /// Refines every community into subcommunities: nodes start alone, and each well-connected
