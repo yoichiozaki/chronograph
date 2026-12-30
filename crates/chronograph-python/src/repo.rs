@@ -821,19 +821,28 @@ impl Check {
         };
         program(|py| {
             let version = PySnapshot::from(version.clone());
-            let answer = function.bind(py).call1((version,))?;
-            match answer.extract::<bool>() {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(exc::InvalidValueError::new_err((format!(
-                    "the check refuses the version for ref {:?}",
-                    self.name
-                ),))),
-                Err(_) if answer.is_none() => Ok(()),
-                Err(_) => Err(PyTypeError::new_err(format!(
-                    "the check must raise, or return a bool or None, not {}",
-                    type_name(&answer)
-                ))),
+            if accepts(function.bind(py), version)? {
+                return Ok(());
             }
+            Err(exc::InvalidValueError::new_err((format!(
+                "the check refuses the version for ref {:?}",
+                self.name
+            ),)))
         })
     }
+}
+
+/// Whether `check` accepts `argument`: it returns None or True, or False if not. The exception is its own, or
+/// says that its answer is none of these.
+fn accepts<'py>(check: &Bound<'py, PyAny>, argument: impl IntoPyObject<'py>) -> PyResult<bool> {
+    let answer = check.call1((argument,))?;
+    if answer.is_none() {
+        return Ok(true);
+    }
+    answer.extract::<bool>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "the check must raise, or return a bool or None, not {}",
+            type_name(&answer)
+        ))
+    })
 }

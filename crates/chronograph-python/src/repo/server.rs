@@ -4,14 +4,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chronograph_core as core;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyWeakrefMethods, PyWeakrefReference};
 
-use super::seconds;
+use super::{accepts, seconds};
 use crate::cancel::{self, Compute};
-use crate::{PySnapshot, arg, cannot_pickle, exc, type_name};
+use crate::{PySnapshot, arg, cannot_pickle, exc};
 
 /// What a client pushes to a server: the argument of the ``check`` of ``Repository.serve``.
 #[pyclass(name = "Push", module = "chronograph", frozen)]
@@ -142,16 +142,9 @@ impl CheckLink {
 fn judge(check: &Bound<'_, PyAny>, push: &core::Push<'_>) -> PyResult<Result<(), String>> {
     let py = check.py();
     let silent = || Err("the check of the server gives no reason".to_string());
-    match check.call1((PyPush::new(py, push)?,)) {
-        Ok(answer) if answer.is_none() => Ok(Ok(())),
-        Ok(answer) => match answer.extract::<bool>() {
-            Ok(true) => Ok(Ok(())),
-            Ok(false) => Ok(silent()),
-            Err(_) => Err(PyTypeError::new_err(format!(
-                "the check must raise, or return a bool or None, not {}",
-                type_name(&answer)
-            ))),
-        },
+    match accepts(check, PyPush::new(py, push)?) {
+        Ok(true) => Ok(Ok(())),
+        Ok(false) => Ok(silent()),
         Err(e) if rejects(py, &e) => {
             let reason = e.value(py).str()?.to_string_lossy().into_owned();
             Ok(if reason.trim().is_empty() {
