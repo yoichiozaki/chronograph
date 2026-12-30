@@ -1,16 +1,18 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::client::{EXPECT_THRESHOLD, Failure};
-use super::connect::{connect, unless_reset};
+use super::connect::{TcpConnector, unless_reset};
 use super::framing::{check_token, io_err, parse_length, read_line, wire};
-use super::server::{Reply, credential, same_secret};
-use super::{RemoteRepository, RepositoryServer};
+use super::server::{CHECKS_KEPT, MAX_KEPT, Reply, credential, same_secret};
+use super::{RemoteRepository, RepositoryServer, ServerOptions};
 use crate::cancel::{self, CancelToken};
 use crate::error::Error;
+use crate::graph::{Graph, Snapshot};
 use crate::repo::{CommitId, Remote, Repository, sha256};
 
 #[test]
@@ -18,12 +20,11 @@ fn prefer_the_address_that_answered_but_allow_a_change() {
     let a = TcpListener::bind("127.0.0.1:0").unwrap();
     let b = TcpListener::bind("127.0.0.1:0").unwrap();
     let (a, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
-    let preferred = Mutex::default();
+    let tcp = TcpConnector::new();
     let peer = |addresses: &[SocketAddr]| {
-        connect(addresses, Duration::from_secs(30), &preferred)
-            .unwrap()
-            .peer_addr()
-            .unwrap()
+        let connect = |address| TcpStream::connect_timeout(&address, Duration::from_secs(30));
+        let stream = tcp.open_with(addresses, connect).unwrap();
+        stream.peer_addr().unwrap()
     };
     assert_eq!(peer(&[b_addr]), b_addr);
     assert_eq!(peer(&[a, b_addr]), b_addr);
@@ -245,7 +246,7 @@ fn clients_that_stall_are_given_up() {
     let _ = std::fs::remove_dir_all(&dir);
     let repo = Repository::init(&dir).unwrap();
     // An object that fills every buffer between the server and a client that does not read.
-    let mut g = crate::Graph::directed();
+    let mut g = Graph::directed();
     g.add_node(&"x".repeat(32 << 20)).unwrap();
     let id = repo.store(&g.commit("big")).unwrap();
     let server = RepositoryServer::start(repo, "127.0.0.1:0", None).unwrap();
@@ -280,11 +281,71 @@ fn clients_that_stall_are_given_up() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A server keeps in memory what its refs hold, for the next checks, but nothing that was refused, and not more
+/// and more refs.
+#[test]
+fn a_server_forgets_what_its_checks_have_loaded() {
+    let dir = std::env::temp_dir().join(format!("chronograph-loaded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // How often the version that `main` holds was another one than the version accepted before.
+    let anew = Arc::new(AtomicUsize::new(0));
+    let (counter, accepted) = (Arc::clone(&anew), Mutex::new(None));
+    let options = ServerOptions::new().with_check(move |name, held, next| {
+        // The two belong to one history.
+        assert!(held.is_none_or(|held| next.ancestor(held.version_id()).is_ok()));
+        if name == "main" {
+            let before = accepted.lock().unwrap().replace(next.version_id());
+            let again = held.is_some() && before != held.map(Snapshot::version_id);
+            counter.fetch_add(usize::from(again), Ordering::Relaxed);
+        }
+        let refused = name.starts_with("refused/");
+        if refused { Err("no".into()) } else { Ok(()) }
+    });
+    let origin = Repository::init(dir.join("origin")).unwrap();
+    let server = RepositoryServer::start_with(origin, "127.0.0.1:0", options).unwrap();
+    let remote = RemoteRepository::new(&server.url()).unwrap();
+    let local = Repository::init(dir.join("local")).unwrap();
+    let remembered = || server.shared.repo.remembered();
+    let push = |name: &str, graph: &Snapshot| {
+        let id = local.store(graph).unwrap();
+        let held = local.get_ref(name).unwrap();
+        local.update_ref(name, Some(id), held).unwrap();
+        local.push(&remote, name).is_ok()
+    };
+    let next = |graph: &Snapshot, node: usize| {
+        let mut g = graph.branch();
+        g.add_node(&node.to_string()).unwrap();
+        g.commit("next")
+    };
+    let mut tip = Graph::directed().commit("first");
+    assert!(push("main", &tip));
+    for i in 0..3 {
+        assert!(!push(&format!("refused/{i}"), &next(&tip, i)));
+    }
+    assert_eq!(remembered(), 1);
+    // Each has two versions, the second with one node.
+    let most = 2 * (MAX_KEPT + CHECKS_KEPT);
+    for i in 0..most / 2 + 4 {
+        let another = next(&Graph::directed().commit(&format!("root {i}")), i);
+        assert!(push(&format!("team/{i}"), &another));
+        assert!(remembered() <= most, "{} after {i}", remembered());
+    }
+    // From now on, `main` is what was pushed last, and is never loaded again.
+    for i in 0..CHECKS_KEPT + 4 {
+        tip = next(&tip, i);
+        assert!(push("main", &tip));
+        assert_eq!(anew.load(Ordering::Relaxed), 1);
+    }
+    assert!(remembered() > CHECKS_KEPT + 4);
+    server.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_pending_signal_stops_the_request_that_moves_the_ref() {
     let dir = std::env::temp_dir().join(format!("chronograph-signal-{}", std::process::id()));
     let repo = Repository::init(&dir).unwrap();
-    repo.publish("main", &crate::Graph::directed().commit("first"), None)
+    repo.publish("main", &Graph::directed().commit("first"), None)
         .unwrap();
     let server = RepositoryServer::start(repo, "127.0.0.1:0", None).unwrap();
     let remote = RemoteRepository::new(&server.url()).unwrap();
@@ -314,7 +375,7 @@ fn a_cancelled_client_does_not_wait_for_its_server() {
     let dir = std::env::temp_dir().join(format!("chronograph-soon-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     // The results are those that it has otherwise, also where all buffers are full.
-    let mut g = crate::Graph::directed();
+    let mut g = Graph::directed();
     g.add_node(&"x".repeat(8 << 20)).unwrap();
     let big = g.commit("big");
     let local = Repository::init(dir.join("local")).unwrap();

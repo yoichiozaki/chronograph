@@ -157,7 +157,9 @@ pub use query::{
 pub use query::{HistoryStats, QueryHistory, RowSpan, query_history, query_history_with};
 pub use query::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};
 pub use rational::Rational;
-pub use remote::{Connection, Connector, RemoteRepository, RepositoryServer, ServerOptions};
+pub use remote::{
+    Connection, Connector, RemoteRepository, RepositoryServer, ServerOptions, TcpConnector,
+};
 pub use repo::{
     CommitId, CommitInfo, GcOptions, GcReport, PackOptions, PackReport, Remote, RepairReport,
     Repository, VerifyReport,

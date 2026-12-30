@@ -470,7 +470,7 @@ def conformity(shapes: shacl.Shapes) -> Callable[[str, cg.Snapshot | None, cg.Sn
 
     def check(_name: str, _held: cg.Snapshot | None, graph: cg.Snapshot) -> None:
         try:
-            _expect_rdf(graph)
+            rdf.serialize(graph, "nquads")
         except (cg.GraphKindError, cg.InvalidValueError) as exc:
             raise ValueError(f"only RDF is taken here, and the graph holds something else: {exc}") from exc
         report = shacl.validator(graph, shapes)

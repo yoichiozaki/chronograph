@@ -1066,6 +1066,27 @@ MUTATIONS = [
         target="remote",
     ),
     Mutation(
+        "a server remembers the graphs that its check has refused",
+        REMOTE_SERVER,
+        "        Ok((held, self.repo.load_aside(next)?))\n",
+        "        Ok((held, self.repo.load(next)?))\n",
+        "a_server_forgets_what_its_checks_have_loaded",
+    ),
+    Mutation(
+        "a server remembers the graphs of all refs that were ever pushed",
+        REMOTE_SERVER,
+        "        self.repo.forget();\n        for (_, tip) in &kept.tips {\n",
+        "        for (_, tip) in &kept.tips {\n",
+        "a_server_forgets_what_its_checks_have_loaded",
+    ),
+    Mutation(
+        "a server loads again what a ref holds that was just checked",
+        REMOTE_SERVER,
+        "        for (_, tip) in &kept.tips {\n",
+        "        for (_, tip) in kept.tips.iter().skip(MAX_KEPT) {\n",
+        "a_server_forgets_what_its_checks_have_loaded",
+    ),
+    Mutation(
         "a certificate repair takes any predecessor as the new parent (no level check)",
         STRONG,
         "            if lw < level && self.find_old(w) == root {",

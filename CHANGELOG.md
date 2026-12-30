@@ -1362,7 +1362,7 @@ Versioned knowledge graphs, live queries and exact optimization
 - **`https://` for repositories**: `RemoteRepository` and the commands take `https://` URLs, so a server behind a proxy with TLS can be
   reached without a tunnel. In Python the connection is one of the `ssl` module, which checks the certificate and the name before
   anything is sent (`context=`, and `--ca-file FILE` for an authority of your own). In Rust, `RemoteRepository::with_connector` takes the
-  connections of a `Connector`, with the TLS library of the application. The guide has configurations for nginx and Caddy
+  connections of a `Connector`, with the TLS library of the application on top of a `TcpConnector`. The guide has configurations for nginx and Caddy
   ([guide](docs/semantics.md#a-proxy-with-tls-in-front-of-a-server), #957).
 - **A server that checks what is pushed**: `Repository.serve(check=...)` asks a function before a ref moves, and `serve REPO --shapes FILE`
   takes only graphs that conform to SHACL shapes. Whoever pushes something else gets a `PushRejectedError` with the reason. In Rust it is

@@ -501,6 +501,8 @@ def _remote(args: argparse.Namespace) -> cg.Repository | cg.RemoteRepository:
     if args.ca_file is not None:
         if not args.remote.startswith("https://"):
             raise _Failed(f"--ca-file is for https:// URLs, not for {args.remote}")
+        if not args.ca_file:
+            raise _Failed("--ca-file must not be empty")
         import ssl
 
         try:

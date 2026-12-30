@@ -10,7 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,12 @@ const LINGER_TIME: Duration = Duration::from_secs(2);
 const LINGER_BYTES: usize = 1 << 20;
 /// How much of the reason of a [`Check`] clients get, in bytes. They read 64 KiB of an error.
 const MAX_REASON: usize = 32 * 1024;
+
+/// So many checks leave in memory what they have loaded, or one for each thousand versions there if that is
+/// more: to clear it takes time for each version.
+pub(super) const CHECKS_KEPT: usize = 16;
+/// How many nodes and edges the versions have in all that a server keeps for the next checks.
+pub(super) const MAX_KEPT: usize = if cfg!(test) { 8 } else { 10_000_000 };
 
 /// The digest by which the server recognizes the `Authorization` header that carries `token`.
 /// Digests are compared instead of tokens, so that the time tells neither where a guess is wrong
@@ -149,6 +155,12 @@ impl ServerOptions {
     ///
     /// Only what comes through the server is checked, not what a [`Repository`] of the same directory does.
     ///
+    /// The server loads the snapshots into its memory. It keeps those that the refs hold after a check, because the
+    /// next push builds on them: then `held` is the version that `check` has accepted before, also for an index
+    /// that `check` has made of it. Beyond ten million nodes and edges in all, it lets go of the refs that were checked
+    /// longest ago, and loads them again when they are pushed to, as versions of another lineage. Nothing of what
+    /// `check` has refused stays.
+    ///
     /// ```
     /// use chronograph_core::{
     ///     Error, Graph, RemoteRepository, Repository, RepositoryServer, ServerOptions,
@@ -196,17 +208,29 @@ enum Access {
 
 /// State shared by the accepting thread and the connection threads.
 pub(super) struct Shared {
-    repo: Repository,
+    pub(super) repo: Repository,
     /// The [`credential`]s of the two tokens.
     token: Option<[u8; 32]>,
     read_token: Option<[u8; 32]>,
     check: Option<Check>,
+    /// Shared by the checks that are loading their two snapshots, which have to belong together.
+    loading: RwLock<()>,
+    kept: Mutex<Kept>,
     stop: AtomicBool,
     /// Set by [`RepositoryServer::drain`]: requests not yet executing are refused.
     draining: AtomicBool,
     connections: Mutex<Connections>,
     /// Notified whenever a connection ends.
     ended: Condvar,
+}
+
+/// What checks have left in the memory of a server.
+#[derive(Default)]
+struct Kept {
+    /// What each ref held after its last check, the latest one at the end.
+    tips: Vec<(String, Snapshot)>,
+    /// How many checks there were since everything else was forgotten.
+    checks: usize,
 }
 
 /// The connections being served: a handle to cut each one short and whether it is executing
@@ -276,6 +300,44 @@ impl Shared {
             entry.1 = true;
         }
         true
+    }
+
+    /// The snapshots for a check: of the commit that the ref holds and of the one that is pushed, which is not
+    /// remembered.
+    fn load(&self, held: Option<CommitId>, next: CommitId) -> Result<(Option<Snapshot>, Snapshot)> {
+        let _shared = self.loading.read().unwrap_or_else(PoisonError::into_inner);
+        let held = held.map(|held| self.repo.load(held)).transpose()?;
+        Ok((held, self.repo.load_aside(next)?))
+    }
+
+    /// Remembers `tip`, which ref `name` holds after a check. From time to time, everything else is forgotten: how the
+    /// versions before the tips were stored in memory, and the refs that are too much (see [`MAX_KEPT`]).
+    fn settle(&self, name: &str, tip: Snapshot) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        self.repo.remember(&tip);
+        kept.tips.retain(|(other, _)| other != name);
+        kept.tips.push((name.into(), tip));
+        kept.checks += 1;
+        if kept.checks < CHECKS_KEPT.max(self.repo.remembered() / 1000) {
+            return;
+        }
+        let _alone = match self.loading.try_write() {
+            Ok(alone) => alone,
+            Err(TryLockError::Poisoned(alone)) => alone.into_inner(),
+            Err(TryLockError::WouldBlock) => return, // The next check does it.
+        };
+        let mut size = 0;
+        let fitting = kept.tips.iter().rev().take_while(|(_, tip)| {
+            size += tip.node_count() + tip.edge_count();
+            size <= MAX_KEPT
+        });
+        let others = kept.tips.len() - fitting.count().max(1);
+        kept.tips.drain(..others);
+        self.repo.forget();
+        for (_, tip) in &kept.tips {
+            self.repo.remember(tip);
+        }
+        kept.checks = 0;
     }
 }
 
@@ -355,6 +417,8 @@ impl RepositoryServer {
             token: token.as_deref().map(credential),
             read_token: read_token.as_deref().map(credential),
             check,
+            loading: RwLock::default(),
+            kept: Mutex::default(),
             stop: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             connections: Mutex::new(Connections::default()),
@@ -882,6 +946,8 @@ enum Refused {
     Error(Error),
     /// The check has not come to an answer.
     CheckFailed,
+    /// The repository has lost this commit, on which the pushed one builds.
+    Lost(String),
 }
 
 impl From<Error> for Refused {
@@ -896,10 +962,16 @@ fn move_ref(shared: &Shared, name: &str, id: CommitId) -> std::result::Result<Co
     let Some(Check(check)) = &shared.check else {
         return Ok(Repository::fast_forward(repo, name, id)?);
     };
-    Repository::fast_forward_if(repo, name, id, |held| {
-        let held = held.map(|held| repo.load(held)).transpose()?;
-        let next = repo.load(id)?;
-        match catch_unwind(AssertUnwindSafe(|| check(name, held.as_ref(), &next))) {
+    let (mut before, mut after) = (None, None);
+    let moved = Repository::fast_forward_if(repo, name, id, |held| {
+        let (held, next) = shared.load(held, id).map_err(|e| match e {
+            // As long as the commit itself is there, no garbage collection was faster than the push.
+            Error::CommitNotFound(lost) if repo.contains(id) => Refused::Lost(lost),
+            e => Refused::Error(e),
+        })?;
+        let answer = catch_unwind(AssertUnwindSafe(|| check(name, held.as_ref(), &next)));
+        (before, after) = (held, Some(next));
+        match answer {
             Ok(Ok(())) => Ok(()),
             Ok(Err(reason)) => Err(Refused::Error(Error::PushRejected {
                 name: name.into(),
@@ -907,7 +979,11 @@ fn move_ref(shared: &Shared, name: &str, id: CommitId) -> std::result::Result<Co
             })),
             Err(_) => Err(Refused::CheckFailed),
         }
-    })
+    });
+    if let Some(tip) = if moved.is_ok() { after } else { before } {
+        shared.settle(name, tip);
+    }
+    moved
 }
 
 fn execute(action: Action, body: &[u8], shared: &Shared) -> Result<Reply> {
@@ -939,6 +1015,14 @@ fn execute(action: Action, body: &[u8], shared: &Shared) -> Result<Reply> {
                 Err(Refused::Error(e)) => Err(e),
                 Err(Refused::CheckFailed) => {
                     let why = "the check of the server failed; the ref has not moved";
+                    return Ok(Reply::failure(wire::IO, why));
+                }
+                // (Not that a commit is missing: the client would send again what the server has.)
+                Err(Refused::Lost(lost)) => {
+                    let why = format!(
+                        "the server has lost commit {lost}, on which the pushed one builds, so it cannot \
+                         check it; the ref has not moved (`verify` finds and `repair` mends such damage)"
+                    );
                     return Ok(Reply::failure(wire::IO, why));
                 }
             };

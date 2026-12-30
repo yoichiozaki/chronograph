@@ -11,12 +11,12 @@ use std::time::Duration;
 
 #[cfg(doc)]
 use super::RepositoryServer;
-use super::connect::{Connection, Connector, Plain};
+use super::connect::{Connection, Connector, TcpConnector};
 use super::framing::{
     FORMAT_HEADER, Framing, MAX_BODY, MAX_LINE, check_token, frames, id_lines, io_err, is_interim,
     parse_chain, parse_page, put_frame, read_framed, read_headers, read_line, skip_headers, wire,
 };
-use super::paced::{PAUSE, Paced, readable_within};
+use super::paced::{PAUSE, Paced, TOO_SLOW, readable_within};
 use crate::cancel;
 use crate::error::{Error, Result};
 #[cfg(doc)]
@@ -89,12 +89,14 @@ fn unusable(url: &str, why: &str) -> Error {
 ///
 /// ```
 /// use std::io;
-/// use std::net::{TcpStream, ToSocketAddrs};
 /// use std::time::Duration;
 ///
-/// use chronograph_core::{Connection, Connector, RemoteRepository};
+/// use chronograph_core::{Connection, Connector, RemoteRepository, TcpConnector};
 ///
-/// struct Unencrypted;
+/// #[derive(Default)]
+/// struct Unencrypted {
+///     tcp: TcpConnector,
+/// }
 ///
 /// impl Connector for Unencrypted {
 ///     fn connect(
@@ -103,9 +105,7 @@ fn unusable(url: &str, why: &str) -> Error {
 ///         port: u16,
 ///         timeout: Duration,
 ///     ) -> io::Result<Box<dyn Connection>> {
-///         let address = (host, port).to_socket_addrs()?.next();
-///         let address = address.ok_or(io::ErrorKind::NotFound)?;
-///         let stream = TcpStream::connect_timeout(&address, timeout)?;
+///         let stream = self.tcp.open(host, port, timeout)?;
 ///         // Here a TLS library shakes hands for the name `host`, with the time limits of
 ///         // `stream.set_read_timeout` and `stream.set_write_timeout`. Its stream goes into a type of
 ///         // your own, whose `Connection::set_wait` calls the one of the `TcpStream` inside.
@@ -113,10 +113,11 @@ fn unusable(url: &str, why: &str) -> Error {
 ///     }
 /// }
 ///
-/// let remote = RemoteRepository::with_connector("https://graphs.example.org/team", Unencrypted)?;
-/// assert_eq!(remote.url(), "https://graphs.example.org/team");
+/// let url = "https://graphs.example.org/team";
+/// let remote = RemoteRepository::with_connector(url, Unencrypted::default())?;
+/// assert_eq!(remote.url(), url);
 /// // Without a connector, nothing is sent: there is no TLS that could protect it.
-/// assert!(RemoteRepository::new("https://graphs.example.org/team").is_err());
+/// assert!(RemoteRepository::new(url).is_err());
 /// # Ok::<(), chronograph_core::Error>(())
 /// ```
 #[derive(Clone)]
@@ -156,7 +157,7 @@ impl RemoteRepository {
                  RemoteRepository::with_connector",
             ));
         }
-        RemoteRepository::reached_by(url, "http", 80, Arc::new(Plain::default()))
+        RemoteRepository::reached_by(url, "http", 80, Arc::new(TcpConnector::new()))
     }
 
     /// The repository served at `url`: `https://host[:port][/prefix]` (port 443 by default), over the
@@ -688,12 +689,20 @@ impl Remote for RemoteRepository {
         check_ref_name(name)?;
         let sent = id.to_string();
         cancel::last_look();
-        let (status, body, broken) = self.request(
+        let answer = self.request(
             "POST",
             &format!("/refs/{name}"),
             sent.as_bytes(),
             MAX_ID_REPLY,
-        )?;
+        );
+        let (status, body, broken) = answer.map_err(|e| match e {
+            Error::Io { path, message, .. } if message == TOO_SLOW => Error::Io {
+                path,
+                message: format!("{message}; it may still move ref {name:?}"),
+                raw_os_error: None,
+            },
+            e => e,
+        })?;
         if status == 200 {
             if self.reply_id(&body)? != id {
                 return Err(self.unexpected("the server acknowledged a different commit"));

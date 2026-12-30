@@ -96,11 +96,11 @@ impl<C: Connection> Paced<C> {
     }
 }
 
+/// Why a connection was given up that had been open.
+pub(super) const TOO_SLOW: &str = "timed out: the other side stalls or is too slow";
+
 fn too_slow() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "timed out: the other side stalls or is too slow",
-    )
+    io::Error::new(io::ErrorKind::TimedOut, TOO_SLOW)
 }
 
 /// Platforms report an expired socket timeout in two ways.

@@ -5,7 +5,7 @@
 //! interpreter detached.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chronograph_core as core;
@@ -27,6 +27,7 @@ mod transaction;
 
 pub(crate) use remote::{_open_remote_repository, PyRemoteRepository};
 pub(crate) use reports::{PyCommitInfo, PyGcReport, PyPackReport, PyRepairReport, PyVerifyReport};
+use server::CheckLink;
 pub(crate) use server::PyRepositoryServer;
 pub(crate) use transaction::PyTransaction;
 use transaction::TxState;
@@ -496,9 +497,10 @@ impl PyRepository {
     /// that ref ``name`` holds, or None, and ``next`` the one that it would get. The push is accepted
     /// if it returns None or True. If it raises a ValueError or a ChronographError, the ref stays
     /// and the client gets a PushRejectedError with the text; False does the same without a
-    /// reason. Every other exception, and RepositoryError, LimitExceededError and
-    /// ComputationCancelledError, which say nothing about the graph, stop the push, too, but
-    /// their text stays on the server (``sys.unraisablehook`` gets them). No lock is held
+    /// reason. Every other exception, and RepositoryError, CommitNotFoundError, RefNotFoundError,
+    /// SnapshotFormatError, LimitExceededError and ComputationCancelledError, which say nothing
+    /// about the graph, stop the push, too, but their text stays on the server
+    /// (``sys.unraisablehook`` gets them). No lock is held
     /// meanwhile, and the check runs in several threads at once; it is asked again if the ref has
     /// moved by then. The client's ``timeout`` has to be longer than the check: a client that gives
     /// up does not stop it, and the ref still moves if it accepts. Only what comes through the
@@ -530,22 +532,22 @@ impl PyRepository {
         let mut options = core::ServerOptions::new();
         options.token = token;
         options.read_token = read_token;
-        if let Some(check) = check {
-            options =
-                options.with_check(move |name, held, next| server::ask(&check, name, held, next));
-        }
+        let check = match check {
+            Some(check) => {
+                let (check, link) = CheckLink::new(py, check)?;
+                let asked = Arc::clone(&link);
+                options = options.with_check(move |name, held, next| asked.ask(name, held, next));
+                Some((check, link))
+            }
+            None => None,
+        };
         let server = py
             .detach(move || {
                 let repo = core::Repository::open(&path)?.with_lock_timeout(duration);
                 core::RepositoryServer::start_with(repo, (host, port), options)
             })
             .py()?;
-        let addr = server.local_addr();
-        Ok(PyRepositoryServer {
-            url: server.url(),
-            address: (addr.ip().to_string(), addr.port()),
-            server: Mutex::new(Some(server)),
-        })
+        Ok(PyRepositoryServer::new(server, check))
     }
 
     /// Deletes the stored commits that no ref reaches, and the temporary files that interrupted

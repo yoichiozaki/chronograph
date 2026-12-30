@@ -2,7 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// Opens the connections of a [`RemoteRepository`](super::RemoteRepository), for example with TLS (see
@@ -66,39 +66,66 @@ pub(super) fn unless_reset(option: io::Result<()>) -> io::Result<()> {
     })
 }
 
-/// Connections without TLS.
-#[derive(Default)]
-pub(super) struct Plain {
+/// Opens TCP connections without TLS, to which a [`Connector`] with a TLS library adds its own part (see
+/// the example of [`RemoteRepository`](super::RemoteRepository)).
+///
+/// Not every address of a host has to answer: `localhost` is often an IPv6 address first, and Windows takes
+/// two seconds to find out that nobody listens there. So keep the connector for all connections to a host. It
+/// begins with the address that has answered last, as long as the host still has it.
+#[derive(Debug, Default)]
+pub struct TcpConnector {
     /// The address of the host that answered last.
     preferred: Mutex<Option<SocketAddr>>,
 }
 
-impl Connector for Plain {
-    fn connect(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn Connection>> {
-        Ok(Box::new(connect((host, port), timeout, &self.preferred)?))
+impl TcpConnector {
+    /// A connector that knows no address yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A connection to the first address of `host` that answers. Each of them has the whole `timeout`.
+    pub fn open(&self, host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+        self.open_with((host, port), |address| {
+            let stream = TcpStream::connect_timeout(&address, timeout)?;
+            // (Without it, requests only take longer.)
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        })
+    }
+
+    /// [`open`](Self::open) for the sockets of another library, which `connect` opens: it gets one address
+    /// after the other until it succeeds.
+    pub fn open_with<S>(
+        &self,
+        host: impl ToSocketAddrs,
+        mut connect: impl FnMut(SocketAddr) -> io::Result<S>,
+    ) -> io::Result<S> {
+        let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
+        let mut addresses: Vec<_> = host.to_socket_addrs()?.collect();
+        let previous = *self.preferred();
+        addresses.sort_by_key(|&address| Some(address) != previous);
+        for address in addresses {
+            match connect(address) {
+                Ok(socket) => {
+                    *self.preferred() = Some(address);
+                    return Ok(socket);
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn preferred(&self) -> MutexGuard<'_, Option<SocketAddr>> {
+        self.preferred
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// Prefer the last working address only while the host still resolves to it.
-pub(super) fn connect(
-    addresses: impl ToSocketAddrs,
-    timeout: Duration,
-    preferred: &Mutex<Option<SocketAddr>>,
-) -> io::Result<TcpStream> {
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
-    let mut addresses: Vec<_> = addresses.to_socket_addrs()?.collect();
-    let previous = *preferred.lock().unwrap_or_else(PoisonError::into_inner);
-    addresses.sort_by_key(|&addr| Some(addr) != previous);
-    for addr in addresses {
-        match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(stream) => {
-                *preferred.lock().unwrap_or_else(PoisonError::into_inner) = Some(addr);
-                // (Without it, requests only take longer.)
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Err(e) => last = e,
-        }
+impl Connector for TcpConnector {
+    fn connect(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn Connection>> {
+        Ok(Box::new(self.open(host, port, timeout)?))
     }
-    Err(last)
 }

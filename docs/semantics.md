@@ -1315,7 +1315,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   which is about to become the tip. If it raises, or returns `False` (`InvalidValueError`), nothing is
   published and the ref stays where it is. After a replay on the tip of another writer the check runs again,
   on what came out. So if every writer passes the check, the ref has never named a version that fails it.
-  (The server of a repository does not check: it stores what it gets.) An index of the last version that was
+  (What clients push to a server is checked only if [the server has a check](#a-server-that-checks-what-is-pushed).)
+  An index of the last version that was
   let through moves to the next one, so a check costs what the change costs, and not the size of the graph
   ([recipe](recipes.md#guard-a-shared-branch-with-a-check), [with SHACL](shacl.md#a-gate-for-a-shared-graph)).
 - `update(name, edit)` is a **serializable** read-modify-write: `edit(tip)` returns the next version
@@ -1646,6 +1647,7 @@ graphs.example.org {
   pickled, because an `SSLContext` cannot.
 - In Rust, `RemoteRepository::with_connector(url, connector)` takes `https://` URLs. The crate has no TLS
   library: the `Connector` opens the connection with that of the application, and has to check the certificate.
+  A `TcpConnector` gives it the TCP connection below, from the address of the host that has answered last time.
 
 #### A server that checks what is pushed
 
@@ -1657,8 +1659,8 @@ ref, the snapshot that it holds (`None` for a new ref) and the one that it would
   and the text of the exception as `reason` (at most 32 KiB of it), and the ref stays where it was. `False`
   refuses, too, without a reason. No client tries again by itself.
 - **Everything else is a failure of the check**, no judgment: other exceptions, another result, and of the
-  exceptions of the library `RepositoryError`, `LimitExceededError` and `ComputationCancelledError`, which speak
-  of the server and not of the graph. The ref does not move, either, and the client gets a `RepositoryError`
+  exceptions of the library `RepositoryError`, `CommitNotFoundError`, `RefNotFoundError`, `SnapshotFormatError`,
+  `LimitExceededError` and `ComputationCancelledError`, which speak of the server and not of the graph. The ref does not move, either, and the client gets a `RepositoryError`
   that says only that the check failed. The exception goes to `sys.unraisablehook`, which prints it on the
   server, and the server goes on.
 - The check runs once for each move, when the commits are stored and before the ref is locked. If the ref has
@@ -1671,6 +1673,14 @@ ref, the snapshot that it holds (`None` for a new ref) and the one that it would
   `RepositoryError` and does not know the outcome, while the check goes on, and the ref moves if it accepts.
   Pushing again tells, and asks no second time if the ref has moved.
 - The commits of a push that was refused stay in the repository, without a ref, until `gc` deletes them.
+- **The server loads both versions into its memory**, the first time with their whole history. It keeps what the
+  refs hold after a check, because the next push builds on it, and nothing that was refused. So an index that the
+  check has made of the version accepted last can follow with `at` if its
+  `version_id` is that of `held`. It is another one if somebody else has moved the ref, after a new start, and
+  when all these versions together have more than ten million nodes and edges: then the server lets go of the
+  refs that were pushed to longest ago.
+- The server object owns the check. After `stop()` or a `with` block, pushes in progress still get their answer.
+  If the object is just dropped, one that has yet to be checked fails.
 - **Only clients of the server are checked.** Whoever has the files, such as another `Repository` for the same
   directory, moves refs without being asked; `publish` and `transaction` have [their own `check`](#repositories).
 
@@ -1936,7 +1946,7 @@ in a conflict are exact, also in a pickle: with them a change can be made again 
   owned references to their data.
 - A `Repository` handle can be shared by threads; several handles and processes can use one
   repository at once (see [Repositories](#repositories)). A `RepositoryServer` serves each
-  connection on its own thread, without the interpreter.
+  connection on its own thread, and needs the interpreter only for its `check`.
 - On free-threaded CPython (3.14t, 3.15t) the extension runs without the GIL; the guarantees above
   are unchanged and tested under contention.
 - The [algorithm library](library.md)'s closeness, harmonic and betweenness centralities (and the

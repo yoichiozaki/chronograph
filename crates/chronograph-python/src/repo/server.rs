@@ -1,33 +1,79 @@
 //! ``RepositoryServer``: a repository for other processes and machines.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chronograph_core as core;
 use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
+use pyo3::types::{PyWeakrefMethods, PyWeakrefReference};
 
 use super::seconds;
 use crate::cancel::{self, Compute};
 use crate::{PySnapshot, arg, cannot_pickle, exc, type_name};
 
-/// Asks `check` whether ref `name` may move from `held` to `next`: `Err` with its reason if not. If it
-/// fails instead, the interpreter reports that, and the server learns of it by a panic.
-pub(super) fn ask(
-    check: &Py<PyAny>,
-    name: &str,
-    held: Option<&core::Snapshot>,
-    next: &core::Snapshot,
-) -> Result<(), String> {
-    // (A server thread can outlive the interpreter.)
-    let answer = Python::try_attach(|py| {
-        let check = check.bind(py);
-        judge(check, name, held, next).map_err(|e| e.write_unraisable(py, Some(check)))
-    });
-    match answer {
-        Some(Ok(judgment)) => judgment,
-        // Without a message: the interpreter has written what there is to say.
-        _ => std::panic::resume_unwind(Box::new("the check failed")),
+/// The function that a server asks. The `PyRepositoryServer` owns it, and the garbage collector sees that: so a
+/// server that only its own check refers to is garbage.
+#[pyclass(name = "_ServerCheck", module = "chronograph", frozen, weakref)]
+pub(super) struct ServerCheck {
+    function: Py<PyAny>,
+}
+
+#[pymethods]
+impl ServerCheck {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.function)
+    }
+}
+
+/// What the threads of a server know of its [`ServerCheck`].
+pub(super) struct CheckLink {
+    weak: Py<PyWeakrefReference>,
+    /// Set when the server is stopped: requests in progress still need the check, and the server object may
+    /// go before they end.
+    kept: OnceLock<Py<ServerCheck>>,
+}
+
+impl CheckLink {
+    pub(super) fn new(
+        py: Python<'_>,
+        function: Py<PyAny>,
+    ) -> PyResult<(Py<ServerCheck>, Arc<CheckLink>)> {
+        let check = Bound::new(py, ServerCheck { function })?;
+        let link = CheckLink {
+            weak: PyWeakrefReference::new(&check)?.unbind(),
+            kept: OnceLock::new(),
+        };
+        Ok((check.unbind(), Arc::new(link)))
+    }
+
+    fn function<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
+        let check = match self.kept.get() {
+            Some(check) => check.bind(py).clone(),
+            None => self.weak.bind(py).upgrade_as().ok().flatten()?,
+        };
+        Some(check.get().function.bind(py).clone())
+    }
+
+    /// Asks the check whether ref `name` may move from `held` to `next`: `Err` with its reason if not. If it
+    /// fails instead, the interpreter reports that, and the server learns of it by a panic.
+    pub(super) fn ask(
+        &self,
+        name: &str,
+        held: Option<&core::Snapshot>,
+        next: &core::Snapshot,
+    ) -> Result<(), String> {
+        // (A server thread can outlive the interpreter, and the server object.)
+        let answer = Python::try_attach(|py| {
+            let check = self.function(py).ok_or(())?;
+            judge(&check, name, held, next).map_err(|e| e.write_unraisable(py, Some(&check)))
+        });
+        match answer {
+            Some(Ok(judgment)) => judgment,
+            // Without a message: the interpreter has written what there is to say.
+            _ => std::panic::resume_unwind(Box::new("the check failed")),
+        }
     }
 }
 
@@ -62,29 +108,65 @@ fn judge(
     }
 }
 
-/// Whether an exception of a check is a judgment of the graph. Those of the library that tell of files, of a
-/// limit or of a cancellation are none: the check has not come to its end.
+/// Whether an exception of a check is a judgment of the graph. Those of the library that tell of a repository, of
+/// files, of a limit or of a cancellation are none: the check has not come to its end.
 fn rejects(py: Python<'_>, e: &PyErr) -> bool {
     (e.is_instance_of::<PyValueError>(py) || e.is_instance_of::<exc::ChronographError>(py))
         && !e.is_instance_of::<exc::RepositoryError>(py)
+        && !e.is_instance_of::<exc::SnapshotFormatError>(py)
+        && !e.is_instance_of::<exc::CommitNotFoundError>(py)
+        && !e.is_instance_of::<exc::RefNotFoundError>(py)
         && !e.is_instance_of::<exc::LimitExceededError>(py)
         && !e.is_instance_of::<exc::ComputationCancelledError>(py)
 }
 
 /// A running ``Repository.serve`` server. ``url`` is what clients pass to
 /// ``RemoteRepository``; ``stop()``, leaving a ``with`` block, or garbage collection stops it
-/// (requests in progress complete on their own threads), and ``drain()`` stops it and waits for
-/// the requests in progress. ``wait()`` blocks until another thread stops it, so a program whose
+/// (requests in progress complete on their own threads, but a push that has yet to be checked fails
+/// after a garbage collection), and ``drain()`` stops it and waits for the requests in progress. ``wait()`` blocks until another thread stops it, so a program whose
 /// only job is to serve can end with ``server.wait()`` (Ctrl+C interrupts it) followed by
 /// ``server.drain()``.
 #[pyclass(name = "RepositoryServer", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyRepositoryServer {
-    pub(super) server: Mutex<Option<core::RepositoryServer>>,
-    pub(super) url: String,
-    pub(super) address: (String, u16),
+    server: Mutex<Option<Running>>,
+    url: String,
+    address: (String, u16),
+    check: Option<Py<ServerCheck>>,
+}
+
+struct Running {
+    server: core::RepositoryServer,
+    link: Option<Arc<CheckLink>>,
 }
 
 impl PyRepositoryServer {
+    pub(super) fn new(
+        server: core::RepositoryServer,
+        check: Option<(Py<ServerCheck>, Arc<CheckLink>)>,
+    ) -> PyRepositoryServer {
+        let address = server.local_addr();
+        let (check, link) = check.unzip();
+        PyRepositoryServer {
+            url: server.url(),
+            address: (address.ip().to_string(), address.port()),
+            server: Mutex::new(Some(Running { server, link })),
+            check,
+        }
+    }
+
+    /// The server, if it runs. From now on, its threads own the check.
+    fn take(&self, py: Python<'_>) -> Option<core::RepositoryServer> {
+        let running = self
+            .server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()?;
+        if let (Some(link), Some(check)) = (running.link, &self.check) {
+            let _ = link.kept.set(check.clone_ref(py));
+        }
+        Some(running.server)
+    }
+
     fn is_running(&self) -> bool {
         self.server
             .lock()
@@ -117,12 +199,7 @@ impl PyRepositoryServer {
     /// Stops accepting connections (idempotent). Requests in progress complete on their own
     /// threads; see ``drain`` to wait for them.
     fn stop(&self, py: Python<'_>) {
-        let server = self
-            .server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(server) = server {
+        if let Some(server) = self.take(py) {
             py.detach(move || server.stop());
         }
     }
@@ -142,12 +219,7 @@ impl PyRepositoryServer {
     ) -> PyResult<bool> {
         let timeout = seconds("timeout", timeout, false)?;
         cancel::check(py)?;
-        let server = self
-            .server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        match server {
+        match self.take(py) {
             Some(server) => py.compute(move || server.drain(timeout)),
             None => Ok(true),
         }
@@ -200,6 +272,11 @@ impl PyRepositoryServer {
         let _ = (exc_type, exc_value, traceback);
         self.stop(py);
         false
+    }
+
+    /// Without a ``__clear__``: a cycle through the check is broken at the other objects in it.
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.check)
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {

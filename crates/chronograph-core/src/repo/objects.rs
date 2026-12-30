@@ -462,7 +462,7 @@ impl Repository {
     /// through another version than the one remembered (a history built independently, with equal
     /// commits), what follows on it is left out, `load` rebuilds it on the remembered one, and
     /// `None` is returned (unless the tip's commit is remembered).
-    fn remember(&self, snapshot: &Snapshot) -> Option<Remembered> {
+    pub(crate) fn remember(&self, snapshot: &Snapshot) -> Option<Remembered> {
         let _finish = Aside::new();
         let tip = &snapshot.inner.meta;
         let mut loaded = self.loaded();
@@ -495,6 +495,11 @@ impl Repository {
             }
         }
         loaded.get(&known_id(tip)).cloned()
+    }
+
+    /// How many versions are remembered.
+    pub(crate) fn remembered(&self) -> usize {
+        self.loaded().len()
     }
 
     /// Forgets the remembered versions (see the type documentation), releasing their memory. What is
@@ -580,6 +585,21 @@ impl Repository {
     pub fn load(&self, id: CommitId) -> Result<Snapshot> {
         let (snapshot, version) = self.version(id)?;
         Ok(snapshot.rewind(&version))
+    }
+
+    /// [`Repository::load`] for a commit that nobody may ever need again: it is not remembered, so its memory
+    /// is gone with the snapshot.
+    pub(crate) fn load_aside(&self, id: CommitId) -> Result<Snapshot> {
+        let mut objects = HashMap::new();
+        loop {
+            let known = self.loaded().get(&id).cloned();
+            if let Some((snapshot, version)) = known {
+                return Ok(snapshot.rewind(&version));
+            }
+            if let Some(tip) = self.rebuild(id, &mut objects)? {
+                return Ok(tip);
+            }
+        }
     }
 
     /// The remembered version of commit `id`; if there is none, it is rebuilt first.

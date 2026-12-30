@@ -1,14 +1,12 @@
 //! Connections with TLS, which the modules ``socket`` and ``ssl`` of Python make.
 
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use chronograph_core as core;
-use core::{Connection, Connector};
-use pyo3::exceptions::{
-    PyBlockingIOError, PyBrokenPipeError, PyConnectionAbortedError, PyConnectionRefusedError,
-    PyConnectionResetError, PyOSError, PyTimeoutError, PyTypeError,
-};
+use core::{Connection, Connector, TcpConnector};
+use pyo3::exceptions::{PyOSError, PyTimeoutError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
@@ -21,6 +19,7 @@ const PIECE: usize = 64 << 10;
 /// Opens connections with an ``ssl.SSLContext``.
 pub(super) struct Tls {
     context: Py<PyAny>,
+    tcp: TcpConnector,
 }
 
 impl Tls {
@@ -39,16 +38,18 @@ impl Tls {
         };
         Ok(Tls {
             context: context.unbind(),
+            tcp: TcpConnector::new(),
         })
     }
 }
 
 impl Connector for Tls {
     fn connect(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn Connection>> {
-        attached(|py| {
-            let socket = py
-                .import("socket")?
-                .call_method1("create_connection", ((host, port), limit(timeout)))?;
+        let socket = (self.tcp).open_with((host, port), |address| {
+            attached(|py| Ok(open(py, address, timeout)?.unbind()))
+        })?;
+        let secure = attached(|py| {
+            let socket = socket.bind(py);
             // Certificates have no dot behind the name, which only tells resolvers that it is complete.
             let name = host.strip_suffix('.').unwrap_or(host);
             let options = PyDict::new(py);
@@ -58,7 +59,7 @@ impl Connector for Tls {
             let wrapped =
                 self.context
                     .bind(py)
-                    .call_method("wrap_socket", (&socket,), Some(&options));
+                    .call_method("wrap_socket", (socket,), Some(&options));
             let secure = match wrapped {
                 Ok(secure) => secure,
                 Err(e) => {
@@ -69,16 +70,38 @@ impl Connector for Tls {
             // If the other side is gone already, `wrap_socket` returns without a handshake.
             if secure.call_method0("version")?.is_none() {
                 secure.call_method0("close")?;
-                return Err(PyConnectionResetError::new_err(
-                    "the connection was closed before the TLS handshake",
-                ));
+                return Ok(None);
             }
-            Ok(Box::new(Secure {
-                socket: Some(secure.unbind()),
-                wait: None,
-            }) as Box<dyn Connection>)
-        })
+            Ok(Some(secure.unbind()))
+        })?;
+        if secure.is_none() {
+            let why = "the connection was closed before the TLS handshake";
+            return Err(io::Error::new(io::ErrorKind::ConnectionReset, why));
+        }
+        Ok(Box::new(Secure {
+            socket: secure,
+            wait: None,
+        }))
     }
+}
+
+/// A ``socket.socket`` that is connected to `address`. It waits as long as `timeout` for anything else, too.
+fn open(py: Python<'_>, address: SocketAddr, timeout: Duration) -> PyResult<Bound<'_, PyAny>> {
+    let module = py.import("socket")?;
+    let host = match address {
+        SocketAddr::V6(a) if a.scope_id() != 0 => format!("{}%{}", a.ip(), a.scope_id()),
+        _ => address.ip().to_string(),
+    };
+    let target = ((host, address.port()), limit(timeout));
+    let socket = module.call_method1("create_connection", target)?;
+    // As for connections without TLS: without it, requests only take longer.
+    let option = (
+        module.getattr("IPPROTO_TCP")?,
+        module.getattr("TCP_NODELAY")?,
+        1,
+    );
+    let _ = socket.call_method1("setsockopt", option);
+    Ok(socket)
 }
 
 /// A connected ``ssl.SSLSocket``.
@@ -91,10 +114,9 @@ struct Secure {
 
 impl Secure {
     fn with<T>(&self, f: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<T>) -> io::Result<T> {
-        attached(|py| match &self.socket {
-            Some(socket) => f(socket.bind(py)),
-            None => Err(PyOSError::new_err("the connection is closed")),
-        })
+        let closed = || io::Error::other("the connection is closed");
+        let socket = self.socket.as_ref().ok_or_else(closed)?;
+        attached(|py| f(socket.bind(py)))
     }
 }
 
@@ -155,52 +177,44 @@ fn attached<T>(f: impl FnOnce(Python<'_>) -> PyResult<T>) -> io::Result<T> {
         .unwrap_or_else(|| Err(io::Error::other("the interpreter is shutting down")))
 }
 
-/// The error of the library for an exception of ``socket`` and ``ssl``.
+/// The error of the library for an exception of ``socket`` and ``ssl``. Any other one, such as that of a signal
+/// handler or one that another thread has sent, ends the whole call.
 fn failure(py: Python<'_>, e: PyErr) -> io::Error {
-    let is_ssl = |names: &[&str]| {
-        let Ok(ssl) = py.import("ssl") else {
-            return false;
-        };
-        names
-            .iter()
-            .any(|name| matches!(ssl.getattr(*name), Ok(class) if e.is_instance(py, &class)))
+    let text = e.value(py).to_string();
+    let ssl = py.import("ssl").ok();
+    let is = |name: &str| {
+        let class = ssl.as_ref().and_then(|ssl| ssl.getattr(name).ok());
+        class.is_some_and(|class| e.is_instance(py, &class))
     };
-    let kind = if is_ssl(&["SSLWantReadError", "SSLWantWriteError"])
-        || e.is_instance_of::<PyBlockingIOError>(py)
-    {
-        io::ErrorKind::WouldBlock
-    } else if is_ssl(&["SSLEOFError", "SSLZeroReturnError"]) {
-        io::ErrorKind::UnexpectedEof
-    } else if e.is_instance_of::<PyConnectionResetError>(py) {
-        io::ErrorKind::ConnectionReset
-    } else if e.is_instance_of::<PyConnectionAbortedError>(py) {
-        io::ErrorKind::ConnectionAborted
-    } else if e.is_instance_of::<PyConnectionRefusedError>(py) {
-        io::ErrorKind::ConnectionRefused
-    } else if e.is_instance_of::<PyBrokenPipeError>(py) {
-        io::ErrorKind::BrokenPipe
-    } else {
-        let known = e.is_instance_of::<PyOSError>(py)
-            && (is_ssl(&["SSLError"])
-                || e.value(py)
-                    .getattr("errno")
-                    .is_ok_and(|errno| !errno.is_none()));
-        // The main thread never lets a socket wait. So anything else there, a TimeoutError without a
-        // number included, comes from the handler of a signal: it ends the whole call.
-        let e = if known {
-            e
-        } else {
-            match cancel::raised(py, e) {
-                Some(e) => e,
-                None => return io::ErrorKind::WouldBlock.into(),
-            }
-        };
-        let kind = if e.is_instance_of::<PyTimeoutError>(py) {
-            io::ErrorKind::TimedOut
+    if is("SSLError") {
+        let kind = if is("SSLWantReadError") || is("SSLWantWriteError") {
+            io::ErrorKind::WouldBlock
+        } else if is("SSLEOFError") || is("SSLZeroReturnError") {
+            io::ErrorKind::UnexpectedEof
         } else {
             io::ErrorKind::Other
         };
-        return io::Error::new(kind, e.value(py).to_string());
-    };
-    io::Error::new(kind, e.value(py).to_string())
+        return io::Error::new(kind, text);
+    }
+    if let Some(number) = number(py, &e) {
+        return io::Error::from_raw_os_error(number);
+    }
+    // The main thread never lets a socket wait. So a `TimeoutError` there comes from the handler of a signal.
+    if e.is_instance_of::<PyTimeoutError>(py) && !cancel::handles_signals(py).unwrap_or(false) {
+        return io::Error::new(io::ErrorKind::TimedOut, text);
+    }
+    if cancel::raise_in_the_end(py, e) {
+        io::ErrorKind::WouldBlock.into()
+    } else {
+        io::Error::other(text)
+    }
+}
+
+/// The number that the operating system has given an ``OSError``.
+fn number(py: Python<'_>, e: &PyErr) -> Option<i32> {
+    if !e.is_instance_of::<PyOSError>(py) {
+        return None;
+    }
+    let of = |name| e.value(py).getattr(name).ok()?.extract().ok();
+    ["winerror", "errno"].into_iter().find_map(of)
 }

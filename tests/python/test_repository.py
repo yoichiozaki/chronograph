@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import ctypes
 import errno
+import gc
 import hashlib
 import http.server
 import io
@@ -31,6 +33,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import weakref
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -1649,6 +1652,64 @@ class Https(RepoTest):
         with self.assertRaisesRegex(cg.RepositoryError, "token"):
             cg.RemoteRepository(proxy.url, context=ssl.create_default_context(cafile=self.authority)).refs()
 
+    def test_errors_have_the_number_of_the_system(self) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            port = listener.getsockname()[1]
+        numbers = []
+        for scheme in ("http", "https"):
+            with self.assertRaises(cg.RepositoryError) as refused:
+                cg.RemoteRepository(f"{scheme}://127.0.0.1:{port}").refs()
+            numbers.append(refused.exception.errno)
+        self.assertEqual(numbers[0], numbers[1])
+        self.assertIn(numbers[1], (errno.ECONNREFUSED, 10061))
+        proxy = self.proxy()
+        proxy.breaks = ["answer"] * 5
+        with self.assertRaises(cg.RepositoryError) as failed:
+            cg.RemoteRepository(proxy.url).refs()
+        self.assertIsNone(failed.exception.errno)  # a certificate, of which only OpenSSL has an opinion
+
+    def test_an_exception_that_another_thread_sends_comes_out(self) -> None:
+        class Stop(BaseException):
+            pass
+
+        proxy = self.proxy()
+        proxy.silent = "answer"
+        remote, seen = self.remote(proxy), []
+
+        def work() -> None:
+            try:
+                remote.refs()
+            except BaseException as error:
+                seen.append(type(error))
+
+        thread = threading.Thread(target=work)
+        thread.start()
+        self.assertTrue(proxy.reached.wait(60))
+        assert thread.ident is not None
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), ctypes.py_object(Stop))
+        proxy.over.set()
+        thread.join(60)
+        self.assertEqual(seen, [Stop])
+
+    def test_the_address_that_has_answered_is_the_first_next_time(self) -> None:
+        proxy, connect = self.proxy(), socket.create_connection
+        port = proxy.server_address[1]
+        tried: list[str] = []
+
+        def recorded(address: tuple[str, int], *rest: Any) -> socket.socket:
+            if address[1] == port:
+                tried.append(address[0])
+            return connect(address, *rest)
+
+        remote = self.remote(proxy)
+        with mock.patch.object(socket, "create_connection", recorded):
+            remote.refs()
+            # (Where "localhost" has two addresses, ::1 has not answered.)
+            self.assertEqual(tried[-1], "127.0.0.1")
+            tried.clear()
+            remote.refs()
+        self.assertEqual(tried, ["127.0.0.1"])
+
     def test_arguments(self) -> None:
         context = ssl.create_default_context()
         with self.assertRaisesRegex(cg.InvalidValueError, "context is for https://"):
@@ -1793,6 +1854,9 @@ class Https(RepoTest):
             status, _, err = run("fetch", "--ca-file", file, clone, proxy.url)
             self.assertEqual(status, 2)
             self.assertIn(file.name, err)
+        self.assertEqual(
+            run("fetch", "--ca-file", "", clone, proxy.url), (2, "", "error: --ca-file must not be empty\n")
+        )
 
 
 class CheckedPushes(RepoTest):
@@ -1841,6 +1905,9 @@ class CheckedPushes(RepoTest):
             KeyError(secret),
             OSError(secret),
             cg.RepositoryError(secret),
+            cg.CommitNotFoundError(secret),
+            cg.RefNotFoundError(secret),
+            cg.SnapshotFormatError(secret),
             cg.LimitExceededError(secret),
             cg.ComputationCancelledError(secret),
             SystemExit(secret),
@@ -1876,7 +1943,7 @@ class CheckedPushes(RepoTest):
         origin, clone, server = self.served(check)
         tip = clone.get_ref("main")
         assert tip is not None
-        with self.assertRaisesRegex(cg.RepositoryError, "time"):
+        with self.assertRaisesRegex(cg.RepositoryError, 'timed out: .*; it may still move ref "main"'):
             clone.push(cg.RemoteRepository(server.url, timeout=1), "main")
         self.assertNotEqual(origin.get_ref("main"), tip)
         # Others can push to other refs meanwhile, and the check goes on without its client.
@@ -1886,6 +1953,71 @@ class CheckedPushes(RepoTest):
         go.set()
         self.assertTrue(server.drain(60))
         self.assertEqual(origin.get_ref("main"), tip)
+
+    def test_a_server_that_has_lost_a_commit_says_so(self) -> None:
+        asked: list[str] = []
+
+        def check(name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> None:
+            asked.append(name)
+
+        origin = self.repo("origin")
+        root = origin.publish("main", cg.Graph().commit("root"), base=None).commit_id
+        with origin.transaction("main") as g:
+            g.add_node("next")
+        clone, held = cg.Repository.clone_from(origin, self.root / "clone"), origin.get_ref("main")
+        with clone.transaction("main") as g:
+            g.add_node("pushed")
+        (origin.path / "objects" / root[:2] / root[2:]).unlink()
+        with origin.serve(check=check) as server:
+            remote = cg.RemoteRepository(server.url)
+            with self.assertRaisesRegex(cg.RepositoryError, f"the server has lost commit {root}"):
+                clone.push(remote, "main")
+            self.assertEqual((asked, origin.get_ref("main")), ([], held))
+            self.assertTrue(origin.repair(clone).left.ok)
+            clone.push(remote, "main")
+        self.assertEqual((asked, origin.refs()), (["main"], clone.refs()))
+
+    def test_a_server_that_only_its_check_refers_to_is_garbage(self) -> None:
+        class Catalog:
+            def __init__(self, repo: cg.Repository) -> None:
+                self.server = repo.serve(check=self.check)
+
+            def check(self, name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> bool:
+                return self.server.running
+
+        catalog = Catalog(self.repo("origin"))
+        address, server = catalog.server.address, weakref.ref(catalog.server)
+        del catalog
+        gc.collect()
+        self.assertIsNone(server())
+        with self.assertRaises(OSError):
+            socket.create_connection(address, timeout=1)
+
+    def test_a_push_in_progress_is_checked_when_the_server_object_has_gone(self) -> None:
+        origin = self.repo("origin")
+        base = origin.publish("main", cg.Graph().commit("base"), base=None)
+        asked: list[str | None] = []
+
+        def check(name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> None:
+            assert held is not None
+            asked.append(held.message)
+            if len(asked) == 1:
+                # The ref moves, so the server asks again.
+                origin.update_ref("main", between.commit_id, expected=base.commit_id)
+                servers.pop().stop()
+
+        servers = [origin.serve(check=check)]
+        remote, server = cg.RemoteRepository(servers[0].url), weakref.ref(servers[0])
+        clone = cg.Repository.clone_from(remote, self.root / "clone")
+        for message in ("between", "last"):
+            with clone.transaction("main", message=message) as g:
+                g.add_node(message)
+        last = clone.checkout("main")
+        between = last.parent()
+        assert between is not None
+        self.assertEqual(clone.push(remote, "main"), last.commit_id)
+        self.assertEqual((asked, server()), (["base", "between"], None))
+        self.assertEqual(origin.get_ref("main"), last.commit_id)
 
     def test_command_line_server_with_shapes(self) -> None:
         shapes = self.root / "shapes.ttl"
@@ -1919,12 +2051,17 @@ class CheckedPushes(RepoTest):
             self.assertIn("the graph does not conform to the shapes", err)
             self.assertEqual(err.count("a price is missing"), 3, err)
             self.assertIn("and 2 more", err)
-            plain = cg.Graph()
+            good = rdf.parse(prefix + "ex:i a ex:Item ; ex:price 1 .", "turtle")
+            plain, weighted, isolated, attributed = cg.Graph(), good.branch(), good.branch(), good.branch()
             plain.add_node("no IRI")
-            status, err = push(plain.commit("x"), "plain")
-            self.assertEqual(status, 1, err)
-            self.assertIn("only RDF is taken here", err)
-            status, err = push(rdf.parse(prefix + "ex:i a ex:Item ; ex:price 1 .", "turtle"), "good")
+            weighted.add_parallel_edge("http://example.org/i", "http://example.org/Item", 7, key="http://example.org/p")
+            isolated.add_node("http://example.org/alone")
+            attributed.set_node_attr("http://example.org/i", "color", "red")
+            for name, graph in {"a": plain, "b": weighted, "c": isolated, "d": attributed}.items():
+                status, err = push(graph.commit("x"), name)
+                self.assertEqual(status, 1, (name, err))
+                self.assertIn("only RDF is taken here", err)
+            status, err = push(good, "good")
             self.assertEqual(status, 0, err)
         finally:
             proc.terminate()

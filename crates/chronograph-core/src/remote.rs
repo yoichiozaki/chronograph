@@ -88,5 +88,5 @@ use crate::{
     repo::{Remote, Repository},
 };
 pub use client::RemoteRepository;
-pub use connect::{Connection, Connector};
+pub use connect::{Connection, Connector, TcpConnector};
 pub use server::{RepositoryServer, ServerOptions};

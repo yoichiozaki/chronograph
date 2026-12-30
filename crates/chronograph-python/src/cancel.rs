@@ -36,14 +36,15 @@ const OBJECTS: u32 = 1024;
 static BLOCK: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 thread_local! {
-    /// The exception that a signal handler has raised during the computation of this thread.
+    /// The exception that a signal handler, or other code of Python, has raised during the computation of
+    /// this thread.
     static RAISED: RefCell<Option<PyErr>> = const { RefCell::new(None) };
     /// Whether this is the main thread of the process with this ID (after a fork, it is the one
     /// that forked).
     static MAIN: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
 }
 
-fn handles_signals(py: Python<'_>) -> PyResult<bool> {
+pub(crate) fn handles_signals(py: Python<'_>) -> PyResult<bool> {
     let process = std::process::id();
     if let Some((known, main)) = MAIN.get()
         && known == process
@@ -229,17 +230,14 @@ fn ask() -> bool {
     })
 }
 
-/// What the handler of a signal has raised while the main thread ran code of the standard library in the
-/// middle of a computation: it ends the computation. Gives it back in other threads, where no handler
-/// runs.
-pub(crate) fn raised(py: Python<'_>, e: PyErr) -> Option<PyErr> {
-    if !handles_signals(py).unwrap_or(false) {
-        return Some(e);
-    }
+/// Raises, in place of the result of the computation that this thread is in the middle of, what code of the
+/// standard library has raised there: in the main thread the exception of a signal handler, in others one that
+/// another thread has sent. Whether the computation ends by itself; otherwise it needs an error to end with.
+pub(crate) fn raise_in_the_end(py: Python<'_>, e: PyErr) -> bool {
     RAISED.with_borrow_mut(|raised| {
         raised.get_or_insert(e);
     });
-    None
+    handles_signals(py).unwrap_or(false)
 }
 
 /// What stopped a computation: an exception of a signal handler, or else a token.
@@ -294,11 +292,12 @@ impl Compute for Python<'_> {
     fn compute<T: Send>(self, f: impl FnOnce() -> T + Send) -> PyResult<T> {
         let tokens = block(self)?.map_or_else(Vec::new, |block| block.tokens());
         let main = handles_signals(self)?;
-        if tokens.is_empty() && !main {
-            return Ok(self.detach(f));
-        }
-        let done = self.detach(|| cancel::run_while(&tokens, PAUSE, move || !main || ask(), f));
-        // A handler can also have raised just before the end (see [`raised`]).
+        let done = if tokens.is_empty() && !main {
+            Ok(self.detach(f))
+        } else {
+            self.detach(|| cancel::run_while(&tokens, PAUSE, move || !main || ask(), f))
+        };
+        // Also just before the end, or in a thread that nothing stops (see [`raise_in_the_end`]).
         match RAISED.take() {
             Some(e) => Err(e),
             None => done.map_err(reason),

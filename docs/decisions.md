@@ -4094,6 +4094,11 @@ order.
      - **A push is judged before the ref is locked**, so that a check that takes long keeps nobody else from pushing, and again if the ref has
        moved. Nothing is sent to the client meanwhile. Interim responses (`102`) would keep the connection of our client alive but not that
        of the proxies between, whose timeouts have to be set all the same.
+     - **What was refused leaves no trace in memory.** Whoever may push could otherwise fill the memory of the server with graphs that it does not
+       take. What a ref holds stays, or each push would read the whole history of its ref again; other refs are read again after sixteen more
+       checks, which is the price of a memory with a bound.
+     - **The threads of a server know its check only by a weak reference.** A check is often a method of the object that has the server. With a
+       plain reference the garbage collector could never tell that nobody else has the two, and the server would run for ever.
      - **Only a judgment refuses.** A `ValueError` or an error of the library about the graph is one, and its text goes to the client. Everything else that
        a check raises is a mistake of the server's owner: the ref stays, the text stays on the server, and the client learns
        only that the check failed.
