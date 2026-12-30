@@ -260,7 +260,7 @@ pub(crate) fn changed_values<S: Slot, T: PartialEq>(
             out.push((names.arc(h), x, y));
         }
     });
-    out.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+    cancel::sort_by(&mut out, |x, y| x.0.cmp(&y.0));
     Ok(out)
 }
 

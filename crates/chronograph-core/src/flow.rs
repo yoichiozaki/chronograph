@@ -1017,7 +1017,7 @@ impl MaxFlow {
             .iter()
             .map(|(h, _)| names.arc(h as Handle))
             .collect();
-        out.sort_unstable();
+        cancel::sort(&mut out);
         out
     }
 
@@ -1044,7 +1044,7 @@ impl MaxFlow {
                 }
             }
         }
-        out.sort_unstable();
+        cancel::sort(&mut out);
         out
     }
 

@@ -1032,7 +1032,7 @@ impl CoreNumbers {
             .filter(|(_, e)| e.is_some_and(|e| e.core >= k))
             .map(|(h, _)| names.arc(h as Handle))
             .collect();
-        out.sort_unstable();
+        crate::cancel::sort(&mut out);
         out
     }
 
@@ -1054,7 +1054,7 @@ impl CoreNumbers {
             .iter()
             .filter_map(|(h, e)| e.map(|e| (names.arc(h as Handle), e.core)))
             .collect();
-        out.sort_unstable();
+        crate::cancel::sort(&mut out);
         out
     }
 

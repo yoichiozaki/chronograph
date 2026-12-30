@@ -1179,7 +1179,7 @@ impl Dominators {
                 out.push((names.arc(h as Handle), names.arc(n.idom)));
             }
         });
-        out.sort_unstable();
+        crate::cancel::sort(&mut out);
         out
     }
 

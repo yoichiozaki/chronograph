@@ -216,11 +216,11 @@ pub fn strongly_connected_components(snapshot: &Snapshot) -> Vec<Vec<Arc<str>>> 
         .into_iter()
         .map(|comp| {
             let mut ids: Vec<Arc<str>> = comp.into_iter().map(|h| names.arc(h)).collect();
-            ids.sort_unstable();
+            cancel::sort(&mut ids);
             ids
         })
         .collect();
-    out.sort_unstable_by(|a, b| a[0].cmp(&b[0]));
+    cancel::sort_by(&mut out, |a, b| a[0].cmp(&b[0]));
     out
 }
 
@@ -475,7 +475,7 @@ pub fn bridges(snapshot: &Snapshot) -> Result<Vec<(Arc<str>, Arc<str>)>> {
             if x <= y { (x, y) } else { (y, x) }
         })
         .collect();
-    out.sort_unstable();
+    cancel::sort(&mut out);
     Ok(out)
 }
 
@@ -500,7 +500,7 @@ pub fn articulation_points(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
     let names = snapshot.names();
     let (_, points) = low_links(snapshot);
     let mut out: Vec<Arc<str>> = points.into_iter().map(|h| names.arc(h)).collect();
-    out.sort_unstable();
+    cancel::sort(&mut out);
     Ok(out)
 }
 
@@ -594,6 +594,6 @@ fn lengauer_tarjan(slots: impl Slots, snapshot: &Snapshot, r: Handle) -> Vec<(Ar
     let mut out: Vec<(Arc<str>, Arc<str>)> = (2..=n)
         .map(|w| (names.arc(vertex[w]), names.arc(vertex[idom[w] as usize])))
         .collect();
-    out.sort_unstable();
+    cancel::sort(&mut out);
     out
 }

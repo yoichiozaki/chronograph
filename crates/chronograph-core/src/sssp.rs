@@ -752,7 +752,7 @@ impl ShortestPaths {
             .iter()
             .map(|(h, l)| (names.arc(h as Handle), l.dist()))
             .collect();
-        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        crate::cancel::sort_by(&mut out, |a, b| a.0.cmp(&b.0));
         out
     }
 
@@ -768,7 +768,7 @@ impl ShortestPaths {
             .filter(|(_, l)| l.pred != NO_HANDLE)
             .map(|(h, l)| (names.arc(h as Handle), names.arc(l.pred)))
             .collect();
-        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        crate::cancel::sort_by(&mut out, |a, b| a.0.cmp(&b.0));
         out
     }
 

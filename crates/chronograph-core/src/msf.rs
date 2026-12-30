@@ -951,7 +951,7 @@ impl SpanningForest {
                 });
             }
         });
-        out.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        cancel::sort_by(&mut out, |a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         out
     }
 
@@ -1023,7 +1023,7 @@ impl SpanningForest {
                 }
             })
             .collect();
-        out.sort_unstable();
+        cancel::sort(&mut out);
         Ok(out)
     }
 
@@ -1124,7 +1124,7 @@ mod tests {
                 });
             }
         });
-        out.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        cancel::sort_by(&mut out, |a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         out
     }
 

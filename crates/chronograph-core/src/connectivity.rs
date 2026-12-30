@@ -723,11 +723,11 @@ impl Components {
         let mut out: Vec<Vec<Arc<str>>> = groups
             .into_values()
             .map(|mut g| {
-                g.sort_unstable();
+                crate::cancel::sort(&mut g);
                 g
             })
             .collect();
-        out.sort_unstable_by(|a, b| a[0].cmp(&b[0]));
+        crate::cancel::sort_by(&mut out, |a, b| a[0].cmp(&b[0]));
         out
     }
 
