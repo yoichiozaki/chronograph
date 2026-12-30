@@ -517,63 +517,66 @@ impl<'s> Translator<'s> {
         Ok((g.op, g.filters, g.scope))
     }
 
+    /// Adds an element. This is on the stack once for each level of nesting, so whatever an element needs
+    /// is in a function of its own.
     fn element(&mut self, e: &Elem, g: &mut Partial) -> Result<()> {
         match e {
             Elem::Triples(ts) => self.triples(ts, g),
-            Elem::Filter(f) => {
-                let f = self.expr(f)?;
-                g.filters.push(f);
-            }
-            Elem::Optional(p) => {
-                // Only the filters of the group itself see the solutions before it (section 18.2.2.6).
-                let (a, filters, scope) = self.parts(p)?;
-                g.scope.append(scope);
-                let condition = (!filters.is_empty()).then_some(CExpr::And(filters));
-                g.then(left_join(a, condition));
-            }
-            Elem::Minus(p) => {
-                let (a, _) = self.scoped_group(p)?;
-                g.then(Step::Minus(a));
-            }
-            Elem::Union(groups) => {
-                let u = self.union(groups, &mut g.scope)?;
-                g.join(u);
-            }
-            Elem::Graph(name, p) => {
-                g.scope.extend(name.var());
-                let name = self.name(name);
-                let (inner, scope) = self.scoped_group(p)?;
-                g.scope.append(scope);
-                g.join(Op::Graph(name, Box::new(inner)));
-            }
+            Elem::Filter(f) => self.expr(f).map(|f| g.filters.push(f)),
+            Elem::Optional(p) => self.optional(p, g),
+            Elem::Minus(p) => self.scoped_group(p).map(|(a, _)| g.then(Step::Minus(a))),
+            Elem::Union(groups) => self.union(groups, g),
+            Elem::Graph(name, p) => self.graph(name, p, g),
             Elem::Service {
                 silent,
                 name,
                 group,
                 prologue,
                 text,
-            } => self.service(*silent, name, group, [prologue, text], g)?,
-            Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g)?,
-            Elem::Values(values) => {
-                g.scope.extend(&values.vars);
-                let t = self.table(values);
-                g.join(t);
-            }
+            } => self.service(*silent, name, group, [prologue, text], g),
+            Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g),
+            Elem::Values(values) => self.values(values, g),
         }
-        Ok(())
     }
 
-    fn triples(&mut self, ts: &[ast::TriplePattern], g: &mut Partial) {
+    fn triples(&mut self, ts: &[ast::TriplePattern], g: &mut Partial) -> Result<()> {
         for t in ts {
             t.each_var(&mut |v| g.scope.add(v));
         }
         let Some((bgp, extra)) = self.bgp(ts) else {
-            return g.join(Op::Table(Vec::new(), Vec::new()));
+            g.join(Op::Table(Vec::new(), Vec::new()));
+            return Ok(());
         };
         g.op = join_bgp(std::mem::replace(&mut g.op, Op::Unit), bgp);
         for x in extra {
             g.join(x);
         }
+        Ok(())
+    }
+
+    fn optional(&mut self, p: &Group, g: &mut Partial) -> Result<()> {
+        // Only the filters of the group itself see the solutions before it (section 18.2.2.6).
+        let (a, filters, scope) = self.parts(p)?;
+        g.scope.append(scope);
+        let condition = (!filters.is_empty()).then_some(CExpr::And(filters));
+        g.then(left_join(a, condition));
+        Ok(())
+    }
+
+    fn graph(&mut self, name: &TermPat, p: &Group, g: &mut Partial) -> Result<()> {
+        g.scope.extend(name.var());
+        let name = self.name(name);
+        let (inner, scope) = self.scoped_group(p)?;
+        g.scope.append(scope);
+        g.join(Op::Graph(name, Box::new(inner)));
+        Ok(())
+    }
+
+    fn values(&mut self, values: &ast::Values, g: &mut Partial) -> Result<()> {
+        g.scope.extend(&values.vars);
+        let t = self.table(values);
+        g.join(t);
+        Ok(())
     }
 
     /// `SERVICE`. If nobody answers it, `SILENT` makes it one solution that binds nothing.
@@ -634,18 +637,19 @@ impl<'s> Translator<'s> {
         });
     }
 
-    fn union(&mut self, groups: &[Group], scope: &mut Scope) -> Result<Op> {
+    fn union(&mut self, groups: &[Group], g: &mut Partial) -> Result<()> {
         let mut ops = Vec::with_capacity(groups.len());
         for p in groups {
             let (op, vars) = self.scoped_group(p)?;
-            scope.append(vars);
+            g.scope.append(vars);
             ops.push(op);
         }
-        Ok(if ops.len() == 1 {
+        g.join(if ops.len() == 1 {
             ops.pop().expect("one group")
         } else {
             Op::Union(ops)
-        })
+        });
+        Ok(())
     }
 
     fn bind(&mut self, expr: &Expr, v: &Var, at: usize, g: &mut Partial) -> Result<()> {
