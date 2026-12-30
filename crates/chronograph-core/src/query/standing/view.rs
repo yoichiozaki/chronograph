@@ -16,13 +16,14 @@ use crate::attrs::Attrs;
 use crate::graph::{GraphState, NODE_LEAF, NodeEntry, Snapshot};
 use crate::lookup::{Index, Kind};
 use crate::pvec::Iter;
-use crate::symbols::{NamesView, SymbolTable};
+use crate::symbols::NamesView;
+use crate::version::Lineage;
 
 /// One version read by handles (see the module documentation).
 pub(crate) struct HandleView<'a> {
     pub(crate) state: &'a GraphState,
     pub(crate) names: &'a NamesView,
-    pub(crate) symbols: &'a SymbolTable,
+    lineage: &'a Lineage,
     pub(crate) directed: bool,
 }
 
@@ -36,7 +37,7 @@ impl<'a> HandleView<'a> {
         HandleView {
             state,
             names,
-            symbols: &s.inner.lineage.symbols,
+            lineage: &s.inner.lineage,
             directed: s.is_directed(),
         }
     }
@@ -113,11 +114,16 @@ impl GraphView for HandleView<'_> {
     }
 
     fn find(&self, id: &str) -> Option<u32> {
-        self.symbols.lookup(id).filter(|&h| self.has_node(h))
+        let found = self.lineage.symbols.lookup(id);
+        found.filter(|&h| self.has_node(h))
     }
 
     fn index(&self, kind: &Kind) -> Option<&Index> {
         self.state.lookups.get(kind)
+    }
+
+    fn note_untyped(&self, tried: usize) {
+        self.lineage.note_untyped(tried as u64);
     }
 
     fn is_directed(&self) -> bool {

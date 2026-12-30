@@ -678,6 +678,22 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "the parent of a refused version goes on with an index that knows the refused IDs",
+        GRAPH,
+        "        if !kept {\n            state.lookups",
+        "        if false && !kept {\n            state.lookups",
+        "lookup::tests::the_parent_of_a_refused_version_has_none_of_its_indexes",
+        target="lib",
+    ),
+    Mutation(
+        "a page waits for an index of the types of all relationships",
+        QUERY_SEEK,
+        "        if wanted.is_none() && self.asks_for_types() {",
+        "        if self.asks_for_types() {",
+        "query::seek::tests::a_page_gets_an_index_of_types_only_if_it_is_not_full_soon",
+        target="lib",
+    ),
+    Mutation(
         "generated node IDs do not skip the IDs in use",
         QUERY_STORE,
         "            if !self.id_taken(&id) {",
@@ -1594,6 +1610,14 @@ MUTATIONS = [
         "self.edge_weight(tail, head).map(|_| self.key(tail, head))",
         "the_relationships_of_an_undirected_graph_have_one_orientation",
         target="standing_queries",
+    ),
+    Mutation(
+        "a match that an update of a standing query finds brings a trail of its own",
+        STANDING_STATE,
+        "                    sharing.join(&mut at.at, row, &beside);",
+        "                    let _ = &beside;",
+        "query::standing::tests::matches_of_an_update_share_the_trails_that_are_there",
+        target="lib",
     ),
     Mutation(
         "a new edge makes a standing query look at all edges of a hub that lacks the label",

@@ -1339,7 +1339,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             (None, Some(end)) => self.between(cur, end, rel.pat.dir),
             (None, None) => match step.slot.and_then(|slot| row[slot].as_ref()) {
                 Some(V::Node(end)) if step.returns() => self.between(cur, *end, rel.pat.dir),
-                _ => typed_neighbors(view, cur, rel.pat)
+                _ => typed_neighbors(view, cur, rel.pat, false)
                     .unwrap_or_else(|| view.neighbors(cur, rel.pat.dir)),
             },
         };
@@ -1419,7 +1419,8 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                     let next = match &first {
                         Some(first) if n < fixed && starts_from(first[n], v) => vec![first[n]],
                         Some(_) if n < fixed => Vec::new(),
-                        _ => view.neighbors(v, rel.pat.dir),
+                        _ => typed_neighbors(view, v, rel.pat, false)
+                            .unwrap_or_else(|| view.neighbors(v, rel.pat.dir)),
                     };
                     open.push(next.into_iter());
                 } else {

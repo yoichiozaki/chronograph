@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use super::super::lists::probes::{WALK, WALKED};
 use super::super::matcher::probes::TRIED;
-use super::super::{StandingQuery, execute, query};
+use super::super::{ExplainOptions, StandingQuery, execute, explain_with, query};
 use super::probes::{DENSE, EAGER, FOUND, LIMIT, READ, SCAN};
 use crate::attrs::Value;
 use crate::graph::work::{HANDLES_ORDERED, take};
 use crate::graph::{Graph, Snapshot};
+use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::tests::ONE_IN;
 
 type Params = BTreeMap<String, Value>;
@@ -681,6 +682,57 @@ fn statements_with_lookups_change_the_graph_like_scans() {
     );
 }
 
+/// Updates of standing queries use the same lookups, here at every node, whether that pays or not: also after a
+/// change of a type, of a label or of what a pattern begins with.
+#[test]
+fn standing_queries_with_lookups_follow_changes() {
+    let params = params();
+    let (mut moved, mut rows) = (0, 0);
+    for seed in 1..=cases(400) {
+        let rng = Rng(seed.wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
+        let mut g = graph(&mut Rng(rng.0));
+        let mut writer = Writer {
+            rng: Rng(rng.0 ^ 0x3C3C),
+            nodes: Vec::new(),
+            rels: Vec::new(),
+            values: Vec::new(),
+            count: 0,
+        };
+        let texts: Vec<String> = (0..10).map(|_| writer.statement(false)).collect();
+        let mut standing: Vec<Option<StandingQuery>> = texts.iter().map(|_| None).collect();
+        for step in 0..8 {
+            for _ in 0..writer.rng.below(4) {
+                // (One that fails changes nothing.)
+                let _ = execute(&mut g, &writer.statement(true), &params);
+            }
+            let s = g.commit("step");
+            for (text, standing) in texts.iter().zip(&mut standing) {
+                let expected = WAYS[0].run(|| answer(&s, text, &params));
+                let next = WAYS[3].run(|| match &standing {
+                    Some(q) => q.at(&s),
+                    None => StandingQuery::build(&s, text, &params)
+                        .map(|q| q.with_policy(UpdatePolicy::Dynamic)),
+                });
+                let found = match &next {
+                    Ok(q) => {
+                        moved += usize::from(q.mode() == UpdateMode::Incremental);
+                        let r = q.result();
+                        rows += r.rows.len();
+                        format!("{:?} {:?}", r.columns, r.rows)
+                    }
+                    Err(e) => format!("{e:?}"),
+                };
+                assert_eq!(found, expected, "seed {seed}, step {step}: {text}");
+                *standing = next.ok();
+            }
+        }
+    }
+    assert!(
+        moved > 2000 / ONE_IN && rows > 10_000 / ONE_IN,
+        "{moved} updates, {rows} rows"
+    );
+}
+
 /// Two lists are ordered by their first items that differ, whatever comes after them, so a node or a
 /// relationship that no attribute holds does not keep an operand from being larger or smaller.
 #[test]
@@ -940,9 +992,13 @@ fn relationships_are_found_by_their_type() {
     let text = "MATCH (a)-[:RARE*0..1]->(b) RETURN count(*)";
     assert!(tried(&small, text).1 >= 500);
     for n in [&small, &large] {
-        let text = "MATCH (a)-[:RARE]->(b) RETURN a, b";
-        let q = StandingQuery::build(n, text, &Params::new()).unwrap();
-        assert!(q.stats().work < 20, "{}", q.stats().work);
+        for text in [
+            "MATCH (a)-[:RARE]->(b) RETURN a, b",
+            "MATCH (a)-[:RARE*1..2]->(b) RETURN a, b",
+        ] {
+            let q = StandingQuery::build(n, text, &Params::new()).unwrap();
+            assert!(q.stats().work < 20, "{text}: {}", q.stats().work);
+        }
         // What a statement has written so far counts.
         let mut g = n.branch();
         let text = "MATCH (a {x: 1}), (b {x: 3}) CREATE (a)-[:RARE]->(b) \
@@ -960,6 +1016,196 @@ fn relationships_are_found_by_their_type() {
         );
         verify(&mut g);
     }
+}
+
+/// Who wants a few rows does not wait for an index of all relationships, unless they do not come soon. Then
+/// the statement starts over with it, and tries no more than about twice what it would have with the index
+/// from the start on.
+#[test]
+fn a_page_gets_an_index_of_types_only_if_it_is_not_full_soon() {
+    use crate::lookup::probes::take;
+    let n: usize = 1000;
+    let graph = || {
+        let mut g = Graph::directed();
+        for i in 0..n {
+            g.add_node_with_attrs(&format!("n{i:04}"), [("x", Value::from(i as i64))])
+                .unwrap();
+        }
+        for i in 0..n {
+            for k in [1, 7, 31] {
+                let ty = if (i, k) == (n - 2, 7) {
+                    "RARE"
+                } else {
+                    "KNOWS"
+                };
+                let to = format!("n{:04}", (i + k) % n);
+                g.add_edge_with_attrs(&format!("n{i:04}"), &to, 1, [("type", ty.into())])
+                    .unwrap();
+            }
+        }
+        g.commit("people")
+    };
+    let pages = [
+        ("MATCH (a)-[:KNOWS]->(b) RETURN a, b LIMIT 1", 1),
+        (
+            "MATCH (a)-[:KNOWS]->()-[:KNOWS]->(b) RETURN a, b LIMIT 3",
+            3,
+        ),
+        ("RETURN EXISTS { (a)-[:KNOWS]->(b) } AS some", 1),
+    ];
+    for (text, count) in pages {
+        let s = graph();
+        take();
+        let (rows, tried) = tried(&s, text);
+        assert!(rows == count && tried < 10, "{text}: {tried}");
+        execute(&mut s.branch(), text, &params()).unwrap();
+        assert_eq!(take(), (0, 0), "{text}");
+        assert!(s.lookups().is_empty());
+    }
+    let whole = n + 2 * 3 * n;
+    // Nothing of the type comes soon, but one pass over everything is not worth an index. Two are. (The first
+    // one starts over on the dense adjacency.)
+    let last = "MATCH (a)-[:RARE]->(b) RETURN a.x LIMIT 1";
+    let s = graph();
+    let passes = [0; 3].map(|_| tried(&s, last));
+    assert!((n + 1..3 * n / 2).contains(&passes[0].1), "{passes:?}");
+    assert_eq!(passes[1..], [(1, n), (1, 2)]);
+    assert!(!s.lookups().is_empty());
+    let mut w = graph().branch();
+    let passes = [0; 3].map(|_| {
+        TRIED.set(0);
+        execute(&mut w, last, &params()).unwrap();
+        TRIED.get()
+    });
+    assert!(passes[1] >= n && passes[2] == 2, "{passes:?}");
+    // A subquery that every row asks makes many passes, so the statement starts over.
+    let each = "MATCH (x) WHERE x.x < 50 AND EXISTS { MATCH (a)-[:RARE]->(b) WHERE b.x + 0 = x.x } RETURN x.x";
+    for text in [
+        each,
+        "MATCH (x) WHERE x.x < 50 RETURN EXISTS { (a)-[:NONE]->(b) }",
+    ] {
+        let s = graph();
+        take();
+        let (_, tried) = tried(&s, text);
+        assert!(tried < whole + 500, "{text}: {tried} of {}", 50 * n);
+        assert_eq!(take().0, 2, "the types, and the values of x");
+        execute(&mut graph().branch(), text, &params()).unwrap();
+        assert_eq!(take().0, 2);
+    }
+    // The plan says so, and takes nothing with it.
+    let s = graph();
+    let plan = |run| {
+        let options = ExplainOptions {
+            run,
+            max_rows: None,
+        };
+        let plan = explain_with(&s, last, &params(), &options).unwrap();
+        let start = &plan.steps[0].steps[0];
+        (start.access.unwrap(), start.lookup.clone(), start.tried)
+    };
+    let later = "all nodes (or by the types of the relationships, if that takes long)";
+    assert_eq!(plan(false), ("all nodes", later.to_owned(), None));
+    for _ in 0..3 {
+        assert_eq!(
+            plan(true),
+            ("all nodes", later.to_owned(), Some(n as u64 - 1))
+        );
+    }
+    query(&s, "MATCH (a)-[:RARE]->(b) RETURN a", &params()).unwrap();
+    assert_eq!(plan(true), ("type", "type RARE".to_owned(), Some(1)));
+    // A standing query looks for all rows, whatever page it gives.
+    for text in [last, "MATCH (a) WHERE a.x > 990 RETURN a.x LIMIT 1"] {
+        let q = StandingQuery::build(&graph(), text, &Params::new()).unwrap();
+        assert!(q.stats().work < 30, "{text}: {}", q.stats().work);
+    }
+}
+
+/// The way back that begins with the fewest nodes can lead through one that everybody is connected to. Then
+/// another one is taken, so to ask for more of a node costs no more.
+#[test]
+fn a_way_back_through_a_hub_gives_way_to_another_one() {
+    let run = |n: usize| {
+        let mut g = Graph::directed();
+        let company = [("label", "Company".into()), ("name", "ACME".into())];
+        g.add_node_with_attrs("hub", company).unwrap();
+        g.add_node("yard").unwrap();
+        for i in 0..n {
+            let k = Value::from((i % (n / 5)) as i64);
+            g.add_node_with_attrs(&format!("p{i:04}"), [("k", k)])
+                .unwrap();
+        }
+        for i in 0..n {
+            let person = format!("p{i:04}");
+            let ty = if i < 2 { "OWNS" } else { "WORKS_AT" };
+            g.add_edge_with_attrs(&person, "hub", 1, [("type", ty.into())])
+                .unwrap();
+            let next = format!("p{:04}", (i + 7) % n);
+            g.add_edge_with_attrs(&person, &next, 1, [("type", "KNOWS".into())])
+                .unwrap();
+        }
+        g.add_edge_with_attrs("hub", "yard", 1, [("type", "RENTS".into())])
+            .unwrap();
+        g.commit("company")
+    };
+    let sizes = [run(500), run(1000)];
+    // (rows, nodes tried)
+    for (text, expected) in [
+        ("MATCH (a)-[:OWNS]->(b) RETURN a, b", (2, 4)),
+        ("MATCH (a)-[:OWNS]->(b:Company) RETURN a, b", (2, 4)),
+        ("MATCH (a)-[:OWNS]->(b {name: 'ACME'}) RETURN a, b", (2, 4)),
+        (
+            "MATCH (a)-[:OWNS]->(b) WHERE id(b) = 'hub' RETURN a, b",
+            (2, 4),
+        ),
+        (
+            "MATCH (b:Company) MATCH (a)-[:OWNS]->(b) RETURN a, b",
+            (2, 5),
+        ),
+        // The one relationship begins at the hub, but few know somebody with this value.
+        (
+            "MATCH (a)-[:KNOWS]->(b {k: 20})-[:RENTS]->(c) RETURN a, c",
+            (0, 10),
+        ),
+    ] {
+        for s in &sizes {
+            assert_eq!(tried(s, text), expected, "{text}");
+        }
+    }
+}
+
+/// A statement that stands at a node with many relationships does not make the index of types for that, but the
+/// index is there once it would have paid.
+#[test]
+fn types_at_a_known_hub_get_an_index_once_that_pays() {
+    let graph = || {
+        let mut g = Graph::directed();
+        g.add_node("hub").unwrap();
+        for i in 0..1000 {
+            let n = format!("n{i}");
+            g.add_node(&n).unwrap();
+            let ty = if i == 500 { "OWNS" } else { "WORKS_AT" };
+            g.add_edge_with_attrs(&n, "hub", 1, [("type", ty.into())])
+                .unwrap();
+        }
+        g.commit("hub")
+    };
+    let text = "MATCH (b)<-[:OWNS]-(a) WHERE id(b) = 'hub' RETURN a";
+    let (s, twin) = (graph(), graph());
+    let ask = || {
+        READ.set(0);
+        assert_eq!(query(&s, text, &params()).unwrap().rows.len(), 1);
+        READ.get()
+    };
+    let read: Vec<usize> = (0..5).map(|_| ask()).collect();
+    assert!(read[0] >= 1000 && read[4] < 10, "{read:?}");
+    // It stays with the lineage, and other graphs know nothing of it.
+    let next = s.branch().commit("next");
+    READ.set(0);
+    query(&next, text, &params()).unwrap();
+    assert!(READ.get() < 10);
+    READ.set(0);
+    query(&twin, text, &params()).unwrap();
+    assert!(READ.get() >= 1000);
 }
 
 /// The nodes of a range or a prefix have to be sorted, those of one label or value do not.

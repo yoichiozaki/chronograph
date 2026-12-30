@@ -4083,6 +4083,11 @@ order.
        otherwise seem to have forgotten it.
      - **There is no compression and no difference between objects.** An object holds the changes of one commit already, and the
        bytes of an object are what its ID is made of.
+     - **One place knows where the copies of a commit are** (#965): in a file, in packs, and both in the trash, and in which order to look
+       while others move them. Each function had its own way through these places before, and most mistakes after a loss or a damage came
+       from one that had missed one of them. If the copies differ, the intact one counts, wherever it is.
+     - **What begins again because others move files has an end.** After a hundred turns there is an error with the name of the file: a state that
+       nobody has thought of must not become an endless loop with a lock in its hands.
      - Rejected: packing by itself after every so many commits (a `publish` would sometimes take seconds, in a process that did not ask for
        it), a file per ref (commits belong to many), a database file (a lock for every reader, or a dependency).
 136. **Clients speak TLS with a library that is there already, and servers can refuse a push (0.5, #957).**
@@ -4108,6 +4113,11 @@ order.
      - **The end of a process waits for running checks,** as Python waits for its threads. Before 3.14, Python ends a thread by force that takes the
        interpreter too late, and frames of Rust do not survive that. Daemon threads in an `https://` request are not waited for: each of their
        calls into Python takes a tenth of a second at most, and the next one is refused.
+     - **A client keeps one connection for ten seconds, and a server fifteen** (#969). The server waits longer, so that it seldom closes a connection just
+       when a request is on its way. If it does, the request goes over a new one and does not count as an attempt: every request can be
+       sent twice. An idle connection gives its place to a new client, so 64 clients that say nothing keep nobody out. A pool of connections would
+       help only programs that push from many threads.
+     - **Redirections are not followed.** The token would go wherever an answer says. The error names the address, and its owner can use it.
      - **Only a judgment refuses.** A `ValueError` or an error of the library about the graph is one, and its text goes to the client. Everything else that
        a check raises is a mistake of the server's owner: the ref stays, the text stays on the server, and the client learns
        only that the check failed.
@@ -4126,8 +4136,15 @@ order.
        keep the plans of the last full evaluation, so their work stays the same whoever asks. `max_work` and `stats["work"]` are exact for a
        version of the library, and can change with the next one.
      - **Cypher has its own index of types** (#970). A type is the attribute `type` of an edge, and a predicate of SPARQL is the key of a parallel edge, so
-       one index cannot serve both. It is made and moved by the same code as those of labels and values.
+       one index cannot serve both. It is made and moved by the same code as those of labels and values. A statement that stands at a node with
+       many relationships does not make it, because it would often pay for the whole graph to save a look at one node, and neither does one
+       that wants a page, whose rows often come at once. What they try is counted instead. When that has cost as much as the index, it is
+       made, by a statement that starts over or by the next one: so it costs about twice the best choice at most.
+     - **There is more than one way back to the start of a pattern.** The one that begins with the fewest nodes is tried first, and the next one if it
+       leads through a node that very many are connected to. Together they may take twice the work of trying all nodes.
      - **A trail is a link to the one before it,** with a hash and a jump back, so that matches of any length compare and hash in no time and share
-       what they have in common. A list for each match is simpler, and takes the square of the length.
+       what they have in common. A list for each match is simpler, and takes the square of the length. A match that an update finds is put on
+       the links of its neighbors in the result, since the search that found it knows nothing of them. (A table of all links would find
+       every common beginning, also of rows that an `ORDER BY` has parted, and take as much memory as the links.)
      - **Histories have the dynamic policy.** The conservative one is there for an index that somebody keeps, whose updates never cost more than a
        rebuild. Nobody keeps the index of a history, and the answer is the same.

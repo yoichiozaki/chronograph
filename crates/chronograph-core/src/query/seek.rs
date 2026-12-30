@@ -81,6 +81,28 @@ enum Target<'q> {
 pub(crate) struct Access<'q> {
     own: Vec<Lookup<'q>>,
     vias: Vec<Via<'q>>,
+    /// Whether one of the nodes is known. Then the index of types is not made for the pattern, and only asked, if
+    /// it is there, when no other way back is short.
+    known: bool,
+}
+
+/// The indexes that a statement asks for.
+#[derive(Default)]
+pub(crate) struct Asked {
+    pub(crate) kinds: Vec<Kind>,
+    /// Whether it goes along relationships of certain types. At a node with many others, the index of types has
+    /// them (see [`typed_neighbors`]).
+    pub(crate) typed: bool,
+    /// Whether all matches are looked for, even if the statement gives only a page of them.
+    pub(crate) all: bool,
+}
+
+impl Asked {
+    pub(crate) fn add(&mut self, kind: &Kind) {
+        if !self.kinds.contains(kind) {
+            self.kinds.push(kind.clone());
+        }
+    }
 }
 
 /// Nodes in ID order.
@@ -213,8 +235,7 @@ impl Planner<'_> {
                 && slot.is_none_or(|s| !bound(s))
             {
                 let own = self.lookups(pat, &after[i], &bound);
-                let mut vias = self.vias(i, steps, after, &bound);
-                // The index of types is not made for a pattern with a node that is known.
+                let vias = self.vias(i, steps, after, &bound);
                 let id = |l: &Lookup| l.subject == Subject::Id && l.op == BinOp::Eq;
                 let known = own.iter().any(id)
                     || vias.iter().any(|via| match &via.target {
@@ -222,10 +243,7 @@ impl Planner<'_> {
                         Target::Typed(_) => false,
                         Target::Found(lookups) => lookups.iter().any(id),
                     });
-                if known {
-                    vias.retain(|via| !matches!(via.target, Target::Typed(_)));
-                }
-                out[i].0 = Access { own, vias };
+                out[i].0 = Access { own, vias, known };
             }
             own.extend(slot);
             if let Some(path) = paths.next_if(|p| p.last == i) {
@@ -988,7 +1006,7 @@ impl<'q> Access<'q> {
     ) -> Option<(Vec<u32>, Way)> {
         let view = cx.view;
         let too_many = |k: usize| cost(REACHED, k, wanted) > count;
-        let mut best: Option<(&Via<'q>, Narrowed<'_>, Way)> = None;
+        let mut ways: Vec<(&Via<'q>, Narrowed<'_>, Way)> = Vec::new();
         for (i, via) in self.vias.iter().enumerate() {
             if every_trail && via.rels.iter().any(|rel| rel.hops.is_some()) {
                 continue;
@@ -1033,36 +1051,49 @@ impl<'q> Access<'q> {
                     }
                 }
             };
-            if best.as_ref().is_none_or(|(_, b, _)| found.len() < b.len()) {
-                best = Some((via, found, Way::Back(i, by)));
-            }
+            ways.push((via, found, Way::Back(i, by)));
         }
-        let (via, found, way) = best?;
+        // The one that begins with the fewest comes first. If it leads through a node with too many others,
+        // the next one can be short all the same.
+        ways.sort_by_key(|(_, found, _)| found.len());
+        let first = ways
+            .first()
+            .map(|(_, found, way)| (way.clone(), found.len()));
         if let Some(why) = why {
-            why.passed = Some((way.clone(), found.len()));
+            why.passed = first;
         }
-        if too_many(found.len()) {
-            return None;
-        }
-        let mut reached: Vec<u32> = match (found, &via.target) {
-            (Narrowed::Nodes(nodes), _) => nodes,
-            (Narrowed::Runs(r), Target::Typed(rel)) => near_ends(view, rel.dir, &r),
-            (Narrowed::Runs(r), _) => {
-                let entries = r.runs.iter().flat_map(|run| r.index.nodes(run.clone()));
-                entries.map(|e| view.indexed(e)).collect()
+        let mut before = 0;
+        for (via, found, way) in ways {
+            if too_many(found.len()) {
+                return None;
             }
-        };
-        let mut looked = 0;
-        for rel in via.rels.iter().rev() {
-            reached = sources(view, rel, reached, &mut looked, &too_many)?;
+            let reached = match (found, &via.target) {
+                (Narrowed::Nodes(nodes), _) => nodes,
+                (Narrowed::Runs(r), Target::Typed(rel)) => near_ends(view, rel.dir, &r),
+                (Narrowed::Runs(r), _) => {
+                    let entries = r.runs.iter().flat_map(|run| r.index.nodes(run.clone()));
+                    entries.map(|e| view.indexed(e)).collect()
+                }
+            };
+            // All together may take twice the work of one.
+            let mut looked = 0;
+            let over = |looked: usize| too_many(looked) || too_many((before + looked) / 2);
+            let back = via.rels.iter().rev();
+            let reached = back.copied().try_fold(reached, |ends, rel| {
+                sources(view, rel, ends, &mut looked, &over)
+            });
+            if let Some(mut reached) = reached {
+                cancel::sort_by(&mut reached, |&a, &b| view.node_order(a, b));
+                return Some((reached, way));
+            }
+            before += looked;
         }
-        cancel::sort_by(&mut reached, |&a, &b| view.node_order(a, b));
-        Some((reached, way))
+        None
     }
 
-    /// Adds the kinds of the indexes that can serve, except for those of ranges if few rows are
-    /// `wanted`: building one would seldom pay off then.
-    pub(crate) fn kinds(&self, wanted: Option<usize>, out: &mut Vec<Kind>) {
+    /// Adds the kinds of the indexes that can serve, except for those of ranges and of types if few rows
+    /// are `wanted`: building one would seldom pay off then.
+    pub(crate) fn kinds(&self, wanted: Option<usize>, out: &mut Asked) {
         let targets = self.vias.iter().filter_map(|via| match &via.target {
             Target::Found(lookups) => Some(lookups),
             Target::Bound(_) | Target::End(..) | Target::Typed(_) => None,
@@ -1071,15 +1102,29 @@ impl<'q> Access<'q> {
             let range = matches!(l.op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
             if let Subject::Entry(kind) = &l.subject
                 && !(range && wanted.is_some())
-                && !out.contains(kind)
             {
-                out.push(kind.clone());
+                out.add(kind);
             }
         }
-        let mut targets = self.vias.iter().map(|via| &via.target);
-        if targets.any(|t| matches!(t, Target::Typed(_))) && !out.contains(&Kind::Type) {
-            out.push(Kind::Type);
+        if wanted.is_none() && self.asks_for_types() {
+            out.add(&Kind::Type);
         }
+    }
+
+    /// Whether an index of types can find the first node better than all else.
+    fn asks_for_types(&self) -> bool {
+        let mut targets = self.vias.iter().map(|via| &via.target);
+        !self.known && targets.any(|t| matches!(t, Target::Typed(_)))
+    }
+
+    /// Whether the search tries nodes and relationships that it would not with an index of types, which
+    /// `view` does not have.
+    pub(crate) fn lacks_types<G: GraphView>(&self, view: &G) -> bool {
+        #[cfg(test)]
+        if probes::SCAN.get() {
+            return false;
+        }
+        self.asks_for_types() && view.index(&Kind::Type).is_none()
     }
 
     /// Whether every node has to be tried.
@@ -1121,6 +1166,7 @@ impl Access<'_> {
         let own = (0..self.own.len()).map(|i| Way::Own(By::one(i)));
         let vias = self.vias.iter().enumerate().flat_map(|(i, via)| {
             let lookups = match &via.target {
+                Target::Typed(_) if self.known => 0..0,
                 Target::Bound(_) | Target::End(..) | Target::Typed(_) => 0..1,
                 Target::Found(lookups) => 0..lookups.len(),
             };
@@ -1269,20 +1315,27 @@ fn near_ends<G: GraphView>(view: &G, dir: Dir, found: &Runs<'_>) -> Vec<u32> {
 const HUB: usize = 64;
 
 /// What [`GraphView::neighbors`] gives for `v` along `rel`, without relationships that have none of its
-/// types, if there are few that have one compared with the neighbors of `v`.
+/// types, if there are few that have one compared with the neighbors of `v`. Notes the relationships that
+/// are tried because there is no index of types: at a node with many, or everywhere if the search
+/// `lacks_types`.
 pub(super) fn typed_neighbors<G: GraphView>(
     view: &G,
     v: u32,
     rel: &RelPat,
+    lacks_types: bool,
 ) -> Option<Vec<Neighbor>> {
     #[cfg(test)]
     if probes::SCAN.get() {
         return None;
     }
-    if rel.types.is_empty() {
+    if rel.types.is_empty() && !lacks_types {
         return None;
     }
     let degree = degree(view, v, rel.dir);
+    if lacks_types {
+        view.note_untyped(degree);
+        return None;
+    }
     #[cfg(test)]
     let eager = probes::EAGER.get();
     #[cfg(not(test))]
@@ -1290,7 +1343,10 @@ pub(super) fn typed_neighbors<G: GraphView>(
     if degree < HUB && !eager {
         return None;
     }
-    let index = view.index(&Kind::Type)?;
+    let Some(index) = view.index(&Kind::Type) else {
+        view.note_untyped(degree);
+        return None;
+    };
     let runs = runs_of_types(index, &rel.types);
     if cost(SORTED, runs.iter().map(Range::len).sum(), None) > degree && !eager {
         return None;
@@ -1321,8 +1377,8 @@ fn degree<G: GraphView>(view: &G, v: u32, dir: Dir) -> usize {
     }
 }
 
-/// The nodes from which a relationship of the pattern `rel` leads to one of `ends`, each once.
-/// `None` once `too_many` relationships were looked at.
+/// The nodes from which a relationship of the pattern `rel` leads to one of `ends`, each once. `None` if that
+/// takes a look at `too_many` relationships, with those that were `looked` at before.
 fn sources<G: GraphView>(
     view: &G,
     rel: &RelPat,
@@ -1351,10 +1407,11 @@ fn sources<G: GraphView>(
         let mut next = Vec::new();
         for v in level {
             ticker.tick();
-            *looked = looked.saturating_add(degree(view, v, dir));
-            if too_many(*looked) {
+            let more = looked.saturating_add(degree(view, v, dir));
+            if too_many(more) {
                 return None;
             }
+            *looked = more;
             for (u, (tail, head)) in view.neighbors(v, dir) {
                 if type_fits(rel, view.edge_attrs(tail, head)) && seen.insert(u) {
                     next.push(u);

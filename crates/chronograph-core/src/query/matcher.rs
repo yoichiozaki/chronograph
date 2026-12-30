@@ -10,7 +10,7 @@ use super::eval::{Cx, Scope};
 use super::exec::Row;
 use super::explain::Trace;
 use super::links::Paths;
-use super::seek::{Access, Found, typed_neighbors};
+use super::seek::{Access, Asked, Found, typed_neighbors};
 use super::syntax::{BinOp, Expr, NodePat, Pattern, RelPat, Shortest};
 use super::update::{WEIGHT, stored, weight_of};
 use super::value::{Slots, V, equal, err, has_label};
@@ -18,7 +18,7 @@ use super::view::{GraphView, Neighbor, Walk};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::Ticker;
 use crate::error::Result;
-use crate::lookup::{Kind, Nodes};
+use crate::lookup::Nodes;
 
 /// One step of a pattern: the first node, or a relationship and the node after it, with the
 /// slots of their variables.
@@ -107,10 +107,12 @@ impl RelPat {
 
 impl ClausePlan<'_> {
     /// Adds the indexes that the lookups of the clause can use.
-    pub(crate) fn kinds(&self, out: &mut Vec<Kind>) {
+    pub(crate) fn kinds(&self, out: &mut Asked) {
+        let wanted = self.wanted.filter(|_| !out.all);
         for step in &self.steps {
-            if let Step::Start { access, .. } = step {
-                access.kinds(self.wanted, out);
+            match step {
+                Step::Start { access, .. } => access.kinds(wanted, out),
+                Step::Expand { rel, .. } => out.typed |= !rel.types.is_empty(),
             }
         }
     }
@@ -307,6 +309,9 @@ struct Search<'c, 'a, 'q, G> {
     slots: &'c Slots,
     /// The edges bound so far (relationship uniqueness): `O(1)` to test, add and remove.
     used: HashSet<(u32, u32)>,
+    /// By step, whether its pattern is searched without an index of types that would spare it much
+    /// ([`Access::lacks_types`]). Empty if none is.
+    untyped: Vec<bool>,
     /// The paths that have a name, by slot.
     paths: BTreeMap<usize, Paths>,
     ticker: Ticker,
@@ -337,6 +342,7 @@ impl<'c, 'a, 'q, G: GraphView> Matcher<'c, 'a, 'q, G> {
                 plan,
                 slots,
                 used: HashSet::new(),
+                untyped: Vec::new(),
                 paths: BTreeMap::new(),
                 ticker: Ticker::new(),
                 trace: cx.program.and_then(|program| program.trace.as_deref()),
@@ -376,8 +382,22 @@ impl<'c, 'a, 'q, G: GraphView> Matcher<'c, 'a, 'q, G> {
 impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
     /// Adds a frame for step `i`, after the step before it reached the node `from`.
     #[inline(never)]
-    fn open(&self, i: usize, from: u32, row: &Row, frames: &mut Vec<Frame<'a, G>>) -> Result<()> {
+    fn open(
+        &mut self,
+        i: usize,
+        from: u32,
+        row: &Row,
+        frames: &mut Vec<Frame<'a, G>>,
+    ) -> Result<()> {
         let view = self.cx.view;
+        let untyped = match &self.plan.steps[i] {
+            Step::Start { access, .. } => access.lacks_types(view),
+            Step::Expand { .. } => self.is_untyped(i - 1),
+        };
+        if untyped || !self.untyped.is_empty() {
+            self.untyped.resize(self.plan.steps.len(), false);
+            self.untyped[i] = untyped;
+        }
         let candidates = match &self.plan.steps[i] {
             Step::Start { pat, slot, access } => match slot.and_then(|s| row[s].as_ref()) {
                 Some(V::Node(n)) => Candidates::Node(Some(*n)),
@@ -445,7 +465,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                     };
                     Candidates::Neighbors(match one {
                         Some((end, only)) => self.between(from, end, only, rel)?,
-                        None => self.neighbors(from, rel)?,
+                        None => self.neighbors(i, from, rel)?,
                     })
                 }
                 Some((min, max))
@@ -550,15 +570,19 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
 
     /// Ends the statement, which starts over on another view, if it has read too much.
     fn check_exhausted(&self) -> Result<()> {
-        if self.cx.view.exhausted() {
-            return Err(err("too much was read by handles"));
+        match self.cx.view.exhausted() {
+            None => Ok(()),
+            Some(lack) => Err(err(format!("too much was read without {lack:?}"))),
         }
-        Ok(())
     }
 
-    /// The neighbors of `v` in the direction of `rel`.
-    fn neighbors(&self, v: u32, rel: &RelPat) -> Result<Walk<'a>> {
-        let neighbors = match typed_neighbors(self.cx.view, v, rel) {
+    fn is_untyped(&self, i: usize) -> bool {
+        self.untyped.get(i) == Some(&true)
+    }
+
+    /// The neighbors of `v` in the direction of `rel`, the relationship of step `i`.
+    fn neighbors(&self, i: usize, v: u32, rel: &RelPat) -> Result<Walk<'a>> {
+        let neighbors = match typed_neighbors(self.cx.view, v, rel, self.is_untyped(i)) {
             Some(few) => Box::new(few.into_iter()),
             None => self.cx.view.walk(v, rel.dir),
         };
@@ -657,6 +681,10 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             };
             if rel.is_none() {
                 self.count_candidate(i);
+                if self.is_untyped(i) {
+                    self.cx.view.note_untyped(1);
+                    self.check_exhausted()?;
+                }
             } else {
                 self.count();
             }
@@ -742,7 +770,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 // Go on from the end of the trail, or give up its last edge if it is as long as
                 // it may be.
                 if t.max.is_none_or(|max| (t.path.len() as u64) < max) {
-                    t.open.push(self.neighbors(end, rel)?);
+                    t.open.push(self.neighbors(i, end, rel)?);
                 } else if let Some(edge) = t.path.pop() {
                     self.used.remove(&edge);
                 }
@@ -845,7 +873,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         s.level += 1;
         s.tried = 0;
         for from in std::mem::take(&mut s.frontier) {
-            for (next, edge) in self.neighbors(from, rel)? {
+            for (next, edge) in self.neighbors(i, from, rel)? {
                 self.ticker.tick();
                 self.count_candidate(i);
                 let known = s.reached.get(&next);

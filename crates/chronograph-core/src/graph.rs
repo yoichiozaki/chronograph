@@ -2523,10 +2523,17 @@ impl Snapshot {
         }
         let lineage = self.inner.lineage.clone();
         let names = lineage.symbols.view();
+        let mut state = self.content();
+        // The IDs of an attempt leave the lineage with its last version, but an index that has seen them would
+        // go on comparing with their handles (see `lookup`).
+        let kept = self.inner.tentative.as_ref().is_none_or(|t| t.is_kept());
+        if !kept {
+            state.lookups = Lookups::default();
+        }
         let mut g = Graph {
             lineage: lineage.clone(),
             parent: None,
-            state: self.content(),
+            state,
             pending: None,
             dirty: false,
             storage: StorageStats::default(),
@@ -2674,9 +2681,14 @@ impl Snapshot {
     /// The content of this version with all the indexes it has by now.
     fn content(&self) -> GraphState {
         GraphState {
-            lookups: lookup::lock(&self.inner.lookups).clone(),
+            lookups: self.lookups(),
             ..self.inner.state.clone()
         }
+    }
+
+    /// The indexes that this version has by now.
+    pub(crate) fn lookups(&self) -> Lookups {
+        lookup::lock(&self.inner.lookups).clone()
     }
 
     /// The content of this version with the indexes of `kinds`, which it keeps.

@@ -22,6 +22,15 @@ pub(crate) type Neighbor = (u32, (u32, u32));
 /// Neighbors of a node in ID order.
 pub(crate) type Walk<'a> = Box<dyn Iterator<Item = Neighbor> + 'a>;
 
+/// What a statement starts over with, after it has read too much for want of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lack {
+    /// The dense adjacency (see [`StateView`]).
+    Adjacency,
+    /// The index of the types of relationships.
+    Types,
+}
+
 /// A graph as the evaluator reads it. Nodes are numbered (`u32`); an edge is `(tail, head)`,
 /// an undirected edge with the endpoint first in ID order. Every enumeration follows the ID
 /// order, which makes results deterministic.
@@ -44,6 +53,8 @@ pub(crate) trait GraphView {
     fn indexed(&self, entry: u32) -> u32 {
         entry
     }
+    /// Notes that a statement tries so many nodes and relationships because it has no index of types.
+    fn note_untyped(&self, _: usize) {}
     fn is_directed(&self) -> bool;
     /// Number of logical edges (a bound for variable-length patterns).
     fn edge_count(&self) -> usize;
@@ -79,10 +90,10 @@ pub(crate) trait GraphView {
     fn degree(&self, v: u32) -> usize;
     /// The ID order of two nodes.
     fn node_order(&self, a: u32, b: u32) -> Ordering;
-    /// Whether the statement has read so much this way that it should start over on a view that
-    /// is made for it (see [`StateView`]).
-    fn exhausted(&self) -> bool {
-        false
+    /// Whether the statement has read so much this way that it should start over on another view, and
+    /// what that has to have.
+    fn exhausted(&self) -> Option<Lack> {
+        None
     }
     /// Exhausts the view, if it is one that can be: the statement is sure to follow the relationships
     /// of every node.
@@ -100,11 +111,17 @@ pub(crate) trait GraphView {
 /// it has read as many adjacency lists as make up for building it, the view is exhausted: the
 /// statement starts over on the dense adjacency, and costs at most about twice as much as it would
 /// have in the better way. The results are the same, as nodes are in ID order in both.
+///
+/// The same goes for the index of types, if few rows are wanted: a search that finds them soon has no
+/// use for it, and one that has tried as many nodes and relationships in vain as it takes to make the
+/// index starts over with it.
 pub(crate) struct StateView {
     pub(crate) state: GraphState,
     lineage: Arc<Lineage>,
     names: NamesView,
     way: Way,
+    /// How many nodes and relationships have been tried for want of an index of types.
+    untyped: Cell<u64>,
 }
 
 enum Way {
@@ -148,6 +165,7 @@ impl StateView {
             state,
             lineage,
             way,
+            untyped: Cell::new(0),
         }
     }
 
@@ -177,6 +195,7 @@ impl StateView {
             lineage,
             names,
             way,
+            untyped: Cell::new(0),
         }
     }
 
@@ -194,6 +213,7 @@ impl StateView {
             state,
             lineage,
             way,
+            untyped: Cell::new(0),
         }
     }
 
@@ -203,6 +223,21 @@ impl StateView {
             return limit;
         }
         ((state.node_count() + state.edge_count) / ELEMENTS_PER_LIST) as u64 + 64
+    }
+
+    /// How many nodes and relationships may be tried before the index of types would have paid: to make
+    /// it takes about as long as to go through all nodes and both ends of all relationships.
+    pub(crate) fn untyped_limit(state: &GraphState) -> u64 {
+        #[cfg(test)]
+        if let Some(limit) = super::seek::probes::LIMIT.get() {
+            return limit;
+        }
+        (state.node_count() + 2 * state.edge_count) as u64
+    }
+
+    /// Tells the lineage what was tried for want of an index of types, for the statements after this one.
+    pub(crate) fn tell_untyped(&self) {
+        self.lineage.note_untyped(self.untyped.take());
     }
 
     /// The adjacency lists read by handles.
@@ -435,6 +470,10 @@ impl GraphView for StateView {
         self.state.lookups.get(kind)
     }
 
+    fn note_untyped(&self, tried: usize) {
+        self.untyped.set(self.untyped.get() + tried as u64);
+    }
+
     #[inline]
     fn indexed(&self, entry: u32) -> u32 {
         match &self.way {
@@ -563,10 +602,14 @@ impl GraphView for StateView {
     }
 
     #[inline]
-    fn exhausted(&self) -> bool {
+    fn exhausted(&self) -> Option<Lack> {
+        let untyped = self.untyped.get();
+        if untyped > 0 && untyped > Self::untyped_limit(&self.state) {
+            return Some(Lack::Types);
+        }
         match &self.way {
-            Way::Dense(_) => false,
-            Way::Handles(h) => h.read.get() > h.limit,
+            Way::Handles(h) if h.read.get() > h.limit => Some(Lack::Adjacency),
+            _ => None,
         }
     }
 

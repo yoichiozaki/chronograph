@@ -37,6 +37,11 @@ impl Links {
         self.0.as_ref().map_or(0, |link| link.len)
     }
 
+    /// Whether the trail is worth the search for others that begin alike (see [`Joined`]).
+    pub(crate) fn is_long(&self) -> bool {
+        self.len() >= 8
+    }
+
     fn hash(&self) -> u64 {
         self.0.as_ref().map_or(0, |link| link.hash)
     }
@@ -120,6 +125,46 @@ impl Links {
         first.map_or(n.cmp(&m), |(a, b)| order(a, b))
     }
 
+    /// Whether both are the same links, not only equal ones.
+    fn is(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+
+    /// The longest beginning of `other` that `same` finds in this trail as well. If it does, it has to find
+    /// all shorter ones, too.
+    fn beginning<'o>(&self, other: &'o Self, same: impl Fn(&Self, &Self) -> bool) -> &'o Self {
+        let both = self.len().min(other.len());
+        let (mut a, mut b) = (self.first(both), other.first(both));
+        while !same(a, b) {
+            let (Some(x), Some(y)) = (&a.0, &b.0) else {
+                break;
+            };
+            (a, b) = match same(&x.jump, &y.jump) {
+                true => (&x.before, &y.before),
+                false => (&x.jump, &y.jump),
+            };
+        }
+        b
+    }
+
+    /// This trail on the links of `beginning`, which it has to begin with.
+    fn on(&self, beginning: &Self) -> Links {
+        let own = self.first(beginning.len());
+        if own.is(beginning) {
+            return self.clone();
+        }
+        let rest = (self.len() - beginning.len()) as usize;
+        let rest: Vec<&Link> = self.back().take(rest).collect();
+        let mut out = beginning.clone();
+        for link in rest.into_iter().rev() {
+            out.push(link.node, link.edge);
+        }
+        out
+    }
+
     /// The links from the last to the first.
     pub(crate) fn back(&self) -> impl Iterator<Item = &Link> {
         std::iter::successors(self.0.as_deref(), |link| link.before.0.as_deref())
@@ -172,6 +217,42 @@ impl Drop for Link {
             link.jump = Links(None);
             next = link.before.0.take();
         }
+    }
+}
+
+/// Puts trails, one after the other, on the links of others that somebody holds, as far as they begin alike.
+/// What one search finds shares its beginnings anyway, but nothing with what an earlier one has found.
+#[derive(Default)]
+pub(crate) struct Joined {
+    /// The last trail as it was found, and as it is held.
+    found: Links,
+    held: Links,
+    /// How many links of that the trail after it goes on from.
+    same: u32,
+}
+
+impl Joined {
+    /// Puts `links` on those that the last trail is held in, as far as it was found with it.
+    /// [`Joined::join`] has to follow.
+    pub(crate) fn follow(&mut self, links: &mut Links) {
+        self.same = self.found.beginning(links, Links::is).len();
+        let held = links.on(self.held.first(self.same));
+        self.found = std::mem::replace(links, held);
+    }
+
+    /// Puts `links` on those of the trail among `near` and the last one that begins alike for longest, if that
+    /// is longer still.
+    pub(crate) fn join<'l>(&mut self, links: &mut Links, near: impl Iterator<Item = &'l Links>) {
+        let alike = |a: &Links, b: &Links| (a.len(), a.hash()) == (b.len(), b.hash());
+        let near = near.map(|other| links.beginning(other, alike));
+        let near = near.max_by_key(|beginning| beginning.len());
+        let last = links.beginning(&self.held, alike);
+        let best = near.filter(|b| b.len() > last.len()).unwrap_or(last);
+        // (Two different trails can have one hash.)
+        if best.len() > self.same && *links.first(best.len()) == *best {
+            *links = links.on(best);
+        }
+        self.held = links.clone();
     }
 }
 
@@ -278,6 +359,56 @@ mod tests {
                 assert_eq!(x == y, a == b);
                 assert_eq!(x.cmp_by(y, |l, m| l.node.cmp(&m.node)), a.cmp(b));
             }
+        }
+    }
+
+    /// Trails that were found one by one hold every beginning once, whatever comes in which order.
+    #[test]
+    fn joined_trails_have_each_beginning_once() {
+        let mut state = 7u32;
+        let mut below = |n: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % n
+        };
+        for round in 0..60 {
+            let before = probes::links();
+            // By their nodes, as in the state of a standing query.
+            let mut held: std::collections::BTreeMap<Vec<u32>, Links> = Default::default();
+            let mut joined = Joined::default();
+            for _ in 0..80 {
+                let mut nodes = match held.len() as u32 {
+                    0 => vec![0],
+                    n => held.keys().nth(below(n) as usize).unwrap().clone(),
+                };
+                nodes.truncate(1 + below(nodes.len() as u32) as usize);
+                nodes.extend((0..=below(12)).map(|_| below(3)));
+                // What one search finds shares its links, and what the next one finds has its own.
+                let search = along(&nodes);
+                for n in 2..=nodes.len() {
+                    if below(3) == 0 {
+                        continue;
+                    }
+                    let mut links = search.first(n as u32 - 1).clone();
+                    joined.follow(&mut links);
+                    let first = held.range(..=nodes[..n].to_vec()).next_back();
+                    let second = held.range(nodes[..n].to_vec()..).next();
+                    joined.join(&mut links, first.into_iter().chain(second).map(|(_, l)| l));
+                    assert_eq!(links, along(&nodes[..n]));
+                    held.insert(nodes[..n].to_vec(), links);
+                }
+                if below(4) == 0 {
+                    joined = Joined::default();
+                }
+            }
+            drop(joined);
+            let beginnings: std::collections::BTreeSet<&[u32]> = held
+                .keys()
+                .flat_map(|nodes| (2..=nodes.len()).map(|n| &nodes[..n]))
+                .collect();
+            let links = probes::links() - before;
+            assert_eq!(links, beginnings.len() as isize, "round {round}");
+            drop(held);
+            assert_eq!(probes::links(), before);
         }
     }
 

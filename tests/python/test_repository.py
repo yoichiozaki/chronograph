@@ -2018,6 +2018,7 @@ class Https(RepoTest):
                 self.push_and_break(tls, random.Random(969 + tls), 20)
 
     def push_and_break(self, tls: bool, rng: random.Random, pushes: int) -> None:
+        """At least so many pushes, and more until every stage and every outcome has come (chance decides when)."""
         bad: set[str] = set()
 
         def check(push: cg.Push) -> None:
@@ -2045,7 +2046,9 @@ class Https(RepoTest):
             return stage == "whole"
 
         stages: set[str] = set()
+        every_stage = {"whole", "before", "no answer", "part", "reset", "on top"}
         outcomes: set[tuple[str, bool]] = set()
+        every_outcome = {("pushed", True), ("NotFastForwardError", False), ("PushRejectedError", False)}
         proxy = self.proxy(tls=tls)
         with self.origin.serve(check=check) as server:
             proxy.target = server.address
@@ -2053,7 +2056,9 @@ class Https(RepoTest):
             remote = self.remote(proxy, timeout=20)
             direct = cg.RemoteRepository(server.url)
             clone = cg.Repository.clone_from(direct, self.root / f"clone {tls}")
-            for i in range(pushes):
+            for i in range(10 * pushes):
+                if i >= pushes and stages >= every_stage and outcomes >= every_outcome:
+                    break
                 tip = clone.fetch(direct, "main")
                 if rng.random() < 0.2:
                     tip = clone.log(tip, limit=3)[-1].commit_id  # an old one: the push diverges
@@ -2080,8 +2085,8 @@ class Https(RepoTest):
                     else:
                         self.assertEqual(outcome, "RepositoryError")
                 outcomes.add((outcome, there))
-        self.assertEqual(stages, {"whole", "before", "no answer", "part", "reset", "on top"})
-        self.assertLessEqual({("pushed", True), ("NotFastForwardError", False), ("PushRejectedError", False)}, outcomes)
+        self.assertEqual(stages, every_stage)
+        self.assertLessEqual(every_outcome, outcomes)
 
     def test_random_replication_follows_a_model(self) -> None:
         seen: set[tuple[object, ...]] = set()

@@ -2247,3 +2247,27 @@ fn declared_prefixes_are_those_that_the_parser_resolves() {
     );
     assert!(rdf::declared_prefixes("@prefix", Format::Turtle, None).is_err());
 }
+
+/// A document fills an empty workspace in one pass, also one for which statements have made indexes by then.
+#[test]
+fn a_document_fills_a_workspace_that_has_indexes() {
+    use chronograph_core::execute;
+    let text = "<urn:a> <urn:p> <urn:b> .";
+    let none = std::collections::BTreeMap::new();
+    let options = ParseOptions::default();
+    let expected = rdf::parse(text, Format::NTriples, &options, "").unwrap();
+    for statement in [
+        "MATCH (a:City) RETURN a",
+        "MATCH (a {x: 1}) RETURN a",
+        "MATCH (a)-[:T]->(b) RETURN a",
+        "CREATE (a:City {x: 1}) WITH a DETACH DELETE a",
+    ] {
+        let mut g = Graph::new_multi(true);
+        execute(&mut g, statement, &none).unwrap();
+        rdf::load_into(&mut g, text, Format::NTriples, &options).unwrap();
+        assert_eq!(g.commit("").content_digest(), expected.content_digest());
+        g.set_node_attr("urn:a", "label", "City").unwrap();
+        let found = execute(&mut g, "MATCH (a:City) RETURN a", &none).unwrap();
+        assert_eq!(found.rows.len(), 1, "{statement}");
+    }
+}

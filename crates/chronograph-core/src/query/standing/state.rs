@@ -26,7 +26,7 @@ use std::sync::Arc;
 use super::super::analysis::has_aggregate;
 use super::super::eval::{Cx, Members, Scope, path_value};
 use super::super::exec::{ProjectOp, Row};
-use super::super::links::{Link, Links};
+use super::super::links::{Joined, Link, Links, Trail};
 use super::super::syntax::Expr;
 use super::super::value::{Key, Slots, V, cmp_total, err, truth};
 
@@ -394,6 +394,79 @@ pub(crate) fn normal(row: &[V], names: &NamesView) -> Values {
         .collect()
 }
 
+/// A place in a row: a column of the result, or the slot of a variable.
+trait Place {
+    fn value(&self) -> Option<&V>;
+    fn value_mut(&mut self) -> Option<&mut V>;
+
+    fn path(&self) -> Option<&Trail> {
+        match self.value() {
+            Some(V::Path(path)) => Some(path),
+            _ => None,
+        }
+    }
+}
+
+impl Place for V {
+    fn value(&self) -> Option<&V> {
+        Some(self)
+    }
+
+    fn value_mut(&mut self) -> Option<&mut V> {
+        Some(self)
+    }
+}
+
+impl Place for Option<V> {
+    fn value(&self) -> Option<&V> {
+        self.as_ref()
+    }
+
+    fn value_mut(&mut self) -> Option<&mut V> {
+        self.as_mut()
+    }
+}
+
+/// Puts the trails of the matches that an update has found on those of the matches that the stage has: the
+/// ones beside a match are those whose trails begin alike for longest, unless an `ORDER BY` puts them
+/// elsewhere.
+#[derive(Default)]
+struct Sharing {
+    keys: Joined,
+    /// Those of the paths, by their place in the row.
+    paths: Vec<Joined>,
+}
+
+impl Sharing {
+    /// Whether that is worth it.
+    fn pays(key: &MatchKey, row: &[impl Place]) -> bool {
+        let mut paths = row.iter().filter_map(Place::path);
+        key.trails.is_long() || paths.any(|path| path.links.is_long())
+    }
+
+    /// Prepares a match before its neighbors are looked for (see [`Joined::follow`]).
+    fn follow(&mut self, key: &mut MatchKey, row: &mut [impl Place]) {
+        self.keys.follow(&mut key.trails);
+        self.paths.resize_with(row.len(), Joined::default);
+        for (value, joined) in row.iter_mut().zip(&mut self.paths) {
+            if let Some(V::Path(path)) = value.value_mut() {
+                joined.follow(&mut path.make_mut().links);
+            }
+        }
+    }
+
+    fn join<P: Place>(&mut self, key: &mut MatchKey, row: &mut [P], beside: &[(&MatchKey, &[P])]) {
+        let trails = beside.iter().map(|(key, _)| &key.trails);
+        self.keys.join(&mut key.trails, trails);
+        for (i, (value, joined)) in row.iter_mut().zip(&mut self.paths).enumerate() {
+            if let Some(V::Path(path)) = value.value_mut() {
+                let paths = beside.iter().filter_map(|(_, row)| row[i].path());
+                joined.join(&mut path.make_mut().links, paths.map(|path| &path.links));
+            }
+        }
+    }
+}
+
 /// Changes of the rows of the result: entries removed from and inserted into `out`. A row that an
 /// update evaluated again is in both, also if it is the same as before.
 #[derive(Default)]
@@ -479,6 +552,7 @@ impl Body {
         let ticker = Ticker::new();
         let mut body = self.clone();
         let mut moves = Moves::default();
+        let mut sharing = Sharing::default();
         let out_cmp = |a: &OutKey, b: &OutKey| ctx.order.rows(a, b);
         let Some(groups) = body.groups.as_mut() else {
             for (key, row) in lost {
@@ -492,7 +566,16 @@ impl Body {
             }
             for (key, row) in gained {
                 ticker.tick();
-                let (at, values) = ctx.plain(new, key, &row)?;
+                let (mut at, mut values) = ctx.plain(new, key, &row)?;
+                if let Some(row) = Arc::get_mut(&mut values)
+                    && Sharing::pays(&at.at, row)
+                {
+                    sharing.follow(&mut at.at, row);
+                    let place = body.out.partition_point(&|k| out_cmp(k, &at).is_lt());
+                    let beside = body.out.iter_from(place.saturating_sub(1)).take(2);
+                    let beside: Vec<_> = beside.map(|(k, v)| (&k.at, &v[..])).collect();
+                    sharing.join(&mut at.at, row, &beside);
+                }
                 body.out
                     .insert(at.clone(), values.clone(), &out_cmp, &mut moves.copies);
                 moves.added.push((at, values));
@@ -548,9 +631,17 @@ impl Body {
                     .ok_or_else(inconsistent)?;
                 ctx.count(&mut group.counts, &args, -1);
             }
-            for (key, row) in added {
+            for (mut key, mut row) in added {
                 ticker.tick();
                 ctx.count(&mut group.counts, &ctx.arguments(new, &row), 1);
+                if Sharing::pays(&key, &row) {
+                    sharing.follow(&mut key, &mut row);
+                    let members = &group.members;
+                    let place = members.partition_point(&|k| match_cmp(k, &key).is_lt());
+                    let beside = members.iter_from(place.saturating_sub(1)).take(2);
+                    let beside: Vec<_> = beside.map(|(k, row)| (k, &row[..])).collect();
+                    sharing.join(&mut key, &mut row, &beside);
+                }
                 group
                     .members
                     .insert(key, Arc::new(row), &match_cmp, &mut moves.copies);

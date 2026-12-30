@@ -875,6 +875,13 @@ fn state(
     }
 }
 
+/// Files take about ten times as long on Windows, so only one in four of the `states` there, in groups of `n`.
+fn some(states: Vec<State>, n: usize) -> Vec<State> {
+    let step = if cfg!(windows) { 4 } else { 1 };
+    let groups = states.chunks(n).step_by(step);
+    groups.flatten().cloned().collect()
+}
+
 #[test]
 fn a_lost_parent_is_the_same_with_packs_and_without() {
     let mut states = vec![state(false, "b", None, None), state(true, "b", None, None)];
@@ -908,7 +915,7 @@ fn a_damaged_commit_is_the_same_in_a_pack_and_in_a_file() {
             }
         }
     }
-    for of_a_kind in all_outcomes(states).chunks(3) {
+    for of_a_kind in all_outcomes(some(states, 3)).chunks(3) {
         let (_, file) = &of_a_kind[0];
         for (state, found) in &of_a_kind[1..] {
             for ((row, found), file) in ROWS.iter().zip(found).zip(file) {
@@ -941,7 +948,7 @@ fn one_intact_copy_is_as_good_as_no_damage() {
             }
         }
     }
-    let mut all = all_outcomes(states).into_iter();
+    let mut all = all_outcomes(some(states, 1)).into_iter();
     let (_, undamaged) = all.next().unwrap();
     for (state, found) in all {
         let in_trash = matches!(state.intact, Some(FileInTrash | PackInTrash));

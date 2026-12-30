@@ -429,11 +429,12 @@ pub fn execute_after_with<T, E: From<Error>>(
     if graph.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
         return Err(Error::RequiresSimpleGraph.into());
     }
-    let (kinds, dense) = (program.kinds(), program.traverses_all());
-    let make = |dense| store::Store::new(graph, &kinds, dense);
-    let (store, results) = exec::on_a_view(&mut program, dense, make, |store, program| {
+    let reading = program.reading(&graph.lineage, &graph.state, &graph.state.lookups);
+    let make = |reading: &_| store::Store::new(graph, reading);
+    let (store, results) = exec::on_a_view(&mut program, reading, make, |store, program| {
         update::run(store, program, params)
     });
+    store.tell_untyped();
     let results = results?;
     let rows = {
         let cx = eval::Cx {

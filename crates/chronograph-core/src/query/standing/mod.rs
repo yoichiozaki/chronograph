@@ -467,7 +467,8 @@ fn maintained(
     let limit = query.options.max_rows;
     let program = query.plan()?;
     let names = snapshot.names();
-    let content = snapshot.with_lookups(&program.kinds());
+    let kinds = program.kinds_for_all(snapshot);
+    let content = snapshot.with_lookups(&kinds);
     let view = HandleView::new(snapshot, &content, &names);
     let cx = Cx {
         view: &view,
@@ -951,7 +952,8 @@ impl StandingQuery {
     ) -> std::result::Result<(State, Delta), Stop> {
         let (source, query) = (&self.inner.snapshot, &self.inner.query);
         let program = query.plan()?;
-        let (kinds, names) = (program.kinds(), target.names());
+        let kinds = program.kinds_for_all(target);
+        let names = target.names();
         let (before, after) = (source.with_lookups(&kinds), target.with_lookups(&kinds));
         let views = [
             HandleView::new(source, &before, &names),
@@ -1302,13 +1304,76 @@ pub fn standing_query(
 mod tests {
     use super::*;
     use crate::Graph;
-    use crate::query::links;
+    use crate::query::{links, query};
 
     #[test]
     fn standing_queries_are_send_and_sync() {
         fn check<T: Send + Sync>() {}
         check::<StandingQuery>();
         check::<QueryChanges>();
+    }
+
+    /// What an update finds goes on from the trails that are there: a link for every new relationship, also if the
+    /// chain grows node by node, for every match, group, and path with a name.
+    #[test]
+    fn matches_of_an_update_share_the_trails_that_are_there() {
+        let n = 200;
+        let mut g = Graph::directed();
+        g.add_node("n000").unwrap();
+        g.set_node_attr("n000", "k", 0).unwrap();
+        let grow = |g: &mut Graph, i: usize| {
+            g.add_node(&format!("n{i:03}")).unwrap();
+            g.add_edge(&format!("n{:03}", i - 1), &format!("n{i:03}"), 1)
+                .unwrap();
+        };
+        (1..=n).for_each(|i| grow(&mut g, i));
+        let mut versions = vec![g.commit("chain")];
+        for i in n + 1..=n + 40 {
+            grow(&mut g, i);
+            versions.push(g.commit("longer"));
+        }
+        for i in 0..40 {
+            // Leaves beside the end, and a branch in the middle that brings three matches at once.
+            let (end, middle) = (format!("n{:03}", n + 40), format!("n{:03}", 100 + i));
+            for (from, to) in [
+                (&end, "leaf"),
+                (&middle, "x"),
+                (&format!("x{i}"), "y"),
+                (&format!("y{i}"), "z"),
+            ] {
+                g.add_node(&format!("{to}{i}")).unwrap();
+                g.add_edge(from, &format!("{to}{i}"), 1).unwrap();
+            }
+            versions.push(g.commit("leaves"));
+        }
+        for (text, trails) in [
+            ("MATCH (a {k: 0})-[*]->(b) RETURN b", 1),
+            ("MATCH p = (a {k: 0})-[*]->(b) RETURN p", 2),
+            ("MATCH (a {k: 0})-[*]->(b) RETURN count(b)", 1),
+            ("MATCH p = (a {k: 0})-[*]->(b) RETURN count(p), count(b)", 2),
+            (
+                "MATCH p = (a {k: 0})-[*]->(b) RETURN p ORDER BY length(p) DESC",
+                2,
+            ),
+        ] {
+            let before = links::probes::links();
+            let mut moved = StandingQuery::build(&versions[0], text, &BTreeMap::new())
+                .unwrap()
+                .with_policy(UpdatePolicy::Dynamic);
+            for (i, s) in versions.iter().enumerate().skip(1) {
+                moved = moved.at(s).unwrap();
+                assert_eq!(moved.mode(), UpdateMode::Incremental);
+                let nodes = s.node_count() - 1;
+                let held = links::probes::links() - before;
+                assert_eq!(held, (trails * nodes) as isize, "{text}, version {i}");
+            }
+            assert_eq!(
+                moved.result(),
+                query(versions.last().unwrap(), text, &BTreeMap::new()).unwrap()
+            );
+            drop(moved);
+            assert_eq!(links::probes::links(), before, "{text}");
+        }
     }
 
     /// The matches of a chain hold a link for every relationship, not all of their trails.

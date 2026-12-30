@@ -150,9 +150,14 @@ print(start.lookup)
 all nodes (type KNOWS has 5000 relationships)
 ```
 
-The index of the types is made by the first query that has a pattern like these, whether it pays off or not, and holds
-an entry for every relationship that has a type. Later versions share it but for what they change. A version keeps its indexes as
-long as it lives.
+The index of the types is made by the first query that wants all matches of a pattern like these, whether it pays off or not, and
+holds an entry for every relationship that has a type. Later versions share it but for what they change. A version keeps its
+indexes as long as it lives.
+
+Two kinds of queries use the index if it is there, and otherwise make it only when they, or those before them, have tried
+about as much without it as making it takes: one that wants a few rows (`LIMIT`, `EXISTS`), because they often come at once,
+and one that comes to the pattern with a node that is known, for example at a node with many relationships of other types.
+The plan says `all nodes (or by the types of the relationships, if that takes long)` then.
 
 ## A condition that hides a lookup
 
