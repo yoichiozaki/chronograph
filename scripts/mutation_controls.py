@@ -2814,6 +2814,35 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "a lock has its name before it says who holds it",
+        FILES,
+        """                #[cfg(test)]
+                if tests::STOP_BEFORE_LOCK_WRITE.replace(false) {
+                    super::tests::step("lock: writing");
+                }
+                file.write_all(holder.as_bytes())?;
+                match tmp.rename(&mut turns, |from| fs::hard_link(from, path)) {
+""",
+        """                let linked = tmp.rename(&mut turns, |from| fs::hard_link(from, path));
+                #[cfg(test)]
+                if tests::STOP_BEFORE_LOCK_WRITE.replace(false) {
+                    super::tests::step("lock: writing");
+                }
+                file.write_all(holder.as_bytes())?;
+                match linked {
+""",
+        "repo::files::tests::a_lock_is_not_visible_before_its_holder_is_written",
+        target="lib",
+    ),
+    Mutation(
+        "a lock without its name lies among the refs",
+        FILES,
+        "Unfinished::create(&root.join(super::MARKER))",
+        "Unfinished::create(&path.with_file_name(super::MARKER))",
+        "repo::files::tests::a_lock_that_is_being_written_is_in_nobodys_way",
+        target="lib",
+    ),
+    Mutation(
         "an operation that is stopped while it lets go of a lock leaves the lock behind",
         FILES,
         "        let _finish = Aside::new();\n        // Windows deletes it when it is closed.",

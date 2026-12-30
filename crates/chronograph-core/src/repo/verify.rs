@@ -738,7 +738,7 @@ impl Repository {
         source: &mut dyn Source,
         mut progress: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<RepairReport, E> {
-        let lock = LockFile::acquire(self.root.join("gc.lock"), self.lock_timeout)?;
+        let lock = LockFile::acquire(&self.root, self.root.join("gc.lock"), self.lock_timeout)?;
         let lock = lock.ok_or_else(|| no_directory(&self.root))?;
         let mut looked = 0;
         let mut each = || {

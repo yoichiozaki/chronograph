@@ -601,20 +601,25 @@ fn is_lock(path: &Path) -> bool {
 pub(super) struct LockFile(pub(super) PathBuf, pub(super) fs::File);
 
 impl LockFile {
-    /// Creates the lock file `path`, waiting for others that hold it (`Locked` after `timeout`), unless
-    /// they are known to run no more. `None` if there is no directory to create it in.
-    pub(super) fn acquire(path: PathBuf, timeout: Duration) -> Result<Option<LockFile>> {
+    /// Creates the lock file `path` of the repository at `root`, waiting for others that hold it (`Locked`
+    /// after `timeout`), unless they are known to run no more. `None` if there is no directory to create it
+    /// in.
+    pub(super) fn acquire(
+        root: &Path,
+        path: PathBuf,
+        timeout: Duration,
+    ) -> Result<Option<LockFile>> {
         let (pause, longest) = (Duration::from_millis(1), Duration::from_millis(20));
         let mut patience = Patience::new(timeout, pause, longest);
         loop {
-            match LockFile::create(&path) {
+            match LockFile::create(root, &path) {
                 Ok(lock) => {
                     // Called off while it was waiting: then nothing begins. (On Linux the link has looked already.)
                     cancel::check();
                     return Ok(Some(lock));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists || transient(&e) => {
-                    if LockFile::remove_dead(&path) {
+                    if LockFile::remove_dead(root, &path) {
                         continue;
                     }
                     if patience.is_over(transient(&e).then_some(&path)) {
@@ -638,8 +643,12 @@ impl LockFile {
         }
     }
 
-    /// Creates the lock file `path` if there is none, and writes into it who holds it.
-    fn create(path: &Path) -> io::Result<LockFile> {
+    /// Creates the lock file `path` of the repository at `root` if there is none, and writes into it who
+    /// holds it.
+    fn create(
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] root: &Path,
+        path: &Path,
+    ) -> io::Result<LockFile> {
         #[cfg(target_os = "linux")]
         if fs::symlink_metadata(path).is_ok() {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -651,11 +660,17 @@ impl LockFile {
         };
         #[cfg(target_os = "linux")]
         {
-            // A kill between creation and writing would leave a lock nobody can take over.
-            // Use a temporary name that gc also collects at the root of the repository.
+            // A kill between creation and writing would leave a lock nobody can take over. So the file gets
+            // the name of the lock when it is complete. Until then it is at the root of the repository, where
+            // a garbage collection knows it: beside a ref it would look like what an interrupted writer has
+            // left behind.
             let mut turns = Turns::new();
             loop {
-                let (tmp, mut file) = Unfinished::create(&path.with_file_name(super::MARKER))?;
+                let (tmp, mut file) = match Unfinished::create(&root.join(super::MARKER)) {
+                    // Perhaps new files are allowed where the lock is.
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break,
+                    created => created?,
+                };
                 #[cfg(test)]
                 if tests::STOP_BEFORE_LOCK_WRITE.replace(false) {
                     super::tests::step("lock: writing");
@@ -665,7 +680,10 @@ impl LockFile {
                     None => continue,
                     Some(Ok(())) => return Ok(LockFile(path.to_path_buf(), file)),
                     Some(Err(e)) => match e.kind() {
-                        io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied => break,
+                        // This file system has no hard links, or `refs` is on another one.
+                        io::ErrorKind::Unsupported
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::CrossesDevices => break,
                         _ => return Err(e),
                     },
                 }
@@ -729,9 +747,9 @@ impl LockFile {
         })
     }
 
-    /// Removes the lock file `path` if the process that created it is known to run no more, and returns
-    /// whether it did.
-    pub(super) fn remove_dead(path: &Path) -> bool {
+    /// Removes the lock file `path` of the repository at `root` if the process that created it is known to
+    /// run no more, and returns whether it did.
+    pub(super) fn remove_dead(root: &Path, path: &Path) -> bool {
         let is_dead = || fs::read_to_string(path).is_ok_and(|holder| is_gone(&holder));
         if !is_dead() {
             return false;
@@ -743,10 +761,10 @@ impl LockFile {
         let mut guard = path.as_os_str().to_owned();
         guard.push(".lock");
         let guard = Path::new(&guard);
-        match LockFile::create(guard) {
+        match LockFile::create(root, guard) {
             Ok(held) => is_dead() && held.check().is_ok() && fs::remove_file(path).is_ok(),
             Err(_) => {
-                LockFile::remove_dead(guard);
+                LockFile::remove_dead(root, guard);
                 false
             }
         }
@@ -1020,7 +1038,7 @@ mod tests {
     fn a_lock_whose_handle_is_no_longer_good_is_lost() {
         let tmp = TempDir::new("handle");
         let path = tmp.0.join("a.lock");
-        LockFile::create(&path).unwrap().check().unwrap();
+        LockFile::create(&tmp.0, &path).unwrap().check().unwrap();
         fs::write(&path, "").unwrap();
         let lock = LockFile(path.clone(), fs::File::open(&path).unwrap());
         lock.check().unwrap_err();
@@ -1187,7 +1205,8 @@ mod tests {
         let tmp = TempDir::new("no-right-to-lock");
         let begun = Instant::now();
         if forbid_new_files(&tmp.0) {
-            let lock = LockFile::acquire(tmp.0.join("main.lock"), Duration::from_secs(60));
+            let path = tmp.0.join("main.lock");
+            let lock = LockFile::acquire(&tmp.0, path, Duration::from_secs(60));
             allow_new_files(&tmp.0);
             assert!(matches!(lock, Err(Error::Io { .. })), "{:?}", lock.err());
             assert!(begun.elapsed() < Duration::from_secs(30));
@@ -1222,11 +1241,32 @@ mod tests {
         let path = tmp.0.join("gc.lock");
         STOP_BEFORE_LOCK_WRITE.set(true);
         assert!(super::super::gc::tests::crash(0, || {
-            LockFile::create(&path).unwrap();
+            LockFile::create(&tmp.0, &path).unwrap();
         }));
         assert!(!path.exists());
-        let lock = LockFile::create(&path).unwrap();
+        let lock = LockFile::create(&tmp.0, &path).unwrap();
         lock.check().unwrap();
+    }
+
+    /// While a lock is written, nothing of it is seen among the refs: another writer may create a ref that
+    /// excludes this one, and is not told that something has been left behind there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_that_is_being_written_is_in_nobodys_way() {
+        let tmp = TempDir::new("lock-unseen");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let id = repo.store(&Graph::directed().commit("x")).unwrap();
+        let other = Repository::open(tmp.0.join("r")).unwrap();
+        let hook = move |at: &str| {
+            if at == "lock: writing" {
+                other.update_ref("a", Some(id), None).unwrap();
+            }
+        };
+        STOP_BEFORE_LOCK_WRITE.set(true);
+        let refused = interleaved(hook, || repo.update_ref("a/b", Some(id), None));
+        let why = refused.unwrap_err().to_string();
+        assert!(why.contains("while ref \"a\" exists"), "{why}");
+        assert_eq!(repo.refs().unwrap(), [("a".to_string(), id)]);
     }
 
     /// With this variable, the test below is the process that is killed with the lock that it names.
@@ -1237,7 +1277,9 @@ mod tests {
     #[test]
     fn the_lock_of_a_process_that_was_killed_is_taken_over() {
         if let Some(path) = std::env::var_os(LOCK_OF_THE_DEAD) {
-            let lock = LockFile::acquire(path.into(), Duration::ZERO).unwrap();
+            let path = PathBuf::from(path);
+            let lock = LockFile::acquire(path.parent().unwrap(), path.clone(), Duration::ZERO);
+            let lock = lock.unwrap();
             assert!(lock.is_some());
             // (Past the harness, which keeps what `println` writes.)
             std::io::stdout().write_all(b"\nlocked\n").unwrap();
@@ -1265,7 +1307,8 @@ mod tests {
         // The second time, the one before has died while it removed the lock of another one.
         for locks in [vec![&path], vec![&path, &guard]] {
             locks.iter().for_each(|lock| die_with(lock));
-            let lock = LockFile::acquire(path.clone(), Duration::from_secs(60 * u64::from(known)));
+            let long = Duration::from_secs(60 * u64::from(known));
+            let lock = LockFile::acquire(&tmp.0, path.clone(), long);
             assert_eq!(matches!(lock, Ok(Some(_))), known, "{:?}", lock.err());
             drop(lock);
             assert!(!known || fs::read_dir(&tmp.0).unwrap().next().is_none());
@@ -1279,10 +1322,10 @@ mod tests {
         let tmp = TempDir::new("alive");
         let path = tmp.0.join("main.lock");
         let is_held = || {
-            let second = LockFile::acquire(path.clone(), Duration::from_millis(50));
+            let second = LockFile::acquire(&tmp.0, path.clone(), Duration::from_millis(50));
             matches!(second, Err(Error::Locked(_)))
         };
-        let lock = LockFile::acquire(path.clone(), Duration::ZERO)
+        let lock = LockFile::acquire(&tmp.0, path.clone(), Duration::ZERO)
             .unwrap()
             .unwrap();
         assert!(is_held());
@@ -1323,15 +1366,15 @@ mod tests {
         fs::write(&path, format!("4294967295\n1 {place}\n")).unwrap();
         let faster = std::rc::Rc::new(RefCell::new(None));
         let hook = {
-            let (path, faster) = (path.clone(), faster.clone());
+            let (root, path, faster) = (tmp.0.clone(), path.clone(), faster.clone());
             move |at: &str| {
                 if at == "lock: dead" {
-                    let lock = LockFile::acquire(path.clone(), Duration::ZERO).unwrap();
+                    let lock = LockFile::acquire(&root, path.clone(), Duration::ZERO).unwrap();
                     *faster.borrow_mut() = lock;
                 }
             }
         };
-        assert!(!interleaved(hook, || LockFile::remove_dead(&path)));
+        assert!(!interleaved(hook, || LockFile::remove_dead(&tmp.0, &path)));
         faster.take().unwrap().check().unwrap();
         assert!(fs::read_dir(&tmp.0).unwrap().next().is_none());
     }

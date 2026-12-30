@@ -809,7 +809,7 @@ impl Repository {
         let lock = if options.dry_run {
             None
         } else {
-            let lock = LockFile::acquire(self.root.join("gc.lock"), self.lock_timeout)?;
+            let lock = LockFile::acquire(&self.root, self.root.join("gc.lock"), self.lock_timeout)?;
             Some(lock.ok_or_else(|| no_directory(&self.root))?)
         };
         // By the clock of the file system, which also sets the times of new objects.
@@ -1882,7 +1882,7 @@ pub(super) mod tests {
                 files.insert(id, time);
             }
             let before = repo.current_packs().unwrap();
-            let lock = LockFile::acquire(repo.path().join("gc.lock"), HOUR)
+            let lock = LockFile::acquire(repo.path(), repo.path().join("gc.lock"), HOUR)
                 .unwrap()
                 .unwrap();
             repo.pack_files(files, &mut Held::new(&lock), &mut || Ok(()))

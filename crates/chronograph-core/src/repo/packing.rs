@@ -198,7 +198,7 @@ impl Repository {
     }
 
     fn pack_in(&self, options: &PackOptions, each: &mut Progress<'_>) -> Result<PackReport> {
-        let lock = LockFile::acquire(self.root.join("gc.lock"), self.lock_timeout)?;
+        let lock = LockFile::acquire(&self.root, self.root.join("gc.lock"), self.lock_timeout)?;
         let lock = lock.ok_or_else(|| no_directory(&self.root))?;
         self.check()?;
         let now = time_and_size(&lock.0)?.map_or_else(SystemTime::now, |(now, _)| now);
@@ -257,7 +257,8 @@ impl Repository {
             })
         };
         if too_many()
-            && let Ok(Some(lock)) = LockFile::acquire(self.root.join("gc.lock"), Duration::ZERO)
+            && let Ok(Some(lock)) =
+                LockFile::acquire(&self.root, self.root.join("gc.lock"), Duration::ZERO)
         {
             let _ = self.pack_files(HashMap::new(), &mut Held::new(&lock), &mut || Ok(()));
         }
@@ -268,7 +269,8 @@ impl Repository {
     pub(super) fn pack_for_a_test(&self) {
         if cfg!(all(debug_assertions, not(test)))
             && std::env::var_os("CHRONOGRAPH_TEST_PACKS").is_some()
-            && let Ok(Some(lock)) = LockFile::acquire(self.root.join("gc.lock"), Duration::ZERO)
+            && let Ok(Some(lock)) =
+                LockFile::acquire(&self.root, self.root.join("gc.lock"), Duration::ZERO)
             && let Ok(files) = self.stored(Repository::object_path)
         {
             let files = files.into_iter().map(|(id, (time, _))| (id, time));

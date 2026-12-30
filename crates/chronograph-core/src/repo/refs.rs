@@ -268,7 +268,7 @@ impl Repository {
                     message,
                     raw_os_error: None,
                 }),
-                Some(Obstacle::Lock(path)) if LockFile::remove_dead(&path) => continue,
+                Some(Obstacle::Lock(path)) if LockFile::remove_dead(&self.root, &path) => continue,
                 Some(Obstacle::Lock(path)) => Err(Error::Locked(path.display().to_string())),
             };
         }
@@ -587,7 +587,7 @@ impl Repository {
         }
         let mut lock = path.clone().into_os_string();
         lock.push(".lock");
-        let Some(held) = LockFile::acquire(PathBuf::from(lock), patience)? else {
+        let Some(held) = LockFile::acquire(&self.root, PathBuf::from(lock), patience)? else {
             self.check()?;
             return match expected {
                 _ if creates => Ok(Attempt::Disturbed(no_directory(dir))),
