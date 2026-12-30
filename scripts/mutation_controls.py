@@ -136,6 +136,7 @@ QUERY_API = "crates/chronograph-core/src/query/mod.rs"
 QUERY_SYNTAX = "crates/chronograph-core/src/query/syntax.rs"
 QUERY_EVAL = "crates/chronograph-core/src/query/eval.rs"
 QUERY_SEEK = "crates/chronograph-core/src/query/seek.rs"
+QUERY_SEEK_PLAN = "crates/chronograph-core/src/query/seek/plan.rs"
 QUERY_PLAN = "crates/chronograph-core/src/query/exec.rs"
 LOOKUP = "crates/chronograph-core/src/lookup.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
@@ -631,7 +632,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a lookup keeps a statement from the nodes on which an earlier condition raises an error",
-        QUERY_SEEK,
+        QUERY_SEEK_PLAN,
         "            if found.is_empty() && !self.sure_condition(c) {",
         "            if false && found.is_empty() && !self.sure_condition(c) {",
         "query::seek::tests::a_lookup_does_not_hide_the_errors_of_other_nodes",
