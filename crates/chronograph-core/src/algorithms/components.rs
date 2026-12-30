@@ -9,8 +9,8 @@ use std::sync::Arc;
 use super::frozen::{Frozen, NONE, Rows};
 use super::lowlink::{Marks, blocks, strong_components};
 use super::{
-    Edge, Nodes, check_memory, check_more_memory, require_directed, require_nodes,
-    require_undirected, to_edge, to_groups, to_ids,
+    Edge, Nodes, memory, require_directed, require_nodes, require_undirected, to_edge, to_groups,
+    to_ids,
 };
 use crate::cancel::{self, Ticker};
 use crate::error::Result;
@@ -98,7 +98,8 @@ pub(crate) fn weak_components(g: &Rows) -> Vec<Vec<usize>> {
 /// result for all pairs holds more: see [`Pairs`].
 pub(super) fn check_pairs<T>(g: &Frozen) -> Result<()> {
     let pairs: u128 = tarjan(g).iter().map(|c| (c.len() as u128).pow(2)).sum();
-    check_memory(
+    memory::check(
+        0,
         pairs * size_of::<(Arc<str>, T)>() as u128,
         format_args!("a result for {pairs} pairs of nodes"),
     )
@@ -119,7 +120,7 @@ impl Pairs {
         let row = nodes as u128 * size_of::<(Arc<str>, T)>() as u128
             + ids * size_of::<Arc<str>>() as u128;
         self.count += nodes as u128;
-        check_more_memory(
+        memory::check(
             self.bytes,
             row,
             format_args!("a result for at least {} pairs of nodes", self.count),
@@ -356,7 +357,7 @@ pub fn biconnected_components(snapshot: &Snapshot) -> Result<Vec<Vec<Arc<str>>>>
         .into_iter()
         .map(|edges| {
             let mut nodes: Vec<usize> = edges.iter().flat_map(|&(u, v)| [u, v]).collect();
-            nodes.sort_unstable();
+            cancel::sort(&mut nodes);
             nodes.dedup();
             nodes
         })
@@ -426,6 +427,17 @@ pub fn is_isolate(snapshot: &Snapshot, node: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_blocks_are_sorted_with_polls() {
+        // One block with 140,000 ends of edges, which `cancel::sort` does not sort at once.
+        let s = super::super::generators::cycle_graph(70_000, false).unwrap();
+        let polls = 1 << 20;
+        let search = || is_biconnected(&s).unwrap();
+        assert_eq!(cancel::run_until(polls, search), Some(true));
+        let search = || biconnected_components(&s);
+        assert!(cancel::run_until(polls, search).is_none());
+    }
 
     #[test]
     fn shuffled_path_order_takes_linear_key_reads() {

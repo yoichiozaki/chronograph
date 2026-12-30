@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
+use super::memory::{Lists, reserve};
 use super::{Edge, Path, new_snapshot, require_directed, to_ids};
 use crate::cancel::{Large, Ticker};
 use crate::error::{Error, Result};
@@ -113,7 +114,7 @@ pub fn topological_generations(snapshot: &Snapshot) -> Result<Vec<Vec<Arc<str>>>
 /// The number of orders can grow factorially with the graph, but each one takes at most
 /// `O((n + m) log n)`: the nodes that can come next are kept in an ordered set, which placing a
 /// node and taking it back change only at that node and its successors, and every partial order
-/// leads to a complete one.
+/// leads to a complete one. `LimitExceeded` when there is no memory for the next one.
 pub fn all_topological_sorts(
     snapshot: &Snapshot,
     limit: Option<usize>,
@@ -129,10 +130,10 @@ pub fn all_topological_sorts(
     // The unplaced nodes whose predecessors are all placed.
     let mut ready: BTreeSet<usize> = (0..n).filter(|&v| indeg[v] == 0).collect();
     let mut order: Vec<usize> = Vec::with_capacity(n);
-    let mut out = Large::new(Vec::new());
+    let mut out = Lists::new("topological orders");
     // The smallest node to try next after `order`.
     let mut from = 0;
-    while out.len() < limit {
+    while out.lists.len() < limit {
         if let Some(&v) = ready.range(from..).next() {
             ready.remove(&v);
             order.push(v);
@@ -144,7 +145,7 @@ pub fn all_topological_sorts(
                 }
             }
             if order.len() == n {
-                out.push(to_ids(&g, order.iter().copied()));
+                out.push(to_ids(&g, order.iter().copied()))?;
             }
             from = 0;
         } else if let Some(v) = order.pop() {
@@ -161,7 +162,7 @@ pub fn all_topological_sorts(
             break;
         }
     }
-    Ok(out.into_inner())
+    Ok(out.lists.into_inner())
 }
 
 fn longest(g: &Frozen, order: &[usize], weighted: bool) -> (u128, Vec<usize>) {
@@ -249,9 +250,7 @@ pub fn transitive_closure(snapshot: &Snapshot, reflexive: Option<bool>) -> Resul
             targets.push(v);
         }
         targets.sort_unstable();
-        edges
-            .try_reserve(targets.len())
-            .map_err(|_| Error::Overflow("edge count"))?;
+        reserve(&mut edges, targets.len(), "the list of the edges")?;
         for u in targets {
             let w = g.weight(v, u).unwrap_or(1);
             edges.push((g.id(v), g.id(u), w));

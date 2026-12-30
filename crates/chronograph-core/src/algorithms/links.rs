@@ -8,10 +8,11 @@
 use std::sync::Arc;
 
 use super::frozen::Frozen;
+use super::memory::{self, square};
 use super::operators::{complement_edges, missing_pairs};
 use super::portable::ln;
 use super::search::INF;
-use super::{NodeMap, check_memory, check_probability, require_undirected, to_ids, to_map};
+use super::{NodeMap, check_probability, require_undirected, to_ids, to_map};
 use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -33,11 +34,13 @@ fn pairs_of(
             .collect(),
         None => {
             let count = complement_edges(g);
-            check_memory(
+            let what = format_args!("a score for each of the {count} pairs without an edge");
+            memory::check(
+                0,
                 count * (size_of::<(usize, usize)>() + bytes) as u128,
-                format_args!("a score for each of the {count} pairs without an edge"),
+                what,
             )?;
-            let mut out = Vec::with_capacity(count as usize);
+            let mut out = memory::room(count, what)?;
             out.extend(missing_pairs(g));
             Ok(out)
         }
@@ -76,7 +79,7 @@ fn score_pairs(
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let pairs = pairs_of(&g, pairs, size_of::<ScoredPair>())?;
-    let mut scored = Large::new(Vec::with_capacity(pairs.len()));
+    let mut scored = Large::new(memory::room(pairs.len() as u128, "a score for each pair")?);
     for (u, v) in pairs {
         scored.push((g.id(u), g.id(v), score(&g, u, v)?));
     }
@@ -352,7 +355,8 @@ pub(super) fn simrank(
     }
     let (rows, columns) = result;
     let bytes = rows as u128 * columns as u128 * size_of::<(Arc<str>, f64)>() as u128;
-    check_memory(
+    memory::check(
+        0,
         bytes.saturating_add(3 * size_of::<f64>() as u128 * k as u128 * k as u128),
         format_args!("the similarity of {k} nodes with edges, for {rows} x {columns} pairs,"),
     )?;
@@ -378,12 +382,12 @@ pub(super) fn simrank(
                 .collect()
         })
         .collect();
-    let mut sim = vec![0.0f64; k * k];
+    let mut sim = square(k, 0.0f64)?;
     for v in 0..k {
         sim[v * k + v] = 1.0;
     }
-    let mut tmp = vec![0.0f64; k * k];
-    let mut next = vec![0.0f64; k * k];
+    let mut tmp = square(k, 0.0f64)?;
+    let mut next = square(k, 0.0f64)?;
     let mut settled = n == 0;
     for _ in 0..max_iterations {
         if settled {

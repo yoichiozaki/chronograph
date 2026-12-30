@@ -15,8 +15,10 @@
 //! 2. The determinant modulo as many primes below `2^62` as the estimate says are needed (at
 //!    most 17 for a count that a float holds), put together by the Chinese remainder theorem.
 
+use super::memory::dense;
 use crate::bigint::BigInt;
 use crate::cancel::Ticker;
+use crate::error::Result;
 
 /// The arcs of a graph without those of its root.
 pub(super) struct Arcs {
@@ -26,15 +28,11 @@ pub(super) struct Arcs {
     pub(super) from_root: Vec<u64>,
 }
 
-/// More arborescences than any `f64`.
-#[derive(Debug, PartialEq)]
-pub(super) struct Huge;
-
-/// The number of spanning arborescences out of the root, weighted, exactly. `Err` if it is at
+/// The number of spanning arborescences out of the root, weighted, exactly. `None` if it is at
 /// least `2^1024`. Every node must be reachable from the root along arcs of positive weight.
 /// `O(n^3)` for the estimate and for every 62 bits of the result; nodes with few arcs come first
 /// to keep a sparse matrix sparse.
-pub(super) fn arborescences(arcs: &Arcs) -> Result<BigInt, Huge> {
+pub(super) fn arborescences(arcs: &Arcs) -> Result<Option<BigInt>> {
     let ticker = Ticker::new();
     let n = arcs.from_root.len();
     let arcs_at = |v: usize| {
@@ -46,13 +44,13 @@ pub(super) fn arborescences(arcs: &Arcs) -> Result<BigInt, Huge> {
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_cached_key(|&v| arcs_at(v));
     // The estimate is off by far less than a factor of 2, so the count is below 2^bits.
-    let bits = estimate(arcs, &order) + 2;
+    let bits = estimate(arcs, &order)? + 2;
     if bits > 1027 {
-        return Err(Huge);
+        return Ok(None);
     }
     let (mut count, mut modulus) = (BigInt::zero(), BigInt::one());
     for p in primes() {
-        let residue = determinant_modulo(arcs, &order, p);
+        let residue = determinant_modulo(arcs, &order, p)?;
         // count + modulus * digit is the residue modulo p.
         let digit = multiply(
             subtract(residue, remainder(&count, p), p),
@@ -66,9 +64,9 @@ pub(super) fn arborescences(arcs: &Arcs) -> Result<BigInt, Huge> {
         }
     }
     if count.bits() > 1024 {
-        return Err(Huge);
+        return Ok(None);
     }
-    Ok(count)
+    Ok(Some(count))
 }
 
 /// `m * 2^e` with `m` in `[1, 2)`, or 0 if `m` is: a nonnegative float that neither overflows nor
@@ -127,10 +125,11 @@ impl Scaled {
 }
 
 /// The base-2 logarithm of the count, rounded down, up to the rounding errors of the elimination.
-fn estimate(arcs: &Arcs, order: &[usize]) -> u64 {
+fn estimate(arcs: &Arcs, order: &[usize]) -> Result<u64> {
     let ticker = Ticker::new();
     let n = order.len();
-    let mut into: Vec<Scaled> = Vec::with_capacity(n * n);
+    let mut into: Vec<Scaled> = dense(n, n, Scaled::ZERO)?;
+    into.clear();
     for &v in order {
         ticker.tick_by(1 + n / 8);
         into.extend(order.iter().map(|&u| Scaled::weight(arcs.into[v * n + u])));
@@ -162,15 +161,16 @@ fn estimate(arcs: &Arcs, order: &[usize]) -> u64 {
             from_root[v] = from_root[v].plus(share.times(from_root[p]));
         }
     }
-    count.e.max(0) as u64
+    Ok(count.e.max(0) as u64)
 }
 
 /// The determinant of the in-degree Laplacian (transposed: row `v` holds the arcs into `v`)
 /// modulo the prime `p`, by Gaussian elimination.
-fn determinant_modulo(arcs: &Arcs, order: &[usize], p: u64) -> u64 {
+fn determinant_modulo(arcs: &Arcs, order: &[usize], p: u64) -> Result<u64> {
     let ticker = Ticker::new();
     let n = order.len();
-    let mut a: Vec<u64> = Vec::with_capacity(n * n);
+    let mut a: Vec<u64> = dense(n, n, 0)?;
+    a.clear();
     for (i, &v) in order.iter().enumerate() {
         ticker.tick_by(1 + n / 8);
         let mut degree = arcs.from_root[v] % p;
@@ -184,7 +184,7 @@ fn determinant_modulo(arcs: &Arcs, order: &[usize], p: u64) -> u64 {
     let mut determinant = 1;
     for c in 0..n {
         let Some(pivot) = (c..n).find(|&r| a[r * n + c] != 0) else {
-            return 0;
+            return Ok(0);
         };
         if pivot != c {
             for k in c..n {
@@ -214,7 +214,7 @@ fn determinant_modulo(arcs: &Arcs, order: &[usize], p: u64) -> u64 {
             }
         }
     }
-    determinant
+    Ok(determinant)
 }
 
 /// The primes below `2^62`, largest first.
@@ -373,10 +373,14 @@ mod tests {
             };
             let arcs = random_arcs(&mut rng, n, undirected, weight);
             let want = bareiss(&arcs);
-            assert_eq!(arborescences(&arcs), Ok(want.clone()), "round {round}");
+            assert_eq!(
+                arborescences(&arcs),
+                Ok(Some(want.clone())),
+                "round {round}"
+            );
             // The estimate is tight.
             let order: Vec<usize> = (0..n).collect();
-            let log2 = estimate(&arcs, &order);
+            let log2 = estimate(&arcs, &order).unwrap();
             assert!((log2 + 1).abs_diff(want.bits()) <= 1, "{log2} {want}");
         }
     }
@@ -396,8 +400,8 @@ mod tests {
                 arcs.into[(v - 1) * n + v] = u64::MAX;
             }
             let order: Vec<usize> = (0..n).collect();
-            assert_eq!(estimate(&arcs, &order), 0);
-            assert_eq!(arborescences(&arcs), Ok(BigInt::one()));
+            assert_eq!(estimate(&arcs, &order), Ok(0));
+            assert_eq!(arborescences(&arcs), Ok(Some(BigInt::one())));
         }
         // A path of n arcs of weight w has the count w^n.
         let path = |n: usize, w: u64| {
@@ -411,10 +415,10 @@ mod tests {
             }
             arborescences(&arcs)
         };
-        assert_eq!(path(16, 1 << 63), Ok(BigInt::one().shl(1008)));
-        assert_eq!(path(33, 1 << 31), Ok(BigInt::one().shl(1023)));
-        assert_eq!(path(32, 1 << 32), Err(Huge));
-        assert_eq!(path(400, u64::MAX), Err(Huge));
+        assert_eq!(path(16, 1 << 63), Ok(Some(BigInt::one().shl(1008))));
+        assert_eq!(path(33, 1 << 31), Ok(Some(BigInt::one().shl(1023))));
+        assert_eq!(path(32, 1 << 32), Ok(None));
+        assert_eq!(path(400, u64::MAX), Ok(None));
     }
 
     #[test]

@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::frozen::Frozen;
+use super::generators::room;
 use super::portable::{ln, ln_1p};
 use super::rng::Rng;
 use super::{
@@ -212,17 +213,13 @@ fn starts(g: &Frozen, start: Option<&[&str]>) -> Result<Vec<usize>> {
     }
 }
 
-/// Room for `starts * walks_per_node` walks: `Overflow` if that count or its allocation is
-/// not possible, before any walk is drawn.
+/// Room for `starts * walks_per_node` walks, before any walk is drawn: `Overflow` if that count is not
+/// possible, `LimitExceeded` if there is no memory for it.
 fn walk_buffer(starts: usize, walks_per_node: usize) -> Result<Large<Vec<Path>>> {
     let count = starts
         .checked_mul(walks_per_node)
         .ok_or(Error::Overflow("walk count"))?;
-    let mut walks = Vec::new();
-    walks
-        .try_reserve_exact(count)
-        .map_err(|_| Error::Overflow("walk count"))?;
-    Ok(Large::new(walks))
+    Ok(Large::new(room(count as u128, "walk count")?))
 }
 
 /// Random walks (DeepWalk): `walks_per_node` rounds, each starting one walk at every node of

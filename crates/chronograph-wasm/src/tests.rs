@@ -3436,6 +3436,42 @@ fn exact_results_are_rational_strings() {
 }
 
 #[test]
+fn a_community_search_that_ends_early_says_what_it_has() {
+    let mut s = Session::new();
+    let h = create(
+        &mut s,
+        false,
+        &[("a", "b", 10), ("b", "c", 1), ("c", "d", 10)],
+    );
+    for (algorithm, moves, expected) in [
+        (
+            "louvain_communities",
+            0,
+            r#"[["a"],["b"],["c"],["d"],["e"],["f"]]"#,
+        ),
+        (
+            "louvain_communities",
+            2,
+            r#"[["a","b"],["c","d"],["e"],["f"]]"#,
+        ),
+        (
+            "leiden_communities",
+            2,
+            r#"[["a","b"],["c","d"],["e"],["f"]]"#,
+        ),
+    ] {
+        let args = format!(r#"{{"resolution":0,"weighted":true,"max_moves":{moves}}}"#);
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"run","snapshot":{h},"algorithm":"{algorithm}","args":{args}}}"#),
+        );
+        assert_eq!(name(&e), "ConvergenceError");
+        assert_eq!(int(e.at("iterations")), moves);
+        assert_eq!(e.at("best_communities").to_text(), expected);
+    }
+}
+
+#[test]
 fn integer_programs_are_solved_with_their_tree() {
     let mut s = Session::new();
     // maximize 5x + 4y subject to 6x + 5y <= 9: 15/2 with x = 3/2, and 5 in integers.

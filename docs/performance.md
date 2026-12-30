@@ -3752,6 +3752,8 @@ for 3 seconds on random graphs of 200,000 nodes. Windows 11, Intel Core i7-12700
 | 99 % | 36.8 | 527 |
 | latest | 121 | 851 |
 
+- These runs met only the first part of the work of a longer call. Since then the script also stops
+  each call that takes up to 2 seconds (`--alone`) at 5, 10, 20, 40 and 80 % of its own time (`--parts`).
 - With Ctrl+C, up to 50 ms come on top: that often a call in the main thread looks for signals.
 - After 3 seconds, the latest calls were those of `ontology.reasoner` (851 ms), `datalog` (436 ms) and
   one that was reading millions of arguments (331 ms). Between the looks there is no such gap; what

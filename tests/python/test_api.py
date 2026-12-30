@@ -537,6 +537,7 @@ class Ownership(unittest.TestCase):
             self.failure(lambda: cg.topological_sort(s)),
             self.failure(lambda: algorithms.johnson(debt)),
             self.failure(lambda: algorithms.linear_program([1], [([2], ">=", 1)], integers=[0], max_nodes=1)),
+            self.failure(lambda: algorithms.louvain_communities(u, max_moves=0)),
         ]
 
     def data(self) -> list[Callable[[], object]]:
@@ -632,7 +633,7 @@ class Ownership(unittest.TestCase):
             },
             "Validator": {"results", "stats", "timeline", "focus_node_counts", "severity_counts"},
             "MergeConflictError": {"conflicts"},
-            "ConvergenceError": {"best_x"},
+            "ConvergenceError": {"best_x", "best_communities"},
         }.items():
             self.assertLessEqual(names, found[kind], kind)
 

@@ -71,7 +71,8 @@ assert width >= alg.clique_number(club) - 1
 - **First answers.** `all_simple_paths`, `all_shortest_paths`, `find_cliques` and
   `all_topological_sorts` stop after `limit` answers in lexicographic ID order (`None` for
   all, `0` for none). A path comes before its extensions; a clique's members are sorted.
-  The limit bounds answers, not the work needed to find the next one. The Rust path and
+  The limit bounds answers, not the work needed to find the next one. For `find_cliques`, a limit
+  that is not reached costs about as much as none. The Rust path and
   clique functions have `_with_limit` variants; the original functions still return all.
 - **Source blocks.** `all_pairs_shortest_path_length`, `all_pairs_shortest_path`,
   `all_pairs_dijkstra_path_length`, `all_pairs_bellman_ford_path_length` and `johnson` take
@@ -95,8 +96,11 @@ assert width >= alg.clique_number(club) - 1
   How much the distances and paths between all pairs take is known only as they are found: these
   functions raise the error before they start if the nodes that reach each other both ways are too
   many already (without a `cutoff` or `sources`), and otherwise before the first row, with all of its paths, that
-  there is no memory for. `all_simple_paths`, `all_shortest_paths` and `find_cliques`, whose lists can
-  grow exponentially, raise it before the first path or clique that there is no memory for. Some systems promise more memory than they have, by a page file that grows
+  there is no memory for. `all_simple_paths`, `all_shortest_paths`, `find_cliques`, `simple_cycles` and
+  `all_topological_sorts`, whose lists can grow exponentially, raise it before the first answer that
+  there is no memory for. Graph products, `line_graph`, `complement` and the generators estimate the
+  graph that they make from its numbers of nodes and edges, and raise it before they build one that
+  does not fit. The estimate is a low one, and another thread can take the memory in between. Some systems promise more memory than they have, by a page file that grows
   or as macOS does, so look at `n` yourself before you call them.
 - **Versions.** Every function computes on one snapshot. To follow versions, use the incremental
   indexes: `sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
@@ -390,7 +394,7 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 
 | Function | Method | Cost |
 |---|---|---|
-| `find_cliques`, `node_clique_number` | Iterative Bron–Kerbosch with Tomita pivoting over a degeneracy order; `find_cliques` with a limit branches in ID order instead | `O(3^{n/3})` worst case with pivoting; the ordered search can visit exponentially many partial cliques |
+| `find_cliques`, `node_clique_number` | Iterative Bron–Kerbosch with Tomita pivoting over a degeneracy order; `find_cliques` with a limit stops this search after one clique more than that; only then it branches in ID order, and asks a search with pivots about branches in which it finds nothing for long | `O(3^{n/3})` worst case with pivoting; also with a limit: the time until the first answers in ID order has no better bound |
 | `max_clique`, `clique_number` | Branch and bound with coloring bounds | exponential worst case |
 | `max_weight_clique` | NetworkX's branch and bound with greedy independent-set bounds | exponential worst case |
 | `greedy_color`, `is_proper_coloring` | Greedy with NetworkX's strategies (largest first, smallest last, DSatur, independent set, connected sequential, random); self-loops are ignored | `O(n + m)`–`O(n^2)`; `independent_set` `O(n^2 + k m)` for `k` sets, on a complete graph `O(n^2)` |
@@ -437,7 +441,11 @@ arithmetic before they return, and which `verify` of the result checks again; se
 default `None`, no bound). In Rust use the `_with_max_moves` variants.
 Each node that changes community during local moving counts once per move, across all levels.
 Visits without a move and Leiden refinement do not count. Exactly that many moves may succeed;
-if another is needed, `ConvergenceError.iterations` gives the number made.
+if another is needed, `ConvergenceError.iterations` gives the number made and
+`ConvergenceError.best_communities` the communities as they are then, in the form of a result.
+They are a partition of the nodes, and Leiden's are connected here too. In Rust,
+`louvain_communities_so_far` and `leiden_communities_so_far` return the communities and whether
+the search has ended.
 
 A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError` in
 `modularity`, `louvain_communities`, `greedy_modularity_communities` and
@@ -544,8 +552,8 @@ their attributes, its edges do not.
 
 `chronograph.generators` returns new snapshots with nodes `"0"`, `"1"`, ... (except
 `grid_2d_graph`'s `"i,j"`, `hypercube_graph`'s bit strings and the named datasets). Sizes are
-checked before anything is built: more than `2**32 - 2` nodes, or an edge count that cannot be
-allocated, raises `LimitExceededError` (as in the products, complements and line graphs above).
+checked before anything is built: more than `2**32 - 2` nodes, or a graph that there is
+no memory for, raises `LimitExceededError` (as in the products, complements and line graphs above).
 The classic and the named graphs equal their NetworkX namesakes edge for edge:
 
 - Classic: `empty_graph`, `complete_graph`, `cycle_graph`, `path_graph`, `star_graph`,

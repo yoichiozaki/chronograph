@@ -49,7 +49,7 @@ fn acyclic_regions_are_never_enumerated() {
     let dag = graph(true, 30, &complete_dag(0, 30));
     for bound in [None, Some(5), Some(29), Some(30), Some(1000)] {
         let s = dag.clone();
-        let got = in_time(move || simple_cycles(&s, bound, Some(1)));
+        let got = in_time(move || simple_cycles(&s, bound, Some(1)).unwrap());
         assert!(got.is_empty(), "bound {bound:?}");
     }
     // A triangle feeding a large complete DAG, and one arc back from the DAG's last node into
@@ -59,7 +59,7 @@ fn acyclic_regions_are_never_enumerated() {
     let s = graph(true, 43, &edges);
     for bound in [None, Some(3), Some(42), Some(43)] {
         let s = s.clone();
-        let got = in_time(move || simple_cycles(&s, bound, None));
+        let got = in_time(move || simple_cycles(&s, bound, None).unwrap());
         let want: Vec<Vec<std::sync::Arc<str>>> =
             vec![["v00", "v01", "v02"].map(Into::into).to_vec()];
         assert_eq!(got, want, "bound {bound:?}");
@@ -83,7 +83,7 @@ fn acyclic_regions_are_never_enumerated() {
         (Some(4000), 1000),
     ] {
         let s = s.clone();
-        let got = in_time(move || simple_cycles(&s, bound, None));
+        let got = in_time(move || simple_cycles(&s, bound, None).unwrap());
         assert_eq!(got.len(), cycles, "bound {bound:?}");
         assert!(got.iter().all(|c| c.len() == 3));
     }
@@ -171,14 +171,14 @@ fn searches_match_brute_force_and_limit_order() {
                     .collect()
             };
             assert_eq!(
-                simple_cycles(&s, bound, None),
+                simple_cycles(&s, bound, None).unwrap(),
                 canon(order.clone()),
                 "{round} {bound:?}"
             );
             for limit in [1, 2, 3] {
                 let first = order.iter().take(limit).cloned().collect();
                 assert_eq!(
-                    simple_cycles(&s, bound, Some(limit)),
+                    simple_cycles(&s, bound, Some(limit)).unwrap(),
                     canon(first),
                     "{round} {bound:?} limit {limit}"
                 );

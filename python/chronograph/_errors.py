@@ -661,7 +661,8 @@ class ConvergenceError(ChronographError, RuntimeError):
     tolerance within the iteration limit, an exact optimization needs more pivots than its
     ``max_pivots`` or ``max_nodes``, or a community search more moves than its ``max_moves``. The limit is
     available as :attr:`iterations`. For a program with integer variables, :attr:`best_objective` and
-    :attr:`best_x` are the best answer so far, and :attr:`bound` is what no answer can improve on."""
+    :attr:`best_x` are the best answer so far, and :attr:`bound` is what no answer can improve on.
+    For a community search, :attr:`best_communities` are those that it had found."""
 
     def __str__(self) -> str:
         return str(self.args[0]) if self.args else ""
@@ -691,3 +692,10 @@ class ConvergenceError(ChronographError, RuntimeError):
         """No feasible point of the integer program has a better objective than this one. None if the search
         had not proved a bound yet, and for every other method."""
         return cast(Fraction | None, self._so_far(4))
+
+    @property
+    def best_communities(self) -> list[list[str]] | None:
+        """The communities after the ``max_moves`` moves of a community search, in the form and order of its
+        result, new lists on every access; None for every other method."""
+        found = self._so_far(5)
+        return None if found is None else [list(community) for community in found]

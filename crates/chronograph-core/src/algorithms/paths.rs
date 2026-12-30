@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use super::components::{Pairs, check_pairs, path_ids};
 use super::frozen::{Frozen, NONE};
+use super::memory::{Lists, square};
 use super::search::{INF, search, step};
-use super::{Lists, NodeMap, Nodes, Path, square, to_ids, to_map};
+use super::{NodeMap, Nodes, Path, to_ids, to_map};
 use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -504,7 +505,7 @@ pub fn all_pairs_shortest_path_rows(
 pub fn floyd_warshall(snapshot: &Snapshot, weighted: bool) -> Result<NodeMap<NodeMap<u128>>> {
     let g = snapshot.frozen();
     let n = g.n();
-    let mut d = square(n, INF, 1)?;
+    let mut d = square(n, INF)?;
     for v in 0..n {
         d[v * n + v] = 0;
     }
@@ -1097,11 +1098,16 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::super::cliques::find_cliques;
-    use super::super::cycles::all_simple_paths;
-    use super::super::generators::complete_multipartite_graph;
+    use super::super::cycles::{all_simple_paths, simple_cycles};
+    use super::super::dag::all_topological_sorts;
+    use super::super::generators::{
+        complete_graph, complete_multipartite_graph, empty_graph, path_graph, star_graph,
+    };
+    use super::super::memory::{LOOKED_FOR, MEMORY, RETURNED};
     use super::super::rng::Rng;
     use super::super::{
-        MEMORY, all_pairs_bellman_ford_path_length, all_pairs_dijkstra_path_length, johnson,
+        all_pairs_bellman_ford_path_length, all_pairs_dijkstra_path_length, communicability,
+        johnson, lexicographic_product, line_graph, spring_layout, transitive_closure,
     };
     use super::*;
     use crate::graph::Graph;
@@ -1680,8 +1686,72 @@ mod tests {
         }
     }
 
+    /// What `f` looks for and what it gets, in bytes.
+    fn asked<T>(f: impl Fn() -> Result<T>) -> (u128, u128) {
+        LOOKED_FOR.set(0);
+        RETURNED.set(0);
+        assert!(f().is_ok());
+        let bytes = RETURNED.get();
+        (LOOKED_FOR.get(), bytes)
+    }
+
+    #[test]
+    fn matrices_are_what_was_asked_for() {
+        let n = 40;
+        let s = path_graph(n, false).unwrap();
+        let cells = (n * n) as u128;
+        let spring = |s| spring_layout(s, None, 1, 1e-4, false, 1.0, (0.0, 0.0), 0);
+        assert_eq!(asked(|| spring(&s)), (0, 8 * cells));
+        // Several at a time: a look at all of them, and each is then what was asked for.
+        let (looked, returned) = asked(|| communicability(&s));
+        assert_eq!((looked, returned), (3 * 8 * cells, 3 * 8 * cells));
+        MEMORY.set(8 * cells - 1);
+        let refused = spring(&s);
+        MEMORY.set(u128::MAX);
+        assert!(matches!(refused, Err(Error::LimitExceeded(_))));
+    }
+
+    /// The list of the edges of a line graph fits, the graph does not.
+    #[test]
+    fn graphs_are_refused_before_they_are_built() {
+        let star = star_graph(100).unwrap();
+        let pair = complete_graph(2, false).unwrap();
+        let half = complete_graph(50, false).unwrap();
+        let (n, m) = (100, 4950);
+        let list = 40 * m;
+        for f in [
+            &|| line_graph(&star, "-") as Result<Snapshot>,
+            &|| complete_graph(100, false),
+            &|| lexicographic_product(&pair, &half, "-"),
+        ] as [&dyn Fn() -> Result<Snapshot>; 3]
+        {
+            assert_eq!(f().unwrap().edge_count(), m as usize);
+            for bytes in [list, list + 256 * n + 192 * m - 1] {
+                MEMORY.set(bytes);
+                let refused = f();
+                MEMORY.set(u128::MAX);
+                let Err(Error::LimitExceeded(message)) = refused else {
+                    panic!("{bytes}: {refused:?}");
+                };
+                assert_eq!(
+                    message,
+                    "a graph of 100 nodes and 4950 edges takes 0.0 GB, more than there is memory for"
+                );
+            }
+            MEMORY.set(list + 256 * n + 192 * m);
+            assert!(f().is_ok());
+            MEMORY.set(u128::MAX);
+        }
+        // How many edges the closure has is known only when they are found.
+        let path = path_graph(100, true).unwrap();
+        MEMORY.set(256 * n + 192 * m - 1);
+        let refused = transitive_closure(&path, None);
+        MEMORY.set(u128::MAX);
+        assert!(matches!(refused, Err(Error::LimitExceeded(_))));
+    }
+
     /// 13 diamonds in a row: 8,192 paths of 27 nodes, and as many maximal cliques in the graph of 13
-    /// pairs.
+    /// pairs. A complete graph of 9 nodes has 62,814 cycles, and 8 nodes without edges 8! orders.
     #[test]
     fn lists_that_grow_exponentially_are_refused_when_memory_ends() {
         let mut arcs = Vec::new();
@@ -1695,13 +1765,17 @@ mod tests {
         let s = snapshot(true, &[], &arcs);
         let pairs = complete_multipartite_graph(&[2; 13]).unwrap();
         type Lists = Result<Vec<Vec<std::sync::Arc<str>>>>;
-        let enumerations: [&dyn Fn() -> Lists; 3] = [
-            &|| all_shortest_paths(&s, "00", "13", true),
-            &|| all_simple_paths(&s, "00", &["13"], None),
-            &|| find_cliques(&pairs),
+        let complete = complete_graph(9, false).unwrap();
+        let apart = empty_graph(8, true).unwrap();
+        let enumerations: [(usize, &dyn Fn() -> Lists); 5] = [
+            (1 << 13, &|| all_shortest_paths(&s, "00", "13", true)),
+            (1 << 13, &|| all_simple_paths(&s, "00", &["13"], None)),
+            (1 << 13, &|| find_cliques(&pairs)),
+            (62_814, &|| simple_cycles(&complete, None, None)),
+            (40_320, &|| all_topological_sorts(&apart, None)),
         ];
-        for (i, f) in enumerations.iter().enumerate() {
-            assert_eq!(f().unwrap().len(), 1 << 13, "{i}");
+        for (i, (count, f)) in enumerations.iter().enumerate() {
+            assert_eq!(f().unwrap().len(), *count, "{i}");
             MEMORY.set(3 << 19);
             let refused = f();
             MEMORY.set(u128::MAX);

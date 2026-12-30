@@ -137,6 +137,31 @@ fn integer_mapping<'py, V>(
 }
 
 /// Conversion of algorithm results into Python objects.
+/// The communities of a search that has ended, otherwise ConvergenceError with those that it has so far.
+fn communities_to_py<'py>(
+    py: Python<'py>,
+    (found, ended): (Vec<Vec<Arc<str>>>, bool),
+    max_moves: Option<u32>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let found = found.to_py(py)?;
+    match max_moves {
+        Some(limit) if !ended => {
+            let message = chronograph_core::Error::NoConvergence(limit).to_string();
+            let nothing = || None::<u32>; // what belongs to integer programs
+            let args = (
+                message,
+                limit,
+                nothing(),
+                nothing(),
+                nothing(),
+                found.unbind(),
+            );
+            Err(exc::ConvergenceError::new_err(args))
+        }
+        _ => Ok(found),
+    }
+}
+
 pub(crate) trait ToPy {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>>;
 }

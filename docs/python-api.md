@@ -716,7 +716,16 @@ assert total > 0
 
 `louvain_communities` and `leiden_communities` take `max_moves` (`None` by default).
 It counts local moves across levels, not visits or refinement. A further move raises
-`ConvergenceError` rather than returning a partial partition.
+`ConvergenceError`, whose `best_communities` are the communities as they are then:
+
+```python
+try:
+    communities = alg.louvain_communities(kite, seed=1, max_moves=1)
+except cg.ConvergenceError as error:
+    assert error.iterations == 1
+    communities = error.best_communities
+assert alg.is_partition(kite, communities)
+```
 
 ## Persistence and interoperability
 
@@ -1327,7 +1336,7 @@ built-in exception that matches, if there is one:
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `TimeOrderError` | `ValueError` | a commit earlier than its parent: a decreasing timestamp, or a replay in `publish`, `transaction` or `rebase` without `times="move"` | `.version_id` (`None` for a new commit), `.timestamp`, `.parent_time` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
-| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter`, a PageRank index build that cannot certify its tolerance, an exact optimization that needs more than `max_pivots` or `max_nodes`, or a community search that needs more than `max_moves` | `.iterations` (the limit; for a PageRank index, the pushes); for an [integer program](linear-programming.md#limits) `.best_objective`, `.best_x` and `.bound`, otherwise `None` |
+| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter`, a PageRank index build that cannot certify its tolerance, an exact optimization that needs more than `max_pivots` or `max_nodes`, or a community search that needs more than `max_moves` | `.iterations` (the limit; for a PageRank index, the pushes); for an [integer program](linear-programming.md#limits) `.best_objective`, `.best_x` and `.bound`, for a community search `.best_communities`, otherwise `None` |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit, a dense matrix that does not fit into memory, a transfer of more than 2²⁴ commits between repositories | |
 | `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | `errno` when the OS supplies an error code |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |

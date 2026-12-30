@@ -11,6 +11,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
 use super::frozen::Frozen;
+use super::memory::reserve;
 use super::potentials::reduced;
 use super::{Edge, Halves, NodeMap, new_snapshot, require_undirected, to_ids, to_map};
 use crate::cancel::Large;
@@ -438,9 +439,7 @@ pub fn bipartite_projected_graph(
             }
         }
         touched.sort_unstable();
-        edges
-            .try_reserve(touched.len())
-            .map_err(|_| Error::Overflow("edge count"))?;
+        reserve(&mut edges, touched.len(), "the list of the edges")?;
         for v in touched {
             edges.push((g.id(u), g.id(v), if weighted { count[v] } else { 1 }));
             count[v] = 0;

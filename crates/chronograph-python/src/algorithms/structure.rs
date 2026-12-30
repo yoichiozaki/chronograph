@@ -680,7 +680,8 @@ fn simple_cycles<'py>(
     #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.compute(move || alg::simple_cycles(&g, length_bound, limit))?
+    py.compute(move || alg::simple_cycles(&g, length_bound, limit))
+        .py()?
         .to_py(py)
 }
 
