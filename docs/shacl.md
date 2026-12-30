@@ -501,7 +501,7 @@ editor. The shape needs no target, and its targets do not matter. The answer is 
 that a validation with this `sh:targetNode` has, empty if the node conforms:
 
 ```python
-assert boss.check(EX + "bob", EX + "Reachable") == ()
+assert boss.check(EX + "bob", EX + "Reachable") == []
 (unreachable,) = boss.check(EX + "cy", EX + "Reachable")
 assert unreachable.constraint_component == shacl.SH + "OrConstraintComponent"
 ```
@@ -520,7 +520,7 @@ computes them when it is called, and each can be explained in turn:
 ```python
 (managed,) = boss.results
 assert (managed.focus_node, managed.value) == (EX + "ann", EX + "cy")
-assert boss.explain(managed) == (unreachable,)
+assert boss.explain(managed) == [unreachable]
 assert [r.path for r in boss.explain(unreachable)] == [EX + "email", EX + "phone"]
 
 detailed = rdf.serialize(boss.report(details=True), "turtle", prefixes={"sh": shacl.SH, "ex": EX})
