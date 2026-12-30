@@ -14,7 +14,7 @@ use super::object::{
     Object, decode_object, encode_object, known_id, known_links, links_in, remake, sha256,
     verify_object,
 };
-use super::pack::{Pack, PackWriter, copies_in};
+use super::pack::{Pack, PackList, PackWriter};
 use super::{COLLECTED_ATTEMPTS, CommitId, Links, Repository, publish::again, transfer::walk_page};
 use crate::cancel::{self, Aside, poll};
 use crate::codec::invalid;
@@ -150,7 +150,7 @@ impl Repository {
     fn trashed(
         &self,
         id: CommitId,
-        packs: Option<&Arc<Vec<Pack>>>,
+        packs: Option<&Arc<PackList>>,
     ) -> Result<Option<Vec<CommitId>>> {
         let mut unknown = None;
         let links = |c: CommitId| {
@@ -289,8 +289,8 @@ impl Repository {
     pub(super) fn is_packed_since(&self, id: CommitId, begun: SystemTime) -> Result<bool> {
         let packs = self.packs_with(id)?;
         let since = begun..=SystemTime::now();
-        let mut copies = copies_in(&packs, id).into_iter();
-        Ok(copies.any(|(pack, at)| !pack.trash && since.contains(&at.time())))
+        let mut copies = packs.copies_outside(id);
+        Ok(copies.any(|(_, at)| since.contains(&at.time())))
     }
 
     /// Whether something that commit `id` links to is nowhere although the commit is there. A garbage
@@ -309,8 +309,7 @@ impl Repository {
     pub(super) fn keep_time(&self, id: CommitId, time: SystemTime) -> Result<()> {
         let path = self.object_path(id);
         let packs = self.packs_with(id)?;
-        let packed = copies_in(&packs, id).into_iter().filter(|c| !c.0.trash);
-        let latest = packed.map(|(_, entry)| entry.time()).max();
+        let latest = packs.copies_outside(id).map(|(_, at)| at.time()).max();
         if latest.is_none_or(|latest| latest >= time) || path.is_file() {
             return Ok(());
         }
@@ -397,7 +396,7 @@ impl Repository {
             let other = header.and_then(|header| links_in(id, &header).ok());
             other.is_none_or(|other| other == links)
         };
-        if copies_in(&packs, id).into_iter().all(agrees) {
+        if packs.copies(id).all(agrees) {
             return Ok(links);
         }
         links_in(id, &self.read_checked(id)?)

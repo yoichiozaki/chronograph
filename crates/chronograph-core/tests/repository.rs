@@ -4587,6 +4587,33 @@ fn packs_stay_few_and_a_handle_notices_new_ones() {
     assert!(written <= line.len() * 10, "{written}");
 }
 
+/// When no pack can be written, as on a full disk, a collection has deleted before what needs no space.
+#[test]
+fn a_collection_that_cannot_write_a_pack_frees_what_it_can() {
+    let tmp = TempDir::new("gc-full");
+    let repo = Repository::init(tmp.path("repo")).unwrap();
+    let line = line(3);
+    repo.publish("main", &line[2], None).unwrap();
+    repo.store(&grow(&line[0], "in the pack")).unwrap();
+    pack(&repo);
+    for n in 0..12 {
+        repo.store(&grow(&line[0], &format!("trial {n}"))).unwrap();
+    }
+    let dir = repo.path().join("packs");
+    closed(&dir, true);
+    if std::fs::write(dir.join("probe"), "").is_ok() {
+        return closed(&dir, false); // This user may do everything.
+    }
+    let failed = repo.gc(&GcOptions::new().with_min_age(Duration::ZERO));
+    let left = files(&repo.path().join("objects"));
+    closed(&dir, false);
+    assert!(matches!(failed, Err(Error::Io { .. })), "{failed:?}");
+    assert!(left.is_empty(), "{:?}", left.keys());
+    let report = repo.gc(&GcOptions::new().with_min_age(Duration::ZERO));
+    let report = report.unwrap();
+    assert_eq!((report.reachable, report.removed.len()), (3, 1));
+}
+
 /// Packs only save time where many commits are stored at once, so that works without the right to write them.
 #[test]
 fn many_commits_are_stored_without_the_right_to_write_packs() {

@@ -932,19 +932,18 @@ MUTATIONS = [
     Mutation(
         "a garbage collection does not wait for writers that have begun (an object loses its history)",
         GC,
-        "        report.temporary_files = self.settle(now, true)?;",
-        "        report.temporary_files = 0;",
+        "            self.report.temporary_files += self.repo.settle(self.now, true)?;",
+        "            self.report.temporary_files = 0;",
         "repo::gc::tests::an_object_is_never_stored_without_its_history_during_a_collection",
         target="lib",
     ),
     Mutation(
         "a garbage collection does not look at the refs again (a ref loses its commit)",
         GC,
-        '        step("gc: settled");\n'
-        "        for (_, id) in self.refs()? {\n"
-        "            report.reachable += kept.add(id)?;\n"
+        "        for (_, id) in repo.refs()? {\n"
+        "            self.report.reachable += self.kept.add(id)?;\n"
         "        }\n",
-        '        step("gc: settled");\n',
+        "",
         "repo::gc::tests::a_ref_can_be_pointed_at_an_unreachable_commit_during_a_collection",
         target="lib",
     ),
@@ -2737,7 +2736,7 @@ MUTATIONS = [
     Mutation(
         "a handle loads what its garbage collection had deleted when it was stopped",
         GC,
-        "                        self.loaded().remove(&id);\n",
+        "                        repo.loaded().remove(&id);\n",
         "",
         "repo::gc::tests::a_cancelled_collection_forgets_what_it_has_deleted",
         target="lib",

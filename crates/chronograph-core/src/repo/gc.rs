@@ -33,7 +33,8 @@
 //! A pack ([`pack`](super::pack)) is written anew if enough of it is garbage. The new one holds what stays and is
 //! durable before the old one moves into the trash, as a whole: `<name>.pack.trash`. From then on the
 //! garbage in it is like any other in the trash. In a pack with little garbage it stays, together with its
-//! history. The packs in the trash are deleted last. (If that is stopped, one of them can hold commits whose
+//! history. Writing takes space, so all this happens in rounds: first goes what needs none, and then one
+//! pack after the other is written anew and deleted (`Collection`). The packs in the trash are deleted last. (If that is stopped, one of them can hold commits whose
 //! histories are not complete any more. They count as not stored, as `contains` says.)
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -48,9 +49,10 @@ use super::files::{
 };
 use super::object::{links_in, read_header};
 use super::objects::{cyclic, oldest_first};
-use super::pack::{Pack, copies_in, is_in_another};
-use super::{CommitId, MARKER, Repository};
+use super::pack::{Entry, Pack, PackList};
+use super::{CommitId, Links, MARKER, Repository};
 use crate::cancel::poll;
+use crate::codec::invalid;
 use crate::error::{Error, Result};
 
 /// What [`Repository::gc`] keeps besides the commits that refs reach, and whether it deletes
@@ -125,6 +127,9 @@ pub struct GcReport {
     pub removed: Vec<CommitId>,
     /// The size of their objects.
     pub freed_bytes: u64,
+    /// The number of commits that have files of their own now. Many of them make everything slow until
+    /// [`Repository::pack`] puts them into a pack.
+    pub loose: usize,
     /// The number of temporary files deleted that interrupted writers had left behind.
     pub temporary_files: usize,
     /// Whether this only says what would be deleted.
@@ -226,14 +231,40 @@ impl<'a> Held<'a> {
     }
 }
 
+/// What is called after every commit that was looked at. An error ends the work.
+pub(super) type Progress<'a> = dyn FnMut() -> Result<()> + 'a;
+
+/// Calls `work`, which tells its progress by calling what it gets, and returns the error of `progress` if that has
+/// ended it.
+pub(super) fn telling<T, E: From<Error>>(
+    mut progress: impl FnMut(usize) -> Result<(), E>,
+    work: impl FnOnce(&mut Progress<'_>) -> Result<T>,
+) -> Result<T, E> {
+    let (mut looked, mut stopped) = (0, None);
+    let done = work(&mut || {
+        looked += 1;
+        progress(looked).map_err(|e| {
+            stopped = Some(e);
+            Error::LimitExceeded("the progress function has ended the call".into())
+        })
+    });
+    match stopped {
+        Some(e) => Err(e),
+        None => Ok(done?),
+    }
+}
+
 /// The commits that stay.
 struct Kept<'a> {
     repo: &'a Repository,
     commits: HashSet<CommitId>,
-    /// The commits with a copy in the trash, or that had one (none in a dry run, which changes nothing).
+    /// The commits with a copy in the trash (none in a dry run, which changes nothing).
     trash: HashSet<CommitId>,
     /// The lock of the collection (none in a dry run).
     lock: Option<&'a LockFile>,
+    /// The commits added since somebody has asked for them.
+    added: Option<Vec<CommitId>>,
+    each: &'a mut Progress<'a>,
 }
 
 impl Kept<'_> {
@@ -241,11 +272,15 @@ impl Kept<'_> {
     /// commits are new. Reads every object in full: a damaged one may link to the wrong commits,
     /// and then the history to be deleted is the one that is needed to repair it.
     fn add(&mut self, id: CommitId) -> Result<usize> {
-        let (repo, commits) = (self.repo, &mut self.commits);
+        let (repo, commits, added) = (self.repo, &mut self.commits, &mut self.added);
         let links = |c| {
             if !commits.insert(c) {
                 return Ok(None);
             }
+            if let Some(added) = added {
+                added.push(c);
+            }
+            (self.each)()?;
             links_in(c, &repo.read_checked(c)?).map(Some)
         };
         let new = oldest_first(&[id], links, cyclic)?;
@@ -258,21 +293,33 @@ impl Kept<'_> {
         }
         Ok(new.len())
     }
-}
 
-/// Whether one of `packs` outside of the trash holds object `id`.
-fn is_packed(packs: &[Pack], id: CommitId) -> bool {
-    copies_in(packs, id).first().is_some_and(|(p, _)| !p.trash)
-}
+    /// Adds `ids` with their histories. If one of them is damaged or lacks something, nothing is added (`None`).
+    fn add_all(&mut self, ids: &[CommitId]) -> Result<Option<usize>> {
+        self.added = Some(Vec::new());
+        let new = ids.iter().try_fold(0, |n, &id| Ok(n + self.add(id)?));
+        let added = self.added.take().unwrap_or_default();
+        match new {
+            Ok(n) => Ok(Some(n)),
+            Err(Error::InvalidFormat(_) | Error::CommitNotFound(_)) => {
+                for id in &added {
+                    self.commits.remove(id);
+                }
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
 
-fn in_trash(packs: &[Pack]) -> impl Iterator<Item = CommitId> {
-    let trash = packs.iter().filter(|pack| pack.trash);
-    trash.flat_map(|pack| pack.entries().map(|entry| entry.id))
+    fn has_garbage(&self, pack: &Pack) -> bool {
+        pack.entries()
+            .any(|entry| !self.commits.contains(&entry.id))
+    }
 }
 
 /// Those of `packs` of which a quarter or more is garbage. The garbage in the others is added to `kept` with its
 /// history, and the number of these commits is returned. (Where the history is damaged, the garbage has to go.)
-fn spare<'a>(mut packs: Vec<&'a Pack>, kept: &mut Kept<'_>) -> Result<(Vec<&'a Pack>, usize)> {
+fn spare(mut packs: Vec<Pack>, kept: &mut Kept<'_>) -> Result<(Vec<Pack>, usize)> {
     let mut rewritten = Vec::new();
     let mut left = 0;
     loop {
@@ -295,14 +342,9 @@ fn spare<'a>(mut packs: Vec<&'a Pack>, kept: &mut Kept<'_>) -> Result<(Vec<&'a P
                 others.push(pack);
                 continue;
             }
-            let known = kept.commits.clone();
-            match garbage.iter().try_fold(0, |n, &id| Ok(n + kept.add(id)?)) {
-                Ok(n) => left += n,
-                Err(Error::InvalidFormat(_) | Error::CommitNotFound(_)) => {
-                    kept.commits = known;
-                    rewritten.push(pack);
-                }
-                Err(e) => return Err(e),
+            match kept.add_all(&garbage)? {
+                Some(n) => left += n,
+                None => rewritten.push(pack),
             }
         }
         packs = others;
@@ -312,6 +354,374 @@ fn spare<'a>(mut packs: Vec<&'a Pack>, kept: &mut Kept<'_>) -> Result<(Vec<&'a P
             return Ok((rewritten, left));
         }
     }
+}
+
+/// A run of [`Repository::gc`].
+///
+/// It frees space as early as it can, because that may be what the disk lacks: the first round deletes what
+/// needs no space, and each of the others writes one pack anew, those with the least to write first, and deletes
+/// the old one. Every round is a whole collection, as the documentation of this module describes it. What the
+/// garbage in the packs that still wait for their round links to has to wait, too: those commits are outside
+/// of the trash, so somebody can still rely on them and their histories.
+struct Collection<'a> {
+    repo: &'a Repository,
+    now: SystemTime,
+    kept: Kept<'a>,
+    /// The time and size of each object that had a file at the beginning, in the trash or outside.
+    files: HashMap<CommitId, (SystemTime, u64)>,
+    /// The same of everything that was stored then. The time is the latest of all copies.
+    found: HashMap<CommitId, (SystemTime, u64)>,
+    /// The garbage among `files` that was not moved yet.
+    loose: HashSet<CommitId>,
+    /// The garbage among `files` that this run has moved into the trash, if it was not there already.
+    moved: Vec<CommitId>,
+    /// The objects whose files in the trash are not deleted yet.
+    trash: HashSet<CommitId>,
+    /// The packs with garbage that wait for their round, the one with the least to write last.
+    waiting: Vec<Pack>,
+    /// What the garbage links to, as soon as somebody has asked for that.
+    links: Option<HashMap<CommitId, Links>>,
+    report: GcReport,
+}
+
+impl<'a> Collection<'a> {
+    /// Looks at everything that is stored.
+    fn new(
+        repo: &'a Repository,
+        now: SystemTime,
+        lock: Option<&'a LockFile>,
+        each: &'a mut Progress<'a>,
+    ) -> Result<Self> {
+        // The trash first: a writer may be storing commits from there again.
+        let mut files = repo.stored(Repository::trash_path)?;
+        let mut kept = Kept {
+            repo,
+            commits: HashSet::new(),
+            trash: HashSet::new(),
+            lock,
+            added: None,
+            each,
+        };
+        if lock.is_some() {
+            let packs = repo.current_packs()?;
+            if packs.trash().next().is_some() {
+                sync_dir(&repo.packs_dir())?;
+            }
+            kept.trash.extend(files.keys());
+            kept.trash.extend(packs.trash().flat_map(ids));
+            for (&id, &(time, _)) in &files {
+                // It can have been used again while somebody who was stopped then moved it into a pack.
+                repo.keep_time(id, time)?;
+            }
+        }
+        let trash = files.keys().copied().collect();
+        files.extend(repo.stored(Repository::object_path)?);
+        let mut found = files.clone();
+        for entry in repo.current_packs()?.iter().flat_map(Pack::entries) {
+            let known = found.entry(entry.id).or_insert((entry.time(), entry.len));
+            known.0 = known.0.max(entry.time());
+        }
+        Ok(Collection {
+            repo,
+            now,
+            kept,
+            files,
+            found,
+            loose: HashSet::new(),
+            moved: Vec::new(),
+            trash,
+            waiting: Vec::new(),
+            links: None,
+            report: GcReport {
+                dry_run: lock.is_none(),
+                ..GcReport::default()
+            },
+        })
+    }
+
+    /// Keeps what refs and `options` ask for.
+    fn keep(&mut self, options: &GcOptions) -> Result<()> {
+        for (_, id) in self.repo.refs()? {
+            self.report.reachable += self.kept.add(id)?;
+        }
+        for &id in &options.keep {
+            self.report.reachable += self.kept.add(id)?;
+        }
+        for (&id, &(modified, _)) in &self.found {
+            // An interrupted collection may have deleted parts of the histories in the trash.
+            if is_young(self.now, modified, options.min_age)
+                && !self.kept.commits.contains(&id)
+                && self.repo.try_contains(id)?
+            {
+                self.report.recent += self.kept.add(id).map_err(|e| match e {
+                    Error::InvalidFormat(why) => invalid(format!(
+                        "{why} (commit {id}, which no ref reaches, is younger than the minimum age and needs it; \
+                         a check of the unreachable commits, too, says what else is damaged)"
+                    )),
+                    e => e,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decides which packs are written anew and returns the garbage, sorted.
+    fn choose(&mut self, options: &GcOptions) -> Result<Vec<CommitId>> {
+        let packs = self.repo.current_packs()?;
+        let mut packs: Vec<Pack> = packs.outside().cloned().collect();
+        if options.min_age.is_zero() {
+            packs.retain(|pack| self.kept.has_garbage(pack));
+        } else {
+            (packs, self.report.left_in_packs) = spare(packs, &mut self.kept)?;
+        }
+        self.waiting = packs;
+        let mut garbage: Vec<CommitId> = self.found.keys().copied().collect();
+        garbage.retain(|id| !self.kept.commits.contains(id));
+        garbage.sort_unstable();
+        let in_files = garbage.iter().filter(|id| self.files.contains_key(id));
+        self.loose = in_files.copied().collect();
+        Ok(garbage)
+    }
+
+    /// Deletes the garbage, round by round.
+    fn collect(&mut self, held: &mut Held<'_>) -> Result<()> {
+        let to_write = |pack: &Pack| -> u64 {
+            let stay = pack.entries().filter(|e| self.kept.commits.contains(&e.id));
+            stay.map(|entry| entry.len).sum()
+        };
+        let packs = std::mem::take(&mut self.waiting);
+        let mut packs: Vec<(u64, Pack)> = packs.into_iter().map(|p| (to_write(&p), p)).collect();
+        packs.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+        let first = packs.partition_point(|(size, _)| *size > 0);
+        let mut next: Vec<Pack> = packs.drain(first..).map(|(_, pack)| pack).collect();
+        self.waiting = packs.into_iter().map(|(_, pack)| pack).collect();
+        if next.is_empty() && self.loose.is_empty() && self.kept.trash.is_empty() {
+            next.extend(self.waiting.pop());
+        }
+        loop {
+            let is_last = self.waiting.is_empty();
+            let needed = self.needed();
+            self.discard(&next, &needed, held)?;
+            step("gc: discarded");
+            self.report.temporary_files += self.repo.settle(self.now, true)?;
+            step("gc: settled");
+            self.look_again()?;
+            self.delete(&needed, held)?;
+            if is_last {
+                return Ok(());
+            }
+            self.waiting.retain(|pack| self.kept.has_garbage(pack));
+            next = self.waiting.pop().into_iter().collect();
+        }
+    }
+
+    /// The garbage in the packs that wait, with its history.
+    fn needed(&mut self) -> HashSet<CommitId> {
+        let garbage = |id: &CommitId| !self.kept.commits.contains(id);
+        let mut open: Vec<CommitId> = self.waiting.iter().flat_map(ids).filter(garbage).collect();
+        let mut needed = HashSet::new();
+        if open.is_empty() {
+            return needed;
+        }
+        let links = self.links.get_or_insert_with(|| {
+            let mut links = HashMap::new();
+            // (What a damaged object links to does not matter: nobody can make it.)
+            let read = |id, header: io::Result<Vec<u8>>| {
+                poll();
+                let links = header.ok().and_then(|header| links_in(id, &header).ok());
+                links.unwrap_or_default()
+            };
+            for pack in &self.waiting {
+                for entry in pack.oldest_first() {
+                    if garbage(&entry.id) {
+                        links.insert(entry.id, read(entry.id, pack.read_header(entry)));
+                    }
+                }
+            }
+            for &id in &self.loose {
+                links.entry(id).or_insert_with(|| {
+                    let header = read_header(&self.repo.object_path(id));
+                    read(
+                        id,
+                        header.or_else(|_| read_header(&self.repo.trash_path(id))),
+                    )
+                });
+            }
+            for pack in self
+                .repo
+                .packs_at_hand()
+                .iter()
+                .flat_map(|packs| packs.iter())
+            {
+                for entry in pack.oldest_first() {
+                    if garbage(&entry.id) && !links.contains_key(&entry.id) {
+                        links.insert(entry.id, read(entry.id, pack.read_header(entry)));
+                    }
+                }
+            }
+            links
+        });
+        while let Some(id) = open.pop() {
+            if garbage(&id) && needed.insert(id) {
+                open.extend(links.get(&id).copied().unwrap_or_default().iter());
+            }
+        }
+        needed
+    }
+
+    /// Moves the garbage of this round into the trash and returns once that is durable: the files of what is
+    /// not `needed`, and the packs `next`, each after a new one has taken over what stays.
+    fn discard(
+        &mut self,
+        next: &[Pack],
+        needed: &HashSet<CommitId>,
+        held: &mut Held<'_>,
+    ) -> Result<()> {
+        let kept = &self.kept.commits;
+        self.loose.retain(|id| !kept.contains(id));
+        let (later, mut now): (Vec<_>, Vec<_>) = std::mem::take(&mut self.loose)
+            .into_iter()
+            .partition(|id| needed.contains(id));
+        self.loose = later.into_iter().collect();
+        now.sort_unstable();
+        self.repo.discard(&now, held)?;
+        for pack in next {
+            self.repo.rewrite(pack, kept, &self.found, held)?;
+        }
+        if !next.is_empty() {
+            sync_dir(&self.repo.packs_dir())?;
+        }
+        let packed = next.iter().flat_map(ids).filter(|id| !kept.contains(id));
+        self.kept.trash.extend(packed.chain(now.iter().copied()));
+        self.trash.extend(&now);
+        self.moved.extend(now);
+        Ok(())
+    }
+
+    /// Keeps what somebody has begun to use since the first look.
+    fn look_again(&mut self) -> Result<()> {
+        let repo = self.repo;
+        for (_, id) in repo.refs()? {
+            self.report.reachable += self.kept.add(id)?;
+        }
+        let stored = repo.stored(Repository::object_path)?;
+        self.report.loose = stored.len();
+        for (id, (time, _)) in stored {
+            // (What waits for its round has kept its time, unless somebody has used it.)
+            if !self.loose.contains(&id) || self.files[&id].0 != time {
+                self.report.recent += self.kept.add(id)?;
+            }
+        }
+        for pack in repo.current_packs()?.outside() {
+            if self.waiting.iter().any(|other| other.path == pack.path) {
+                continue;
+            }
+            for id in ids(pack) {
+                if !self.kept.commits.contains(&id) {
+                    self.report.recent += self.kept.add(id)?;
+                }
+            }
+        }
+        for &id in &self.moved {
+            // Used again after its age was read, right before it was moved (`touch`).
+            let there = time_and_size(&repo.trash_path(id))?;
+            if there.is_some_and(|(time, _)| time != self.files[&id].0) {
+                self.report.recent += self.kept.add(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes what is in the trash and not `needed`. What stays is stored outside of it by now.
+    fn delete(&mut self, needed: &HashSet<CommitId>, held: &mut Held<'_>) -> Result<()> {
+        let repo = self.repo;
+        let mut dirs = BTreeSet::new();
+        let packs = repo.current_packs()?;
+        for id in repo.newest_first(&self.kept.trash, &packs) {
+            if !self.trash.contains(&id) || needed.contains(&id) {
+                continue;
+            }
+            step("gc: delete");
+            held.check()?;
+            let path = repo.trash_path(id);
+            match deleting(&path, || fs::remove_file(&path)) {
+                Ok(()) => {
+                    observe(false, &path);
+                    dirs.insert(parent_dir(&path).to_path_buf());
+                    if !repo.object_path(id).is_file() && !packs.has(id) {
+                        // At once, because this can be stopped before it gets to the next one.
+                        repo.loaded().remove(&id);
+                        self.report.removed.push(id);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_error(&path, e)),
+            }
+            self.trash.remove(&id);
+        }
+        let mut left = self.trash.clone();
+        for pack in packs.trash() {
+            if ids(pack).any(|id| needed.contains(&id)) {
+                left.extend(ids(pack));
+                continue;
+            }
+            step("gc: delete");
+            held.check()?;
+            let garbage: Vec<_> = ids(pack)
+                .filter(|id| !self.kept.commits.contains(id))
+                .collect();
+            match deleting(&pack.path, || fs::remove_file(&pack.path)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                deleted => deleted.map_err(|e| io_error(&pack.path, e))?,
+            }
+            observe(false, &pack.path);
+            let mut loaded = repo.loaded();
+            garbage.iter().for_each(|id| drop(loaded.remove(id)));
+            self.report.removed.extend(garbage);
+            dirs.insert(repo.packs_dir());
+        }
+        self.kept.trash = left;
+        self.moved.retain(|id| self.trash.contains(id));
+        // Directories that are empty now stay: a writer may be about to use one.
+        dirs.iter().try_for_each(|dir| sync_dir(dir))
+    }
+
+    /// What was done.
+    fn report(mut self) -> Result<GcReport> {
+        let removed = &mut self.report.removed;
+        removed.sort_unstable();
+        removed.dedup();
+        // Somebody may have stored one again.
+        let packs = self.repo.current_packs()?;
+        removed.retain(|&id| !packs.has(id) && !self.repo.object_path(id).is_file());
+        self.report.freed_bytes = removed.iter().map(|id| self.found[id].1).sum();
+        Ok(self.report)
+    }
+
+    /// What would be done.
+    fn preview(mut self, garbage: Vec<CommitId>) -> Result<GcReport> {
+        let outside = self.repo.stored(Repository::object_path)?;
+        let mut loose: HashSet<CommitId> = outside.into_keys().collect();
+        loose.retain(|id| !self.loose.contains(id));
+        // What stays gets its file back from the trash, unless a pack says that it is as young.
+        let packs = self.repo.current_packs()?;
+        for (id, (time, _)) in self.repo.stored(Repository::trash_path)? {
+            let packed = |(_, at): (&Pack, Entry)| at.time() >= time;
+            if self.kept.commits.contains(&id) && !packs.copies_outside(id).any(packed) {
+                loose.insert(id);
+            }
+        }
+        self.report.loose = loose.len();
+        self.report.freed_bytes = garbage.iter().map(|id| self.found[id].1).sum();
+        self.report.removed = garbage;
+        self.report.temporary_files = self.repo.settle(self.now, false)?;
+        Ok(self.report)
+    }
+}
+
+/// The objects in `pack`.
+fn ids(pack: &Pack) -> impl Iterator<Item = CommitId> + '_ {
+    pack.entries().map(|entry| entry.id)
 }
 
 impl Repository {
@@ -337,13 +747,16 @@ impl Repository {
     /// does since version 0.5, and the file system must show every process the same files at the
     /// same time, which network file systems that cache directories do not.
     ///
+    /// Deletes first what needs no space, and then writes the packs that hold garbage anew, one by one, so
+    /// on a full disk it frees what it can before it fails.
+    ///
     /// Reads every object that stays and checks it against its ID. If one is damaged or missing,
     /// or a ref is unreadable, this fails before anything is deleted. A collection that fails
     /// later or is interrupted leaves a complete repository, and the next one finishes the work.
     /// Only one runs at a time: another one waits for the lock timeout and then fails with
     /// `Locked`, as it does if a crash left the lock file `gc.lock` behind and it is not certain that
-    /// its process runs no more. A dry run changes nothing and takes no lock. Like a collection, it waits for writers that are at work, to tell
-    /// their temporary files from those that nobody needs.
+    /// its process runs no more. A dry run changes nothing and takes no lock. Like a collection, it waits
+    /// for writers that are at work, to tell their temporary files from those that nobody needs.
     ///
     /// ```
     /// use std::time::Duration;
@@ -364,6 +777,21 @@ impl Repository {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn gc(&self, options: &GcOptions) -> Result<GcReport> {
+        self.gc_with(options, |_| Ok::<_, Error>(()))
+    }
+
+    /// [`Repository::gc`], which calls `progress` with the number of commits that it has read,
+    /// before each of them: those that stay. Its error ends the call, which is no worse than any other
+    /// interruption.
+    pub fn gc_with<E: From<Error>>(
+        &self,
+        options: &GcOptions,
+        progress: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<GcReport, E> {
+        telling(progress, |each| self.collect(options, each))
+    }
+
+    fn collect(&self, options: &GcOptions, each: &mut Progress<'_>) -> Result<GcReport> {
         let lock = if options.dry_run {
             None
         } else {
@@ -377,155 +805,15 @@ impl Repository {
         };
         let now = now.unwrap_or_else(SystemTime::now);
         self.forget_packs();
-        // The trash first: a writer may be storing commits from there again.
-        let trash = self.stored(Repository::trash_path)?;
-        let mut kept = Kept {
-            repo: self,
-            commits: HashSet::new(),
-            trash: HashSet::new(),
-            lock: lock.as_ref(),
-        };
-        if !options.dry_run {
-            let packs = self.current_packs()?;
-            if packs.iter().any(|pack| pack.trash) {
-                sync_dir(&self.packs_dir())?;
-            }
-            kept.trash.extend(trash.keys());
-            kept.trash.extend(in_trash(&packs));
-            for (&id, &(time, _)) in &trash {
-                // It can have been used again while somebody who was stopped then moved it into a pack.
-                self.keep_time(id, time)?;
-            }
-        }
-        // The files of objects by either name, and then everything that is stored, with the latest times.
-        let in_trash: Vec<CommitId> = trash.keys().copied().collect();
-        let mut files = trash;
-        files.extend(self.stored(Repository::object_path)?);
-        let packs = self.current_packs()?;
-        let mut found = files.clone();
-        for entry in packs.iter().flat_map(Pack::entries) {
-            let known = found.entry(entry.id).or_insert((entry.time(), entry.len));
-            known.0 = known.0.max(entry.time());
-        }
+        let mut run = Collection::new(self, now, lock.as_ref(), each)?;
         step("gc: listed");
-        let mut report = GcReport {
-            dry_run: options.dry_run,
-            ..GcReport::default()
-        };
-        for (_, id) in self.refs()? {
-            report.reachable += kept.add(id)?;
-        }
-        for &id in &options.keep {
-            report.reachable += kept.add(id)?;
-        }
-        for (&id, &(modified, _)) in &found {
-            // An interrupted collection may have deleted parts of the histories in the trash.
-            if is_young(now, modified, options.min_age)
-                && !kept.commits.contains(&id)
-                && self.try_contains(id)?
-            {
-                report.recent += kept.add(id)?;
-            }
-        }
-        let mut rewritten: Vec<&Pack> = packs.iter().filter(|pack| !pack.trash).collect();
-        if options.min_age.is_zero() {
-            rewritten.retain(|pack| pack.entries().any(|e| !kept.commits.contains(&e.id)));
-        } else {
-            (rewritten, report.left_in_packs) = spare(rewritten, &mut kept)?;
-        }
-        let mut garbage: Vec<CommitId> = found.keys().copied().collect();
-        garbage.retain(|id| !kept.commits.contains(id));
-        garbage.sort_unstable();
+        run.keep(options)?;
+        let garbage = run.choose(options)?;
         let Some(lock) = &lock else {
-            report.freed_bytes = garbage.iter().map(|id| found[id].1).sum();
-            report.removed = garbage;
-            report.temporary_files = self.settle(now, false)?;
-            return Ok(report);
+            return run.preview(garbage);
         };
-
-        let mut held = Held::new(lock);
-        let in_files: Vec<CommitId> = (garbage.iter().copied())
-            .filter(|id| files.contains_key(id))
-            .collect();
-        self.discard(&in_files, &mut held)?;
-        for pack in &rewritten {
-            self.rewrite(pack, &kept.commits, &found, &mut held)?;
-        }
-        if !rewritten.is_empty() {
-            sync_dir(&self.packs_dir())?;
-        }
-        kept.trash.extend(&garbage);
-        step("gc: discarded");
-        report.temporary_files = self.settle(now, true)?;
-        step("gc: settled");
-        for (_, id) in self.refs()? {
-            report.reachable += kept.add(id)?;
-        }
-        for id in self.stored(Repository::object_path)?.into_keys() {
-            report.recent += kept.add(id)?;
-        }
-        for pack in self.current_packs()?.iter().filter(|pack| !pack.trash) {
-            for entry in pack.entries() {
-                if !kept.commits.contains(&entry.id) {
-                    report.recent += kept.add(entry.id)?;
-                }
-            }
-        }
-        for &id in &in_files {
-            // Used again after its age was read, right before it was moved (`touch`).
-            if time_and_size(&self.trash_path(id))?.is_some_and(|(t, _)| t != files[&id].0) {
-                report.recent += kept.add(id)?;
-            }
-        }
-        // What is needed is stored outside the trash by now.
-        let mut dirs = BTreeSet::new();
-        let packs = self.current_packs()?;
-        kept.trash.extend(&in_trash);
-        for id in self.newest_first(&kept.trash, &packs) {
-            if !files.contains_key(&id) {
-                continue;
-            }
-            step("gc: delete");
-            held.check()?;
-            let path = self.trash_path(id);
-            match deleting(&path, || fs::remove_file(&path)) {
-                Ok(()) => {
-                    observe(false, &path);
-                    dirs.insert(parent_dir(&path).to_path_buf());
-                    if !self.object_path(id).is_file() && !is_packed(&packs, id) {
-                        // At once, because this can be stopped before it gets to the next one.
-                        self.loaded().remove(&id);
-                        report.removed.push(id);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_error(&path, e)),
-            }
-        }
-        for pack in packs.iter().filter(|pack| pack.trash) {
-            step("gc: delete");
-            held.check()?;
-            let garbage = pack.entries().map(|entry| entry.id);
-            let garbage: Vec<_> = garbage.filter(|id| !kept.commits.contains(id)).collect();
-            match deleting(&pack.path, || fs::remove_file(&pack.path)) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                deleted => deleted.map_err(|e| io_error(&pack.path, e))?,
-            }
-            observe(false, &pack.path);
-            let mut loaded = self.loaded();
-            garbage.iter().for_each(|id| drop(loaded.remove(id)));
-            report.removed.extend(garbage);
-            dirs.insert(self.packs_dir());
-        }
-        // Directories that are empty now stay: a writer may be about to use one.
-        dirs.iter().try_for_each(|dir| sync_dir(dir))?;
-        report.removed.sort_unstable();
-        report.removed.dedup();
-        // Somebody may have stored one again.
-        let packs = self.current_packs()?;
-        (report.removed).retain(|&id| !is_packed(&packs, id) && !self.object_path(id).is_file());
-        report.freed_bytes = report.removed.iter().map(|id| found[id].1).sum();
-        Ok(report)
+        run.collect(&mut Held::new(lock))?;
+        run.report()
     }
 
     /// Writes `pack` anew with those of its objects that are in `kept`, whose times `found` knows, and moves
@@ -541,7 +829,7 @@ impl Repository {
         let stay = pack.oldest_first().into_iter();
         let packs = self.current_packs()?;
         let stay: Vec<_> = stay
-            .filter(|entry| kept.contains(&entry.id) && !is_in_another(&packs, pack, *entry))
+            .filter(|entry| kept.contains(&entry.id) && !packs.has_in_another(pack, *entry))
             .collect();
         if !stay.is_empty() {
             self.write_pack(
@@ -568,9 +856,9 @@ impl Repository {
 
     /// The commits of `trash`, each before those it links to. So whatever stops a collection that
     /// deletes them in this order, the ones that are left have their whole histories.
-    fn newest_first(&self, trash: &HashSet<CommitId>, packs: &[Pack]) -> Vec<CommitId> {
+    fn newest_first(&self, trash: &HashSet<CommitId>, packs: &PackList) -> Vec<CommitId> {
         let packed = |id| {
-            let (pack, entry) = copies_in(packs, id).into_iter().next()?;
+            let (pack, entry) = packs.copies(id).next()?;
             pack.read_header(entry).ok()
         };
         let links = |id| {
@@ -913,8 +1201,9 @@ pub(super) mod tests {
     pub(in crate::repo) fn outside(repo: &Repository) -> HashSet<CommitId> {
         let files = repo.stored(Repository::object_path).unwrap();
         let packs = repo.current_packs().unwrap();
-        let packs = packs.iter().filter(|pack| !pack.trash);
-        let packed = packs.flat_map(|pack| pack.entries().map(|entry| entry.id));
+        let packed = packs
+            .outside()
+            .flat_map(|pack| pack.entries().map(|entry| entry.id));
         files.into_keys().chain(packed).collect()
     }
 
@@ -1534,6 +1823,121 @@ pub(super) mod tests {
                 assert_eq!(open(&repo).log(main).unwrap().len(), 2, "step {at}");
                 then(&repo, &scene);
                 check(&repo, &format!("step {at}, packed: {packed}"));
+            }
+        }
+    }
+
+    /// A repository with a pack that is garbage as a whole, one of three commits and one of six with one
+    /// garbage commit each, and one more in a file of its own. With `linked`, the garbage in the large pack
+    /// builds on that in the small one, and that on the one in a file. Returns the paths of the three packs.
+    fn with_garbage_in_packs(repo: &Repository, linked: bool) -> [PathBuf; 3] {
+        let add = |to: &Snapshot, message: &str| {
+            let mut g = to.branch();
+            g.add_node(message).unwrap();
+            g.commit(message)
+        };
+        let mut line = vec![Graph::directed().commit("root")];
+        for n in 1..7 {
+            line.push(add(&line[n - 1], &format!("main {n}")));
+        }
+        repo.publish("main", &line[6], None).unwrap();
+        let lost = add(&line[0], "lost");
+        let loose = add(&line[0], "loose");
+        let small = add(if linked { &loose } else { &line[0] }, "small");
+        let large = add(if linked { &small } else { &line[0] }, "large");
+        for garbage in [&lost, &loose, &small, &large] {
+            repo.store(garbage).unwrap();
+        }
+        let pack = |commits: &[&Snapshot]| {
+            let mut files = HashMap::new();
+            for commit in commits {
+                let id = commit.commit_id();
+                let time = time_and_size(&repo.object_path(id)).unwrap().unwrap().0;
+                files.insert(id, time);
+            }
+            let before = repo.current_packs().unwrap();
+            let lock = LockFile::acquire(repo.path().join("gc.lock"), HOUR)
+                .unwrap()
+                .unwrap();
+            repo.pack_files(files, &mut Held::new(&lock)).unwrap();
+            let packs = repo.current_packs().unwrap();
+            let is_new = |pack: &&Pack| before.iter().all(|old| old.path != pack.path);
+            packs.iter().find(is_new).unwrap().path.clone()
+        };
+        let large = pack(&[&line[0], &line[1], &line[2], &line[3], &line[4], &large]);
+        [pack(&[&line[5], &line[6], &small]), large, pack(&[&lost])]
+    }
+
+    /// A disk can be full. So nothing is written before everything is deleted that needs no space for that, and
+    /// then never more than one pack before the old one is gone.
+    #[test]
+    fn space_is_freed_before_it_is_needed() {
+        let tmp = TempDir::new("gc-space");
+        let repo = Repository::init(tmp.0.join("repo")).unwrap();
+        let [small, large, lost] = with_garbage_in_packs(&repo, false);
+        let (report, events) = traced(|| collect(&repo, Duration::ZERO));
+        assert_eq!(
+            (report.reachable, report.removed.len(), report.loose),
+            (7, 4, 0)
+        );
+        let mut told = Vec::new();
+        for event in events {
+            let (what, path) = match event {
+                Event::Renamed(path) => ("moved", path),
+                Event::Removed(path) => ("deleted", path),
+                _ => continue,
+            };
+            let path = path.with_extension("");
+            let pack = [("small", &small), ("large", &large), ("lost", &lost)];
+            let pack = pack
+                .iter()
+                .find(|(_, old)| path.with_extension("") == old.with_extension(""));
+            told.push(match pack {
+                Some((name, _)) => format!("{what} {name}"),
+                None if path.starts_with(repo.packs_dir()) => "written".into(),
+                None => format!("{what} file"),
+            });
+        }
+        assert_eq!(
+            told,
+            [
+                "moved file",
+                "moved lost",
+                "deleted file",
+                "deleted lost",
+                "written",
+                "moved small",
+                "deleted small",
+                "written",
+                "moved large",
+                "deleted large",
+            ]
+        );
+        check(&repo, "after all");
+    }
+
+    /// What the garbage in a pack builds on stays for as long as that pack does, wherever it is and whatever
+    /// stops the collection.
+    #[test]
+    fn garbage_in_a_pack_keeps_its_history_until_its_turn() {
+        let tmp = TempDir::new("gc-turns");
+        for at in 0.. {
+            let repo = Repository::init(tmp.0.join(format!("run {at}"))).unwrap();
+            with_garbage_in_packs(&repo, true);
+            let crashed = crash(at, || {
+                let report = collect(&open(&repo), Duration::ZERO);
+                assert_eq!((report.reachable, report.removed.len()), (7, 4));
+            });
+            let repo = open(&repo);
+            for id in outside(&repo) {
+                let log = repo.log(id);
+                log.unwrap_or_else(|e| panic!("stopped at step {at}: {e}"));
+            }
+            collect(&repo, Duration::ZERO);
+            check(&repo, &format!("stopped at step {at}"));
+            if !crashed {
+                assert!(at > 15, "{at}");
+                break;
             }
         }
     }

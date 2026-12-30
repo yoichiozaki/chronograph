@@ -1390,7 +1390,9 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   reaches, and the temporary files that interrupted writers left behind. It returns a `GcReport`:
   the IDs `removed` (sorted), the `freed_bytes` of their objects, how many commits refs and
   `keep_commits` reach (`reachable`), how many others were kept for their age (`recent`) or
-  because they are in packs with little garbage (`left_in_packs`), and how many `temporary_files` were deleted.
+  because they are in packs with little garbage (`left_in_packs`), how many commits have a file of their own
+  afterwards (`loose`; with many of them, run [`pack`](#packs-for-long-histories)), and how many
+  `temporary_files` were deleted.
   With `dry_run=True` it changes nothing and reports what it would delete; both wait for writers that are at work, for at most `lock_timeout` after a temporary file
   has last changed. The same from a shell:
   `python -m chronograph gc PATH [--min-age SECONDS] [--keep REF-or-COMMIT] [--dry-run] [--json]`.
@@ -1408,7 +1410,11 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
 - **Commits in [packs](#packs-for-long-histories)** keep their age. A pack is written anew without the
   commits to be deleted if they make up a quarter of its bytes or more; otherwise they stay, with their
   histories, until they do. With a minimum age of `0` every one is deleted. While a pack is written anew, the
-  disk holds it twice.
+  disk holds it twice. So a collection first deletes everything that needs no space: files, and packs that are
+  garbage as a whole. Then it writes the other packs anew one by one, the smallest first, and deletes each old
+  one before the next. On a full disk it frees what it can before it fails. (Only what garbage in a later pack
+  builds on stays until that pack has had its turn, so that whatever stops the collection, every stored commit
+  has its history.)
 - **Is a commit still there?** `commit_id in repo` tells whether a collection in any process has
   deleted the commit, and `commit_id in remote` asks the server, which looks at its disk. A reader
   that runs for long can ask this without losing anything: `load` goes on returning from memory

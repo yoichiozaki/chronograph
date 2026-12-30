@@ -19,7 +19,7 @@ use super::files::{LockFile, deleting, io_error, no_directory, read_retrying, re
 use super::gc::{Held, is_young, observe, step, time_and_size};
 use super::object::{links_in, read_header, sha256};
 use super::objects::{cyclic, oldest_first};
-use super::pack::{Entry, Pack, copies_in, is_damage};
+use super::pack::{Entry, Pack, PackList, is_damage};
 use super::{CommitId, Repository};
 use crate::cancel::{self, Aside};
 use crate::error::Result;
@@ -75,9 +75,9 @@ pub struct PackReport {
 }
 
 /// The packs that can be joined. One that is damaged is left to a repair.
-fn smallest_first(packs: &[Pack]) -> Vec<&Pack> {
-    let mut packs: Vec<&Pack> = (packs.iter())
-        .filter(|pack| !pack.trash && pack.damage().is_none())
+fn smallest_first(packs: &PackList) -> Vec<&Pack> {
+    let mut packs: Vec<&Pack> = (packs.outside())
+        .filter(|pack| pack.damage().is_none())
         .collect();
     packs.sort_by_key(|pack| pack.len());
     packs
@@ -85,7 +85,7 @@ fn smallest_first(packs: &[Pack]) -> Vec<&Pack> {
 
 /// The packs that are still there although another one says that it has all their objects with no earlier times,
 /// and that one: somebody has written them anew and could not delete them.
-fn left_over(packs: &[Pack]) -> Vec<(&Pack, &Pack)> {
+fn left_over(packs: &PackList) -> Vec<(&Pack, &Pack)> {
     let packs = smallest_first(packs);
     let left = packs.iter().enumerate().filter_map(|(i, &pack)| {
         // (Of two that are equal, one stays.)
@@ -103,7 +103,7 @@ fn left_over(packs: &[Pack]) -> Vec<(&Pack, &Pack)> {
 /// than all smaller ones together. Then every pack is more than twice as large as the next but one, and an
 /// object is copied only when its pack becomes at least twice as large. `left_over` do not count. A pack whose
 /// objects are all in another one although it is not among them is joined with that one.
-fn to_join<'a>(packs: &'a [Pack], files: usize, left_over: &[&Pack]) -> Vec<&'a Pack> {
+fn to_join<'a>(packs: &'a PackList, files: usize, left_over: &[&Pack]) -> Vec<&'a Pack> {
     let mut packs = smallest_first(packs);
     packs.retain(|pack| !left_over.iter().any(|left| std::ptr::eq(*left, *pack)));
     let (mut smaller, mut join) = (files, 0);
@@ -188,7 +188,7 @@ impl Repository {
             sync_dir(&self.packs_dir())?;
         }
         for id in trash.into_keys() {
-            let packed = copies_in(&packs, id).into_iter().find(|copy| !copy.0.trash);
+            let packed = packs.copies_outside(id).next();
             if let Some((pack, entry)) = packed
                 && pack.read_intact(entry).is_some()
             {
@@ -233,7 +233,7 @@ impl Repository {
     /// waits for nobody. Another pack holds all their objects intact.
     fn delete_left_over<'a>(
         &self,
-        packs: &'a [Pack],
+        packs: &'a PackList,
         held: &mut Held<'_>,
     ) -> Result<Vec<&'a Pack>> {
         let mut left = Vec::new();
@@ -306,8 +306,7 @@ impl Repository {
                 (report.packed, report.joined) = (done.len(), joined.len());
             }
         }
-        let packs = self.current_packs()?;
-        report.packs = packs.iter().filter(|pack| !pack.trash).count();
+        report.packs = self.current_packs()?.outside().count();
         Ok(report)
     }
 
@@ -633,7 +632,8 @@ mod tests {
         fs::write(&old, kept).unwrap();
         let packs = open(&repo).current_packs().unwrap();
         let root = line[0].commit_id();
-        let (pack_of_root, at) = copies_in(&packs, root)
+        let (pack_of_root, at) = packs
+            .copies(root)
             .into_iter()
             .find(|copy| copy.0.path != old)
             .unwrap();

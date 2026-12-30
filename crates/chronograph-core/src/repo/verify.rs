@@ -30,7 +30,7 @@ use super::files::{
 use super::gc::{Held, step};
 use super::object::{check_object, encode_object, known_id, known_links, sha256};
 use super::objects::{cyclic, oldest_first, unless_gone};
-use super::pack::{Pack, copies_in, is_damage, is_in_another};
+use super::pack::{Pack, is_damage};
 use super::transfer::{BATCH_BYTES, MAX_TRANSFER, Page, Pages, comes_twice, page_of};
 use super::{COLLECTED_ATTEMPTS, CommitId, Links, MAX_BATCH, Remote, Repository};
 use crate::cancel::{self, poll};
@@ -97,7 +97,7 @@ struct Found {
 impl Found {
     /// Looks at all packs, apart from the objects in them.
     fn look_at_packs(&mut self, repo: &Repository) -> Result<()> {
-        for pack in repo.current_packs()?.iter().filter(|pack| !pack.trash) {
+        for pack in repo.current_packs()?.outside() {
             match pack.check() {
                 Ok(None) => {}
                 Ok(Some(why)) => {
@@ -731,10 +731,10 @@ impl Repository {
     ) -> Result<State> {
         let object = self.object_path(id);
         let mut packs = self.packs_at_hand()?;
-        if !copies_in(&packs, id).iter().all(|c| c.0.path.exists()) {
+        if !packs.copies(id).all(|(pack, _)| pack.path.exists()) {
             packs = self.current_packs()?;
         }
-        let packed = copies_in(&packs, id).into_iter().filter(|c| !c.0.trash);
+        let packed = packs.copies_outside(id);
         let packed = packed.map(|(pack, at)| (None, Stored::Packed(pack, at)));
         let (mut intact, mut damaged) = (None, Vec::new());
         for (of, copy) in std::iter::once((Some(id), Stored::File(&object))).chain(packed) {
@@ -811,7 +811,7 @@ impl Repository {
             |new| {
                 let entries = pack.oldest_first();
                 for (i, &entry) in entries.iter().enumerate() {
-                    if is_in_another(&packs, pack, entry) {
+                    if packs.has_in_another(pack, entry) {
                         continue;
                     }
                     let near = [i.wrapping_sub(1), i + 1];
