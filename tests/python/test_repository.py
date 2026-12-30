@@ -5,18 +5,27 @@ updates, transactions, replication, garbage collection, corruption detection and
 from __future__ import annotations
 
 import contextlib
+import copy
+import ctypes
 import errno
+import gc
 import hashlib
 import http.server
 import io
+import itertools
 import json
 import math
 import os
 import pathlib
 import pickle
 import random
+import re
 import shlex
+import shutil
+import signal
 import socket
+import socketserver
+import ssl
 import struct
 import subprocess
 import sys
@@ -24,17 +33,20 @@ import tempfile
 import textwrap
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
-from collections.abc import Iterable
+import weakref
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest import mock
 
 import chronograph as cg
 from _interpreter import others_run_during
 from chronograph import __main__ as command_line
-from chronograph import rdf, sparql
+from chronograph import _native, _serve, rdf, shacl, sparql
 
 # Child processes write UTF-8, whatever the locale and the mode of this process: an isolated
 # interpreter (``-I``) does not even see PYTHONUTF8.
@@ -183,7 +195,7 @@ class RepoTest(unittest.TestCase):
 
 
 class RepositoryCommands(RepoTest):
-    def cli(self, *args: str, status: int = 0) -> str:
+    def cli(self, *args: str, status: int = 0, errors: str = "strict") -> str:
         done = subprocess.run(
             [sys.executable, "-m", "chronograph", *args],
             cwd=self.root,
@@ -193,7 +205,51 @@ class RepositoryCommands(RepoTest):
         )
         self.assertEqual(done.returncode, status, done.stderr)
         self.assertNotIn(b"Traceback", done.stderr)
-        return (done.stderr if status == 2 else done.stdout).decode()
+        return (done.stderr if status == 2 or (status and not done.stdout) else done.stdout).decode(errors=errors)
+
+    def test_existing_branch_is_not_a_race(self) -> None:
+        repo = self.repo()
+        repo.publish("main", cg.Graph().commit(), base=None)
+        self.cli("branch", "repo", "b1")
+        self.assertEqual(self.cli("branch", "repo", "b1", status=1).strip(), 'error: ref "b1" exists already')
+
+    def test_export_names_the_requested_file(self) -> None:
+        self.repo().publish("main", rdf.parse("", "ntriples"), base=None)
+        error = self.cli("export", "repo", "main", "nowhere/a.nt", status=1)
+        self.assertIn("a.nt", error)
+        self.assertNotIn(".chronograph-", error)
+
+    def test_wrong_tokens_are_invalid_arguments(self) -> None:
+        self.repo()
+        same = ("--token-env", "SAME", "--read-token-env", "SAME")
+        with mock.patch.dict(os.environ, BAD="with spaces", SAME="s3cret", CHRONOGRAPH_TOKEN="with spaces"):
+            self.assertIn("visible ASCII", self.cli("serve", "repo", status=2))
+            self.assertIn("visible ASCII", self.cli("serve", "repo", "--token-env", "BAD", status=2))
+            self.assertIn("must differ", self.cli("serve", "repo", *same, status=2))
+            self.assertIn("visible ASCII", self.cli("clone", "http://127.0.0.1:9", "copy", status=2))
+            self.cli("serve", "gone", "--token-env", "SAME", status=1)
+
+    def test_names_that_collide_are_no_wrong_arguments(self) -> None:
+        for number, (theirs, ours) in enumerate({"MAIN": "main", "a": "a/b"}.items()):
+            other, path = self.repo(f"other{number}"), f"mine{number}"
+            other.publish(theirs, cg.Graph().commit("theirs"), base=None)
+            self.repo(path).publish(ours, cg.Graph().commit("ours"), base=None)
+            for command in (
+                ("clone", str(other.path), path),
+                ("pull", path, str(other.path), theirs),
+                ("fetch", path, str(other.path), theirs),
+                ("push", path, str(other.path)),
+                ("push", path, str(other.path), ours),
+            ):
+                with self.subTest(command=command[0], theirs=theirs):
+                    # (A fetch moves no ref.)
+                    self.cli(*command, status=0 if command[0] == "fetch" else 1)
+            self.cli("push", path, str(other.path), "no//name", status=2)
+
+    def test_failed_ref_listing_does_not_create_clone(self) -> None:
+        with self.repo().serve(token="required") as server, mock.patch.dict(os.environ, CHRONOGRAPH_TOKEN="wrong"):
+            self.cli("clone", server.url, "copy", status=1)
+        self.assertFalse((self.root / "copy").exists())
 
     def test_guide_session(self) -> None:
         (self.root / "in.nt").write_text('<urn:s> <urn:p> "Kyoto" .\n', encoding="utf-8")
@@ -219,6 +275,9 @@ class RepositoryCommands(RepoTest):
         self.cli("branch", "repo", "--", "-side", root.commit_id, status=1)
         self.cli("branch", "--delete", "repo", "--", "-side", root.commit_id, status=1)
         self.assertEqual(repo.get_ref("-side"), side.commit_id)
+        self.cli("branch", "repo", "same", "--", "-side")
+        self.cli("branch", "--delete", "repo", "same", "--", "-side")
+        self.assertIsNone(repo.get_ref("same"))
         self.assertEqual(json.loads(self.cli("show", "--json", "repo", "--", "-side"))["nodes"], 1)
         first, parent = self.cli("log", "repo", tip.commit_id, "--json", "--limit", "2").splitlines()
         self.assertEqual(json.loads(first)["merged"], side.commit_id)
@@ -236,6 +295,57 @@ class RepositoryCommands(RepoTest):
         self.assertIsNone(repo.get_ref("-side"))
         self.cli("refs", "gone", status=1)
         self.assertFalse((self.root / "gone").exists())
+
+    def test_log_resumes_after_the_last_commit(self) -> None:
+        repo = self.repo()
+        root = cg.Graph().commit()
+        tip = cg.merge(root.branch().commit("left"), root.branch().commit("right"), "merge")
+        repo.publish("main", tip, base=None)
+        args = ("log", "repo", "main", "--json")
+        page = self.cli(*args, "--limit", "2")
+        last = json.loads(page.splitlines()[-1])["commit_id"]
+        self.assertEqual(page + self.cli(*args, "--after", last), self.cli(*args))
+        self.cli("branch", "repo", "page", last)
+        self.assertEqual(self.cli(*args, "--after", "page"), self.cli(*args, "--after", last))
+
+    def test_compact_keeps_recent_commits(self) -> None:
+        repo = self.repo()
+        repo.publish("main", history(4, 6)[-1], base=None)
+        self.cli("compact", "repo", "main", "--yes", "--keep-last", "2")
+        self.assertEqual(repo.checkout("main").depth, 2)
+
+    def test_export_an_old_commit(self) -> None:
+        repo = self.repo()
+        line = history(4, 3)
+        repo.publish("main", line[-1], base=None)
+        self.cli("export", "repo", line[0].commit_id, "old.chrono")
+        self.assertEqual((self.root / "old.chrono").read_bytes(), line[0].to_bytes())
+
+    def test_import_skips_unchanged_content_unless_requested(self) -> None:
+        repo = self.repo()
+        path = self.root / "in.nt"
+        path.write_text('<urn:s> <urn:p> "one" .\n', encoding="utf-8")
+        args = ("import", "repo", "main", "in.nt")
+        self.cli(*args)
+        first = repo.checkout("main")
+        path.write_text('# same graph\n<urn:s> <urn:p> "one" .\n', encoding="utf-8")
+        self.assertIn("nothing changed", self.cli(*args))
+        record = json.loads(self.cli(*args, "--json"))
+        self.assertEqual(record, {"name": "main", "commit_id": first.commit_id, "changed": False})
+        self.assertEqual(repo.get_ref("main"), first.commit_id)
+        record = json.loads(self.cli(*args, "--allow-empty", "--message", "nightly", "--timestamp", "42", "--json"))
+        tip = repo.checkout("main")
+        self.assertTrue(record["changed"])
+        self.assertEqual((tip.message, tip.timestamp, tip.depth), ("nightly", 42, 1))
+
+    def test_import_overrides_snapshot_metadata(self) -> None:
+        repo = self.repo()
+        cg.save(cg.Graph().commit("original", timestamp=2), self.root / "in.chrono")
+        args = ("import", "repo", "main", "in.chrono")
+        self.cli(*args, "--message", "root", "--timestamp", "3")
+        self.assertIn("nothing changed", self.cli(*args))
+        tip = repo.checkout("main")
+        self.assertEqual((tip.message, tip.timestamp, tip.depth), ("root", 3, 0))
 
     def test_import_export_and_diff(self) -> None:
         repo = self.repo()
@@ -260,7 +370,7 @@ class RepositoryCommands(RepoTest):
         self.assertEqual(tip.to_bytes(), old.to_bytes())
         dated = old.branch().commit("京都", timestamp=47)
         cg.save(dated, self.root / "dated.chrono")
-        self.cli("import", "repo", "main", "dated.chrono")
+        self.cli("import", "repo", "main", "dated.chrono", "--allow-empty")
         self.assertEqual(repo.checkout("main").to_bytes(), dated.to_bytes())
 
     def test_bad_document_does_not_empty_a_ref(self) -> None:
@@ -268,7 +378,88 @@ class RepositoryCommands(RepoTest):
         tip = repo.publish("main", rdf.parse('<urn:s> <urn:p> "value" .', "ntriples"), base=None)
         (self.root / "empty.jsonld").touch()
         self.cli("import", "repo", "main", "empty.jsonld", status=2)
+        (self.root / "bad.chrono").write_bytes(b"bad")
+        self.cli("import", "repo", "main", "bad.chrono", status=2)
         self.assertEqual(repo.get_ref("main"), tip.commit_id)
+
+    def test_damaged_repository_is_not_an_argument_error(self) -> None:
+        repo = self.repo()
+        tip = repo.publish("main", cg.Graph().commit(), base=None)
+        object_file(repo, tip.commit_id).write_bytes(b"CHRC")
+        for args in (
+            ("log", "repo", "main"),
+            ("show", "repo", "main"),
+            ("export", "repo", "main", "out.chrono"),
+            ("compact", "repo", "main", "--yes"),
+            ("clone", "repo", "copy"),
+            ("gc", "repo", "--dry-run"),
+            ("verify", "repo"),
+        ):
+            with self.subTest(args=args):
+                self.cli(*args, status=1)
+        self.cli("diff", "repo", "main", "main", status=2)
+        (repo.path / "refs" / "main").write_bytes(b"bad")
+        self.cli("refs", "repo", status=1)
+
+    def test_a_clone_that_fails_goes_on_later(self) -> None:
+        repo = self.repo()
+        base = repo.publish("main", cg.Graph().commit("base"), base=None)
+        tip = repo.publish("side", base.branch().commit("next"), base=None)
+        file = object_file(repo, tip.commit_id)
+        whole = file.read_bytes()
+        file.write_bytes(whole[:-1])
+        for _ in range(2):
+            error = self.cli("clone", "repo", "copy", status=1)
+        self.assertNotIn("What was copied", error)  # The second one found something there.
+        self.assertIn(base.commit_id, cg.Repository(self.root / "copy"))
+        shutil.rmtree(self.root / "copy")
+        error = self.cli("clone", "repo", "copy", status=1)
+        self.assertIn("\nWhat was copied so far stays in copy, and the same command goes on from there.", error)
+        file.write_bytes(whole)
+        self.cli("clone", "repo", "copy")
+        self.assertEqual(cg.Repository(self.root / "copy").refs(), repo.refs())
+
+    def test_non_unicode_output_paths(self) -> None:
+        if sys.platform == "darwin":
+            name = "caf\u00e9"  # Every name is Unicode there.
+        else:
+            name = "\ud800" if os.name == "nt" else os.fsdecode(b"\xff")
+        data = '<urn:s> <urn:p> "value" .\n'
+        self.cli("init", name, errors="surrogateescape")
+        repo = cg.Repository(self.root / name)
+        repo.publish("main", rdf.parse(data, "ntriples"), base=None)
+        self.cli("clone", name, name + "-copy", errors="surrogateescape")
+        line = self.cli("export", name + "-copy", "main", name + ".nt", errors="surrogateescape")
+        self.assertIn((r"\ud800" if os.name == "nt" else name) + ".nt", line)
+        self.assertEqual((self.root / (name + ".nt")).read_text("utf-8"), data)
+
+    def test_remote_commands_pass_the_http_timeout(self) -> None:
+        repo = self.repo()
+        with repo.serve() as server:
+            for name in ("clone", "push", "fetch", "pull", "repair"):
+                args = (server.url, "copy") if name == "clone" else ("repo", server.url, "main")
+                if name == "repair":
+                    args = ("repo", server.url)
+                with self.subTest(name=name):
+                    error = self.cli(name, *args, "--timeout", "-1", status=2)
+                    self.assertNotIn("unrecognized", error)
+                    self.assertIn("timeout", error)
+
+    def test_options_of_http_are_no_options_of_paths(self) -> None:
+        self.repo()
+        for option, value in (("--timeout", "-3"), ("--timeout", "3"), ("--token-env", "PATH"), ("--token-env", "")):
+            with self.subTest(option=option, value=value):
+                error = self.cli("clone", "repo", "copy", option, value, status=2)
+                self.assertIn(f"{option} is for http:// and https:// URLs, not for repo", error)
+        self.assertFalse((self.root / "copy").exists())
+
+    def test_reports_as_json_have_every_field(self) -> None:
+        for report, fields in command_line._FIELDS.items():
+            with self.subTest(report=report):
+                self.assertEqual(set(fields), {name for name in dir(report) if not name.startswith("_")})
+        # `repair` prints these, and `left` as `verify` does.
+        names = {name for name in dir(cg.RepairReport) if not name.startswith("_")}
+        self.assertEqual(names, {"mended", "files", "left"})
 
     def test_http(self) -> None:
         repo = self.repo()
@@ -289,19 +480,83 @@ class RepositoryCommands(RepoTest):
             self.cli("push", "copy", server.url, "second", "--token-env", "CHRONOGRAPH_TOKEN")
             self.assertEqual(repo.get_ref("second"), repo.get_ref("main"))
 
-    def test_closed_pipe(self) -> None:
+    def test_verify_and_repair(self) -> None:
         repo = self.repo()
-        repo.publish("main", cg.Graph().commit(), base=None)
+        line = history(3, 6)
+        repo.publish("main", line[-1], base=None)
+        repo.publish("old", line[1], base=None)
+        copy = repo.clone_to(self.root / "copy")
+        lost, cut = line[3].commit_id, line[1].commit_id
+        self.assertEqual(self.cli("verify", "repo"), "6 intact commits, 0 missing, 0 damaged\n")
+        object_file(repo, lost).unlink()
+        object_file(repo, cut).write_bytes(b"CHRC")
+        out = self.cli("verify", "repo", status=1).splitlines()
+        self.assertEqual(out[0], f"missing {lost}")
+        self.assertRegex(out[1], f"^damaged {cut} .")
+        self.assertEqual(out[2:], [f"ref main {lost}", f"ref old {cut}", "2 intact commits, 1 missing, 1 damaged"])
+        found = json.loads(self.cli("verify", "repo", "--json", "--commit", line[1].commit_id, status=1))
+        self.assertEqual(
+            (found["ok"], found["intact"], found["missing"], list(found["damaged"])), (False, 0, [], [cut])
+        )
+        self.cli("verify", "repo", "--commit", line[0].commit_id)
+        self.assertIn(f"damaged {cut} ", self.cli("verify", "repo", "--commit", "old", status=1))
+        self.assertIn("no such ref: new", self.cli("verify", "repo", "--commit", "new", status=1))
+        self.cli("verify", "gone", status=1)
+        self.cli("repair", "repo", "gone", status=1)
+
+        # The copy lacks one of them, too, and a server has it.
+        object_file(copy, cut).unlink()
+        self.assertEqual(
+            self.cli("repair", "repo", "copy", status=1).splitlines()[0],
+            f"mended {lost}",
+        )
+        whole = self.repo("whole")
+        whole.publish("other", line[-1], base=None)
+        with whole.serve(token="test") as server, mock.patch.dict(os.environ, CHRONOGRAPH_TOKEN="test"):
+            done = json.loads(self.cli("repair", "repo", server.url, "--json"))
+        self.assertEqual((done["mended"], done["ok"], done["intact"], done["refs"]), ([cut], True, 6, {}))
+        self.assertEqual(object_file(repo, cut).read_bytes(), object_file(whole, cut).read_bytes())
+
+    def test_verify_rejects_conflicting_options_before_looking_up_refs(self) -> None:
+        self.repo()
+        error = self.cli("verify", "repo", "--commit", "missing", "--unreachable", status=2)
+        self.assertIn("--commit", error)
+        self.assertIn("--unreachable", error)
+
+    def closed_pipe(self, *args: str) -> subprocess.CompletedProcess[bytes]:
         reader, writer = os.pipe()
         os.close(reader)
         with os.fdopen(writer, "wb") as pipe:
-            done = subprocess.run(
-                [sys.executable, "-m", "chronograph", "refs", str(repo.path)],
+            return subprocess.run(
+                [sys.executable, "-m", "chronograph", *args],
+                cwd=self.root,
                 stdout=pipe,
                 stderr=subprocess.PIPE,
                 timeout=60,
             )
+
+    def test_closed_pipe(self) -> None:
+        repo = self.repo()
+        repo.publish("main", cg.Graph().commit(), base=None)
+        done = self.closed_pipe("refs", str(repo.path))
         self.assertEqual((done.returncode, done.stderr), (0, b""))
+
+    def test_help_to_a_closed_pipe(self) -> None:
+        done = self.closed_pipe("verify", "--help")
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+
+    def test_closed_pipe_preserves_differences_and_conflicts(self) -> None:
+        for name in ("old", "ours", "theirs"):
+            (self.root / f"{name}.nt").write_text(f'<urn:s> <urn:p> "{name}" .\n', encoding="utf-8")
+        for args in (
+            ("diff", "old.nt", "ours.nt"),
+            ("diff", "--json", "old.nt", "ours.nt"),
+            ("merge", "-p", "ours.nt", "old.nt", "theirs.nt"),
+        ):
+            with self.subTest(args=args):
+                done = self.closed_pipe(*args)
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertNotIn(b"BrokenPipeError", done.stderr)
 
 
 class CommitIds(RepoTest):
@@ -506,6 +761,42 @@ class Merges(RepoTest):
         self.assertEqual([c.message for c in repo.log(tip, limit=None)], ["base", "ours", "theirs", "merge"])
         with self.assertRaises(cg.LimitExceededError):
             repo.log(tip, limit=-1)
+
+    def test_log_pages_follow_both_sides_of_random_merges(self) -> None:
+        rng = random.Random(954)
+        repo = self.repo()
+        for seed in range(10):
+            root = cg.Graph().commit(f"root {seed}")
+            versions = [root, root.branch().commit("first")]
+            for i in range(30):
+                a, b = rng.sample(versions, 2)
+                if rng.random() < 0.5:
+                    versions.append(cg.merge(a, b, f"merge {i}"))
+                else:
+                    versions.append(a.branch().commit(f"commit {i}"))
+            tip = repo.store(cg.merge(versions[-1], versions[-2], "tip"))
+            history = {c.commit_id: c for c in repo.log(tip)}
+            order = [tip]
+            for commit in order:
+                info = history[commit]
+                for link in (info.parent, info.merged):
+                    if link is not None and link not in order:
+                        order.append(link)
+            expected = [history[c] for c in order]
+            pages: list[cg.CommitInfo] = []
+            after = None
+            while len(pages) < len(expected):
+                limit = rng.randint(1, 4)
+                page = repo.log(tip, limit=limit, after=after)
+                self.assertEqual(page, expected[len(pages) : len(pages) + limit])
+                pages.extend(page)
+                after = page[-1].commit_id
+            self.assertEqual(pages, expected)
+            self.assertEqual(repo.log(tip, after=after), [])
+            self.assertEqual(repo.log(tip, after=tip), expected[1:])
+            self.assertEqual(repo.log(tip, after=tip, limit=0), [])
+            with self.assertRaises(cg.InvalidValueError):
+                repo.log(versions[0].commit_id, after=tip)
 
     def test_merged_commits_can_be_reverted_after_a_reload(self) -> None:
         base, ours, theirs = self.branches()
@@ -764,6 +1055,76 @@ class Publish(RepoTest):
         with self.assertRaises(cg.ReplayConflictError):
             repo.publish("main", x.commit("x"), base=tip)
         self.assertEqual(repo.get_ref("main"), moved)
+
+    def test_a_slower_writer_can_let_its_times_move(self) -> None:
+        for choice, timestamp in itertools.product(("move", "keep", None), (1001, 1003)):
+            with self.subTest(times=choice, timestamp=timestamp):
+                repo = cg.Repository.init(self.root / f"{choice}-{timestamp}")
+                work = cg.Graph()
+                work.add_nodes("abc")
+                base = repo.publish("main", work.commit("start", timestamp=1000), base=None)
+                slow = base.branch()
+                slow.set_node_attr("a", "x", 1)
+                first = slow.commit("first", timestamp=timestamp)
+                slow.set_node_attr("b", "x", 2)
+                second = slow.commit("second", timestamp=1005)
+                with repo.transaction("main", message="fast", timestamp=1002) as g:
+                    g.set_node_attr("c", "x", 3)
+                fast = repo.checkout("main")
+                options: Any = {} if choice is None else {"times": choice}
+
+                def rebase() -> cg.Snapshot:
+                    return cg.rebase(second, fast, **options)  # noqa: B023
+
+                def publish() -> cg.Snapshot:
+                    return repo.publish("main", second, base=base.commit_id, **options)  # noqa: B023
+
+                for replay in (rebase, publish):
+                    if timestamp > 1002 or choice == "move":
+                        line = [(message, t) for _, t, message in replay().timeline()]
+                        moved = max(timestamp, 1002)
+                        self.assertEqual(line, [("start", 1000), ("fast", 1002), ("first", moved), ("second", 1005)])
+                        continue
+                    with self.assertRaises(cg.TimeOrderError) as caught:
+                        replay()
+                    e = caught.exception
+                    self.assertEqual((e.version_id, e.timestamp, e.parent_time), (first.version_id, 1001, 1002))
+                    self.assertIn(f"version {first.version_id} ", str(e))
+                    self.assertIn("timestamp 1001 is earlier than 1002, the time of the parent", str(e))
+                    self.assertEqual(repo.get_ref("main"), fast.commit_id)
+                    again = pickle.loads(pickle.dumps(e))
+                    self.assertEqual((again.version_id, str(again)), (e.version_id, str(e)))
+
+    def test_transactions_with_clocks_of_their_own(self) -> None:
+        path = self.root / "clocks"
+        repo = cg.Repository.init(path)
+        repo.publish("main", cg.Graph().commit("start", timestamp=0), base=None)
+        asked: dict[str, int] = {}
+
+        def write(writer: int) -> None:
+            mine = cg.Repository(path)
+            clock = random.Random(writer)
+            for i in range(12):
+                name = f"{writer}-{i}"
+                asked[name] = 10 * i + clock.randrange(40)
+                with mine.transaction("main", message=name, timestamp=asked[name], times="move") as g:
+                    g.add_node(name)
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(write, range(4)))
+        tip = cg.Repository(path).checkout("main")
+        self.assertEqual(set(tip.nodes()), set(asked))
+        latest = 0
+        for _, at, message in tip.timeline()[1:]:
+            latest = max(latest, asked[message])
+            self.assertEqual(at, latest, message)
+
+        with self.assertRaises(cg.TimeOrderError) as caught, repo.transaction("main", timestamp=latest - 1) as g:
+            g.add_node("late")
+        self.assertIsNone(caught.exception.version_id)
+        self.assertEqual(repo.get_ref("main"), tip.commit_id)
+        with self.assertRaisesRegex(cg.InvalidValueError, "times must be 'keep' or 'move', not 'now'"):
+            repo.transaction("main", times="now")  # type: ignore[arg-type]
 
     def test_two_writers_of_rdf_conflict_about_triples_only(self) -> None:
         repo = self.repo()
@@ -1220,6 +1581,1368 @@ class Replication(RepoTest):
                     self.assertEqual((clone.get_ref("main"), clone.lock_timeout), (tip, 0))
 
 
+CERTIFICATES = pathlib.Path(__file__).parent / "data"
+
+
+class TlsProxy(socketserver.ThreadingTCPServer):
+    """Passes on what it decrypts to ``target``, the address of a server; without ``tls`` just what comes.
+    ``requests`` has what each connection has sent, after the handshake."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, target: tuple[str, int], certificate: str = "localhost.pem", tls: bool = True) -> None:
+        super().__init__(("127.0.0.1", 0), TlsConnection)
+        self.target = target
+        self.tls = tls
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(CERTIFICATES / certificate, CERTIFICATES / "test-only.key")
+        self.requests: list[bytearray] = []
+        self.connections = 0
+        #: How many connections the clients have closed.
+        self.ended = 0
+        #: Connections that say nothing: ``"handshake"`` from the beginning, ``"answer"`` after the handshake,
+        #: ``"second"`` after the second request.
+        self.silent = ""
+        #: So many connections end without an answer from now on: ``"handshake"`` or ``"answer"``.
+        self.breaks: list[str] = []
+        #: How much of an answer passes until the connection breaks off without the end that TLS has.
+        self.cut: int | None = None
+        #: Answers a request (see ``ask``) and says whether the connection takes another one.
+        self.answer: Callable[[socket.socket, bytes], object] | None = None
+        self.reached = threading.Event()
+        self.over = threading.Event()
+        self.url = f"http{'s' * tls}://localhost:{self.server_address[1]}"
+
+    def ask(self, request: bytes) -> bytes:
+        """The answer of the server to one request, which is the last one of its connection."""
+        with socket.create_connection(self.target, timeout=60) as server:
+            server.sendall(request.replace(b"\r\n", b"\r\nConnection: close\r\n", 1))
+            return b"".join(iter(lambda: server.recv(65536), b""))
+
+    def __enter__(self) -> TlsProxy:
+        self.thread = threading.Thread(target=self.serve_forever, args=(0.01,))
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.over.set()
+        self.shutdown()
+        self.thread.join()
+        self.server_close()
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        pass
+
+
+class TlsConnection(socketserver.BaseRequestHandler):
+    server: TlsProxy
+
+    def handle(self) -> None:
+        proxy = self.server
+        proxy.connections += 1
+        ends = proxy.breaks.pop(0) if proxy.breaks else ""
+        if ends == "handshake":
+            # With unread data, the end is a reset.
+            self.request.recv(1)
+            return
+        if proxy.silent == "handshake":
+            proxy.reached.set()
+            proxy.over.wait(60)
+            return
+        if proxy.tls:
+            self.request = proxy.context.wrap_socket(self.request, server_side=True)
+        with self.request as client:
+            first = client.recv(65536)
+            sent = bytearray(first)
+            proxy.requests.append(sent)
+            if ends:
+                return
+            if proxy.silent == "answer":
+                proxy.reached.set()
+                proxy.over.wait(60)
+                return
+            if proxy.answer:
+                begin = 0
+                while (end := self.complete(client, sent, begin)) and proxy.answer(client, bytes(sent[begin:end])):
+                    begin = end
+                return
+            with socket.create_connection(proxy.target) as server:
+                server.sendall(first)
+                self.pump(client, server, sent)
+
+    def complete(self, client: socket.socket, sent: bytearray, begin: int) -> int:
+        """Reads the request that begins there and returns where it ends, or 0 if the client has gone."""
+        head = re.compile(rb"(?is).*?\r\nContent-Length: (\d+)\r\n.*?\r\n\r\n")
+        while not (found := head.match(sent, begin)) or len(sent) < found.end() + int(found[1]):
+            data = client.recv(65536)
+            if not data:
+                return 0
+            sent += data
+        return found.end() + int(found[1])
+
+    def pump(self, client: socket.socket, server: socket.socket, sent: bytearray) -> None:
+        """One thread for both directions: an SSLSocket is not for two of them."""
+        client.setblocking(False)
+        passed = 0
+        while True:
+            try:
+                data = client.recv(65536)
+                if not data:
+                    self.server.ended += 1
+                    return
+                sent += data
+                if self.server.silent == "second":
+                    self.server.reached.set()
+                    self.server.over.wait(60)
+                    return
+                server.sendall(data)
+            except (ssl.SSLWantReadError, BlockingIOError):
+                pass
+            server.settimeout(0.002)
+            try:
+                answer = server.recv(65536)
+            except TimeoutError:
+                continue
+            finally:
+                server.settimeout(60)
+            if self.server.cut is not None:
+                answer = answer[: max(0, self.server.cut - passed)]
+            passed += len(answer)
+            if not answer:
+                if self.server.cut is None:
+                    client.settimeout(60)
+                    if isinstance(client, ssl.SSLSocket):
+                        client.unwrap()
+                return
+            client.settimeout(60)
+            client.sendall(answer)
+            if passed == self.server.cut:
+                return
+            client.setblocking(False)
+
+
+class ReplicationModel:
+    """Three repositories, one of them behind a server with a check, and what must be in their refs after random
+    commits, merges, pushes, pulls, fetches, deletions, collections and packs."""
+
+    NAMES = ("main", "dev", "team/x", "team", "Main")
+
+    def __init__(self, root: pathlib.Path, seed: int) -> None:
+        self.rng = random.Random(seed)
+        self.repos = {name: cg.Repository.init(root / name) for name in ("a", "b", "server")}
+        self.refs: dict[str, dict[str, str]] = {name: {} for name in self.repos}
+        self.remotes: dict[str, cg.Repository | cg.RemoteRepository] = {}
+        self.parents: dict[str, list[str]] = {}
+        self.bad: set[str] = set()
+        self.asked: list[tuple[str, str | None, str]] = []
+        self.log: list[tuple[object, ...]] = []
+
+    def check(self, push: cg.Push) -> None:
+        new = push.pushed.commit_id
+        self.asked.append((push.name, None if push.held is None else push.held.commit_id, new))
+        if new in self.bad:
+            raise ValueError(f"bad {new}")
+
+    def history(self, commit: str) -> set[str]:
+        seen: set[str] = set()
+        todo = [commit]
+        while todo:
+            commit = todo.pop()
+            if commit not in seen:
+                seen.add(commit)
+                todo += self.parents[commit]
+        return seen
+
+    def in_the_way(self, repo: str, name: str) -> list[str]:
+        """The refs that cannot be there together with a new one of this name."""
+        return [
+            other
+            for other in self.refs[repo]
+            if other != name
+            and (other.lower() == name.lower() or other.startswith(f"{name}/") or name.startswith(f"{other}/"))
+        ]
+
+    def move(self, repo: str, name: str, new: str, checked: bool) -> tuple[type[Exception] | None, bool]:
+        """Moves a ref of the model: the error that this must be, and whether the check is asked."""
+        held = self.refs[repo].get(name)
+        if held == new:
+            return None, False
+        if held is not None and held not in self.history(new):
+            return cg.NotFastForwardError, False
+        if checked and new in self.bad:
+            return cg.PushRejectedError, True
+        if held is None and (others := self.in_the_way(repo, name)):
+            same = any(other.lower() == name.lower() for other in others)
+            return cg.InvalidValueError if same else cg.ChronographError, checked
+        self.refs[repo][name] = new
+        return None, checked
+
+    def expect(
+        self,
+        what: tuple[str, ...],
+        error: type[Exception] | None,
+        asked: list[tuple[str, str | None, str]],
+        call: Callable[[], object],
+    ) -> object:
+        self.asked.clear()
+        result: object = None
+        try:
+            result = call()
+        except cg.ChronographError as e:
+            result = e
+        self.log.append((*what, type(result).__name__))
+        fits = not isinstance(result, Exception) if error is None else isinstance(result, error)
+        assert fits, (error, result, self.log[-8:])
+        assert self.asked == asked, (self.asked, asked, self.log[-8:])
+        return result
+
+    def commit(self, name: str) -> None:
+        repo, refs, rng = self.repos[name], self.refs[name], self.rng
+        ref = rng.choice(self.NAMES[:3])
+        held = refs.get(ref)
+        if held is None and self.in_the_way(name, ref):
+            return
+        number = len(self.parents)
+        # What has been fetched can be merged, too.
+        others = [other for other in self.parents if held is not None and self.diverged(held, other) and other in repo]
+        if held is not None and others and rng.random() < 0.5:
+            other = rng.choice(others)
+            snapshot = cg.merge(repo.load(held), repo.load(other), f"merge {number}")
+            parents = [held, other]
+        else:
+            # A new ref often begins where another one is.
+            base = held or rng.choice([None, *refs.values()])
+            graph = cg.Graph() if base is None else repo.load(base).branch()
+            graph.add_node(f"node {number}")
+            snapshot = graph.commit(f"commit {number}")
+            parents = [] if base is None else [base]
+        new = repo.store(snapshot)
+        self.parents[new] = parents
+        if rng.random() < 0.25:
+            self.bad.add(new)
+        repo.update_ref(ref, new, expected=held)
+        refs[ref] = new
+
+    def diverged(self, a: str, b: str) -> bool:
+        """Whether two commits can be merged, with a common one and none that has the other."""
+        return a not in self.history(b) and b not in self.history(a) and bool(self.history(a) & self.history(b))
+
+    def step(self) -> None:
+        rng = self.rng
+        name, peer = rng.sample(["a", "b"], 2)
+        repo = self.repos[name]
+        how = rng.choice([*self.remotes, "peer"])
+        remote = self.repos[peer] if how == "peer" else self.remotes[how]
+        there = peer if how == "peer" else "server"
+        kind = rng.choices(
+            ["commit", "push", "pull", "fetch", "delete", "gc", "pack", "open"], [35, 25, 15, 10, 5, 4, 3, 3]
+        )[0]
+        ref = rng.choice(self.NAMES)
+        source = self.refs[name if kind == "push" else there]
+        if source and rng.random() < 0.9:
+            ref = rng.choice(sorted(source))
+        commit = source.get(ref)
+        what = (name, kind, how, ref)
+        anyone = rng.choice(list(self.repos))
+        if kind == "commit":
+            self.commit(name)
+        elif kind in ("push", "pull", "fetch"):
+
+            def call() -> object:
+                return getattr(repo, kind)(remote, ref)
+
+            if commit is None:
+                self.expect(what, cg.RefNotFoundError, [], call)
+                return
+            error, asked = None, False
+            to = there if kind == "push" else name
+            held = self.refs[to].get(ref)
+            if kind != "fetch":
+                error, asked = self.move(to, ref, commit, checked=kind == "push" and how.startswith("http"))
+            result = self.expect(what, error, [(ref, held, commit)] if asked else [], call)
+            if error is None:
+                assert result == commit
+                assert all(each in self.repos[to if kind == "push" else name] for each in self.history(commit))
+            if isinstance(result, cg.PushRejectedError):
+                assert (result.name, result.reason) == (ref, f"bad {commit}")
+        elif kind == "delete":
+            self.repos[anyone].update_ref(ref, None, expected=self.refs[anyone].pop(ref, None))
+        elif kind == "gc":
+            self.repos[anyone].gc(min_age_seconds=rng.choice([0, 0, 3600]))
+        elif kind == "pack":
+            self.repos[anyone].pack(min_age_seconds=0)
+        else:
+            self.repos[name] = cg.Repository(repo.path)
+
+    def compare(self) -> None:
+        for name, repo in self.repos.items():
+            assert repo.refs() == self.refs[name], (name, self.log[-8:])
+            for commit in self.refs[name].values():
+                assert all(each in repo for each in self.history(commit)), (name, self.log[-8:])
+
+
+class Https(RepoTest):
+    def setUp(self) -> None:
+        super().setUp()
+        self.authority = CERTIFICATES / "authority.pem"
+        self.origin = self.repo("origin")
+        self.base = self.origin.publish("main", cg.Graph().commit("base"), base=None)
+        server = self.origin.serve(token="s3cret")
+        self.addCleanup(server.stop)
+        self.address = server.address
+
+    def proxy(self, certificate: str = "localhost.pem", tls: bool = True) -> TlsProxy:
+        proxy = TlsProxy(self.address, certificate, tls)
+        self.enterContext(proxy)
+        return proxy
+
+    def remote(self, proxy: TlsProxy, **options: Any) -> cg.RemoteRepository:
+        if proxy.tls:
+            options.setdefault("context", ssl.create_default_context(cafile=self.authority))
+        return cg.RemoteRepository(proxy.url, token="s3cret", **options)
+
+    def big(self, repo: cg.Repository, name: str) -> str:
+        """Commits more than 1 MiB."""
+        with repo.transaction("main", message=name) as g:
+            g.add_nodes(f"{name}-a-rather-long-node-name-{i:06}" for i in range(60_000))
+        commit = repo.get_ref("main")
+        assert commit is not None
+        return commit
+
+    def test_replication(self) -> None:
+        proxy = self.proxy()
+        remote = self.remote(proxy)
+        self.assertEqual(remote.url, proxy.url)
+        clone = cg.Repository.clone_from(remote, self.root / "clone")
+        self.assertEqual(clone.refs(), {"main": self.base.commit_id})
+        # Large objects in both directions.
+        pushed = self.big(clone, "pushed")
+        self.assertEqual(clone.push(remote, "main"), pushed)
+        self.assertEqual(self.origin.get_ref("main"), pushed)
+        self.assertTrue(any(b"Expect: 100-continue" in request for request in proxy.requests))
+        pulled = self.big(self.origin, "pulled")
+        self.assertEqual(clone.fetch(remote, "main"), pulled)
+        self.assertEqual(clone.pull(remote, "main"), pulled)
+        self.assertEqual(clone.checkout("main").to_bytes(), self.origin.checkout("main").to_bytes())
+        self.assertIn(pushed, remote)
+        [damaged] = clone.path.glob(f"objects/{pulled[:2]}/{pulled[2:]}*")
+        damaged.unlink()
+        clone.forget()
+        self.assertFalse(clone.verify().ok)
+        clone.repair(remote)
+        self.assertTrue(clone.verify().ok)
+        with self.assertRaisesRegex(cg.RepositoryError, "token"):
+            cg.RemoteRepository(proxy.url, context=ssl.create_default_context(cafile=self.authority)).refs()
+
+    def replicate(self, remote: cg.RemoteRepository, name: str) -> None:
+        """A clone, a push and a pull, each with something to send."""
+        clone = cg.Repository.clone_from(remote, self.root / name)
+        for repo, move in ((clone, clone.push), (self.origin, clone.pull)):
+            with repo.transaction("main", message="next") as g:
+                g.add_node(f"{name} {move.__name__}")
+            self.assertEqual(move(remote, "main"), repo.get_ref("main"))
+        self.assertEqual(clone.refs(), self.origin.refs())
+
+    def test_one_connection_carries_many_requests(self) -> None:
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                proxy = self.proxy(tls=tls)
+                remote = self.remote(proxy)
+                self.replicate(remote, f"clone {tls}")
+                [sent] = proxy.requests
+                self.assertGreaterEqual(sent.count(b" HTTP/1.1\r\n"), 8)
+                # A copy has a connection of its own, and so has what comes out of a pickle.
+                again = copy.copy(remote) if tls else pickle.loads(pickle.dumps(remote))
+                for each in (again, remote, again):
+                    self.assertEqual(each.refs(), self.origin.refs())
+                self.assertEqual(proxy.connections, 2)
+                self.assertEqual(copy.deepcopy(remote).refs(), self.origin.refs())
+                self.assertEqual(proxy.connections, 3)
+
+    def test_a_proxy_that_closes_after_every_answer(self) -> None:
+        for tls, says in itertools.product((False, True), (b"close", b"keep-alive")):
+            with self.subTest(tls=tls, says=says):
+                proxy = self.proxy(tls=tls)
+
+                def answer(client: socket.socket, request: bytes, proxy: TlsProxy = proxy, says: bytes = says) -> None:
+                    client.sendall(proxy.ask(request).replace(b"Connection: close", b"Connection: " + says, 1))
+
+                proxy.answer = answer
+                self.replicate(self.remote(proxy), f"clone {tls} {says!r}")
+                self.assertGreaterEqual(proxy.connections, 8)
+                self.assertEqual({sent.count(b" HTTP/1.1\r\n") for sent in proxy.requests}, {1})
+
+    def test_the_connection_goes_with_its_repository(self) -> None:
+        def connected(proxy: TlsProxy) -> cg.RemoteRepository:
+            remote = self.remote(proxy)
+            remote.refs()
+            return remote
+
+        def fail() -> object:
+            raise KeyError("while the connection is on the stack")
+
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                proxy = self.proxy(tls=tls)
+                remote = connected(proxy)
+                self.assertEqual(proxy.ended, 0)
+                del remote
+                with self.assertRaisesRegex(KeyError, "on the stack"):
+                    (connected(proxy), fail())
+                gc.collect()
+                deadline = time.monotonic() + 60
+                while proxy.ended < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual((proxy.connections, proxy.ended), (2, 2))
+
+    def test_an_idle_connection_does_not_disturb_the_end_of_a_process(self) -> None:
+        code = """
+            import ssl, sys, chronograph
+            remote = chronograph.RemoteRepository(sys.argv[1], token="s3cret", context=ssl._create_unverified_context())
+            print(len(remote.refs()))
+        """
+        proxy = self.proxy()
+        argv = [*PYTHON, "-X", "dev", "-c", textwrap.dedent(code), proxy.url]
+        ended = subprocess.run(argv, capture_output=True, encoding="utf-8", timeout=60, check=False)
+        self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, "1\n", ""))
+
+    def test_a_fork_does_not_share_the_connection(self) -> None:
+        if sys.platform in ("win32", "darwin"):
+            return  # Windows has no fork, and the libraries of macOS end a child that opens a connection.
+        code = """
+            import os, ssl, sys, chronograph
+            context = ssl._create_unverified_context() if sys.argv[1].startswith("https") else None
+            remote = chronograph.RemoteRepository(sys.argv[1], token="s3cret", context=context)
+            remote.refs()
+            child = os.fork()
+            for _ in range(20):
+                assert len(remote.refs()) == 1
+            if child:
+                assert os.waitpid(child, 0)[1] == 0
+                remote.refs()
+        """
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                proxy = self.proxy(tls=tls)
+                argv = [*PYTHON, "-c", textwrap.dedent(code), proxy.url]
+                ended = subprocess.run(argv, capture_output=True, encoding="utf-8", timeout=60, check=False)
+                self.assertEqual(ended.returncode, 0, ended.stderr)
+                self.assertEqual([sent.count(b" HTTP/1.1\r\n") for sent in proxy.requests], [22, 20])
+
+    def test_a_connection_is_not_kept_after_a_stop(self) -> None:
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                proxy = self.proxy(tls=tls)
+                remote = self.remote(proxy, timeout=600)
+                remote.refs()
+                proxy.silent = "second"
+                with cg.cancellation() as token, ThreadPoolExecutor(1) as pool:
+
+                    def stop(proxy: TlsProxy = proxy, token: cg.CancellationToken = token) -> None:
+                        proxy.reached.wait(60)
+                        token.cancel()
+
+                    pool.submit(stop)
+                    with self.assertRaises(cg.ComputationCancelledError):
+                        remote.refs()
+                proxy.silent = ""
+                self.assertEqual(remote.refs(), self.origin.refs())
+                self.assertEqual(proxy.connections, 2)
+
+    def test_what_a_push_says_is_true(self) -> None:
+        """Through a proxy that breaks off at random places, while others push on top."""
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                self.push_and_break(tls, random.Random(969 + tls), 20)
+
+    def push_and_break(self, tls: bool, rng: random.Random, pushes: int) -> None:
+        """At least so many pushes, and more until every stage and every outcome has come (chance decides when)."""
+        bad: set[str] = set()
+
+        def check(push: cg.Push) -> None:
+            if push.pushed.commit_id in bad:
+                raise ValueError("bad")
+
+        def answer(client: socket.socket, request: bytes) -> bool:
+            stage = "whole"
+            if rng.random() < 0.45:
+                stage = rng.choice(["before", "no answer", "part", "reset", "on top"])
+            stages.add(stage)
+            if stage == "before":
+                return False
+            reply = proxy.ask(request).replace(b"Connection: close", b"Connection: keep-alive", 1)
+            if stage == "on top" and request.startswith(b"POST /refs") and b" 200 " in reply[:20]:
+                with cg.Repository(self.origin.path).transaction("main", message="other") as g:
+                    g.add_node(f"other {rng.random()}")
+            if stage in ("no answer", "on top"):
+                return False
+            client.sendall(reply[: rng.randrange(len(reply))] if stage == "part" else reply)
+            if stage == "reset":
+                client.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0)
+                )
+            return stage == "whole"
+
+        stages: set[str] = set()
+        every_stage = {"whole", "before", "no answer", "part", "reset", "on top"}
+        outcomes: set[tuple[str, bool]] = set()
+        every_outcome = {("pushed", True), ("NotFastForwardError", False), ("PushRejectedError", False)}
+        proxy = self.proxy(tls=tls)
+        with self.origin.serve(check=check) as server:
+            proxy.target = server.address
+            proxy.answer = answer
+            remote = self.remote(proxy, timeout=20)
+            direct = cg.RemoteRepository(server.url)
+            clone = cg.Repository.clone_from(direct, self.root / f"clone {tls}")
+            for i in range(10 * pushes):
+                if i >= pushes and stages >= every_stage and outcomes >= every_outcome:
+                    break
+                tip = clone.fetch(direct, "main")
+                if rng.random() < 0.2:
+                    tip = clone.log(tip, limit=3)[-1].commit_id  # an old one: the push diverges
+                g = clone.load(tip).branch()
+                g.add_node(f"mine {tls} {i}")
+                mine = clone.store(g.commit("mine"))
+                clone.update_ref("main", mine, expected=clone.get_ref("main"))
+                if rng.random() < 0.2:
+                    bad.add(mine)
+                try:
+                    said = clone.push(remote, "main")
+                except cg.ChronographError as error:
+                    outcome, said = type(error).__name__, ""
+                else:
+                    outcome = "pushed"
+                now = self.origin.get_ref("main")
+                assert now is not None
+                there = mine in self.origin and self.origin.is_ancestor(mine, now)
+                with self.subTest(i=i, outcome=outcome):
+                    if outcome == "pushed":
+                        self.assertEqual((said, there), (mine, True))
+                    elif outcome in ("NotFastForwardError", "PushRejectedError"):
+                        self.assertFalse(there)
+                    else:
+                        self.assertEqual(outcome, "RepositoryError")
+                outcomes.add((outcome, there))
+        self.assertEqual(stages, every_stage)
+        self.assertLessEqual(every_outcome, outcomes)
+
+    def test_random_replication_follows_a_model(self) -> None:
+        seen: set[tuple[object, ...]] = set()
+        for seed in range(3):
+            with self.subTest(seed=seed):
+                root = self.root / f"model {seed}"
+                root.mkdir()
+                model = ReplicationModel(root, seed)
+                with model.repos["server"].serve(check=model.check) as server:
+                    proxy = self.proxy()
+                    proxy.target = server.address
+                    model.remotes = {
+                        "http": cg.RemoteRepository(server.url),
+                        "https": self.remote(proxy),
+                        "directory": model.repos["server"],
+                    }
+                    for i in range(150):
+                        model.step()
+                        if i % 10 == 9:
+                            model.compare()
+                    clone = cg.Repository.clone_from(model.remotes["https"], root / "clone")
+                    self.assertEqual(clone.refs(), model.refs["server"])
+                self.assertTrue(any(len(parents) == 2 for parents in model.parents.values()))
+                seen.update((kind, how, result) for _, kind, how, _, result in model.log)
+        for how in ("http", "https", "directory", "peer"):
+            for kind in ("push", "pull"):
+                self.assertLessEqual({(kind, how, "str"), (kind, how, "NotFastForwardError")}, seen)
+        self.assertLessEqual({("push", how, "PushRejectedError") for how in ("http", "https")}, seen)
+
+    def test_errors_have_the_number_of_the_system(self) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            port = listener.getsockname()[1]
+        numbers = []
+        for scheme in ("http", "https"):
+            with self.assertRaises(cg.RepositoryError) as refused:
+                cg.RemoteRepository(f"{scheme}://127.0.0.1:{port}").refs()
+            numbers.append(refused.exception.errno)
+        self.assertEqual(numbers[0], numbers[1])
+        self.assertIn(numbers[1], (errno.ECONNREFUSED, 10061))
+        proxy = self.proxy()
+        proxy.breaks = ["answer"] * 5
+        with self.assertRaises(cg.RepositoryError) as failed:
+            cg.RemoteRepository(proxy.url).refs()
+        self.assertIsNone(failed.exception.errno)  # a certificate, of which only OpenSSL has an opinion
+
+    def test_exceptions_of_a_context_come_out_in_every_thread(self) -> None:
+        raised = [RuntimeError("own"), KeyboardInterrupt("own")]
+
+        class Context(ssl.SSLContext):
+            def wrap_socket(self, *_: Any, **__: Any) -> ssl.SSLSocket:
+                raise error
+
+        def cancellable() -> None:
+            with cg.cancellation(timeout=600):
+                remote.refs()
+
+        remote = self.remote(self.proxy(), context=Context(ssl.PROTOCOL_TLS_CLIENT))
+        for error in raised:
+            for call in (remote.refs, cancellable):
+                with self.subTest(error=error, call=call.__name__):
+                    with self.assertRaises(type(error)) as caught:
+                        call()
+                    self.assertIs(caught.exception, error)
+                    with ThreadPoolExecutor(1) as pool:
+                        self.assertIs(pool.submit(call).exception(60), error)
+
+    def test_an_exception_that_another_thread_sends_comes_out(self) -> None:
+        class Stop(BaseException):
+            pass
+
+        proxy = self.proxy()
+        proxy.silent = "answer"
+        remote, seen = self.remote(proxy), []
+
+        def work() -> None:
+            try:
+                remote.refs()
+            except BaseException as error:
+                seen.append(type(error))
+
+        thread = threading.Thread(target=work)
+        thread.start()
+        self.assertTrue(proxy.reached.wait(60))
+        assert thread.ident is not None
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), ctypes.py_object(Stop))
+        proxy.over.set()
+        thread.join(60)
+        self.assertEqual(seen, [Stop])
+
+    def test_arguments(self) -> None:
+        context = ssl.create_default_context()
+        with self.assertRaisesRegex(cg.InvalidValueError, "context is for https://"):
+            cg.RemoteRepository("http://localhost", context=context)
+        with self.assertRaisesRegex(TypeError, "context must be an ssl.SSLContext, not str"):
+            cg.RemoteRepository("https://localhost", context="default")  # type: ignore[arg-type]
+        remote = cg.RemoteRepository("https://localhost/team", token="t", timeout=5)
+        again = pickle.loads(pickle.dumps(remote))
+        self.assertEqual((again.url, again.timeout), ("https://localhost/team", 5))
+        remote = cg.RemoteRepository("https://localhost/team", context=context)
+        self.assertEqual(copy.copy(remote).url, remote.url)
+        self.assertEqual(copy.deepcopy({"origin": remote})["origin"].url, remote.url)
+        with self.assertRaisesRegex(TypeError, "SSLContext"):
+            pickle.dumps(remote)
+
+    def test_the_library_does_not_import_ssl(self) -> None:
+        code = """
+            import sys, chronograph
+            chronograph.RemoteRepository("http://localhost")
+            assert "ssl" not in sys.modules
+            chronograph.RemoteRepository("https://localhost")
+            assert "ssl" in sys.modules
+        """
+        subprocess.run([sys.executable, "-c", textwrap.dedent(code)], check=True, timeout=120)
+
+    def test_certificates_that_do_not_fit_are_refused_before_anything_is_sent(self) -> None:
+        trusted = ssl.create_default_context(cafile=self.authority)
+        for certificate, context, reason in [
+            ("localhost.pem", None, "unable to get local issuer certificate"),
+            ("other-name.pem", trusted, "Hostname mismatch"),
+            ("expired.pem", trusted, "certificate has expired"),
+        ]:
+            with self.subTest(certificate=certificate):
+                proxy = self.proxy(certificate)
+                with self.assertRaisesRegex(cg.RepositoryError, reason):
+                    self.remote(proxy, context=context).refs()
+                self.assertEqual((proxy.connections, proxy.requests), (1, []))
+
+    def test_connections_that_break(self) -> None:
+        proxy = self.proxy()
+        remote = self.remote(proxy)
+        proxy.breaks = ["handshake", "answer", "handshake"]
+        self.assertEqual(remote.refs(), self.origin.refs())
+        self.assertEqual(proxy.connections, 4)
+        # An answer without its end is no answer. The connection that was kept has had its part already, so it ends
+        # before an answer, which is no attempt.
+        proxy.cut = 150
+        with self.assertRaises(cg.RepositoryError):
+            remote.refs()
+        self.assertEqual(proxy.connections, 9)
+
+    def test_silence_ends(self) -> None:
+        def ask(remote: cg.RemoteRepository) -> None:
+            while True:
+                remote.refs()
+
+        def cancelled(remote: cg.RemoteRepository, proxy: TlsProxy) -> None:
+            def stop() -> None:
+                proxy.reached.wait(60)
+                token.cancel()
+
+            with cg.cancellation() as token, ThreadPoolExecutor(1) as pool:
+                stopper = pool.submit(stop)
+                try:
+                    ask(remote)
+                finally:
+                    stopper.result()
+
+        def in_a_thread(remote: cg.RemoteRepository, _: TlsProxy) -> None:
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(ask, remote).result()
+
+        ends: list[tuple[Callable[[cg.RemoteRepository, TlsProxy], object], float, type[Exception], str]] = [
+            (lambda remote, _: ask(remote), 0.5, cg.RepositoryError, "timed out"),
+            (in_a_thread, 0.5, cg.RepositoryError, "timed out"),
+            (cancelled, 600, cg.ComputationCancelledError, ""),
+        ]
+        for silent in ("handshake", "answer", "second"):
+            for end, timeout, error, reason in ends:
+                with self.subTest(silent=silent, error=error):
+                    proxy = self.proxy()
+                    proxy.silent = silent
+                    begin = time.monotonic()
+                    with self.assertRaisesRegex(error, reason):
+                        end(self.remote(proxy, timeout=timeout), proxy)
+                    self.assertLess(time.monotonic() - begin, 30)
+
+    def test_the_end_of_a_process_gives_up_requests(self) -> None:
+        code = """
+            import ssl, sys, threading, chronograph
+            context = ssl._create_unverified_context()
+            remote = chronograph.RemoteRepository(sys.argv[1], token="s3cret", context=context, timeout=600)
+            def ask():
+                while True: remote.refs()
+            threading.Thread(target=ask, daemon=True).start()
+        """
+        for silent, (end, status) in itertools.product(("handshake", "answer", "second"), ENDS):
+            with self.subTest(silent=silent, end=end):
+                proxy = self.proxy()
+                proxy.silent = silent
+                argv = [*PYTHON, "-c", textwrap.dedent(code) + SLOW_END + end, proxy.url]
+                pipe = subprocess.PIPE
+                with subprocess.Popen(argv, stdin=pipe, stdout=pipe, stderr=pipe, encoding="utf-8") as child:
+                    try:
+                        self.assertTrue(proxy.reached.wait(60))
+                        _, err = child.communicate("now\n", timeout=60)
+                        self.assertEqual(child.returncode, status, err)
+                    finally:
+                        child.kill()
+
+    def test_the_end_of_a_process_does_not_wait_for_an_address(self) -> None:
+        code = """
+            import threading, time, chronograph
+            remote = chronograph.RemoteRepository("https://192.0.2.1", timeout=600)  # nobody has this address
+            threading.Thread(target=remote.refs, daemon=True).start()
+            time.sleep(0.5)
+        """
+        argv = [*PYTHON, "-c", textwrap.dedent(code)]
+        ended = subprocess.run(argv, capture_output=True, encoding="utf-8", timeout=60, check=False)
+        self.assertEqual(ended.returncode, 0, ended.stderr)
+
+    def test_a_signal_ends_the_silence(self) -> None:
+        code = """
+            import signal, sys, threading, chronograph
+            class Stop(TimeoutError): pass
+            def stop(*_): raise Stop("by the handler")
+            signal.signal(signal.SIGINT, stop)
+            def told():
+                sys.stdin.readline()
+                signal.raise_signal(signal.SIGINT)
+            threading.Thread(target=told, daemon=True).start()
+            context = __import__("ssl")._create_unverified_context()
+            remote = chronograph.RemoteRepository(sys.argv[1], token="s3cret", context=context)
+            try:
+                while True: remote.refs()
+            except Stop as e:
+                print(e)
+        """
+        for silent in ("handshake", "answer", "second"):
+            with self.subTest(silent=silent):
+                proxy = self.proxy()
+                proxy.silent = silent
+                argv = [*PYTHON, "-c", textwrap.dedent(code), proxy.url]
+                with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+                    try:
+                        self.assertTrue(proxy.reached.wait(60))
+                        self.assertEqual(child.communicate("now\n", timeout=20)[0], "by the handler\n")
+                        self.assertEqual(child.returncode, 0)
+                    finally:
+                        child.kill()
+
+    def test_command_line(self) -> None:
+        proxy = self.proxy()
+        clone = self.root / "clone"
+
+        def run(*arguments: object) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"CHRONOGRAPH_TOKEN": "s3cret"}),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                status = command_line.main([str(argument) for argument in arguments])
+            return status, out.getvalue(), err.getvalue()
+
+        trust = ("--ca-file", self.authority)
+        self.assertEqual(run("clone", *trust, proxy.url, clone)[0], 0)
+        with cg.Repository(clone).transaction("main", message="next") as g:
+            g.add_node("a")
+        for command in ("push", "fetch", "pull"):
+            refs = ["main"] if command == "pull" else []
+            self.assertEqual(run(command, *trust, clone, proxy.url, *refs)[0], 0, command)
+        self.assertEqual(self.origin.refs(), cg.Repository(clone).refs())
+        self.assertEqual(run("repair", *trust, clone, proxy.url)[0], 0)
+        status, _, err = run("fetch", clone, proxy.url)
+        self.assertEqual(status, 1)
+        self.assertIn("certificate verify failed", err)
+        for remote in (self.origin.path, "http://localhost"):
+            status, _, err = run("fetch", *trust, clone, remote)
+            self.assertEqual(status, 2)
+            self.assertIn("--ca-file is for https:// URLs", err)
+        for file in (self.root / "nothing.pem", CERTIFICATES / "make_certificates.sh"):
+            status, _, err = run("fetch", "--ca-file", file, clone, proxy.url)
+            self.assertEqual(status, 2)
+            self.assertIn(file.name, err)
+        self.assertEqual(
+            run("fetch", "--ca-file", "", clone, proxy.url), (2, "", "error: --ca-file must not be empty\n")
+        )
+
+        # A server that asks who the client is.
+        proxy.context.load_verify_locations(CERTIFICATES / "client.pem")
+        proxy.context.verify_mode = ssl.CERT_REQUIRED
+        self.assertEqual(run("fetch", *trust, clone, proxy.url)[0], 1)
+        cert, key = ("--cert", CERTIFICATES / "client.pem"), ("--key", CERTIFICATES / "test-only.key")
+        for command in ("push", "fetch", "pull"):
+            refs = ["main"] if command == "pull" else []
+            self.assertEqual(run(command, *trust, *cert, *key, clone, proxy.url, *refs), (0, mock.ANY, ""), command)
+        self.assertEqual(run("repair", *trust, *cert, *key, clone, proxy.url)[0], 0)
+        self.assertEqual(run("clone", *trust, *cert, *key, proxy.url, self.root / "another")[0], 0)
+        for options, remote, error in (
+            (cert, self.origin.path, "--cert is for https:// URLs"),
+            ((*cert, *key), "http://localhost", "--cert is for https:// URLs"),
+            (key, self.origin.path, "--key is for https:// URLs"),
+            (key, proxy.url, "--key is for the certificate of --cert"),
+            (("--cert", ""), proxy.url, "--cert must not be empty"),
+            ((*cert, "--key", ""), proxy.url, "--key must not be empty"),
+            (cert, proxy.url, "client.pem"),  # which has no key in it
+            (("--cert", self.root / "nothing.pem"), proxy.url, "nothing.pem"),
+        ):
+            with self.subTest(options=options, remote=remote):
+                status, _, err = run("fetch", *trust[: 2 * (remote == proxy.url)], *options, clone, remote)
+                self.assertEqual(status, 2, err)
+                self.assertIn(error, err)
+
+    def test_ctrl_c_ends_a_command_quietly(self) -> None:
+        code = """
+            import signal, sys, threading
+            from chronograph.__main__ import main
+            def told():
+                sys.stdin.readline()
+                signal.raise_signal(signal.SIGINT)
+            threading.Thread(target=told, daemon=True).start()
+            sys.exit(main(sys.argv[1:]))
+        """
+        proxy = self.proxy()
+        proxy.silent = "answer"
+        arguments = ["fetch", str(self.repo("clone").path), proxy.url, "--ca-file", str(self.authority)]
+        with subprocess.Popen(
+            [sys.executable, "-c", textwrap.dedent(code), *arguments],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as child:
+            try:
+                self.assertTrue(proxy.reached.wait(60))
+                self.assertEqual(child.communicate("now\n", timeout=60), ("", ""))
+                self.assertEqual(child.returncode, -signal.SIGINT if os.name == "posix" else 130)
+            finally:
+                child.kill()
+
+
+# How a program can end, and with which status. Before 3.14, a thread that takes the interpreter again after the end has
+# begun is unwound by force. So that there is time for this, something is slow to go.
+ENDS = [("", 0), ("sys.exit(3)", 3), ("raise KeyError('the end')", 1)]
+SLOW_END = """
+import sys, time, types
+class Late:
+    def __del__(self, sleep=time.sleep): sleep(2)
+sys.modules["late"] = types.ModuleType("late")
+sys.modules["late"].late = Late()
+del Late
+sys.stdin.readline()
+"""
+
+
+class CheckedPushes(RepoTest):
+    def served(self, check: Any) -> tuple[cg.Repository, cg.Repository, cg.RepositoryServer]:
+        """A server with a check, and a clone with a commit that it does not have."""
+        origin = self.repo("origin")
+        origin.publish("main", cg.Graph().commit("base"), base=None)
+        server = origin.serve(check=check)
+        self.addCleanup(server.stop)
+        clone = cg.Repository.clone_from(cg.RemoteRepository(server.url), self.root / "clone")
+        with clone.transaction("main", message="next") as g:
+            g.add_node("a")
+        return origin, clone, server
+
+    def test_the_end_of_a_process_waits_for_a_check(self) -> None:
+        code = """
+            import sys, time, chronograph as cg
+            def check(push):
+                print("asked", flush=True)
+                end = time.monotonic() + 1
+                while time.monotonic() < end:
+                    time.sleep(PAUSE)
+            server = cg.Repository(sys.argv[1]).serve(check=check)
+            print(server.url, flush=True)
+        """
+        for pause, (end, status) in itertools.product(("1", "0"), ENDS):
+            with self.subTest(pause=pause, end=end), tempfile.TemporaryDirectory() as folder:
+                origin = cg.Repository.init(pathlib.Path(folder) / "origin")
+                origin.publish("main", cg.Graph().commit("base"), base=None)
+                clone = cg.Repository.clone_from(origin, pathlib.Path(folder) / "clone")
+                with clone.transaction("main", message="next") as g:
+                    g.add_node("a")
+                program = textwrap.dedent(code).replace("PAUSE", pause) + SLOW_END + end
+                with (
+                    subprocess.Popen(
+                        [*PYTHON, "-c", program, str(origin.path)],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        encoding="utf-8",
+                    ) as child,
+                    ThreadPoolExecutor(1) as pool,
+                ):
+                    try:
+                        assert child.stdout is not None
+                        remote = cg.RemoteRepository(child.stdout.readline().strip())
+                        push = pool.submit(clone.push, remote, "main")
+                        self.assertEqual(child.stdout.readline(), "asked\n")
+                        _, err = child.communicate("now\n", timeout=60)
+                        self.assertEqual(child.returncode, status, err)
+                        push.result()
+                        self.assertEqual(origin.get_ref("main"), clone.get_ref("main"))
+                    finally:
+                        child.kill()
+
+    def test_a_check_accepts_or_rejects(self) -> None:
+        calls: list[tuple[str, list[str] | None, list[str]]] = []
+        answer: Any = None
+
+        def check(push: cg.Push) -> Any:
+            held = push.held
+            calls.append((push.name, None if held is None else held.nodes(), push.pushed.nodes()))
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        origin, clone, server = self.served(check)
+        remote = cg.RemoteRepository(server.url)
+        before = origin.get_ref("main")
+        no_reason = "the check of the server gives no reason"
+        rejections: list[tuple[Any, str]] = [
+            (ValueError("a\nb"), "a\nb"),
+            (cg.InvalidValueError("not like this"), "not like this"),
+            (False, no_reason),
+            (ValueError(), no_reason),
+        ]
+        for answer, reason in rejections:
+            with self.subTest(answer=answer), self.assertRaises(cg.PushRejectedError) as caught:
+                clone.push(remote, "main")
+            error = pickle.loads(pickle.dumps(caught.exception))
+            self.assertEqual((error.name, error.reason), ("main", reason))
+            self.assertIn(reason, str(error))
+        # Each was asked once: a rejection is not worth another attempt.
+        self.assertEqual(calls, [("main", [], ["a"])] * len(rejections))
+        # A check that fails has not judged, and its text stays with the server, which goes on.
+        secret = "/home/somebody/secret"
+        for answer in [
+            KeyError(secret),
+            OSError(secret),
+            cg.RepositoryError(secret),
+            cg.CommitNotFoundError(secret),
+            cg.RefNotFoundError(secret),
+            cg.SnapshotFormatError(secret),
+            cg.LimitExceededError(secret),
+            cg.ComputationCancelledError(secret),
+            SystemExit(secret),
+            secret,
+        ]:
+            with (
+                self.subTest(answer=answer),
+                mock.patch.object(sys, "unraisablehook") as hook,
+                self.assertRaisesRegex(cg.RepositoryError, "the check of the server failed") as failed,
+            ):
+                clone.push(remote, "main")
+            self.assertNotIn(secret, str(failed.exception))
+            hook.assert_called()
+        self.assertEqual(origin.get_ref("main"), before)
+        tip = clone.get_ref("main")
+        assert tip is not None
+        clone.update_ref("team/x", tip, expected=None)
+        for answer, name in [(None, "main"), (True, "team/x")]:  # noqa: B007 (the check reads it)
+            clone.push(remote, name)
+            self.assertEqual(origin.get_ref(name), tip)
+        self.assertEqual(calls[-1], ("team/x", None, ["a"]))
+        with self.assertRaisesRegex(TypeError, "check"):
+            origin.serve(check="shapes")  # type: ignore[arg-type]
+
+    def test_a_check_knows_who_pushes(self) -> None:
+        pushes: list[cg.Push] = []
+
+        def check(push: cg.Push) -> None:
+            pushes.append(push)
+            if push.name.startswith("releases/") and push.user != "build":
+                raise ValueError(f"only the build pushes releases, not {push.user}")
+
+        origin = self.repo("origin")
+        # Any mapping will do.
+        tokens = types.MappingProxyType({"ann": "anns-token", "build": "builds-token"})
+        clone = self.repo("clone")
+        tip = clone.publish("releases/1", cg.Graph().commit("one"), base=None)
+        clone.update_ref("main", tip.commit_id, expected=None)
+        with origin.serve(token="shared", read_token="reader", tokens=tokens, check=check) as server:
+            for token, user in [("anns-token", "ann"), ("shared", None)]:
+                remote = cg.RemoteRepository(server.url, token=token)
+                with self.assertRaises(cg.PushRejectedError) as refused:
+                    clone.push(remote, "releases/1")
+                self.assertEqual(refused.exception.reason, f"only the build pushes releases, not {user}")
+            for token in ("reader", "other"):
+                with self.assertRaises(cg.RepositoryError):
+                    clone.push(cg.RemoteRepository(server.url, token=token), "releases/1")
+            clone.push(cg.RemoteRepository(server.url, token="builds-token"), "releases/1")
+            clone.push(cg.RemoteRepository(server.url, token="anns-token"), "main")
+            self.assertNotIn("token", repr(server))
+        self.assertEqual(origin.refs(), clone.refs())
+        self.assertEqual([push.user for push in pushes], ["ann", None, "build", "ann"])
+        push = pushes[-1]
+        self.assertEqual((push.name, push.held, push.pushed.commit_id), ("main", None, tip.commit_id))
+        self.assertIs(push.pushed, push.pushed)
+        self.assertEqual(repr(push), f"Push(name='main', held=None, pushed=<commit {tip.commit_id}>, user='ann')")
+        with self.assertRaises(AttributeError):
+            push.user = "build"  # type: ignore[misc]
+
+    def test_tokens_with_names_that_a_server_refuses(self) -> None:
+        origin = self.repo("origin")
+
+        class Name(str):
+            __hash__ = object.__hash__
+
+            def __eq__(self, other: object) -> bool:
+                return self is other
+
+        secret = "a-secret-token"
+        refused: list[tuple[dict[str, Any], str]] = [
+            ({"tokens": {}}, "must not be empty"),
+            ({"tokens": {"": secret}}, "empty"),
+            ({"tokens": {"ann": secret, "ben": secret}}, "different"),
+            ({"tokens": {"ann": secret}, "token": secret}, "different"),
+            ({"tokens": {"ann": secret}, "read_token": secret}, "different"),
+            ({"tokens": {"ann": secret + " "}}, "token"),
+            ({"tokens": {"ann": ""}}, "token"),
+            ({"tokens": {Name("ann"): secret, Name("ann"): "another"}}, "twice"),
+        ]
+        for arguments, text in refused:
+            with self.subTest(text=text), self.assertRaisesRegex(cg.InvalidValueError, text) as caught:
+                origin.serve(**arguments)
+            self.assertNotIn(secret, str(caught.exception))
+        for tokens in ([("ann", secret)], secret, {1: secret}, {"ann": secret.encode()}):
+            with self.subTest(kind=type(tokens)), self.assertRaisesRegex(TypeError, "tokens") as wrong:
+                origin.serve(tokens=tokens)  # type: ignore[arg-type]
+            self.assertNotIn(secret, str(wrong.exception))
+
+    def test_a_check_may_take_longer_than_the_client_waits(self) -> None:
+        begun, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def check(push: cg.Push) -> None:
+            if push.name == "main":
+                begun.set()
+                go.wait(60)
+
+        origin, clone, server = self.served(check)
+        tip = clone.get_ref("main")
+        assert tip is not None
+        for patience in (1, 4, 16):
+            with self.assertRaisesRegex(cg.RepositoryError, "timed out: ") as stopped:
+                clone.push(cg.RemoteRepository(server.url, timeout=patience), "main")
+            # (On a busy machine it gives up before the check has begun.)
+            if begun.wait(patience):
+                break
+        self.assertIn('; it may still move ref "main"', str(stopped.exception))
+        self.assertNotEqual(origin.get_ref("main"), tip)
+        # Others can push to other refs meanwhile, and the check goes on without its client.
+        clone.update_ref("other", tip, expected=None)
+        clone.push(cg.RemoteRepository(server.url), "other")
+        self.assertEqual(origin.get_ref("other"), tip)
+        go.set()
+        self.assertTrue(server.drain(60))
+        self.assertEqual(origin.get_ref("main"), tip)
+
+    def test_a_server_that_has_lost_a_commit_says_so(self) -> None:
+        asked: list[str] = []
+
+        def check(push: cg.Push) -> None:
+            asked.append(push.name)
+
+        origin = self.repo("origin")
+        root = origin.publish("main", cg.Graph().commit("root"), base=None).commit_id
+        with origin.transaction("main") as g:
+            g.add_node("next")
+        clone, held = cg.Repository.clone_from(origin, self.root / "clone"), origin.get_ref("main")
+        with clone.transaction("main") as g:
+            g.add_node("pushed")
+        (origin.path / "objects" / root[:2] / root[2:]).unlink()
+        with origin.serve(check=check) as server:
+            remote = cg.RemoteRepository(server.url)
+            with self.assertRaisesRegex(cg.RepositoryError, f"the server has lost commit {root}"):
+                clone.push(remote, "main")
+            self.assertEqual((asked, origin.get_ref("main")), ([], held))
+            self.assertTrue(origin.repair(clone).left.ok)
+            clone.push(remote, "main")
+        self.assertEqual((asked, origin.refs()), (["main"], clone.refs()))
+
+    def test_a_server_that_only_its_check_refers_to_is_garbage(self) -> None:
+        class Catalog:
+            def __init__(self, repo: cg.Repository) -> None:
+                self.server = repo.serve(check=self.check)
+
+            def check(self, _push: cg.Push) -> bool:
+                return self.server.running
+
+        catalog = Catalog(self.repo("origin"))
+        address, server = catalog.server.address, weakref.ref(catalog.server)
+        del catalog
+        gc.collect()
+        self.assertIsNone(server())
+        with self.assertRaises(OSError):
+            socket.create_connection(address, timeout=1)
+
+    def test_a_push_in_progress_is_checked_when_the_server_object_has_gone(self) -> None:
+        origin = self.repo("origin")
+        base = origin.publish("main", cg.Graph().commit("base"), base=None)
+        asked: list[str | None] = []
+
+        def check(push: cg.Push) -> None:
+            assert push.held is not None
+            asked.append(push.held.message)
+            if len(asked) == 1:
+                # The ref moves, so the server asks again.
+                origin.update_ref("main", between.commit_id, expected=base.commit_id)
+                servers.pop().stop()
+
+        servers = [origin.serve(check=check)]
+        remote, server = cg.RemoteRepository(servers[0].url), weakref.ref(servers[0])
+        clone = cg.Repository.clone_from(remote, self.root / "clone")
+        for message in ("between", "last"):
+            with clone.transaction("main", message=message) as g:
+                g.add_node(message)
+        last = clone.checkout("main")
+        parent = last.parent()
+        assert parent is not None
+        between = parent
+        self.assertEqual(clone.push(remote, "main"), last.commit_id)
+        self.assertEqual((asked, server()), (["base", "between"], None))
+        self.assertEqual(origin.get_ref("main"), last.commit_id)
+
+    def test_command_line_server_with_shapes(self) -> None:
+        shapes = self.root / "shapes.ttl"
+        prefix = "PREFIX ex: <http://example.org/> "
+        shapes.write_text(
+            prefix + "PREFIX sh: <http://www.w3.org/ns/shacl#> ex:Product a sh:NodeShape ; sh:targetClass ex:Item ;"
+            ' sh:property [ sh:path ex:price ; sh:minCount 1 ; sh:message "a price is missing" ] .',
+            encoding="utf-8",
+        )
+        command = [*PYTHON, "-m", "chronograph"]
+        path = self.root / "served"
+        proc = subprocess.Popen(
+            [*command, "serve", str(path), "--init", "--shapes", str(shapes), "--user-token-env", "ann=ANN"],
+            env={**os.environ, "ANN": "hers"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+        )
+        clone = self.repo("clone")
+
+        def push(graph: cg.Snapshot, name: str) -> tuple[int, str]:
+            clone.publish(name, graph, base=None)
+            err = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, CHRONOGRAPH_TOKEN="hers"),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err),
+            ):
+                return command_line.main(["push", str(clone.path), url, name]), err.getvalue()
+
+        try:
+            assert proc.stdout is not None
+            url = proc.stdout.readline().strip()
+            status, err = push(rdf.parse(prefix + "".join(f"ex:i{i} a ex:Item ." for i in range(5)), "turtle"), "bad")
+            self.assertEqual(status, 1, err)
+            self.assertIn("the graph does not conform to the shapes", err)
+            self.assertEqual(err.count("a price is missing"), 3, err)
+            self.assertIn("and 2 more", err)
+            good = rdf.parse(prefix + "ex:i a ex:Item ; ex:price 1 .", "turtle")
+            plain, weighted, isolated, attributed = cg.Graph(), good.branch(), good.branch(), good.branch()
+            plain.add_node("no IRI")
+            weighted.add_parallel_edge("http://example.org/i", "http://example.org/Item", 7, key="http://example.org/p")
+            isolated.add_node("http://example.org/alone")
+            attributed.set_node_attr("http://example.org/i", "color", "red")
+            for name, graph in {"a": plain, "b": weighted, "c": isolated, "d": attributed}.items():
+                status, err = push(graph.commit("x"), name)
+                self.assertEqual(status, 1, (name, err))
+                self.assertIn("only RDF is taken here", err)
+            status, err = push(good, "good")
+            self.assertEqual(status, 0, err)
+        finally:
+            proc.terminate()
+            _, told_owner = proc.communicate(timeout=60)
+        self.assertEqual(list(cg.Repository(path).refs()), ["good"])
+        refusals = [line for line in told_owner.splitlines() if line.startswith("refused")]
+        self.assertEqual(
+            [line.split(":")[0] for line in refusals], [f"refused a push to {n} by ann" for n in ("bad", *"abcd")]
+        )
+        self.assertRegex(
+            refusals[0], "^refused a push to bad by ann: the graph does not conform to the shapes: .*i0.*missing"
+        )
+        self.assertIn("only RDF is taken here", refusals[1])
+        # A file that cannot be read is told before the server listens.
+        with contextlib.redirect_stderr(io.StringIO()) as told:
+            shapes.write_text("no Turtle", encoding="utf-8")
+            self.assertEqual(command_line.main(["serve", str(path), "--shapes", str(shapes)]), 2)
+        self.assertIn("error:", told.getvalue())
+
+    PRICES = """
+        PREFIX ex: <http://example.org/> PREFIX sh: <http://www.w3.org/ns/shacl#>
+        ex:Product a sh:NodeShape ; sh:targetClass ex:Item ; sh:property [ sh:path ex:price ; sh:minCount 1 ] .
+    """
+
+    def test_shapes_follow_what_each_ref_holds(self) -> None:
+        def item(name: str, more: str = "") -> str:
+            return f"PREFIX ex: <http://example.org/> ex:{name} a ex:Item {more} ."
+
+        origin = self.repo("origin")
+        check = _serve.conformity(shacl.Shapes(self.PRICES, "turtle"), origin)
+        with (
+            mock.patch.object(shacl, "validator", wraps=shacl.validator) as made,
+            origin.serve(check=check) as server,
+        ):
+            remote = cg.RemoteRepository(server.url)
+            origin.publish("main", rdf.parse(item("a", "; ex:price 1"), "turtle"), base=None)
+            clone = cg.Repository.clone_from(remote, self.root / "clone")
+
+            def push(name: str, text: str, ref: str = "main") -> None:
+                with clone.transaction(ref, implied_nodes=True) as work:
+                    rdf.append_into(work, item(name, text), "turtle")
+                clone.push(remote, ref)
+
+            push("b", "; ex:price 2")
+            self.assertEqual(made.call_count, 1)
+            push("c", "; ex:price 3")
+            before = clone.get_ref("main")
+            with self.assertRaisesRegex(cg.PushRejectedError, "does not conform"):
+                push("d", "")
+            clone.update_ref("main", before, expected=clone.get_ref("main"))
+            push("e", "; ex:price 5")
+            self.assertEqual(made.call_count, 1)
+            # Somebody else moves the ref, also to what does not conform.
+            with origin.transaction("main", implied_nodes=True) as work:
+                rdf.append_into(work, item("f"), "turtle")
+            clone.pull(remote, "main")
+            with self.assertRaisesRegex(cg.PushRejectedError, "does not conform"):
+                push("g", "; ex:price 7")
+            self.assertEqual(made.call_count, 2)
+            push("f", "; ex:price 6")
+            self.assertEqual(made.call_count, 3)
+            # A new ref has a validation of its own, and beyond the limit the oldest one goes.
+            with mock.patch.object(_serve, "_MAX_KEPT", 1):
+                clone.update_ref("side", clone.get_ref("main"), expected=None)
+                push("h", "; ex:price 8", "side")
+                push("i", "; ex:price 9", "side")
+                self.assertEqual(made.call_count, 4)
+                push("h", "; ex:price 8")
+                self.assertEqual(made.call_count, 5)
+
+    def test_the_validation_of_the_commit_at_the_ref_is_kept(self) -> None:
+        def item(price: int) -> cg.Snapshot:
+            return rdf.parse(f"PREFIX ex: <http://example.org/> ex:a a ex:Item ; ex:price {price} .", "turtle")
+
+        origin = self.repo("origin")
+        first = item(1)
+        origin.publish("main", first, base=None)
+        check = _serve.conformity(shacl.Shapes(self.PRICES, "turtle"), origin)
+        versions: list[cg.Snapshot] = []
+        for text in ("second", "slow", "third"):
+            work = (versions[0] if text == "third" else first).branch()
+            rdf.append_into(work, f"<urn:{text}> <urn:p> 1 .", "turtle")
+            versions.append(work.commit(text))
+        second, slow, third = versions
+        slow_push, quick_push = (
+            mock.Mock(spec_set=["name", "held", "pushed"], held=first, pushed=pushed) for pushed in (slow, second)
+        )
+        slow_push.name = quick_push.name = "main"
+        plain = _native._rdf_check
+
+        def overtaken(graph: cg.Snapshot, base: cg.Snapshot | None) -> None:
+            plain(graph, base)
+            if graph is slow:
+                check(quick_push)
+                origin.publish("main", second, base=first.commit_id)
+
+        with (
+            mock.patch.object(shacl, "validator", wraps=shacl.validator) as made,
+            mock.patch.object(_serve, "_rdf_check", overtaken),
+        ):
+            check(slow_push)
+            self.assertEqual(made.call_count, 2)
+            quick_push.held, quick_push.pushed = second, third
+            check(quick_push)
+            self.assertEqual(made.call_count, 2)
+
+    def test_shapes_of_a_server_in_several_files(self) -> None:
+        shapes, prices = self.root / "shapes.data", self.root / "prices.ttl"
+        shapes.write_text(
+            "PREFIX owl: <http://www.w3.org/2002/07/owl#> <> a owl:Ontology ; owl:imports <prices> .", encoding="utf-8"
+        )
+        prices.write_text(self.PRICES, encoding="utf-8")
+        origin = self.repo("origin")
+
+        def run(*args: object) -> tuple[int, str, Any]:
+            err = io.StringIO()
+            with (
+                mock.patch.object(cg.Repository, "serve", side_effect=OSError("would listen")) as serve,
+                contextlib.redirect_stderr(err),
+            ):
+                status = command_line.main(["serve", str(origin.path), *map(str, args)])
+            return status, err.getvalue(), serve.call_args
+
+        reading = ("--shapes", shapes, "--format", "turtle", "--base", "http://example.org/shapes")
+        status, err, call = run(*reading)
+        self.assertEqual((status, call), (2, None), err)
+        self.assertIn("--shapes-import http://example.org/prices=FILE", err)
+        status, err, call = run(*reading, "--shapes-import", f"http://example.org/prices={prices}")
+        self.assertEqual((status, err), (1, "error: would listen\n"))
+        bad = rdf.parse("PREFIX ex: <http://example.org/> ex:a a ex:Item .", "turtle")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "does not conform"):
+            call.kwargs["check"](types.SimpleNamespace(name="main", held=None, pushed=bad, user=None))
+        # JSON-LD with a context of its own, and options without anything to read.
+        context, document = self.root / "context.json", self.root / "shapes.jsonld"
+        context.write_text(
+            '{"@context": {"imports": {"@id": "http://www.w3.org/2002/07/owl#imports", "@type": "@id"}}}'
+        )
+        document.write_text(
+            '{"@context": "http://example.org/c", "@id": "http://e.org/s", "imports": "http://e.org/p"}'
+        )
+        for options in (("--contexts", f"http://example.org/c={context}"), ("--expand-context", context)):
+            if options[0] == "--expand-context":
+                document.write_text('{"@id": "http://e.org/s", "imports": "http://e.org/p"}')
+            status, err, _ = run("--shapes", document, *options)
+            self.assertEqual(status, 2)
+            self.assertIn("--shapes-import http://e.org/p=FILE", err)
+            self.assertIn("for the shapes of --shapes", run(*options)[1])
+            self.assertIn("are for JSON-LD files", run("--shapes", prices, *options)[1])
+
+
 class RemoteReplication(RepoTest):
     def test_return_from_repository_contexts(self) -> None:
         repo = self.repo()
@@ -1401,7 +3124,7 @@ class RemoteReplication(RepoTest):
     def test_arguments_are_validated(self) -> None:
         repo = self.repo()
         for url in [
-            "https://host",
+            "https://",
             "host:1",
             "http://",
             "http://host/a b",
@@ -1494,6 +3217,7 @@ class RemoteReplication(RepoTest):
 
         # The other decisions, with a stand-in for the library that only records what would be served.
         served: list[tuple[str, str | None, str | None]] = []
+        users: list[dict[str, str] | None] = []
 
         class Server:
             url = "http://stand-in"
@@ -1511,8 +3235,18 @@ class RemoteReplication(RepoTest):
                 def __init__(self, path: str) -> None:
                     self.path = path
 
-                def serve(self, host: str, port: int, *, token: str | None, read_token: str | None) -> Server:
+                def serve(
+                    self,
+                    host: str,
+                    port: int,
+                    *,
+                    token: str | None,
+                    read_token: str | None,
+                    tokens: dict[str, str] | None,
+                    check: None,
+                ) -> Server:
                     served.append((host, token, read_token))
+                    users.append(tokens)
                     return Server()
 
         everywhere = ["--host", "0.0.0.0"]
@@ -1543,22 +3277,34 @@ class RemoteReplication(RepoTest):
             ([*everywhere, "--read-token-env", "OTHER"], {"OTHER": "o"}, 0, None),
             (["--read-token-env", "MISSING"], secret, 2, None),
             (["--read-token-env", "EMPTY"], secret, 2, None),
+            # So is that of a user.
+            ([*everywhere, "--user-token-env", "a=b=OTHER"], {"OTHER": "o"}, 0, None),
+            (["--user-token-env", "ann=MISSING"], secret, 2, None),
+            (["--user-token-env", "ann=EMPTY"], secret, 2, None),
+            (["--user-token-env", "OTHER"], secret, 2, None),
+            (["--user-token-env", "=OTHER"], secret, 2, None),
+            (["--user-token-env", "ann="], secret, 2, None),
+            (["--user-token-env", "ann=OTHER", "--user-token-env", "ann=CHRONOGRAPH_TOKEN"], secret, 2, None),
         ]
         for args, env, status, token in cases:
             with (
                 self.subTest(args=args, env=env),
-                mock.patch.object(command_line, "cg", Library),
+                mock.patch.object(_serve, "cg", Library),
                 mock.patch.dict(os.environ, plain | env, clear=True),
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()) as err,
             ):
                 served.clear()
+                users.clear()
                 self.assertEqual(command_line.main(["serve", path, *args]), status, err.getvalue())
                 host = args[1] if args[:1] == ["--host"] else "127.0.0.1"
                 read_token = "o" if "--read-token-env" in args else None
                 self.assertEqual(served, [(host, token, read_token)] if status == 0 else [])
                 if status == 0:
-                    self.assertIn("a token is required" if token or read_token else "no token", err.getvalue())
+                    named = {"a=b": "o"} if "--user-token-env" in args else None
+                    self.assertEqual(users, [named])
+                    protected = token or read_token or named
+                    self.assertIn("a token is required" if protected else "no token", err.getvalue())
         with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
             command_line.main(["serve", path, "--token-env", "OTHER", "--allow-no-token"])
         self.assertEqual(stop.exception.code, 2)
@@ -1728,6 +3474,325 @@ def everything(repo: cg.Repository) -> dict[pathlib.Path, tuple[bytes, int]]:
     return {f: (f.read_bytes(), f.stat().st_mtime_ns) for f in files}
 
 
+class Repairs(RepoTest):
+    def test_reports(self) -> None:
+        repo = self.repo()
+        base = cg.Graph().commit("base")
+        side = base.branch().commit("side")
+        tip = cg.merge(base.branch().commit("other"), side, "merge")
+        repo.publish("main", tip, base=None)
+        repo.publish("side", side, base=None)
+        copy = repo.clone_to(self.root / "copy")
+        report = repo.verify()
+        self.assertEqual((report.ok, report.intact, report.missing, report.damaged, report.refs), (True, 4, [], {}, {}))
+        path = object_file(repo, side.commit_id)
+        path.unlink()
+        path.mkdir()
+        looked: list[int] = []
+        report = repo.verify(progress=looked.append)
+        self.assertEqual(looked, [1, 2, 3, 4])
+        self.assertEqual((report.ok, report.intact, report.missing), (False, 3, []))
+        self.assertIn("directory", report.damaged[side.commit_id])
+        self.assertEqual(report.refs, {"main": [side.commit_id], "side": [side.commit_id]})
+        self.assertEqual(report, repo.verify(commit_id=tip.commit_id))
+        self.assertEqual(
+            repr(report),
+            "VerifyReport(intact=3, missing=<0 commits>, damaged=<1 commits>, refs=<2 refs>, "
+            "damaged_refs=<0 refs>, files=<0 files>)",
+        )
+        for source in (tip, copy):
+            with self.subTest(source=type(source)):
+                done = repo.repair(source)
+                self.assertEqual(done.mended, [side.commit_id] if source is tip else [])
+                self.assertEqual(done.left, repo.verify())
+                self.assertTrue(done.left.ok)
+        self.assertEqual(path.read_bytes(), object_file(copy, side.commit_id).read_bytes())
+        self.assertFalse(repo.repair(base).mended)
+
+    def test_commits_that_no_ref_reaches(self) -> None:
+        repo = self.repo()
+        tip = repo.publish("main", cg.Graph().commit("main"), base=None)
+        lost = repo.store(tip.branch().commit("lost"))
+        object_file(repo, lost).write_bytes(b"")
+        self.assertTrue(repo.verify().ok)
+        looked: list[int] = []
+        report = repo.verify(unreachable=True, progress=looked.append)
+        self.assertEqual((report.ok, report.intact, list(report.damaged), report.refs), (False, 1, [lost], {}))
+        self.assertEqual(looked, [1, 2])
+        with self.assertRaisesRegex(cg.SnapshotFormatError, lost):
+            repo.gc()
+        with self.assertRaisesRegex(cg.InvalidValueError, "exclude each other"):
+            repo.verify(commit_id=lost, unreachable=True)
+        path = str(repo.path)
+        self.assertEqual(run_command("verify", path)[0], 0)
+        status, out, _ = run_command("verify", path, "--unreachable")
+        self.assertEqual((status, out.split()[:2]), (1, ["damaged", lost]))
+        self.assertEqual(run_command("verify", path, "--unreachable", "--commit", lost)[0], 2)
+
+    def test_damaged_refs(self) -> None:
+        repo = self.repo()
+        tip = repo.publish("main", cg.Graph().commit("main"), base=None).commit_id
+        for name in ("one", "two"):
+            repo.update_ref(name, tip, expected=None)
+            (repo.path / "refs" / name).write_text("?")
+        report = repo.verify()
+        self.assertEqual((report.ok, report.intact, list(report.damaged_refs)), (False, 1, ["one", "two"]))
+        self.assertIn("damaged_refs=<2 refs>", repr(report))
+        self.assertEqual(copy.deepcopy(report), report)
+        self.assertEqual(repo.repair(cg.Graph().commit("main")).left, report)
+        with self.assertRaisesRegex(cg.SnapshotFormatError, "one"):
+            repo.gc()
+        status, out, _ = run_command("verify", str(repo.path))
+        lines = out.splitlines()
+        self.assertEqual((status, len(lines)), (1, 3))
+        self.assertTrue(lines[0].startswith("damaged ref one "), lines)
+        self.assertEqual(lines[2], "1 intact commit, 0 missing, 0 damaged, 2 damaged refs")
+        done = json.loads(run_command("verify", str(repo.path), "--json")[1])
+        self.assertEqual(done["damaged_refs"], report.damaged_refs)
+
+    def test_a_server_with_a_damaged_repository(self) -> None:
+        line = history(4, 9)
+        served, whole = self.repo("served"), self.repo("whole")
+        for repo in (served, whole):
+            repo.publish("main", line[-1], base=None)
+        lost = [line[2].commit_id, line[6].commit_id]
+        object_file(served, lost[0]).write_bytes(b"")
+        object_file(served, lost[1]).unlink()
+        mine = whole.clone_to(self.root / "mine")
+        for s in (line[4], line[6]):
+            object_file(mine, s.commit_id).unlink()
+        with served.serve() as server:
+            remote = cg.RemoteRepository(server.url)
+            done = mine.repair(remote)
+            self.assertEqual((done.mended, done.left.missing), ([], [lost[1]]))
+            self.assertEqual(mine.repair(whole).mended, sorted([line[4].commit_id, lost[1]]))
+            self.assertEqual(served.repair(mine).mended, sorted(lost))
+            self.assertEqual(cg.Repository.clone_from(remote, self.root / "new").verify().intact, 9)
+
+    def test_arguments_and_exceptions(self) -> None:
+        repo = self.repo()
+        repo.publish("main", history(1, 3)[-1], base=None)
+        with self.assertRaisesRegex(TypeError, "progress must be a function, not int"):
+            repo.verify(progress=3)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(
+            TypeError, "source must be a Repository, a RemoteRepository or a Snapshot, not str"
+        ):
+            repo.repair("copy")  # type: ignore[arg-type]
+        with self.assertRaises(cg.InvalidValueError):
+            repo.verify(commit_id="main")
+
+        def stop(looked: int) -> None:
+            if looked == 2:
+                raise KeyError(looked)
+
+        with self.assertRaises(KeyError):
+            repo.verify(progress=stop)
+        with cg.cancellation() as token:
+
+            def cancel(looked: int) -> None:
+                token.cancel()
+
+            with self.assertRaises(cg.ComputationCancelledError):
+                repo.verify(progress=cancel)
+
+
+def run_command(*args: str, terminal: bool = False) -> tuple[int, str, str]:
+    """The exit status, the output and the errors of a command that runs in this process."""
+    out, err = io.StringIO(), io.StringIO()
+    err.isatty = lambda: terminal  # type: ignore[method-assign]
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        status = command_line.main(args)
+    return status, out.getvalue(), err.getvalue()
+
+
+class Progress(RepoTest):
+    def test_functions_tell_how_far_they_are(self) -> None:
+        repo = self.repo()
+        for version in history(5, 6):
+            tip = repo.store(version)
+        repo.update_ref("main", tip, expected=None)
+        count = len(stored(repo))
+        copy = repo.clone_to(self.root / "copy")
+        calls: dict[str, Callable[..., Any]] = {
+            "gc": repo.gc,
+            "repair": lambda **progress: repo.repair(copy, **progress),
+            "pack": lambda **progress: repo.pack(min_age_seconds=0, **progress),
+        }
+        for name, call in calls.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(TypeError, "progress must be a function, not int"):
+                    call(progress=3)
+
+                def stop(done: int) -> None:
+                    raise KeyError(done)
+
+                with self.assertRaises(KeyError):
+                    call(progress=stop)
+                self.assertEqual(len(stored(repo)), count)
+                told: list[int] = []
+                call(progress=told.append)
+                self.assertEqual((told, told[-1]), (sorted(set(told)), count))
+
+    def test_commands_write_to_a_terminal_only(self) -> None:
+        repo = self.repo()
+        repo.publish("main", history(5, 6)[-1], base=None)
+        copy = str(repo.clone_to(self.root / "copy").path)
+        path = str(repo.path)
+        commands = {
+            "read": ("gc", path),
+            "looked at": ("repair", path, copy),
+            "packed": ("pack", path, "--min-age", "0"),
+        }
+        with mock.patch.object(command_line, "_PROGRESS_SECONDS", 0.0):
+            self.assertEqual(run_command("verify", path)[2], "")
+            for what, command in {**commands, "looked at ": ("verify", path)}.items():
+                with self.subTest(command[0]):
+                    status, out, err = run_command(*command, "--json", terminal=True)
+                    self.assertEqual(status, 0, err)
+                    self.assertTrue(json.loads(out))
+                    self.assertRegex(err.splitlines()[0], rf"^{what.strip()} \d+ commits? so far$")
+        with mock.patch.object(command_line, "_PROGRESS_SECONDS", 3600.0):
+            self.assertEqual(run_command("verify", path, terminal=True)[2], "")
+
+    def test_many_loose_commits_are_worth_a_word(self) -> None:
+        repo = self.repo()
+        repo.publish("main", history(5, 6)[-1], base=None)
+        count = len(stored(repo))
+        self.assertEqual(repo.gc().loose, count)
+        self.assertNotIn("run `pack`", run_command("gc", str(repo.path))[1])
+        with mock.patch.object(command_line, "_MANY_FILES", count):
+            self.assertIn(f"{count} commits in files of their own: run `pack`", run_command("gc", str(repo.path))[1])
+            repo.pack(min_age_seconds=0)
+            self.assertEqual(repo.gc().loose, 0)
+            self.assertNotIn("run `pack`", run_command("gc", str(repo.path))[1])
+
+
+def pack_entries(pack: pathlib.Path) -> dict[str, tuple[int, bytes]]:
+    """The time and the bytes of every object in a pack, read as docs/format.md describes it."""
+    data = pack.read_bytes()
+    assert (data[:8], data[8:10], data[-8:]) == (b"CHRPACK\0", b"\1\0", b"CHRPKEND")
+    begin, count = struct.unpack("<QQ", data[-56:-40])
+    assert begin + 56 * count == len(data) - 56
+    assert hashlib.sha256(data[:10] + data[begin:-40]).digest() == data[-40:-8]
+    found = {}
+    for at in range(begin, len(data) - 56, 56):
+        place, length, stored = struct.unpack("<QQQ", data[at + 32 : at + 56])
+        found[data[at : at + 32].hex()] = (stored, data[place : place + length])
+    assert all(hashlib.sha256(content).hexdigest() == commit for commit, (_, content) in found.items())
+    return found
+
+
+class Packs(RepoTest):
+    def packs(self, repo: cg.Repository) -> list[pathlib.Path]:
+        return sorted((repo.path / "packs").glob("*.pack"))
+
+    def test_commits_move_into_a_pack(self) -> None:
+        repo = self.repo()
+        line = history(5, 20)
+        for version in line:
+            repo.store(version)
+        repo.update_ref("main", line[-1].commit_id, expected=None)
+        files = {commit: object_file(repo, commit) for commit in stored(repo)}
+        before = {commit: (file.stat().st_mtime_ns, file.read_bytes()) for commit, file in files.items()}
+        young = repo.pack()
+        self.assertEqual((young.packed, young.joined, young.packs), (0, 0, 0))
+        report = repo.pack(min_age_seconds=0)
+        self.assertEqual(repr(report), f"PackReport(packed={len(before)}, joined=0, packs=1, left=0)")
+        self.assertNotEqual(report, young)
+        self.assertEqual(repo.pack(min_age_seconds=0), repo.pack(min_age_seconds=0))
+        self.assertEqual(stored(repo), set())
+        self.assertEqual(pack_entries(self.packs(repo)[0]), before)
+        for handle in (repo, cg.Repository(repo.path)):
+            self.assertEqual(handle.checkout("main").to_bytes(), line[-1].to_bytes())
+            self.assertEqual(len(handle.log(line[-1].commit_id)), len(before))
+        self.assertEqual(repo.verify().intact, len(before))
+        # What no ref reaches is deleted from a pack, too, and the space is free.
+        repo.compact_ref("main")
+        removed = repo.gc(min_age_seconds=0)
+        self.assertEqual(removed.removed, sorted(before))
+        self.assertEqual(removed.freed_bytes, sum(len(content) for _, content in before.values()))
+        self.assertEqual(self.packs(repo), [])
+
+    def test_a_little_garbage_stays_in_a_pack(self) -> None:
+        repo = self.repo()
+        line = history(5, 20)
+        repo.publish("main", line[-1], base=None)
+        lost = repo.store(line[-1].branch().commit("lost"))
+        repo.pack(min_age_seconds=0)
+        time.sleep(0.01)
+        report = repo.gc(min_age_seconds=0.001)
+        self.assertEqual((report.left_in_packs, report.removed), (1, []))
+        self.assertIn("left_in_packs=1", repr(report))
+        report = repo.gc(min_age_seconds=0)
+        self.assertEqual((report.left_in_packs, report.removed), (0, [lost]))
+
+    def test_a_pack_with_a_damaged_index_is_replaced(self) -> None:
+        repo = self.repo()
+        line = history(5, 20)
+        repo.publish("main", line[-1], base=None)
+        copy = repo.clone_to(self.root / "copy")
+        repo.pack(min_age_seconds=0)
+        (pack,) = self.packs(repo)
+        entries = pack_entries(pack)
+        data = pack.read_bytes()
+        pack.write_bytes(data[:-1] + b"?")
+        report = repo.verify()
+        name = f"packs/{pack.name}"
+        self.assertEqual((report.ok, report.missing, report.damaged, list(report.files)), (False, [], {}, [name]))
+        self.assertEqual(report.intact, len(entries))
+        self.assertEqual(cg.Repository(repo.path).checkout("main").to_bytes(), line[-1].to_bytes())
+        done = repo.repair(copy)
+        self.assertEqual((done.mended, done.files, done.left.ok, done.left.files), ([], [name], True, {}))
+        self.assertIn("files=<1 files>", repr(done))
+        (new,) = self.packs(repo)
+        self.assertNotEqual(new.name, pack.name)
+        self.assertEqual(pack_entries(new), entries)
+
+    def test_arguments_and_errors(self) -> None:
+        repo = self.repo(lock_timeout=0.05)
+        commit = repo.publish("main", cg.Graph().commit(), base=None).commit_id
+        for wrong in (-1.0, math.nan, math.inf):
+            with self.subTest(wrong), self.assertRaisesRegex(cg.InvalidValueError, "min_age_seconds"):
+                repo.pack(min_age_seconds=wrong)
+        with self.assertRaises(TypeError):
+            repo.pack(0)  # type: ignore[call-arg]
+        lock = repo.path / "gc.lock"
+        lock.write_text("1")
+        with self.assertRaisesRegex(cg.RepositoryLockedError, "gc.lock"):
+            repo.pack(min_age_seconds=0)
+        self.assertEqual(stored(repo), {commit})
+
+    def test_command_line(self) -> None:
+        repo = self.repo()
+        line = history(5, 6)
+        repo.publish("main", line[-1], base=None)
+        copy = repo.clone_to(self.root / "copy")
+        count = len(stored(repo))
+        path = str(repo.path)
+
+        def run(*args: str, status: int = 0) -> str:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(command_line.main(args), status, err.getvalue())
+            return out.getvalue() + err.getvalue()
+
+        self.assertEqual(run("pack", path), "packed 0 commits and joined 0 packs; 0 packs now\n")
+        self.assertEqual(
+            run("pack", path, "--min-age", "0"), f"packed {count} commits and joined 0 packs; 1 pack now\n"
+        )
+        self.assertEqual(json.loads(run("pack", path, "--json")), {"packed": 0, "joined": 0, "packs": 1, "left": 0})
+        self.assertIn("min_age_seconds", run("pack", path, "--min-age", "-1", status=2))
+        self.assertIn("error", run("pack", str(self.root / "gone"), status=1))
+        (pack,) = self.packs(repo)
+        pack.write_bytes(pack.read_bytes()[:-1])
+        out = run("verify", path, status=1).splitlines()
+        self.assertRegex(out[0], f"^damaged packs/{pack.name} .")
+        self.assertEqual(out[1:], [f"{count} intact commits, 0 missing, 0 damaged, 1 damaged file besides"])
+        done = json.loads(run("repair", path, str(copy.path), "--json"))
+        self.assertEqual((done["mended"], done["mended_files"]), ([], [f"packs/{pack.name}"]))
+        self.assertEqual((done["ok"], done["files"], done["intact"]), (True, {}, count))
+
+
 class GarbageCollection(RepoTest):
     def test_the_commits_of_a_deleted_ref_are_deleted(self) -> None:
         repo = self.repo()
@@ -1758,8 +3823,8 @@ class GarbageCollection(RepoTest):
             self.assertEqual((result.freed_bytes, result.temporary_files), (size, 0))
         self.assertEqual(
             repr(report),
-            f"GcReport(reachable=2, recent=0, removed=<2 commits>, freed_bytes={size}, temporary_files=0, "
-            "dry_run=False)",
+            f"GcReport(reachable=2, recent=0, left_in_packs=0, removed=<2 commits>, freed_bytes={size}, "
+            "loose=2, temporary_files=0, dry_run=False)",
         )
         self.assertNotEqual(preview, report)
         self.assertEqual(repo.gc(min_age_seconds=0), repo.gc(min_age_seconds=0))
@@ -1962,14 +4027,17 @@ class GarbageCollection(RepoTest):
             {
                 "reachable": 2,
                 "recent": 0,
+                "left_in_packs": 0,
                 "removed": [second],
                 "freed_bytes": sizes[second],
+                "loose": 2,
                 "temporary_files": 0,
                 "dry_run": False,
             },
         )
         self.assertEqual(stored(repo), {main.commit_id, first})
-        self.assertIn("is not a commit ID", run(path, "--keep", "abc", status=2))
+        self.assertIn("no such ref: abc", run(path, "--keep", "abc", status=1))
+        self.assertIn("would delete 1 commit ", run(path, "--dry-run", "--min-age", "0", "--keep", "main"))
         self.assertIn("min_age_seconds", run(path, "--min-age", "-1", status=2))
         self.assertIn("not a chronograph repository", run(str(self.root / "missing"), status=1))
         self.assertEqual(stored(repo), {main.commit_id, first})

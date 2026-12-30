@@ -100,6 +100,7 @@ pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
         | Expr::Param(_)
         | Expr::Var(_)
         | Expr::Exists(..)
+        | Expr::Count(..)
         | Expr::Collect(..) => Vec::new(),
         Expr::Prop(x, _)
         | Expr::Neg(x)
@@ -134,6 +135,12 @@ pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
     }
 }
 
+/// Whether a subquery is in `e`.
+pub(crate) fn has_subquery(e: &Expr) -> bool {
+    matches!(e, Expr::Exists(..) | Expr::Count(..) | Expr::Collect(..))
+        || children(e).into_iter().any(has_subquery)
+}
+
 /// The direct subexpressions of `e`, each with the variable that `e` binds in it: the condition
 /// and the result of a comprehension or quantifier see its variable, its list does not.
 pub(crate) fn parts(e: &Expr) -> Vec<(Option<&str>, &Expr)> {
@@ -151,6 +158,28 @@ pub(crate) fn parts(e: &Expr) -> Vec<(Option<&str>, &Expr)> {
             var, list, pred, ..
         } => vec![(None, list), (Some(var), pred)],
         other => children(other).into_iter().map(|x| (None, x)).collect(),
+    }
+}
+
+fn with_local<'e, T>(
+    bound: &mut Vec<&'e str>,
+    var: Option<&'e str>,
+    visit: impl FnOnce(&mut Vec<&'e str>) -> T,
+) -> T {
+    let outer = bound.len();
+    bound.extend(var);
+    let result = visit(bound);
+    bound.truncate(outer);
+    result
+}
+
+fn reads<'e>(e: &'e Expr, imports: &'e [Vec<String>]) -> &'e [String] {
+    match e {
+        Expr::Var(v) => std::slice::from_ref(v),
+        Expr::Exists(k, _) | Expr::Count(k, _) | Expr::Collect(k, _) => {
+            imports.get(k.0).map_or(&[], Vec::as_slice)
+        }
+        _ => &[],
     }
 }
 
@@ -182,11 +211,12 @@ pub(crate) fn no_aggregates(e: &Expr) -> Result<()> {
 }
 
 /// The first thing in `e` that depends on how the nodes of the graph are connected, or on which
-/// there are: a degree function, `EXISTS` for a subquery or pattern, or a pattern comprehension. All
+/// there are: a degree function, `EXISTS` for a subquery or pattern, `COUNT { ... }` or a pattern comprehension. All
 /// else that an expression can read is in the row or belongs to an element in it.
 pub(crate) fn connections_in(e: &Expr) -> Option<&str> {
     match e {
         Expr::Exists(..) => Some("EXISTS"),
+        Expr::Count(..) => Some("COUNT { ... }"),
         Expr::Collect(..) => Some("a pattern comprehension"),
         Expr::Call { name, .. } if DEGREES.contains(&name.as_str()) => Some(name),
         other => children(other).into_iter().find_map(connections_in),
@@ -199,14 +229,11 @@ pub(crate) fn is_fixed(e: &Expr) -> bool {
     fn walk<'e>(e: &'e Expr, bound: &mut Vec<&'e str>) -> bool {
         match e {
             Expr::Var(v) => bound.contains(&v.as_str()),
-            Expr::Exists(..) | Expr::Collect(..) => false,
+            Expr::Exists(..) | Expr::Count(..) | Expr::Collect(..) => false,
             Expr::Call { name, .. } if is_aggregate(name) => false,
-            _ => parts(e).into_iter().all(|(var, x)| {
-                bound.extend(var);
-                let fixed = walk(x, bound);
-                bound.truncate(bound.len() - usize::from(var.is_some()));
-                fixed
-            }),
+            _ => parts(e)
+                .into_iter()
+                .all(|(var, x)| with_local(bound, var, |b| walk(x, b))),
         }
     }
     walk(e, &mut Vec::new())
@@ -225,20 +252,14 @@ pub(crate) fn free_vars<'e>(
         bound: &mut Vec<&'e str>,
         read: &mut dyn FnMut(&'e str),
     ) {
-        let names = match e {
-            Expr::Var(v) => std::slice::from_ref(v),
-            Expr::Exists(k, _) | Expr::Collect(k, _) => {
-                imports.get(k.0).map_or(&[][..], Vec::as_slice)
-            }
-            _ => &[],
-        };
-        for v in names.iter().filter(|v| !bound.contains(&v.as_str())) {
+        for v in reads(e, imports)
+            .iter()
+            .filter(|v| !bound.contains(&v.as_str()))
+        {
             read(v);
         }
         for (var, x) in parts(e) {
-            bound.extend(var);
-            walk(x, imports, bound, read);
-            bound.truncate(bound.len() - usize::from(var.is_some()));
+            with_local(bound, var, |b| walk(x, imports, b, read));
         }
     }
     walk(e, imports, &mut Vec::new(), read);
@@ -246,17 +267,20 @@ pub(crate) fn free_vars<'e>(
 
 /// The names that `clauses` mention, their subqueries included, and that no comprehension in
 /// them binds: the variables from outside that they read are among them.
-pub(crate) fn mentioned(clauses: &[Clause]) -> BTreeSet<&str> {
+pub(crate) fn mentioned<'q>(clauses: impl IntoIterator<Item = &'q Clause>) -> BTreeSet<&'q str> {
     mentioned_in(clauses, true)
 }
 
-pub(crate) fn mentioned_in(clauses: &[Clause], subqueries: bool) -> BTreeSet<&str> {
+pub(crate) fn mentioned_in<'q>(
+    clauses: impl IntoIterator<Item = &'q Clause>,
+    subqueries: bool,
+) -> BTreeSet<&'q str> {
     let mut found = Mentioned {
         subqueries,
         bound: Vec::new(),
         names: BTreeSet::new(),
     };
-    clauses.iter().for_each(|c| found.clause(c));
+    clauses.into_iter().for_each(|c| found.clause(c));
     found.names
 }
 
@@ -277,8 +301,10 @@ impl<'q> Mentioned<'q> {
     fn expr(&mut self, e: &'q Expr) {
         match e {
             Expr::Var(v) => self.name(v),
-            Expr::Exists(_, query) | Expr::Collect(_, query) if self.subqueries => {
-                query.clauses.iter().for_each(|c| self.clause(c));
+            Expr::Exists(_, query) | Expr::Count(_, query) | Expr::Collect(_, query)
+                if self.subqueries =>
+            {
+                query.clauses().for_each(|c| self.clause(c));
             }
             _ => {
                 for (var, x) in parts(e) {
@@ -389,6 +415,12 @@ fn logical(e: &Expr) -> Option<&'static str> {
 /// The type of `e`, if that is a number, a string, a list or a map as it stands there.
 fn literal_kind(e: &Expr) -> Option<&'static str> {
     match e {
+        Expr::Pos(x) | Expr::Neg(x) => match &**x {
+            Expr::Lit(Value::Int(_) | Value::Float(_)) | Expr::Pos(_) | Expr::Neg(_) => {
+                literal_kind(x)
+            }
+            _ => None,
+        },
         Expr::Lit(Value::Bool(_)) => None,
         Expr::Lit(value) => Some(V::from_value(value).type_name()),
         Expr::List(_) => Some("list"),
@@ -451,7 +483,7 @@ pub(crate) fn check_functions(e: &Expr) -> Result<()> {
         return Err(err("aggregates are not allowed in a list predicate"));
     }
     if let Expr::Collect(_, query) = e
-        && query.clauses.iter().any(|c| match &c.kind {
+        && query.clauses().any(|c| match &c.kind {
             ClauseKind::Return(p) => p.items.iter().any(|(x, _)| has_aggregate(x)),
             _ => false,
         })
@@ -511,17 +543,16 @@ pub(crate) fn ungrouped<'e>(
         {
             return None;
         }
-        let free = |v: &'e str, bound: &[&'e str]| {
-            let key = Expr::Var(v.to_owned());
-            (!bound.contains(&v) && !allowed(v) && !keys.contains(&&key)).then_some(v)
-        };
         match e {
-            Expr::Var(v) => free(v, bound),
-            Expr::Exists(k, _) | Expr::Collect(k, _) => imports
-                .get(k.0)
-                .into_iter()
-                .flatten()
-                .find_map(|v| free(v, bound)),
+            Expr::Var(_) | Expr::Exists(..) | Expr::Count(..) | Expr::Collect(..) => {
+                reads(e, imports).iter().find_map(|v| {
+                    let v = v.as_str();
+                    (!bound.contains(&v)
+                        && !allowed(v)
+                        && !keys.contains(&&Expr::Var(v.to_owned())))
+                    .then_some(v)
+                })
+            }
             Expr::Call { name, args, .. } => {
                 if is_aggregate(name) {
                     None
@@ -545,10 +576,7 @@ pub(crate) fn ungrouped<'e>(
                     .find_map(|x| walk(x, keys, allowed, imports, bound))
             }
             _ => parts(e).into_iter().find_map(|(var, x)| {
-                bound.extend(var);
-                let found = walk(x, keys, allowed, imports, bound);
-                bound.truncate(bound.len() - usize::from(var.is_some()));
-                found
+                with_local(bound, var, |b| walk(x, keys, allowed, imports, b))
             }),
         }
     }
@@ -626,38 +654,33 @@ fn rewrite(e: &Expr, items: &[(Expr, String)], imports: &[Vec<String>], bound: &
             list,
             filter,
             map,
-        } => {
-            let mut locals = bound.to_vec();
-            locals.push(var);
-            let body = |x: &Expr| Box::new(rewrite(x, items, imports, &locals));
+        } => with_local(&mut bound.to_vec(), Some(var), |locals| {
+            let body = |x: &Expr| Box::new(rewrite(x, items, imports, locals));
             Expr::ListComp {
                 var: var.clone(),
                 list: sub(list),
                 filter: filter.as_deref().map(body),
                 map: map.as_deref().map(body),
             }
-        }
+        }),
         Expr::Quantified {
             kind,
             var,
             list,
             pred,
-        } => {
-            let mut locals = bound.to_vec();
-            locals.push(var);
-            Expr::Quantified {
-                kind: *kind,
-                var: var.clone(),
-                list: sub(list),
-                pred: Box::new(rewrite(pred, items, imports, &locals)),
-            }
-        }
+        } => with_local(&mut bound.to_vec(), Some(var), |locals| Expr::Quantified {
+            kind: *kind,
+            var: var.clone(),
+            list: sub(list),
+            pred: Box::new(rewrite(pred, items, imports, locals)),
+        }),
         Expr::Call { .. }
         | Expr::Lit(_)
         | Expr::Null
         | Expr::Param(_)
         | Expr::Var(_)
         | Expr::Exists(..)
+        | Expr::Count(..)
         | Expr::Collect(..) => e.clone(),
     }
 }

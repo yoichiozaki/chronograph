@@ -1,13 +1,16 @@
 //! The Datalog operations of the protocol: `Datalog` indexes (built with `index`, moved with
-//! `index_at`, read with `index_read`, compared with `datalog_changes`), `explain`, and the
-//! one-shot `datalog` evaluation.
+//! `index_at`, read with `index_read`, compared with `datalog_changes`), `explain`, the one-shot
+//! `datalog` evaluation and `datalog_explain`, its plan.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chronograph_core::datalog::{Datalog, DatalogChanges, DatalogOptions, StepKind, Term};
-use chronograph_core::{Error, Snapshot, UpdateMode, UpdatePolicy, Value, datalog_history_with};
+use chronograph_core::datalog::{
+    Datalog, DatalogChanges, DatalogOptions, StepKind, Term, datalog_explain,
+};
+use chronograph_core::{Error, Snapshot, UpdateMode, Value, datalog_history_with};
 
+use crate::api::{policy, policy_or, steps_json};
 use crate::args::Args;
 use crate::convert::{ApiError, int, read_int, read_value, typed_value_json, uint};
 use crate::json::{Json, obj};
@@ -35,9 +38,11 @@ fn facts_json(facts: &[Vec<Term>]) -> Json {
     Json::Arr(facts.iter().map(|t| tuple_json(t)).collect())
 }
 
-/// A fact given in a request: an array of values (integers of any size up to 128 bits, as
-/// numbers or `$int` tags; strings; booleans; floats; lists and maps).
-fn read_fact(a: &Args<'_>, key: &str) -> Result<Vec<Term>, ApiError> {
+fn read_items<T>(
+    a: &Args<'_>,
+    key: &str,
+    read: impl Fn(&Json, &str) -> Result<T, ApiError>,
+) -> Result<Vec<T>, ApiError> {
     let field = a.field(key);
     let Json::Arr(items) = a.req(key)? else {
         return Err(ApiError::request(format!("{field} must be an array")));
@@ -45,19 +50,34 @@ fn read_fact(a: &Args<'_>, key: &str) -> Result<Vec<Term>, ApiError> {
     items
         .iter()
         .enumerate()
-        .map(|(i, j)| {
-            let what = format!("{field}[{i}]");
-            if let Ok(n) = read_int(j, &what) {
-                return Ok(Term::Int(n));
-            }
-            Term::from_value(&read_value(j, &what)?)
-                .ok_or_else(|| ApiError::request(format!("{what}: facts do not contain null")))
-        })
+        .map(|(i, j)| read(j, &format!("{field}[{i}]")))
         .collect()
 }
 
+fn read_term(j: &Json, what: &str) -> Result<Term, ApiError> {
+    if let Ok(n) = read_int(j, what) {
+        return Ok(Term::Int(n));
+    }
+    Term::from_value(&read_value(j, what)?)
+        .ok_or_else(|| ApiError::request(format!("{what}: facts do not contain null")))
+}
+
+/// A fact given in a request: an array of values (integers of any size up to 128 bits, as
+/// numbers or `$int` tags; strings; booleans; floats; lists and maps).
+fn read_fact(a: &Args<'_>, key: &str) -> Result<Vec<Term>, ApiError> {
+    read_items(a, key, read_term)
+}
+
+/// A pattern given in a request: a fact with `null` for any value.
+fn read_pattern(a: &Args<'_>, key: &str) -> Result<Vec<Option<Term>>, ApiError> {
+    read_items(a, key, |j, what| match j {
+        Json::Null => Ok(None),
+        _ => read_term(j, what).map(Some),
+    })
+}
+
 /// A program error with the position as a UTF-16 offset (a JavaScript string index).
-fn program_error(text: &str, e: Error) -> ApiError {
+pub(crate) fn program_error(text: &str, e: Error) -> ApiError {
     match e {
         Error::QuerySyntax { message, position } => {
             let offset = text
@@ -75,7 +95,8 @@ fn program_error(text: &str, e: Error) -> ApiError {
     }
 }
 
-fn limits(a: &Args<'_>) -> Result<DatalogOptions, ApiError> {
+/// `max_facts` and `max_work`, with the policy of [`DatalogOptions::new`].
+pub(crate) fn limits(a: &Args<'_>) -> Result<DatalogOptions, ApiError> {
     let defaults = DatalogOptions::new();
     Ok(DatalogOptions::new()
         .with_max_facts(a.u64_or("max_facts", defaults.max_facts)?)
@@ -83,17 +104,7 @@ fn limits(a: &Args<'_>) -> Result<DatalogOptions, ApiError> {
 }
 
 fn options(a: &Args<'_>) -> Result<DatalogOptions, ApiError> {
-    let policy = match a.str_or("policy", "conservative")? {
-        "conservative" => UpdatePolicy::Conservative,
-        "dynamic" => UpdatePolicy::Dynamic,
-        other => {
-            return Err(ApiError::request(format!(
-                "{} must be \"conservative\" or \"dynamic\", not {other:?}",
-                a.field("policy")
-            )));
-        }
-    };
-    Ok(limits(a)?.with_policy(policy))
+    Ok(limits(a)?.with_policy(policy(a)?))
 }
 
 /// The `datalog` kind of `index`: `program`, `policy` ("conservative"), `max_facts`,
@@ -142,19 +153,48 @@ pub(crate) fn summary(handle: u64, d: &Datalog) -> Json {
     ])
 }
 
-/// `index_read` on a Datalog index: `relation`, and `fact` to test one fact.
+/// `index_read` on a Datalog index: `relation`, and `fact` to test one fact or `pattern` for the
+/// facts that agree with it (with `count`, only their number).
 pub(crate) fn read(d: &Datalog, a: &Args<'_>) -> Result<Json, ApiError> {
     let name = a.str("relation")?;
+    let pattern = match a.opt("pattern") {
+        Some(_) => Some(read_pattern(a, "pattern")?),
+        None => None,
+    };
+    let count = a.bool_or("count", false)?;
     if a.opt("fact").is_some() {
+        if pattern.is_some() || count {
+            return Err(ApiError::request(format!(
+                "{} excludes pattern and count",
+                a.field("fact")
+            )));
+        }
         let fact = read_fact(a, "fact")?;
         return Ok(obj([("contains", Json::Bool(d.contains(name, &fact)?))]));
     }
-    Ok(obj([("facts", facts_json(&d.relation(name)?))]))
+    if count {
+        let n = match pattern {
+            Some(pattern) => d.count_matching(name, &pattern)?,
+            None => d.count(name)?,
+        };
+        return Ok(obj([("count", uint(n as u128))]));
+    }
+    let facts = match pattern {
+        Some(pattern) => d.relation_matching(name, &pattern)?,
+        None => d.relation(name)?,
+    };
+    Ok(obj([("facts", facts_json(&facts))]))
 }
 
 pub(crate) fn history(s: &Snapshot, a: &Args<'_>) -> Result<Json, ApiError> {
     let text = a.str("program")?;
-    let found = datalog_history_with(s, text, a.str("relation")?, options(a)?, since(a)?)
+    let pattern = match a.opt("pattern") {
+        Some(_) => Some(read_pattern(a, "pattern")?),
+        None => None,
+    };
+    let options = limits(a)?.with_policy(policy_or(a, "dynamic")?);
+    let relation = a.str("relation")?;
+    let found = datalog_history_with(s, text, relation, pattern.as_deref(), options, since(a)?)
         .map_err(|e| program_error(text, e))?;
     Ok(history_json(&found, |row| tuple_json(row)))
 }
@@ -235,6 +275,34 @@ pub(crate) fn evaluate(s: &Snapshot, a: &Args<'_>) -> Result<Json, ApiError> {
     Ok(obj([("relations", Json::Obj(relations))]))
 }
 
+/// `{rules, facts, work, rounds, text}`: how the program is evaluated.
+pub(crate) fn plan(s: &Snapshot, a: &Args<'_>) -> Result<Json, ApiError> {
+    let text = a.str("program")?;
+    let plan = datalog_explain(s, text, limits(a)?, a.bool_or("run", false)?)
+        .map_err(|e| program_error(text, e))?;
+    let count = |n: Option<u64>| n.map_or(Json::Null, |n| uint(n.into()));
+    let rules = plan.rules.iter().map(|rule| {
+        obj([
+            ("relation", Json::Str(rule.relation.clone())),
+            ("clause", uint(rule.clause as u128)),
+            ("text", Json::Str(rule.text.clone())),
+            ("recursive", Json::Bool(rule.recursive)),
+            ("steps", steps_json(&rule.steps)),
+            ("matches", count(rule.matches)),
+            ("facts", count(rule.facts)),
+            ("work", count(rule.work)),
+            ("rounds", count(rule.rounds)),
+        ])
+    });
+    Ok(obj([
+        ("rules", Json::Arr(rules.collect())),
+        ("facts", count(plan.facts)),
+        ("work", count(plan.work)),
+        ("rounds", count(plan.rounds)),
+        ("text", Json::Str(plan.to_string())),
+    ]))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::Session;
@@ -266,6 +334,32 @@ mod tests {
             facts.to_text(),
             r#"{"facts":[["a","b"],["a","c"],["b","c"]]}"#
         );
+        for (pattern, facts, count) in [
+            (r#"["a",null]"#, r#"[["a","b"],["a","c"]]"#, 2),
+            (r#"[null,"c"]"#, r#"[["a","c"],["b","c"]]"#, 2),
+            (r#"[null,null]"#, r#"[["a","b"],["a","c"],["b","c"]]"#, 3),
+            (r#"["c",null]"#, "[]", 0),
+        ] {
+            let read =
+                format!(r#"{{"op":"index_read","index":2,"relation":"tc","pattern":{pattern}"#);
+            let part = ok(&mut s, &format!("{read}}}"));
+            assert_eq!(part.at("facts").to_text(), facts);
+            let n = ok(&mut s, &format!(r#"{read},"count":true}}"#));
+            assert_eq!(n.to_text(), format!(r#"{{"count":{count}}}"#));
+        }
+        let n = ok(
+            &mut s,
+            r#"{"op":"index_read","index":2,"relation":"tc","count":true}"#,
+        );
+        assert_eq!(n.to_text(), r#"{"count":3}"#);
+        for (fields, name) in [
+            (r#""pattern":["a"]"#, "InvalidValueError"),
+            (r#""pattern":"a""#, "RequestError"),
+            (r#""pattern":["a",null],"fact":["a","b"]"#, "RequestError"),
+        ] {
+            let request = format!(r#"{{"op":"index_read","index":2,"relation":"tc",{fields}}}"#);
+            assert_eq!(err(&mut s, &request).at("name"), &Json::Str(name.into()));
+        }
         // Integers beyond 2^53 travel as $int tags, both ways.
         let w = ok(&mut s, r#"{"op":"index_read","index":2,"relation":"w"}"#);
         assert!(
@@ -280,7 +374,7 @@ mod tests {
         assert_eq!(has.to_text(), r#"{"contains":true}"#);
         let steps = ok(
             &mut s,
-            r#"{"op":"explain","index":2,"relation":"tc","fact":["a","c"]}"#,
+            r#"{"op":"index_explain","index":2,"relation":"tc","fact":["a","c"]}"#,
         );
         let Json::Arr(steps) = steps else {
             panic!("steps")
@@ -291,7 +385,7 @@ mod tests {
         assert_eq!(steps[0].at("bindings").at("Y"), &Json::Str("b".into()));
         let none = ok(
             &mut s,
-            r#"{"op":"explain","index":2,"relation":"tc","fact":["c","a"]}"#,
+            r#"{"op":"index_explain","index":2,"relation":"tc","fact":["c","a"]}"#,
         );
         assert_eq!(none, Json::Null);
         // Move the index to a child version.
@@ -369,6 +463,18 @@ mod tests {
                 next.at("version").to_text()
             ),
         );
+        for (pattern, count) in [("[1]", 1), ("[null]", 2), ("[2]", 0)] {
+            let some = ok(
+                &mut s,
+                &format!(
+                    r#"{{"op":"datalog_history","snapshot":3,"program":"{program}","relation":"r","pattern":{pattern}}}"#
+                ),
+            );
+            let Json::Arr(spans) = some.at("spans") else {
+                panic!("spans")
+            };
+            assert_eq!(spans.len(), count, "{pattern}");
+        }
         let Json::Arr(spans) = history.at("spans") else {
             panic!("spans")
         };
@@ -424,7 +530,7 @@ mod tests {
                 assert_eq!(has.to_text(), r#"{"contains":true}"#, "{fact}");
                 let steps = ok(
                     &mut s,
-                    &format!(r#"{{"op":"explain",{read},"fact":{fact}}}"#),
+                    &format!(r#"{{"op":"index_explain",{read},"fact":{fact}}}"#),
                 );
                 let Json::Arr(steps) = steps else {
                     panic!("{fact} has no derivation")
@@ -482,7 +588,7 @@ mod tests {
         );
         let e = err(
             &mut s,
-            r#"{"op":"explain","index":2,"relation":"p","fact":["a"]}"#,
+            r#"{"op":"index_explain","index":2,"relation":"p","fact":["a"]}"#,
         );
         assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
         ok(
@@ -502,5 +608,31 @@ mod tests {
         );
         assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
         assert_eq!(s.live_handles(), (1, 2));
+    }
+
+    #[test]
+    fn datalog_explain_gives_the_plan_of_a_program() {
+        let mut s = Session::new();
+        let edits = r#"[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},{"op":"add_edge","u":"a","v":"b","weight":1}]"#;
+        ok(&mut s, &format!(r#"{{"op":"create","edits":{edits}}}"#));
+        let request = |program: &str, rest: &str| {
+            format!(r#"{{"op":"datalog_explain","snapshot":1,"program":"{program}"{rest}}}"#)
+        };
+        let plan = ok(&mut s, &request(TC, ""));
+        assert_eq!(plan.at("work"), &Json::Null);
+        let plan = ok(&mut s, &request(TC, r#","run":true"#));
+        assert_eq!(plan.at("facts").to_text(), "1");
+        let Json::Arr(rules) = plan.at("rules") else {
+            panic!("{}", plan.to_text())
+        };
+        let steps = r#"[{"kind":"atom","part":"edge(X, Y)","binds":["X","Y"],"access":"all","lookup":"every fact","estimate":1,"rows":1,"tried":1,"steps":[]}]"#;
+        assert_eq!(
+            rules[0].to_text(),
+            format!(
+                r#"{{"relation":"tc","clause":0,"text":"tc(X, Y) :- edge(X, Y).","recursive":false,"steps":{steps},"matches":1,"facts":1,"work":1,"rounds":1}}"#
+            )
+        );
+        let e = err(&mut s, &request("p(X) :- q(X).", ""));
+        assert_eq!(e.at("name").to_text(), "\"QuerySyntaxError\"");
     }
 }

@@ -13,14 +13,12 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use super::super::links::Links;
 use super::super::value::{V, cmp_with};
 use crate::symbols::NamesView;
 
 /// Projected values of a row.
 pub(crate) type Values = Arc<[V]>;
-
-/// The end of the relationships of a variable-length one in a key. No node has this handle.
-pub(crate) const END: u32 = u32::MAX;
 
 /// The position of a match among those of its stage.
 #[derive(Clone, Debug)]
@@ -29,6 +27,9 @@ pub(crate) struct MatchKey {
     pub(crate) input: Option<Arc<OutKey>>,
     /// The choices of the match (see [`Part`]).
     pub(crate) choices: Arc<[u32]>,
+    /// The relationships of its variable-length ones, one trail after the other. The matches share
+    /// what their trails have in common.
+    pub(crate) trails: Links,
 }
 
 /// The position of a row in the result of a stage: its sort values, then the key of its first
@@ -44,6 +45,7 @@ pub(crate) struct OutKey {
 impl PartialEq for MatchKey {
     fn eq(&self, other: &Self) -> bool {
         self.choices == other.choices
+            && self.trails == other.trails
             && match (&self.input, &other.input) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.at == b.at,
                 (None, None) => true,
@@ -57,6 +59,7 @@ impl Eq for MatchKey {}
 impl Hash for MatchKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.choices.hash(state);
+        self.trails.hash(state);
         if let Some(input) = &self.input {
             input.at.hash(state);
         }
@@ -70,9 +73,9 @@ pub(crate) enum Part {
     Node,
     /// The direction of an arc, or the place of an element in a list.
     Number,
-    /// The relationships of a variable-length one: the node after each (and its direction), and
-    /// [`END`], which comes first.
-    Trail { bit: bool },
+    /// The number of relationships of a variable-length one, which are in [`MatchKey::trails`]. A
+    /// trail comes before those that go on from its end.
+    Trail,
     /// Whether an `OPTIONAL MATCH` matched; if not, the next parts, as many as given, are missing.
     Matched(usize),
 }
@@ -121,7 +124,7 @@ impl Order {
                 x.cmp(&y).then_with(|| orders[x as usize].inputs_of(a, b))
             }
         };
-        input.then_with(|| self.choices(&a.choices, &b.choices))
+        input.then_with(|| self.choices(a, b))
     }
 
     /// The order of the rows, which this order is for, that two matches go on from.
@@ -134,11 +137,14 @@ impl Order {
         }
     }
 
-    fn choices(&self, a: &[u32], b: &[u32]) -> Ordering {
+    fn choices(&self, a: &MatchKey, b: &MatchKey) -> Ordering {
+        let (xs, ys) = (&a.choices, &b.choices);
         let (mut i, mut p) = (0, 0);
+        // The relationships of the trails so far, which are the same ones.
+        let mut hops = 0;
         while let Some(part) = self.parts.get(p) {
             p += 1;
-            let (Some(&x), Some(&y)) = (a.get(i), b.get(i)) else {
+            let (Some(&x), Some(&y)) = (xs.get(i), ys.get(i)) else {
                 break;
             };
             i += 1;
@@ -151,37 +157,21 @@ impl Order {
                     }
                     x.cmp(&y)
                 }
-                Part::Trail { bit } => {
-                    let order = self.trails(&a[i - 1..], &b[i - 1..], *bit);
-                    if order.is_eq() {
-                        // Behind the end of both.
-                        i += a[i - 1..].iter().position(|&x| x == END).unwrap_or(0);
-                    }
-                    order
+                Part::Trail => {
+                    hops += x.min(y);
+                    let (a, b) = (a.trails.first(hops), b.trails.first(hops));
+                    let order = a.cmp_by(b, |a, b| {
+                        let nodes = self.nodes(a.node, b.node);
+                        nodes.then_with(|| a.against().cmp(&b.against()))
+                    });
+                    order.then_with(|| x.cmp(&y))
                 }
             };
             if order.is_ne() {
                 return order;
             }
         }
-        a.len().cmp(&b.len())
-    }
-
-    /// The order of the trails that `a` and `b` start with.
-    fn trails(&self, a: &[u32], b: &[u32], bit: bool) -> Ordering {
-        let hop = 1 + usize::from(bit);
-        for (x, y) in a.chunks(hop).zip(b.chunks(hop)) {
-            let order = match (x[0] == END, y[0] == END) {
-                (true, true) => return Ordering::Equal,
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                (false, false) => self.nodes(x[0], y[0]).then_with(|| x[1..].cmp(&y[1..])),
-            };
-            if order.is_ne() {
-                return order;
-            }
-        }
-        Ordering::Equal
+        xs.len().cmp(&ys.len())
     }
 
     /// The order of rows.

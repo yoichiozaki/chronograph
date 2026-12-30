@@ -14,7 +14,7 @@ use pyo3::exceptions::{PyException, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::{PySnapshot, cancel};
+use crate::{PySnapshot, cancel, exc, str_of};
 
 /// The last exception of the functions of one call, and the error that stands for it in the core.
 #[derive(Clone, Default)]
@@ -39,6 +39,36 @@ impl Kept {
     }
 }
 
+/// The class and the text of an exception, or what the handler of a signal has raised meanwhile.
+fn told(py: Python<'_>, e: &PyErr) -> PyResult<String> {
+    let value = e.value(py);
+    let class = value.get_type().qualname()?;
+    let text = match str_of(value) {
+        Err(e) if e.is_instance_of::<PyException>(py) => untold(py, value, e)?,
+        text => text?,
+    };
+    Ok(format!("{}: {text}", class.to_string_lossy()))
+}
+
+/// The text for an exception whose ``str()`` has raised `first`, unless a handler of a signal has raised that, or
+/// does so now. A signal is handled once, and a class that fails to say something fails again.
+fn untold(py: Python<'_>, value: &Bound<'_, PyAny>, first: PyErr) -> PyResult<String> {
+    let ends = |e: &PyErr| !e.is_instance_of::<PyException>(py);
+    let same = |a: &PyErr, b: &PyErr| a.get_type(py).is(b.get_type(py));
+    let second = match str_of(value) {
+        Ok(_) => return Err(first),
+        Err(e) if ends(&e) => return Err(e),
+        Err(e) if same(&e, &first) => return Ok("<exception str() failed>".into()),
+        Err(e) => e,
+    };
+    // One of the two is that of a handler.
+    match str_of(value) {
+        Err(e) if ends(&e) => Err(e),
+        Err(e) if same(&e, &first) => Err(second),
+        _ => Err(first),
+    }
+}
+
 pub(super) struct Outside {
     function: Py<PyAny>,
     kept: Kept,
@@ -52,7 +82,7 @@ impl Outside {
 
     /// Calls the function and reads what it returns. `SILENT` is for what goes wrong outside: it does not
     /// hide that the function returns something else than it should, nor what ends the program or the
-    /// computation (`KeyboardInterrupt`, a token).
+    /// computation (`KeyboardInterrupt`, a token), also one that the function itself has started.
     fn call<T>(
         &self,
         args: impl for<'py> PyCallArgs<'py>,
@@ -65,7 +95,9 @@ impl Outside {
                     Err(e) => (e, false),
                 },
                 Err(e) => {
-                    let ignorable = e.is_instance_of::<PyException>(py);
+                    // (A token of a block inside the function is not one of those around it.)
+                    let ignorable = e.is_instance_of::<PyException>(py)
+                        && !e.is_instance_of::<exc::ComputationCancelledError>(py);
                     (e, ignorable)
                 }
             };
@@ -73,10 +105,14 @@ impl Outside {
                 Ok(()) => (e, ignorable),
                 Err(stopped) => (stopped, false),
             };
-            let error = if ignorable {
-                core::Error::InvalidArgument(format!("the function raised {e}"))
-            } else {
-                core::Error::Cancelled { timed_out: false }
+            let stopped = core::Error::Cancelled { timed_out: false };
+            let (e, error) = match ignorable.then(|| told(py, &e)).transpose() {
+                Ok(Some(what)) => {
+                    let what = format!("the function raised {what}");
+                    (e, core::Error::InvalidArgument(what))
+                }
+                Ok(None) => (e, stopped),
+                Err(e) => (e, stopped),
             };
             self.kept.keep(error.clone(), e);
             Ok(Err(error))
@@ -87,7 +123,10 @@ impl Outside {
 
 fn wrong(function: &str, expected: &str, got: &Bound<'_, PyAny>) -> PyErr {
     match got.get_type().name() {
-        Ok(name) => PyTypeError::new_err(format!("{function} must return {expected}, not {name}")),
+        Ok(name) => PyTypeError::new_err(format!(
+            "{function} must return {expected}, not {}",
+            name.to_string_lossy()
+        )),
         Err(e) => e,
     }
 }
@@ -112,7 +151,7 @@ pub(super) fn service(outside: &Arc<Outside>) -> Service {
 
 pub(super) fn loader(outside: &Arc<Outside>) -> Loader {
     enum Answer {
-        Text(crate::rdf::Document),
+        Text(crate::rdf::RawDocument),
         Snapshot(core::Snapshot),
     }
     let outside = outside.clone();
@@ -125,7 +164,7 @@ pub(super) fn loader(outside: &Arc<Outside>) -> Loader {
                 Ok(pair) if pair.len() == 2 => {
                     let format: String = pair.get_item(1)?.extract()?;
                     let data = pair.get_item(0)?;
-                    let document = crate::rdf::Document::new(answer.py(), &data, &format)?;
+                    let document = crate::rdf::RawDocument::new(answer.py(), &data, &format)?;
                     Ok(Answer::Text(document))
                 }
                 _ => Err(wrong("load", "(data, format) or a Snapshot", answer)),
@@ -135,12 +174,14 @@ pub(super) fn loader(outside: &Arc<Outside>) -> Loader {
             Answer::Snapshot(snapshot) => rdf::to_dataset(&snapshot),
             Answer::Text(document) => {
                 let base = Some(iri.as_str());
-                document.read(|text, format| rdf::parse_dataset(text, format, base))
+                document.decoded().and_then(|document| {
+                    document.read(|text, format| rdf::parse_dataset(text, format, base))
+                })
             }
         };
         dataset.map(Document::Dataset).inspect_err(|e| {
             if matches!(e, core::Error::RdfSyntax { .. }) {
-                outside.kept.keep(e.clone(), crate::rdf::rdf_err(e.clone()));
+                outside.kept.keep(e.clone(), crate::to_py_err(e.clone()));
             }
         })
     })

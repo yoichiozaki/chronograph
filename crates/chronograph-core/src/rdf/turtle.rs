@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::iri::{self, Prefixes};
-use super::lex::{Interner, Lexer};
+use super::lex::{Interner, Lexer, LocalNameError, local_name};
 use super::term::{
     Iri, Literal, MAX_NESTING, Quad, RDF_DIR_LANG_STRING, RDF_FIRST, RDF_LANG_STRING, RDF_NIL,
     RDF_REIFIES, RDF_REST, RDF_TYPE, Term, Triple,
@@ -15,9 +15,6 @@ use super::term::{
 use super::xsd;
 use crate::cancel;
 use crate::error::Result;
-
-/// Characters a reserved-character escape (`PN_LOCAL_ESC`) may produce.
-const LOCAL_ESCAPES: &[u8] = b"_~.-!$&'()*+,;=/?#@%";
 
 /// Parses a Turtle (`trig == false`) or TriG document, calling `sink` with each quad (graph
 /// `None` for the default graph). `base` is the initial base IRI. Blank nodes keep the labels
@@ -385,57 +382,15 @@ where
             return self.err(at, format!("undeclared prefix {:?}", format!("{prefix}:")));
         };
         let mut iri = ns.clone();
-        // PN_LOCAL
-        let text = self.lx.text;
-        let b = self.lx.b;
-        let mut kept = iri.len();
-        let mut good_pos = self.lx.pos;
-        let mut first = true;
-        loop {
-            let pos = self.lx.pos;
-            let Some(c) = self.lx.peek_char() else {
-                break;
-            };
-            if c == '%' {
-                if !(pos + 2 < b.len()
-                    && b[pos + 1].is_ascii_hexdigit()
-                    && b[pos + 2].is_ascii_hexdigit())
-                {
-                    return self.err(pos, "'%' in a local name must start a %HH escape");
-                }
-                iri.push_str(&text[pos..pos + 3]);
-                self.lx.pos += 3;
-            } else if c == '\\' {
-                match b.get(pos + 1) {
-                    Some(e) if LOCAL_ESCAPES.contains(e) => {
-                        iri.push(char::from(*e));
-                        self.lx.pos += 2;
-                    }
-                    _ => return self.err(pos, "invalid escape in a local name"),
-                }
-            } else {
-                let ok = if first {
-                    iri::is_pn_chars_u(c) || c == ':' || c.is_ascii_digit()
-                } else {
-                    iri::is_pn_chars(c) || c == ':' || c == '.'
-                };
-                if !ok {
-                    break;
-                }
-                iri.push(c);
-                self.lx.pos += c.len_utf8();
-                if c == '.' {
-                    first = false;
-                    continue;
-                }
+        match local_name(self.lx.text, self.lx.pos, &mut iri) {
+            Ok(end) => self.lx.pos = end,
+            Err((pos, LocalNameError::Percent)) => {
+                return self.err(pos, "'%' in a local name must start a %HH escape");
             }
-            first = false;
-            kept = iri.len();
-            good_pos = self.lx.pos;
+            Err((pos, LocalNameError::Escape(_))) => {
+                return self.err(pos, "invalid escape in a local name");
+            }
         }
-        // A local name never ends with an unescaped '.'.
-        iri.truncate(kept);
-        self.lx.pos = good_pos;
         if let Some(a) = self.iris.get(&iri) {
             return Ok(a);
         }

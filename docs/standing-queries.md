@@ -51,6 +51,7 @@ Every clause that reads:
 | relationships of variable length | `-[*1..3]->`, `-[:ROAD*]-`, with or without a variable that holds the trail |
 | `OPTIONAL MATCH` | its matches, and the row of nulls where it has none |
 | `WHERE` | any condition on the matched elements, parameters and literals, including label tests and `degree(n)`, `in_degree(n)`, `out_degree(n)` |
+| `EXISTS { ... }`, `COUNT { ... }`, pattern predicates, pattern comprehensions | wherever a query can have one, with one or several `MATCH ... WHERE ...` inside, also as parts of a `UNION`, and with or without variables from outside |
 | `UNWIND` | lists from anywhere: literals, properties, `collect(...)`, trails |
 | `WITH` | projections and filters, `DISTINCT`, aggregates, `ORDER BY`, `SKIP`, `LIMIT`, `WHERE`, and all that follows |
 | `RETURN` | items, `DISTINCT`, aggregates, `ORDER BY`, `SKIP`, `LIMIT` |
@@ -89,26 +90,53 @@ Aggregates are evaluated only where `query` evaluates them (inside a `CASE`, onl
 taken), so an update raises an aggregate's error exactly when `query` does. `SKIP` and `LIMIT`
 are applied when the rows are read, by the caller or by what follows a `WITH`.
 
-**Recomputed.** Pattern predicates, `EXISTS` subqueries, named paths (`p = (a)-->(b)`), `shortestPath`,
-`allShortestPaths` and pattern comprehensions make a query that standing queries do
-not maintain: it is evaluated from scratch on every version, `maintained` is `False`, and every
-`at` reports `mode == "rebuild"` with the construct in `stats["reason"]`. So is a query one of whose
-parts has more than 128 steps: the start of each pattern is one, and so is each hop from there (a
-relationship together with the node after it), each `UNWIND` and each `WITH`. [`cg.explain`](slow-queries.md) says the
-same of a query without running it: `maintained`, and the construct in `reason`. `OPTIONAL MATCH` often says the same as a subquery:
+**Subqueries** follow the changes as well: customers without an order, machines that nobody is
+responsible for.
 
 ```python
 dead_ends = cg.standing_query(v1, "MATCH (a) WHERE NOT (a)-->() RETURN a", policy="dynamic")
-assert not dead_ends.maintained
-assert "a pattern predicate" in cg.explain(v1, dead_ends.text).reason
+assert dead_ends.maintained and dead_ends.result.rows == (("Kyoto",),)
 moved = dead_ends.at(v2)
-assert moved.mode == "rebuild" and "a pattern predicate" in moved.stats["reason"]
-assert moved.result == cg.query(v2, dead_ends.text)
+assert moved.mode == "incremental" and moved.result.rows == ()
 
-same = cg.standing_query(v1, "MATCH (a) OPTIONAL MATCH (a)-->(b) WITH a, b WHERE b IS NULL RETURN a", policy="dynamic")
-assert same.result == dead_ends.result and same.result.rows == (("Kyoto",),)
+roads = cg.standing_query(v1, "MATCH (a) RETURN a, COUNT { MATCH (a)--(b) } AS n", policy="dynamic")
+assert roads.result.rows == (("Kyoto", 1), ("Osaka", 2), ("Tokyo", 1))
+assert roads.at(v2).result.rows == (("Kyoto", 2), ("Osaka", 2), ("Tokyo", 2))
+```
+
+**Recomputed.** `shortestPath`, `allShortestPaths` and some subqueries make a query that standing
+queries do not maintain: those that contain `OPTIONAL MATCH`, `WITH` or `UNWIND`. For such a query, every version that
+has changed in something that it reads is evaluated from scratch,
+`maintained` is `False`, and such an `at` reports `mode == "rebuild"` with the construct in
+`stats["reason"]`. If `changed_nodes` and `changed_edges` are both 0, `at` keeps the result
+(`"incremental"`, no `work`). Evaluated like that is also a query one of whose
+parts has more than 128 steps: the start of each pattern is one, and so is each hop from there (a
+relationship together with the node after it), each `UNWIND` and each `WITH`. The same limit holds for each part of
+a subquery. [`cg.explain`](slow-queries.md) says the
+same of a query without running it: `maintained`, and the construct in `reason`. A subquery within a subquery often
+says the same as an `UNWIND` or a `WITH` there:
+
+```python
+through = "MATCH (a) WHERE EXISTS { MATCH (a)-->(b) WITH b WHERE (b)-->() RETURN b } RETURN a"
+onward = cg.standing_query(v1, through, policy="dynamic")
+assert not onward.maintained
+assert "a WITH in a subquery" in cg.explain(v1, through).reason
+moved = onward.at(v2)
+assert moved.mode == "rebuild" and "a WITH in a subquery" in moved.stats["reason"]
+assert moved.result == cg.query(v2, through)
+
+same = cg.standing_query(v1, "MATCH (a) WHERE EXISTS { MATCH (a)-->(b) WHERE (b)-->() } RETURN a", policy="dynamic")
+assert same.maintained and same.result == onward.result
 assert same.at(v2).mode == "incremental" and same.at(v2).result == moved.result
 ```
+
+A standing query goes through every match, also where `query` stops at a page: `MATCH (a)-[*]->(b)
+RETURN a, b LIMIT 1` has far more trails than anybody can wait for. A full evaluation that takes more than
+`max(1,000,000, 64 × edge_count)` units of [work](#stats) is given up. The version is then evaluated
+as `query` does it, `maintained` is `False`, and the `reason` of the next rebuild says so. Every later
+version that has changed in what the query reads tries again. The work in subqueries counts for this only if the query has a
+`LIMIT`: without one `query` does all of it, too, and what a subquery matches is not kept. This bounds the standing state and not the
+query: use `max_rows` or a [time limit](python-api.md#stopping-long-calls) for that.
 
 ### Row limits
 
@@ -148,9 +176,7 @@ assert again.maintained and again.result == counted.result
 ```
 
 An update stops as soon as a step has gained more rows than the limit allows. For a relationship of
-variable length, every trail counts, before the node at its end is tested. A fresh query may count
-fewer, because it can start at nodes from which such an end is within reach, so a pattern of this
-kind can be beyond its limit here and within it there: the result is the same.
+variable length, every trail counts, before the node at its end is tested, as in a fresh query.
 
 Copies and `with_policy` keep the limit. If an update raises an error, the previous version stays
 usable. `changes` can compare results even when the limits differ.
@@ -168,7 +194,9 @@ lineage (`LineageError` otherwise), like the other indexes. The result is identi
 | the same, `policy="dynamic"` | `"incremental"` |
 | the graph gets as many edges as a variable-length relationship needs at least (two or more, like `*2`), and a property in its pattern can raise an error | `"rebuild"` with that reason under both policies: `query` looks at none of the edges before |
 | an update whose work exceeds that of the last full evaluation in the query's history (at least 4,096 units) | `"rebuild"` with that reason |
-| a query that standing queries recompute | `"rebuild"` with the construct as the reason |
+| a change in a subquery that can concern every row (see [subqueries](#how-it-works)) | `"rebuild"` with that reason under both policies |
+| a query that standing queries recompute, or one with too many matches to go through, if something that it reads has changed | `"rebuild"` with that reason |
+| the same, if nothing has changed that it reads | `"incremental"` with the result from before |
 
 An update raises an error exactly when `query` raises one on the target (an overflow, a
 division by zero, a type error), with the same message, and the standing query is unchanged.
@@ -204,7 +232,8 @@ rows of `other`'s result that this one lacks) and `removed` (the rows this one h
   results, `O(r log r)`.
 
 `timeline(versions)` moves along `versions`, each the same as or a descendant of the one before
-(the first of this version), and returns one `QueryChanges` per version, from the version before:
+(the first of this version), and returns one `QueryChanges` per version, from the version before. An
+error names the version where it happened:
 
 ```python
 g.remove_edge("Osaka", "Kyoto")
@@ -253,7 +282,8 @@ assert history.stats["versions"] == 3 and history.stats["incremental"] == 2
   about twice the square root of their number are in memory. `stats` counts the `versions`, for how many of
   them the result was moved (`incremental`) or `evaluated` from scratch, and says the `reason` of the first
   such evaluation after the first version. A query that is not [maintained](#what-is-maintained) runs on every
-  version.
+  version that has changed in something that it reads.
+- An error of a later version than the first one names it: `version 1:2: limit exceeded: ...`.
 - `max_rows` applies to every version in the requested history separately, and those on which a step
   has more rows are [evaluated from scratch](#row-limits). The limit does not bound the total number of spans. If the query fails
   on one of the versions, the call raises its error.
@@ -283,7 +313,7 @@ keep a persistent tree of groups, each with its matches by key.
 with the same values. The matches that did change are found with delta queries in the style of
 Delta Generic Join (Kankanamge et al., SIGMOD 2017): for every step of the patterns and every
 changed element that step can bind — a changed node at a pattern's start, a changed edge in each
-orientation the step's direction allows, a changed node reached through an unchanged edge —
+orientation the step's direction allows, a changed node reached through an unchanged edge, if its type and labels fit the step —
 a search finds the *prefixes* that bind the steps before it to unchanged elements only (starting
 from the nodes the seed fixes), and the query's own depth-first search then runs from the
 beginning, forced through that prefix and the seed and free after it. A match is found exactly
@@ -295,26 +325,67 @@ evaluates it on, which is why errors agree too.
 
 - A changed edge can be any of the relationships of a **variable-length** one: the search goes back
   from it along unchanged edges to every start, and the run goes on with every extension. A changed
-  node matters at the end of a trail, and inside one only if a variable holds the trail, because only
-  then can the query read it.
+  node matters at the end of a trail, and inside one only if a variable holds the trail or the path
+  (`p = (a)-[*]->(b)`), because only then can the query read it.
 - An **`OPTIONAL MATCH`** also changes what follows where its matches come and go: a row whose clause
   got its first match loses the row of nulls, and one that lost its last match gets it back. These are
   the rows for which the delta queries found a changed match and for which no unchanged one is left.
-- What a seed is not connected to — an `UNWIND`, a pattern without a common variable — is enumerated
-  again, over unchanged elements only.
+- What connects a seed to the steps before it may come after it in its pattern: with
+  `MATCH (a:A) MATCH (c)-[:T]->(a)`, a new `c` leads to the `a` that it needs. The search for prefixes
+  starts from these nodes too, and at each step from the end with fewer relationships. If the pattern
+  leads to none of them, there is nothing to do.
+- What a seed is not connected to — an `UNWIND`, a pattern without a common variable, or one that only a
+  later pattern or clause connects — is enumerated again, over unchanged elements only.
 - For a **later stage**, the search back from a seed may end at a node in a column of the rows it goes
   on from. An index of these columns finds the rows.
+
+**Subqueries.** What a subquery answers depends on the version and on the nodes and relationships
+that it takes from outside. An update looks for those whose answer may be another one, and evaluates
+the rows that hold them again, as if these elements had changed themselves. It starts from every
+element that has changed in something that the subquery itself reads and that the patterns inside can bind, as their
+types and labels say, and follows their relationships to the nearest variable from outside, on both versions. What
+its `RETURN` makes of the matches (`DISTINCT`, aggregates, an order, a page) changes only with them.
+
+- With one such variable the subquery is asked for the element on both versions, and if the
+  answers are equal, no row is looked at: the second match of an `EXISTS` costs a look at the node. A
+  `COUNT`, a comprehension or an `EXISTS` that has become false reads what the subquery matches from that node
+  again: numbers of matches are not kept.
+- With several of them, as in `NOT (a)-[:KNOWS]->(b)`, all rows with the element that has the fewest
+  relationships are evaluated again.
+- A subquery within a subquery is followed in the same way, at any depth. If the nearest variable is one that the
+  outer subquery binds, as `b` in `EXISTS { MATCH (a)-->(b) WHERE NOT (b)-->(a) }`, the way goes on from there.
+- A subquery without any has one answer for all rows, which stays with the version. If something changes that its
+  patterns can bind, the new version asks once, and nothing else if the answer is the same. If it is another one, the
+  version is evaluated from scratch, with this answer.
+- So it is if a change can concern every row since the patterns do not lead from it to a variable from
+  outside (`EXISTS { MATCH (x), (y) WHERE y.k = a.k }`), or if a condition that is checked before
+  such a variable is reached can raise an error, which `query` would raise for every row. (`q.age > p.age` cannot, if
+  `p` is a node or a relationship that a pattern outside has bound.) [`cg.explain`](slow-queries.md#how-to-read-a-plan)
+  says so before anything changes: its `rebuilds` are the steps from which nothing leads outside.
+
+The work in subqueries counts for the budget of an update like all other work.
+
+**The first evaluation**, and every one from scratch, begins with the [lookups](query.md#results-and-errors) of `query`:
+the nodes of an ID, a label, a value or a range, or the relationships of a type.
 
 **Cost.** An update costs the work of the delta queries — proportional to the partial matches
 through changed elements, not to the graph — plus `O(log n)` per changed row or group member in
 the persistent result, plus the groups recomputed for `min`, `max`, `avg`, `collect` and
-`DISTINCT` aggregates. Patterns that a seed does not reach (`MATCH (a)-->(b), (c)`), steps
-before the seed that join on nothing and lists that are unwound before it still enumerate what
-`query` enumerates there. A row that a stage loses or gains is taken through the later stages as a
+`DISTINCT` aggregates. Patterns before the seed that its own pattern does not reach
+(`MATCH (a)-->(b), (c)`, or `MATCH (a) MATCH (b) MATCH (a)-->(b)` for a new `b`) and lists that are unwound before it still enumerate what
+`query` enumerates there. So do those that it reaches only through a relationship or node whose
+condition can raise an error, such as `{x: 1 / b.x}`, because `query` would raise it. A row that a stage loses or gains is taken through the later stages as a
 whole: when `count(*)` of a hub changes, so does everything that is matched from the hub. Versions
 share every node of the persistent result an update does not touch (`stats["copied_blocks"]`).
 Each version holds its result's matches and the rows of every stage: for aggregation and `DISTINCT`,
-every match of every group.
+every match of every group. A trail, a path with a name, and the list of a variable on the
+relationships (`-[r*]->`) are links, each to the one that is shorter by a relationship, so the matches
+hold what their trails have in common once: on a chain, `MATCH (a {k: 0})-[*]->(b)` takes
+memory for every relationship, not for every pair of them. What an update finds goes on from the trails of the matches beside it in
+the order of the result (and in its group), so an `ORDER BY` or groups that part trails which begin alike cost memory.
+A path has links of its own, beside those of the match, if its pattern has a single relationship too, or comes after another
+one of variable length. A list that is made
+from others (`r + s`, `[x IN r | x]`, `reverse(r)`) is written out for every row, and so is what `result()` returns.
 
 ## Stats
 
@@ -325,11 +396,11 @@ add up both.
 |---|---|
 | `mode`, `reason`, `version_steps` | As for the other indexes (see [stats](semantics.md#stats)). |
 | `changed_nodes`, `changed_edges` | Nodes and edges whose state, as far as the query reads it, differs between the two versions, also when the query is evaluated from scratch. |
-| `seeds` | Seeds the delta queries started from (a changed element at a step that can bind it), in both versions. |
+| `seeds` | Seeds the delta queries started from (a changed element at a step whose type and labels it fits), in both versions. |
 | `delta_rows` | Matches that the stages lost on the previous version plus those they gained on the target. |
 | `added_rows`, `removed_rows` | Rows of the change feed from the previous version (of the page, for a paged query); a build counts its rows as added. |
 | `affected_groups` | Groups (aggregation or `DISTINCT`) whose row was evaluated again. |
-| `work` | Candidate nodes and edges the matcher examined, and seeds: in the update, and in the evaluation of a build or rebuild, also of a query that is evaluated from scratch on every version. The update budget is the `work` of the last full evaluation. |
+| `work` | Candidate nodes and edges the matcher examined, and seeds: in the update, and in the evaluation of a build or rebuild, also of a query that is evaluated from scratch. If that started over after it had read much of the graph, only what the second attempt examined counts. The update budget is the `work` of the last full evaluation. |
 | `copied_blocks` | Nodes of the persistent result (of every stage) copied or allocated by an update; every other node is shared with the previous version. 0 for builds and rebuilds. |
 
 ## Rust and WebAssembly

@@ -11,8 +11,8 @@ use chronograph_core::{
     Attrs, Components, ConnectivityOptions, CoreNumbers, Direction, Dominators, Error, Graph,
     MaxFlow, MergeOptions, Nodes, PageRankIndex, PlanStep, QueryOptions, QueryPlan, Resolution,
     SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SpanningForest, SsspOptions,
-    StrongComponents, Triangles, UpdateMode, UpdatePolicy, VERSION, Value, ValueChange, VersionId,
-    amend_with, common_ancestor, diff, diff_by_content, execute_with, merge_bases,
+    StrongComponents, Times, Triangles, UpdateMode, UpdatePolicy, VERSION, Value, ValueChange,
+    VersionId, amend_with, common_ancestor, diff, diff_by_content, execute_with, merge_bases,
     merge_changes_with, merge_with, query_with, rebase_with, revert_with,
 };
 
@@ -270,6 +270,18 @@ fn options(a: &Args) -> Result<MergeOptions<'static>, ApiError> {
     })
 }
 
+/// What becomes of the timestamps of replayed commits (`"times"`).
+fn times(a: &Args) -> Result<Times, ApiError> {
+    match a.str_or("times", "keep")? {
+        "keep" => Ok(Times::Keep),
+        "move" => Ok(Times::Move),
+        other => Err(ApiError::request(format!(
+            "{} must be \"keep\" or \"move\", not {other:?}",
+            a.field("times")
+        ))),
+    }
+}
+
 /// What a history lists: per commit that changed something, the state before and after it.
 fn changes_json<T>(changes: Vec<(VersionId, T, T)>, state: impl Fn(T) -> Json) -> Json {
     let entries = changes.into_iter().map(|(version, before, after)| {
@@ -494,7 +506,12 @@ fn version(a: &Args, key: &str) -> Result<VersionId, ApiError> {
 }
 
 pub(crate) fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
-    match a.str_or("policy", "conservative")? {
+    policy_or(a, "conservative")
+}
+
+/// `policy`, or `default` if it is left out.
+pub(crate) fn policy_or(a: &Args, default: &str) -> Result<UpdatePolicy, ApiError> {
+    match a.str_or("policy", default)? {
         "conservative" => Ok(UpdatePolicy::Conservative),
         "dynamic" => Ok(UpdatePolicy::Dynamic),
         other => Err(ApiError::request(format!(
@@ -510,19 +527,23 @@ pub(crate) fn query_options(a: &Args<'_>) -> Result<QueryOptions, ApiError> {
     })
 }
 
-/// `{steps, maintained, reason, text}` of a plan.
+/// `{steps, maintained, reason, rebuilds, text}` of a plan.
 fn plan_json(plan: &QueryPlan) -> Json {
     json::obj([
         ("steps", steps_json(&plan.steps)),
         ("maintained", Json::Bool(plan.maintained)),
         ("reason", plan.reason.clone().map_or(Json::Null, Json::Str)),
+        (
+            "rebuilds",
+            Json::Arr(plan.rebuilds.iter().cloned().map(Json::Str).collect()),
+        ),
         ("text", Json::Str(plan.to_string())),
     ])
 }
 
-fn steps_json(steps: &[PlanStep]) -> Json {
+pub(crate) fn steps_json(steps: &[PlanStep]) -> Json {
     let text = |s: &str| Json::Str(s.into());
-    let count = |n: Option<u64>| n.map_or(Json::Null, |n| Json::Int(n.into()));
+    let count = |n: Option<u64>| n.map_or(Json::Null, |n| uint(n.into()));
     let step = |step: &PlanStep| {
         json::obj([
             ("kind", text(step.kind)),
@@ -1026,12 +1047,13 @@ impl Session {
             }
             "merge" => {
                 let (ours, theirs) = (self.snapshot(a, "ours")?, self.snapshot(a, "theirs")?);
-                let (message, t) = (a.str_or("message", "merge")?, a.opt_i64("timestamp")?);
+                let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
                 Out::Snapshot(merge_with(&ours, &theirs, message, t, options(a)?)?)
             }
             "rebase" => {
                 let (s, onto) = (self.snapshot(a, "snapshot")?, self.snapshot(a, "onto")?);
-                Out::Snapshot(rebase_with(&s, &onto, options(a)?)?)
+                let options = options(a)?.with_times(times(a)?);
+                Out::Snapshot(rebase_with(&s, &onto, options)?)
             }
             "amend" => {
                 let s = self.snapshot(a, "snapshot")?;
@@ -1050,7 +1072,7 @@ impl Session {
             }
             "parent" => Out::MaybeSnapshot(self.snapshot(a, "snapshot")?.parent()),
             "as_of" => {
-                let (s, t) = (self.snapshot(a, "snapshot")?, a.i64("time")?);
+                let (s, t) = (self.snapshot(a, "snapshot")?, a.i64("timestamp")?);
                 Out::MaybeSnapshot(s.as_of(t))
             }
             "info" => {
@@ -1225,7 +1247,7 @@ impl Session {
             "from_bytes" => Out::Snapshot(Snapshot::from_bytes(&base64_decode(a.str("data")?)?)?),
             "index" if a.str("kind")? == "shacl" => {
                 let read = crate::shacl::Handles {
-                    snapshot: &|k| self.snapshot(a, k),
+                    snapshot: &|a, k| self.snapshot(a, k),
                     reasoner: &|k| self.reasoner(a, k),
                 };
                 Out::Index(Index::Shacl(crate::shacl::build(a, &read)?))
@@ -1404,16 +1426,17 @@ impl Session {
                 Index::Shacl(v) => crate::shacl::read(v, a)?,
                 Index::Reasoner(r) => ontology::read(r, a)?,
             }),
-            "explain" => Out::Value(match self.index(a, "index")? {
+            "index_explain" => Out::Value(match self.index(a, "index")? {
                 Index::Datalog(d) => datalog::explain(d, a)?,
                 Index::Reasoner(r) => ontology::explain(r, a)?,
                 _ => {
                     return Err(ApiError::request(
-                        "request.index: explain needs a datalog or reasoner index",
+                        "request.index: index_explain needs a datalog or reasoner index",
                     ));
                 }
             }),
             "datalog" => Out::Value(datalog::evaluate(&self.snapshot(a, "snapshot")?, a)?),
+            "datalog_explain" => Out::Value(datalog::plan(&self.snapshot(a, "snapshot")?, a)?),
             "datalog_history" => Out::Value(datalog::history(&self.snapshot(a, "snapshot")?, a)?),
             op if op.starts_with("standing_") => {
                 let standing = |key: &str| match self.index(a, key)? {
@@ -1426,22 +1449,28 @@ impl Session {
                 let resolve = |h: u64| self.snapshots.get(&h).cloned();
                 Out::Value(crate::standing::run(op, a, &standing, &resolve)?)
             }
-            "shacl_history" => Out::Value(crate::shacl::history(a, &|k| self.snapshot(a, k))?),
-            "shacl_validate" => {
+            "shacl_history" | "shacl_validate" => {
                 let read = crate::shacl::Handles {
-                    snapshot: &|k| self.snapshot(a, k),
+                    snapshot: &|a, k| self.snapshot(a, k),
                     reasoner: &|k| self.reasoner(a, k),
                 };
-                Out::Value(crate::shacl::validate(a, &read)?)
+                Out::Value(match op {
+                    "shacl_history" => crate::shacl::history(a, &read)?,
+                    _ => crate::shacl::validate(a, &read)?,
+                })
             }
-            "shacl_report" => match self.index(a, "index")? {
-                Index::Shacl(v) => Out::Snapshot(crate::shacl::report(v)?),
-                _ => {
-                    return Err(ApiError::request(
-                        "request.index: shacl_report needs a shacl index",
-                    ));
+            "shacl_report" | "shacl_check" | "shacl_explain" => {
+                let Index::Shacl(v) = self.index(a, "index")? else {
+                    return Err(ApiError::request(format!(
+                        "request.index: {op} needs a shacl index"
+                    )));
+                };
+                match op {
+                    "shacl_report" => Out::Snapshot(crate::shacl::report(v, a)?),
+                    "shacl_check" => Out::Value(crate::shacl::check(v, a)?),
+                    _ => Out::Value(crate::shacl::explain(v, a)?),
                 }
-            },
+            }
             op if op.starts_with("ontology_") => {
                 let reasoner = |k: &str| self.reasoner(a, k);
                 match ontology::run(op, a, &|k| self.snapshot(a, k), &reasoner)? {
@@ -1474,11 +1503,12 @@ impl Session {
                 let u = crate::sparql::update(&parent, a, &query_error)?;
                 Out::Executed(u.child, u.unchanged.then_some(parent), u.counts)
             }
-            op if op.starts_with("rdf_") => match crate::rdf::run(op, a, &|k| self.snapshot(a, k))?
-            {
-                crate::rdf::Output::Fields(fields) => Out::Value(Json::Obj(fields)),
-                crate::rdf::Output::Snapshot(s, extra) => Out::Executed(s, None, extra),
-            },
+            op if op.starts_with("rdf_") || op.starts_with("jsonld_") => {
+                match crate::rdf::run(op, a, &|k| self.snapshot(a, k))? {
+                    crate::rdf::Output::Fields(fields) => Out::Value(Json::Obj(fields)),
+                    crate::rdf::Output::Snapshot(s, extra) => Out::Executed(s, None, extra),
+                }
+            }
             other => return Err(ApiError::request(format!("unknown op {other:?}"))),
         })
     }

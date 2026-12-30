@@ -64,15 +64,25 @@ in a plain object or a `Map`. Results are the same as for `call`.
 |---|---|
 | `rdfParse(data, format, options)` | Root snapshot of the RDF document |
 | `rdfSerialize(snapshot, format, options)` | `{data}` in the requested format (default: Turtle) |
+| `jsonldExpand(data, options)` | `{data}`: expanded JSON-LD text |
+| `jsonldCompact(data, context, options)` | `{data}`: compact JSON-LD text |
 | `sparqlQuery(snapshot, query, params, options)` | Query results or a graph, according to the query and options |
+| `sparqlExplain(snapshot, query, params, run, options)` | How the query is evaluated, with the numbers of a run for `run` (default: false) |
+| `sparqlReadResults(data, format)` | A `SELECT` or `ASK` result that another program has written, as `sparqlQuery` gives one |
 | `sparqlUpdate(parent, update, params, options)` | Child snapshot with `operations`, `deleted` and `inserted` |
 | `sparqlQueryHistory(snapshot, query, params, since, options)` | Solution spans from `since` (default: the beginning) |
-| `shaclValidate(data, options)` | `{conforms, results}` for a data snapshot and `options.shapes` or `options.shapes_data`; pass `undefined` for `data` with `options.reasoner` |
+| `shaclValidate(snapshot, options)` | `{conforms, results, missing_imports}` for a snapshot and `options.shapes` or `options.shapes_data`, with `options.shapes_imports` for what these import; pass `undefined` for `snapshot` with `options.reasoner` |
+| `shaclHistory(snapshot, options)` | `spans` of the validation results along the history of a snapshot, with the shapes as for `shaclValidate` |
+| `shaclReport(index, options)` | Snapshot of the report graph of a `shacl` index, with `sh:detail` for `{ details: true }` |
 | `datalog(snapshot, program, options)` | `{relations}` with the facts of each relation |
+| `datalogExplain(snapshot, program, run, options)` | How the program is evaluated, with the numbers of a run for `run` (default: false) |
+| `datalogHistory(snapshot, program, relation, pattern, since, options)` | Spans of the facts of a relation that fit `pattern` (a value or `null` for each column; default: all) from `since` (default: the beginning) |
+| `ontologyHistory(snapshot, subject, predicate, object, since, options)` | Spans of the triples that hold or follow; omit a subject, predicate or object for all node IDs there |
 | `linearProgram(objective, constraints, options)` | Status and exact solution of the program (default: no constraints) |
 
 `exchange(text)` takes a whole request as JSON text and returns the response as JSON text, an error too, for a worker
-that passes both on between its engine and the page. The pages of this site do so.
+that passes both on between its engine and the page. The pages of this site do so. A string with an unpaired
+surrogate, which UTF-8 cannot hold, gets a `RequestError`.
 
 `memoryBytes` is the size of the module's memory.
 In Node.js:
@@ -195,10 +205,17 @@ constraints and variables, by index or name; the answer has
 [one letter](linear-programming.md#scenarios) for each, is where a later request with that `basis`
 starts, for a program that has changed. `max_pivots`, here and for `multicommodity_flow`, is the
 [budget of pivots](linear-programming.md#a-budget-of-pivots), beyond which the request ends with a
-`ConvergenceError`. A `multicommodity_flow` result is `{objective, status, value, routed, flows,
+`ConvergenceError`. `integers` lists the variables that have to be
+[integers](linear-programming.md#integer-programs), by index or name (in `lp_update`:
+`{index: true or false}`); `max_nodes` limits the search, and the `ConvergenceError` of an integer
+program has `best_objective`, `best_x` and `bound`. (That of `louvain_communities` and
+`leiden_communities` beyond their `max_moves` has `best_communities`.) The answer has the `tree` that proves it (`null`
+without integers), a list of `{kind: "branch", variable, at, children}`, `{kind: "bound", bound, duals}`
+and `{kind: "infeasible", duals}` with `duals` as `{index: "p/q"}`. A `multicommodity_flow` result is `{objective, status, value, routed, flows,
 lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per commodity and
 `lengths` the certificate's `[u, v, length]` entries. The argument `start` takes such a result, from which
-the [search starts](linear-programming.md#a-flow-from-an-earlier-result); only its `flows` are read.
+the [search starts](linear-programming.md#a-flow-from-an-earlier-result); only its `flows`
+are used, but the other fields, which may be left out, must be of such a result.
 
 **Errors.** `name` is the error class of the [Python bindings](python-api.md#errors)
 (`NodeNotFoundError`, `MergeConflictError`, `QuerySyntaxError`, `GraphKindError`, …) plus
@@ -206,8 +223,8 @@ the [search starts](linear-programming.md#a-flow-from-an-earlier-result); only i
 `NotFound`, `Overflow` or `Io`. Details carry the structured fields: `node`, `edge`, `key`,
 `cycle`, `iterations`, `conflicts` (each with `kind` = `edge`, `node_in_use`, `missing_endpoint`,
 `attribute`, `missing_attribute_target` or `attributes_in_use`, the values involved and a
-`message`), `version`, the failing edit's `index` (in `advance` with the entry's `commit`), for
-query syntax errors the `position` (in
+`message`), `version`, for a `TimeOrderError` the `timestamp` and the `parent_time`, the failing
+edit's `index` (in `advance` with the entry's `commit`), for query syntax errors the `position` (in
 `query`, or `update` for `sparql_update`) as a UTF-16 offset (a JavaScript string index), and
 for `RdfSyntaxError` the `line`, the `column` (UTF-16 code units, 1-based) and the `offset`
 (UTF-16 code units from the start of `data`). For a mistake in `expand_context` they
@@ -251,13 +268,13 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `advance` | `parent`, `commits`: `[{edits, message, timestamp}, ...]`, `indexes` ([]), `watch` ([]) | the entries committed in turn on `parent`, a version each, and `indexes` moved through all of them ([below](#streams-of-commits)) |
 | `without_history` | `snapshot` | the same content as the root of a new history, in constant time ([semantics](semantics.md#endless-histories-without_history)): bounds the memory of an endless stream |
 | `apply_diff` | `snapshot`, `diff`, `message`, `timestamp`, `implied_nodes` (false), `resolve` | `diff` applied with the three-way rule. Here and below, `implied_nodes` says whether [nodes are implied by their edges](semantics.md#nodes-implied-by-their-edges), always `true` for [RDF](rdf.md#merging-versions), and `resolve` [settles conflicts](semantics.md#settling-conflicts): `"ours"`, `"theirs"`, or a list with the `conflicts` of the error, each with `take` (`"ours"` or `"theirs"`) or `value` (a weight or an attribute, `null` to remove it) |
-| `merge` | `ours`, `theirs`, `message` ("merge"), `timestamp`, `implied_nodes` (false), `resolve` | three-way merge commit |
-| `rebase` | `snapshot`, `onto`, `implied_nodes` (false), `resolve` | `snapshot`'s commits that `onto` does not contain, replayed onto `onto` |
+| `merge` | `ours`, `theirs`, `message` (""), `timestamp`, `implied_nodes` (false), `resolve` | three-way merge commit |
+| `rebase` | `snapshot`, `onto`, `implied_nodes` (false), `resolve`, `times` ("keep" or "move": a commit older than its new parent [gets the time of the parent](python-api.md#time-travel-timestamps-ancestor-and-as_of)) | `snapshot`'s commits that `onto` does not contain, replayed onto `onto` |
 | `amend` | `snapshot`, `version`, `diff`, `message` ("amend"), `implied_nodes` (false), `resolve` | history corrected at `version` |
 | `revert` | `snapshot`, `version`, `message` ("revert"), `implied_nodes` (false), `resolve` | commit undoing `version`, a commit of the snapshot's history or one that a merge brought in (`LineageError` otherwise) |
 | `ancestor` | `snapshot`, `version` | that version of the history |
 | `parent` | `snapshot` | the parent version, or `null` |
-| `as_of` | `snapshot`, `time` | newest version at or before `time`, or `null` |
+| `as_of` | `snapshot`, `timestamp` | newest version at or before `timestamp`, or `null` |
 | `info` | `snapshot` | the summary without `snapshot` |
 | `content` | `snapshot`, `typed` (false) | `{directed, multigraph, nodes: [{id, attrs}], edges: [{u, v, weight, attrs}], parallel}` (`parallel` for multigraphs: `[{u, v, key, weight, attrs}]`); with `typed`, integral floats as in [change sets](#operations) |
 | `history` | `snapshot` | `[{version, timestamp, message}]`, root first |
@@ -272,56 +289,61 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `common_ancestor` | `a`, `b` | version ID, from the parents alone |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
 | `query` | `snapshot`, `query`, `params` ({}), `max_rows`, `typed` (false) | `{columns, kinds, rows}` ([query language](query.md); [kinds of columns](#protocol)) |
-| `query_explain` | `snapshot`, `query`, `params` ({}), `run` (false), `max_rows` | `{steps, maintained, reason, text}`: [how the query is answered](slow-queries.md). Each step is `{kind, part, binds, access, lookup, estimate, rows, tried, steps}`; `rows` and `tried` are `null` without `run` |
+| `query_explain` | `snapshot`, `query`, `params` ({}), `run` (false), `max_rows` | `{steps, maintained, reason, rebuilds, text}`: [how the query is answered](slow-queries.md). Each step is `{kind, part, binds, access, lookup, estimate, rows, tried, steps}`; `rows` and `tried` are `null` without `run`. A statement for `execute` has a plan too, but `run` is an error for it |
 | `query_history` | `snapshot`, `query`, `params` ({}), `since` (a version of the history), `max_rows`, `typed` (false) | `{columns, spans: [{row, since, until, since_time, until_time}], stats}`: every row that the query has had along the history, with the versions in which it came and went ([details](standing-queries.md#what-a-query-has-returned-query_history)) |
 | `sparql_query_history` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `since` | the same for the solutions of a SPARQL `SELECT` or `ASK`, with node IDs in the rows ([details](sparql.md#what-a-query-has-returned-query_history)) |
-| `datalog_history` | `snapshot`, `program`, `relation`, `since`, `policy`, `max_facts`, `max_work` | as for `query_history`, with a fact of the relation as `row` and columns `"0"`, `"1"`, … |
-| `ontology_history` | `snapshot`, `subject`, `predicate`, `object` (omit any to match all node IDs there), `since`, `profile`, `graph`, `policy`, `max_facts`, `max_work` | as for `query_history`, with an entailed triple `[subject, predicate, object]` as `row`, including asserted triples |
-| `shacl_history` | `snapshot`, `graph`, `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `since`, `policy`, `max_solutions` | as for `query_history`, with one column `"result"` and a validation result object as `row`; validates the asserted data against fixed shapes |
+| `datalog_history` | `snapshot`, `program`, `relation`, `pattern` (as for `index_read`: `null` for any value), `since`, `policy` ("dynamic"), `max_facts`, `max_work` | as for `query_history`, with a fact of the relation as `row` and columns `"0"`, `"1"`, … |
+| `ontology_history` | `snapshot`, `subject`, `predicate`, `object` (omit any to match all node IDs there), `since`, `profile`, `graph`, `policy` ("dynamic"), `max_facts`, `max_work`, `rules` | as for `query_history`, with an entailed triple `[subject, predicate, object]` as `row`, including asserted triples |
+| `shacl_history` | `snapshot` and `graph`, or `reasoner` (an index); `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `shapes_imports`, `since`, `policy` ("dynamic"), `max_solutions` | as for `query_history`, with one column `"result"` and a validation result object as `row`, and `missing_imports`; validates the asserted data, or what the reasoner entails in each version, against fixed shapes |
 | `execute` | `parent`, `query`, `params` ({}), `max_rows`, `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
-| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis`, `max_pivots`, `rhs_ranges`, `cost_ranges` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}`, with `by_name` if it has names and the ranges asked for ([above](#protocol)) |
-| `lp_create` | `objective`, `constraints` ([]), `bounds`, `maximize` (false) | `{program, variables, constraints}`: a program under the handle `program`, to change and solve again ([scenarios](linear-programming.md#scenarios)), and its size |
-| `lp_update` | `program`; by index or name `costs` (`{index: cost}`), `bounds` (`{index: [lower, upper]}`), `rhs` (`{index: value}`); `add_variables` (`[[cost, lower, upper], ...]` or `{name: [cost, lower, upper]}`), `add_constraints` | the same, after all of the changes, or none if one is refused |
-| `lp_solve` | `program`, `basis`, `float_guidance` (true), `max_pivots`, `rhs_ranges`, `cost_ranges` | as `linear_program` |
+| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis`, `max_pivots`, `integers` ([]), `max_nodes`, `rhs_ranges`, `cost_ranges` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats, tree}`, with `by_name` if it has names and the ranges asked for ([above](#protocol)) |
+| `lp_create` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `integers` ([]) | `{program, variable_count, constraint_count}`: a program under the handle `program`, to change and solve again ([scenarios](linear-programming.md#scenarios)), and its size |
+| `lp_update` | `program`; by index or name `costs` (`{index: cost}`), `bounds` (`{index: [lower, upper]}`), `rhs` (`{index: value}`); `add_variables` (`[[cost, lower, upper], ...]` or `{name: [cost, lower, upper]}`), `integers` (`{index: true or false}`, new variables too), `add_constraints` | the same, after all of the changes, or none if one is refused |
+| `lp_solve` | `program`, `basis`, `float_guidance` (true), `max_pivots`, `max_nodes`, `rhs_ranges`, `cost_ranges` | as `linear_program` |
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |
-| `rdf_parse` | `data` (an [RDF](rdf.md) document as text), `format` (`ntriples`, `nquads`, `turtle`, `trig`, `rdfxml`, `jsonld`), `base`, `message` (""), `timestamp`, `work_limit` | root snapshot of a new lineage (a directed multigraph) |
+| `rdf_parse` | `data` (an [RDF](rdf.md) document as text), `format` (`ntriples`, `nquads`, `turtle`, `trig`, `rdfxml`, `jsonld`), `base`, `message` (""), `timestamp`, `max_work` | root snapshot of a new lineage (a directed multigraph) |
 | `rdf_parse_dataset` | `data`, `format`, `base` | `{quads: [[subject, predicate, object, graph], ...]}`: sorted distinct quads as node IDs without a snapshot; `null` for the default graph |
-| `rdf_commit` | `parent`, `data`, `format`, `base`, `message` (""), `timestamp`, `work_limit` | child of `parent` holding the document; its diff from `parent` is the triple-level change |
+| `rdf_commit` | `parent`, `data`, `format`, `base`, `message` (""), `timestamp`, `max_work` | child of `parent` holding the document; its diff from `parent` is the triple-level change |
 | `rdf_append` | as for `rdf_commit` | child of `parent` with the document [added](rdf.md#the-mapping): the RDF merge, in which the document's blank nodes are new ones |
-| `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}) | `{data}`: the document |
-| `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
+| `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}), `graph` | `{data}`: the document |
+| `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `graph`, `hash` ("sha256" or "sha384"), `max_work` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
+| `jsonld_expand` | `data`, `base`, `contexts`, `expand_context` | `{data}`: expanded JSON-LD text without RDF conversion |
+| `jsonld_compact` | as for `jsonld_expand`, plus `context` (required), `compact_arrays` and `compact_to_relative` (both true) | `{data}`: compact JSON-LD text without RDF conversion |
 | `sparql_explain` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `run` (false) | the same as for `query_explain`, for a SPARQL query |
-| `sparql_query` | `snapshot`, `query` ([SPARQL](sparql.md) 1.1 with the triple terms of 1.2), `params` ({variable: node ID}), `base`, `now`, `seed` (0), `max_solutions`, `format` ("json", "csv", "tsv" or "xml"); `graph` ("triples" or "snapshot") and `message` ("") for `CONSTRUCT` and `DESCRIBE` | `SELECT` and `ASK`: the SPARQL 1.1 Query Results JSON Format (`{head, results}`, `{head, boolean}`), or `{text}` with the document in another [results format](sparql.md#results-formats) (`InvalidValueError` for CSV or TSV of an `ASK`, and for any of them of a graph); `CONSTRUCT` and `DESCRIBE`: `{triples: [[s, p, o]]}` (node IDs), or with `graph: "snapshot"` the root snapshot of a new lineage holding them |
+| `sparql_query` | `snapshot`, `query` ([SPARQL](sparql.md) 1.1 with the triple terms of 1.2), `params` ({variable: node ID}), `base`, `now`, `seed` (0), `max_solutions`, `format` ("json", "csv", "tsv" or "xml"); `output` ("triples" or "snapshot") and `message` ("") for `CONSTRUCT` and `DESCRIBE` | `SELECT` and `ASK`: the SPARQL 1.1 Query Results JSON Format (`{head, results}`, `{head, boolean}`), or `{text}` with the document in another [results format](sparql.md#results-formats) (`InvalidValueError` for CSV or TSV of an `ASK`, and for any of them of a graph); `CONSTRUCT` and `DESCRIBE`: `{triples: [[s, p, o]]}` (node IDs), or with `output: "snapshot"` the root snapshot of a new lineage holding them |
 | `sparql_read_results` | `data` (a document as text), `format` ("json", "xml" or "tsv") | the `SELECT` or `ASK` result that [another program](sparql.md#reading-results) has written, as `sparql_query` gives one; `RdfSyntaxError` for malformed data |
 | `sparql_update` | `parent`, `update` (a [SPARQL 1.1 Update](sparql.md#updates) request), `params` ({variable: node ID}, for every operation), `base`, `now`, `seed` (0), `max_solutions`, `message` (""), `timestamp` | child snapshot of `parent` with the request applied: the summary plus `operations`, `deleted` and `inserted` (quads); nothing is registered when it fails |
-| `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `policy` for `strong_components`, `triangles`, `core_numbers` and `spanning_forest`, with `source` and `sink` for `max_flow` and with `root` for `dominators` ([below](#indexes-of-the-structure)); `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)); `shapes` (a snapshot) or `shapes_data`, `shapes_format` ("turtle"), `shapes_base`, `shapes_contexts`, `shapes_expand_context` and `shapes_rdf_direction`, `shapes_graph`, `policy`, `graph`, `max_solutions` for `shacl`, which takes `reasoner` (an index) instead of `snapshot` and `graph` to validate its entailments ([SHACL](shacl.md#webassembly)); `profile` ("owl-rl" or "rdfs"), `graph`, `policy`, `max_facts`, `max_work` for `reasoner` ([ontologies](ontology.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
+| `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `policy` for `strong_components`, `triangles`, `core_numbers` and `spanning_forest`, with `source` and `sink` for `max_flow` and with `root` for `dominators` ([below](#indexes-of-the-structure)); `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)); `shapes` (a snapshot) or `shapes_data`, `shapes_format` ("turtle"), `shapes_base`, `shapes_contexts`, `shapes_expand_context` and `shapes_rdf_direction`, `shapes_graph`, `shapes_imports`, `policy`, `graph`, `max_solutions` for `shacl`, which takes `reasoner` (an index) instead of `snapshot` and `graph` to validate its entailments ([SHACL](shacl.md#webassembly)); `profile` ("owl-rl" or "rdfs"), `graph`, `policy`, `max_facts`, `max_work`, `rules` for `reasoner` ([ontologies](ontology.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
 | `index_at` | `index`, `snapshot` (or `reasoner`, the moved index, for a `shacl` index that validates its entailments) | the index moved to a descendant version (`mode` = `incremental` or `rebuild`, with work counters) |
-| `index_read` | `index`, `node` (optional), `other` (optional, for [some kinds](#indexes-of-the-structure)); `relation`, `fact` (optional) for `datalog`; `query` ("triples") and its arguments for `reasoner` | distances and tree, or one `{distance, path}`; components or one `{component_size, representative}`; PageRank `{scores, error_bound}`; the [indexes of the structure](#indexes-of-the-structure); Datalog `{facts}` or `{contains}`; SHACL `{conforms, results}` (of the focus node `node` only if given); the reasoner's answer |
+| `index_read` | `index`, `node` (optional), `other` (optional, for [some kinds](#indexes-of-the-structure)); `relation` and `fact`, or `pattern` and `count` (all three optional) for `datalog`; `query` ("triples") and its arguments for `reasoner` | distances and tree, or one `{distance, path}`; components or one `{component_size, representative}`; PageRank `{scores, error_bound}`; the [indexes of the structure](#indexes-of-the-structure); Datalog `{facts}`, `{count}` or `{contains}`; SHACL `{conforms, results}` (of the focus node `node` only if given); the reasoner's answer |
 | `paths_changes` | `index`, `other`: two `shortest_paths` indexes of one source and direction in one lineage | `[[node, distance in index, distance in other], ...]`: the nodes of both versions whose distance differs (`null` = unreachable) |
 | `components_changes` | `index`, `other`: two `components` indexes in one lineage | `[[node, name in index, name in other], ...]`: the nodes of both versions whose component is named differently, by its smallest node ID (`representative`) |
 | `datalog_changes` | `index`, `other`: two `datalog` indexes of one program (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: the facts that only `other` has and those that only `index` has, `{name: [facts]}` with an entry for every relation of the program |
-| `explain` | `index`, and `relation`, `fact` for a `datalog` index; `triple`, `class` or `inconsistency` for a `reasoner` | the steps of a derivation, or `null` |
+| `index_explain` | `index`, and `relation`, `fact` for a `datalog` index; `triple`, `class` or `inconsistency` for a `reasoner` | the steps of a derivation, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
-| `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative"), `max_rows` ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query`, with [typed values](#operations) |
-| `index` with `kind` `"standing_sparql"` | `snapshot`, `query` (a [standing SPARQL](sparql.md#standing-queries) `SELECT` or `ASK`), `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`; `policy` ("conservative") | index summary with `maintained`, `variables` and `rows` (the row count); `index_at` moves it, `index_read` returns the same SPARQL results JSON as `sparql_query` |
+| `datalog_explain` | `snapshot`, `program`, `run` (false), `max_facts`, `max_work` | `{rules, facts, work, rounds, text}`: [how the program is evaluated](slow-queries.md#the-rules-of-a-datalog-program). Each rule is `{relation, clause, text, recursive, steps, matches, facts, work, rounds}`, with `steps` as for `query_explain`; what is counted is `null` without `run` |
+| `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative"), `max_rows` ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `row_count`; `index_at` moves it, `index_read` returns `{columns, rows}` like `query`, with [typed values](#operations) |
+| `index` with `kind` `"standing_sparql"` | `snapshot`, `query` (a [standing SPARQL](sparql.md#standing-queries) `SELECT` or `ASK`), `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`; `policy` ("conservative") | index summary with `maintained`, `variables` and `row_count`; `index_at` moves it, `index_read` returns the same SPARQL results JSON as `sparql_query` |
 | `standing_changes` | `index`, `other`: two `standing_query` or two `standing_sparql` indexes of one query with the same options (`IndexMismatchError` otherwise; policies, `max_rows` and `max_solutions` may differ) in one lineage | `{version, added, removed}`: multiset difference of the result pages; SPARQL rows are arrays of RDF node IDs in `variables` order (`null` for unbound, one empty row for `ASK` true) |
 | `standing_timeline` | `index` (either kind of standing query), `snapshots`: handles of versions, each the same as or a descendant of the one before, starting at the index | `[{version, added, removed}, ...]`, one feed per version |
 | `datalog_timeline` | `index` (`datalog`), `snapshots` as for `standing_timeline` | one `datalog_changes` feed per version |
 | `shacl_timeline` | `index` (`shacl`), `snapshots` as for `standing_timeline` (also for a validator of entailments, which moves its reasoner itself) | one `shacl_changes` feed per version |
 | `ontology_timeline` | `index` (`reasoner`), `snapshots` as for `standing_timeline` | one `ontology_changes` feed per version |
-| `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner` (an index); `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_contexts`, `shapes_expand_context`, `shapes_rdf_direction`, `shapes_graph`, `max_solutions` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
+| `shacl_validate` | `snapshot` and `graph`, or `reasoner` (an index); `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_contexts`, `shapes_expand_context`, `shapes_rdf_direction`, `shapes_graph`, `shapes_imports`, `max_solutions` | `{conforms, results, missing_imports}` ([SHACL](shacl.md#webassembly)) |
 | `shacl_changes` | `index`, `other`: two `shacl` indexes with the same shapes and data graph, or entailments of the same profile (`IndexMismatchError` otherwise), in one lineage | `{version, added, removed}`: the results that only `other` has and those that only `index` has |
-| `shacl_report` | `index` (a `shacl` index) | snapshot of the validation report graph |
-| `ontology_changes` | `index`, `other`: two `reasoner` indexes with the same profile and graphs (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: what only `other` entails and what only `index` does, `{triples, unsatisfiable, inconsistencies}` |
-| `ontology_materialize` | `index` (a `reasoner`), `message` ("materialize"), `graph` | child snapshot with the inferred triples, in the graph the reasoner reads or in `graph` |
+| `shacl_check` | `index` (a `shacl` index), `node`, `shape` | an array of the results of one node for one shape ([SHACL](shacl.md#one-node)) |
+| `shacl_explain` | `index` (a `shacl` index), `result` (one of its results) | an array of the results of the shapes inside ([SHACL](shacl.md#why-a-value-does-not-conform-to-a-nested-shape)) |
+| `shacl_report` | `index` (a `shacl` index), `details` (false) | snapshot of the validation report graph, with `sh:detail` if `details` |
+| `ontology_changes` | `index`, `other`: two `reasoner` indexes with the same profile, rules and graphs (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: what only `other` entails and what only `index` does, `{triples, unsatisfiable_classes, inconsistencies}` |
+| `ontology_materialize` | `index` (a `reasoner`), `message` (""), `graph` | child snapshot with the inferred triples, in the graph the reasoner reads or in `graph` |
 | `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
 | `ontology_align` | `a`, `b`, `left_graph`, `right_graph`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences `[{source, target, relation, confidence, kind, matcher}]` |
 | `ontology_evaluate` | `found`, `reference` | `{precision, recall, f1, true_positives, false_positives, false_negatives}` |
-| `ontology_repair` | `a`, `b`, `alignment`, `left_graph`, `right_graph`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes` | `{alignment, kept, removed, conflicts, method, optimal, loss, ...}` |
-| `ontology_integrate` | `a`, `b`, `alignment`, `left_graph`, `right_graph`, `graph`, `repair` (true), `method`, `profile`, `vocabulary` ("owl" or "skos"), `provenance`, `message` ("integrate") | the integrated snapshot's summary with `taxonomy`, `correspondences`, `repair` and `report` |
+| `ontology_repair` | `a`, `b`, `alignment`, `left_graph`, `right_graph`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes`, `max_updates` (10000), `max_facts`, `max_work` | `{alignment, kept, removed, conflicts, method, optimal, loss, ...}` |
+| `ontology_integrate` | `a`, `b`, `alignment`, `left_graph`, `right_graph`, `graph`, `repair` (true) and the options of `ontology_repair`, `vocabulary` ("owl" or "skos"), `provenance`, `message` ("integrate") | the integrated snapshot's summary with `taxonomy`, `correspondences`, `repair` and `report` |
 | `ontology_generate` | `seed` (0), `classes`, `properties`, `synonyms`, `label_noise`, `structure_noise`, `drop`, `extra`, `disjointness` | `{a, b, reference}`: two Turtle documents and the reference alignment |
 | `release` | `snapshots` ([]), `indexes` ([]), `programs` ([]) | `{released}` |
 | `handles` | | `{snapshots, indexes}`, and `programs` if there are any |
@@ -335,6 +357,10 @@ document accept `dropped` for statements that [JSON-LD or RDF/XML](rdf.md) leave
   100 entries, each `{reason, value, line, column, offset}`). As for syntax errors, line
   and column start at one, offset at zero. Column and offset count UTF-16 code units in
   `data`. If nothing was dropped, the count is zero and the list is empty.
+
+Omit `graph` in `rdf_serialize` and `rdf_canonicalize` to keep the dataset. Pass `null` for
+the default graph, a graph name, an array of these or `"union"` for all. A selection merges
+the graphs, including their reifiers, into one default graph with each triple once.
 
 For [JSON-LD 1.1](rdf.md#json-ld-11) (`jsonld`, `json-ld`, `application/ld+json`),
 the same operations accept `contexts` (absolute URL → document with `@context`, as text or an object)
@@ -440,7 +466,7 @@ objects (usable in arithmetic through `valueOf()`) and sends back as floats, so 
 never becomes the integer `1`. The same form keeps the types of conflict details (`base`, `ours`,
 `theirs`), of [Datalog](datalog.md#webassembly) facts and bindings (including `datalog_changes`,
 `datalog_timeline` and `datalog_history`), which
-can be sent back to `index_read` and `explain`, and of the rows of [standing Cypher queries](standing-queries.md)
+can be sent back to `index_read` and `index_explain`, and of the rows of [standing Cypher queries](standing-queries.md)
 (`index_read`, `standing_changes`, `standing_timeline`), where a change from `1` to `1.0` removes one
 row and adds another. The attributes of `content` and the rows of `query` and `execute` have it when
 the request says `"typed": true`: use it when you send attributes back, for example with
@@ -520,7 +546,9 @@ await run; // a StoppedError, unless it had an answer before; `g` is still there
 ```
 
 `engine.stop()` ends the worker and gives the next one the same history: it sends again the requests that
-have made the versions and the indexes in use, and of a graph that an algorithm has built its snapshot
+have made the versions, the indexes and the linear programs in use. An index that was moved is built and moved
+again, since a PageRank that was moved differs within its tolerance from one that is built anew. Of a new graph that was
+made of something else, such as the result of an algorithm or a validation report, it sends the snapshot
 bytes. Handles and version IDs are the same as before, so the page goes on as if the call had never been
 made. Meanwhile `engine.restarting` is `{done, total}`, and `engine.onrestart` is called when it changes. The calls
 that were waiting are answered after that. This works because equal requests give equal versions: a request
@@ -528,7 +556,7 @@ that fails, or succeeds without a new handle, uses up no version ID.
 
 `Engine` belongs to the Playground and is no part of the stable interface. It keeps every request that it needs
 for the history, so memory is used twice for large documents, and it takes as long to come back as the
-requests took in the first place, the runs of algorithms excepted.
+requests took in the first place, those excepted whose snapshot bytes it has.
 
 ## Limits
 

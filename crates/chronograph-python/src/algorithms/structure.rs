@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use chronograph_core as core;
 use core::algorithms as alg;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyInt, PyMapping, PyString};
+use pyo3::types::{PyDict, PyInt, PyString};
 
 use super::{
     Out, ToPy, edge_mapping, ids, node_mapping, number_of, one_or_many, opt_id, pair_refs, pairs,
@@ -66,7 +66,7 @@ macro_rules! optional_node {
 
 /// A matching given as (u, v) pairs or as a mapping {u: v} (both orientations collapse).
 fn matching_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
-    if obj.cast::<PyMapping>().is_ok() {
+    if arg::is_mapping(obj)? {
         let mut seen = std::collections::BTreeSet::new();
         for (a, b) in node_mapping(obj, "matching", |_, v| check_id(&v, "v"))? {
             seen.insert(if a <= b { (a, b) } else { (b, a) });
@@ -497,7 +497,7 @@ plain!(
 
 /// Every topological order in lexicographic order (at most ``limit``).
 #[pyfunction]
-#[pyo3(signature = (snapshot, limit = None))]
+#[pyo3(signature = (snapshot, *, limit = None))]
 fn all_topological_sorts<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
@@ -680,7 +680,8 @@ fn simple_cycles<'py>(
     #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.compute(move || alg::simple_cycles(&g, length_bound, limit))?
+    py.compute(move || alg::simple_cycles(&g, length_bound, limit))
+        .py()?
         .to_py(py)
 }
 
@@ -749,7 +750,7 @@ fn is_simple_path(
     nodes: &Bound<'_, PyAny>,
 ) -> PyResult<bool> {
     let g = snapshot.inner.clone();
-    let v = ids(nodes, "nodes")?;
+    let v = super::path_ids(nodes, "nodes")?;
     py.compute(move || alg::is_simple_path(&g, &refs(&v)))
 }
 
@@ -1016,7 +1017,7 @@ with_nodes!(
 
 /// Maximal cliques in lexicographic order (at most ``limit``).
 #[pyfunction]
-#[pyo3(signature = (snapshot, limit = None))]
+#[pyo3(signature = (snapshot, *, limit = None))]
 fn find_cliques<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,

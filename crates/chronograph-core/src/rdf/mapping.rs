@@ -11,12 +11,12 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::{Bound, Range};
 use std::sync::{Arc, OnceLock};
 
-use super::ATTRIBUTE_NAMESPACE;
 use super::check::Kind;
 use super::dataset::Labelled;
 use super::iri;
 use super::term::{Iri, Literal, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple, write_node_id};
 use super::xsd;
+use super::{ATTRIBUTE_NAMESPACE, GraphSelection};
 use crate::algorithms::frozen::{HandleIndex, NONE};
 use crate::attrs::{Attrs, Value};
 use crate::bulk::{Content, Edge, text_order};
@@ -26,6 +26,7 @@ use crate::graph::{Graph, GraphState, Snapshot};
 use crate::multi::{decode_record, record};
 use crate::sha256::{Sha256, hex};
 use crate::symbols::{Handle, Name, NamesView};
+use crate::version::descendant_path;
 
 fn invalid(msg: String) -> Error {
     Error::InvalidArgument(msg)
@@ -333,16 +334,9 @@ pub(crate) fn annotation(rows: &[Quad]) -> Option<(Quad, Attrs)> {
 
 /// Adds the labels of the blank nodes in `t`, also of those inside triple terms.
 pub(crate) fn mark_blanks(t: &Term, out: &mut HashSet<Arc<str>>) {
-    match t {
-        Term::BlankNode(b) => {
-            out.insert(b.label_arc().clone());
-        }
-        Term::Triple(tr) => {
-            mark_blanks(tr.subject(), out);
-            mark_blanks(tr.object(), out);
-        }
-        _ => {}
-    }
+    t.for_each_blank(&mut |label| {
+        out.insert(label.clone());
+    });
 }
 
 /// The record of a parallel edge of weight 1 without attributes, shared by all of them.
@@ -629,14 +623,180 @@ pub(crate) fn replace_content(g: &mut Graph, target: &Content) -> Result<()> {
 }
 
 /// The quads of the dataset a snapshot holds (see [`unfold_quads`]).
-pub(crate) fn snapshot_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
+pub(crate) fn snapshot_quads(snapshot: &Snapshot, selection: GraphSelection) -> Result<Vec<Quad>> {
     require_rdf_graph(snapshot.is_directed(), snapshot.is_multigraph())?;
-    unfold_quads(snapshot.state(), &snapshot.names())
+    unfold_quads(snapshot.state(), &snapshot.names(), selection)
 }
 
-/// The quads of the dataset a directed multigraph holds, in no particular order (without
-/// duplicates): the inverse of parsing, with annotations unfolded into blank reifiers.
-fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
+/// The error of [`snapshot_quads`] for the whole dataset, if there is one, without making the quads.
+/// If `since` is an earlier version that holds RDF, this looks at what has changed since then.
+pub(crate) fn check_snapshot(snapshot: &Snapshot, since: Option<&Snapshot>) -> Result<()> {
+    require_rdf_graph(snapshot.is_directed(), snapshot.is_multigraph())?;
+    let (state, names) = (snapshot.state(), &snapshot.names());
+    let path = since.and_then(|s| descendant_path(s.meta(), snapshot.meta()));
+    let mut nodes: Vec<Handle> = Vec::new();
+    let mut edges: Vec<(Handle, Handle, Arc<str>)> = Vec::new();
+    if let Some(path) = &path {
+        for delta in path.iter().map(|meta| &meta.delta) {
+            cancel::poll();
+            nodes.extend(delta.nodes.iter().map(|c| c.node));
+            nodes.extend(delta.node_attrs().iter().map(|c| c.node));
+            // A node can lose its last triple, or become a subject.
+            nodes.extend(delta.edges.iter().flat_map(|c| [c.u, c.v]));
+            for c in delta.edge_attrs() {
+                cancel::poll_by(4);
+                nodes.extend([c.u, c.v]);
+                edges.push((c.u, c.v, c.key.clone()));
+            }
+        }
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes.retain(|&h| state.contains(h));
+        edges.retain(|e| state.contains(e.0) && state.contains(e.1));
+    } else {
+        nodes.reserve(state.node_count());
+        state.nodes.for_each(|h, _| nodes.push(h as Handle));
+    }
+    cancel::sort_by(&mut nodes, |&a, &b| names.get(a).cmp(names.get(b)));
+    for &h in &nodes {
+        cancel::poll_by(4);
+        let id = names.get(h);
+        let kind = Kind::of(id);
+        if kind == Kind::None {
+            node_term(id)?;
+        }
+        check_node(state, h, id, kind == Kind::Resource)?;
+    }
+    let mut annotated: Vec<(Handle, Handle, Arc<str>)> = Vec::new();
+    let mut look = |u: Handle, v: Handle, key: &Arc<str>, record: &Value| {
+        cancel::poll_by(4);
+        let (s, o) = (names.get(u), names.get(v));
+        let (attrs, _, graph) = split_edge(s, o, key, record)?;
+        if let Some(g) = graph.filter(|g| Kind::of(g) != Kind::Resource) {
+            edge_graph(s, o, key, g)?;
+        }
+        if !attrs.is_empty() {
+            annotated.push((u, v, key.clone()));
+        }
+        Ok::<_, Error>(())
+    };
+    if path.is_some() {
+        cancel::sort_by(&mut edges, |a, b| {
+            let of = |e: &(Handle, Handle, Arc<str>)| (names.get(e.0), names.get(e.1));
+            of(a).cmp(&of(b)).then_with(|| a.2.cmp(&b.2))
+        });
+        edges.dedup();
+        for (u, v, key) in &edges {
+            let records = state.edge_attr_map((*u, *v));
+            if let Some(record) = records.and_then(|r| r.get(key)) {
+                look(*u, *v, key, record)?;
+            }
+        }
+    } else {
+        for &h in &nodes {
+            for a in state.out(h) {
+                for (key, record) in state
+                    .edge_attr_map((h, a.node))
+                    .iter()
+                    .flat_map(|r| r.iter())
+                {
+                    look(h, a.node, key, record)?;
+                }
+            }
+        }
+    }
+    for (u, v, key) in annotated {
+        cancel::poll_by(16);
+        let (s, o) = (names.get(u), names.get(v));
+        let records = state.edge_attr_map((u, v)).expect("seen above");
+        let (attrs, predicate, graph) = split_edge(s, o, &key, &records[&key])?;
+        let quad = Quad {
+            subject: node_term(s)?,
+            predicate: Iri::unchecked(predicate.into()),
+            object: node_term(o)?,
+            graph: graph.map(|g| edge_graph(s, o, &key, g)).transpose()?,
+        };
+        reifier_triples(&quad, &attrs).map_err(invalid)?;
+    }
+    Ok(())
+}
+
+fn node_term(id: &str) -> Result<Term> {
+    Term::from_node_id(id).map_err(|e| {
+        invalid(format!(
+            "node {id:?} is not an RDF term, so this graph cannot be written as RDF: {e}"
+        ))
+    })
+}
+
+/// An error unless the node can be one of an RDF graph, where its ID is a term and `resource` says
+/// whether that can be a subject.
+fn check_node(state: &GraphState, h: Handle, id: &str, resource: bool) -> Result<()> {
+    if state.node_attr_map(h).is_some() {
+        return Err(invalid(format!(
+            "node {id:?} has attributes; RDF has no place for node attributes (store them as \
+             triples instead)"
+        )));
+    }
+    if state.out(h).is_empty() && state.inc(h).is_empty() {
+        return Err(invalid(format!(
+            "node {id:?} has no triples; an RDF graph cannot hold an isolated node"
+        )));
+    }
+    if !state.out(h).is_empty() && !resource {
+        return Err(invalid(format!(
+            "node {id:?} has outgoing edges, but only IRIs and blank nodes can be subjects"
+        )));
+    }
+    Ok(())
+}
+
+/// The attributes, the predicate and the name of the graph of the parallel edge from `u` to `v`, the
+/// name as it is in the key (see [`edge_graph`]).
+#[allow(clippy::type_complexity)]
+fn split_edge<'a>(
+    u: &str,
+    v: &str,
+    key: &'a str,
+    record: &Value,
+) -> Result<(Arc<Attrs>, &'a str, Option<&'a str>)> {
+    let Some((weight, attrs)) = decode_record(record) else {
+        return Err(invalid(format!(
+            "edge ({u:?}, {v:?}) has an invalid record {key:?}"
+        )));
+    };
+    if weight != 1 {
+        return Err(invalid(format!(
+            "parallel edge ({u:?}, {v:?}, {key:?}) has weight {weight}; RDF triples are edges of \
+             weight 1"
+        )));
+    }
+    let (predicate, graph) = split_key(key);
+    if !iri::is_absolute(predicate) {
+        return Err(invalid(format!(
+            "parallel edge ({u:?}, {v:?}) has key {key:?}, which is not a predicate IRI \
+             (optionally followed by a space and a graph name)"
+        )));
+    }
+    Ok((attrs, predicate, graph))
+}
+
+fn edge_graph(u: &str, v: &str, key: &str, graph: &str) -> Result<Term> {
+    graph_name(graph).map_err(|_| {
+        invalid(format!(
+            "parallel edge ({u:?}, {v:?}) has key {key:?}, whose graph name {graph:?} is not an \
+             IRI or a blank node"
+        ))
+    })
+}
+
+/// The inverse of parsing, with annotations unfolded into blank reifiers. Merging
+/// graphs can introduce duplicates; `Dataset::from_quads` removes them.
+fn unfold_quads(
+    state: &GraphState,
+    names: &NamesView,
+    selection: GraphSelection,
+) -> Result<Vec<Quad>> {
     let mut terms: HashMap<Handle, Term> = HashMap::with_capacity(state.node_count());
     let mut handles: Vec<Handle> = Vec::with_capacity(state.node_count());
     state.nodes.for_each(|h, _| handles.push(h as Handle));
@@ -645,31 +805,17 @@ fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
     for &h in &handles {
         cancel::poll_by(4);
         let id = names.get(h);
-        let term = Term::from_node_id(id).map_err(|e| {
-            invalid(format!(
-                "node {id:?} is not an RDF term, so this graph cannot be written as RDF: {e}"
-            ))
-        })?;
-        if state.node_attr_map(h).is_some() {
-            return Err(invalid(format!(
-                "node {id:?} has attributes; RDF has no place for node attributes (store them as \
-                 triples instead)"
-            )));
-        }
-        if state.out(h).is_empty() && state.inc(h).is_empty() {
-            return Err(invalid(format!(
-                "node {id:?} has no triples; an RDF graph cannot hold an isolated node"
-            )));
-        }
-        if !state.out(h).is_empty() && !term.is_resource() {
-            return Err(invalid(format!(
-                "node {id:?} has outgoing edges, but only IRIs and blank nodes can be subjects"
-            )));
-        }
+        let term = node_term(id)?;
+        check_node(state, h, id, term.is_resource())?;
         mark_blanks(&term, &mut labels);
         terms.insert(h, term);
     }
-    let mut quads: Vec<Quad> = Vec::with_capacity(state.edge_count);
+    let whole = matches!(selection, GraphSelection::Dataset);
+    let mut quads: Vec<Quad> = if matches!(selection, GraphSelection::Selected(_)) {
+        Vec::new()
+    } else {
+        Vec::with_capacity(state.edge_count)
+    };
     let mut annotated: Vec<(Quad, Arc<Attrs>)> = Vec::new();
     let mut graphs: HashMap<String, Term> = HashMap::new();
     for &h in &handles {
@@ -681,51 +827,39 @@ fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
                 .unwrap_or_default();
             for (key, rec) in records.iter() {
                 cancel::poll_by(4);
-                let Some((weight, attrs)) = decode_record(rec) else {
-                    return Err(invalid(format!(
-                        "edge ({u:?}, {v:?}) has an invalid record {key:?}"
-                    )));
-                };
-                if weight != 1 {
-                    return Err(invalid(format!(
-                        "parallel edge ({u:?}, {v:?}, {key:?}) has weight {weight}; RDF triples \
-                         are edges of weight 1"
-                    )));
-                }
-                let (predicate, graph) = split_key(key);
-                if !iri::is_absolute(predicate) {
-                    return Err(invalid(format!(
-                        "parallel edge ({u:?}, {v:?}) has key {key:?}, which is not a predicate \
-                         IRI (optionally followed by a space and a graph name)"
-                    )));
-                }
+                let (attrs, predicate, graph) = split_edge(u, v, key, rec)?;
                 let graph = match graph {
                     None => None,
                     Some(g) => Some(match graphs.get(g) {
                         Some(t) => t.clone(),
                         None => {
-                            let t = graph_name(g).map_err(|_| {
-                                invalid(format!(
-                                    "parallel edge ({u:?}, {v:?}) has key {key:?}, whose graph \
-                                     name {g:?} is not an IRI or a blank node"
-                                ))
-                            })?;
+                            let t = edge_graph(u, v, key, g)?;
                             mark_blanks(&t, &mut labels);
                             graphs.insert(g.to_string(), t.clone());
                             t
                         }
                     }),
                 };
-                let quad = Quad {
+                let selected = selection.contains(graph.as_ref());
+                if !selected && attrs.is_empty() {
+                    continue;
+                }
+                let mut quad = Quad {
                     subject: terms[&h].clone(),
                     predicate: Iri::unchecked(predicate.into()),
                     object: terms[&a.node].clone(),
                     graph,
                 };
+                // Reifier labels depend on the original graph name and all occupied labels.
                 if !attrs.is_empty() {
                     annotated.push((quad.clone(), attrs));
                 }
-                quads.push(quad);
+                if selected {
+                    if !whole {
+                        quad.graph = None;
+                    }
+                    quads.push(quad);
+                }
             }
         }
     }
@@ -733,14 +867,17 @@ fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
         cancel::poll_by(16);
         let (label, triples) =
             reifier(&quad, &attrs, |label| labels.contains(label)).map_err(invalid)?;
-        let subject = Term::blank_unchecked(label.clone());
+        labels.insert(label.clone());
+        if !selection.contains(quad.graph()) {
+            continue;
+        }
+        let subject = Term::blank_unchecked(label);
         quads.extend(triples.into_iter().map(|(predicate, object)| Quad {
             subject: subject.clone(),
             predicate,
             object,
-            graph: quad.graph.clone(),
+            graph: if whole { quad.graph.clone() } else { None },
         }));
-        labels.insert(label);
     }
     Ok(quads)
 }
@@ -752,6 +889,12 @@ pub(crate) fn attribute_triples(attrs: &Attrs) -> impl Iterator<Item = (String, 
         let predicate = key_to_iri(key).unwrap_or_else(|_| key.to_string());
         (predicate, value_to_literal(value).ok().map(Term::Literal))
     })
+}
+
+/// Whether attributes can be an annotation.
+pub(crate) fn is_annotation(attrs: &Attrs) -> bool {
+    let mut attrs = attrs.iter();
+    attrs.all(|(key, value)| key_to_iri(key).is_ok() && value_to_literal(value).is_ok())
 }
 
 /// The label of a reifier, and the predicates and objects of its triples, `rdf:reifies` first.

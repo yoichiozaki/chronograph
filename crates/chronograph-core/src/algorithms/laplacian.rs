@@ -15,6 +15,7 @@
 //! The eigenvalue 0 of each component comes out exactly, as the column that does not exist.
 //! About ten sweeps of `O(n^3)` time, `O(n^2)` memory.
 
+use super::memory::dense;
 use super::portable::dot;
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
@@ -36,7 +37,7 @@ pub(super) struct Mode {
 /// (row-major, the diagonal ignored), `D` the diagonal matrix of their row sums and `S` that of
 /// `scale`, which is positive for every node with a conductance.
 pub(super) fn modes(c: Vec<f64>, scale: &[f64]) -> Result<Modes> {
-    let mut pairs = orthogonalized(factor(c, scale))?;
+    let mut pairs = orthogonalized(factor(c, scale)?)?;
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut modes = Modes {
         values: Vec::with_capacity(pairs.len()),
@@ -54,7 +55,7 @@ pub(super) fn modes(c: Vec<f64>, scale: &[f64]) -> Result<Modes> {
 /// The columns of `G` with `S (D - C) S = G G^T`, one per node but the last of each component.
 /// The pivot is the largest diagonal entry left, which keeps `G` well conditioned but for the
 /// lengths of its columns.
-fn factor(mut c: Vec<f64>, scale: &[f64]) -> Vec<Vec<f64>> {
+fn factor(mut c: Vec<f64>, scale: &[f64]) -> Result<Vec<Vec<f64>>> {
     let ticker = Ticker::new();
     let n = scale.len();
     for i in 0..n {
@@ -82,7 +83,7 @@ fn factor(mut c: Vec<f64>, scale: &[f64]) -> Vec<Vec<f64>> {
         let root = diagonal.sqrt();
         let (rest, row) = c.split_at_mut(last * n);
         let row = &row[..last];
-        let mut column = vec![0.0; n];
+        let mut column = dense(1, n, 0.0)?;
         column[node[last]] = scale[node[last]] * root;
         for (i, &x) in row.iter().enumerate().filter(|&(_, &x)| x > 0.0) {
             ticker.tick_by(1 + last / 32);
@@ -97,7 +98,7 @@ fn factor(mut c: Vec<f64>, scale: &[f64]) -> Vec<Vec<f64>> {
         }
         columns.push(column);
     }
-    columns
+    Ok(columns)
 }
 
 /// Rotates pairs of columns until all of them are orthogonal to each other. Returns each with its

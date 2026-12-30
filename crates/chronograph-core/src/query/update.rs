@@ -7,17 +7,18 @@ use std::sync::Arc;
 
 use super::analysis::{connections_in, mentioned};
 use super::eval::{Cx, Scope};
-use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment};
+use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment, Wanted};
+use super::links::Trail;
+use super::lists::List;
 use super::matcher::{ClausePlan, Matcher, NamedPath, Step};
-use super::seek;
+use super::seek::{self, Asked};
 use super::store::{EdgeState, Store};
 use super::syntax::{BinOp, Clause, ClauseKind, Dir, Expr, NodePat, Pattern, RemoveItem, SetItem};
-use super::value::{Slots, Trail, V, equal, err, labels};
+use super::value::{Bound, Slots, V, equal, err, labels};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value, check_value};
 use crate::cancel::{Large, Ticker, poll};
 use crate::error::{Error, Result};
-use crate::lookup::Kind;
 
 /// The attribute that holds a node's labels when a statement adds them.
 const LABELS: &str = "labels";
@@ -65,7 +66,7 @@ pub(crate) enum WriteOp<'q> {
 }
 
 impl WriteOp<'_> {
-    fn layout(&self) -> usize {
+    pub(crate) fn layout(&self) -> usize {
         match self {
             WriteOp::Create { layout, .. }
             | WriteOp::Merge { layout, .. }
@@ -76,8 +77,26 @@ impl WriteOp<'_> {
         }
     }
 
+    /// The slots of the variables that the clause binds, in order.
+    pub(crate) fn binds(&self) -> Vec<usize> {
+        let patterns = match self {
+            WriteOp::Create { patterns, .. } => &patterns[..],
+            WriteOp::Merge { pattern, .. } => std::slice::from_ref(pattern),
+            _ => &[],
+        };
+        let mut binds = Vec::new();
+        for p in patterns {
+            let nodes = p.nodes.iter().filter(|node| node.create);
+            binds.extend(nodes.filter_map(|node| node.slot));
+            binds.extend(p.rels.iter().filter_map(|rel| rel.slot));
+            binds.extend(p.path);
+        }
+        binds.sort_unstable();
+        binds
+    }
+
     /// Adds the indexes that the lookups of the clause can use.
-    pub(crate) fn kinds(&self, out: &mut Vec<Kind>) {
+    pub(crate) fn kinds(&self, out: &mut Asked) {
         match self {
             WriteOp::Merge { matcher, .. } => matcher.kinds(out),
             WriteOp::Foreach { body, .. } => body.kinds(out),
@@ -204,14 +223,14 @@ fn plan_create<'q>(
                      properties)"
                 )));
             }
-            let slot = planner.declare(plan, seg, &pat.var, "node")?;
+            let slot = planner.declare(plan, seg, &pat.var, Bound::Node)?;
             return Ok(NodeSpec {
                 slot,
                 create: false,
                 pat,
             });
         }
-        let slot = planner.declare(plan, seg, &pat.var, "node")?;
+        let slot = planner.declare(plan, seg, &pat.var, Bound::Node)?;
         Ok(NodeSpec {
             slot,
             create: true,
@@ -251,7 +270,7 @@ fn plan_create<'q>(
             }
             planner.check_expr(e, Names::of(layout))?;
         }
-        let slot = planner.declare(plan, seg, &rel.var, "relationship")?;
+        let slot = planner.declare(plan, seg, &rel.var, Bound::Relationship)?;
         rels.push(RelSpec {
             slot,
             ty: &rel.types[0],
@@ -359,27 +378,21 @@ fn plan_merge<'q>(
     refuse_connections(pattern)?;
     let rows = &plan.layouts[layout];
     let slot = |v: &Option<String>| v.as_ref().map(|v| rows.slots[v]);
-    let mut steps = vec![Step::Start {
-        pat: &pattern.start,
-        slot: slot(&pattern.start.var),
-        access: seek::Access::default(),
-    }];
+    let mut steps = vec![Step::start(&pattern.start, slot(&pattern.start.var))];
     for (rel, node) in &pattern.steps {
-        steps.push(Step::Expand {
-            rel,
-            node,
-            rel_slot: slot(&rel.var),
-            node_slot: slot(&node.var),
-            shortest: None,
-        });
+        let slots = [slot(&rel.var), slot(&node.var)];
+        steps.push(Step::expand(rel, node, slots, None));
     }
     let after: Vec<Vec<_>> = (0..steps.len()).map(|_| Vec::new()).collect();
     seek::Planner {
         seg,
         params: planner.params,
+        imports: &planner.imports,
+        paths: &[],
         slots: &rows.slots,
         bound,
         weights: true,
+        limited: planner.limited,
     }
     .plan(&mut steps, &after);
     Ok(WriteOp::Merge {
@@ -508,8 +521,9 @@ fn deletable(e: &Expr) -> Deletable {
         | Expr::IsNull(..)
         | Expr::HasLabels(..)
         | Expr::Quantified { .. }
-        | Expr::Exists(..) => Nothing,
-        Expr::Collect(_, query) => match query.clauses.last().map(|c| &c.kind) {
+        | Expr::Exists(..)
+        | Expr::Count(..) => Nothing,
+        Expr::Collect(_, query) => match query.clauses().last().map(|c| &c.kind) {
             Some(ClauseKind::Return(p)) => deletable(&p.items[0].0),
             _ => Nothing,
         },
@@ -560,6 +574,7 @@ fn plan_foreach<'q>(
     let reads = reads.map(|(slot, _)| slot).collect();
     let mut inner = rows.names.clone();
     inner.push(var.to_owned());
+    let inner = inner.into_iter().map(|name| (name, None)).collect();
     let (body, _) = planner.clauses(body, inner)?;
     Ok(WriteOp::Foreach {
         layout,
@@ -692,6 +707,31 @@ pub(super) fn weight_of(value: &Option<Value>) -> Result<u64> {
     }
 }
 
+fn record_labels<'a>(
+    scope: &Scope<'_>,
+    clause: &str,
+    var: &str,
+    labels: &[String],
+    record: impl FnOnce(u32) -> &'a mut Vec<Arc<str>>,
+) -> Result<()> {
+    let node = match element(scope.value(var)?.clone(), clause)? {
+        None => return Ok(()),
+        Some(Elem::Node(n)) => n,
+        Some(Elem::Edge(..)) => {
+            return Err(err(format!(
+                "{clause} {var}:...: labels belong to nodes, and `{var}` is a relationship"
+            )));
+        }
+    };
+    let list = record(node);
+    for label in labels {
+        if !list.iter().any(|x| **x == **label) {
+            list.push(Arc::from(label.as_str()));
+        }
+    }
+    Ok(())
+}
+
 impl Changes {
     /// Records `key := value`, refusing a different value for the same property.
     fn assign(&mut self, store: &Store, e: Elem, key: &str, value: Option<Value>) -> Result<()> {
@@ -801,23 +841,7 @@ impl Changes {
                 Ok(())
             }
             SetPlan::Labels { var, labels } => {
-                match element(scope.value(var)?.clone(), "SET")? {
-                    None => {}
-                    Some(Elem::Node(n)) => {
-                        let list = self.add.record(n);
-                        for l in labels.iter() {
-                            if !list.iter().any(|x| **x == **l) {
-                                list.push(Arc::from(l.as_str()));
-                            }
-                        }
-                    }
-                    Some(Elem::Edge(..)) => {
-                        return Err(err(format!(
-                            "SET {var}:...: labels belong to nodes, and `{var}` is a relationship"
-                        )));
-                    }
-                }
-                Ok(())
+                record_labels(scope, "SET", var, labels, |n| self.add.record(n))
             }
         }
     }
@@ -838,24 +862,9 @@ impl Changes {
                 self.assign(cx.view, e, key, None)
             }
             RemovePlan::Labels { var, labels } => {
-                match element(scope.value(var)?.clone(), "REMOVE")? {
-                    None => {}
-                    Some(Elem::Node(n)) => {
-                        let list = self.remove.entry(n).or_default();
-                        for l in labels.iter() {
-                            if !list.iter().any(|x| **x == **l) {
-                                list.push(Arc::from(l.as_str()));
-                            }
-                        }
-                    }
-                    Some(Elem::Edge(..)) => {
-                        return Err(err(format!(
-                            "REMOVE {var}:...: labels belong to nodes, and `{var}` is a \
-                             relationship"
-                        )));
-                    }
-                }
-                Ok(())
+                record_labels(scope, "REMOVE", var, labels, |n| {
+                    self.remove.entry(n).or_default()
+                })
             }
         }
     }
@@ -1142,7 +1151,7 @@ fn create_row(
         edges.push(key);
     }
     if let Some(s) = pattern.path {
-        row[s] = Some(V::Path(Trail::new(ends[0], edges).into()));
+        row[s] = Some(V::Path(Trail::along(ends[0], edges)));
     }
     Ok(())
 }
@@ -1154,7 +1163,7 @@ struct Forget {
     since: u64,
     /// The lists and maps that several values share, by address, and what has become of them, so that
     /// the values share that, too. (As long as an old one is kept, nothing else gets its address.)
-    renewed: HashMap<usize, (V, V)>,
+    renewed: HashMap<(usize, u32), (V, V)>,
     /// How many deletions there were then.
     at: u64,
 }
@@ -1194,8 +1203,11 @@ impl Forget {
             V::Node(n) if !store.node_alive(*n) => *v = V::Null,
             V::Edge(a, b) if store.edge_deleted_since((*a, *b), self.since) => *v = V::Null,
             V::Path(path)
-                if !path.nodes.iter().all(|&n| store.node_alive(n))
-                    || (path.edges.iter()).any(|&e| store.edge_deleted_since(e, self.since)) =>
+                if !store.node_alive(path.start)
+                    || path.links.back().any(|link| {
+                        !store.node_alive(link.node)
+                            || store.edge_deleted_since(link.edge, self.since)
+                    }) =>
             {
                 *v = V::Null;
             }
@@ -1221,6 +1233,10 @@ impl Forget {
 
     fn parts(&mut self, v: &mut V, store: &Store) {
         match v {
+            V::List(List::Trail(part))
+                if !part
+                    .back()
+                    .any(|link| store.edge_deleted_since(link.edge, self.since)) => {}
             V::List(items) => {
                 let items = items.make_mut();
                 items.iter_mut().for_each(|x| self.within(x, store));
@@ -1239,7 +1255,10 @@ impl Forget {
 fn deleted_in(v: &V, nodes: &mut RowNodes<()>, edges: &mut BTreeSet<(u32, u32)>) -> Result<()> {
     match v {
         V::Null => Ok(()),
-        V::List(items) => items.iter().try_for_each(|x| deleted_in(x, nodes, edges)),
+        V::List(items) => {
+            let items = items.items();
+            items.iter().try_for_each(|x| deleted_in(x, nodes, edges))
+        }
         V::Node(n) => {
             nodes.record(*n);
             Ok(())
@@ -1249,10 +1268,11 @@ fn deleted_in(v: &V, nodes: &mut RowNodes<()>, edges: &mut BTreeSet<(u32, u32)>)
             Ok(())
         }
         V::Path(path) => {
-            for &n in &path.nodes {
+            // (The first one that keeps a relationship is the one that an error names.)
+            for n in path.nodes() {
                 nodes.record(n);
             }
-            edges.extend(&path.edges);
+            edges.extend(path.links.back().map(|link| link.edge));
             Ok(())
         }
         other => Err(err(format!(
@@ -1451,7 +1471,7 @@ fn foreach_rows(
             .eval(list, &Scope::new(row, at.slots()), None)?
         {
             V::Null => Vec::new(),
-            V::List(items) => items.into_inner(),
+            V::List(items) => items.into_items().into_inner(),
             other => {
                 return Err(err(format!(
                     "FOREACH needs a list, got a {}",
@@ -1491,10 +1511,11 @@ fn foreach_rows(
 /// Runs every part of a planned statement on `store`, clause by clause: the reading clauses of
 /// a part stream rows (see [`run_reads`](super::exec::run_reads)), and each clause that changes
 /// the graph receives every row before it applies its changes, so the clauses after it read the
-/// changed graph. Returns the values of `RETURN`.
+/// changed graph. Answers of subqueries are kept while clauses read, and forgotten when one changes the
+/// graph. Returns the values of `RETURN`.
 pub(crate) fn run(
     store: &mut Store,
-    program: &Program<'_>,
+    program: &mut Program<'_>,
     params: &BTreeMap<String, Value>,
 ) -> Result<Vec<Vec<V>>> {
     let mut results = Large::new(Vec::new());
@@ -1502,18 +1523,20 @@ pub(crate) fn run(
         let mut rows = vec![super::exec::unit_row(part)];
         let mut start = 0;
         loop {
+            program.kept = program.unasked();
             let cx = Cx {
                 view: &*store,
                 params,
-                program: Some(program),
+                program: Some(&*program),
             };
             let (end, reached) =
-                super::exec::run_reads(&cx, part, start, rows, &mut results, false)?;
+                super::exec::run_reads(&cx, part, start, rows, &mut results, Wanted::All)?;
             let Some(Op::Write(op)) = part.ops.get(end) else {
                 break;
             };
             #[cfg(test)]
             probes::REACHED.set(reached.clone());
+            program.kept = None;
             rows = apply(store, program, params, part, op, reached)?;
             start = end + 1;
         }

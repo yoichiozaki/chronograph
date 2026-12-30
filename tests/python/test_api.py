@@ -536,6 +536,8 @@ class Ownership(unittest.TestCase):
             self.failure(self.merge),
             self.failure(lambda: cg.topological_sort(s)),
             self.failure(lambda: algorithms.johnson(debt)),
+            self.failure(lambda: algorithms.linear_program([1], [([2], ">=", 1)], integers=[0], max_nodes=1)),
+            self.failure(lambda: algorithms.louvain_communities(u, max_moves=0)),
         ]
 
     def data(self) -> list[Callable[[], object]]:
@@ -576,10 +578,13 @@ class Ownership(unittest.TestCase):
             its["version_id"] = getattr(obj, "version_id", None)
             if isinstance(obj, cg.StandingQuery):
                 its["other"] = obj.at(self.later)
-            elif isinstance(obj, (sparql.StandingQuery, ontology.Reasoner, shacl.Validator)):
+            elif isinstance(obj, (sparql.StandingQuery, ontology.Reasoner)):
                 its["versions"] = [obj.snapshot]
             elif isinstance(obj, cg.Diff):
                 its["other"] = obj.inverse()
+            elif isinstance(obj, shacl.Validator):
+                its |= {"node": "http://ex/tom", "shape": "http://ex/S", "result": obj.results[0]}
+                its["versions"] = [obj.snapshot]
             elif isinstance(obj, algorithms.LinearProgramResult):
                 its |= {"program": self.programs[obj.status != "optimal"], "variable": 0, "constraint": 0}
             elif isinstance(obj, algorithms.MulticommodityFlowResult):
@@ -626,8 +631,9 @@ class Ownership(unittest.TestCase):
                 *("triples", "equivalent_classes", "explain", "explain_unsatisfiable", "explain_inconsistency"),
                 "timeline",
             },
-            "Validator": {"results", "stats", "timeline"},
+            "Validator": {"results", "stats", "timeline", "focus_node_counts", "severity_counts"},
             "MergeConflictError": {"conflicts"},
+            "ConvergenceError": {"best_x", "best_communities"},
         }.items():
             self.assertLessEqual(names, found[kind], kind)
 
@@ -643,6 +649,7 @@ class Ownership(unittest.TestCase):
         covered |= {cg.ReplayConflictError}  # a MergeConflictError
         # Not values: a workspace, repositories and what belongs to them.
         covered |= {cg.Graph, cg.Repository, cg.RemoteRepository, cg.RepositoryServer, cg.Transaction, cg.CommitInfo}
+        covered |= {cg.Push}
         for module in (cg, algorithms, rdf, sparql, shacl, ontology):
             for name in module.__all__:
                 cls = getattr(module, name)
@@ -754,7 +761,11 @@ class Interpreter(unittest.TestCase):
             lambda: cg.DatalogChanges(),  # type: ignore[call-arg]
             lambda: cg.CommitInfo(),  # type: ignore[call-arg]
             lambda: cg.GcReport(),  # type: ignore[call-arg]
+            lambda: cg.PackReport(),  # type: ignore[call-arg]
+            lambda: cg.VerifyReport(),  # type: ignore[call-arg]
+            lambda: cg.RepairReport(),  # type: ignore[call-arg]
             lambda: cg.RepositoryServer(),  # type: ignore[call-arg]
+            lambda: cg.Push(),  # type: ignore[call-arg]
             lambda: cg.Transaction(),  # type: ignore[call-arg]
         ]
         for call in calls:

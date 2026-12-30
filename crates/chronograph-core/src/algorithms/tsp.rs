@@ -8,12 +8,11 @@
 //! complete graph's edge weights.
 
 use super::frozen::Frozen;
+use super::memory::{check_dense, dense, square};
 use super::portable::exp;
 use super::rng::Rng;
 use super::search::{INF, search};
-use super::{
-    Path, check_dense, not_connected, require_directed, require_undirected, square, to_ids,
-};
+use super::{Path, not_connected, require_directed, require_undirected, to_ids};
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -496,22 +495,22 @@ pub fn traveling_salesman_problem(
     if k <= 1 {
         return Ok(to_ids(&g, chosen));
     }
-    // A distance and a predecessor for every source and node, and the matrix below.
-    check_dense(k, g.n(), 2 * size_of::<u128>() + size_of::<u32>())?;
-    let trees: Vec<_> = chosen
-        .iter()
-        .map(|&s| search(&g, &[s], weighted, false, None, None))
-        .collect();
-    let mut d = vec![0u128; k * k];
+    // A distance for every two of them, and a predecessor for every source and node.
+    let n = g.n();
+    check_dense(k, n, size_of::<u128>() + size_of::<u32>())?;
+    let mut d = square(k, 0u128)?;
+    let mut pred = dense(k, n, 0u32)?;
     for i in 0..k {
         g.tick_by(1 + k / 32);
+        let tree = search(&g, &[chosen[i]], weighted, false, None, None);
         for j in 0..k {
-            let x = trees[i].dist[chosen[j]];
+            let x = tree.dist[chosen[j]];
             if x == INF {
                 return Err(not_connected(&g));
             }
             d[i * k + j] = x;
         }
+        pred[i * n..(i + 1) * n].copy_from_slice(&tree.pred);
     }
     let dist = Dist { k, d };
     let mut tour = solve(&dist, method, g.directed, 0, cycle, seed)?;
@@ -536,7 +535,7 @@ pub fn traveling_salesman_problem(
         let mut x = chosen[b];
         while x != chosen[a] {
             g.tick();
-            x = trees[a].pred[x] as usize;
+            x = pred[a * n + x] as usize;
             piece.push(x);
         }
         piece.reverse();
@@ -556,7 +555,7 @@ fn complete_matrix(g: &Frozen, weighted: bool) -> Result<Dist> {
     if (g.edges - loops) as u64 != pairs {
         return Err(Error::InvalidArgument("the graph must be complete".into()));
     }
-    let mut d = square(k, 0u128, 1)?;
+    let mut d = square(k, 0u128)?;
     for u in 0..k {
         g.tick_by(1 + k / 8);
         for (&v, &w) in g.out(u).iter().zip(g.out_w(u)) {

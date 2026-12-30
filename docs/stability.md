@@ -40,7 +40,7 @@ The following are **public API** and follow the policy above:
   `FlowStats`, `SpanningForestStats`, `DominatorStats`, `PageRankStats`, `LocalStats`,
   `StorageFootprint`, `SsspOptions`, `ConnectivityOptions`, `PageRankOptions`, `DatalogOptions`,
   `DatalogStats`, `DatalogChanges`, `StandingOptions`, `StandingStats`, `QueryChanges`,
-  `QueryHistory`, `RowSpan`, `HistoryStats`, `Resolution`, `ServerOptions`, `GcOptions`, `GcReport` and
+  `QueryHistory`, `RowSpan`, `HistoryStats`, `Resolution`, `ServerOptions`, `Push`, `GcOptions`, `GcReport`, `PackOptions`, `PackReport`, `VerifyReport`, `RepairReport` and
   `CommitInfo`, and in the modules `rdf::Format`, `datalog::{Step, StepKind}`, `shacl::{ShaclStats, ValidationChanges}` and the option, result and
   report types of `ontology`.
 - Results: values, the determinism rules (ID order, tie breaking, lexicographically smallest
@@ -68,6 +68,17 @@ marked internal.
 | Wheels | `cp311-abi3` (GIL 3.11–3.14), `cp314-cp314t`, `cp315-abi3.abi3t` (GIL and free-threaded 3.15+) | built and installed in fresh environments per interpreter by `scripts/verify.py --profile dist` |
 | Rust (`chronograph-core`) | MSRV 1.88; development toolchain 1.100.1 | the job `gpu_msrv` of CI and every native job |
 | Operating systems | Linux (glibc, x86_64 and aarch64), Windows (x86_64), macOS (arm64) | CI |
+
+The [release candidate](release-checklist.md#release-candidate) builds all three wheel families
+above for each target below. These are the planned release files, not a claim that the full CI
+suite runs on every target.
+
+| System | Architectures | Minimum for the wheel |
+|---|---|---|
+| Linux, glibc | x86_64, aarch64 | glibc 2.28 (`manylinux_2_28`) |
+| Linux, musl | x86_64, aarch64 | musl 1.2 (`musllinux_1_2`) |
+| macOS | arm64, x86_64 | macOS 11.0 |
+| Windows | x86_64, arm64 | native 64-bit CPython of the same architecture |
 
 Subinterpreters (including `concurrent.interpreters`), PyPy, CPython ≤ 3.10 and 32-bit platforms
 are not supported. A version or platform counts as

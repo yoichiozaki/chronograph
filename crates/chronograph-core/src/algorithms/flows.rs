@@ -53,6 +53,29 @@ impl Network {
         id
     }
 
+    /// Puts the arcs of every node in the order of the nodes that they lead to, those of the edges that come to it
+    /// included. Of two arcs to the same node, the one of the edge from the smaller node is the first.
+    fn sort_rows(&mut self) {
+        let ticker = Ticker::new();
+        let mut row = Vec::new();
+        for x in 0..self.head.len() {
+            let mut e = self.head[x];
+            while e != END {
+                row.push(e);
+                e = self.next[e];
+            }
+            ticker.tick_by(1 + row.len());
+            // (An even arc runs along its edge, an odd one back.)
+            let key = |e: usize| (self.to[e], if e.is_multiple_of(2) { x } else { self.to[e] });
+            cancel::sort_by(&mut row, |&a, &b| key(a).cmp(&key(b)));
+            self.head[x] = END;
+            for e in row.drain(..).rev() {
+                self.next[e] = self.head[x];
+                self.head[x] = e;
+            }
+        }
+    }
+
     fn bfs(&mut self, s: usize, t: usize) -> bool {
         self.level.iter_mut().for_each(|l| *l = usize::MAX);
         self.level[s] = 0;
@@ -170,15 +193,8 @@ impl Network {
 fn network(g: &Frozen, unit: bool) -> (Network, Vec<(usize, usize, usize)>) {
     let mut net = Network::new(g.n());
     let mut arcs = Vec::new();
-    // add prepends both residual arcs. Descending unordered endpoint pairs give each
-    // row ascending neighbors, including reverse arcs of incoming directed edges.
-    let mut edges = g.edge_list();
-    if g.directed {
-        cancel::sort_by(&mut edges, |&(u, v, _), &(x, y, _)| {
-            (u.min(v), u.max(v), u).cmp(&(x.min(y), x.max(y), x))
-        });
-    }
-    for (u, v, w) in edges.into_iter().rev() {
+    // (`add` puts an arc before the others of its node.)
+    for (u, v, w) in g.edge_list().into_iter().rev() {
         g.tick();
         if u == v {
             continue;
@@ -188,6 +204,18 @@ fn network(g: &Frozen, unit: bool) -> (Network, Vec<(usize, usize, usize)>) {
         arcs.push((u, v, id));
     }
     (net, arcs)
+}
+
+/// A maximum flow whose searches go to the smallest node first, so that it does not depend on how the graph was
+/// made: its value, and the network and its edges after it. Only the flow on the edges needs that. The value and the
+/// side of the source are the same for every maximum flow.
+fn ordered_flow(g: &Frozen, s: usize, t: usize) -> (u128, Network, Vec<(usize, usize, usize)>) {
+    let (mut net, arcs) = network(g, false);
+    // (The rows of an undirected graph are in order.)
+    if g.directed {
+        net.sort_rows();
+    }
+    (net.max_flow(s, t, u128::MAX), net, arcs)
 }
 
 /// Maximum flow from `source` to `sink` with edge weights as capacities: the flow value and the
@@ -200,8 +228,7 @@ pub fn maximum_flow(
     let g = snapshot.frozen();
     let (s, t) = (g.index(source)?, g.index(sink)?);
     distinct(s, t)?;
-    let (mut net, arcs) = network(&g, false);
-    let value = net.max_flow(s, t, u128::MAX);
+    let (value, net, arcs) = ordered_flow(&g, s, t);
     Ok((value, flow_edges(&g, &net, arcs)))
 }
 
@@ -245,8 +272,7 @@ pub fn maximum_flow_minimum_cut(
     let g = snapshot.frozen();
     let (s, t) = (g.index(source)?, g.index(sink)?);
     distinct(s, t)?;
-    let (mut net, arcs) = network(&g, false);
-    let value = net.max_flow(s, t, u128::MAX);
+    let (value, net, arcs) = ordered_flow(&g, s, t);
     let cut = cut_sides(&g, &net, s);
     Ok((value, flow_edges(&g, &net, arcs), cut))
 }
@@ -325,8 +351,10 @@ fn global_edge_cut(g: &Frozen) -> (usize, Vec<(usize, usize)>) {
     } else {
         (1..n).map(|v| (0, v)).collect()
     };
+    let (mut net, arcs) = network(g, true);
+    let unused = net.cap.clone();
     for (a, b) in pairs {
-        let (mut net, arcs) = network(g, true);
+        net.cap.copy_from_slice(&unused);
         let f = net.max_flow(a, b, best.0 as u128) as usize;
         if f < best.0 {
             best = (f, crossing(g, &net, &arcs, a));
@@ -386,11 +414,6 @@ fn split_network(g: &Frozen, edge_cap: u128) -> Network {
     net
 }
 
-fn local_node_connectivity(g: &Frozen, s: usize, t: usize, limit: u128) -> usize {
-    let n = g.n();
-    split_network(g, 1).max_flow(s + n, t, limit) as usize
-}
-
 /// Node connectivity: the fewest nodes whose removal disconnects `t` from `s` (internally
 /// disjoint paths; an edge between them counts as one path), or with neither given the whole
 /// graph (Esfahanian–Hakimi; `n - 1` for a complete graph).
@@ -400,7 +423,7 @@ pub fn node_connectivity(snapshot: &Snapshot, s: Option<&str>, t: Option<&str>) 
         (Some(s), Some(t)) => {
             let (a, b) = (g.index(s)?, g.index(t)?);
             distinct(a, b)?;
-            Ok(local_node_connectivity(&g, a, b, u128::MAX))
+            Ok(split_network(&g, 1).max_flow(a + g.n(), b, u128::MAX) as usize)
         }
         (None, None) => Ok(global_node_connectivity(&g)),
         _ => Err(Error::InvalidArgument(
@@ -443,8 +466,11 @@ fn node_connectivity_with_pair(g: &Frozen) -> (usize, Option<(usize, usize)>) {
             all_nbrs(g, v).len()
         }
     };
-    let consider = |a: usize, b: usize, k: &mut usize, pair: &mut Option<(usize, usize)>| {
-        let c = local_node_connectivity(g, a, b, *k as u128 + 1);
+    let mut net = split_network(g, 1);
+    let unused = net.cap.clone();
+    let mut consider = |a: usize, b: usize, k: &mut usize, pair: &mut Option<(usize, usize)>| {
+        net.cap.copy_from_slice(&unused);
+        let c = net.max_flow(a + n, b, *k as u128 + 1) as usize;
         if c < *k || (c == *k && pair.is_none()) {
             *k = c;
             *pair = Some((a, b));
@@ -636,9 +662,11 @@ pub fn gomory_hu_tree(snapshot: &Snapshot) -> Result<Vec<FlowEdge>> {
     let n = g.n();
     let mut parent = vec![0usize; n];
     let mut weight = vec![0u128; n];
+    let (mut net, _) = network(&g, false);
+    let unused = net.cap.clone();
     for s in 1..n {
         let t = parent[s];
-        let (mut net, _) = network(&g, false);
+        net.cap.copy_from_slice(&unused);
         let value = net.max_flow(s, t, u128::MAX);
         let side = net.source_side(s);
         weight[s] = value;
@@ -856,6 +884,49 @@ mod tests {
 
     fn unbounded(_: &str, _: &str) -> Option<u128> {
         None
+    }
+
+    #[test]
+    fn the_arcs_of_a_network_are_in_order() {
+        let mut rng = 1u64;
+        let mut below = |n: u64| {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 33) % n
+        };
+        for directed in [true, false].repeat(20) {
+            let mut g = Graph::new(directed);
+            for _ in 0..80 {
+                let (u, v) = (below(12), below(12));
+                // (Some are there already.)
+                let _ = g.add_edge(&format!("n{u:02}"), &format!("n{v:02}"), 1 + below(5));
+            }
+            let g = g.commit("test").frozen();
+            let (mut net, arcs) = network(&g, false);
+            if directed {
+                net.sort_rows();
+            }
+            let mut ends = vec![(0, 0); 2 * arcs.len()];
+            for &(u, v, e) in &arcs {
+                (ends[e], ends[e + 1]) = ((u, v), (u, v));
+            }
+            let mut seen = 0;
+            for x in 0..g.n() {
+                let mut row = Vec::new();
+                let mut e = net.head[x];
+                while e != END {
+                    let (u, v) = ends[e];
+                    assert_eq!(
+                        (x, net.to[e]),
+                        if e.is_multiple_of(2) { (u, v) } else { (v, u) }
+                    );
+                    row.push((net.to[e], u));
+                    e = net.next[e];
+                }
+                assert!(row.is_sorted(), "{row:?}");
+                seen += row.len();
+            }
+            assert_eq!(seen, 2 * arcs.len());
+        }
     }
 
     #[test]

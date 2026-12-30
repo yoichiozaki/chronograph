@@ -9,7 +9,7 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use crate::attrs::{to_value, value_to_py};
 use crate::cancel::{Compute, Objects, sequence};
 use crate::standing::{History, history, snapshots};
-use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy, type_name};
+use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy};
 
 pub(crate) fn datalog_stats<'py>(
     py: Python<'py>,
@@ -59,34 +59,16 @@ fn facts_to_py<'py>(py: Python<'py>, facts: &[Vec<Term>]) -> PyResult<Bound<'py,
     Ok(list)
 }
 
-/// A value of a fact given from Python: `bool`, `int` (any size up to 128 bits), `float`,
-/// `str`, or a list or mapping (an attribute value).
+/// A value of a fact given from Python: an attribute value, or an `int` of up to 128 bits.
 fn to_term(obj: &Bound<'_, PyAny>, objects: &Objects) -> PyResult<Term> {
-    if let Ok(b) = obj.cast::<PyBool>() {
-        return Ok(Term::Bool(b.is_true()));
-    }
-    if obj.is_instance_of::<PyInt>() {
+    if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() {
         let int = arg::index(obj)?.extract::<i128>();
         return int.map(Term::Int).map_err(|_| {
             exc::LimitExceededError::new_err(("Datalog integers must fit in 128 bits",))
         });
     }
-    if obj.is_instance_of::<PyFloat>() {
-        return Ok(Term::Float(obj.extract::<f64>()?));
-    }
-    if let Ok(s) = obj.cast::<PyString>() {
-        return Ok(Term::from(s.to_str()?));
-    }
-    if obj.is_none() {
-        return Err(PyTypeError::new_err("facts do not contain None"));
-    }
-    match Term::from_value(&to_value(obj, 0, objects)?) {
-        Some(t) => Ok(t),
-        None => Err(PyTypeError::new_err(format!(
-            "fact values must be bool, int, float, str, a list or a mapping, not {}",
-            type_name(obj)
-        ))),
-    }
+    Term::from_value(&to_value(obj, 0, objects)?)
+        .ok_or_else(|| PyTypeError::new_err("facts do not contain None"))
 }
 
 fn to_fact(fact: &Bound<'_, PyAny>) -> PyResult<Vec<Term>> {
@@ -97,19 +79,27 @@ fn to_fact(fact: &Bound<'_, PyAny>) -> PyResult<Vec<Term>> {
     Ok(out)
 }
 
+/// A fact with None for any value.
+fn to_pattern(pattern: &Bound<'_, PyAny>) -> PyResult<Vec<Option<Term>>> {
+    let (mut out, objects) = (Vec::new(), Objects::default());
+    for item in sequence(
+        pattern,
+        "a pattern is a sequence of values and None (a tuple)",
+    )? {
+        let item = item?;
+        out.push(if item.is_none() {
+            None
+        } else {
+            Some(to_term(&item, &objects)?)
+        });
+    }
+    Ok(out)
+}
+
 /// Program errors are QuerySyntaxError with the position as a character index into the
 /// program (like query errors), named as Datalog errors.
-fn program_err(text: &str, e: core::Error) -> PyErr {
-    match e {
-        core::Error::QuerySyntax { message, position } => {
-            let at = text[..position.min(text.len())].chars().count();
-            exc::QuerySyntaxError::new_err((
-                format!("Datalog syntax error at position {at}: {message}"),
-                at,
-            ))
-        }
-        other => crate::to_py_err(other),
-    }
+pub(crate) fn program_err(text: &str, e: core::Error) -> PyErr {
+    crate::query::error_in("Datalog", text, e)
 }
 
 /// Immutable materialization of a Datalog program on one version (see datalog()).
@@ -171,11 +161,25 @@ impl PyDatalog {
         Ok(d)
     }
 
-    /// The facts of a relation the program defines, as sorted tuples. InvalidValueError for a
-    /// relation the program does not define.
-    fn relation<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyList>> {
+    /// The facts of a relation the program defines, as sorted tuples. With ``pattern``, a value for
+    /// each column and None for any, only the facts that agree with it, in the same order: the facts
+    /// that start with its leading values are read, and the values after the first None filter them.
+    /// InvalidValueError for a relation the program does not define or a wrong number of columns.
+    #[pyo3(signature = (name, pattern = None))]
+    fn relation<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        pattern: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyList>> {
         let (me, name) = (self.inner.clone(), name.to_string());
-        let facts = py.compute(move || me.relation(&name)).py()?;
+        let pattern = pattern.map(to_pattern).transpose()?;
+        let facts = py
+            .compute(move || match pattern {
+                Some(pattern) => me.relation_matching(&name, &pattern),
+                None => me.relation(&name),
+            })
+            .py()?;
         facts_to_py(py, &facts)
     }
 
@@ -204,9 +208,20 @@ impl PyDatalog {
             .collect())
     }
 
-    /// Number of facts of a relation the program defines.
-    fn count(&self, name: &str) -> PyResult<usize> {
-        self.inner.count(name).py()
+    /// Number of facts of a relation the program defines; with ``pattern``, of those that agree
+    /// with it (see relation()).
+    #[pyo3(signature = (name, pattern = None))]
+    fn count(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        pattern: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let Some(pattern) = pattern else {
+            return self.inner.count(name).py();
+        };
+        let (me, name, pattern) = (self.inner.clone(), name.to_string(), to_pattern(pattern)?);
+        py.compute(move || me.count_matching(&name, &pattern)).py()
     }
 
     /// Whether the fact (a sequence of values) holds.
@@ -384,15 +399,55 @@ pub(crate) fn datalog(
         .map_err(|(text, e)| program_err(&text, e))
 }
 
+/// ``(rules, facts, work, rounds, text)`` of the plan of a program (see
+/// ``chronograph.datalog_explain``), each rule as the arguments of ``chronograph.RulePlan``.
+#[pyfunction]
+#[pyo3(signature = (snapshot, program, run, max_facts, max_work))]
+fn _datalog_explain<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    program: &str,
+    run: bool,
+    #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
+    #[pyo3(from_py_with = arg::max_work)] max_work: u64,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let options = DatalogOptions::new()
+        .with_max_facts(max_facts)
+        .with_max_work(max_work);
+    let (snap, text) = (snapshot.inner.clone(), program.to_owned());
+    let plan = py
+        .compute(move || core::datalog_explain(&snap, &text, options, run))?
+        .map_err(|e| program_err(program, e))?;
+    let rule = |rule: &core::RulePlan| {
+        (
+            &rule.relation,
+            rule.clause,
+            &rule.text,
+            rule.recursive,
+            crate::query::steps(py, &rule.steps)?,
+            rule.matches,
+            rule.facts,
+            rule.work,
+            rule.rounds,
+            rule.to_string(),
+        )
+            .into_pyobject(py)
+    };
+    let rules = plan.rules.iter().map(rule).collect::<PyResult<Vec<_>>>()?;
+    let rules = PyTuple::new(py, rules)?;
+    (rules, plan.facts, plan.work, plan.rounds, plan.to_string()).into_pyobject(py)
+}
+
 /// The versions in which each fact of ``relation`` held.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (snapshot, program, relation, policy, max_facts, max_work, since))]
+#[pyo3(signature = (snapshot, program, relation, pattern, policy, max_facts, max_work, since))]
 fn _datalog_history<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     program: &str,
     relation: String,
+    pattern: Option<&Bound<'py, PyAny>>,
     policy: &str,
     #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
     #[pyo3(from_py_with = arg::max_work)] max_work: u64,
@@ -402,10 +457,14 @@ fn _datalog_history<'py>(
         .with_policy(parse_policy(policy)?)
         .with_max_facts(max_facts)
         .with_max_work(max_work);
+    let pattern = pattern.map(to_pattern).transpose()?;
     let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
     let (snap, text) = (snapshot.inner.clone(), program.to_owned());
     let found = py
-        .compute(move || core::datalog_history_with(&snap, &text, &relation, options, since))?
+        .compute(move || {
+            let pattern = pattern.as_deref();
+            core::datalog_history_with(&snap, &text, &relation, pattern, options, since)
+        })?
         .map_err(|e| program_err(program, e))?;
     history(py, found, |rows| facts_to_py(py, rows))
 }
@@ -415,6 +474,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDatalog>()?;
     m.add_class::<PyDatalogChanges>()?;
     m.add_function(wrap_pyfunction!(datalog, m)?)?;
+    m.add_function(wrap_pyfunction!(_datalog_explain, m)?)?;
     m.add_function(wrap_pyfunction!(_datalog_history, m)?)?;
     Ok(())
 }

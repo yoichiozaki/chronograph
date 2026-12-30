@@ -1,15 +1,20 @@
 //! Replication over HTTP: a `RepositoryServer` on the loopback and `RemoteRepository` clients.
 
-use std::io::{Read, Write};
+#[path = "common/packs.rs"]
+#[allow(dead_code)]
+mod packs;
+
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime};
 
 use chronograph_core::{
-    CommitId, Error, GcOptions, Graph, Remote, RemoteRepository, Repository, RepositoryServer,
-    ServerOptions, Snapshot, merge, revert,
+    CommitId, Connection, Connector, Error, GcOptions, Graph, Push, Remote, RemoteRepository,
+    Repository, RepositoryServer, ServerOptions, Snapshot, merge, revert,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -260,6 +265,94 @@ fn read_tokens_read_and_cannot_write() {
     }
 }
 
+/// Each user has a token, by which the check knows who pushes.
+#[test]
+fn the_check_knows_who_pushes() {
+    let tmp = TempDir::new();
+    let options = ServerOptions::new()
+        .with_token("shared")
+        .with_read_token("public")
+        .with_user("ann", "wrong")
+        .with_user("ann", "anns")
+        .with_user("build", "builds")
+        .with_check(|push| {
+            if push.name.starts_with("releases/") && push.user != Some("build") {
+                return Err(format!("not {:?}", push.user));
+            }
+            Ok(())
+        });
+    let shown = format!("{options:?}");
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    origin.publish("main", &base(), None).unwrap();
+    let server = RepositoryServer::start_with(origin, "127.0.0.1:0", options).unwrap();
+    for shown in [shown, format!("{server:?}")] {
+        assert!(shown.contains("ann") && shown.contains("build"), "{shown}");
+        for token in ["shared", "public", "anns", "builds"] {
+            assert!(!shown.contains(&format!("\"{token}\"")), "{shown}");
+        }
+    }
+    let client = |token: &str| {
+        let remote = RemoteRepository::new(&server.url()).unwrap();
+        remote.with_token(token).unwrap()
+    };
+    let local = Repository::clone_from(&client("public"), tmp.join("local")).unwrap();
+    let v1 = local.get_ref("main").unwrap();
+    for (name, token) in [("a", "anns"), ("b", "builds"), ("c", "shared")] {
+        local.update_ref(name, v1, None).unwrap();
+        local.push(&client(token), name).unwrap();
+    }
+    local.update_ref("releases/1", v1, None).unwrap();
+    for (token, user) in [("anns", "not Some(\"ann\")"), ("shared", "not None")] {
+        match local.push(&client(token), "releases/1") {
+            Err(Error::PushRejected { reason, .. }) => assert_eq!(reason, user),
+            other => panic!("{other:?}"),
+        }
+    }
+    local.push(&client("builds"), "releases/1").unwrap();
+    // The name is no token, and neither is what was replaced.
+    for token in ["ann", "wrong"] {
+        assert!(client(token).remote_refs().is_err());
+    }
+    assert!(
+        client("public")
+            .remote_fast_forward("d", v1.unwrap())
+            .is_err()
+    );
+    server.stop();
+
+    // With users alone, nobody else can read.
+    let start = |options| {
+        let origin = Repository::open(tmp.join("origin")).unwrap();
+        RepositoryServer::start_with(origin, "127.0.0.1:0", options)
+    };
+    let server = start(ServerOptions::new().with_user("ann", "anns")).unwrap();
+    let remote = RemoteRepository::new(&server.url()).unwrap();
+    assert!(remote.remote_refs().is_err());
+    assert_eq!(
+        remote
+            .with_token("anns")
+            .unwrap()
+            .remote_refs()
+            .unwrap()
+            .len(),
+        5
+    );
+    server.stop();
+    let twice = ServerOptions::new().with_user("ann", "s3cret");
+    for options in [
+        twice.clone().with_user("build", "s3cret"),
+        twice.clone().with_token("s3cret"),
+        twice.with_read_token("s3cret"),
+        ServerOptions::new().with_user("", "s3cret"),
+        ServerOptions::new().with_user("ann", "s3cret two"),
+    ] {
+        match start(options) {
+            Err(Error::InvalidArgument(why)) => assert!(!why.contains("s3cret"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 #[test]
 fn the_health_endpoint_needs_no_token_and_tells_nothing() {
     let tmp = TempDir::new();
@@ -375,8 +468,14 @@ fn a_full_server_answers_busy_and_clients_retry() {
     let tmp = TempDir::new();
     let (server, remote, v1) = serve(&tmp, None);
     let addr = server.local_addr();
-    // Idle connections hold the 64 slots while the server waits for their request lines.
-    let idle: Vec<TcpStream> = (0..64).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    // Connections hold the 64 slots while the server waits for the rest of their request lines.
+    let idle: Vec<TcpStream> = (0..64)
+        .map(|_| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(b"G").unwrap();
+            stream
+        })
+        .collect();
     // A busy server closes the connection without waiting for the request, which may reset it
     // before this client has read the answer: then try again, as the library's client does.
     let busy = (0..100).find_map(|_| {
@@ -395,7 +494,10 @@ fn a_full_server_answers_busy_and_clients_retry() {
 
 /// Sends raw bytes to the server and returns the status and body.
 fn raw(addr: SocketAddr, request: &[u8]) -> (u16, String) {
-    try_raw(addr, request).unwrap()
+    try_raw(addr, request).unwrap_or_else(|e| {
+        let begin = String::from_utf8_lossy(&request[..request.len().min(80)]);
+        panic!("{begin:?}: {e}")
+    })
 }
 
 fn try_raw(addr: SocketAddr, request: &[u8]) -> std::io::Result<(u16, String)> {
@@ -415,6 +517,43 @@ fn try_raw(addr: SocketAddr, request: &[u8]) -> std::io::Result<(u16, String)> {
         .map_or("", |(_, b)| b)
         .to_string();
     Ok((status, body))
+}
+
+/// A process that starts during a request, as a child of the server's, does not keep the client waiting. (On
+/// Windows it inherits what `accept` returns.)
+#[test]
+fn a_child_process_does_not_keep_a_connection_open() {
+    const CHILD: &str = "CHRONOGRAPH_TEST_CHILD_THAT_WAITS";
+    if std::env::var_os(CHILD).is_some() {
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let tmp = TempDir::new();
+    let (server, _, _) = serve(&tmp, None);
+    let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+    let head = "POST /objects/has HTTP/1.1\r\nConnection: close\r\nContent-Length: 65\r\n\
+                Expect: 100-continue\r\n\r\n";
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut go_ahead = [0; "HTTP/1.1 100 Continue\r\n\r\n".len()];
+    stream.read_exact(&mut go_ahead).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_child_process_does_not_keep_a_connection_open"])
+        .env(CHILD, "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let body = format!("{}\n", "ab".repeat(32));
+    stream.write_all(body.as_bytes()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut answer = String::new();
+    let read = stream.read_to_string(&mut answer);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(read.is_ok(), "{read:?} after {answer:?}");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+    server.stop();
 }
 
 #[test]
@@ -459,7 +598,7 @@ fn malformed_and_hostile_requests_are_rejected() {
     let other_server = RepositoryServer::start(other, "127.0.0.1:0", None).unwrap();
     let mut stream = TcpStream::connect(other_server.local_addr()).unwrap();
     stream
-        .write_all(format!("GET /objects/{child} HTTP/1.1\r\n\r\n").as_bytes())
+        .write_all(format!("GET /objects/{child} HTTP/1.1\r\nConnection: close\r\n\r\n").as_bytes())
         .unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).unwrap();
@@ -900,9 +1039,7 @@ fn an_upload_of_a_commit_that_is_there_renews_its_age() {
     let origin = Repository::open(tmp.join("origin")).unwrap();
     origin.update_ref("main", None, Some(id)).unwrap();
     let hex = id.to_string();
-    let file = tmp.join("origin").join("objects");
-    let file = file.join(&hex[..2]).join(&hex[2..]);
-    let object = std::fs::read(&file).unwrap();
+    let object = packs::object(origin.path(), id).unwrap();
     let mut frame: Vec<u8> = (0..64)
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
@@ -914,10 +1051,8 @@ fn an_upload_of_a_commit_that_is_there_renews_its_age() {
         .with_dry_run(true);
     let one = format!("PUT /objects/{id}");
     for (what, body) in [(one.as_str(), &object), ("POST /objects", &frame)] {
-        let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
         let old = SystemTime::now() - Duration::from_secs(7200);
-        handle.set_modified(old).unwrap();
-        drop(handle);
+        packs::set_time(origin.path(), id, old);
         assert_eq!(origin.gc(&hour).unwrap().recent, 0, "{what}");
         let head = format!("{what} HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len());
         let (status, answer) = raw(server.local_addr(), &[head.as_bytes(), body].concat());
@@ -1199,6 +1334,10 @@ fn responses_are_framed_strictly() {
     let chunked = |body: &str| ok("Transfer-Encoding: chunked\r\n", body);
     let plain = ok(&format!("Content-Length: {n}\r\n"), &refs);
     let hint = "HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n";
+    let headers = |second: usize| {
+        let (first, second) = ("x".repeat(8186), "x".repeat(second));
+        format!("X: {first}\r\nY: {second}\r\n\r\n")
+    };
     for text in [
         plain.clone(),
         ok(
@@ -1213,6 +1352,9 @@ fn responses_are_framed_strictly() {
             "{la:X};a=\"b\"\r\n{a}\r\n00{lb:x}\r\n{b}\r\n000\r\nX: y\r\n\r\n"
         )),
         format!("{}{plain}", hint.repeat(4)),
+        // 16,384 bytes of trailers or of an interim answer, each line with its CRLF.
+        chunked(&format!("{n:x}\r\n{refs}\r\n0\r\n{}", headers(8186))),
+        format!("HTTP/1.1 103 Early Hints\r\n{}{plain}", headers(8186)),
     ] {
         let found = answer(1, text.clone()).remote_refs();
         assert_eq!(found.unwrap(), [("main".to_string(), id)], "{text}");
@@ -1256,6 +1398,14 @@ fn responses_are_framed_strictly() {
         (
             chunked(&format!("1;{}\r\na\r\n", "x".repeat(8000)).repeat(4)),
             "malformed chunked body",
+        ),
+        (
+            chunked(&format!("{n:x}\r\n{refs}\r\n0\r\n{}", headers(8187))),
+            "headers too large",
+        ),
+        (
+            format!("HTTP/1.1 103 Early Hints\r\n{}{plain}", headers(8187)),
+            "headers too large",
         ),
         (chunked("ffffffffffffffff\r\n"), "body too large"),
         (ok(&huge, ""), "body too large"),
@@ -1550,7 +1700,7 @@ fn bodies_are_checked_before_they_are_read() {
     assert_eq!(status, 405);
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
-        .write_all(b"DELETE /refs HTTP/1.1\r\nAuthorization: Bearer k\r\n\r\n")
+        .write_all(b"DELETE /refs HTTP/1.1\r\nConnection: close\r\nAuthorization: Bearer k\r\n\r\n")
         .unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
@@ -1586,6 +1736,399 @@ fn bodies_are_checked_before_they_are_read() {
     server.stop();
 }
 
+/// Sends `request` and reads one answer, after which the connection may go on: its head and its body.
+fn ask(stream: &mut TcpStream, request: &str) -> (String, String) {
+    stream.write_all(request.as_bytes()).unwrap();
+    next_answer(stream)
+}
+
+fn next_answer(stream: &mut TcpStream) -> (String, String) {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        let next = line(stream);
+        assert!(!next.is_empty(), "the end after {head:?}");
+        head.push_str(&next);
+    }
+    let length = head.split("Content-Length: ").nth(1).unwrap();
+    let mut body = vec![0; length.lines().next().unwrap().parse().unwrap()];
+    stream.read_exact(&mut body).unwrap();
+    (head, String::from_utf8(body).unwrap())
+}
+
+/// Whether the other side has closed the connection, without a further answer.
+fn is_over(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    match stream.read(&mut [0]) {
+        Ok(bytes) => bytes == 0,
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+        ),
+    }
+}
+
+#[test]
+fn a_connection_takes_request_after_request() {
+    let tmp = TempDir::new();
+    let (server, _, v1) = serve(&tmp, None);
+    let connect = || TcpStream::connect(server.local_addr()).unwrap();
+    let mut stream = connect();
+    let keeps = |head: &str| {
+        let keeps = head.contains("\r\nConnection: keep-alive\r\n");
+        assert_ne!(keeps, head.contains("\r\nConnection: close\r\n"), "{head}");
+        keeps
+    };
+    let has = format!("POST /objects/has HTTP/1.1\r\nContent-Length: 65\r\n\r\n{v1}\n");
+    let get = "GET /refs/main HTTP/1.1\r\n\r\n";
+    for (request, status, body) in [
+        (get, "200", v1.to_string()),
+        (has.as_str(), "200", "1".into()),
+        ("DELETE /refs HTTP/1.1\r\n\r\n", "405", String::new()),
+        ("GET /refs/none HTTP/1.1\r\n\r\n", "404", String::new()),
+        (get, "200", v1.to_string()),
+    ] {
+        let (head, got) = ask(&mut stream, request);
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        assert!(got.starts_with(&body), "{got}");
+        assert!(keeps(&head), "{head}");
+    }
+    // Two requests that arrive together.
+    assert!(keeps(&ask(&mut stream, &format!("{get}{has}")).0));
+    assert_eq!(next_answer(&mut stream).1.trim(), "1");
+    // The client says that this is the last one.
+    let last = "GET /refs/main HTTP/1.1\r\nConnection: x, Close\r\n\r\n";
+    let (head, body) = ask(&mut stream, last);
+    assert_eq!((keeps(&head), body.trim()), (false, &*v1.to_string()));
+    assert!(is_over(&mut stream));
+    // Neither do old clients send another one, nor is there a next one after a body that was not read.
+    for last in [
+        "GET /refs/main HTTP/1.0\r\n\r\n",
+        "GET /refs/main HTTP/1.1\r\nContent-Length: 9999\r\n\r\n",
+        "GET /nowhere HTTP/1.1\r\nContent-Length: 5\r\n\r\n",
+        "GARBAGE\r\n\r\n",
+    ] {
+        let mut stream = connect();
+        assert!(!keeps(&ask(&mut stream, last).0), "{last}");
+        assert!(is_over(&mut stream), "{last}");
+    }
+    server.stop();
+}
+
+#[test]
+fn idle_clients_make_room_for_others() {
+    let tmp = TempDir::new();
+    let (server, remote, v1) = serve(&tmp, None);
+    // After 15 seconds, the server ends idle connections anyway. On a machine that is so busy, this shows nothing.
+    let started = std::time::Instant::now();
+    let in_time = || started.elapsed() < Duration::from_secs(12);
+    let ask_all = |streams: &mut [TcpStream]| {
+        for stream in streams.iter_mut() {
+            stream
+                .write_all(b"GET /refs/main HTTP/1.1\r\n\r\n")
+                .unwrap();
+        }
+        for stream in streams {
+            assert!(next_answer(stream).1.starts_with(&v1.to_string()));
+        }
+    };
+    let connect = |_| TcpStream::connect(server.local_addr()).unwrap();
+    let mut idle: Vec<_> = (0..64).map(connect).collect();
+    // The first one is used again, so the second one has been idle for longest.
+    for some in [0..1, 1..2, 2..64, 0..1] {
+        if !in_time() {
+            return;
+        }
+        ask_all(&mut idle[some]);
+        // (A connection is idle a moment after its answer has come.)
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let begun = std::time::Instant::now();
+    assert_eq!(remote.remote_ref("main").unwrap(), Some(v1));
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    assert!(is_over(&mut idle.remove(1)));
+    // The others are there.
+    if in_time() {
+        ask_all(&mut idle);
+    }
+    server.stop();
+}
+
+/// Clients that have connected and say nothing do not keep others out for as long as a request may take.
+#[test]
+fn silent_clients_make_room_for_others() {
+    let tmp = TempDir::new();
+    let (server, remote, v1) = serve(&tmp, None);
+    let mut silent = vec![TcpStream::connect(server.local_addr()).unwrap()];
+    std::thread::sleep(Duration::from_millis(200));
+    silent.extend((1..64).map(|_| TcpStream::connect(server.local_addr()).unwrap()));
+    std::thread::sleep(Duration::from_millis(1500));
+    let begun = std::time::Instant::now();
+    assert_eq!(remote.remote_ref("main").unwrap(), Some(v1));
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    // It is the first one that has made room.
+    assert!(is_over(&mut silent[0]));
+    for stream in &mut silent[1..] {
+        let answer = ask(stream, "GET /refs/main HTTP/1.1\r\n\r\n");
+        assert!(answer.1.starts_with(&v1.to_string()));
+    }
+    server.stop();
+}
+
+#[test]
+fn idle_connections_end_with_the_server() {
+    for drains in [false, true] {
+        let tmp = TempDir::new();
+        let (server, _, _) = serve(&tmp, None);
+        let mut idle = TcpStream::connect(server.local_addr()).unwrap();
+        ask(&mut idle, "GET /refs/main HTTP/1.1\r\n\r\n");
+        if drains {
+            assert!(server.drain(Duration::from_secs(60)));
+        } else {
+            server.stop();
+        }
+        // (Otherwise it would end after 15 seconds.)
+        assert!(is_over(&mut idle), "drain: {drains}");
+    }
+}
+
+/// The answer of a server that takes further requests.
+fn answer_and_stay(stream: &mut TcpStream, body: &str) {
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+    stream.write_all((head + body).as_bytes()).unwrap();
+}
+
+/// Threads that share a repository do not open connections again and again.
+#[test]
+fn a_few_connections_wait_for_the_next_requests() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (arrived, arrivals) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (i, stream) in listener.incoming().enumerate() {
+            let (mut stream, arrived) = (stream.unwrap(), arrived.clone());
+            std::thread::spawn(move || {
+                while !try_head_of(&mut stream).is_empty() {
+                    let (go, may_go) = std::sync::mpsc::channel();
+                    arrived.send((i, go)).unwrap();
+                    may_go.recv().unwrap();
+                    answer_and_stay(&mut stream, &"9a".repeat(32));
+                }
+            });
+        }
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    // The connections of so many requests, all of which have come before the first answer goes.
+    let at_once = |requests: usize| -> Vec<usize> {
+        std::thread::scope(|scope| {
+            let waiting: Vec<_> = (0..requests)
+                .map(|_| {
+                    let client = scope.spawn(|| remote.remote_ref("main").unwrap());
+                    (client, arrivals.recv().unwrap())
+                })
+                .collect();
+            let answered = waiting.into_iter().map(|(client, (connection, go))| {
+                go.send(()).unwrap();
+                client.join().unwrap();
+                connection
+            });
+            answered.collect()
+        })
+    };
+    assert_eq!(at_once(6), [0, 1, 2, 3, 4, 5]);
+    // Four are kept, and the newest one goes first.
+    assert_eq!(at_once(5), [5, 4, 3, 2, 6]);
+}
+
+/// A server may close an idle connection at any moment. The next request comes again on a new one, and
+/// that is no attempt.
+#[test]
+fn a_connection_that_ends_while_it_is_idle_does_no_harm() {
+    let id = CommitId::from_str(&"9a".repeat(32)).unwrap();
+    let upload = [(id, vec![0; 8 << 20])];
+    let small =
+        |remote: &RemoteRepository| remote.remote_ref("main").map(|found| found == Some(id));
+    let large = |remote: &RemoteRepository| remote.remote_write(&upload).map(|()| true);
+    type Request<'a> = &'a dyn Fn(&RemoteRepository) -> Result<bool, Error>;
+    let requests: [(&str, Request<'_>); 2] = [("small", &small), ("large", &large)];
+    for (size, request) in requests {
+        for moment in ["before", "at the head", "in the body", "after"] {
+            // The first connection answers one request, the next four none at all.
+            let (closed, is_closed) = std::sync::mpsc::channel();
+            let (url, done) = mock(6, move |i, s| {
+                let mut head = head_of(s);
+                if i == 0 {
+                    answer_and_stay(s, &id.to_string());
+                    if moment == "before" {
+                        s.shutdown(std::net::Shutdown::Both).unwrap();
+                        closed.send(()).unwrap();
+                        return head;
+                    }
+                    closed.send(()).unwrap();
+                    if moment == "at the head" {
+                        s.read_exact(&mut [0; 9]).unwrap();
+                        return head;
+                    }
+                    head = head_of(s);
+                    if size == "large" {
+                        s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                        let taken = if moment == "after" { 8 << 20 } else { 1 << 20 };
+                        s.read_exact(&mut vec![0; taken]).unwrap();
+                    }
+                } else if i == 5 {
+                    if size == "large" {
+                        s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                        drain_body(s, &head);
+                    }
+                    reply(s, "200 OK", &id.to_string());
+                }
+                head
+            });
+            let remote = RemoteRepository::new(&url).unwrap();
+            assert!(small(&remote).unwrap());
+            is_closed.recv().unwrap();
+            assert!(request(&remote).unwrap(), "{size}, {moment}");
+            let heads = done.join().unwrap();
+            assert!(heads[1..].iter().all(|head| head == &heads[1]), "{heads:?}");
+        }
+    }
+}
+
+/// What a server says before it is asked, or something that is left of an answer, would be taken for the
+/// answer to the next request.
+#[test]
+fn connections_are_kept_only_after_a_complete_answer() {
+    let id = CommitId::from_str(&"9a".repeat(32)).unwrap();
+    let body = id.to_string();
+    let long = "x".repeat(70_000);
+    let good = "HTTP/1.1 200 OK\r\nContent-Length: 64\r\n";
+    for (answer, keeps) in [
+        (format!("{good}\r\n{body}"), true),
+        (format!("{good}Connection: keep-alive\r\n\r\n{body}"), true),
+        (
+            "HTTP/1.1 404 No\r\nContent-Length: 11\r\n\r\nRefNotFound".into(),
+            true,
+        ),
+        (
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n{body}\r\n0\r\n\r\n"
+            ),
+            true,
+        ),
+        (format!("{good}Connection: x, Close\r\n\r\n{body}"), false),
+        (
+            format!("HTTP/1.0 200 OK\r\nContent-Length: 64\r\n\r\n{body}"),
+            false,
+        ),
+        (format!("{good}\r\n{body}HTTP/1.1 200 OK\r\n"), false),
+        (
+            format!("HTTP/1.1 500 No\r\nContent-Length: 70000\r\n\r\n{long}"),
+            false,
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\n".into(),
+            false,
+        ),
+    ] {
+        let sent = answer.clone();
+        let (url, done) = mock(1, move |_, s| {
+            head_of(s);
+            s.write_all(sent.as_bytes()).unwrap();
+            let next = try_head_of(s);
+            if !next.is_empty() {
+                reply(s, "404 Not Found", "RefNotFound");
+            }
+            next
+        });
+        let remote = RemoteRepository::new(&url).unwrap();
+        let _ = remote.remote_ref("main");
+        // Clones share the connection.
+        let same = remote.clone().with_token("t").unwrap();
+        if keeps {
+            assert_eq!(same.remote_ref("other").unwrap(), None, "{answer}");
+        }
+        let next = done.join().unwrap().remove(0);
+        assert_eq!(next.contains("/refs/other"), keeps, "{answer}");
+    }
+}
+
+/// [`head_of`], nothing if the client closes the connection, also with a reset.
+fn try_head_of(stream: &mut TcpStream) -> String {
+    match stream.peek(&mut [0]) {
+        Ok(1) => head_of(stream),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn requests_say_who_sends_them_and_what_they_read() {
+    let (url, done) = mock(1, |_, s| {
+        let head = head_of(s);
+        reply(s, "404 Not Found", "RefNotFound");
+        head
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    assert_eq!(remote.remote_ref("main").unwrap(), None);
+    let head = done.join().unwrap().remove(0);
+    let agent = format!(
+        "\r\nUser-Agent: chronograph/{}\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(head.contains(&agent), "{head}");
+    assert!(head.contains("\r\nAccept-Encoding: identity\r\n"), "{head}");
+}
+
+#[test]
+fn redirections_and_encodings_are_named() {
+    let page = "Content-Length: 14\r\n\r\n<html>\n<head>\n";
+    for (head, expected) in [
+        (
+            "301 Moved Permanently\r\nLocation: https://b.example/x\r\n",
+            "HTTP 301: the server refers to \"https://b.example/x\"",
+        ),
+        ("302 Found\r\nlocation: /login\r\n", "\"/login\""),
+        (
+            "303 See Other\r\nLocation: /login\r\n",
+            "the server refers to \"/login\"",
+        ),
+        ("307 T\r\nLocation: a\u{1b}[2J\r\n", "\"a\\u{1b}[2J\""),
+        (
+            "308 P\r\nContent-Encoding: gzip\r\nLocation: /b\r\n",
+            "\"/b\"",
+        ),
+        ("302 Found\r\n", "HTTP 302: <html>"),
+        ("304 Not Modified\r\nLocation: /b\r\n", "HTTP 304"),
+        (
+            "200 OK\r\nContent-Encoding: gzip\r\n",
+            "HTTP 200: the answer has the Content-Encoding \"gzip\"",
+        ),
+        (
+            "502 Bad Gateway\r\nContent-Encoding: br\r\n",
+            "HTTP 502: the answer has the Content-Encoding \"br\"",
+        ),
+    ] {
+        let error = answer(1, format!("HTTP/1.1 {head}{page}"))
+            .remote_refs()
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Io { message, .. } if message.contains(expected)),
+            "{head}: {error:?}"
+        );
+    }
+    let id = "9a".repeat(32);
+    let plain =
+        format!("HTTP/1.1 200 OK\r\nContent-Encoding: Identity\r\nContent-Length: 64\r\n\r\n{id}");
+    assert_eq!(
+        answer(1, plain)
+            .remote_ref("main")
+            .unwrap()
+            .unwrap()
+            .to_string(),
+        id
+    );
+}
+
 #[test]
 fn large_objects_travel_after_the_server_agrees() {
     let tmp = TempDir::new();
@@ -1596,12 +2139,7 @@ fn large_objects_travel_after_the_server_agrees() {
             .unwrap();
     }
     let big = origin.publish("main", &g.commit("big"), None).unwrap();
-    let path = tmp
-        .join("origin")
-        .join("objects")
-        .join(&big.commit_id().to_string()[..2])
-        .join(&big.commit_id().to_string()[2..]);
-    let size = std::fs::metadata(path).unwrap().len();
+    let size = packs::object(origin.path(), big.commit_id()).unwrap().len();
     assert!(
         size >= 1 << 20,
         "the object should need 100-continue: {size} bytes"
@@ -1631,6 +2169,251 @@ fn large_objects_travel_after_the_server_agrees() {
     assert_eq!(origin.push(&remote, "main").unwrap(), next);
     let copy = Repository::clone_from(&remote, tmp.join("copy")).unwrap();
     assert_eq!(copy.checkout("main").unwrap().node_count(), 120_000);
+    server.stop();
+}
+
+/// Counts its connections to `to`, and fails with `error` instead of the first `failures` ones.
+struct Tunnel {
+    to: SocketAddr,
+    attempts: Arc<AtomicUsize>,
+    failures: usize,
+    error: io::ErrorKind,
+}
+
+impl Connector for Tunnel {
+    fn connect(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn Connection>> {
+        assert_eq!((host, port), ("graphs.example.org", 443));
+        if self.attempts.fetch_add(1, Ordering::SeqCst) < self.failures {
+            return Err(io::Error::new(self.error, "no handshake"));
+        }
+        Ok(Box::new(TcpStream::connect_timeout(&self.to, timeout)?))
+    }
+}
+
+/// An attempt to connect that fails has sent nothing, so what comes next is no answer to a request sent again.
+#[test]
+fn a_push_that_could_not_connect_at_first_is_not_sent_again() {
+    let tmp = TempDir::new();
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    let old = origin.publish("main", &base(), None).unwrap().commit_id();
+    let new = commit_on_main(&origin, "next", |g| {
+        g.add_node("next").unwrap();
+    });
+    let server = RepositoryServer::start(origin, "127.0.0.1:0", None).unwrap();
+    let tunnel = Tunnel {
+        to: server.local_addr(),
+        attempts: Arc::default(),
+        failures: 1,
+        error: io::ErrorKind::ConnectionReset,
+    };
+    let remote = RemoteRepository::with_connector("https://graphs.example.org", tunnel).unwrap();
+    match remote.remote_fast_forward("main", old) {
+        Err(Error::NotFastForward {
+            current, new: sent, ..
+        }) => assert_eq!((current, sent), (new.to_string(), old.to_string())),
+        other => panic!("{other:?}"),
+    }
+    server.stop();
+}
+
+/// Like [`serve`], with a check of what is pushed. The last one is a handle of the served repository.
+fn serve_checked(
+    tmp: &TempDir,
+    check: impl Fn(&Push<'_>) -> Result<(), String> + Send + Sync + 'static,
+) -> (RepositoryServer, RemoteRepository, Repository) {
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    origin.publish("main", &base(), None).unwrap();
+    let options = ServerOptions::new().with_check(check);
+    let server = RepositoryServer::start_with(origin, "127.0.0.1:0", options).unwrap();
+    let origin = Repository::open(tmp.join("origin")).unwrap();
+    let remote = RemoteRepository::new(&server.url()).unwrap();
+    (server, remote, origin)
+}
+
+#[test]
+fn a_server_checks_what_is_pushed() {
+    let tmp = TempDir::new();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    let (server, remote, origin) = serve_checked(&tmp, move |push| {
+        let (name, next) = (push.name, push.pushed);
+        assert_eq!(push.user, None);
+        let held = push.held.map(Snapshot::node_count);
+        seen.lock()
+            .unwrap()
+            .push((name.to_string(), held, next.node_count()));
+        match next.node_count() {
+            3 => Ok(()),
+            4 => Err("four nodes\nare too many\n".into()),
+            5 => Err("é".repeat(20_000)),
+            _ => panic!("a bug with /a/path"),
+        }
+    });
+    let v1 = origin.get_ref("main").unwrap();
+    let a = Repository::clone_from(&remote, tmp.join("a")).unwrap();
+    // What the ref holds already is not asked about.
+    a.push(&remote, "main").unwrap();
+    assert!(asked.lock().unwrap().is_empty());
+
+    let v2 = commit_on_main(&a, "v2", |g| g.add_node("c").unwrap());
+    assert_eq!(a.push(&remote, "main").unwrap(), v2);
+    let v3 = commit_on_main(&a, "v3", |g| g.add_node("d").unwrap());
+    match a.push(&remote, "main") {
+        Err(Error::PushRejected { name, reason }) => {
+            assert_eq!((&*name, &*reason), ("main", "four nodes\nare too many"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        origin.contains(v3),
+        "the commits are stored before the check"
+    );
+    commit_on_main(&a, "v4", |g| g.add_node("e").unwrap());
+    match a.push(&remote, "main") {
+        Err(Error::PushRejected { name, reason }) => {
+            assert_eq!(name, "main");
+            assert!(reason.starts_with('é') && reason.ends_with("é…"));
+        }
+        other => panic!("{other:?}"),
+    }
+    commit_on_main(&a, "v5", |g| g.add_node("f").unwrap());
+    let failed = a.push(&remote, "main").unwrap_err().to_string();
+    assert!(
+        failed.contains("the check of the server failed"),
+        "{failed}"
+    );
+    assert!(!failed.contains("path"), "{failed}");
+    assert_eq!(origin.get_ref("main").unwrap(), Some(v2));
+    assert_ne!(v1, Some(v2));
+    // The server goes on, and a new ref holds nothing.
+    let empty = Repository::init(tmp.join("b")).unwrap();
+    empty.pull(&remote, "main").unwrap();
+    empty.update_ref("team/x", Some(v2), None).unwrap();
+    empty.push(&remote, "team/x").unwrap();
+    let main = |held, next| ("main".to_string(), Some(held), next);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            main(2, 3),
+            main(3, 4),
+            main(3, 5),
+            main(3, 6),
+            ("team/x".to_string(), None, 3)
+        ]
+    );
+    // A handle of the same directory has the files, and is not checked.
+    a.push(&origin, "main").unwrap();
+    server.stop();
+}
+
+/// A check that takes long holds up neither other refs nor local writers, and is asked again if one of
+/// them has moved the ref meanwhile. A client that gives up earlier finds out by another push.
+#[test]
+fn a_check_may_take_long() {
+    let tmp = TempDir::new();
+    let (started, starts) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let (started, wait) = (Mutex::new(started), Mutex::new(wait));
+    let (server, remote, origin) = serve_checked(&tmp, move |push| {
+        if push.name == "main" {
+            let held = push.held.map(Snapshot::commit_id);
+            started.lock().unwrap().send(held).unwrap();
+            wait.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    });
+    let long = Duration::from_secs(60);
+    let a = Repository::clone_from(&remote, tmp.join("a")).unwrap();
+    let v1 = a.get_ref("main").unwrap();
+    let v2 = commit_on_main(&a, "v2", |g| g.add_node("c").unwrap());
+    let v3 = commit_on_main(&a, "v3", |g| g.add_node("d").unwrap());
+    std::thread::scope(|scope| {
+        let push = scope.spawn(|| a.push(&remote, "main"));
+        assert_eq!(starts.recv_timeout(long).unwrap(), v1);
+        a.update_ref("other", Some(v2), None).unwrap();
+        a.push(&remote, "other").unwrap();
+        origin.update_ref("main", Some(v2), v1).unwrap();
+        go.send(()).unwrap();
+        assert_eq!(starts.recv_timeout(long).unwrap(), Some(v2));
+        go.send(()).unwrap();
+        assert_eq!(push.join().unwrap().unwrap(), v3);
+    });
+    assert_eq!(origin.get_ref("main").unwrap(), Some(v3));
+
+    let v4 = commit_on_main(&a, "v4", |g| g.add_node("e").unwrap());
+    let mut patience = Duration::from_secs(1);
+    let held = loop {
+        let given_up = a.push(&remote.clone().with_timeout(patience), "main");
+        assert!(matches!(given_up, Err(Error::Io { .. })), "{given_up:?}");
+        match starts.recv_timeout(4 * patience) {
+            Ok(held) => break held,
+            // On a busy machine it has given up before the check began.
+            Err(_) => patience *= 4,
+        }
+        assert!(patience < long, "no check has begun");
+    };
+    // It was one attempt, which the server has not given up.
+    assert_eq!(held, Some(v3));
+    assert_eq!(origin.get_ref("main").unwrap(), Some(v3));
+    go.send(()).unwrap();
+    assert!(server.drain(long));
+    assert_eq!(origin.get_ref("main").unwrap(), Some(v4));
+    assert!(starts.try_recv().is_err());
+}
+
+#[test]
+fn https_goes_over_the_connections_of_a_connector() {
+    let url = "https://graphs.example.org/team";
+    match RemoteRepository::new(url) {
+        Err(Error::InvalidArgument(why)) => assert!(why.contains("with_connector"), "{why}"),
+        other => panic!("https:// without TLS: {other:?}"),
+    }
+    let tmp = TempDir::new();
+    let (server, _, v1) = serve(&tmp, Some("t0ken"));
+    let through = |url: &str, failures, error| {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let tunnel = Tunnel {
+            to: server.local_addr(),
+            attempts: Arc::clone(&attempts),
+            failures,
+            error,
+        };
+        let remote = RemoteRepository::with_connector(url, tunnel)
+            .and_then(|remote| remote.with_token("t0ken"));
+        (remote, attempts)
+    };
+    // The proxy that would take the prefix away is missing here.
+    let url = url.trim_end_matches("/team");
+    let (remote, connections) = through(url, 0, io::ErrorKind::Other);
+    let remote = remote.unwrap();
+    assert_eq!(remote.url(), url);
+    let copy = Repository::clone_from(&remote, tmp.join("copy")).unwrap();
+    assert_eq!(copy.get_ref("main").unwrap(), Some(v1));
+    // More than 1 MiB, after `100 Continue`.
+    let big = commit_on_main(&copy, "big", |g| {
+        for i in 0..60_000 {
+            g.add_node(&format!("a-rather-long-node-name-{i:06}"))
+                .unwrap();
+        }
+    });
+    assert_eq!(copy.push(&remote, "main").unwrap(), big);
+    assert_eq!(copy.pull(&remote.clone(), "main").unwrap(), big);
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+    // A connection that breaks during the handshake is worth another attempt, a refusal is not.
+    let (remote, attempts) = through(url, 2, io::ErrorKind::ConnectionReset);
+    assert_eq!(remote.unwrap().remote_refs().unwrap()[0].1, big);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    let (remote, attempts) = through(url, 2, io::ErrorKind::Other);
+    let failed = remote.unwrap().remote_refs();
+    assert!(
+        matches!(&failed, Err(Error::Io { message, .. }) if message.contains("no handshake")),
+        "{failed:?}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    let (plain, _) = through("http://graphs.example.org", 0, io::ErrorKind::Other);
+    assert!(matches!(plain, Err(Error::InvalidArgument(_))));
     server.stop();
 }
 
@@ -1880,6 +2663,7 @@ fn servers_that_do_not_know_merges_can_be_read() {
             let body = drain_body(client, &head);
             let lines = head.split_inclusive("\r\n");
             let kept: String = lines.filter(|l| !l.starts_with("Chronograph-")).collect();
+            let kept = kept.replacen("\r\n", "\r\nConnection: close\r\n", 1);
             let mut server = TcpStream::connect(address).unwrap();
             server
                 .write_all(&[kept.as_bytes(), &body].concat())
@@ -1908,4 +2692,19 @@ fn servers_that_do_not_know_merges_can_be_read() {
     assert_eq!(copy.fetch(&remote, "main").unwrap(), merged);
     assert!(copy.contains(theirs));
     server.stop();
+}
+
+/// Runs this program again with a library that packs after every write (see `tests/repository.rs`).
+#[test]
+fn everything_holds_with_packs() {
+    const SWITCH: &str = "CHRONOGRAPH_TEST_PACKS";
+    if std::env::var_os(SWITCH).is_some() || !cfg!(debug_assertions) {
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(SWITCH, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
 }

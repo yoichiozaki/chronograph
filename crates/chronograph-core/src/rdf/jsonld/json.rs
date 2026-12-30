@@ -1,11 +1,12 @@
 //! RFC 8259 with unique keys (JSON-LD 1.1 §9), source locations and unconverted
 //! numbers. A scoped or remote context can retain a subtree without copying it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use super::super::lex::syntax_error;
+use super::super::lex::{hex_digits, syntax_error};
 use crate::{Error, Result, cancel};
 
 pub(crate) type Object = BTreeMap<String, Json>;
@@ -126,7 +127,13 @@ impl Json {
     }
 }
 
+/// Appends the string `s` in the form of JCS (RFC 8785).
 pub(super) fn quote(s: &str, out: &mut String) {
+    quote_with(s, &[('\u{8}', "\\b"), ('\u{c}', "\\f")], out);
+}
+
+/// Appends the string `s`, with `escapes` for characters whose form is not the same everywhere.
+pub(crate) fn quote_with(s: &str, escapes: &[(char, &str)], out: &mut String) {
     out.push('"');
     for c in s.chars() {
         cancel::poll();
@@ -136,12 +143,13 @@ pub(super) fn quote(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if c < ' ' => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            _ => out.push(c),
+            _ => match escapes.iter().find(|(special, _)| *special == c) {
+                Some((_, escape)) => out.push_str(escape),
+                None if c < ' ' => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                None => out.push(c),
+            },
         }
     }
     out.push('"');
@@ -234,7 +242,7 @@ struct Reader<'a> {
     pos: usize,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
     fn error(&self, message: &str) -> Error {
         syntax_error(self.text, self.pos, format!("invalid JSON: {message}"))
     }
@@ -324,7 +332,7 @@ impl Reader<'_> {
                 if self.peek() != Some(b'"') {
                     return Err(self.error("expected a string key"));
                 }
-                let key = self.string()?;
+                let key = self.string()?.into_owned();
                 let std::collections::btree_map::Entry::Vacant(slot) = map.entry(key) else {
                     return Err(syntax_error(
                         self.text,
@@ -351,9 +359,9 @@ impl Reader<'_> {
         Ok(Value::Object(Rc::new(map)))
     }
 
-    fn string(&mut self) -> Result<String> {
+    fn string(&mut self) -> Result<Cow<'a, str>> {
         self.pos += 1;
-        let mut out = String::new();
+        let mut out = Cow::Borrowed("");
         loop {
             let start = self.pos;
             while let Some(b) = self.peek() {
@@ -363,8 +371,9 @@ impl Reader<'_> {
                 cancel::poll();
                 self.pos += 1;
             }
-            // All stops above are ASCII, hence on a character boundary.
-            out.push_str(&self.text[start..self.pos]);
+            // All stops above are ASCII, hence on a character boundary. (Nothing is copied if there is only
+            // one piece.)
+            out += &self.text[start..self.pos];
             if self.take(b'"') {
                 return Ok(out);
             }
@@ -393,27 +402,23 @@ impl Reader<'_> {
                     } else {
                         hi
                     };
-                    out.push(char::from_u32(code).ok_or_else(|| self.error("unpaired surrogate"))?);
+                    let c = char::from_u32(code).ok_or_else(|| self.error("unpaired surrogate"))?;
+                    out.to_mut().push(c);
                     continue;
                 }
                 _ => return Err(self.error("invalid escape")),
             };
             self.pos += 1;
-            out.push(c);
+            out.to_mut().push(c);
         }
     }
 
+    /// The number of four hexadecimal digits. An error is at the first byte that is none.
     fn hex4(&mut self) -> Result<u32> {
-        let mut code = 0;
-        for _ in 0..4 {
-            let digit = self
-                .peek()
-                .and_then(|b| char::from(b).to_digit(16))
-                .ok_or_else(|| self.error("invalid Unicode escape"))?;
-            code = code * 16 + digit;
-            self.pos += 1;
-        }
-        Ok(code)
+        let code = hex_digits(self.text, self.pos, 4);
+        let digits = self.bytes[self.pos..].iter().take(4);
+        self.pos += digits.take_while(|b| b.is_ascii_hexdigit()).count();
+        code.ok_or_else(|| self.error("invalid Unicode escape"))
     }
 
     fn digits(&mut self) -> Result<()> {

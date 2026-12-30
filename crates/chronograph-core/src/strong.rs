@@ -90,19 +90,19 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 
-use crate::adjacency::NeighborIter;
 use crate::cancel::Ticker;
 use crate::connectivity::{Reach, meet};
-use crate::diff::{ValueChange, compose};
+use crate::diff::{ValueChange, classify, compose};
 use crate::dsu::{SetSlot, find, name_sets, renamed, smallest};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{PerNode, Slots, with_slots};
-use crate::sssp::{UpdateMode, UpdatePolicy, classify};
+use crate::sssp::{UpdateMode, UpdatePolicy};
+use crate::structure::{Move, Walk};
 use crate::symbols::{Handle, NO_HANDLE, NamesView};
-use crate::version::{VersionId, descendant_path};
+use crate::version::VersionId;
 
 /// Label distance between consecutive components after a build (and the span of each).
 const GAP: u64 = 1 << 32;
@@ -305,7 +305,7 @@ pub struct StrongStats {
     pub merged_components: u64,
     /// Components whose topological label changed while reordering. A component that only gives
     /// up a part of its label interval keeps its label and is not counted.
-    pub relabelled_components: u64,
+    pub relabeled_components: u64,
     /// Removed arcs inside a component shown to keep it strongly connected, by its certificate
     /// or by a bypass search (dynamic policy).
     pub verified_removals: u64,
@@ -334,7 +334,7 @@ impl StrongStats {
             ordered_insertions: 0,
             searched_insertions: 0,
             merged_components: 0,
-            relabelled_components: 0,
+            relabeled_components: 0,
             verified_removals: 0,
             tree_repairs: 0,
             recomputed_components: 0,
@@ -537,8 +537,7 @@ fn scan<M: Marks>(
     let mut stack: Vec<Handle> = Vec::new();
     let mut next_index = 0u32;
     let mut out = Vec::new();
-    // Call frames: (node, neighbors still to visit).
-    let mut frames: Vec<(Handle, NeighborIter<'_>)> = Vec::new();
+    let mut walk = Walk::new();
     let ticker = Ticker::new();
     for root in roots {
         if marks.get(root).is_some() {
@@ -547,44 +546,45 @@ fn scan<M: Marks>(
         marks.insert(root, Mark::new(next_index, NO_HANDLE));
         next_index += 1;
         stack.push(root);
-        frames.push((root, state.out(root).iter()));
-        while let Some(&mut (v, ref mut neighbors)) = frames.last_mut() {
+        walk.enter(root, state.out(root));
+        while let Some(next) = walk.step() {
             ticker.tick();
-            if let Some(a) = neighbors.next() {
-                *scanned += 1;
-                let w = a.node;
-                if w == v {
-                    *loops += 1;
-                    continue;
-                }
-                match step(v, w) {
-                    Step::Hide => continue,
-                    Step::Exit => {
-                        at(marks, v).exit = true;
+            let v = match next {
+                Move::See(v, w) => {
+                    *scanned += 1;
+                    if w == v {
+                        *loops += 1;
                         continue;
                     }
-                    Step::Follow => {}
-                }
-                match marks.get(w).map(|m| (m.index, m.on_stack)) {
-                    None => {
-                        marks.insert(w, Mark::new(next_index, v));
-                        next_index += 1;
-                        stack.push(w);
-                        frames.push((w, state.out(w).iter()));
+                    match step(v, w) {
+                        Step::Hide => continue,
+                        Step::Exit => {
+                            at(marks, v).exit = true;
+                            continue;
+                        }
+                        Step::Follow => {}
                     }
-                    // Still on the stack: in v's component.
-                    Some((index, true)) => at(marks, v).offer(index, w),
-                    // Its component is complete: another one.
-                    Some((_, false)) => {
-                        at(marks, v).exit = true;
-                        at(marks, w).entry = true;
+                    match marks.get(w).map(|m| (m.index, m.on_stack)) {
+                        None => {
+                            marks.insert(w, Mark::new(next_index, v));
+                            next_index += 1;
+                            stack.push(w);
+                            walk.enter(w, state.out(w));
+                        }
+                        // Still on the stack: in v's component.
+                        Some((index, true)) => at(marks, v).offer(index, w),
+                        // Its component is complete: another one.
+                        Some((_, false)) => {
+                            at(marks, v).exit = true;
+                            at(marks, w).entry = true;
+                        }
                     }
+                    continue;
                 }
-                continue;
-            }
-            frames.pop();
+                Move::Leave(v) => v,
+            };
             let m = *at(marks, v);
-            let parent = frames.last().map(|&(p, _)| p);
+            let parent = walk.last();
             if m.low == m.index {
                 if let Some(p) = parent {
                     at(marks, p).exit = true;
@@ -1281,7 +1281,7 @@ impl Cx<'_> {
     fn relabel(&mut self, root: Handle, e: Entry, label: u64, span: u64) {
         if (e.label, e.span) != (label, span) {
             self.set(root, Entry { label, span, ..e });
-            self.stats.relabelled_components += u64::from(e.label != label);
+            self.stats.relabeled_components += u64::from(e.label != label);
         }
     }
 
@@ -1479,17 +1479,9 @@ impl StrongComponents {
     /// [`UpdatePolicy`].
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let mut stats = StrongStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
         let mut ops = Ops::default();
@@ -1698,11 +1690,11 @@ impl StrongComponents {
         let mut out: Vec<Vec<Arc<str>>> = groups
             .into_values()
             .map(|mut g| {
-                g.sort_unstable();
+                crate::cancel::sort(&mut g);
                 g
             })
             .collect();
-        out.sort_unstable_by(|a, b| a[0].cmp(&b[0]));
+        crate::cancel::sort_by(&mut out, |a, b| a[0].cmp(&b[0]));
         out
     }
 

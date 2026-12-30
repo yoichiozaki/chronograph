@@ -406,6 +406,39 @@ class Timeouts(unittest.TestCase):
                     stopped.add(name)
         self.assertLessEqual({"average_clustering", "transitivity", "source_side", "cut_edges"}, stopped)
 
+    def test_the_lists_of_reports_can_be_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            origin = cg.Repository.init(Path(directory, "origin"))
+            g = cg.Graph()
+            for i in range(40):
+                g.add_node(str(i))
+                origin.publish(f"at-{i}", g.commit(str(i)), base=None)
+            broken = origin.clone_to(Path(directory, "broken"))
+            loose = {file: file.read_bytes() for file in broken.path.glob("objects/??/*")}
+            for file in loose:
+                file.unlink()
+            missing = broken.verify()
+            mended = broken.repair(origin)
+            broken.pack(min_age_seconds=0)
+            for file, data in loose.items():  # Damaged copies of what is in the pack.
+                file.parent.mkdir(exist_ok=True)
+                file.write_bytes(data[:-1])
+            replaced = broken.repair(origin)
+            for name, commit_id in broken.refs().items():
+                broken.update_ref(name, None, expected=commit_id)
+            removed = broken.gc(min_age_seconds=0)
+        lists: dict[str, Call] = {
+            "missing": lambda: missing.missing,
+            "mended": lambda: mended.mended,
+            "files": lambda: replaced.files,
+            "removed": lambda: removed.removed,
+        }
+        for name, read in lists.items():
+            with self.subTest(name):
+                self.assertEqual(len(read()), 40)  # type: ignore[arg-type]
+                with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+                    read()
+
     def test_an_edit_that_has_to_wait_gives_up_when_its_time_is_up(self) -> None:
         g, token, busy = generators.path_graph(30_000).branch(), cg.CancellationToken(), threading.Event()
 

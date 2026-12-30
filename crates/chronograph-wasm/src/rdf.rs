@@ -1,5 +1,5 @@
 //! The RDF operations of the protocol (see `docs/wasm.md`): `rdf_parse`, `rdf_commit`,
-//! `rdf_append`, `rdf_parse_dataset`, `rdf_serialize` and `rdf_canonicalize`.
+//! `rdf_append`, `rdf_parse_dataset`, `rdf_serialize`, `rdf_canonicalize`, `jsonld_expand` and `jsonld_compact`.
 
 use chronograph_core::rdf::jsonld::{Options as JsonLd, RdfDirection};
 use chronograph_core::rdf::{
@@ -104,9 +104,9 @@ pub(crate) fn format(
     })
 }
 
-fn work_limit(a: &Args) -> Result<Option<u64>, ApiError> {
-    Ok(match a.opt("work_limit") {
-        Some(_) => Some(a.u64("work_limit")?),
+fn max_work(a: &Args) -> Result<Option<u64>, ApiError> {
+    Ok(match a.opt("max_work") {
+        Some(_) => Some(a.u64("max_work")?),
         None => None,
     })
 }
@@ -191,7 +191,7 @@ fn import_and_commit(
     let (text, format) = (a.str("data")?, format(a, "format", None)?);
     let options = ParseOptions {
         base: a.opt_str("base")?.map(str::to_owned),
-        work_limit: work_limit(a)?,
+        max_work: max_work(a)?,
         dropped,
     };
     match (format, append) {
@@ -208,7 +208,16 @@ fn import_and_commit(
     })
 }
 
-/// Runs an `rdf_*` operation; `snapshot(key)` resolves the handle in field `key`.
+fn output_graph(a: &Args) -> Result<rdf::GraphSelection, ApiError> {
+    if matches!(a.read("graph"), Some(Json::Str(name)) if name == "union") {
+        return Ok(rdf::GraphSelection::Union);
+    }
+    Ok(a.opt_graphs("graph")?
+        .map(rdf::GraphSelection::Selected)
+        .unwrap_or_default())
+}
+
+/// Runs an RDF or JSON-LD operation; `snapshot(key)` resolves the handle in field `key`.
 pub(crate) fn run(
     op: &str,
     a: &Args,
@@ -228,6 +237,21 @@ pub(crate) fn run(
         ))),
     };
     let mut output = match op {
+        "jsonld_expand" | "jsonld_compact" => {
+            let text = a.str("data")?;
+            let base = a.opt_str("base")?;
+            let mut options = jsonld(a, "")?;
+            let data = if op == "jsonld_compact" {
+                options.context = Some(context_text(a.req("context")?, "context", true)?);
+                options.compact_arrays = Some(a.bool_or("compact_arrays", true)?);
+                options.compact_to_relative = Some(a.bool_or("compact_to_relative", true)?);
+                options.compact(text, base)
+            } else {
+                options.expand(text, base)
+            }
+            .map_err(|e| rdf_error(text, e))?;
+            Output::Fields(vec![("data".into(), Json::Str(data))])
+        }
         "rdf_parse" | "rdf_commit" | "rdf_append" => {
             let g = if op == "rdf_parse" {
                 Graph::new_multi(true)
@@ -253,6 +277,7 @@ pub(crate) fn run(
             Output::Fields(vec![("quads".into(), Json::Arr(quads))])
         }
         "rdf_serialize" => {
+            let graph = output_graph(a)?;
             let (s, format) = (snapshot("snapshot")?, format(a, "format", Some("turtle"))?);
             let mut prefixes = Prefixes::new();
             for (prefix, namespace) in a.opt_labels("prefixes")?.unwrap_or_default() {
@@ -270,10 +295,10 @@ pub(crate) fn run(
                     ..jsonld_options(a, "")?
                 };
                 options
-                    .serialize(&s)
+                    .write(&rdf::to_dataset_graph(&s, graph)?)
                     .map_err(|e| rdf_error(options.context.as_deref().unwrap_or_default(), e))?
             } else {
-                rdf::serialize(&s, format, &prefixes)?
+                rdf::serialize_graph(&s, format, &prefixes, graph)?
             };
             Output::Fields(vec![("data".into(), Json::Str(data))])
         }
@@ -287,11 +312,12 @@ pub(crate) fn run(
             })?;
             let options = CanonicalOptions {
                 hash,
-                work_limit: work_limit(a)?,
+                max_work: max_work(a)?,
             };
+            let graph = output_graph(a)?;
             let canonical = match a.opt("snapshot") {
-                Some(_) => rdf::canonicalize(&snapshot("snapshot")?, &options)?,
-                None => dataset(a, dropped()?)?.canonicalize(&options)?,
+                Some(_) => rdf::canonicalize_graph(&snapshot("snapshot")?, &options, graph)?,
+                None => dataset(a, dropped()?)?.canonicalize_graph(&options, graph)?,
             };
             Output::Fields(vec![
                 ("data".into(), Json::Str(canonical.nquads().to_owned())),
@@ -494,7 +520,7 @@ mod tests {
         let e = err(
             &mut s,
             &format!(
-                r#"{{"op":"rdf_canonicalize","data":"{clique}","format":"nt","work_limit":1000}}"#
+                r#"{{"op":"rdf_canonicalize","data":"{clique}","format":"nt","max_work":1000}}"#
             ),
         );
         assert_eq!(text(get(&e, "name")), "LimitExceededError");

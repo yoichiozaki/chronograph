@@ -119,7 +119,7 @@ fn the_new_root_has_the_content_and_none_of_the_past() {
         next.remove_node("b").unwrap();
         assert!(matches!(
             next.commit_at("too early", 9),
-            Err(Error::InvalidArgument(_))
+            Err(Error::TimeOrder { .. })
         ));
         let third = next.commit_at("third", 11).unwrap();
         assert_eq!((third.depth(), third.edge_count()), (1, 0));

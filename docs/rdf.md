@@ -103,6 +103,17 @@ graph, or an iterable of them for the union. Graph names are only part of
 keys, never nodes, unless they also occur in triples. A dataset is a set of quads, so an empty
 named graph is not represented (as in N-Quads).
 
+`rdf.serialize` and `rdf.canonicalize` keep the **whole dataset** when `graph` is omitted.
+Turtle, N-Triples and RDF/XML still refuse named graphs in that case. Pass `graph=None` for
+the default graph, `graph="urn:g"` for a named graph, `graph=[None, "urn:g"]` for both,
+or `graph="union"` for all graphs together. A missing graph is empty. The result is one
+default graph, with each triple once. Blank nodes shared across graphs stay shared.
+Annotations unfold into reifiers in their original graph before selection: selecting two graphs
+with the same annotated triple keeps both reifiers, but only one copy of the triple.
+For example, `rdf.serialize(s, "turtle", graph="urn:g")` writes just that graph.
+In Rust, `rdf::serialize_graph`, `rdf::write_graph`, `rdf::canonicalize_graph` and
+`Dataset::canonicalize_graph` take `GraphSelection::Dataset`, `Selected(graphs)` or `Union`.
+
 **Annotations and edge attributes.** RDF 1.2 annotations describe a triple through a reifier:
 `:s :p :o {| :source "A" |}` is `:s :p :o` plus `_:r rdf:reifies <<( :s :p :o )>>` and
 `_:r :source "A"`. Such a reifier is folded into the **attributes of the triple's edge** when all
@@ -536,7 +547,9 @@ For streaming reads use `ParseOptions::parse_quads`; a later error cannot undo c
 In WebAssembly use `dropped: "ignore"`, `"error"` or `"collect"`; collection adds `dropped`
 (the first 100 records) and `dropped_count` to the result, with positions as for JavaScript
 syntax errors. `python -m chronograph` warns on standard error with the total and the first
-omission and continues.
+omission and continues. If [a merge](git.md#json-ld) cannot combine the lines, it warns
+once for both sides, giving the total and first omission for each affected side and saying
+whose text it kept or that it wrote the graph anew.
 
 ## JSON-LD 1.1
 
@@ -575,7 +588,7 @@ The position of a mistake in `expand_context` is the place in the document that 
 or where a scoped context is applied), and the message has the line and the column in `expand_context`.
 In Rust, `Format::JsonLd` uses the defaults. `rdf::jsonld::Options` supplies these options to
 its `parse`, `parse_dataset`, `load_into`, `append_into`, `write` and `serialize` methods;
-`contexts` holds JSON text, and the usual `ParseOptions` supplies `base` and `work_limit` for
+`contexts` holds JSON text, and the usual `ParseOptions` supplies `base` and `max_work` for
 snapshots and workspace imports. [Version a response from an API](recipes.md#version-a-json-ld-response).
 
 **What is read.** The [JSON-LD API algorithms](https://www.w3.org/TR/json-ld11-api/) process
@@ -625,14 +638,24 @@ assert rdf.canonicalize(compact, "jsonld", contexts=contexts) == rdf.canonicaliz
 ```
 
 The writer chooses terms according to the values they describe and leaves values explicit
-when the context cannot express them. A single value is written without an array where
+when the context cannot express them. Language maps hold only strings, not native numbers
+or booleans. If a prefix shadows an IRI and `@protected` terms prevent resetting the context,
+the writer raises `InvalidValueError` rather than returning a document with another meaning.
+A single value is written without an array where
 allowed. Set `compact_arrays=False` to keep arrays (`Some(false)` in Rust).
 Compaction does not restore the layout of the original document.
 In Rust, `jsonld::Options::context` selects compaction for `write` and `serialize`.
-`Options::compact(text, base)` instead expands and compacts a JSON-LD document directly,
-preserving information such as indexes that does not survive conversion to RDF.
-Set `compact_to_relative` to `Some(false)` to keep identifiers absolute rather than
-relativizing them against the base. The context, nesting and work limits apply as on input.
+`rdf.jsonld_expand(document)` and `rdf.jsonld_compact(document, context)` (Rust
+`Options::expand(text, base)` and `Options::compact(text, base)`) work directly on JSON-LD.
+They return JSON text and preserve blank node labels and `@index` values without making triples.
+Both accept `base`, `contexts` and `expand_context` as above. Compaction also accepts
+`compact_arrays` and `compact_to_relative` (set the latter to `False`, `Some(false)` in Rust,
+to keep identifiers absolute). The context, nesting and work limits apply as on input.
+`jsonld_compact` returns what the algorithm of the standard gives. With a few contexts that says something
+else than the document: a JSON literal that is no array becomes one with `compact_arrays=False`, an empty list
+can go under a shorter `@reverse` term with the same IRI (and cannot be read there), and a container
+`["@graph", "@index"]` drops the `@index` of the node inside. `rdf.serialize(..., context=...)` reads its
+result again and writes such a node in full.
 
 By default, numbers keep their lexical forms as typed
 strings. A noncanonical `rdf:JSON` string keeps its explicit datatype so reading it back
@@ -654,7 +677,7 @@ term table copies, inverse context creation, IRI expansion and compaction, and q
 generation before small inputs can multiply their size without bound. Exceeding it raises
 `LimitExceededError`. In Python, converting one context supplied as objects to JSON has its
 own limit of 4,000,000 units (16 per value plus string and key lengths); pass text for a
-larger context. `work_limit` controls only the blank node labelling below.
+larger context. `max_work` controls only the blank node labelling below.
 See [decision 120](decisions.md).
 
 ## Canonicalization
@@ -679,7 +702,7 @@ expensive work. Past it, canonicalization stops with `LimitExceededError` (Rust
 `Error::LimitExceeded`), whose message names the limit and the reason. Datasets whose blank
 nodes differ in their own triples (almost all real data) need no such work. A 6-clique of blank
 nodes fits the default limit and a 7-clique does not; a collection of 300 identical values fits
-it and one of 1,000 does not. Pass `work_limit=` for trusted input that needs more.
+it and one of 1,000 does not. Pass `max_work=` for trusted input that needs more.
 
 ## Terms and values
 
@@ -721,7 +744,7 @@ that build on RDF.
 
 ## rdflib graphs
 
-`rdf.from_rdflib(graph, *, message="", work_limit=None)` reads a `Graph` or a `Dataset` of
+`rdf.from_rdflib(graph, *, message="", max_work=None)` reads a `Graph` or a `Dataset` of
 [rdflib](https://rdflib.readthedocs.io/), and `rdf.to_rdflib(snapshot, *, dataset=False)` makes one.
 So rdflib can supply what it reads and Chronograph does not, such as N3, RDFa and its stores,
 and its tools can work on any version. Nothing is written or parsed in between:

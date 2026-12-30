@@ -9,7 +9,8 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 
 use super::{
-    Out, ToPy, group_refs, groups, ids, node_mapping, pair_refs, pairs, refs, snapshot_result,
+    Out, ToPy, communities_to_py, group_refs, groups, ids, node_mapping, pair_refs, pairs, refs,
+    snapshot_result,
 };
 use crate::cancel::{self, Compute};
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
@@ -65,7 +66,7 @@ fn partition_quality<'py>(
 
 /// Louvain communities (seeded local moving and aggregation).
 /// ConvergenceError if more than ``max_moves`` local changes of community are needed
-/// across all levels (unlimited by default).
+/// across all levels (unlimited by default), with those so far as ``best_communities``.
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, resolution = 1.0, threshold = 1e-7, seed = 0, weighted = false, max_moves = None))]
 fn louvain_communities<'py>(
@@ -78,13 +79,12 @@ fn louvain_communities<'py>(
     #[pyo3(from_py_with = arg::max_moves)] max_moves: Option<u32>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.compute(move || {
-        alg::louvain_communities_with_max_moves(
-            &g, resolution, threshold, seed, weighted, max_moves,
-        )
-    })
-    .py()?
-    .to_py(py)
+    let found = py
+        .compute(move || {
+            alg::louvain_communities_so_far(&g, resolution, threshold, seed, weighted, max_moves)
+        })
+        .py()?;
+    communities_to_py(py, found, max_moves)
 }
 
 /// Greedy modularity communities (Clauset, Newman and Moore).

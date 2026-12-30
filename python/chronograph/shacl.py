@@ -27,6 +27,7 @@ Example::
 from __future__ import annotations
 
 import os
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, NoReturn, SupportsIndex
@@ -34,11 +35,15 @@ from typing import Literal, NamedTuple, NoReturn, SupportsIndex
 from chronograph._errors import InvalidValueError
 from chronograph._native import (
     Snapshot,
+    _rdf_format,
     _shacl_history,
+    _shacl_history_of_reasoner,
     _shacl_shapes,
+    _shacl_shapes_graph,
     _shacl_validator,
     _shacl_validator_of_reasoner,
     _ShaclShapes,
+    _ShaclShapesGraph,
     _ShaclValidator,
     _watched,
 )
@@ -51,6 +56,7 @@ from chronograph.rdf import (
     JsonLdContext,
     RdfDirection,
     Source,
+    _entries,
     _graph_names,
     _jsonld_read,
     _no_document,
@@ -137,6 +143,14 @@ class Shapes:
     which it shares the node. The blank nodes of documents and other snapshots are none of the data,
     even if their labels are the same.
 
+    ``imports`` has the graphs that ``owl:imports`` in the shapes graph can name, by IRI: each a
+    document (Turtle text or bytes, or a path, whose extension names its format; the IRI is its base),
+    a snapshot, whose default graph it is, or :class:`Shapes`. Nothing is fetched. What the shapes graph
+    imports is joined to it, with what that imports in turn, each IRI once; an entry that nothing
+    imports is not used, and :attr:`missing_imports` has the IRIs without an entry. ``Shapes`` that are
+    imported bring the graphs along that they were given themselves, for what they import and
+    ``imports`` does not have. The JSON-LD options hold for imports in JSON-LD, too.
+
     Every shape of the graph is checked, whether or not a target leads to it:
     :class:`~chronograph.InvalidValueError` for a shapes graph that is not well-formed (with the
     reason: an ill-formed parameter, list or path, shapes that are recursive through a negation such
@@ -158,19 +172,35 @@ class Shapes:
         contexts: Mapping[str, JsonLdContext] | None = None,
         expand_context: JsonLdContext | list[object] | None = None,
         rdf_direction: RdfDirection | None = None,
+        imports: Mapping[str, Snapshot | Source | Shapes] | None = None,
     ) -> None:
         graphs = _graph_names(graph)
         ld = _jsonld_read(contexts, expand_context, rdf_direction)
+        given: list[tuple[str, _ShaclShapesGraph]] = []
+        others = ld  # The JSON-LD options, unless they are for imports only.
+        for iri, document in _entries("imports", imports):
+            if not isinstance(iri, str):
+                raise TypeError(f"the IRI of an import must be a str, not {type(iri).__name__}")
+            if isinstance(document, Shapes):
+                given.append((iri, document._native.graph))
+            elif isinstance(document, Snapshot):
+                given.append((iri, _shacl_shapes_graph(document, None, None, [None])))
+            else:
+                data, fmt = _read(document, None if isinstance(document, os.PathLike) else "turtle")
+                if fmt == "jsonld":
+                    others = None
+                given.append((iri, _shacl_shapes_graph(data, fmt, iri, [None], ld if fmt == "jsonld" else None)))
         if isinstance(source, Snapshot):
             _no_document(format, base)
-            if ld is not None:
+            if others is not None:
                 raise InvalidValueError("JSON-LD options are for documents, and a snapshot is given")
-            self._native = _shacl_shapes(source, None, None, graphs)
-            return
-        if format is None and not isinstance(source, os.PathLike):
-            format = "turtle"
-        data, fmt = _read(source, format)
-        self._native = _shacl_shapes(data, fmt, base, graphs, ld)
+            native = _shacl_shapes_graph(source, None, None, graphs)
+        else:
+            if format is None and not isinstance(source, os.PathLike):
+                format = "turtle"
+            data, fmt = _read(source, format)
+            native = _shacl_shapes_graph(data, fmt, base, graphs, ld if _rdf_format(fmt) == "jsonld" else others)
+        self._native = _shacl_shapes(native, given)
 
     @property
     def shape_count(self) -> int:
@@ -181,6 +211,12 @@ class Shapes:
     def targeted_shapes(self) -> list[str]:
         """The node IDs of the shapes with targets that are not deactivated, sorted."""
         return self._native.targeted_shapes
+
+    @property
+    def missing_imports(self) -> list[str]:
+        """The IRIs that the shapes graph or one of its imports names with ``owl:imports`` and that
+        ``imports`` did not have, sorted: these graphs take no part in a validation."""
+        return self._native.missing_imports
 
     def __copy__(self) -> Shapes:
         return self
@@ -237,15 +273,57 @@ class Validator:
         targets."""
         return self._native.focus_node_count
 
+    @property
+    def focus_node_counts(self) -> dict[str, int]:
+        """The number of focus nodes of each of the shapes in :attr:`Shapes.targeted_shapes`, zero
+        included, by node ID (a new dict on every access). A shape with zero validates nothing: its
+        target can have a misspelled name. The sum is :attr:`focus_node_count`."""
+        return dict(self._native.focus_node_counts)
+
+    @property
+    def severity_counts(self) -> Counter[str]:
+        """The number of results of each severity, such as :data:`VIOLATION`, by IRI (a new counter
+        on every access, which has zero for a severity without results). The sum is
+        :attr:`result_count`."""
+        return Counter(dict(self._native.severity_counts))
+
     def results_for(self, node: str) -> list[ValidationResult]:
         """The results whose focus node is ``node``, sorted."""
         return _results(self._native.results_for(node))
 
-    def report(self) -> Snapshot:
-        """The validation report as an RDF graph (``sh:ValidationReport`` with ``sh:conforms`` and
-        one ``sh:result`` per result), as the root snapshot of a new lineage: serialize it with
-        :func:`chronograph.rdf.serialize`."""
-        return self._native.report()
+    def check(self, node: str, shape: str) -> list[ValidationResult]:
+        """The results of the node ``node`` for the shape ``shape`` (both node IDs) at this version,
+        sorted: those of a validation in which this node is the target of the shape. Empty if the node
+        conforms, or if the shape is deactivated. The shape needs no target, and the data need not
+        have the node. :class:`~chronograph.InvalidValueError` if the shapes graph has no such shape
+        or ``node`` is not the ID of an RDF term, and for a query that fails, as in :func:`validator`.
+        The first call compiles the shapes that no target leads to."""
+        return _results(self._native.check(node, shape))
+
+    def explain(self, result: ValidationResult) -> list[ValidationResult]:
+        """Why a value does not conform to the shapes inside a constraint: their results at this
+        version, sorted and each once. They can be explained in turn.
+
+        For ``sh:node``, ``sh:and`` and ``sh:or`` these are the results of the shapes to which the value
+        does not conform, for ``sh:xone`` the same if it conforms to none of them, and for
+        ``sh:qualifiedMinCount`` the results of the value nodes that do not conform to the qualified
+        shape. Empty for ``sh:not``, ``sh:qualifiedMaxCount`` and a value that conforms to several
+        members of ``sh:xone``, because there a node conforms that should not, and for constraints
+        without shapes inside. If a shape has several constraints of the component, the answer is that
+        for all of them that fail. A result of another version is explained by what holds at this one.
+        :class:`~chronograph.InvalidValueError` if the shapes graph has no such shape."""
+        if not isinstance(result, ValidationResult):
+            raise TypeError(f"result must be a ValidationResult, not {type(result).__name__}")
+        why = self._native.explain(result.focus_node, result.source_shape, result.constraint_component, result.value)
+        return _results(why)
+
+    def report(self, *, details: bool = False) -> Snapshot:
+        """The validation report as an RDF graph (``sh:ValidationReport`` with ``sh:conforms``,
+        ``sh:shapesGraphWellFormed`` and one ``sh:result`` per result), as the root snapshot of a new
+        lineage: serialize it with :func:`chronograph.rdf.serialize`. With ``details`` a result has what
+        :meth:`explain` gives for it as ``sh:detail``, and so have these. (In a recursive shape a detail
+        does not lead back to a result that it explains.)"""
+        return self._native.report(details)
 
     def at(self, target: Snapshot | Reasoner) -> Validator:
         """The validation of ``target``: this version (the same validator) or a descendant.
@@ -355,21 +433,26 @@ class Validator:
         )
 
 
+def _no_graph(graph: GraphSelection) -> None:
+    if graph is not None:
+        raise InvalidValueError("a reasoner has the graphs that it was made for: leave graph out")
+
+
 def validator(
-    data: Snapshot | Reasoner,
+    snapshot: Snapshot | Reasoner,
     shapes: Shapes | Snapshot,
     *,
     policy: Literal["conservative", "dynamic"] = "conservative",
     graph: GraphSelection = None,
     max_solutions: SupportsIndex | None = None,
 ) -> Validator:
-    """Validates ``data`` (a snapshot that holds RDF) against ``shapes`` (:class:`Shapes`, or a
+    """Validates ``snapshot`` (a snapshot that holds RDF) against ``shapes`` (:class:`Shapes`, or a
     snapshot whose default graph is the shapes graph) and returns a :class:`Validator` that
-    follows versions with :meth:`Validator.at`. The data graph is the default graph of ``data``,
+    follows versions with :meth:`Validator.at`. The data graph is the default graph of ``snapshot``,
     the named graph whose node ID is ``graph``, or the union of several graphs (``None`` for the
-    default graph); a graph that ``data`` does not hold is empty.
+    default graph); a graph that ``snapshot`` does not hold is empty.
 
-    ``data`` can also be a :class:`~chronograph.ontology.Reasoner`: then everything that it entails
+    ``snapshot`` can also be a :class:`~chronograph.ontology.Reasoner`: then everything that it entails
     is validated, asserted triples included. The results are those of validating the snapshot that
     :meth:`~chronograph.ontology.Reasoner.materialize` makes, without making it. The reasoner reads
     the graphs it was made for, so ``graph`` is left out, and moves along under its own policy.
@@ -378,35 +461,42 @@ def validator(
     updates. Beyond it :class:`~chronograph.LimitExceededError` names the shape. The previous
     validator stays usable. By default there is no limit.
 
-    :class:`~chronograph.GraphKindError` unless ``data`` is a directed multigraph,
+    :class:`~chronograph.GraphKindError` unless ``snapshot`` is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown policy, a ``graph`` that is neither an
     IRI nor a blank node, no graph at all, a ``graph`` with a reasoner, an ill-formed shapes
-    graph, shapes that require entailments (``sh:entailment``) which ``data`` does not have, a
+    graph, shapes that require entailments (``sh:entailment``) which ``snapshot`` does not have, a
     SPARQL query that reports a failure, or a parallel edge that the shapes read and that is
     no triple."""
     if not isinstance(shapes, Shapes):
         shapes = Shapes(shapes)
-    if isinstance(data, Reasoner):
-        if graph is not None:
-            raise InvalidValueError("a reasoner has the graphs that it was made for: leave graph out")
-        return Validator(_shacl_validator_of_reasoner(data._native, shapes._native, policy, max_solutions))
-    return Validator(_shacl_validator(data, shapes._native, policy, _graph_names(graph), max_solutions))
+    if isinstance(snapshot, Reasoner):
+        _no_graph(graph)
+        return Validator(_shacl_validator_of_reasoner(snapshot._native, shapes._native, policy, max_solutions))
+    return Validator(_shacl_validator(snapshot, shapes._native, policy, _graph_names(graph), max_solutions))
 
 
 def history(
-    snapshot: Snapshot,
+    snapshot: Snapshot | Reasoner,
     shapes: Shapes | Snapshot,
     *,
     since: str | None = None,
-    policy: Literal["conservative", "dynamic"] = "conservative",
+    policy: Literal["conservative", "dynamic"] = "dynamic",
     graph: GraphSelection = None,
     max_solutions: SupportsIndex | None = None,
 ) -> QueryHistory:
     """When each validation result held, from version ``since`` or the root. Each row contains
     one :class:`ValidationResult`. The shapes, policy, data graphs and limit are those of
-    :func:`validator` on a snapshot."""
+    :func:`validator`.
+
+    ``snapshot`` can also be a :class:`~chronograph.ontology.Reasoner`: then the versions are those
+    of its snapshot, and each is validated with everything that the profile, the rules and the graphs
+    of the reasoner entail there. ``graph`` is left out."""
     if not isinstance(shapes, Shapes):
         shapes = Shapes(shapes)
-    graphs = _graph_names(graph)
-    columns, results, spans, stats = _shacl_history(snapshot, shapes._native, policy, graphs, since, max_solutions)
+    if isinstance(snapshot, Reasoner):
+        _no_graph(graph)
+        found = _shacl_history_of_reasoner(snapshot._native, shapes._native, policy, since, max_solutions)
+    else:
+        found = _shacl_history(snapshot, shapes._native, policy, _graph_names(graph), since, max_solutions)
+    columns, results, spans, stats = found
     return _history((columns, ((r,) for r in _results(results)), spans, stats))

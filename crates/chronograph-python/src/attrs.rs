@@ -13,10 +13,10 @@ use chronograph_core as core;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyMemoryView,
-    PySequence, PyString, PyTuple,
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString, PyTuple,
 };
 
+use crate::arg::{is_mapping, is_sequence};
 use crate::cancel::{Entries, Objects, entries};
 use crate::{check_weight, exc, type_name};
 
@@ -62,10 +62,10 @@ pub(crate) fn to_value(
         || obj.is_instance_of::<PyByteArray>()
         || obj.is_instance_of::<PyMemoryView>();
     if !bytes_like {
-        if obj.cast::<PyMapping>().is_ok() {
+        if is_mapping(obj)? {
             return map_value(obj, depth, objects, false);
         }
-        if obj.cast::<PySequence>().is_ok() {
+        if is_sequence(obj)? {
             return list_value(obj, depth, objects);
         }
     }
@@ -96,7 +96,7 @@ pub(crate) fn map_value(
     while let Some(entry) = objects.read(obj.py(), &mut entries)? {
         let (k, v) = entry?;
         let key = check_key(&k)?;
-        let value = if parallel_edge && key == "weight" && v.is_instance_of::<PyInt>() {
+        let value = if parallel_edge && key == "weight" && crate::arg::is_index(&v)? {
             let weight = check_weight(&v)?;
             i64::try_from(weight).map_or_else(
                 |_| core::Value::Str(weight.to_string().into()),
@@ -116,10 +116,15 @@ pub(crate) fn map_value(
 
 /// An attribute key: any `str`.
 pub(crate) fn check_key(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    key_of(obj, "attribute keys")
+}
+
+/// Any `str`, the empty one included, as one of `what`, which the error names.
+pub(crate) fn key_of(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
     match obj.cast::<PyString>() {
         Ok(s) => Ok(s.to_str()?.to_owned()),
         Err(_) => Err(PyTypeError::new_err(format!(
-            "attribute keys must be str, not {}",
+            "{what} must be str, not {}",
             type_name(obj)
         ))),
     }
@@ -130,8 +135,11 @@ pub(crate) type AttrItems = Vec<(String, core::Value)>;
 
 /// The entries of a `dict` or any other `Mapping` (see [`entries`]); TypeError for other objects.
 pub(crate) fn entries_of<'py>(obj: &Bound<'py, PyAny>, expected: &str) -> PyResult<Entries<'py>> {
-    let mapping = obj.is_instance_of::<PyDict>() || obj.cast::<PyMapping>().is_ok();
-    let entries = if mapping { entries(obj)? } else { None };
+    let entries = if is_mapping(obj)? {
+        entries(obj)?
+    } else {
+        None
+    };
     entries.ok_or_else(|| PyTypeError::new_err(format!("{expected}, not {}", type_name(obj))))
 }
 
@@ -253,13 +261,17 @@ pub(crate) fn _float_from_bits(bits: u64) -> f64 {
     f64::from_bits(bits)
 }
 
-/// An optional value as a Python object (`None` for "not set"), with a check now and then.
+/// [`value_to_py`] or [`value_to_pickle`].
+pub(crate) type ValueToPy<'py> = fn(Python<'py>, &core::Value) -> PyResult<Bound<'py, PyAny>>;
+
+/// An optional value as a Python object, as `convert` makes it (`None` for "not set").
 pub(crate) fn option_to_py<'py>(
     py: Python<'py>,
     value: &Option<core::Value>,
+    convert: ValueToPy<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
     match value {
-        Some(v) => value_to_py(py, v),
+        Some(v) => convert(py, v),
         None => Ok(py.None().into_bound(py)),
     }
 }

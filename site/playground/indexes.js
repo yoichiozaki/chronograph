@@ -94,7 +94,7 @@ const KINDS = {
   },
   standing_query: {
     name: ({ query }) => `query ${truncate(query.trim().replace(/\s+/g, " "), 80)}`,
-    found: ({ rows, maintained }) => count(rows, "row") + (maintained ? "" : "; this query is not maintained: each version evaluates it from scratch"),
+    found: ({ row_count: n, maintained }) => count(n, "row") + (maintained ? "" : "; this query is not maintained: each version evaluates it from scratch"),
     /** `kinds` are those of the columns: a text is not a node for being the name of one. */
     mark(marks, { rows }, { kinds, directed, version }) {
       Object.assign(marks, visualizeRows({ kinds, rows }, { directed, version }), { label: `query: ${count(rows.length, "row")} (index)` });

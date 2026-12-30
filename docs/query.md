@@ -51,7 +51,8 @@ rows of the clauses before it, starting from one empty row.
 
 - Each `MATCH` finds every way to bind its patterns; variables shared between patterns or
   clauses join them, and `WHERE` keeps only the bindings for which the condition is `true`
-  (its conjuncts are checked as soon as their variables are bound).
+  (its conjuncts are checked as soon as their variables are bound; one that can raise an error waits
+  for those before it, so they can guard it).
 - `OPTIONAL MATCH` matches like `MATCH`, but keeps a row for which its patterns (with its
   `WHERE`) have no match, once, with the clause's new variables `null`. A pattern that starts
   from a `null` node matches nothing.
@@ -80,8 +81,8 @@ rows of the clauses before it, starting from one empty row.
   removes duplicate rows; `UNION ALL` keeps them. A statement uses one of the two.
 - `query` is read-only: the clauses that change the graph (`CREATE`, `MERGE`, `SET`, `REMOVE`,
   `DELETE`, `FOREACH`) are a `QuerySyntaxError` at the clause that points to `execute`. `//`
-  and `/* */` comments are allowed. Procedure calls (`CALL`), `COUNT { }` subqueries and temporal
-  or spatial values are not supported.
+  and `/* */` comments are allowed. Procedure calls (`CALL`) and temporal or spatial
+  values are not supported.
 
 ```python
 rail = cg.query(japan, "MATCH (c:City) OPTIONAL MATCH (c)-[:RAIL]->(d) RETURN c, d ORDER BY c")
@@ -170,7 +171,8 @@ assert every.rows == ((["a", "b", "d"], 2), (["a", "c", "d"], 2))
 - **Literals**: integers (`31`, `0x1F`, `0o37`), finite floats (`0.5`, `.5`, `1e3`), strings in single or
   double quotes (with `\n`, `\t`, `\\`, `\'`, `\"`, `\uXXXX` escapes), `true`, `false`, `null`, lists
   `[1, 2]` and maps `{k: 1}`.
-  `$name` is a parameter from `params` (any attribute value, or `None`).
+  `$name` is a parameter from `params` (any attribute value, or `None`); its key there is `name` or
+  `$name`, and giving both is an error.
 - **Names** of variables, columns, properties, labels and types are identifiers, or any characters
   between backquotes: `` n.`zip code` AS `Zip code` ``. Double a backquote inside a name.
 - **Access**: `n.key` and `r.key` read attributes (`null` if absent), `m.key` reads a map,
@@ -214,16 +216,23 @@ assert every.rows == ((["a", "b", "d"], 2), (["a", "c", "d"], 2))
   `exists(n.key)` whether the property is set. A bare pattern outside `WHERE` is a
   `QuerySyntaxError`. These patterns use only variables already bound (and anonymous elements);
   with new variables write a subquery, `EXISTS { MATCH pattern [WHERE condition] }` (it may also
-  end with `RETURN`), which reads the graph with the row's variables and is whether it has a row.
+  end with `RETURN`, and join several queries that do with `UNION` or `UNION ALL`), which reads the graph with the row's
+  variables and is whether it has a row. It stops at the first one, so an error that only a later match raises is not raised.
   In the `WHERE` of a `WITH` that aggregates or is `DISTINCT` these are the columns and the
   variables that are items; the name of any other variable before it is a new variable there.
   Both see the variables of the comprehensions and quantifiers around them:
   `[x IN ns WHERE (x)-->()]`.
+- **Counting**: `COUNT { (a)-->(b) WHERE b.x > 1 }` is how many matches the pattern has for the row, and
+  `COUNT { MATCH ... RETURN ... }` how many rows the clauses give (with `RETURN DISTINCT` the different ones), also those
+  of a `UNION`, without duplicates, or of a `UNION ALL`. It is written, reads
+  the variables of the row and may stand like `EXISTS { ... }`. It says the same as `size([(a)-->(b) WHERE b.x > 1 | 1])` without
+  making the list. Where it is compared with a number that is the same for every row (`COUNT { ... } > 0`, `3 <= COUNT { ... }`,
+  `COUNT { ... } > $k + 1`), it stops as soon as the answer is certain, and like `EXISTS` does not raise an error that only a later match raises. (`count(...)` with parentheses is the aggregate.)
 - **Pattern comprehensions**: `[(a)-->(b) WHERE b.x > 1 | b.name]` evaluates the pattern for the row, as a subquery does, and
   lists the expression after `|` for its matches, in their order (`[]` without a match). `WHERE` is optional and `|` is not. The
   pattern has at least one relationship, may bring new variables, which exist only between the brackets, and may have a name
   (`[p = (a)-[*]->() | length(p)]`). It may stand wherever an expression may, in another comprehension too. It has no
-  aggregates: aggregate over its list instead (`size([(a)-->(b) | b])`).
+  aggregates: aggregate over its list instead, or count with `COUNT { (a)-->(b) }`.
 
 | Functions | |
 |---|---|
@@ -367,9 +376,15 @@ only the rows of the page reach `RETURN` (or `WITH`) and the search stops once t
 complete: the skipped rows are found (their `WHERE` conditions are checked) but not kept or
 evaluated by `RETURN`, and the rows after the page are not looked for. So
 `MATCH (n) RETURN 1 / n.d LIMIT 1` returns the first node's value even if a later node has
-`d = 0`, and its cost does not grow with the number of matches after the page. `ORDER BY`,
+`d = 0`, and its cost does not grow with the number of matches after the page. (The nodes of a
+graph are put in the order of their IDs once, by the first query that asks for it; later
+versions use that order.) `ORDER BY`,
 `DISTINCT` and aggregates need every row, so with them every row is found and evaluated before
-the page is taken.
+the page is taken. (Only the `RETURN DISTINCT` of an `EXISTS`, or of a `COUNT` that is compared with a number, gives its
+rows as they come: the search stops once there are enough different ones.)
+
+A subquery that takes nothing from outside, such as `COUNT { (q:Person) WHERE q.age > 40 }`, has the same answer for every
+row and is asked once. In a statement that changes the graph it is asked again after each clause that does so.
 
 **Limiting intermediate rows.** `max_rows` is a nonnegative integer or `None` (no limit).
 It bounds each step separately, not the sum of the steps. Count the rows each clause passes
@@ -379,8 +394,13 @@ variable-length relationship count the paths in its length range, even before te
 end node; of `shortestPath` and `allShortestPaths` count the shortest paths they find to any node. The same
 limits apply inside each invocation of a subquery and of a pattern comprehension, whose list has one element for each row
 counted. A search that stops
-early (a full page or a successful `EXISTS`) does not count rows it never produces.
+early (a full page, a successful `EXISTS` or a `COUNT` whose comparison is settled) does not count rows it never produces.
 This is not a limit on candidates examined, list sizes or elapsed time.
+
+What counts depends on the statement and the graph alone, and not on how the matches are found. So with `max_rows` a
+pattern is never searched backwards over a relationship of variable length or a shortest path. Begin it at the end that can be
+looked up: `(b {name: 'Osaka'})<-[*1..3]-(a)` counts the paths from Osaka, and `(a)-[*1..3]->(b {name: 'Osaka'})` those from
+every node.
 
 Here the page needs one match, but counting needs all three, even though both return one row:
 
@@ -404,8 +424,13 @@ number of partial matches: anchor patterns with selective labels, properties or 
 conditions on early variables, and bound variable-length patterns. Each row that completes a
 `MATCH` continues straight into the next one, so only complete rows are kept, and without
 `ORDER BY`, `DISTINCT` or aggregates only those of the page. Extending a variable-length trail by
-one edge takes constant time; a relationship variable on it (`[p*1..5]`) also copies the trail
-into `p` at every match, so leave it out when only the end nodes matter.
+one edge takes constant time, also with a relationship variable on it (`[r*1..5]`) or a name for the
+path: every match shares the trail with the ones before it. `size(r)`, `length(p)`, `head(r)`, `last(r)`, `r[i]`,
+`tail(r)` and slices of `r` do not write the list out; whatever else reads it, such as a comprehension, `UNWIND`
+or the result, takes time for its whole length in every row. A single relationship
+between two nodes that are both bound is looked up, however many others they have, and one that is
+bound itself is taken as it is: `MATCH (a)-[r]->(b)` after `WITH r` starts at its ends. (If its
+properties may raise an error, as `{x: 1 / $d}` does, all relationships are compared.)
 
 **Lookups.** The start of a pattern is looked up instead of tried on every node when the
 pattern or a condition of the `WHERE` (one of those joined by `AND`) asks for one of these:
@@ -415,21 +440,36 @@ pattern or a condition of the `WHERE` (one of those joined by `AND`) asks for on
 | its ID | `id(n) = 'Tokyo'`, `id(n) IN $ids` |
 | a label | `(n:City)`, `n:City` |
 | the value of a property | `(n {name: 'Tokyo'})`, `n.name = $name`, `n.pop IN [2, 3]` |
-| a range or a prefix | `n.pop > 10`, `10 <= n.pop < 20`, `n.name STARTS WITH 'T'` |
+| a range or a prefix, if at most a quarter of the nodes are in it | `n.pop > 10`, `10 <= n.pop < 20`, `n.name STARTS WITH 'T'` |
+| a relationship with a type, or one of several, if few have it | `(n)-[:OWNS]->()`, `()-[:OWNS\|RENTS]->(n)`, `type(r) = 'OWNS'`, `type(r) IN $types`, `r:OWNS` |
+| a relationship with a value of another property, if nothing is asked of the nodes | `()-[r {id: 7}]->()`, `r.id IN $ids`, `r.since > 2020`, `r.code STARTS WITH 'T'` |
 
-The other side of a comparison may be any expression on what is bound by then, like
-`row.name` after `UNWIND $rows AS row`. Of several checks, the one that leaves the fewest nodes
-counts. A pattern that asks nothing of its first node, or little, but leads to a node that is
-bound or can be looked up is searched from there: `MATCH (a)-[:ROAD]->(b {name: 'Osaka'})` takes
-the nodes with a road to Osaka. Lookups change what a statement costs and nothing else: each node
-found passes all checks in their order, and the rows, their order and the errors are those of
-trying every node. To that end, a condition that may raise an error, such as `n.pop + 1 > 3`,
-keeps the conditions after it from being used, so write selective ones first.
-[`cg.explain`](slow-queries.md) shows which lookup a query uses, and how many nodes it leaves.
+The other side of a comparison may be any expression on what is bound by then, like `row.name` after
+`UNWIND $rows AS row`. An `OR` whose sides all are `=` or `IN` for the same property or for the ID,
+or all are labels, is looked up like one list: `n.pop = 2 OR n.pop = 3`. Of several checks, the one
+that takes the least counts: the nodes with one label or one value come in the order of their IDs,
+while those of a range, a prefix or a list have to be sorted, which takes about as long as trying
+four times as many nodes. A pattern that asks nothing of its first node, or little, but leads to a
+node that is bound or can be looked up is searched from there: `MATCH (a)-[:ROAD]->(b {name:
+'Osaka'})` takes the nodes with a road to Osaka. In the same way, `MATCH (a)-[:OWNS]->(b)` begins with
+the relationships of the type `OWNS` if there are fewer of them than nodes to try otherwise, and goes from their
+ends to both sides. (Their ends have to be sorted, too.) A relationship of a variable length has to have at least
+one step for this, `[:OWNS*]` but not `[:OWNS*0..]`. A condition on the type or on another property of a relationship counts
+only for one without a variable length, and only if the conditions before it cannot raise an error. The property `weight` has no
+index, nor have the relationships of a multigraph, whose properties are their parallel edges. If the way back leads through a node that very many are connected
+to, the next best one is taken. At a node with many relationships, those of a type are taken from the index as
+well, whichever way they lead. A statement does not make the index of the types for that alone, and not for a page or an `EXISTS` either, which often
+has its rows at once: it is made when statements have tried about as much without it as making it takes, also in the
+middle of one, which starts over then. Lookups change what a statement costs and nothing
+else: each node found passes all checks in their order, and the rows, their order and the errors are
+those of trying every node. To that end, a condition that may raise an error, such as `n.pop + 1 >
+3`, keeps the conditions after it from being used, so write selective ones first. (A pattern predicate such as
+`(n)-[:RAIL]-()` raises none, nor does a subquery in which nothing can.)
+[`cg.explain`](slow-queries.md) shows which lookup a query or a `MERGE` uses, and how many nodes it leaves.
 
 The indexes behind this need no care: there is nothing to create, name or drop. The first
 statement that can use an index builds it, by sorting the values of the attribute (or the labels)
-of all nodes. From there it follows the versions. A workspace updates it with every write, its
+of all nodes, or the types (or the values of another property) of all relationships. From there it follows the versions. A workspace updates it with every write, its
 commits and their branches share it, and a version without it takes the index of its nearest
 ancestor and applies the changes in between. Like the graph, the indexes are persistent trees: a
 change copies one path of each, and versions share the rest
@@ -474,7 +514,10 @@ order.
 - `CREATE` creates its patterns for each row in turn: the new nodes, in pattern order, then the
   relationships. A node variable bound before can only be the end of a new relationship (with
   no labels or properties there); a relationship needs exactly one type and a direction, also
-  in an undirected graph, where the direction only orders its endpoints.
+  in an undirected graph, where the direction only orders its endpoints. The properties of each are evaluated right before it is
+  created. So a `COUNT { ... }`, an `EXISTS` or a `degree(n)` among them sees what the clause has created before, also for earlier rows:
+  `UNWIND [1, 2] AS i CREATE (:N {n: COUNT { (m:N) }})` stores 0 and 1. Compute the value in a `WITH` before the clause to have it for
+  every row as the graph was.
 - `MERGE` works row by row: a row binds every match of the pattern in the graph as the earlier
   rows left it, and where there is none creates the whole pattern like `CREATE`, so a value
   that occurs on several rows is created once and then matched. `ON MATCH SET` applies to the
@@ -491,7 +534,7 @@ order.
   something leaves these alone. But it changes how nodes are connected:
   `MERGE (a:A)-[:R {d: out_degree(a)}]->(:B)` would ask for 0, create the relationship, and ask for
   1 the next time. So a property that uses `degree`, `in_degree`, `out_degree`, a pattern predicate,
-  an `EXISTS` subquery or a pattern comprehension is an error before the statement runs, whatever the graph. Compute the
+  an `EXISTS` or `COUNT` subquery or a pattern comprehension is an error before the statement runs, whatever the graph. Compute the
   value before the clause if the statement does not change it, as in
   `MATCH (h:Hub) WITH h, degree(h) AS d MERGE (:Report {hub: id(h), roads: d})`, or set it
   afterwards: `MERGE (a:A)-[r:R]->(:B) ON CREATE SET r.d = out_degree(a)`. A `SET` may change what
@@ -499,7 +542,8 @@ order.
   `MERGE (j:Job {state: 'new'}) ON CREATE SET j.state = 'taken'` creates a job for every row and
   every time, because it never finds a new one.
 - `SET` is atomic: every item is evaluated for every row on the graph before the clause, then
-  all changes apply at once, so `SET a.x = b.x, b.x = a.x` swaps. Two different values for one
+  all changes apply at once, so `SET a.x = b.x, b.x = a.x` swaps. (Where the element is null, from an `OPTIONAL MATCH`, there is nothing to
+  set and nothing is evaluated.) Two different values for one
   property of one element are an error, the same value twice is not. Setting a property to
   `null` removes it; `x = map` replaces all properties (keeping the `label` and `labels` of a
   node, the `type` and weight of a relationship) and `x += map` updates the properties the map
@@ -631,10 +675,10 @@ A query that is asked again on every version can be registered once:
 `cg.standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)` returns a
 `StandingQuery` whose `at(target)` evaluates only the matches that involve changed elements and
 whose `result` always equals `query` on the version; `changes(other)` and `timeline(versions)`
-list the rows that appeared and disappeared. Every clause that reads is maintained; queries with a
-pattern predicate, an `EXISTS` subquery, a named path, `shortestPath`, `allShortestPaths` or a pattern
-comprehension are evaluated from scratch on every version. See
-[standing queries](standing-queries.md).
+list the rows that appeared and disappeared. Every clause that reads is maintained, and so
+are subqueries of `MATCH`, `WHERE`, `RETURN` and `UNION`, also within each other; queries with `shortestPath`,
+`allShortestPaths` or other subqueries are evaluated from scratch on every version that has changed in what they read. See
+[standing queries](standing-queries.md#what-is-maintained).
 
 `cg.query_history(snapshot, text, params=None, *, since=None, max_rows=None)` looks back instead: every row that the query
 has had along the history of `snapshot`, with the versions in which it came and went

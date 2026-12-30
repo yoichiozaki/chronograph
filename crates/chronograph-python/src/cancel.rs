@@ -23,6 +23,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyString, PyTuple, PyType};
 
+use crate::ending;
 use crate::repo::seconds;
 use crate::{arg, cannot_pickle, check_arity, to_py_err};
 
@@ -36,14 +37,15 @@ const OBJECTS: u32 = 1024;
 static BLOCK: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 thread_local! {
-    /// The exception that a signal handler has raised during the computation of this thread.
+    /// The exception that a signal handler, or other code of Python, has raised during the computation of
+    /// this thread.
     static RAISED: RefCell<Option<PyErr>> = const { RefCell::new(None) };
     /// Whether this is the main thread of the process with this ID (after a fork, it is the one
     /// that forked).
     static MAIN: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
 }
 
-fn handles_signals(py: Python<'_>) -> PyResult<bool> {
+pub(crate) fn handles_signals(py: Python<'_>) -> PyResult<bool> {
     let process = std::process::id();
     if let Some((known, main)) = MAIN.get()
         && known == process
@@ -217,6 +219,9 @@ fn stopped_by(token: &CancelToken) -> PyErr {
 
 /// Lets the interpreter handle signals; whether the computation may go on.
 fn ask() -> bool {
+    if RAISED.with_borrow(Option::is_some) {
+        return false;
+    }
     Python::attach(|py| match py.check_signals() {
         Ok(()) => true,
         Err(e) => {
@@ -224,6 +229,21 @@ fn ask() -> bool {
             false
         }
     })
+}
+
+/// Raises, in place of the result of the computation that this thread is in the middle of, what code of the
+/// standard library has raised there: in the main thread the exception of a signal handler, in others one that
+/// another thread has sent. Whether the computation ends by itself; otherwise it needs an error to end with.
+pub(crate) fn raise_in_the_end(py: Python<'_>, e: PyErr) -> bool {
+    RAISED.with_borrow_mut(|raised| {
+        raised.get_or_insert(e);
+    });
+    handles_signals(py).unwrap_or(false)
+}
+
+/// Takes what [`raise_in_the_end`] has kept on a thread that no computation waits on.
+pub(crate) fn raised() -> Option<PyErr> {
+    RAISED.take()
 }
 
 /// What stopped a computation: an exception of a signal handler, or else a token.
@@ -278,11 +298,20 @@ impl Compute for Python<'_> {
     fn compute<T: Send>(self, f: impl FnOnce() -> T + Send) -> PyResult<T> {
         let tokens = block(self)?.map_or_else(Vec::new, |block| block.tokens());
         let main = handles_signals(self)?;
-        if tokens.is_empty() && !main {
-            return Ok(self.detach(f));
+        let done = self.detach(|| {
+            let done = if tokens.is_empty() && !main {
+                Ok(f())
+            } else {
+                cancel::run_while(&tokens, PAUSE, move || !main || ask(), f)
+            };
+            ending::stay();
+            done
+        });
+        // Also just before the end, or in a thread that nothing stops (see [`raise_in_the_end`]).
+        match RAISED.take() {
+            Some(e) => Err(e),
+            None => done.map_err(reason),
         }
-        self.detach(|| cancel::run_while(&tokens, PAUSE, move || !main || ask(), f))
-            .map_err(reason)
     }
 
     fn look_up<T: Send>(self, count: usize, f: impl FnOnce() -> T + Send) -> PyResult<T> {

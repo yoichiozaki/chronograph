@@ -17,7 +17,7 @@ use chronograph_core::sparql::{
 use chronograph_core::{
     Error, Graph, Nodes, PlanStep, QueryPlan, Snapshot, Value, diff, merge_with,
 };
-use common::{ONE_IN, small_stack};
+use common::{ONE_IN, grows_linearly, small_stack};
 
 const EX: &str = "http://example.org/";
 
@@ -4523,6 +4523,263 @@ fn regex_and_replace_are_xpath_functions() {
 }
 
 #[test]
+fn json_results_escape_control_characters_and_line_separators() {
+    let s = parse("<http://e/s> <http://e/p> 1 .", Format::Turtle);
+    let text = "\\u0001\\b\\f\\n\\r\\t\\\"\\\\/\\u007F\\u2028\\u2029\u{e9}\u{1f600}";
+    let q = format!("SELECT ?x {{ BIND(\"{text}\" AS ?x) }}");
+    let json = sparql::query(&s, &q, &QueryOptions::default()).unwrap();
+    let expected = "\\u0001\\u0008\\u000c\\n\\r\\t\\\"\\\\/\u{7f}\\u2028\\u2029\u{e9}\u{1f600}";
+    assert_eq!(
+        json.to_json().unwrap(),
+        format!(
+            "{{\"head\":{{\"vars\":[\"x\"]}},\"results\":{{\"bindings\":[\
+             {{\"x\":{{\"type\":\"literal\",\"value\":\"{expected}\"}}}}]}}}}"
+        )
+    );
+}
+
+#[test]
+fn dates_without_a_time_zone_are_sorted_as_if_in_utc() {
+    let s = parse("", Format::Turtle);
+    // In this order, although `<` leaves the ones without a time zone open.
+    let sorted = [
+        "'-0001-12-31T23:59:59Z'^^xsd:dateTime",
+        "'1969-12-31T23:59:59.9Z'^^xsd:dateTime",
+        "'2024-03-01T00:30:00+01:00'^^xsd:dateTime",
+        "'2024-02-29T23:30:00.05'^^xsd:dateTime",
+        "'2024-02-29T23:30:00.5Z'^^xsd:dateTime",
+        "'2024-02-29T23:30:01'^^xsd:dateTime",
+        "'2024-02-29T23:00:00-01:00'^^xsd:dateTime",
+        "'2024-03-01T00:00:00.000000000000000000000001'^^xsd:dateTime",
+    ];
+    let days = [
+        "'1969-12-31'^^xsd:date",
+        "'2024-02-29+01:00'^^xsd:date",
+        "'2024-02-29'^^xsd:date",
+        "'2024-02-29-01:00'^^xsd:date",
+        "'2024-03-01Z'^^xsd:date",
+    ];
+    for expected in [&sorted[..], &days[..]] {
+        let rows: Vec<String> = (0..expected.len())
+            .map(|i| i * 3 % expected.len())
+            .map(|i| format!("({} {i})", expected[i]))
+            .collect();
+        let q = format!(
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+             SELECT ?i {{ VALUES (?x ?i) {{ {} }} }} ORDER BY ?x",
+            rows.join(" ")
+        );
+        let r = sparql::query(&s, &q, &QueryOptions::default()).unwrap();
+        let order: Vec<String> = r
+            .to_json()
+            .unwrap()
+            .split("\"value\":\"")
+            .skip(1)
+            .map(|v| v.split('"').next().unwrap().to_owned())
+            .collect();
+        let numbers: Vec<String> = (0..expected.len()).map(|i| i.to_string()).collect();
+        assert_eq!(order, numbers);
+    }
+    let open = "'2024-02-29T23:30:01'^^xsd:dateTime < '2024-02-29T23:00:00-01:00'^^xsd:dateTime";
+    assert_eq!(value(&s, open), "-");
+}
+
+#[test]
+fn delete_and_insert_clauses_are_read_the_same_with_and_without_with() {
+    let error = |text: &str| match Update::parse(text, None) {
+        Err(Error::QuerySyntax { position, message }) => (position, message),
+        other => panic!("{text}: {other:?}"),
+    };
+    let with = "WITH <urn:g> ";
+    for text in [
+        "DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }",
+        "INSERT { ?s ?p _:b } USING <urn:h> WHERE { ?s ?p ?o }",
+        "DELETE { ?s ?p ?o } INSERT { ?o ?p ?s } WHERE { ?s ?p ?o }",
+    ] {
+        assert!(Update::parse(text, None).is_ok(), "{text}");
+        assert!(Update::parse(&format!("{with}{text}"), None).is_ok());
+    }
+    for text in [
+        "DELETE { ?s ?p _:b } WHERE { ?s ?p ?o }",
+        "DELETE { ?s ?p ?o } INSERT { ?s ?p } WHERE { ?s ?p ?o }",
+        "INSERT { ?s ?p ?o }",
+        "INSERT { ?s ?p ?o } DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }",
+    ] {
+        let (position, message) = error(text);
+        assert_eq!(
+            error(&format!("{with}{text}")),
+            (position + with.len(), message)
+        );
+    }
+    for (text, position) in [
+        ("INSERT DATA { <urn:s> <urn:p> 1 }", 7),
+        ("DELETE DATA { <urn:s> <urn:p> 1 }", 7),
+        ("DELETE WHERE { ?s ?p ?o }", 7),
+        ("LOAD <urn:x>", 0),
+    ] {
+        assert!(Update::parse(text, None).is_ok(), "{text}");
+        assert_eq!(error(&format!("{with}{text}")).0, with.len() + position);
+    }
+    assert!(
+        error("WITH <urn:g> LOAD <urn:x>")
+            .1
+            .contains("DELETE or INSERT after WITH")
+    );
+}
+
+#[test]
+fn select_star_has_its_columns_in_order_of_appearance() {
+    let s = parse("", Format::Turtle);
+    let columns = |text: &str, bindings: Vec<(&str, Term)>| {
+        let options = QueryOptions {
+            bindings: bindings.into_iter().map(|(v, t)| (v.into(), t)).collect(),
+            ..Default::default()
+        };
+        let json = sparql::query(&s, text, &options)
+            .unwrap()
+            .to_json()
+            .unwrap();
+        let (_, rest) = json.split_once("\"vars\":[").unwrap();
+        rest.split_once(']').unwrap().0.replace('"', "")
+    };
+    for (text, expected) in [
+        (
+            "SELECT * { ?b ?a _:x OPTIONAL { ?c ?a ?d } ?d ?e ?b }",
+            "b,a,c,d,e",
+        ),
+        (
+            "SELECT * { { ?z ?y 1 } UNION { ?x ?y ?w } FILTER(?no) MINUS { ?z ?q ?r } VALUES (?w ?v) { (1 2) } }",
+            "z,y,x,w,v",
+        ),
+        (
+            "SELECT * { GRAPH ?g { ?a ?g ?b } SERVICE SILENT <urn:none> { ?a ?t ?b OPTIONAL { ?u ?s 1 } } BIND(1 AS ?i) }",
+            "g,a,b,t,u,s,i",
+        ),
+        (
+            "SELECT * { ?m ?l ?k { SELECT ?k (1 AS ?j) ?l { ?k ?l ?hidden } } { SELECT * { ?q ?m _:y } VALUES (?p ?q) { (1 2) } } }",
+            "m,l,k,j,q,p",
+        ),
+        (
+            "SELECT * { { { { ?d ?c 1 } ?b ?c 1 } ?a ?b ?d } }",
+            "d,c,b,a",
+        ),
+    ] {
+        assert_eq!(columns(text, vec![]), expected, "{text}");
+    }
+    let one = || Term::from_node_id("urn:one").unwrap();
+    let text = "SELECT * { ?b ?a ?c }";
+    assert_eq!(columns(text, vec![("z", one()), ("a", one())]), "b,a,c,z");
+    let bound = |v: &str| {
+        let options = QueryOptions {
+            bindings: vec![("z".into(), one())],
+            ..Default::default()
+        };
+        sparql::query(
+            &s,
+            &format!("SELECT * {{ {{ ?a ?b ?c }} BIND(1 AS ?{v}) }}"),
+            &options,
+        )
+    };
+    for v in ["z", "c"] {
+        match bound(v) {
+            Err(Error::QuerySyntax { message, .. }) => {
+                assert!(message.contains("already in scope"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(bound("d").is_ok());
+}
+
+#[test]
+fn local_names_are_read_as_in_turtle() {
+    // What stands behind the prefix. A last dot ends the triple.
+    let good = [
+        ("", ""),
+        ("a.b..c.", "a.b..c"),
+        ("a\\.", "a."),
+        ("a.\\..", "a.."),
+        ("\\-a", "-a"),
+        ("1a-\u{b7}", "1a-\u{b7}"),
+        (":a:.", ":a:"),
+        ("%4a%4A.%20.", "%4a%4A.%20"),
+        ("\\%41\\_\\~\\@\\?\\#", "%41_~@?#"),
+        ("_\u{e9}\u{300}", "_\u{e9}\u{300}"),
+    ];
+    for (written, name) in good {
+        let triple = format!("PREFIX e: <urn:x:> <urn:s> <urn:p> e:{written} ");
+        let end = if written.ends_with('.') && !written.ends_with("a\\.") {
+            ""
+        } else {
+            "."
+        };
+        let data = parse(&format!("{triple}{end}"), Format::Turtle);
+        let object = &data.edges()[0].1;
+        assert_eq!(&**object, format!("urn:x:{name}"), "{written}");
+        let ask = triple.replace("<urn:s>", "ASK { <urn:s>") + "}";
+        let answer = sparql::query(&data, &ask, &QueryOptions::default()).unwrap();
+        assert_eq!(answer.boolean(), Some(true), "{written}");
+    }
+    for written in [".a", "-a", "\u{300}", "\u{b7}"] {
+        let triple = format!("PREFIX e: <urn:x:> <urn:s> <urn:p> e:{written} ");
+        assert!(rdf::parse_dataset(&format!("{triple}."), Format::Turtle, None).is_err());
+        let ask = triple.replace("<urn:s>", "ASK { <urn:s>") + "}";
+        assert!(Query::parse(&ask, None).is_err(), "{written}");
+    }
+    let bad = [
+        (
+            "a%4",
+            1,
+            "invalid percent escape in a prefixed name",
+            "'%' in a local name must start a %HH escape",
+        ),
+        (
+            "%g0",
+            0,
+            "invalid percent escape in a prefixed name",
+            "'%' in a local name must start a %HH escape",
+        ),
+        (
+            "a.\\x",
+            2,
+            "invalid escape \\x in a prefixed name",
+            "invalid escape in a local name",
+        ),
+        (
+            "\\\u{e9}",
+            0,
+            "invalid escape \\\u{e9} in a prefixed name",
+            "invalid escape in a local name",
+        ),
+        (
+            "b\\",
+            1,
+            "unfinished escape in a prefixed name",
+            "invalid escape in a local name",
+        ),
+    ];
+    for (written, at, in_query, in_turtle) in bad {
+        // The name comes after an escape of SPARQL, which is longer than its character.
+        let before = "PREFIX e: <urn:x:> ASK { <urn:\\u0061> e:";
+        match Query::parse(&format!("{before}{written}"), None) {
+            Err(Error::QuerySyntax { position, message }) => {
+                assert_eq!((position, &*message), (before.len() + at, in_query));
+            }
+            other => panic!("{written}: {other:?}"),
+        }
+        let before = "PREFIX e: <urn:x:>\ne:";
+        match rdf::parse_dataset(&format!("{before}{written}"), Format::Turtle, None) {
+            Err(Error::RdfSyntax {
+                offset, message, ..
+            }) => {
+                assert_eq!((offset, &*message), (before.len() + at, in_turtle));
+            }
+            other => panic!("{written}: {:?}", other.map(|_| ())),
+        }
+    }
+}
+
+#[test]
 fn results_have_a_json_form() {
     let s = parse(
         "<http://example.org/a> <http://example.org/p> \"q\\\"uote\"@en , _:b1 , \"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .",
@@ -6315,6 +6572,97 @@ fn a_parameter_does_not_follow_a_reused_blank_node_label() {
     }
 }
 
+/// The labels are those that new blank nodes get, so another snapshot has them as well.
+#[test]
+fn a_parameter_that_the_workspace_does_not_have_names_no_new_blank_node() {
+    let label = |text: &str| {
+        let quads = rdf::to_dataset(&parse(text, Format::Turtle)).unwrap();
+        quads.quads()[0].subject().clone()
+    };
+    let b = label("[] <urn:p> 1 .");
+    let inner = Term::from_node_id(&format!("<<( {} <urn:p> <urn:o> )>>", b.to_node_id())).unwrap();
+    let options = UpdateOptions {
+        bindings: vec![("b".into(), b.clone()), ("t".into(), inner)],
+        load: Some(sparql::Loader::new(|_| {
+            rdf::parse_dataset("[] <urn:p> 1 .", Format::Turtle, None).map(Document::Dataset)
+        })),
+        ..Default::default()
+    };
+    let new = "INSERT DATA { [] <urn:p> 1 }";
+    for (text, expected) in [
+        (
+            format!("{new}; DELETE DATA {{ ?b <urn:p> 1 }}"),
+            "_:n <urn:p> 1 .",
+        ),
+        (
+            format!("{new}; DELETE WHERE {{ ?b <urn:p> ?o }}"),
+            "_:n <urn:p> 1 .",
+        ),
+        (
+            "LOAD <urn:d>; DELETE DATA { ?b <urn:p> 1 }".into(),
+            "_:n <urn:p> 1 .",
+        ),
+        (
+            format!("{new}; INSERT DATA {{ ?b <urn:q> 2 }}"),
+            "_:n <urn:p> 1 . _:b <urn:q> 2 .",
+        ),
+        (
+            "INSERT DATA { [] <urn:p> 1 . ?b <urn:q> 2 }".into(),
+            "_:n <urn:p> 1 . _:b <urn:q> 2 .",
+        ),
+        (
+            format!("INSERT DATA {{ ?b <urn:q> 2 }}; {new}"),
+            "_:n <urn:p> 1 . _:b <urn:q> 2 .",
+        ),
+        // Once it is there, it is one node for all operations that follow.
+        (
+            format!("INSERT DATA {{ ?b <urn:q> 2 }}; {new}; INSERT DATA {{ ?b <urn:q> 3 }}"),
+            "_:n <urn:p> 1 . _:b <urn:q> 2, 3 .",
+        ),
+        (
+            format!("{new}; INSERT {{ ?b <urn:q> ?x }} WHERE {{ ?x <urn:p> 1 }}"),
+            "_:n <urn:p> 1 . _:b <urn:q> _:n .",
+        ),
+        (
+            format!("{new}; INSERT DATA {{ <urn:s> <urn:q> ?t }}; INSERT DATA {{ ?b <urn:q> 2 }}"),
+            "_:n <urn:p> 1 . <urn:s> <urn:q> <<( _:b <urn:p> <urn:o> )>> . _:b <urn:q> 2 .",
+        ),
+    ] {
+        let mut g = parse("", Format::Turtle).branch();
+        sparql::update(&mut g, &text, &options).unwrap();
+        let expected = parse(expected, Format::Turtle);
+        assert_eq!(
+            g.commit("").content_digest(),
+            expected.content_digest(),
+            "{text}"
+        );
+    }
+    // The label of a blank node that is only inside a triple term, or that attributes stand for, is taken.
+    for (before, blank, after) in [
+        (
+            "<urn:s> <urn:q> <<( _:x <urn:p> <urn:o> )>> .",
+            "SELECT ?b { ?s <urn:q> ?t BIND(SUBJECT(?t) AS ?b) }",
+            "<urn:s> <urn:q> <<( _:x <urn:p> <urn:o> )>> . _:x <urn:r> 2 .",
+        ),
+        (
+            "<urn:a> <urn:p> <urn:b> {| <urn:q> 1 |} .",
+            "SELECT ?b { ?b <urn:q> 1 }",
+            "<urn:a> <urn:p> <urn:b> {| <urn:q> 1 ; <urn:r> 2 |} .",
+        ),
+    ] {
+        let before = parse(before, Format::Turtle);
+        let blank = Term::from_node_id(&select(&before, blank)[0][0]).unwrap();
+        let options = UpdateOptions {
+            bindings: vec![("b".into(), blank)],
+            ..Default::default()
+        };
+        let mut g = before.branch();
+        sparql::update(&mut g, "INSERT DATA { ?b <urn:r> 2 }", &options).unwrap();
+        let after = parse(after, Format::Turtle);
+        assert_eq!(g.commit("").content_digest(), after.content_digest());
+    }
+}
+
 #[test]
 fn update_parameters_do_not_enter_select_subqueries() {
     let mut g = Graph::new_multi(true);
@@ -6560,19 +6908,6 @@ fn minus_follows_its_definition() {
         }
     }
     assert!(removed > 500, "{removed}");
-}
-
-/// Whether `run` takes time about linear in the size it is given: eight times the size takes as long
-/// as eight runs, or 8 times as long if every item is compared with all before it. Other processes
-/// can only slow a run down, so the fastest of up to eight attempts counts, and they slow down the
-/// eight runs as much as the one.
-fn grows_linearly(n: usize, run: &dyn Fn(usize) -> Duration) -> bool {
-    let (mut small, mut large) = (Duration::MAX, Duration::MAX);
-    (0..8).any(|_| {
-        small = small.min((0..8).map(|_| run(n)).sum());
-        large = large.min(run(8 * n));
-        large * 2 < small * 5
-    })
 }
 
 #[test]
@@ -6923,7 +7258,7 @@ fn plans_say_how_triples_are_found() {
 ?x :age ?a  <- predicate :age, 2 candidates
 OPTIONAL
   ?x :name ?n  <- subject ?x
-?z :name ?n  <- object ?n where it is bound
+?z :name ?n  <- object ?n where it is bound, or a join with all matches if the first solution has no value of ?n
 MINUS on ?x ?z
   ?z :knows ?x  <- predicate :knows, 3 candidates
 SELECT ?n
@@ -7020,6 +7355,11 @@ fn plans_of_a_run_count_what_the_query_reads() {
 #[test]
 fn plans_say_what_standing_queries_do() {
     let s = people();
+    // Something that each of the queries reads: as long as nothing of it changes, any answer stays.
+    let mut g = s.branch();
+    let text = format!("PREFIX : <{EX}> INSERT DATA {{ :c :knows :a }}");
+    sparql::update(&mut g, &text, &UpdateOptions::default()).unwrap();
+    let changed = g.commit("next");
     for text in [
         "SELECT * { ?x :knows ?y }",
         "SELECT * { ?x :knows+ ?y }",
@@ -7031,7 +7371,7 @@ fn plans_say_what_standing_queries_do() {
         let options = QueryOptions::default();
         let first = sparql::StandingQuery::build(&s, &full, &options).unwrap();
         assert_eq!(found.maintained, first.is_maintained(), "{text}");
-        let next = first.at(&s.branch().commit("next")).unwrap();
+        let next = first.at(&changed).unwrap();
         let reason = next.stats().reason.as_deref().map(|reason| {
             let moved = "the previous version had no incremental plan: ";
             reason.strip_prefix(moved).unwrap()
@@ -7160,6 +7500,40 @@ fn results_of_other_programs_are_read() {
 }
 
 #[test]
+fn an_answer_of_ask_may_have_links() {
+    let json = r#"{"head": {"link": ["http://ex/meta"], "vars": []}, "boolean": true}"#;
+    let xml = r#"<sparql xmlns="http://www.w3.org/2005/sparql-results#"><head>
+        <link href="http://ex/meta"/></head><boolean> true
+        </boolean></sparql>"#;
+    for (text, format) in [(json, ResultsFormat::Json), (xml, ResultsFormat::Xml)] {
+        assert_eq!(read(text, format).unwrap(), QueryResult::Boolean(true));
+    }
+}
+
+/// A no-break space is a character of an IRI, and none of the white space of XML.
+#[test]
+fn only_the_white_space_of_xml_is_no_part_of_a_term() {
+    let rows = ["urn:x\u{a0}", "urn:x"].map(|iri| vec![Some(Term::iri(iri).unwrap())]);
+    let result =
+        QueryResult::Solutions(sparql::Solutions::new(vec!["x".into()], rows.into()).unwrap());
+    let xml = result.to_xml().unwrap();
+    assert_eq!(read(&xml, ResultsFormat::Xml).unwrap(), result);
+    let padded = xml
+        .replace("<uri>", "<uri>\n\t ")
+        .replace("</uri>", " \r\n</uri>");
+    assert_eq!(read(&padded, ResultsFormat::Xml).unwrap(), result);
+    let blanks = padded
+        .replace("urn:x", "b0")
+        .replace("<uri>", "<bnode>")
+        .replace("</uri>", "</bnode>");
+    let tsv = read(&blanks, ResultsFormat::Xml).unwrap().to_tsv().unwrap();
+    let rows: Vec<&str> = tsv.lines().skip(1).collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1], "_:b0");
+    assert_ne!(rows[0], rows[1]);
+}
+
+#[test]
 fn malformed_results_are_errors_with_a_position() {
     use ResultsFormat::{Json, Tsv, Xml};
     let ns = "xmlns=\"http://www.w3.org/2005/sparql-results#\"";
@@ -7181,6 +7555,11 @@ fn malformed_results_are_errors_with_a_position() {
         (Json, "{\"head\":{\"vars\":[\"x\",\"x\"]},\"results\":{\"bindings\":[]}}".into(), "\"x\"]", "twice"),
         (Json, "{\"head\":{\"vars\":[\"?x\"]},\"results\":{\"bindings\":[]}}".into(), "\"?x\"]", "?x"),
         (Json, "{\"head\":{\"vars\":[]},\"results\":{\"bindings\":[{\"y\":{\"type\":\"bnode\",\"value\":\"b\"}}]}}".into(), "{\"type\"", "not in the head"),
+        (Json, "{\"head\":{\"link\":0},\"boolean\":true}".into(), "0}", "expected an array"),
+        (Json, "{\"head\":{\"link\":[0]},\"boolean\":true}".into(), "0]", "expected a string"),
+        (Json, "{\"head\":{\"link\":0,\"vars\":[]},\"results\":{\"bindings\":[]}}".into(), "0,", "expected an array"),
+        (Json, "{\"head\":{\"vars\":42},\"boolean\":true}".into(), "42}", "expected an array"),
+        (Json, "{\"head\":{\"vars\":[\"x\"]},\"boolean\":true}".into(), "\"x\"]", "no variables"),
         (Json, json("{\"type\":\"uri\",\"value\":\"a b\"}"), "\"a b\"", ""),
         (Json, json("{\"type\":\"thing\",\"value\":\"a\"}"), "\"thing\"", "unknown type"),
         (Json, json("{\"type\":\"literal\",\"value\":\"a\",\"its:dir\":\"ltr\"}"), "{\"type\"", "language"),
@@ -7189,6 +7568,9 @@ fn malformed_results_are_errors_with_a_position() {
         (Xml, "<sparql/>".into(), "<sparql", "namespace"),
         (Xml, format!("{head}</sparql>"), "<sparql", "<results> or <boolean>"),
         (Xml, format!("<sparql {ns}><head/><boolean>maybe</boolean></sparql>"), "<boolean>", "maybe"),
+        (Xml, format!("<sparql {ns}><head><link/></head><boolean>true</boolean></sparql>"), "<link/>", "\"href\""),
+        (Xml, format!("<sparql {ns}><head><link/></head><results/></sparql>"), "<link/>", "\"href\""),
+        (Xml, format!("{head}<boolean>true</boolean></sparql>"), "<variable", "no variables"),
         (Xml, bound("<uri>a b</uri>"), "<uri>", ""),
         (Xml, bound("text"), "text", "text between elements"),
         (Xml, bound("<uri>http://ex/a</uri><bnode>b</bnode>"), "<bnode>", "unexpected element"),
@@ -7398,6 +7780,100 @@ fn a_service_gives_what_one_query_over_both_graphs_gives() {
 }
 
 #[test]
+fn plans_say_how_a_join_with_unbound_values_is_done() {
+    let s = parse("<urn:a> <urn:p> <urn:b> .", Format::NTriples);
+    let steps = |values: &str, run| {
+        let text = format!("SELECT * {{ VALUES ?s {{ {values} }} ?s <urn:p> ?o }}");
+        let plan = sparql::explain(&s, &text, &QueryOptions::default(), run).unwrap();
+        let plan = plan.to_string();
+        let lines: Vec<&str> = plan.lines().skip(1).collect();
+        lines[..lines.len() - 2].join("\n")
+    };
+    // The first solution decides.
+    assert_eq!(
+        steps("UNDEF <urn:a>", true),
+        "join on ?s  [2 rows]\n  ?s <urn:p> ?o  <- predicate <urn:p>, 1 candidate  [1 row from 1]"
+    );
+    assert_eq!(
+        steps("<urn:a> UNDEF", true),
+        "?s <urn:p> ?o  <- subject ?s where it is bound  [2 rows from 2]"
+    );
+    for values in ["UNDEF <urn:a>", "<urn:a> UNDEF"] {
+        assert_eq!(
+            steps(values, false),
+            "?s <urn:p> ?o  <- subject ?s where it is bound, \
+             or a join with all matches if the first solution has no value of ?s"
+        );
+    }
+}
+
+#[test]
+fn plans_count_what_the_condition_of_an_optional_accepts() {
+    let s = parse("", Format::NTriples);
+    let (options, _) = remote(&s);
+    for (condition, accepted) in [("?x = 1", 1), ("?x > 0", 2), ("?x > 5", 0)] {
+        for group in ["VALUES ?x {1 2}", "SERVICE <urn:f> { VALUES ?x {1 2} }"] {
+            let text = format!("SELECT * {{ OPTIONAL {{ {group} FILTER({condition}) }} }}");
+            let plan = sparql::explain(&s, &text, &options, true).unwrap();
+            let filter = plan.steps[0].steps.last().unwrap();
+            assert_eq!(
+                (filter.kind, filter.rows),
+                ("filter", Some(accepted)),
+                "{text}"
+            );
+            assert_eq!(plan.steps[0].rows, Some(accepted.max(1)), "{text}");
+        }
+    }
+}
+
+#[test]
+fn plans_say_which_values_a_service_was_sent() {
+    let s = parse(
+        "<urn:a> <urn:p> [] . <urn:b> <urn:p> <urn:c> . <urn:c> <urn:q> 1 .",
+        Format::Turtle,
+    );
+    let (options, asked) = remote(&s);
+    let everywhere = ", with the values of ?o";
+    let somewhere = ", with the values of ?o where they can be sent";
+    for (before, expected) in [
+        ("<urn:a> <urn:p> ?o", ""),
+        ("BIND(1/0 AS ?o)", ""),
+        ("<urn:b> <urn:p> ?o", everywhere),
+        ("?s <urn:p> ?o", somewhere),
+        ("VALUES ?o { UNDEF <urn:c> }", somewhere),
+    ] {
+        let text = format!("SELECT * {{ {before} SERVICE <urn:f> {{ ?o <urn:q> ?x }} }}");
+        let plan = |run| sparql::explain(&s, &text, &options, run).unwrap().steps[1].clone();
+        assert_eq!(
+            plan(false).lookup,
+            format!("asked for ?o ?x{somewhere}"),
+            "{text}"
+        );
+        asked.lock().unwrap().clear();
+        assert_eq!(
+            plan(true).lookup,
+            format!("asked for ?o ?x{expected}"),
+            "{text}"
+        );
+        let asked = asked.lock().unwrap();
+        let sent = asked
+            .iter()
+            .filter(|request| format!("{request:?}").contains("VALUES"));
+        let sent = sent.count();
+        assert_eq!(sent == asked.len(), expected == everywhere, "{text}");
+        assert_eq!(sent == 0, expected.is_empty(), "{text}");
+    }
+    // `EXISTS` puts them into the pattern.
+    let text =
+        "SELECT * { <urn:b> <urn:p> ?o FILTER EXISTS { SERVICE <urn:f> { ?o <urn:q> ?x } } }";
+    let plan = sparql::explain(&s, text, &options, true)
+        .unwrap()
+        .to_string();
+    let lookup = "<- asked for ?x, with the values of ?o in the pattern  [1 row from 1 request]";
+    assert!(plan.contains(lookup), "{plan}");
+}
+
+#[test]
 fn plans_say_what_a_service_is_asked_for() {
     let near = parse(
         "PREFIX : <http://example.org/> :a :p :b, :c . :b :p :d . :far :is <urn:far> .",
@@ -7425,7 +7901,7 @@ standing query: not maintained, WHY",
             "\
 ?s :p ?o  <- predicate :p, 3 candidates  [3 rows from 3]
 OPTIONAL SERVICE SILENT <urn:far>  <- asked for ?o ?x, with the values of ?o  [3 rows from 1 request]
-  FILTER (?x > 1)
+  FILTER (?x > 1)  [1 row]
 SELECT ?s ?o ?x  [3 rows]
 standing query: maintained",
         ),
@@ -7511,6 +7987,174 @@ fn a_service_gets_a_query_with_the_values_that_are_bound() {
     ];
     assert_eq!(values, expected.into_iter().collect());
     assert_eq!(asked.len(), 2);
+}
+
+/// The text of the pattern goes to the service, but a mistake in it is one of the query.
+#[test]
+fn the_pattern_of_a_service_is_checked_like_a_group() {
+    let s = parse("", Format::NTriples);
+    let never = Service::new(|_, text| panic!("asked for {text}"));
+    let with = QueryOptions {
+        service: Some(never),
+        ..QueryOptions::default()
+    };
+    let none = QueryOptions::default();
+    let twice = "VALUES ?x {1} BIND(2 AS ?x)";
+    for (pattern, options) in [
+        (format!("SERVICE <urn:f> {{ {twice} }}"), &with),
+        (format!("SERVICE SILENT <urn:f> {{ {twice} }}"), &with),
+        (format!("SERVICE SILENT <urn:f> {{ {twice} }}"), &none),
+        (format!("SERVICE <urn:f> {{ {twice} }}"), &none),
+        (
+            format!("SERVICE <urn:f> {{ SERVICE <urn:g> {{ {twice} }} }}"),
+            &with,
+        ),
+        (
+            format!("OPTIONAL {{ SERVICE <urn:f> {{ {{ {twice} }} }} }}"),
+            &with,
+        ),
+        (
+            format!("FILTER EXISTS {{ SERVICE <urn:f> {{ {twice} }} }}"),
+            &with,
+        ),
+    ] {
+        let text = format!("SELECT * {{ {pattern} }} LIMIT 0");
+        match sparql::query(&s, &text, options) {
+            Err(Error::QuerySyntax { message, position }) => {
+                assert_eq!(position, text.rfind("?x").unwrap(), "{text}: {message}");
+                assert!(message.contains("already in scope"), "{text}: {message}");
+            }
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    // Its scope is its own.
+    let text = "SELECT * { VALUES ?x {1} SERVICE <urn:f> { BIND(2 AS ?x) } } LIMIT 0";
+    let (options, _) = remote(&s);
+    assert!(sparql::query(&s, text, &options).is_ok());
+}
+
+/// `EXISTS` replaces every occurrence of a variable by its value, whoever answers the pattern.
+#[test]
+fn a_service_inside_exists_gets_the_pattern_with_the_values() {
+    let doc = "PREFIX : <http://example.org/>
+        :a :p :b, :c ; :q :c ; :n 1 . :b :p :c ; :q 2, 1 . :c :n 2 ; :p :a . :p :q :a .
+        :d :said <<( :a :p :b )>>, \"a \\\"b\\\"\"@en . GRAPH :g { :a :p :g . :g :q :a }";
+    let s = parse(doc, Format::TriG);
+    let (options, asked) = remote(&s);
+    let bodies = [
+        "?a :p ?x MINUS { ?a :q ?y }",
+        "FILTER(?a = :a)",
+        "?x :p ?y FILTER(BOUND(?a) && ?y != ?a)",
+        "?x ?a ?y",
+        "?x ?a ?y OPTIONAL { ?y ?a ?z }",
+        "OPTIONAL { ?x ?a ?y } OPTIONAL { ?y :p ?z FILTER(?z = ?a) }",
+        "?x :said <<( ?a :p ?y )>>",
+        "?x :said <<( :a ?a ?y )>>",
+        "?x :said <<( :a :p ?a )>>",
+        "?x :said ?t FILTER(?t = <<( ?a :p :b )>> || LANG(?t) = 'en')",
+        "GRAPH ?a { ?x :p ?y }",
+        "GRAPH ?g { ?a :p ?y }",
+        "?x (:p|^:q)+ ?a . ?a :p*/:n? ?z FILTER(?z NOT IN (?a, 1))",
+        "?a !(:p|^:q) ?x",
+        "?x :n ?v BIND(?v + 1 AS ?a)",
+        "?x :n ?v FILTER(?v > 1) BIND(?v AS ?a) ?y :q ?w FILTER(?w >= ?v)",
+        "?x :p ?y BIND(1/0 AS ?a)",
+        "{ BIND(:a AS ?a) } UNION { ?a :p ?x } UNION { }",
+        "VALUES (?a ?x) { (:a 1) (UNDEF 2) (:b UNDEF) } ?y :n ?x",
+        "VALUES ?a { :a :b 1 :b }",
+        "?x :p ?y FILTER NOT EXISTS { ?y :p ?a }",
+        "?x :p ?y MINUS { ?y :p ?z FILTER EXISTS { ?a :q ?z } }",
+        "{ SELECT DISTINCT ?y { ?a :p ?x . ?x :p ?y } }",
+        "{ SELECT ?a { ?a :p ?x } LIMIT 1 }",
+        "{ SELECT ?x { ?x :p ?y FILTER(?y = ?a) } ORDER BY ?a DESC(?y) LIMIT 2 OFFSET 1 }",
+        "{ SELECT ?a (COUNT(?x) AS ?k) { ?a :p ?x } GROUP BY ?a HAVING(COUNT(*) > 1) }",
+        "{ SELECT ?a (MAX(?x) AS ?k) { ?a :p ?x } GROUP BY ?a } VALUES ?k { :c }",
+        "{ SELECT (?v + 1 AS ?w) (?w - 1 AS ?a) { ?x :n ?v } ORDER BY ?v LIMIT 1 }",
+        "{ SELECT (COUNT(*) AS ?a) ?y { ?x :p ?y } GROUP BY ?y ORDER BY DESC(?a) ?x LIMIT 2 VALUES ?y { :c :b } }",
+        "{ SELECT (COUNT(*) AS ?k) { ?x :q ?v } GROUP BY (?v AS ?z) (STR(?z) AS ?a) (?z = ?a) }",
+        "{ SELECT ?k (GROUP_CONCAT(DISTINCT STR(?v) ; SEPARATOR = '\"\\n') AS ?j) { ?k :n ?v } GROUP BY ?k }",
+        "{ SELECT * { ?x :n ?v } VALUES (?a ?v) { (:a 1) (1 2) (UNDEF 2) } }",
+        "?x :n ?v FILTER(IF(?a = :a, -?v < +1, !(?v * 2 - 1 / ?v IN ()))) ",
+        "_:x :n ?v ; :p _:y . _:y :q ?a FILTER(?v < 3) _:y :p []",
+        "?v1 :n ?v2 ; :p ?a BIND(ENCODE_FOR_URI(STR(IRI('x'))) AS ?v3) FILTER(isIRI(?v1))",
+        "?x :q ?v FILTER(<http://www.w3.org/2001/XMLSchema#string>(?v) = STR(?a))",
+    ];
+    let outer = "VALUES (?a ?k) { (:a 1) (:b 2) (:c 0) (:p 3) (:g UNDEF) (1 2) (2 1) (3 4) (UNDEF 2) (UNDEF UNDEF)
+        (\"1\" 0) (\"a \\\"b\\\"\"@en 1) (<<( :a :p :b )>> 1) } BIND(?k AS ?n)";
+    let base = "BASE <http://example.org/> PREFIX : <> ";
+    for body in bodies {
+        for body in [
+            body.to_string(),
+            // The same number of solutions, too.
+            format!("SELECT (COUNT(*) AS ?n) {{ {body} }}"),
+            format!("{{ SELECT ?a {{ {body} }} }} UNION {{ }}"),
+        ] {
+            for not in ["", "NOT "] {
+                let ask = |pattern: &str| {
+                    let text =
+                        format!("{base}SELECT * {{ {outer} FILTER {not}EXISTS {{ {pattern} }} }}");
+                    let rows = sparql::query(&s, &text, &options);
+                    sorted_rows(&rows.unwrap_or_else(|e| {
+                        panic!("{text}: {e}\n{:?}", asked.lock().unwrap().last())
+                    }))
+                };
+                let here = ask(&body);
+                let there = ask(&format!("SERVICE <urn:far> {{ {body} }}"));
+                assert_eq!(there, here, "{not}EXISTS {{ {body} }}");
+                let within = ask(&format!(
+                    "SELECT (1 AS ?one) {{ SERVICE <urn:far> {{ {body} }} }}"
+                ));
+                assert_eq!(within, here, "{not}EXISTS {{ {body} }} in a subquery");
+            }
+        }
+    }
+    // A service that the service asks gets the values as well.
+    asked.lock().unwrap().clear();
+    let text = format!(
+        "{base}ASK {{ VALUES ?a {{ :a }} FILTER EXISTS {{ SERVICE <urn:far> {{ SERVICE SILENT ?s {{ ?a ?s 1 }} }} }} }}"
+    );
+    sparql::query(&s, &text, &options).unwrap();
+    let last = asked.lock().unwrap().pop().unwrap();
+    let nested = "SERVICE SILENT ?s { <http://example.org/a> ?s \"1\"^^";
+    assert!(last.contains(nested), "{last}");
+    // What stands before it inside the pattern follows as `VALUES`, and an answer cannot take back a value.
+    asked.lock().unwrap().clear();
+    let text = format!(
+        "{base}ASK {{ VALUES ?a {{ :a }} FILTER EXISTS {{ ?a :p ?x SERVICE <urn:far> {{ ?x :p ?y FILTER(?y != ?a) }} }} }}"
+    );
+    sparql::query(&s, &text, &options).unwrap();
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            "BASE <http://example.org/>\nPREFIX : <http://example.org/>\n\
+          SELECT ?x ?y WHERE { ?x <http://example.org/p> ?y . FILTER ((?y != <http://example.org/a>)) }\n\
+          VALUES (?x) {\n  (<http://example.org/b>)\n  (<http://example.org/c>)\n}"
+        ]
+    );
+    let other = QueryOptions {
+        service: Some(Service::new(|_, _| {
+            let other = Some(Term::iri("urn:other").unwrap());
+            sparql::Solutions::new(vec!["a".into()], vec![vec![other]])
+        })),
+        ..QueryOptions::default()
+    };
+    let text = "ASK { VALUES ?a { <urn:a> } FILTER EXISTS { SERVICE <urn:far> { ?a <urn:p> 1 } } }";
+    assert_eq!(
+        sparql::query(&s, text, &other).unwrap(),
+        QueryResult::Boolean(true)
+    );
+    // A blank node cannot be sent: its variable stays, and the answers are joined.
+    let s = parse("[] <urn:p> 1 .", Format::Turtle);
+    let (options, asked) = remote(&s);
+    let text = "ASK { ?a <urn:p> 1 FILTER EXISTS { SERVICE <urn:far> { ?a <urn:p> ?x } } }";
+    assert_eq!(
+        sparql::query(&s, text, &options).unwrap(),
+        QueryResult::Boolean(false)
+    );
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["SELECT ?a ?x WHERE { ?a <urn:p> ?x }"]
+    );
 }
 
 #[test]

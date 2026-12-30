@@ -2,17 +2,20 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Deref;
 use std::sync::Arc;
 
-use super::lists::contains;
-use super::syntax::{BinOp, MAX_DEPTH};
+use super::links::Trail;
+use super::lists::{List, contains};
+use super::syntax::{BinOp, MAX_DEPTH, RelPat};
 use crate::algorithms::portable::{pow, times_pow2};
-use crate::attrs::{Attrs, Value};
+use crate::attrs::{Attrs, Value, node_labels};
 use crate::bigint::{BigInt, ratio_to_f64};
 use crate::cancel::poll_by;
 use crate::error::{Error, Result};
+use crate::fnv;
 use crate::rational::Rational;
 
 /// A value during evaluation: attribute values plus nodes and edges, identified by the node
@@ -25,31 +28,50 @@ pub(crate) enum V {
     Int(i64),
     Float(f64),
     Str(Arc<str>),
-    List(Shared<Vec<V>>),
+    List(List),
     Map(Shared<BTreeMap<Arc<str>, V>>),
     Node(u32),
     Edge(u32, u32),
-    Path(Shared<Trail>),
+    Path(Trail),
 }
 
-/// A path: its nodes in the order of travel, and the edges between each and the next.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Trail {
-    pub(crate) nodes: Vec<u32>,
-    pub(crate) edges: Vec<(u32, u32)>,
+/// What a variable holds, or null, where a pattern or an expression says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bound {
+    Node,
+    Relationship,
+    /// The list of the relationships that a variable length takes. (Messages call it a path, too.)
+    Trail,
+    /// The path of a whole pattern.
+    Path,
+    /// Another value, which has no attributes in the graph.
+    Value,
 }
 
-impl Trail {
-    /// The path from the node `start` along `edges`, each of which has the node before it as an end.
-    pub(crate) fn new(start: u32, edges: Vec<(u32, u32)>) -> Self {
-        let mut nodes = Vec::with_capacity(edges.len() + 1);
-        nodes.push(start);
-        let mut at = start;
-        for &(tail, head) in &edges {
-            at = if tail == at { head } else { tail };
-            nodes.push(at);
+impl Bound {
+    /// What the variable of `rel` holds.
+    pub(crate) fn of(rel: &RelPat) -> Bound {
+        match rel.hops {
+            None => Bound::Relationship,
+            Some(_) => Bound::Trail,
         }
-        Trail { nodes, edges }
+    }
+
+    /// Whether it is a node or a relationship.
+    pub(crate) fn has_attrs(self) -> bool {
+        matches!(self, Bound::Node | Bound::Relationship)
+    }
+}
+
+impl fmt::Display for Bound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Bound::Node => "node",
+            Bound::Relationship => "relationship",
+            Bound::Trail => "path",
+            Bound::Path => "named path",
+            Bound::Value => "value",
+        })
     }
 }
 
@@ -64,7 +86,8 @@ impl<T> Shared<T> {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    fn shared_at(&self) -> Option<usize> {
+    /// Where it is, if something else has it, too.
+    pub(crate) fn shared_at(&self) -> Option<usize> {
         (Arc::strong_count(&self.0) > 1).then(|| Arc::as_ptr(&self.0).addr())
     }
 }
@@ -128,15 +151,8 @@ pub(crate) struct NameHasher(u64);
 
 impl Hasher for NameHasher {
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 {
-            0xcbf2_9ce4_8422_2325
-        } else {
-            self.0
-        };
-        for &b in bytes {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-        self.0 = h;
+        let state = if self.0 == 0 { fnv::EMPTY } else { self.0 };
+        self.0 = fnv::extend(state, bytes);
     }
 
     fn finish(&self) -> u64 {
@@ -196,17 +212,17 @@ impl V {
     pub(crate) fn polls(&self) -> usize {
         match self {
             V::List(items) => items.len() / 8,
-            V::Path(path) => path.nodes.len() / 8,
+            V::Path(path) => path.links.len() as usize / 8,
             _ => 0,
         }
     }
 
-    /// Where the list or map is, if something else has it, too. (While that is so, nothing else is
-    /// there.)
-    pub(crate) fn shared_at(&self) -> Option<usize> {
+    /// Where the list or map is, if something else has it, too, and where in the trail there a list
+    /// starts. (While that is so, nothing else is there.)
+    pub(crate) fn shared_at(&self) -> Option<(usize, u32)> {
         match self {
             V::List(items) => items.shared_at(),
-            V::Map(map) => map.shared_at(),
+            V::Map(map) => map.shared_at().map(|at| (at, 0)),
             _ => None,
         }
     }
@@ -215,7 +231,8 @@ impl V {
     /// relationships.)
     pub(crate) fn depth(&self) -> usize {
         let deepest = match self {
-            V::List(items) => items.iter().map(V::depth).max(),
+            V::List(List::Items(items)) => items.iter().map(V::depth).max(),
+            V::List(List::Trail(_)) => return 1,
             V::Map(map) => map.values().map(V::depth).max(),
             V::Path(_) => return 2,
             _ => return 0,
@@ -247,6 +264,7 @@ impl V {
             V::Str(s) => Value::Str(s.clone()),
             V::List(items) => Value::from(
                 items
+                    .items()
                     .iter()
                     .map(V::to_attr)
                     .collect::<Option<Vec<Value>>>()?,
@@ -429,7 +447,54 @@ pub(crate) fn deviation(values: &[V], freedom: usize) -> f64 {
     } else {
         ratio_to_f64(&above, &below.shl(shift))
     };
-    times_pow2(quotient.sqrt(), half + least)
+    let estimate = times_pow2(quotient.sqrt(), half + least);
+    // At the boundary above a finite nonnegative float m * 2^e, the midpoint is
+    // (2m + 1) * 2^(e - 1), including subnormals and the boundary to overflow.
+    let rounds_up = |bits: u64| {
+        let exponent = (bits >> 52) as i64;
+        let m = (bits & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
+        let square = &below * &BigInt::from(u128::from(2 * m + 1).pow(2));
+        let shift = 2 * (exponent.max(1) - 1076 - least);
+        let order = if shift < 0 {
+            above.shl(shift.unsigned_abs()).cmp(&square)
+        } else {
+            above.cmp(&square.shl(shift as u64))
+        };
+        order.is_gt() || (order.is_eq() && bits & 1 != 0)
+    };
+    let mut bits = estimate.to_bits();
+    while bits > 0 && !rounds_up(bits - 1) {
+        bits -= 1;
+    }
+    while bits < f64::INFINITY.to_bits() && rounds_up(bits) {
+        bits += 1;
+    }
+    f64::from_bits(bits)
+}
+
+/// Integer and fractional parts of p * count. The product needs at most 53 + 64 bits.
+pub(super) fn position(p: f64, count: usize) -> Result<(usize, Rational)> {
+    let (m, e) = scaled(p);
+    let product = m as u128 * count as u128;
+    let shift = e.unsigned_abs();
+    let whole = product.checked_shr(shift as u32).unwrap_or(0);
+    let rest = product - whole.checked_shl(shift as u32).unwrap_or(0);
+    Ok((
+        whole as usize,
+        Rational::new(rest, BigInt::one().shl(shift))?,
+    ))
+}
+
+pub(super) fn interpolate(low: &V, high: &V, part: Rational) -> f64 {
+    let exact = |x: &V| match x {
+        V::Int(i) => Some(Rational::from(*i)),
+        V::Float(f) => Rational::from_f64(*f),
+        _ => unreachable!("numbers only"),
+    };
+    match (exact(low), exact(high)) {
+        (Some(a), Some(b)) => (&a + &((&b - &a) * part)).to_f64(),
+        _ => low.number().unwrap_or(f64::NAN) + high.number().unwrap_or(f64::NAN),
+    }
 }
 
 /// A finite float as `m * 2^e`, with an odd `m` or 0.
@@ -483,6 +548,26 @@ fn cmp_numbers(a: &V, b: &V) -> Ordering {
     }
 }
 
+pub(super) fn cmp_lists<T>(x: &[T], y: &[T], compare: impl Fn(&T, &T) -> Ordering) -> Ordering {
+    x.iter()
+        .zip(y)
+        .map(|(a, b)| compare(a, b))
+        .find(|o| o.is_ne())
+        .unwrap_or_else(|| x.len().cmp(&y.len()))
+}
+
+fn cmp_maps<T>(
+    x: &BTreeMap<Arc<str>, T>,
+    y: &BTreeMap<Arc<str>, T>,
+    compare: impl Fn(&T, &T) -> Ordering,
+) -> Ordering {
+    x.iter()
+        .zip(y)
+        .map(|((kx, vx), (ky, vy))| kx.cmp(ky).then_with(|| compare(vx, vy)))
+        .find(|o| o.is_ne())
+        .unwrap_or_else(|| x.len().cmp(&y.len()))
+}
+
 /// The total order of `ORDER BY`, `min`, `max`, grouping and `DISTINCT`: maps, nodes,
 /// relationships, lists, paths, strings, booleans, numbers, then null; numbers by value (`1 = 1.0`),
 /// nodes by `nodes` (the ID order of the view), relationships by their ends, paths by their nodes and
@@ -502,40 +587,16 @@ pub(crate) fn cmp_with(a: &V, b: &V, nodes: &impl Fn(u32, u32) -> Ordering) -> O
         }
     }
     match (a, b) {
-        (V::Map(x), V::Map(y)) => {
-            for ((kx, vx), (ky, vy)) in x.iter().zip(y.iter()) {
-                let o = kx
-                    .as_bytes()
-                    .cmp(ky.as_bytes())
-                    .then_with(|| cmp_with(vx, vy, nodes));
-                if o != Ordering::Equal {
-                    return o;
-                }
-            }
-            x.len().cmp(&y.len())
-        }
+        (V::Map(x), V::Map(y)) => cmp_maps(x, y, |a, b| cmp_with(a, b, nodes)),
         (V::Node(x), V::Node(y)) => nodes(*x, *y),
         (V::Edge(a1, b1), V::Edge(a2, b2)) => nodes(*a1, *a2).then_with(|| nodes(*b1, *b2)),
-        (V::Path(x), V::Path(y)) => {
-            let steps = x.edges.iter().zip(&x.nodes[1..]);
-            let others = y.edges.iter().zip(&y.nodes[1..]);
-            let mut pairs = steps.zip(others).map(|((e, n), (f, m))| {
-                let edges = nodes(e.0, f.0).then_with(|| nodes(e.1, f.1));
-                edges.then_with(|| nodes(*n, *m))
-            });
-            nodes(x.nodes[0], y.nodes[0])
-                .then_with(|| pairs.find(|o| o.is_ne()).unwrap_or(Ordering::Equal))
-                .then_with(|| x.edges.len().cmp(&y.edges.len()))
-        }
-        (V::List(x), V::List(y)) => {
-            for (p, q) in x.iter().zip(y) {
-                let o = cmp_with(p, q, nodes);
-                if o != Ordering::Equal {
-                    return o;
-                }
-            }
-            x.len().cmp(&y.len())
-        }
+        (V::Path(x), V::Path(y)) => nodes(x.start, y.start).then_with(|| {
+            x.links.cmp_by(&y.links, |a, b| {
+                let edges = nodes(a.edge.0, b.edge.0).then_with(|| nodes(a.edge.1, b.edge.1));
+                edges.then_with(|| nodes(a.node, b.node))
+            })
+        }),
+        (V::List(x), V::List(y)) => x.cmp_by(y, |a, b| cmp_with(a, b, nodes)),
         (V::Str(x), V::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
         (V::Bool(x), V::Bool(y)) => x.cmp(y),
         (V::Int(_) | V::Float(_), V::Int(_) | V::Float(_)) => cmp_numbers(a, b),
@@ -569,21 +630,8 @@ pub(crate) fn cmp_values(a: &Value, b: &Value) -> Ordering {
         (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
             cmp_numbers(&V::from_value(a), &V::from_value(b))
         }
-        (Value::List(x), Value::List(y)) => {
-            let first = x.iter().zip(y.iter()).map(|(p, q)| cmp_values(p, q));
-            let first = first.into_iter().find(|o| o.is_ne());
-            first.unwrap_or_else(|| x.len().cmp(&y.len()))
-        }
-        (Value::Map(x), Value::Map(y)) => {
-            let entries = x.iter().zip(y.iter());
-            let first = entries
-                .map(|((kx, vx), (ky, vy))| {
-                    let keys = kx.as_bytes().cmp(ky.as_bytes());
-                    keys.then_with(|| cmp_values(vx, vy))
-                })
-                .find(|o| o.is_ne());
-            first.unwrap_or_else(|| x.len().cmp(&y.len()))
-        }
+        (Value::List(x), Value::List(y)) => cmp_lists(x, y, cmp_values),
+        (Value::Map(x), Value::Map(y)) => cmp_maps(x, y, cmp_values),
         _ => stored_rank(a).cmp(&stored_rank(b)),
     }
 }
@@ -664,13 +712,14 @@ pub(crate) fn equal(a: &V, b: &V) -> Option<bool> {
         (V::Str(x), V::Str(y)) => Some(x == y),
         (V::Node(x), V::Node(y)) => Some(x == y),
         (V::Edge(a1, b1), V::Edge(a2, b2)) => Some((a1, b1) == (a2, b2)),
-        (V::Path(x), V::Path(y)) => Some(**x == **y),
+        (V::Path(x), V::Path(y)) => Some(x == y),
+        (V::List(List::Trail(x)), V::List(List::Trail(y))) => Some(x == y),
         (V::List(x), V::List(y)) => {
             if x.len() != y.len() {
                 return Some(false);
             }
             let mut unknown = false;
-            for (p, q) in x.iter().zip(y) {
+            for (p, q) in x.items().iter().zip(&*y.items()) {
                 match equal(p, q) {
                     Some(false) => return Some(false),
                     None => unknown = true,
@@ -723,7 +772,7 @@ fn compare(a: &V, b: &V) -> Option<Order> {
         (V::Str(x), V::Str(y)) => Some(Order::Is(x.as_bytes().cmp(y.as_bytes()))),
         (V::Bool(x), V::Bool(y)) => Some(Order::Is(x.cmp(y))),
         (V::List(x), V::List(y)) => {
-            for (p, q) in x.iter().zip(y) {
+            for (p, q) in x.items().iter().zip(&*y.items()) {
                 match compare(p, q)? {
                     Order::Is(Ordering::Equal) => {}
                     decided => return Some(decided),
@@ -784,24 +833,6 @@ pub(crate) fn has_label(attrs: Option<&Attrs>, label: &str) -> bool {
 pub(crate) fn labels(attrs: Option<&Attrs>) -> Vec<Arc<str>> {
     let get = |key| attrs.and_then(|m| m.get(key));
     node_labels(get("label"), get("labels"))
-}
-
-/// [`labels`] from the two attributes.
-pub(crate) fn node_labels(label: Option<&Value>, labels: Option<&Value>) -> Vec<Arc<str>> {
-    let mut out = Vec::new();
-    if let Some(Value::Str(s)) = label {
-        out.push(s.clone());
-    }
-    if let Some(Value::List(items)) = labels {
-        for item in items.iter() {
-            if let Value::Str(s) = item
-                && !out.contains(s)
-            {
-                out.push(s.clone());
-            }
-        }
-    }
-    out
 }
 
 pub(crate) fn attrs_map(attrs: Option<&Attrs>) -> V {
@@ -876,7 +907,7 @@ pub(crate) fn among(x: &V, list: &V) -> Result<V> {
         V::Null => Ok(V::Null),
         V::List(items) => {
             poll_by(items.len() / 8);
-            Ok(bool_or_null(contains(x, items)))
+            Ok(bool_or_null(contains(x, &items.items())))
         }
         other => Err(err(format!("IN needs a list, got a {}", other.type_name()))),
     }
@@ -899,7 +930,7 @@ fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
     Ok(match (op, a, b) {
         (_, V::Null, _) | (_, _, V::Null) => V::Null,
         (BinOp::Add, V::List(mut x), V::List(y)) => {
-            x.make_mut().extend(y.into_inner());
+            x.make_mut().extend(y.into_items().into_inner());
             V::List(x)
         }
         (BinOp::Add, V::List(mut x), y) => {

@@ -70,11 +70,11 @@ def content(value: Any) -> Any:
     if isinstance(value, cg.RemoteRepository):
         return type(value), value.url, value.timeout
     if isinstance(value, algorithms.LinearProgram):
-        variables = [(value.cost(j), value.bounds(j)) for j in range(value.variable_count)]
+        variables = [(value.cost(j), value.bounds(j), value.is_integer(j)) for j in range(value.variable_count)]
         return value.maximize, variables, [value.constraint(i) for i in range(value.constraint_count)]
     if isinstance(value, algorithms.LinearProgramResult):
         numbers = value.objective, value.x, value.duals, value.reduced_costs, value.ray
-        return value.status, numbers, value.basis, value.stats
+        return value.status, numbers, value.basis, value.stats, value.tree
     if isinstance(value, algorithms.MulticommodityFlowResult):
         certificate = value.lengths, value.potentials, value.bound
         return value.objective, value.status, value.value, value.routed, value.flows, certificate, value.stats
@@ -250,8 +250,12 @@ class Pickling(unittest.TestCase):
             cg.merge(left.commit(), right.commit())
         repository = cg.Repository.init(self.directory / "repository.cgr")
         repository.publish("main", s, base=None)
-        server = repository.serve()
+        pushes: list[cg.Push] = []
+        server = repository.serve(check=pushes.append)
         self.addCleanup(server.stop)
+        clone = cg.Repository.init(self.directory / "clone.cgr")
+        clone.publish("other", sample(), base=None)
+        clone.push(cg.RemoteRepository(server.url), "other")
         executed = cg.execute(edited, "CREATE (n {id: 'new', x: $x}) RETURN n.x AS x", {"x": {"y": NAN}})
         owl = "@prefix : <http://ex/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . "
         a = rdf.parse(owl + ":X a owl:Class ; owl:disjointWith :Y . :Y a owl:Class .", "turtle")
@@ -260,22 +264,26 @@ class Pickling(unittest.TestCase):
         repair = ontology.repair(a, b, [x, y])
         [removal] = repair.removed
         natives = [obj._native for obj in (*indexes[-4:], validator.shapes)]
+        natives.append(natives[-1].graph)
         native_module: Any = importlib.import_module("chronograph._native")
         history = cg.query_history(s, "RETURN $x AS x", {"x": NAN})
         plan = cg.explain(s, "MATCH (n) RETURN n", run=True)
+        derivation = cg.datalog_explain(s, "r(X) :- node(X).", run=True)
         lists = native_module._Lists.of_version(s)
         shortest = native_module._Shortest.of(lists, None, 0)
         undirected = native_module._Lists.of_version(sample(directed=False))
         return [
             *(s, cg.Graph(), cg.diff(s, edited.commit()), *indexes, validator.shapes),
             *(change for pair in feeds for change in pair),
+            algorithms.linear_program([1, 1], [([2, 2], ">=", 3)], integers=[0, 1]),
             *(algorithms.linear_program([1]), algorithms.multicommodity_flow(s, [("a", "b")])),
             *(algorithms.LinearProgram([1, 2], [([1, 1], ">=", 3)]), algorithms.LinearProgramBasis("BL", "L")),
-            *(repository, *repository.log(s.commit_id), repository.gc(dry_run=True), server),
+            *(repository, *repository.log(s.commit_id), repository.gc(dry_run=True), server, *pushes),
+            *(repository.pack(), repository.verify(), repository.repair(s)),
             *(repository.transaction("main"), cg.RemoteRepository("http://127.0.0.1:1/", token="secret", timeout=5)),
             *(cg.CancellationToken(), cg.cancellation(timeout=1.5)),
             *(cg.pagerank(s), cg.label_propagation(s), cg.query(s, "RETURN $x AS x", {"x": NAN})),
-            *(plan, plan.steps[0]),
+            *(plan, plan.steps[0], derivation, derivation.rules[0]),
             *(executed, executed.counters),
             *(conflict.exception.conflicts[0], *([cg.to_arrow(s)] if pa is not None else [])),
             *(conflict.exception.conflicts[0].settle({"y": [NAN]}), history, *history.spans, cg.to_csr(s)),
@@ -297,7 +305,8 @@ class Pickling(unittest.TestCase):
     def unpicklable(self) -> set[type]:
         """The classes whose objects nothing can make again."""
         return {type(index) for index in self.indexes()} | {
-            *(cg.Graph, cg.DatalogChanges, cg.CommitInfo, cg.GcReport, cg.RepositoryServer, cg.Transaction),
+            *(cg.Graph, cg.DatalogChanges, cg.CommitInfo, cg.Push, cg.RepositoryServer, cg.Transaction),
+            *(cg.GcReport, cg.PackReport, cg.VerifyReport, cg.RepairReport),
             *(cg.CancellationToken, cg.cancellation),
             *(algorithms.LinearProgram, shacl.Shapes),
             *(c for c in classes() if c.__module__ == "chronograph._native"),

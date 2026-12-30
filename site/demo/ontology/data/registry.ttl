@@ -17,7 +17,6 @@ rd:P001
     a owl:ObjectProperty ;
     skos:prefLabel "finding site"@en-GB ;
     skos:altLabel "has location"@en-GB ;
-    rdfs:domain rd:R10472 ;
     rdfs:range rd:R11753 .
 
 rd:P002
@@ -254,8 +253,7 @@ rd:R10276
 rd:R10283
     a owl:Class ;
     skos:prefLabel "Appendicitis"@en-GB ;
-    rdfs:subClassOf rd:R10248 ;
-    rdfs:subClassOf [ a owl:Restriction ; owl:onProperty rd:P001 ; owl:someValuesFrom rd:R11536 ] .
+    rdfs:subClassOf rd:R10248 .
 
 rd:R10290
     a owl:Class ;

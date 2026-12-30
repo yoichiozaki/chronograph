@@ -413,7 +413,7 @@ class Line {
   open(version, { snapshot, log } = this.stretch(version)) {
     const { cg } = this.network;
     const time = log.timeOf(version);
-    let opened = cg.call("as_of", { snapshot, time, digest: false }).snapshot;
+    let opened = cg.call("as_of", { snapshot, timestamp: time, digest: false }).snapshot;
     // This is the last version of the microsecond; those before it are one change apart.
     for (let more = log.versionAt(time) - version; more > 0; more--) {
       const { snapshot: before } = cg.call("parent", { snapshot: opened, digest: false });
@@ -445,7 +445,7 @@ class Line {
       time,
       whole: this.final(version),
       log: stretch.log.until(version),
-      stretches: older.map((s) => ({ ...s, snapshot: cg.call("as_of", { snapshot: s.snapshot, time: s.to, digest: false }).snapshot })),
+      stretches: older.map((s) => ({ ...s, snapshot: cg.call("as_of", { snapshot: s.snapshot, timestamp: s.to, digest: false }).snapshot })),
       floor: this.first,
       losses: [...this.losses.slice(0, failed), ...losses.map(({ after, satellite }) => ({ time: time + Math.max(1, after), satellite }))],
       known: version - this.versionAt(time - 1) - this.losses.slice(0, failed).filter((l) => l.time === time).length,

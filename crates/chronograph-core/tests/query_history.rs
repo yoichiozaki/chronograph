@@ -4,8 +4,10 @@ mod common;
 
 use std::collections::{BTreeMap, HashMap};
 
+use chronograph_core::rdf::{self, Format, ParseOptions};
 use chronograph_core::{
-    Error, Graph, QueryHistory, Snapshot, Value, VersionId, merge, query, query_history, sparql,
+    Error, Graph, QueryHistory, Snapshot, StandingOptions, StandingQuery, UpdatePolicy, Value,
+    VersionId, merge, query, query_history, sparql,
 };
 use common::{ONE_IN, Rng};
 
@@ -138,7 +140,7 @@ fn a_history_has_the_rows_of_every_version() {
                 .iter()
                 .any(|part| text.contains(part));
             assert!(
-                !recomputed || (stats.incremental == 0 && stats.reason.is_some()),
+                !recomputed || stats.reason.is_some() == (stats.evaluated > 1),
                 "{stats:?}"
             );
 
@@ -227,6 +229,28 @@ fn a_sparql_history_has_the_solutions_of_every_version() {
     }
 }
 
+/// A closure has no plan for updates, but the commits that change nothing that it reads cost no evaluation.
+#[test]
+fn a_sparql_history_evaluates_only_the_versions_that_change_what_it_reads() {
+    let mut g = Graph::new_multi(true);
+    let mut tip = None;
+    for i in 0..30 {
+        let p = if i % 10 == 0 { "p" } else { "q" };
+        let update = format!("INSERT DATA {{ <urn:{i}> <urn:{p}> <urn:{}> }}", i + 10);
+        sparql::update(&mut g, &update, &Default::default()).unwrap();
+        tip = Some(g.commit(""));
+    }
+    let tip = tip.unwrap();
+    for (text, evaluated) in [
+        ("SELECT ?o { <urn:0> <urn:p>+ ?o }", 3),
+        ("SELECT ?o { <urn:0> <urn:p>* ?o }", 30),
+    ] {
+        let history = sparql::query_history(&tip, text, &Default::default(), None).unwrap();
+        let stats = &history.stats;
+        assert_eq!((stats.versions, stats.evaluated), (30, evaluated), "{text}");
+    }
+}
+
 /// Compare the feeds with pairs of fresh indexes, and the spans with their complete results.
 fn check_index<I, C: std::fmt::Debug + Eq, R: std::fmt::Debug>(
     line: &[Snapshot],
@@ -278,15 +302,25 @@ fn check_index<I, C: std::fmt::Debug + Eq, R: std::fmt::Debug>(
 
 #[test]
 fn rules_entailments_and_violations_follow_the_versions_including_merges() {
+    use chronograph_core::datalog::Term;
     use chronograph_core::ontology::{self, Profile, Reasoner};
     use chronograph_core::rdf::{Format, Graphs};
     use chronograph_core::shacl::{self, Shapes, Validator};
-    use chronograph_core::{Datalog, UpdatePolicy, datalog_history};
+    use chronograph_core::{Datalog, DatalogOptions, RowSpan, UpdatePolicy};
+    use chronograph_core::{datalog_history, datalog_history_with};
 
     let program = "reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z).";
     let shapes = Shapes::parse(
         "@prefix sh: <http://www.w3.org/ns/shacl#> .
          <urn:shape> sh:targetSubjectsOf <urn:p> ; sh:property [ sh:path <urn:p> ; sh:maxCount 1 ] .",
+        Format::Turtle,
+        None,
+    ).unwrap();
+    let entailed = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         <urn:shapes> sh:entailment <http://www.w3.org/ns/entailment/RDFS> .
+         <urn:shape> sh:targetSubjectsOf <urn:q> ;
+             sh:property [ sh:path <urn:q> ; sh:maxCount 1 ] , [ sh:path <urn:back> ; sh:maxCount 0 ] .",
         Format::Turtle,
         None,
     ).unwrap();
@@ -328,6 +362,18 @@ fn rules_entailments_and_violations_follow_the_versions_including_merges() {
             |d| d.relation("reach").unwrap(),
             |since| datalog_history(&tip, program, "reach", since),
         );
+        let whole = datalog_history(&tip, program, "reach", None).unwrap();
+        assert_eq!((whole.stats.evaluated, whole.stats.reason), (1, None));
+        for column in [0, 1] {
+            let mut pattern = vec![None, None];
+            pattern[column] = Some("urn:b".into());
+            let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+            let some = datalog_history_with(&tip, program, "reach", Some(&pattern), options, None)
+                .unwrap();
+            let fitting = |span: &&RowSpan<Vec<Term>>| span.row[column] == "urn:b".into();
+            let wanted: Vec<_> = whole.spans.iter().filter(fitting).cloned().collect();
+            assert_eq!(some.spans, wanted, "seed {seed}");
+        }
         check_index(
             &line,
             |v| Reasoner::build(v, Profile::Rdfs).unwrap(),
@@ -344,6 +390,7 @@ fn rules_entailments_and_violations_follow_the_versions_including_merges() {
                     &tip,
                     &graphs,
                     Profile::Rdfs,
+                    None,
                     Default::default(),
                     (None, Some("urn:q"), None),
                     since,
@@ -361,6 +408,23 @@ fn rules_entailments_and_violations_follow_the_versions_including_merges() {
                 shacl::history(&tip, &graphs, &shapes, policy, None, since)
             },
         );
+        // Shapes that see entailments only: the rule gives `urn:back`, the profile `urn:q`.
+        let reasoner = |v: &Snapshot| {
+            let rules = "t(Y, <urn:back>, X) :- t(X, <urn:q>, Y).";
+            let options = Default::default();
+            Reasoner::build_with_rules(v, &graphs, Profile::Rdfs, rules, options).unwrap()
+        };
+        let last = reasoner(&tip);
+        for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+            check_index(
+                &line,
+                |v| Validator::from_reasoner(&reasoner(v), &entailed, policy).unwrap(),
+                Validator::timeline,
+                Validator::changes,
+                |v| v.results().to_vec(),
+                |since| shacl::history_of_reasoner(&last, &entailed, policy, None, since),
+            );
+        }
     }
 }
 
@@ -417,7 +481,9 @@ fn the_row_limit_applies_to_each_version_in_the_history() {
     let options = QueryOptions { max_rows: Some(1) };
     let history = |text, since| query_history_with(&tip, text, &none(), since, &options);
     let count = "MATCH (n) RETURN count(*)";
-    assert!(matches!(history(count, None), Err(Error::LimitExceeded(_))));
+    let error = history(count, None).unwrap_err();
+    assert!(matches!(&error, Error::AtVersion { source, .. }
+        if matches!(**source, Error::LimitExceeded(_))));
     let last = history(count, Some(tip.version_id())).unwrap();
     assert_eq!(last.stats.versions, 1);
     let page = history("MATCH (n) RETURN n LIMIT 1", None).unwrap();
@@ -438,7 +504,10 @@ fn errors_name_what_is_wrong() {
     let other = Graph::directed().commit("");
     let sibling = first.branch().commit("");
     let history = |since| query_history(&second, "MATCH (a) RETURN a.n + 1", &none(), since);
-    assert!(matches!(history(None), Err(Error::InvalidArgument(_))));
+    assert!(
+        matches!(history(None), Err(Error::AtVersion { version, source })
+        if version == second.version_id() && matches!(*source, Error::InvalidArgument(_)))
+    );
     let text = "MATCH (a) RETURN a";
     let history =
         |since: &Snapshot| query_history(&second, text, &none(), Some(since.version_id()));
@@ -450,4 +519,40 @@ fn errors_name_what_is_wrong() {
     ));
     let e = query_history(&second, "MATCH (a", &none(), None).unwrap_err();
     assert!(matches!(e, Error::QuerySyntax { .. }));
+}
+
+/// One of a hundred versions fails: which one?
+#[test]
+fn an_error_on_the_way_names_the_version() {
+    let mut g = Graph::new_multi(true);
+    let mut text = String::new();
+    let line: Vec<_> = ["urn:a", "urn:b", "urn:c"]
+        .iter()
+        .map(|id| {
+            text += &format!("<{id}> <urn:p> <{id}> .");
+            rdf::load_into(&mut g, &text, Format::TriG, &ParseOptions::default()).unwrap();
+            g.commit("")
+        })
+        .collect();
+    let (start, rest, tip) = (&line[0], &line[1..], &line[2]);
+    let cypher = query::QueryOptions { max_rows: Some(2) };
+    let sparql_options = sparql::QueryOptions {
+        max_solutions: Some(2),
+        ..Default::default()
+    };
+    let (text, triples) = ("MATCH (n) RETURN n", "SELECT ?s { ?s <urn:p> ?o }");
+    let options = StandingOptions::new().with_max_rows(Some(2));
+    let standing = StandingQuery::build_with(start, text, &none(), options).unwrap();
+    let triple_index =
+        sparql::StandingQuery::build_with(start, triples, &sparql_options, UpdatePolicy::Dynamic)
+            .unwrap();
+    for error in [
+        standing.timeline(rest).unwrap_err(),
+        triple_index.timeline(rest).unwrap_err(),
+        query::query_history_with(tip, text, &none(), None, &cypher).unwrap_err(),
+        sparql::query_history(tip, triples, &sparql_options, None).unwrap_err(),
+    ] {
+        let expected = format!("version {}: limit exceeded: ", tip.version_id());
+        assert!(error.to_string().starts_with(&expected), "{error}");
+    }
 }

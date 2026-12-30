@@ -71,7 +71,8 @@ assert width >= alg.clique_number(club) - 1
 - **First answers.** `all_simple_paths`, `all_shortest_paths`, `find_cliques` and
   `all_topological_sorts` stop after `limit` answers in lexicographic ID order (`None` for
   all, `0` for none). A path comes before its extensions; a clique's members are sorted.
-  The limit bounds answers, not the work needed to find the next one. The Rust path and
+  The limit bounds answers, not the work needed to find the next one. For `find_cliques`, a limit
+  that is not reached costs about as much as none. The Rust path and
   clique functions have `_with_limit` variants; the original functions still return all.
 - **Source blocks.** `all_pairs_shortest_path_length`, `all_pairs_shortest_path`,
   `all_pairs_dijkstra_path_length`, `all_pairs_bellman_ford_path_length` and `johnson` take
@@ -84,7 +85,7 @@ assert width >= alg.clique_number(club) - 1
 - **Errors.** `NodeNotFoundError` for unknown IDs, `GraphKindError` for the wrong graph kind,
   `NotConnectedError` (a `ValueError`) when a measure needs a connected graph,
   `ConvergenceError` (a `RuntimeError`) when an iteration does not converge within its budget or an
-  exact optimization needs more than `max_pivots`, and `InvalidValueError` for invalid parameters or a graph without nodes where the result is
+  exact optimization needs more than `max_pivots` or `max_nodes`, and `InvalidValueError` for invalid parameters or a graph without nodes where the result is
   undefined. Exact exponential algorithms refuse inputs beyond their documented size limit with
   `InvalidValueError` instead of running for hours. Functions that work on a dense matrix (`n^2`
   numbers, 80 GB for 100,000 nodes) raise `LimitExceededError` before they start if the system has no
@@ -95,8 +96,11 @@ assert width >= alg.clique_number(club) - 1
   How much the distances and paths between all pairs take is known only as they are found: these
   functions raise the error before they start if the nodes that reach each other both ways are too
   many already (without a `cutoff` or `sources`), and otherwise before the first row, with all of its paths, that
-  there is no memory for. `all_simple_paths`, `all_shortest_paths` and `find_cliques`, whose lists can
-  grow exponentially, raise it before the first path or clique that there is no memory for. Some systems promise more memory than they have, by a page file that grows
+  there is no memory for. `all_simple_paths`, `all_shortest_paths`, `find_cliques`, `simple_cycles` and
+  `all_topological_sorts`, whose lists can grow exponentially, raise it before the first answer that
+  there is no memory for. Graph products, `line_graph`, `complement` and the generators estimate the
+  graph that they make from its numbers of nodes and edges, and raise it before they build one that
+  does not fit. The estimate is a low one, and another thread can take the memory in between. Some systems promise more memory than they have, by a page file that grows
   or as macOS does, so look at `n` yourself before you call them.
 - **Versions.** Every function computes on one snapshot. To follow versions, use the incremental
   indexes: `sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
@@ -390,7 +394,7 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 
 | Function | Method | Cost |
 |---|---|---|
-| `find_cliques`, `node_clique_number` | Iterative Bron–Kerbosch with Tomita pivoting over a degeneracy order; `find_cliques` with a limit branches in ID order instead | `O(3^{n/3})` worst case with pivoting; the ordered search can visit exponentially many partial cliques |
+| `find_cliques`, `node_clique_number` | Iterative Bron–Kerbosch with Tomita pivoting over a degeneracy order; `find_cliques` with a limit stops this search after one clique more than that; only then it branches in ID order, and asks a search with pivots about branches in which it finds nothing for long | `O(3^{n/3})` worst case with pivoting; also with a limit: the time until the first answers in ID order has no better bound |
 | `max_clique`, `clique_number` | Branch and bound with coloring bounds | exponential worst case |
 | `max_weight_clique` | NetworkX's branch and bound with greedy independent-set bounds | exponential worst case |
 | `greedy_color`, `is_proper_coloring` | Greedy with NetworkX's strategies (largest first, smallest last, DSatur, independent set, connected sequential, random); self-loops are ignored | `O(n + m)`–`O(n^2)`; `independent_set` `O(n^2 + k m)` for `k` sets, on a complete graph `O(n^2)` |
@@ -418,8 +422,8 @@ arithmetic before they return, and which `verify` of the result checks again; se
 
 | Function | Method | Cost |
 |---|---|---|
-| `LinearProgram`, `LinearProgramBasis` | A program to change (`set_cost`, `set_bounds`, `set_rhs`, `add_variable`, `add_constraint`) and to solve again from the basis of an earlier result ([scenarios](linear-programming.md#scenarios)); variables and constraints can have [names](linear-programming.md#names); the answers are those of `linear_program` | the pivots from that basis to an optimal one, and the exact check |
-| `linear_program` | Dual and primal simplex in floating point for a basis, whose exact solution proves the answer or leads to another one; the exact simplex continues where that gets stuck (Bland's rule after degenerate runs); returns a `LinearProgramResult` with duals, Farkas multipliers or an unbounded ray, and with [`rhs_range` and `cost_range`](linear-programming.md#how-far-a-price-holds) on request | simplex pivots on a sparse LU; exact work grows with the size of the numbers |
+| `LinearProgram`, `LinearProgramBasis` | A program to change (`set_cost`, `set_bounds`, `set_integer`, `set_rhs`, `add_variable`, `add_constraint`) and to solve again from the basis of an earlier result ([scenarios](linear-programming.md#scenarios)); variables and constraints can have [names](linear-programming.md#names); the answers are those of `linear_program` | the pivots from that basis to an optimal one, and the exact check |
+| `linear_program` | Dual and primal simplex in floating point for a basis, whose exact solution proves the answer or leads to another one; the exact simplex continues where that gets stuck (Bland's rule after degenerate runs); returns a `LinearProgramResult` with duals, Farkas multipliers or an unbounded ray, and with [`rhs_range` and `cost_range`](linear-programming.md#how-far-a-price-holds) on request. With `integers`, [branch and bound](linear-programming.md#integer-programs) on it, with a tree of certificates | simplex pivots on a sparse LU; exact work grows with the size of the numbers. With integers, that for each node, whose number can grow exponentially |
 | `multicommodity_flow` | Maximum total, maximum concurrent or minimum-cost flow of several commodities through shared capacities (the weights), by path column generation from the paths of a multiplicative-weights method, with exact pricing at the end; returns a `MulticommodityFlowResult` with edge lengths and potentials as certificate. One commodity gives `maximum_flow_value` exactly. `start` takes the paths of an [earlier result](linear-programming.md#a-flow-from-an-earlier-result) | one master problem and one Dijkstra search per source and round |
 
 ## Communities
@@ -437,7 +441,11 @@ arithmetic before they return, and which `verify` of the result checks again; se
 default `None`, no bound). In Rust use the `_with_max_moves` variants.
 Each node that changes community during local moving counts once per move, across all levels.
 Visits without a move and Leiden refinement do not count. Exactly that many moves may succeed;
-if another is needed, `ConvergenceError.iterations` gives the number made.
+if another is needed, `ConvergenceError.iterations` gives the number made and
+`ConvergenceError.best_communities` the communities as they are then, in the form of a result.
+They are a partition of the nodes, and Leiden's are connected here too. In Rust,
+`louvain_communities_so_far` and `leiden_communities_so_far` return the communities and whether
+the search has ended.
 
 A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError` in
 `modularity`, `louvain_communities`, `greedy_modularity_communities` and
@@ -544,8 +552,8 @@ their attributes, its edges do not.
 
 `chronograph.generators` returns new snapshots with nodes `"0"`, `"1"`, ... (except
 `grid_2d_graph`'s `"i,j"`, `hypercube_graph`'s bit strings and the named datasets). Sizes are
-checked before anything is built: more than `2**32 - 2` nodes, or an edge count that cannot be
-allocated, raises `LimitExceededError` (as in the products, complements and line graphs above).
+checked before anything is built: more than `2**32 - 2` nodes, or a graph that there is
+no memory for, raises `LimitExceededError` (as in the products, complements and line graphs above).
 The classic and the named graphs equal their NetworkX namesakes edge for edge:
 
 - Classic: `empty_graph`, `complete_graph`, `cycle_graph`, `path_graph`, `star_graph`,

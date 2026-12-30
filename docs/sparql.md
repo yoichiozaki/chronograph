@@ -123,7 +123,11 @@ or `+`, the elements of a group, the branches of a `UNION`) has no limit.
 
 Queries release the GIL; a snapshot is immutable, so threads can query it in parallel. The
 first query that reads a predicate without a subject or object (`?s :age ?a`) builds an index of
-the snapshot's edge keys, which is kept with the snapshot for the next queries.
+the snapshot's edge keys, which is kept with the snapshot for the next queries. The history keeps the
+last index too: the first such query on a later version only reads what the commits in between have
+changed (after a commit that changes a large part of the graph, or on a version that does not come
+after the last one that was asked, it reads all edges again). A merge of several `FROM` graphs also needs
+the blank nodes that these graphs share, and finds them anew after a change of a named graph.
 
 `sparql.explain(snapshot, text, ...)` takes the arguments of `query` and shows the plan: the order in which the
 patterns are matched, how each finds its triples, and what a [`SERVICE`](#other-endpoints-service) is asked for. [Slow queries](slow-queries.md) says how to read it.
@@ -244,9 +248,13 @@ behind the `SERVICE`.
   evaluated for themselves, so the service is asked for all solutions of its pattern. (`OPTIONAL { SERVICE ... }`,
   with or without a `FILTER`, and `{ SERVICE ... }` do get the values.)
 - in `EXISTS` and `NOT EXISTS`, which are evaluated for one solution at a time: there is one request for each.
+  The values of that solution do not follow the pattern but replace the variables in it, as the standard says of
+  `EXISTS`: also in its filters and under `MINUS`. So the service gets the pattern written out anew, without the
+  prefixes and comments of the query. Only what stands before the `SERVICE` inside the `EXISTS` follows as `VALUES`.
 
 **Blank nodes** mean nothing elsewhere. One that is bound here is not sent, so the service may answer more than
-needed, and the join sorts that out: no blank node of an answer is one of the snapshot. Those of an answer get new
+needed, and the join sorts that out: no blank node of an answer is one of the snapshot. Inside `EXISTS` its variable
+stays a variable, which a `FILTER` or `MINUS` of the pattern sees without the value. Those of an answer get new
 labels, and two answers share none.
 
 **Errors.** An exception of the function ends the query and comes out as it is, the same object. With
@@ -540,13 +548,20 @@ and `LIMIT`. `NOW()` uses the same fixed option as in `query`.
 - An update stops and rebuilds when its work passes that of the last full evaluation, at least
   4,096 units. A rebuild has a reason in `stats["reason"]`. A policy or budget rebuild can
   maintain the next version again.
-- `maintained` is false when the ordinary cursor must evaluate each version: for `RAND`, `UUID`,
+- `maintained` is false when the ordinary cursor must evaluate the versions: for `RAND`, `UUID`,
   `STRUUID` and `BNODE` (their sequences depend on the calls before them), paths with `*`, `+`,
   `?` or negated property sets, or a complete intermediate relation above `max_solutions`
   (the cursor can stop early). A merge of several `FROM` graphs with shared blank nodes or overlapping `FROM NAMED` graphs can
   need new labels. The cursor handles this too, and possible collisions with generated reifier
   labels. The same applies if a complete scan encounters a non-RDF record or expression error
   that the cursor never reaches.
+- Such a query keeps its result, with `mode == "incremental"` and `work` 0, while the commits change
+  nothing that it reads: no triple with a predicate of its patterns and paths, in whatever part of the
+  query and graph, and no named graph that `GRAPH` can ask for comes or goes. A variable predicate, a
+  negated property set, a path that can have length zero (`*`, `?`), `RAND`, `UUID`, `STRUUID` and `BNODE`
+  read everything. The planner also counts the neighbors of some nodes, usually the constants of the
+  query. The order of the solutions can depend on that, so a new or lost edge there counts too. In a merge of
+  several `FROM` graphs, so do edges of blank nodes.
 - A plan with more than 128 operators and pattern steps, 256 solution slots, 24 nested operators
   or 48 combined operator and expression levels uses the ordinary cursor. So does a materialization that takes over
   `max(1,000,000, 64 × edge_count)` work units. These limits protect the standing state, not the
@@ -562,8 +577,12 @@ predicate if it starts at a node. Annotation triples come last, by their edge an
 sort keys. Groups and `DISTINCT` take the position of their first member. These are precisely
 the choices of the ordinary cursor, so stable sorting and taking a page give the same sequence.
 Even a change outside the matched triples can change a planner estimate: a predicate count or
-the degree of a bound node. An input whose pattern now runs in a different order is opened
-again. The index keeps RDF node IDs, including strings computed by expressions, without
+the degree of a bound node. If the query is one pattern with filters, `BIND`, expressions and `ORDER BY`, the
+index keeps its order of the triple patterns until a step expects more than twice the matches of the best one,
+and `result` sorts the rows into the order of `sparql.query`. In every other query (a page, `DISTINCT`, groups,
+several patterns joined, `GRAPH`, or with `max_solutions`) the order decides more than the order
+of the result, so an input whose pattern now runs in a different order is opened again: where two
+predicates have about as many triples, one more of either can cost nearly a full evaluation. The index keeps RDF node IDs, including strings computed by expressions, without
 adding them to the graph.
 
 A lost prefix takes all its extensions with it. New prefixes read the new data. Only the
@@ -598,7 +617,7 @@ cases where a warm `query` is cheaper.
 | `changed_triples` | Net triples changed in the selected arrangements, including expanded annotation triples; a duplicate in a `FROM` merge only counts on first appearance or final loss |
 | `scanned_triples`, `compared_rows` | Triple candidates read by patterns, including `EXISTS`, and pairs compared for compatibility in other joins and `MINUS` |
 | `delta_rows`, `affected_groups`, `group_rows` | Occurrences emitted by the operators, groups visited (including `DISTINCT`), members read for aggregate evaluation |
-| `replanned` | Pattern inputs reopened in a different order |
+| `replanned` | Pattern inputs reopened in a different order; an order that is kept does not count |
 | `added_rows`, `removed_rows` | Occurrences in the feed; a build counts all result rows as added |
 | `work` | Parallel records of a build, scan entries added or lost (one per combination of bound positions), candidates, pair comparisons, operator visits and emitted occurrences. An ordinary cursor fallback counts the triples and pairs it reads. Tree comparisons, sizes of terms and the cost of individual scalar functions are not units. |
 | `copied_blocks` | B+ tree nodes copied or allocated by maintenance; the full evaluation itself adds none |
@@ -641,7 +660,9 @@ Unused names are allowed. `BASE`, `PREFIX` and `seed` do not change a parameter'
 
 In `INSERT DATA` and `DELETE DATA` only variables supplied as parameters are allowed. A blank node
 in a parameter, even inside a triple term, refers to the workspace node with that label at the
-start of the request. It stays the same node even if an operation changes its label.
+start of the request. It stays the same node even if an operation changes its label. If the workspace
+has no such node then, it is a node of its own: no blank node that an operation adds, be it for `[]` or from
+a loaded document, is taken for it, whatever label that one gets.
 A parameter can also name a graph, including after `WITH`, `USING` or
 `CREATE GRAPH`. A graph parameter must be an IRI; otherwise the error points to the variable.
 
@@ -717,7 +738,7 @@ triples. The size of the workspace does not matter, except for two indexes:
 
 - The index of edge keys, which a pattern needs whose subject is unbound, unless its object is an IRI
   or a blank node, and which `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY` need. A snapshot
-  keeps it for later queries, but every operation that needs it builds its own.
+  keeps it for later queries, on later versions too, but every operation that needs it builds its own.
 - The index of the blank nodes inside triple terms and in the names of graphs, which an update needs
   that involves a blank node or an annotation. The first such update reads every node ID and edge key.
   The workspace, its versions and their branches keep the index, and later updates read only what has
@@ -949,7 +970,7 @@ take about 10 ms, a chain of three joins over every entity (200,000 solutions) 0
 closure from one node over the whole graph 0.57 s, and a ground update of 4,000 quads 38 ms. The
 first query that reads a predicate alone or creates blank nodes (whose labels must occur nowhere in
 the data) builds an index of the snapshot's edge keys (0.18 s here), which later queries on the
-same version reuse. An update that creates 2,000 blank nodes took 0.2 s, most of it for the index
+same version reuse and later versions bring up to date. An update that creates 2,000 blank nodes took 0.2 s, most of it for the index
 of blank nodes that the workspace keeps from then on, and a later one that creates a single one
 0.1 ms. `LIMIT 10` of that chain took 0.03 ms and `ASK` 0.01 ms, and both 1.1 s before the engine stopped
 early. See [the measurements](performance.md#sparql-05).

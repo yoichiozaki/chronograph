@@ -82,6 +82,7 @@ mod dsu;
 mod error;
 mod extension;
 mod flow;
+mod fnv;
 mod graph;
 pub mod incremental;
 mod lookup;
@@ -106,6 +107,7 @@ mod resolve;
 mod rewrite;
 mod savepoint;
 mod sha256;
+mod sha512;
 pub mod shacl;
 mod slots;
 mod spans;
@@ -126,8 +128,8 @@ pub use codec::FORMAT_VERSION as SNAPSHOT_FORMAT_VERSION;
 pub use connectivity::{Components, ConnectivityOptions, ConnectivityStats, connectivity};
 pub use cores::{CoreNumbers, CoreStats, core_numbers};
 pub use datalog::{
-    Datalog, DatalogChanges, DatalogOptions, DatalogStats, datalog, datalog_history,
-    datalog_history_with,
+    Datalog, DatalogChanges, DatalogOptions, DatalogPlan, DatalogStats, RulePlan, datalog,
+    datalog_explain, datalog_history, datalog_history_with,
 };
 pub use diff::{
     EdgeAttrDiff, GraphDiff, NodeAttrDiff, ValueChange, common_ancestor, diff, diff_by_content,
@@ -155,9 +157,14 @@ pub use query::{
 pub use query::{HistoryStats, QueryHistory, RowSpan, query_history, query_history_with};
 pub use query::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};
 pub use rational::Rational;
-pub use remote::{RemoteRepository, RepositoryServer, ServerOptions};
-pub use repo::{CommitId, CommitInfo, GcOptions, GcReport, Remote, Repository};
-pub use resolve::{MergeOptions, Resolution};
+pub use remote::{
+    Connection, Connector, Push, RemoteRepository, RepositoryServer, ServerOptions, TcpConnector,
+};
+pub use repo::{
+    CommitId, CommitInfo, GcOptions, GcReport, PackOptions, PackReport, Remote, RepairReport,
+    Repository, VerifyReport,
+};
+pub use resolve::{MergeOptions, Resolution, Times};
 pub use rewrite::{amend, amend_with, rebase, rebase_with, revert, revert_with};
 #[doc(hidden)]
 pub use savepoint::Savepoint;

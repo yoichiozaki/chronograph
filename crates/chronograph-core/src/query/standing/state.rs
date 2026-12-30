@@ -25,7 +25,9 @@ use std::sync::Arc;
 
 use super::super::analysis::has_aggregate;
 use super::super::eval::{Cx, Members, Scope, path_value};
-use super::super::exec::{ProjectOp, Row};
+use super::super::exec::{Program, ProjectOp, Row};
+use super::super::links::{Joined, Link, Links};
+use super::super::lists::List;
 use super::super::syntax::Expr;
 use super::super::value::{Key, Slots, V, cmp_total, err, truth};
 
@@ -123,17 +125,29 @@ pub(crate) struct Ctx<'p> {
     pub(crate) order: Arc<Order>,
 }
 
+/// The `value`, or `None` for an error that the query raises only if it needs the value. (That a subquery has done
+/// all the work that it may says nothing about the value.)
+fn if_needed<T>(cx: &Cx<'_, HandleView<'_>>, value: crate::error::Result<T>) -> Res<Option<T>> {
+    match value {
+        Ok(value) => Ok(Some(value)),
+        Err(_) if cx.program.is_some_and(Program::is_spent) => Err(Stop::Budget),
+        Err(_) => Ok(None),
+    }
+}
+
 impl Ctx<'_> {
     /// What the `WHERE` of the projection says of a row, whose columns and other variables
     /// `scope` has: true, false, or null for an error, which the query raises only if it takes the
     /// row into its page. (`None` without a `WHERE`.)
-    fn verdict(&self, cx: &Cx<'_, HandleView<'_>>, scope: &Scope<'_>) -> Option<V> {
-        let filter = self.ret.filter.as_ref()?;
+    fn verdict(&self, cx: &Cx<'_, HandleView<'_>>, scope: &Scope<'_>) -> Res<Option<V>> {
+        let Some(filter) = &self.ret.filter else {
+            return Ok(None);
+        };
         let value = cx.eval(filter, scope, None);
-        Some(match value.and_then(|v| truth(&v, "WHERE")) {
-            Ok(holds) => V::Bool(holds == Some(true)),
-            Err(_) => V::Null,
-        })
+        let holds = if_needed(cx, value.and_then(|v| truth(&v, "WHERE")))?;
+        Ok(Some(
+            holds.map_or(V::Null, |holds| V::Bool(holds == Some(true))),
+        ))
     }
 
     /// The position of a plain stage's row from its match, evaluating only what the position
@@ -177,7 +191,7 @@ impl Ctx<'_> {
             for (e, _) in &self.ret.order {
                 sort.push(cx.eval(e, &scope, None)?);
             }
-            values.extend(self.verdict(cx, &scope));
+            values.extend(self.verdict(cx, &scope)?);
         }
         Ok((
             OutKey {
@@ -211,13 +225,13 @@ impl Ctx<'_> {
 
     /// The arguments of the counted aggregates for one member (`None` where the argument
     /// raised an error, which the query raises only if it evaluates that aggregate).
-    pub(crate) fn arguments(&self, cx: &Cx<'_, HandleView<'_>>, row: &Row) -> Vec<Option<V>> {
+    pub(crate) fn arguments(&self, cx: &Cx<'_, HandleView<'_>>, row: &Row) -> Res<Vec<Option<V>>> {
         let scope = Scope::new(row, self.slots);
         self.aggs
             .iter()
             .map(|(e, kind)| match (kind, argument(e)) {
-                (Agg::NonNull | Agg::Sum, Some(arg)) => cx.eval(arg, &scope, None).ok(),
-                _ => Some(V::Null),
+                (Agg::NonNull | Agg::Sum, Some(arg)) => if_needed(cx, cx.eval(arg, &scope, None)),
+                _ => Ok(Some(V::Null)),
             })
             .collect()
     }
@@ -243,6 +257,7 @@ impl Ctx<'_> {
         let nothing = || MatchKey {
             input: None,
             choices: Vec::new().into(),
+            trails: Links::default(),
         };
         let at = first.map_or_else(nothing, |(k, _)| k.clone());
         let members = group.members.len();
@@ -278,7 +293,7 @@ impl Ctx<'_> {
             for (e, _) in &self.ret.order {
                 sort.push(cx.eval(e, &scope, group)?);
             }
-            values.extend(self.verdict(cx, &scope));
+            values.extend(self.verdict(cx, &scope)?);
         }
         Ok((
             OutKey {
@@ -323,7 +338,7 @@ pub(crate) fn strict(a: &V, b: &V) -> Ordering {
         (V::Int(x), V::Int(y)) => x.cmp(y),
         (V::Float(x), V::Float(y)) => x.total_cmp(y),
         (V::Str(x), V::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
-        (V::List(x), V::List(y)) => rows(x, y),
+        (V::List(x), V::List(y)) => x.cmp_by(y, strict),
         (V::Map(x), V::Map(y)) => {
             for ((kx, vx), (ky, vy)) in x.iter().zip(y.iter()) {
                 let o = kx
@@ -338,7 +353,10 @@ pub(crate) fn strict(a: &V, b: &V) -> Ordering {
         }
         (V::Node(x), V::Node(y)) => x.cmp(y),
         (V::Edge(a1, b1), V::Edge(a2, b2)) => (a1, b1).cmp(&(a2, b2)),
-        (V::Path(x), V::Path(y)) => (&x.nodes, &x.edges).cmp(&(&y.nodes, &y.edges)),
+        (V::Path(x), V::Path(y)) => x.start.cmp(&y.start).then_with(|| {
+            let order = |a: &Link, b: &Link| (a.node, a.edge).cmp(&(b.node, b.edge));
+            x.links.cmp_by(&y.links, order)
+        }),
         _ => rank(a).cmp(&rank(b)),
     }
 }
@@ -356,37 +374,8 @@ pub(crate) fn rows(a: &[V], b: &[V]) -> Ordering {
 
 /// The multiset difference from `old` to `new`: the rows of `new` that `old` lacks and the rows
 /// of `old` that `new` lacks, each list in the order of [`rows`].
-pub(crate) fn difference(old: &[Values], new: &[Values]) -> (Vec<Values>, Vec<Values>) {
-    let ticker = Ticker::new();
-    let mut a: Vec<&Values> = old.iter().collect();
-    let mut b: Vec<&Values> = new.iter().collect();
-    cancel::stable_sort_by(&mut a, |x, y| rows(x, y));
-    cancel::stable_sort_by(&mut b, |x, y| rows(x, y));
-    let (mut added, mut removed) = (Vec::new(), Vec::new());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
-        ticker.tick();
-        let o = match (a.get(i), b.get(j)) {
-            (Some(x), Some(y)) => rows(x, y),
-            (Some(_), None) => Ordering::Less,
-            _ => Ordering::Greater,
-        };
-        match o {
-            Ordering::Less => {
-                removed.push(a[i].clone());
-                i += 1;
-            }
-            Ordering::Greater => {
-                added.push(b[j].clone());
-                j += 1;
-            }
-            Ordering::Equal => {
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    (added, removed)
+pub(crate) fn difference(old: Vec<Values>, new: Vec<Values>) -> (Vec<Values>, Vec<Values>) {
+    crate::spans::difference(old, new, |a, b| rows(a, b))
 }
 
 /// A value as a query returns it: nodes as IDs, edges as `[u, v]` lists.
@@ -398,7 +387,10 @@ pub(crate) fn output(v: &V, names: &NamesView) -> Value {
         V::Int(i) => Value::Int(*i),
         V::Float(x) => Value::Float(*x),
         V::Str(s) => Value::Str(s.clone()),
-        V::List(items) => Value::from(items.iter().map(|x| output(x, names)).collect::<Vec<_>>()),
+        V::List(items) => {
+            let items = items.items();
+            Value::from(items.iter().map(|x| output(x, names)).collect::<Vec<_>>())
+        }
         V::Map(map) => Value::Map(Arc::new(
             map.iter()
                 .map(|(k, x)| (k.clone(), output(x, names)))
@@ -416,6 +408,103 @@ pub(crate) fn normal(row: &[V], names: &NamesView) -> Values {
     row.iter()
         .map(|v| V::from_value(&output(v, names)))
         .collect()
+}
+
+/// A place in a row: a column of the result, or the slot of a variable.
+trait Place {
+    fn value(&self) -> Option<&V>;
+    fn value_mut(&mut self) -> Option<&mut V>;
+
+    /// The links of a path or of a list of relationships.
+    fn links(&self) -> Option<&Links> {
+        match self.value()? {
+            V::Path(path) => Some(&path.links),
+            V::List(List::Trail(part)) => Some(part.whole()),
+            _ => None,
+        }
+    }
+
+    fn links_mut(&mut self) -> Option<&mut Links> {
+        match self.value_mut()? {
+            V::Path(path) => Some(&mut path.links),
+            V::List(List::Trail(part)) => Some(part.whole_mut()),
+            _ => None,
+        }
+    }
+}
+
+impl Place for V {
+    fn value(&self) -> Option<&V> {
+        Some(self)
+    }
+
+    fn value_mut(&mut self) -> Option<&mut V> {
+        Some(self)
+    }
+}
+
+impl Place for Option<V> {
+    fn value(&self) -> Option<&V> {
+        self.as_ref()
+    }
+
+    fn value_mut(&mut self) -> Option<&mut V> {
+        self.as_mut()
+    }
+}
+
+/// Puts the trails of the matches that an update has found on those of the matches that the stage has: the
+/// ones beside a match are those whose trails begin alike for longest, unless an `ORDER BY` puts them
+/// elsewhere.
+#[derive(Default)]
+struct Sharing {
+    keys: Joined,
+    /// Those of the paths and lists, by their place in the row.
+    places: Vec<Joined>,
+    /// Which of these have links of the key, as many as this, and stay on them.
+    of_key: Vec<Option<u32>>,
+}
+
+impl Sharing {
+    /// Whether that is worth it.
+    fn pays(key: &MatchKey, row: &[impl Place]) -> bool {
+        let mut links = row.iter().filter_map(Place::links);
+        key.trails.is_long() || links.any(Links::is_long)
+    }
+
+    /// Prepares a match before its neighbors are looked for (see [`Joined::follow`]).
+    fn follow(&mut self, key: &mut MatchKey, row: &mut [impl Place]) {
+        let of_key = row.iter().map(|value| {
+            let links = value.links()?;
+            let len = links.len();
+            (len <= key.trails.len() && key.trails.first(len).is(links)).then_some(len)
+        });
+        self.of_key.clear();
+        self.of_key.extend(of_key);
+        self.keys.follow(&mut key.trails);
+        self.places.resize_with(row.len(), Joined::default);
+        for (i, (value, joined)) in row.iter_mut().zip(&mut self.places).enumerate() {
+            if let Some(links) = value.links_mut()
+                && self.of_key[i].is_none()
+            {
+                joined.follow(links);
+            }
+        }
+    }
+
+    fn join<P: Place>(&mut self, key: &mut MatchKey, row: &mut [P], beside: &[(&MatchKey, &[P])]) {
+        let trails = beside.iter().map(|(key, _)| &key.trails);
+        self.keys.join(&mut key.trails, trails);
+        for (i, (value, joined)) in row.iter_mut().zip(&mut self.places).enumerate() {
+            let Some(links) = value.links_mut() else {
+                continue;
+            };
+            match self.of_key[i] {
+                Some(len) => *links = key.trails.first(len).clone(),
+                None => joined.join(links, beside.iter().filter_map(|(_, row)| row[i].links())),
+            }
+        }
+    }
 }
 
 /// Changes of the rows of the result: entries removed from and inserted into `out`. A row that an
@@ -469,7 +558,7 @@ impl Body {
             let mut counts = vec![Count::default(); ctx.aggs.len()];
             for (_, row) in &members {
                 ticker.tick();
-                ctx.count(&mut counts, &ctx.arguments(cx, row), 1);
+                ctx.count(&mut counts, &ctx.arguments(cx, row)?, 1);
             }
             let mut group = Group {
                 members: PMap::from_sorted(
@@ -503,6 +592,7 @@ impl Body {
         let ticker = Ticker::new();
         let mut body = self.clone();
         let mut moves = Moves::default();
+        let mut sharing = Sharing::default();
         let out_cmp = |a: &OutKey, b: &OutKey| ctx.order.rows(a, b);
         let Some(groups) = body.groups.as_mut() else {
             for (key, row) in lost {
@@ -516,7 +606,16 @@ impl Body {
             }
             for (key, row) in gained {
                 ticker.tick();
-                let (at, values) = ctx.plain(new, key, &row)?;
+                let (mut at, mut values) = ctx.plain(new, key, &row)?;
+                if let Some(row) = Arc::get_mut(&mut values)
+                    && Sharing::pays(&at.at, row)
+                {
+                    sharing.follow(&mut at.at, row);
+                    let place = body.out.partition_point(&|k| out_cmp(k, &at).is_lt());
+                    let beside = body.out.iter_from(place.saturating_sub(1)).take(2);
+                    let beside: Vec<_> = beside.map(|(k, v)| (&k.at, &v[..])).collect();
+                    sharing.join(&mut at.at, row, &beside);
+                }
                 body.out
                     .insert(at.clone(), values.clone(), &out_cmp, &mut moves.copies);
                 moves.added.push((at, values));
@@ -533,7 +632,7 @@ impl Body {
         for (key, row) in lost {
             ticker.tick();
             let values = ctx.group_key(old, &row)?;
-            let args = ctx.arguments(old, &row);
+            let args = ctx.arguments(old, &row)?;
             touched
                 .entry(Key(values.to_vec()))
                 .or_insert_with(|| (values, Vec::new(), Vec::new()))
@@ -572,9 +671,17 @@ impl Body {
                     .ok_or_else(inconsistent)?;
                 ctx.count(&mut group.counts, &args, -1);
             }
-            for (key, row) in added {
+            for (mut key, mut row) in added {
                 ticker.tick();
-                ctx.count(&mut group.counts, &ctx.arguments(new, &row), 1);
+                ctx.count(&mut group.counts, &ctx.arguments(new, &row)?, 1);
+                if Sharing::pays(&key, &row) {
+                    sharing.follow(&mut key, &mut row);
+                    let members = &group.members;
+                    let place = members.partition_point(&|k| match_cmp(k, &key).is_lt());
+                    let beside = members.iter_from(place.saturating_sub(1)).take(2);
+                    let beside: Vec<_> = beside.map(|(k, row)| (k, &row[..])).collect();
+                    sharing.join(&mut key, &mut row, &beside);
+                }
                 group
                     .members
                     .insert(key, Arc::new(row), &match_cmp, &mut moves.copies);

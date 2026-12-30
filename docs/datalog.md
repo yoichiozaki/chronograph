@@ -30,6 +30,8 @@ d = cg.datalog(v1, program, policy="dynamic")
 assert d.relations() == {"exit": 1, "reach": 2, "stuck": 1}
 assert d.count("reach") == 6 and d.relation("stuck") == []
 assert d.contains("reach", ("a", "d"))
+assert d.relation("reach", ("b", None)) == [("b", "c"), ("b", "d")]    # what b reaches
+assert d.count("reach", (None, "d")) == 3
 
 g.remove_edge("b", "c")
 d2 = d.at(g.commit("v2"))
@@ -177,12 +179,20 @@ assert statements.relation("single") == [
 - **Errors.** Syntax errors, unsafe rules, arity mismatches and negation or aggregation through
   recursion raise `QuerySyntaxError` (Rust `Error::QuerySyntax`) with the position of the problem:
   a character index into the program in Python, a byte offset in Rust and a UTF-16 offset in
-  [WebAssembly](wasm.md). Unknown relations, snapshot relations and facts of the wrong arity
-  passed to `relation`, `count`, `contains` or `explain` raise `InvalidValueError`.
+  [WebAssembly](wasm.md). Unknown relations, snapshot relations and facts
+  or patterns of the wrong arity passed to `relation`, `count`, `contains` or `explain` raise `InvalidValueError`.
 - **Order.** `relation(name)` returns the facts sorted by the order of values, column by column:
   booleans, then numbers (by value; an integer before an equal float; NaNs after every other number,
   those with a negative sign first), strings (by UTF-8 bytes), lists and maps. So `min` is a NaN only
   if a group has no smaller value, and `max` is one as soon as a group of numbers has one. Results never depend on hash order or threads.
+
+- **Parts of a relation.** `relation(name, pattern)` returns only the facts that agree with the
+  pattern, in the same order, and `count(name, pattern)` their number. A pattern has a value for
+  each column, or `None` for any; values are equal as in `contains`, so `1` does not find `1.0`.
+  The facts that start with the pattern's leading values are read directly, as in a join; the values
+  after the first `None` filter them. So `("a", None)` costs what `a` has, and `(None, "a")` goes
+  through the whole relation, though only what agrees becomes a Python object. If you often ask
+  for the last column, let a rule turn the relation around.
 
 ## Evaluation
 
@@ -190,9 +200,22 @@ The program is split into strata in dependency order. A stratum is a relation de
 facts, one non-recursive relation, a set of mutually recursive relations, or one aggregate
 literal, whose groups live in a hidden relation. Each rule is compiled to a join plan: every
 atom is read through an index on the columns bound before it (each relation keeps a primary
-index and the column orders its plans need), the atom with the most bound columns is joined
-next (a snapshot relation on ties), and filters (negated atoms, comparisons, tests, aggregates)
-run as soon as their variables are bound.
+index and the column orders its plans need), and filters (negated atoms, comparisons, tests,
+aggregates) run as soon as their variables are bound.
+
+The order of the atoms follows the sizes of the relations. A full evaluation plans the rules of a
+stratum when everything they read from earlier strata is there, and counts, in one pass over each
+relation, the facts that fit the constants of an atom and the different values of its variables. An atom
+whose columns are all bound comes first, then the one with the fewest facts to expect for a binding, among
+those that share a variable with what is bound; the others multiply what is there and wait. The order
+in which you write the atoms decides only between equals. A relation of the stratum itself is not known yet;
+it counts as large as the largest relation that the stratum reads. Values that are spread
+unevenly can still mislead a plan. A rebuild plans again. An update keeps the plans until a relation that a rule reads
+has 8 times the facts that it had when the rule was planned, or an eighth of them: the next update that needs the rule
+counts the facts of this relation, plans the rules that read it anew and builds the column orders that are missing, all
+of it part of its `work`. So an index that began on an empty graph does not keep the order that it guessed there. The rule sets of the
+[reasoner](ontology.md) have fixed plans. The order changes the work, never the facts, their order or the explanations.
+
 Recursive strata are evaluated semi-naively: every round joins only the facts derived by the
 previous round with the others, and a fact's **rank** is the round that first derived it.
 
@@ -271,7 +294,7 @@ abandoned update, both):
 | `derivations` | rule instances (matches of a rule body) enumerated |
 | `iterations` | semi-naive rounds of the recursive strata |
 | `work` | work units: tuples read by scans, probes of negated atoms and of aggregate groups, facts written |
-| `copied_blocks` | tree nodes the update copied or allocated (0 for builds and rebuilds) |
+| `copied_blocks` | tree nodes the update copied or allocated, without those of an index that only a new plan needs (0 for builds and rebuilds) |
 
 ### When an update gives up
 
@@ -344,8 +367,9 @@ version that was rebuilt shares nothing, and its facts are read.
 **Since when was there no way out?** `timeline` moves the index through the given descendants,
 returning one `DatalogChanges` per step. `cg.datalog_history` follows just one relation's facts
 through the [parent history](standing-queries.md#what-a-query-has-returned-query_history).
-It accepts the policy and limits of `cg.datalog` (limits apply at each version). The columns
-are numbered from `"0"`; `since` is an optional starting version ID.
+`pattern` narrows them as in `relation`: a value for each column, or `None` for any. It accepts the
+policy and limits of `cg.datalog` (limits apply at each version), but its policy is `"dynamic"` unless
+one is given. The columns are numbered from `"0"`; `since` is an optional starting version ID.
 
 ```python
 assert d.timeline([d2.snapshot])[0].added["stuck"] == [("a",), ("b",)]
@@ -353,6 +377,8 @@ past = cg.datalog_history(d2.snapshot, program, "stuck", since=d.version_id)
 assert [(s.row, s.since, s.until) for s in past.spans] == [
     (("a",), d2.version_id, None), (("b",), d2.version_id, None)
 ]
+only_a = cg.datalog_history(d2.snapshot, program, "stuck", ("a",))
+assert [s.row for s in only_a.spans] == [("a",)]
 ```
 
 ## Explanations
@@ -391,16 +417,32 @@ assert shared is not None
 assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [2]), ((1,), [])]
 ```
 
+This explains one fact. Which atom of a rule is looked up first, and what that costs, is what
+`datalog_explain` shows:
+
+```python
+plan = cg.datalog_explain(v1, program, run=True)
+assert plan.work == cg.datalog(v1, program).stats["work"]
+print(plan)
+```
+
+[Slow queries](slow-queries.md#the-rules-of-a-datalog-program) reads such a plan.
+
 ## Costs and limits
 
 - A fresh evaluation costs the derivations its join plans enumerate, as in any semi-naive
-  engine; `max_facts` (derived facts, one per aggregate group included; 10,000,000 by default)
+  engine, and one pass over the relations that a join reads, for [their sizes](#evaluation), which `work`
+  does not count; `max_facts` (derived facts, one per aggregate group included; 10,000,000 by default)
   and `max_work` (work units; 1,000,000,000 by default) bound it, and exceeding either raises
   `LimitExceededError` (Rust `Error::LimitExceeded`). Distinct facts count as they are
   collected, not just when a relation or a recursive round is complete. In an update,
   changes can cancel out. If the new keys collected for counts or aggregate groups would
   exceed the remaining fact limit, the index rebuilds to check the actual result. An update
   that would exceed `max_work` also rebuilds, and the rebuild may raise.
+- `work` is exact: the same program, version and history cost the same number of units every time and on every
+  machine, and `max_work` is compared with it. But it depends on the join plans, and a later version of the
+  library may plan otherwise, so a program that comes close to `max_work` today may exceed it then, or
+  stay far below. Leave room, and do not write numbers of units into tests.
 - An update costs the derivations it gains or loses, the checks of the facts that lost one, and
   the rederivation and insertion of facts, plus `O(log n)` tree nodes copied per fact written.
   It is cheap when a change touches few derivations, such as inserting or deleting a few arcs of
@@ -429,17 +471,18 @@ The [WebAssembly protocol](wasm.md) has these operations:
 | `op` | Fields | Result |
 |---|---|---|
 | `index` with `kind: "datalog"` | `snapshot`, `program`, `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, facts, relations: {name: count}, stats}` |
-| `index_at`, `index_read` | `index_read`: `index`, `relation`, `fact` (optional) | `{facts: [...]}` (sorted), or `{contains}` for one fact |
+| `index_at`, `index_read` | `index_read`: `index`, `relation`, and `fact`, or `pattern` (`null` for any value) and `count` (false), all optional | `{facts: [...]}` (sorted; those that agree with `pattern`), `{count}` for their number, or `{contains}` for one fact |
 | `datalog_changes` | `index`, `other`: two versions of one program | `{version, added: {name: [facts]}, removed: {name: [facts]}}` |
 | `datalog_timeline` | `index`, `snapshots` | an array of `datalog_changes` feeds |
-| `datalog_history` | `snapshot`, `program`, `relation`, `since`, `policy`, `max_facts`, `max_work` | `{columns, spans, stats}` for the facts |
-| `explain` | `index`, `relation`, `fact` | the steps above, or `null` |
+| `datalog_history` | `snapshot`, `program`, `relation`, `pattern`, `since`, `policy` ("dynamic"), `max_facts`, `max_work` | `{columns, spans, stats}` for the facts |
+| `index_explain` | `index`, `relation`, `fact` | the steps above, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}`: a one-shot evaluation |
+| `datalog_explain` | `snapshot`, `program`, `run` (false), `max_facts`, `max_work` | `{rules, facts, work, rounds, text}`: [the plan](slow-queries.md#the-rules-of-a-datalog-program) of an evaluation |
 
 Facts are arrays of values in the protocol's encoding: `$int` tags for integers outside
 JavaScript's safe range (`BigInt` in the wrapper) and `$float` tags for integral floats (`Float64`),
 also inside lists and maps, so that `1` and `1.0` stay two values and a fact that was read can be sent
-back to `index_read` and `explain`. Program errors carry the position as a UTF-16 offset.
+back to `index_read` and `index_explain`. Program errors carry the position as a UTF-16 offset.
 
 ## Rust
 
@@ -450,8 +493,10 @@ use chronograph_core::UpdatePolicy;
 let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic).with_max_facts(1_000_000);
 let d = Datalog::build_with(&snapshot, program, options)?;   // or chronograph_core::datalog(&snapshot, program)
 let reach: Vec<Vec<Term>> = d.relation("reach")?;
+let from_a = d.relation_matching("reach", &[Some(Term::from("a")), None])?;   // count_matching()
 let moved = d.at(&later)?;                                    // stats(), mode(), explain(), contains(), count()
 let change = d.changes(&moved)?;                              // DatalogChanges { version_id, added, removed }
 let feeds = d.timeline(std::slice::from_ref(&later))?;
-let past = chronograph_core::datalog_history_with(&later, program, "reach", options, None)?;
+let past = chronograph_core::datalog_history_with(&later, program, "reach", None, options, None)?;
+let plan = chronograph_core::datalog_explain(&snapshot, program, options, true)?;   // DatalogPlan, with Display
 ```

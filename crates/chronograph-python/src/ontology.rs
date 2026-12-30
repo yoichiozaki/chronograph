@@ -11,9 +11,10 @@ use core::ontology::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use std::borrow::Cow;
 
 use crate::cancel::{self, Compute, list};
-use crate::datalog::datalog_stats;
+use crate::datalog::{datalog_stats, program_err};
 use crate::rdf::{GraphNames, graph_names, graphs_arg};
 use crate::standing::{History, history, snapshots};
 use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy, to_py_err};
@@ -29,9 +30,9 @@ fn profile_arg(name: &str) -> PyResult<Profile> {
 type Triple = (String, String, String);
 /// `(relation, fact, rule, kind, premises)`.
 type StepTuple = (
-    &'static str,
+    Cow<'static, str>,
     Vec<String>,
-    Option<&'static str>,
+    Option<Cow<'static, str>>,
     &'static str,
     Vec<usize>,
 );
@@ -77,6 +78,11 @@ impl PyReasoner {
     #[getter]
     fn profile(&self) -> &'static str {
         self.inner.profile().as_str()
+    }
+
+    #[getter]
+    fn own_rules(&self) -> Option<&str> {
+        self.inner.own_rules()
     }
 
     #[getter]
@@ -258,7 +264,8 @@ impl PyReasoner {
 }
 
 #[pyfunction]
-#[pyo3(signature = (snapshot, profile, policy, max_facts, max_work, graphs))]
+#[pyo3(signature = (snapshot, profile, policy, max_facts, max_work, graphs, rules))]
+#[allow(clippy::too_many_arguments)]
 fn _ontology_reasoner(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
@@ -267,6 +274,7 @@ fn _ontology_reasoner(
     #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
     #[pyo3(from_py_with = arg::max_work)] max_work: u64,
     graphs: GraphNames,
+    rules: Option<String>,
 ) -> PyResult<PyReasoner> {
     let profile = profile_arg(profile)?;
     let graphs = graphs_arg(&graphs)?;
@@ -275,16 +283,23 @@ fn _ontology_reasoner(
         .with_max_facts(max_facts)
         .with_max_work(max_work);
     let snap = snapshot.inner.clone();
-    let inner = py
-        .compute(move || Reasoner::build_on(&snap, &graphs, profile, options))?
-        .map_err(to_py_err)?;
+    let inner = match rules {
+        None => py
+            .compute(move || Reasoner::build_on(&snap, &graphs, profile, options))?
+            .map_err(to_py_err)?,
+        Some(text) => {
+            let own = text.clone();
+            py.compute(move || Reasoner::build_with_rules(&snap, &graphs, profile, &own, options))?
+                .map_err(|e| program_err(&text, e))?
+        }
+    };
     Ok(PyReasoner { inner })
 }
 
 /// The versions in which a triple matching ``pattern`` was entailed.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (snapshot, profile, policy, max_facts, max_work, graphs, pattern, since))]
+#[pyo3(signature = (snapshot, profile, policy, max_facts, max_work, graphs, rules, pattern, since))]
 fn _ontology_history<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
@@ -293,6 +308,7 @@ fn _ontology_history<'py>(
     #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
     #[pyo3(from_py_with = arg::max_work)] max_work: u64,
     graphs: GraphNames,
+    rules: Option<String>,
     pattern: (Option<String>, Option<String>, Option<String>),
     since: Option<&str>,
 ) -> PyResult<History<'py>> {
@@ -303,14 +319,15 @@ fn _ontology_history<'py>(
         .with_max_facts(max_facts)
         .with_max_work(max_work);
     let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
-    let snap = snapshot.inner.clone();
+    let (snap, own) = (snapshot.inner.clone(), rules.clone());
     let found = py
         .compute(move || {
             let (s, p, o) = pattern;
             let pattern = (s.as_deref(), p.as_deref(), o.as_deref());
-            core::ontology::history(&snap, &graphs, profile, options, pattern, since)
-        })
-        .py()?;
+            let own = own.as_deref();
+            core::ontology::history(&snap, &graphs, profile, own, options, pattern, since)
+        })?
+        .map_err(|e| program_err(rules.as_deref().unwrap_or_default(), e))?;
     history(py, found, |rows| list(py, rows.iter().cloned()))
 }
 
@@ -456,6 +473,7 @@ fn repair_options(
     profile: &str,
     exact_limit: usize,
     max_nodes: u64,
+    (max_updates, max_facts, max_work): (u64, u64, u64),
 ) -> PyResult<RepairOptions> {
     let method = RepairMethod::from_name(method).ok_or_else(|| {
         invalid(format!(
@@ -466,11 +484,14 @@ fn repair_options(
         .with_method(method)
         .with_profile(profile_arg(profile)?)
         .with_exact_limit(exact_limit)
-        .with_max_nodes(max_nodes))
+        .with_max_nodes(max_nodes)
+        .with_max_updates(max_updates)
+        .with_max_facts(max_facts)
+        .with_max_work(max_work))
 }
 
 #[pyfunction]
-#[pyo3(signature = (a, b, alignment, method, profile, exact_limit, max_nodes, left_graphs, right_graphs))]
+#[pyo3(signature = (a, b, alignment, method, profile, exact_limit, max_nodes, max_updates, max_facts, max_work, left_graphs, right_graphs))]
 #[allow(clippy::too_many_arguments)]
 fn _ontology_repair(
     py: Python<'_>,
@@ -481,13 +502,22 @@ fn _ontology_repair(
     profile: &str,
     #[pyo3(from_py_with = arg::exact_limit)] exact_limit: usize,
     #[pyo3(from_py_with = arg::max_nodes)] max_nodes: u64,
+    #[pyo3(from_py_with = arg::max_updates)] max_updates: u64,
+    #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
+    #[pyo3(from_py_with = arg::max_work)] max_work: u64,
     left_graphs: GraphNames,
     right_graphs: GraphNames,
 ) -> PyResult<RepairTuple> {
     let (left, right) = (graphs_arg(&left_graphs)?, graphs_arg(&right_graphs)?);
     let (a, b) = (a.inner.clone(), b.inner.clone());
     let alignment = alignment_arg(alignment)?;
-    let options = repair_options(method, profile, exact_limit, max_nodes)?;
+    let options = repair_options(
+        method,
+        profile,
+        exact_limit,
+        max_nodes,
+        (max_updates, max_facts, max_work),
+    )?;
     let r = py
         .compute(move || repair_on((&a, &left), (&b, &right), &alignment, &options))
         .py()?;
@@ -506,7 +536,7 @@ type IntegrationTuple<'py> = (
 /// `right_graphs` is `None` for the default graph with the named graphs beside it, and `graph` holds one
 /// name, or none for the graph of `a` that is read.
 #[pyfunction]
-#[pyo3(signature = (a, b, alignment, repair, method, profile, exact_limit, max_nodes, vocabulary, provenance, message, left_graphs, right_graphs, graph))]
+#[pyo3(signature = (a, b, alignment, repair, method, profile, exact_limit, max_nodes, max_updates, max_facts, max_work, vocabulary, provenance, message, left_graphs, right_graphs, graph))]
 #[allow(clippy::too_many_arguments)]
 fn _ontology_integrate<'py>(
     py: Python<'py>,
@@ -518,6 +548,9 @@ fn _ontology_integrate<'py>(
     profile: &str,
     #[pyo3(from_py_with = arg::exact_limit)] exact_limit: usize,
     #[pyo3(from_py_with = arg::max_nodes)] max_nodes: u64,
+    #[pyo3(from_py_with = arg::max_updates)] max_updates: u64,
+    #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
+    #[pyo3(from_py_with = arg::max_work)] max_work: u64,
     vocabulary: &str,
     provenance: String,
     message: String,
@@ -534,7 +567,13 @@ fn _ontology_integrate<'py>(
     })?;
     let mut options = IntegrateOptions::new()
         .with_repair(repair)
-        .with_repair_options(repair_options(method, profile, exact_limit, max_nodes)?)
+        .with_repair_options(repair_options(
+            method,
+            profile,
+            exact_limit,
+            max_nodes,
+            (max_updates, max_facts, max_work),
+        )?)
         .with_vocabulary(vocabulary)
         .with_provenance(provenance)
         .with_message(message)

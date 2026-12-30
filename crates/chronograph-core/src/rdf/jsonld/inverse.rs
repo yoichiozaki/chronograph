@@ -203,8 +203,14 @@ impl Inverse {
         if matches!(key, "@id" | "@reverse")
             && let Some(id) = obj.get("@id").and_then(Json::string)
         {
-            let name = self.iri(p, ctx, id, None, true, false)?;
-            if ctx.term(&name).and_then(|d| d.iri.as_deref()) == Some(id) {
+            // Only a matching term can prefer @vocab. The property scope
+            // that will apply to the identifier may reset a shadowing prefix.
+            if self.terms.contains_key(id)
+                && ctx
+                    .term(&self.iri(p, ctx, id, None, true, false)?)
+                    .and_then(|d| d.iri.as_deref())
+                    == Some(id)
+            {
                 keys.extend(["@vocab", "@id"]);
             } else {
                 keys.extend(["@id", "@vocab"]);
@@ -327,7 +333,7 @@ fn preferences(p: &Processor, obj: &Object, reverse: bool) -> Result<(Vec<&'stat
     if !indexed {
         containers.extend(["@index", "@index@set"]);
     }
-    if obj.len() == 1 && obj.contains_key("@value") {
+    if obj.len() == 1 && obj.get("@value").and_then(Json::string).is_some() {
         containers.extend(["@language", "@language@set"]);
     }
     Ok((containers, mapping))

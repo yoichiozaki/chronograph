@@ -811,6 +811,16 @@ def fingerprint_files(root: Path = ROOT) -> list[str]:
     return sorted(found)
 
 
+def processor() -> str:
+    """The name of the processor. (Python knows only the architecture on Linux.)"""
+    with_name = Path("/proc/cpuinfo")
+    if with_name.is_file():
+        for line in with_name.read_text(encoding="utf-8").splitlines():
+            if line.startswith("model name"):
+                return line.partition(":")[2].strip()
+    return platform.processor() or platform.machine()
+
+
 def source_fingerprint(root: Path = ROOT) -> dict[str, object]:
     """SHA-256 over the name and the content of every file of fingerprint_files(), byte for byte:
     .gitattributes gives every checkout the same line endings, and some test files need theirs."""
@@ -1383,7 +1393,7 @@ def check_entry_points(text: str) -> list[str]:
     return [] if found == expected else [f"entry_points.txt: {found} instead of {expected}"]
 
 
-def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
+def check_wheel(wheel: Path, family: str = "abi3", *, repaired: Collection[str] = ()) -> tuple[bool, str]:
     """Whether a wheel is what the project declares: the file name of its family, the same tags in WHEEL, the metadata,
     a description that stands alone, and exactly the files of the Python packages, one extension module for these tags,
     the license files and the records of the build, with their digests and sizes in RECORD."""
@@ -1424,7 +1434,7 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
         problems.append(f"missing the extension module chronograph/{module}")
     source |= {f"{info}/licenses/{name}": x for name, x in repository_files(*LICENSE_FILES).items()}
     made = (*modules[:1], *(f"{info}/{name}" for name in ("METADATA", "WHEEL", "RECORD", SBOM, "entry_points.txt")))
-    problems += check_files(found, source, made)
+    problems += check_files(found, source, (*made, *repaired))
     if f"{info}/entry_points.txt" in files:
         problems += check_entry_points(files[f"{info}/entry_points.txt"].decode(errors="replace"))
     if f"{info}/RECORD" in files:
@@ -2387,7 +2397,7 @@ def benchmark_smoke(r: Runner) -> None:
 
 def alternatives(r: Runner) -> None:
     """The jobs of docs/alternatives.md with every tool of the comparison, at a small size: their answers agree. And
-    the examples of the documentation that use these tools."""
+    the examples of the documentation that use these tools, and what compares two builds of the wheel."""
     tmp = Path(tempfile.mkdtemp(prefix="chronograph alternatives "))
     try:
         # The interpreter itself, not another one of its version: DoltLite takes the place of the SQLite library, which
@@ -2402,6 +2412,8 @@ def alternatives(r: Runner) -> None:
             "other tools: every job at a small size, with equal answers",
             [*script, "--size", "small", "--run-id", f"verify-alternatives-{r.out_dir.name}"],
         )
+        compare = [ROOT / "scripts" / "bench_versions.py", py, py, "--rounds", "1", "--time", "0", "--require"]
+        r.run("every operation of the comparison of two builds", [py, *compare])
         r.run(
             "other tools: the examples of the documentation",
             [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS, "-p", "test_docs.py"],

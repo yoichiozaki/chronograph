@@ -164,6 +164,21 @@ class Files(unittest.TestCase):
         _, message = run("merge", "--union", *files, status=129)
         self.assertIn("--union is for RDF", message)
 
+    def test_rdf_snapshot_nodes_follow_the_merged_triples(self) -> None:
+        one, two, new = "ex:a ex:p ex:b .\n", "ex:a ex:p ex:c .\n", "ex:b ex:q ex:c .\n"
+        for ours, base, theirs in (("", one, one + new), (one, one + two, two)):
+            with self.subTest(base=base):
+                versions = [HEAD + text for text in (ours, base, theirs)]
+                turtle, conflicts = merged(*versions)
+                self.assertEqual(conflicts, [])
+                files = [
+                    self.write(f"{n}.chrono", rdf.parse(text, "turtle").to_bytes()) for n, text in enumerate(versions)
+                ]
+                run("merge", *files)
+                result = rdf.serialize(cg.load(files[0]), "turtle")
+                expected = set(rdf.triples(rdf.parse(turtle, "turtle")))
+                self.assertEqual(set(rdf.triples(rdf.parse(result, "turtle"))), expected)
+
     def test_a_merged_snapshot_file_keeps_message_and_timestamp(self) -> None:
         def version(message: str, timestamp: int | None, *nodes: str) -> bytes:
             g = cg.Graph()
@@ -214,6 +229,15 @@ class Files(unittest.TestCase):
             expected = text.replace("ex:age 7", "ex:age 8")
             self.assertEqual(merged(text, ZOO, other), (expected, []))
             self.assertEqual(merged(other, ZOO, text), (expected, []))
+
+    def test_only_cr_and_lf_end_a_turtle_comment(self) -> None:
+        base = HEAD + "ex:a ex:p 1 .\nex:b ex:p 1 .\n"
+        ours = HEAD + "# mine\nex:a ex:p 2 .\n# mine too\nex:b ex:p 1 .\n"
+        for char in "\f\v\x1c\x1d\x1e\x85\u2028\u2029":
+            with self.subTest(char=char):
+                comment = f"# See{char}chapter 3\nex:b"
+                theirs = base.replace("ex:b", comment)
+                self.assertEqual(merged(ours, base, theirs), (ours.replace("ex:b", comment), []))
 
     def test_two_statements_added_at_one_place(self) -> None:
         """Where lines are in conflict and nothing is wrong."""
@@ -426,6 +450,29 @@ class Files(unittest.TestCase):
         _, failure = run("merge", "-p", "--shapes", json_ld, *files, status=129)
         self.assertIn("loading remote context failed", failure)
 
+        # And if other shapes import them.
+        importing = self.write(
+            "all.ttl", "<http://ex/all> <http://www.w3.org/2002/07/owl#imports> <http://ex/zoo=1>, <http://ex/more> ."
+        )
+        _, warning = run("merge", "-p", "--shapes", importing, *files)
+        for iri in ("http://ex/more", "http://ex/zoo=1"):
+            self.assertIn(f"all.ttl: validating without its import {iri}: give --shapes-import {iri}=FILE\n", warning)
+        imports = ["--shapes-import", f"http://ex/more={turtle}"]
+        self.assertIn(
+            "ex:tina ex:livesIn: MaxCount",
+            run("merge", "-p", "--shapes", importing, *imports, *files, status=1)[1],
+        )
+        imports = ["--shapes-import", f"http://ex/zoo=1={json_ld}", "--shapes-import", f"http://ex/more={turtle}"]
+        text, message = run("merge", "-p", "--shapes", importing, *imports, "--contexts", there, *files, status=1)
+        self.assertNotIn("without its import", message)
+        self.assertEqual(message.count("MaxCount"), 1)
+        for options, why in (
+            (["--shapes-import", f"http://ex/more={turtle}"], "--shapes-import is for the shapes of --shapes"),
+            (["--shapes", importing, "--shapes-import", "x"], "--shapes-import takes IRI=FILE, not 'x'"),
+            (["--shapes", importing, *imports, *imports[:2]], "--shapes-import has http://ex/zoo=1 twice"),
+        ):
+            self.assertIn(why, run("merge", "-p", *options, *files, status=129)[1])
+
     def test_shapes_check_the_merge_of_snapshot_files_that_hold_rdf(self) -> None:
         """What they find is what they find in the same graphs as Turtle."""
         shapes = self.write(
@@ -472,6 +519,16 @@ class Files(unittest.TestCase):
             self.assertIn("error: --shapes is for RDF, and the merged graph holds something else: ", message)
             self.assertEqual(path.read_bytes(), before)
             run("merge", path, path, path)
+        # Weights, and attributes of nodes, are no RDF either, though the edges can be read as triples.
+        for weight, attributes in ((2, {}), (1, {"color": "red"})):
+            g = cg.Graph(multigraph=True)
+            g.add_nodes(["http://ex/a", "http://ex/b"])
+            g.add_parallel_edge("http://ex/a", "http://ex/b", weight, key="http://ex/p")
+            for key, value in attributes.items():
+                g.set_node_attr("http://ex/a", key, value)
+            path = self.write("a.chrono", g.commit().to_bytes())
+            _, message = run("merge", "--shapes", shapes, path, path, path, status=129)
+            self.assertIn("weight 2" if weight == 2 else "has attributes", message)
 
     def test_every_merge_says_what_the_merge_of_the_graphs_says(self) -> None:
         """Random edits of random layouts: the text that comes out has the triples of the three-way rule."""
@@ -646,6 +703,39 @@ class Files(unittest.TestCase):
         self.assertEqual(text, '<urn:s> <urn:p> "kept" .\n')
         self.assertEqual(len(warning.splitlines()), 1)
         self.assertRegex(warning, r"warning: .*dropped 2 .*unmapped_property.*missing")
+
+    def test_a_merge_says_once_what_becomes_of_keys_without_a_meaning(self) -> None:
+        base = """{
+  "@context": {"name": "https://zoo/name", "age": "https://zoo/age"},
+  "@id": "https://zoo/leo",
+  "note": "old",
+  "name": "Leo"
+}
+"""
+        noted, renamed = base.replace("old", "new"), base.replace('"Leo"', '"Leopold"')
+        aged = noted.replace('"Leo"', '"Leo",\n  "age": "7"')
+        near = "what has no meaning in RDF is not merged and"
+        both = (
+            "(ours has 1, first at 4:3: unmapped_property 'note'; theirs has 1, first at 4:3: unmapped_property 'note')"
+        )
+        cases: dict[str, tuple[str, str, str | None, list[str]]] = {
+            "theirs": (noted, renamed, "old", [f"{near} is as in theirs {both}"]),
+            "ours": (renamed, noted, "old", [f"{near} is as in ours {both}"]),
+            "anew": (aged, renamed, None, ["written anew: comments and layout are lost", f"{near} is lost {both}"]),
+            # Git merges the lines, so nothing is lost.
+            "lines": (noted, base.replace("}\n", "}\n\n").replace("{\n", '{\n  "age": "7",\n', 1), "new", []),
+            # Only the base has it.
+            "gone": (base.replace('  "note": "old",\n', ""), renamed.replace('  "note": "old",\n', ""), None, []),
+        }
+        for name, (mine, other, note, messages) in cases.items():
+            with self.subTest(name):
+                ours = self.write("ours.jsonld", mine)
+                _, message = run("merge", ours, self.write("base", base), self.write("theirs", other))
+                self.assertEqual(
+                    [line.removeprefix("warning: ") for line in message.splitlines()],
+                    [f"{ours}: {m}" for m in messages],
+                )
+                self.assertEqual(json.loads(ours.read_bytes()).get("note"), note)
 
     def test_json_ld(self) -> None:
         base = """{
@@ -1025,6 +1115,8 @@ class Git(unittest.TestCase):
 
         ours, theirs = ZOO.replace("ex:age 7", "ex:age 8"), ZOO.replace("# Big cats", "# Cats")
         commit(ZOO)
+        path.write_bytes(ours.encode())
+        self.assertIn('+<http://ex/leo> <http://ex/age> "8"^^xsd:integer .', self.git("diff"))
         self.git("switch", "-q", "-c", "other")
         commit(theirs)
         self.git("switch", "-q", "main")

@@ -7,20 +7,20 @@
 //! pattern would give. Which requests are made, and in which order, follows from the order of the
 //! solutions, thus from the query and the data.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use super::Boxed;
 use super::algebra::{CExpr, PTerm, Slot};
-use super::ast::Var;
-use super::change::map_blanks;
+use super::ast::{Group, Var};
 use super::eval::{Eval, Row};
 use super::results::Solutions;
 use super::store::{Tid, UNBOUND};
+use super::substitute::substituted;
 use crate::cancel;
 use crate::error::{Error, Result};
-use crate::rdf::mapping::mark_blanks;
 use crate::rdf::{self, Dataset, Format, Iri, Term};
 
 type Ask = dyn Fn(&Iri, &str) -> Result<Solutions> + Send + Sync;
@@ -109,11 +109,22 @@ pub(crate) struct Call {
     pub(crate) silent: bool,
     /// The variables that the pattern can bind.
     pub(crate) vars: Vec<(Var, Slot)>,
+    prologue: String,
     /// The query for the pattern, without values.
-    pub(crate) text: String,
+    text: String,
+    /// What a `SERVICE` inside `EXISTS` needs.
+    pub(crate) inside: Option<Box<Inside>>,
     /// Whether it is all that an `OPTIONAL` has, and the filters of that.
     pub(crate) optional: bool,
     pub(crate) condition: Option<CExpr>,
+}
+
+/// The pattern of a `SERVICE` inside `EXISTS`, which replaces variables in it by their values.
+#[derive(Clone, Debug)]
+pub(crate) struct Inside {
+    pub(crate) group: Group,
+    /// All variables of the pattern, also those that it does not bind.
+    pub(crate) names: Vec<(Var, Slot)>,
 }
 
 impl Call {
@@ -124,25 +135,31 @@ impl Call {
         prologue: &str,
         group: &str,
     ) -> Call {
-        let mut text = format!("{prologue}SELECT");
-        for (v, _) in &vars {
-            text.extend([" ?", v]);
-        }
-        text.push_str(if vars.is_empty() {
-            " * WHERE "
-        } else {
-            " WHERE "
-        });
-        text.push_str(group);
+        let text = select(prologue, vars.iter().map(|(v, _)| v), group);
         Call {
             service,
             silent,
             vars,
+            prologue: prologue.into(),
             text,
+            inside: None,
             optional: false,
             condition: None,
         }
     }
+}
+
+/// The query for a pattern.
+fn select<'v>(prologue: &str, vars: impl Iterator<Item = &'v Var>, group: &str) -> String {
+    let mut text = format!("{prologue}SELECT");
+    let start = text.len();
+    for v in vars {
+        text.extend([" ?", v]);
+    }
+    if text.len() == start {
+        text.push_str(" *");
+    }
+    text + " WHERE " + group
 }
 
 /// A request for solutions of a block: the variables with values, by their place in [`Call::vars`], and the
@@ -196,13 +213,27 @@ impl<'q> Calls<'q> {
     pub(super) fn ask(&mut self, ev: &mut Eval<'_>) -> Boxed<()> {
         let mut requests: Vec<Request> = Vec::new();
         let mut index: HashMap<(Tid, Vec<usize>), usize> = HashMap::new();
+        let given = self.given(ev)?;
+        let mut text = Cow::Borrowed(self.call.text.as_str());
+        if let Some(inside) = &self.call.inside
+            && !given.is_empty()
+        {
+            let names = inside.names.iter().map(|(v, _)| v);
+            let group = substituted(&inside.group, &given, names);
+            let vars = self.call.vars.iter().map(|(v, _)| v);
+            let vars = vars.filter(|v| !given.contains_key(*v));
+            text = select(&self.call.prologue, vars, &group).into();
+        }
         for row in &self.block {
             let service = ev.resolve(row, self.call.service).unwrap_or(UNBOUND);
             let (mut bound, mut values) = (Vec::new(), Vec::new());
-            for (i, &(_, slot)) in self.call.vars.iter().enumerate() {
-                let value = ev.lookup(row, slot);
+            for (i, (v, slot)) in self.call.vars.iter().enumerate() {
+                if given.contains_key(v) {
+                    continue;
+                }
+                let value = ev.lookup(row, *slot);
                 // A blank node of ours means nothing elsewhere.
-                if value.is_bound() && !has_blanks(&ev.store.term(value)?) {
+                if value.is_bound() && !ev.store.term(value)?.has_blank() {
                     bound.push(i);
                     values.push(value);
                 }
@@ -223,14 +254,36 @@ impl<'q> Calls<'q> {
             }
         }
         for request in &requests {
-            self.answers.push(self.answer(request, ev)?);
+            self.answers.push(self.answer(request, &text, &given, ev)?);
         }
         Ok(())
     }
 
-    fn answer(&self, request: &Request, ev: &mut Eval<'_>) -> Boxed<Vec<Vec<Tid>>> {
+    /// The values that an enclosing `EXISTS` puts into the pattern. A blank node of ours means nothing
+    /// elsewhere, so its variable stays.
+    fn given(&self, ev: &Eval<'_>) -> Boxed<HashMap<Var, Term>> {
+        let mut given = HashMap::new();
+        for (v, slot) in self.call.inside.iter().flat_map(|inside| &inside.names) {
+            let value = ev.substituted(*slot);
+            if value.is_bound() {
+                let term = ev.store.term(value)?;
+                if !term.has_blank() {
+                    given.insert(v.clone(), term);
+                }
+            }
+        }
+        Ok(given)
+    }
+
+    fn answer(
+        &self,
+        request: &Request,
+        text: &str,
+        given: &HashMap<Var, Term>,
+        ev: &mut Eval<'_>,
+    ) -> Boxed<Vec<Vec<Tid>>> {
         let vars = &self.call.vars;
-        let solutions = match self.solutions(request, ev) {
+        let solutions = match self.solutions(request, text, given, ev) {
             Ok(solutions) => solutions,
             Err(e) if self.call.silent && !matches!(*e, Error::Cancelled { .. }) => {
                 return Ok(vec![vec![UNBOUND; vars.len()]]);
@@ -238,7 +291,10 @@ impl<'q> Calls<'q> {
             Err(e) => return Err(e),
         };
         ev.check_size(solutions.len() as u64)?;
-        let place = |v: &Var| solutions.variables.iter().position(|name| **name == **v);
+        let place = |v: &Var| {
+            let mut names = solutions.variables.iter();
+            names.position(|name| **name == **v && !given.contains_key(v))
+        };
         let places: Vec<Option<usize>> = vars.iter().map(|(v, _)| place(v)).collect();
         let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
         let mut answers = Vec::with_capacity(solutions.len());
@@ -248,9 +304,9 @@ impl<'q> Calls<'q> {
                 let Some(term) = place.and_then(|i| row[i].as_ref()) else {
                     return UNBOUND;
                 };
-                let term = map_blanks(term, &mut |label| {
+                let term = term.map_blanks(&mut |label| {
                     let new = || Term::blank_unchecked(ev.fresh_blank());
-                    blanks.entry(label.clone()).or_insert_with(new).clone()
+                    Some(blanks.entry(label.clone()).or_insert_with(new).clone())
                 });
                 ev.store.intern(&term)
             });
@@ -259,7 +315,13 @@ impl<'q> Calls<'q> {
         Ok(answers)
     }
 
-    fn solutions(&self, request: &Request, ev: &mut Eval<'_>) -> Boxed<Solutions> {
+    fn solutions(
+        &self,
+        request: &Request,
+        text: &str,
+        given: &HashMap<Var, Term>,
+        ev: &mut Eval<'_>,
+    ) -> Boxed<Solutions> {
         let name = request.service.is_bound();
         let name = name.then(|| ev.store.term(request.service)).transpose()?;
         let Some(Term::Iri(service)) = name else {
@@ -268,7 +330,7 @@ impl<'q> Calls<'q> {
                 "a SERVICE is named by an IRI, not by {name}"
             ))));
         };
-        let mut text = self.call.text.clone();
+        let mut text = text.to_string();
         if !request.bound.is_empty() {
             text.push_str("\nVALUES (");
             for (i, &var) in request.bound.iter().enumerate() {
@@ -291,6 +353,10 @@ impl<'q> Calls<'q> {
         };
         if let Some(trace) = &mut ev.store.trace {
             trace.count(self.call, 0, 1);
+            let sent = request.bound.iter().map(|&i| self.call.vars[i].1);
+            let names = self.call.inside.iter().flat_map(|inside| &inside.names);
+            let replaced = names.filter(|(v, _)| given.contains_key(v));
+            trace.asked(self.call, sent, replaced.map(|&(_, slot)| slot));
         }
         let solutions = ask(&service, &text);
         cancel::poll();
@@ -332,20 +398,18 @@ impl<'q> Calls<'q> {
                     joined[slot] = value;
                 }
             }
-            if let Some(f) = &self.call.condition
-                && !ev.ebv_of(f, &mut joined)?
-            {
-                continue;
+            if let Some(f) = &self.call.condition {
+                let holds = ev.ebv_of(f, &mut joined)?;
+                if let Some(trace) = &mut ev.store.trace {
+                    trace.count(f, u64::from(holds), 0);
+                }
+                if !holds {
+                    continue;
+                }
             }
             self.matched = true;
             out.push(joined);
         }
         Ok(())
     }
-}
-
-fn has_blanks(t: &Term) -> bool {
-    let mut blanks = HashSet::new();
-    mark_blanks(t, &mut blanks);
-    !blanks.is_empty()
 }

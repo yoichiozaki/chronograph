@@ -14,6 +14,7 @@ use crate::attrs::Attrs;
 use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::{EdgeAttrBucket, Graph, NodeEntry, live_nodes_fit};
+use crate::lookup::Lookups;
 use crate::pvec::PVec;
 use crate::symbols::{Handle, MAX_HANDLES, Mark};
 use crate::version::Lineage;
@@ -211,7 +212,8 @@ impl Graph {
         let heaviest = edges.iter().map(|e| e.weight).max().unwrap_or(0);
         self.state.weight_bound = self.state.weight_bound.max(heaviest);
 
-        debug_assert!(node_attrs.is_empty() || self.state.lookups.is_empty());
+        // Those that a statement has made of the empty graph. Whoever needs one makes it of the new content.
+        self.state.lookups = Lookups::default();
         let mut attributed: Vec<(Handle, Arc<Attrs>)> = node_attrs
             .into_iter()
             .map(|(position, attrs)| (handle(position), attrs))

@@ -84,15 +84,16 @@ pub(crate) mod dataset;
 pub(crate) mod graphs;
 pub mod iri;
 pub mod jsonld;
+mod layout;
 pub(crate) mod lex;
 pub(crate) mod mapping;
 mod ntriples;
 mod rdfxml;
-mod sha384;
-mod term;
+pub(crate) mod term;
 mod turtle;
 mod view;
-mod writer;
+pub(crate) mod vocab;
+pub(crate) mod writer;
 pub(crate) mod xml;
 pub mod xsd;
 
@@ -106,7 +107,7 @@ pub use canon::{
     DEFAULT_WORK_BASE, DEFAULT_WORK_PER_BLANK_NODE, HashAlgorithm, default_work_limit,
 };
 pub use dataset::{Canonical, CanonicalOptions, Dataset};
-pub use graphs::Graphs;
+pub use graphs::{GraphSelection, Graphs};
 pub use iri::Prefixes;
 pub use term::{
     BaseDirection, BlankNode, Iri, Literal, LiteralRef, MAX_NESTING, Quad, RDF,
@@ -313,7 +314,7 @@ pub struct ParseOptions {
     pub base: Option<String>,
     /// The work limit of the canonicalization that labels blank nodes (see
     /// [`default_work_limit`]; `None` for the default).
-    pub work_limit: Option<u64>,
+    pub max_work: Option<u64>,
     /// Collect or reject omissions in JSON-LD and RDF/XML. `None` ignores them.
     pub dropped: Option<Dropped>,
 }
@@ -428,9 +429,9 @@ fn read_dataset(
 /// The snapshot content of a dataset: stable blank node labels, annotations folded.
 pub(crate) fn content_of(
     dataset: impl std::borrow::Borrow<Dataset>,
-    work_limit: Option<u64>,
+    max_work: Option<u64>,
 ) -> Result<Content> {
-    let quads = dataset::Labelled::new(dataset.borrow().quads(), work_limit)?;
+    let quads = dataset::Labelled::new(dataset.borrow().quads(), max_work)?;
     Ok(mapping::content(&quads))
 }
 
@@ -449,9 +450,9 @@ pub fn parse(
 
 /// The snapshot of a dataset (stable blank node labels, annotations folded), as the root of a
 /// new lineage.
-pub fn from_dataset(dataset: &Dataset, work_limit: Option<u64>, message: &str) -> Result<Snapshot> {
+pub fn from_dataset(dataset: &Dataset, max_work: Option<u64>, message: &str) -> Result<Snapshot> {
     let mut g = Graph::new_multi(true);
-    replace_dataset(&mut g, dataset, work_limit)?;
+    replace_dataset(&mut g, dataset, max_work)?;
     Ok(g.commit(message))
 }
 
@@ -459,10 +460,10 @@ pub fn from_dataset(dataset: &Dataset, work_limit: Option<u64>, message: &str) -
 pub fn replace_dataset(
     graph: &mut Graph,
     dataset: impl std::borrow::Borrow<Dataset>,
-    work_limit: Option<u64>,
+    max_work: Option<u64>,
 ) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
-    let content = content_of(dataset, work_limit)?;
+    let content = content_of(dataset, max_work)?;
     if graph.node_count() == 0 {
         return graph.fill(content);
     }
@@ -482,7 +483,7 @@ pub fn load_into(
 ) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let dataset = options.parse_dataset(text, format)?;
-    replace_dataset(graph, dataset, options.work_limit)
+    replace_dataset(graph, dataset, options.max_work)
 }
 
 /// Adds a document to the working state of `graph` (a directed multigraph). The result is the
@@ -502,7 +503,7 @@ pub fn load_into(
 /// the workspace keeps.)
 ///
 /// All or nothing: on error the workspace and its uncommitted changes are as before. Errors as for
-/// [`load_into`]. `options.work_limit` bounds the labelling of the blank nodes that the document
+/// [`load_into`]. `options.max_work` bounds the labelling of the blank nodes that the document
 /// brings or concerns.
 ///
 /// ```
@@ -525,22 +526,37 @@ pub fn append_into(
 ) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let document = options.parse_dataset(text, format)?;
-    append_dataset(graph, document, options.work_limit)
+    append_dataset(graph, document, options.max_work)
 }
 
 /// Like [`append_into`] after parsing, so the caller can inspect omissions before importing.
-pub fn append_dataset(graph: &mut Graph, document: Dataset, work_limit: Option<u64>) -> Result<()> {
+pub fn append_dataset(graph: &mut Graph, document: Dataset, max_work: Option<u64>) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     if graph.node_count() == 0 {
-        return replace_dataset(graph, document, work_limit);
+        return replace_dataset(graph, document, max_work);
     }
-    graph.transaction(move |g| crate::sparql::append(g, &document, work_limit))
+    graph.transaction(move |g| crate::sparql::append(g, &document, max_work))
 }
 
 /// The dataset a snapshot holds (annotations unfolded into blank reifiers). See the
 /// [module documentation](self) for what is rejected.
 pub fn to_dataset(snapshot: &Snapshot) -> Result<Dataset> {
-    Ok(Dataset::from_quads(mapping::snapshot_quads(snapshot)?))
+    to_dataset_graph(snapshot, GraphSelection::Dataset)
+}
+
+/// Like [`to_dataset`], optionally merging selected graphs into the default graph.
+/// Each annotation unfolds into a reifier in its original graph before merging.
+pub fn to_dataset_graph(snapshot: &Snapshot, graph: GraphSelection) -> Result<Dataset> {
+    Ok(Dataset::from_quads(mapping::snapshot_quads(
+        snapshot, graph,
+    )?))
+}
+
+/// The error of [`to_dataset`] and [`serialize`] (as N-Quads) for a snapshot that holds something else than
+/// RDF, without writing anything. If `since` is an earlier version for which this was `Ok`, only what has
+/// changed since then is looked at. Cost then: `O(length of the path + changes)`, sorted.
+pub fn check_snapshot(snapshot: &Snapshot, since: Option<&Snapshot>) -> Result<()> {
+    mapping::check_snapshot(snapshot, since)
 }
 
 /// The prefixes [`serialize`] uses by default: `rdf`, `rdfs`, `xsd`, `owl` and `attr`
@@ -566,12 +582,34 @@ pub fn write(dataset: &Dataset, format: Format, prefixes: &Prefixes) -> Result<S
     }
 }
 
+/// Like [`write`](fn@write), optionally merging selected graphs into the default graph.
+pub fn write_graph(
+    dataset: &Dataset,
+    format: Format,
+    prefixes: &Prefixes,
+    graph: GraphSelection,
+) -> Result<String> {
+    write(&dataset.select_graph(graph), format, prefixes)
+}
+
 /// Writes the RDF a snapshot holds ([`to_dataset`], then [`write`](fn@write)); `prefixes` extend
 /// [`default_prefixes`].
 pub fn serialize(snapshot: &Snapshot, format: Format, prefixes: &Prefixes) -> Result<String> {
-    if matches!(format, Format::NTriples | Format::NQuads) {
+    serialize_graph(snapshot, format, prefixes, GraphSelection::Dataset)
+}
+
+/// Like [`serialize`], with the graph selection of [`to_dataset_graph`].
+pub fn serialize_graph(
+    snapshot: &Snapshot,
+    format: Format,
+    prefixes: &Prefixes,
+    graph: GraphSelection,
+) -> Result<String> {
+    if matches!(graph, GraphSelection::Dataset)
+        && matches!(format, Format::NTriples | Format::NQuads)
+    {
         // Canonical lines need one sort, of the lines themselves.
-        let quads = mapping::snapshot_quads(snapshot)?;
+        let quads = mapping::snapshot_quads(snapshot, graph)?;
         if format == Format::NTriples
             && let Some(q) = quads.iter().find(|q| q.graph.is_some())
         {
@@ -582,7 +620,7 @@ pub fn serialize(snapshot: &Snapshot, format: Format, prefixes: &Prefixes) -> Re
         }
         return Ok(dataset::sorted_lines(quads.iter().map(Quad::to_nquads)));
     }
-    let dataset = to_dataset(snapshot)?;
+    let dataset = to_dataset_graph(snapshot, graph)?;
     let mut all = default_prefixes();
     for (p, ns) in prefixes.iter() {
         all.insert(p, ns)?;
@@ -592,7 +630,16 @@ pub fn serialize(snapshot: &Snapshot, format: Format, prefixes: &Prefixes) -> Re
 
 /// RDFC-1.0 canonicalization of the dataset a snapshot holds.
 pub fn canonicalize(snapshot: &Snapshot, options: &CanonicalOptions) -> Result<Canonical> {
-    to_dataset(snapshot)?.canonicalize(options)
+    canonicalize_graph(snapshot, options, GraphSelection::Dataset)
+}
+
+/// RDFC-1.0 canonicalization after the graph selection of [`to_dataset_graph`].
+pub fn canonicalize_graph(
+    snapshot: &Snapshot,
+    options: &CanonicalOptions,
+    graph: GraphSelection,
+) -> Result<Canonical> {
+    to_dataset_graph(snapshot, graph)?.canonicalize(options)
 }
 
 impl Error {

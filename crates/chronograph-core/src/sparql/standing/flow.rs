@@ -147,6 +147,8 @@ struct Layer {
     order: Map<Key, Key>,
     probes: Map<(Pattern, Key), ()>,
     plans: Map<Key, pattern::Route>,
+    /// The route that was kept and the one that the ordinary cursor takes, if they differ.
+    wanted: Option<(pattern::Route, pattern::Route)>,
     correlated: bool,
     left: Map<(Name, Key), Values>,
     right: Map<(Name, Key), Values>,
@@ -213,6 +215,20 @@ impl State {
         self.rows().0.iter().map(|(_, v)| v)
     }
 
+    /// The values in the order of the ordinary cursor.
+    pub(super) fn in_order(&self) -> Box<dyn Iterator<Item = &Values> + '_> {
+        let Some((kept, wanted)) = self.layers.iter().find_map(|l| l.wanted.as_ref()) else {
+            return Box::new(self.values());
+        };
+        let mut rows = Vec::with_capacity(self.len());
+        for (k, v) in self.rows().0.iter() {
+            cancel::poll();
+            rows.push((pattern::place(k, kept, wanted), v));
+        }
+        rows.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        Box::new(rows.into_iter().map(|(_, v)| v))
+    }
+
     pub(super) fn sharing(&self, other: &Self) -> (usize, usize) {
         self.rows().0.shared_nodes(&other.rows().0)
     }
@@ -238,6 +254,20 @@ fn save(store: &Store, row: &Row) -> Values {
         .collect()
 }
 
+/// Whether nothing but the order of the result depends on the order of the matches: no page, no
+/// group and no other pattern.
+fn reorders(op: &Op) -> bool {
+    match op {
+        Op::Bgp(_) => true,
+        Op::Filter(_, a) | Op::Project(a, _) | Op::OrderBy(a, _) => reorders(a),
+        Op::Steps(a, steps) => {
+            reorders(a) && steps.iter().all(|step| matches!(step, Step::Extend(_)))
+        }
+        _ => false,
+    }
+}
+
+/// The relation of the whole query.
 pub(super) fn evaluate(
     ev: &mut Eval<'_>,
     op: &Op,
@@ -245,10 +275,24 @@ pub(super) fn evaluate(
     edits: &Edits,
     w: &mut Work<'_>,
 ) -> Try<(State, Delta)> {
+    // Which intermediate relation exceeds a limit depends on the order.
+    let reorders = w.max_solutions == u64::MAX && reorders(op);
+    run(ev, op, old, edits, reorders, w)
+}
+
+fn run(
+    ev: &mut Eval<'_>,
+    op: &Op,
+    old: Option<&State>,
+    edits: &Edits,
+    reorders: bool,
+    w: &mut Work<'_>,
+) -> Try<(State, Delta)> {
     let mut machine = Machine {
         ev,
         old,
         edits,
+        reorders,
         w,
         next: State::default(),
     };
@@ -260,6 +304,8 @@ struct Machine<'a, 'b, 'c> {
     ev: &'a mut Eval<'b>,
     old: Option<&'a State>,
     edits: &'a Edits,
+    /// Whether [`State::in_order`] can restore the order of another route.
+    reorders: bool,
     w: &'a mut Work<'c>,
     next: State,
 }
@@ -484,7 +530,7 @@ impl Machine<'_, '_, '_> {
             if access(self.ev.store).data.contains(&g) {
                 let outer = std::mem::replace(&mut self.ev.graph, GraphSel::Named(g.clone()));
                 let (next, delta) =
-                    evaluate(self.ev, op, old.map(Arc::as_ref), self.edits, self.w)?;
+                    run(self.ev, op, old.map(Arc::as_ref), self.edits, false, self.w)?;
                 self.ev.graph = outer;
                 // Even an empty nested GRAPH can start producing rows when a previously
                 // absent graph first appears.

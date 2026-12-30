@@ -7,6 +7,7 @@ layout and comments, among those that say what the merge says.
 from __future__ import annotations
 
 import codecs
+import io
 import json
 import re
 import subprocess
@@ -44,8 +45,8 @@ class Document(NamedTuple):
 
 class Written(NamedTuple):
     data: bytes
-    #: Whether nothing is left of the texts of the two sides.
-    anew: bool
+    #: Whose text it is, or ``None`` if nothing is left of the texts of the two sides.
+    kept: Literal["both", "ours", "theirs"] | None
 
 
 def prefixes(*documents: Document, base: str | None = None) -> dict[str, str]:
@@ -162,10 +163,10 @@ def written(
     of these: a merge of the lines, one of the statements, the text of a side, and the graph written anew with the
     prefixes in ``known`` or, in JSON-LD, the context of ``ours``."""
     meant = rdf.canonicalize(merged)
-    for text, form in _texts(merged, ours, base, theirs, known, iri, settled):
+    for text, form, kept in _texts(merged, ours, base, theirs, known, iri, settled):
         try:
             if rdf.canonicalize(form.encoded(text), ours.format, base=iri, **ours.options) == meant:
-                return Written(form.encoded(_noted(text, conflicts, ours.format)), False)
+                return Written(form.encoded(_noted(text, conflicts, ours.format)), kept)
         except cg.ChronographError:
             continue  # it is no document at all
     text = jsonld(merged, ours, iri) if ours.format == "jsonld" else rdf.serialize(merged, ours.format, prefixes=known)
@@ -176,7 +177,7 @@ def written(
         form = _Form(b"", "utf-8", "\n")
     if form.encoding != "utf-8":
         text = re.sub(r'encoding="utf-8"', 'encoding="utf-16"', text, count=1, flags=re.IGNORECASE)
-    return Written(form.encoded(_noted(text, conflicts, ours.format)), True)
+    return Written(form.encoded(_noted(text, conflicts, ours.format)), None)
 
 
 def _texts(
@@ -187,7 +188,7 @@ def _texts(
     known: Mapping[str, str],
     iri: str | None,
     settled: Settled,
-) -> Iterator[tuple[str, _Form]]:
+) -> Iterator[tuple[str, _Form, Literal["both", "ours", "theirs"]]]:
     try:
         mine, mark, encoding = _decoded(ours)
         same = base.format == theirs.format == ours.format
@@ -201,20 +202,20 @@ def _texts(
             texts = [text.replace("\r\n", "\n") for text in texts]
         lines = merge_lines(*(Document(ours.name, text.encode(), ours.format) for text in texts))
         if lines is not None and not lines.conflicts:
-            yield lines.data.decode(), form
+            yield lines.data.decode(), form, "both"
         if ours.format in STATEMENTS:
             work = _Statements(ours.format, iri, settled, known)
             try:
                 text = work.merged(*texts)
-                yield text, form
+                yield text, form, "both"
                 if (corrected := work.corrected(text, form, merged)) is not None:
-                    yield corrected, form
+                    yield corrected, form, "both"
             except cg.ChronographError:
                 pass  # there are other texts
-    yield mine, form._replace(newline=None)
+    yield mine, form._replace(newline=None), "ours"
     if same:
-        yield texts[2], form
-        yield other, form._replace(newline=None)
+        yield texts[2], form, "theirs"
+        yield other, form._replace(newline=None), "theirs"
 
 
 def _noted(text: str, conflicts: Sequence[str], format: str) -> str:
@@ -429,8 +430,13 @@ def _units(quads: Iterable[Quad], text: str = "") -> dict[str | Quad, _Unit]:
 # --- comments ---------------------------------------------------------------------------------------
 
 
+def _lines(text: str) -> list[str]:
+    """Only CR, LF and CRLF end a comment. Keep each ending as written."""
+    return io.StringIO(text, newline="").readlines()
+
+
 def _comments(text: str) -> list[str]:
-    return [line.strip() for line in text.splitlines() if line.lstrip().startswith("#")]
+    return [line.strip() for line in _lines(text) if line.lstrip().startswith("#")]
 
 
 def _merged_comments(ours: str, base: str, theirs: str) -> str:
@@ -445,7 +451,7 @@ def _merged_comments(ours: str, base: str, theirs: str) -> str:
     gone = {line for line in was if count[line] == 1} - {*other}
     new: defaultdict[str | None, list[str]] = defaultdict(list)
     place: str | None = None
-    for line in theirs.splitlines(keepends=True):
+    for line in _lines(theirs):
         stripped = line.strip()
         if not stripped.startswith("#"):
             continue
@@ -453,7 +459,7 @@ def _merged_comments(ours: str, base: str, theirs: str) -> str:
             place = stripped if stripped in mine else place
         else:
             new[place].append(line if line.endswith(("\n", "\r")) else line + "\n")
-    lines = ours.splitlines(keepends=True)
+    lines = _lines(ours)
     indent = lines.pop() if lines and not lines[-1].strip() and not lines[-1].endswith(("\n", "\r")) else ""
     out: list[str] = []
     for line in lines:
@@ -668,7 +674,7 @@ class _Statements:
         for blocks in inserted.values():
             for n, block in enumerate(blocks):
                 lines = []
-                for line in block.before.splitlines(keepends=True):
+                for line in _lines(block.before):
                     stripped = line.strip()
                     if stripped.startswith("#"):
                         if stripped in was and there[stripped] >= most[stripped]:

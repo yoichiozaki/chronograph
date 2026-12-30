@@ -28,6 +28,7 @@ import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.util import find_spec
+from numbers import Integral
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, TypeVar, cast
@@ -355,6 +356,9 @@ class Arguments(unittest.TestCase):
             "Triples": triples,
             "Shapes": shapes,
             "Validator": shacl.validator(zoo, shapes),
+            "ValidationResult": shacl.ValidationResult(
+                "http://ex/a", None, None, "http://ex/S", f"{shacl.SH}NodeConstraintComponent", shacl.VIOLATION, ()
+            ),
             "Reasoner": reasoner,
             "CsrArrays": cg.to_csr(s),
             "Correspondence": ontology.Correspondence("http://ex/a", "http://ex/b"),
@@ -370,6 +374,7 @@ class Arguments(unittest.TestCase):
     def test_sequences_are_not_keys_or_sets(self) -> None:
         facts = cg.datalog(self.snapshot, "p(X, Y) :- edge(X, Y).")
         lp = algorithms.linear_program
+        standing = self.objects["sparql.StandingQuery"]
         cases: dict[str, tuple[Callable[[Any], object], tuple[Any, ...]]] = {
             "objective": (lambda x: lp(x), (0, 1)),
             "constraints": (lambda x: lp([1], x), (((1,), "<=", 2),)),
@@ -378,15 +383,29 @@ class Arguments(unittest.TestCase):
             "fact": (lambda x: facts.contains("p", x), ("a", "b")),
             "correspondence": (lambda x: ontology.evaluate([x], []), ("a", "b")),
             "edge": (lambda x: cg.from_edges([x]), ("a", "b")),
+            "timeline": (self.objects["StandingQuery"].timeline, (self.snapshot,)),
+            "SPARQL timeline": (standing.timeline, (standing.snapshot,)),
+            "simple path": (lambda x: algorithms.is_simple_path(self.snapshot, x), ("a", "b")),
+            "path weight": (lambda x: algorithms.path_weight(self.snapshot, x), ("a", "b")),
+            "degree sequence": (generators.havel_hakimi_graph, (0,)),
+            "graphical": (generators.is_graphical, (0, 1, 2)),
+            "sizes": (lambda x: generators.stochastic_block_model(x, [[1]]), (1,)),
+            "probabilities": (lambda x: generators.stochastic_block_model([1], x), ((1,),)),
+            "probability row": (lambda x: generators.stochastic_block_model([1], [x]), (1,)),
             "keep_commits": (lambda x: self.objects["Repository"].gc(keep_commits=x, dry_run=True), ()),
         }
         for name, (read, keys) in cases.items():
-            for value in (dict.fromkeys(keys, 1), set(keys), frozenset(keys), b"", ""):
+            for value in (dict.fromkeys(keys, 1), set(keys), frozenset(keys), b"", bytearray(), ""):
                 with self.subTest(name, value=value), self.assertRaises(TypeError):
                     read(value)
         with self.assertRaises(TypeError):
             lp([1, 0], [({3, 1}, "<=", 6)])
         self.assertEqual(lp([1, 0], [({0: 3, 1: 1}, "<=", 6)], maximize=True).x, [2, 0])
+
+    def test_from_edges_does_not_discard_mapping_values(self) -> None:
+        with self.assertRaises(TypeError):
+            cg.from_edges({("a", "b"): 5})
+        self.assertEqual(cg.from_edges({("a", "b")}).edges(), [("a", "b", 1)])
 
     def test_same_characters_cannot_replace_a_value(self) -> None:
         class Name(str):
@@ -683,7 +702,7 @@ class Arguments(unittest.TestCase):
             (lambda: repository.transaction("main", timestamp=2**63), "timestamp must be in -2**63..=2**63 - 1"),
             (lambda: repository.serve(port=65536), "port must be in 0..=2**16 - 1"),
             (lambda: cg.datalog(s, "r(X) :- node(X).", max_facts=-1), "max_facts must be in 0..=2**64 - 1"),
-            (lambda: rdf.parse("", "nt", work_limit=2**64), "work_limit must be in 0..=2**64 - 1"),
+            (lambda: rdf.parse("", "nt", max_work=2**64), "max_work must be in 0..=2**64 - 1"),
             (lambda: sparql.update(zoo.branch(), "CLEAR ALL", seed=-1), "seed must be in 0..=2**64 - 1"),
             (lambda: ontology.generate_pair(classes=-1), "classes must be in 0..=2**64 - 1"),
             (lambda: generators.path_graph(-1), "n must be in 0..=2**64 - 1"),
@@ -979,6 +998,7 @@ class Arguments(unittest.TestCase):
         raised: list[Exception] = []
         found: collections.Counter[str] = collections.Counter()
         kinds: list[type[Exception]] = [LookupError, OverflowError, TypeError, ValueError]
+        container = ("__getitem__", "__iter__", "__len__")
         for kind in kinds:
 
             def fail(*_: object, kind: type[Exception] = kind, **__: object) -> object:
@@ -988,16 +1008,20 @@ class Arguments(unittest.TestCase):
             def raising(*methods: str, base: type = object) -> Any:
                 return type("Raising", (base,), dict.fromkeys(methods, fail))()
 
-            container = ("__getitem__", "__iter__", "__len__")
+            def nameless(base: type, fail: Callable[..., object] = fail) -> Any:
+                """Fails when an abstract class looks at it, as it does if a signal arrives just then."""
+                methods = dict.fromkeys((*container, "items", "keys"), fail)
+                return type("Nameless", (base,), {**methods, "__class__": property(fail)})()
+
             # Python itself replaces a TypeError of two methods: pathlib since 3.12, dict since 3.14.
             replaced = kind is TypeError
             arguments: dict[str, list[Any]] = {
                 "SupportsIndex": [raising("__index__")],
                 "FloatInput": [raising("__float__"), raising("__index__")],
                 "ExactNumber": [type("Raising", (), {"numerator": property(fail)})()],
-                "Mapping": [raising(*container, "items", "keys", base=Mapping)],
+                "Mapping": [raising(*container, "items", "keys", base=Mapping), nameless(Mapping)],
                 "Iterable": [raising("__iter__")],
-                "Sequence": [raising(*container, base=Sequence)],
+                "Sequence": [raising(*container, base=Sequence), nameless(Sequence)],
                 "Callable": [raising("__call__")],
                 "Hashable": [] if replaced else [raising("__hash__")],
                 "PathLike": [] if replaced else [raising("__fspath__")],
@@ -1019,6 +1043,45 @@ class Arguments(unittest.TestCase):
                                 self.assertIn(caught, raised)
         self.assertEqual(found.keys(), arguments.keys())
         self.assertGreater(found.total(), 1500)
+
+    @unittest.skipIf(nx is None, "networkx is not installed")
+    def test_exceptions_of_distances_come_through_the_backend(self) -> None:
+        """NetworkX computes the answer itself if a backend raises NotImplementedError: nothing else may become one."""
+
+        class OwnError(Exception):
+            pass
+
+        def standing_for(result: Callable[[], int]) -> Any:
+            methods = {"__index__": lambda _: result(), "__lt__": lambda *_: False, "__gt__": lambda *_: False}
+            distance: Any = type("Distance", (), methods)
+            Integral.register(distance)  # What is no Integral is refused before.
+            return distance()
+
+        graph = nx.DiGraph([("a", "b", {"weight": 5})])
+        for error in (KeyboardInterrupt, OwnError, OverflowError, TypeError):
+
+            def fail(error: type[BaseException] = error) -> int:
+                raise error("own")
+
+            for kind, g in {"DiGraph": graph, "Snapshot": cg.from_networkx(graph)}.items():
+                distance = standing_for(fail)
+
+                def estimate(*_: object, distance: object = distance) -> object:
+                    return distance
+
+                with self.subTest("cutoff", kind=kind, error=error.__name__), self.assertRaisesRegex(error, "own"):
+                    nx.single_source_dijkstra_path_length(g, "a", cutoff=distance, backend="chronograph")
+                with self.subTest("heuristic", kind=kind, error=error.__name__), self.assertRaisesRegex(error, "own"):
+                    nx.astar_path(g, "a", "b", heuristic=estimate, backend="chronograph")
+        snapshot = cg.from_networkx(graph)
+        for cutoff, found in (
+            (standing_for(lambda: 5), {"a": 0, "b": 5}),
+            (standing_for(lambda: 4), {"a": 0}),
+        ):
+            self.assertEqual(nx.single_source_dijkstra_path_length(snapshot, "a", cutoff=cutoff), found)
+        for beyond in (standing_for(lambda: 2**127), 2**127, decimal.Decimal(5)):
+            with self.assertRaises(NotImplementedError):
+                nx.single_source_dijkstra_path_length(snapshot, "a", cutoff=beyond)
 
     def test_a_container_may_make_its_values_in_one_object(self) -> None:
         """Whatever reads a mapping or a sequence converts each value before it asks for the next one.
@@ -1059,6 +1122,10 @@ class Arguments(unittest.TestCase):
                     return rdf.parse_dataset(doc, "jsonld", **options)
                 if method == "canonicalize":
                     return rdf.canonicalize(doc, "jsonld", **options)
+                if method == "jsonld_expand":
+                    return rdf.jsonld_expand(doc, **options)
+                if method == "jsonld_compact":
+                    return rdf.jsonld_compact(doc, {}, **options)
                 graph = cg.Graph(multigraph=True)
                 getattr(rdf, method)(graph, doc, "jsonld", **options)
                 return rdf.quads(graph.commit())
@@ -1095,9 +1162,16 @@ class Arguments(unittest.TestCase):
             ),
             **{
                 (f"rdf.{method}", name): (jsonld(method, name), content)
-                for method in ("parse", "parse_dataset", "canonicalize", "append_into", "load_into")
+                for method in (
+                    *("parse", "parse_dataset", "canonicalize", "append_into", "load_into"),
+                    *("jsonld_expand", "jsonld_compact"),
+                )
                 for name, content in (("contexts", contexts), ("expand_context", definitions))
             },
+            ("rdf.jsonld_compact", "context"): (
+                lambda x: rdf.jsonld_compact('{"@id":"urn:s","urn:p":1,"urn:q":2}', x),
+                definitions,
+            ),
             ("shacl.Shapes", "contexts"): (
                 shapes("contexts"),
                 {url: {"@context": {k: v}} for url, (k, v) in zip(contexts, constraints.items(), strict=True)},
@@ -1152,6 +1226,7 @@ class Arguments(unittest.TestCase):
             ("execute", "params"): (lambda x: cg.execute(s.branch(), "RETURN $x, $y, $z", x).rows, attrs),
             ("standing_query", "params"): (lambda x: cg.standing_query(s, "RETURN $x, $y, $z", x).params, attrs),
             ("Datalog.contains", "fact"): (lambda x: lists.contains("r", x), [[1], [2]]),
+            ("Datalog.count", "pattern"): (lambda x: lists.count("r", x), [[1], [2]]),
             ("Datalog.explain", "fact"): (lambda x: lists.explain("r", x), [[1], [2]]),
             **{
                 (f"algorithms.{f.__name__}", name): (call, content)
@@ -1161,6 +1236,11 @@ class Arguments(unittest.TestCase):
                     ("bounds", lambda x, f=f: program_text(f([1, 2], bounds=x)), {0: (1, 4), 1: (2, 5)}),
                 )
             },
+            ("Datalog.relation", "pattern"): (lambda x: lists.relation("r", x), [[1], [2]]),
+            ("datalog_history", "pattern"): (
+                lambda x: cg.datalog_history(lists.snapshot, LISTS, "r", x).spans,
+                [[1], [2]],
+            ),
             ("algorithms.LinearProgram", "constraints"): (
                 lambda x: algorithms.LinearProgram([1, 1], [(x, "<=", 2)]).constraint(0),
                 {0: 1, 1: 2},
@@ -1240,7 +1320,8 @@ class Arguments(unittest.TestCase):
             ("sparql.standing_query", "params"),
             ("sparql.update", "params"),
         }
-        fixed.add(("algorithms.relabel_nodes", "mapping"))
+        fixed |= {("algorithms.relabel_nodes", "mapping"), ("shacl.Shapes", "imports")}
+        fixed |= {("Repository.serve", "tokens")}
         fixed |= {
             (f"algorithms.{f}", "matching")
             for f in ("is_matching", "is_maximal_matching", "is_perfect_matching", "bipartite_vertex_cover")
@@ -1537,7 +1618,7 @@ def program_text(made: algorithms.LinearProgram | algorithms.LinearProgramResult
     if isinstance(made, algorithms.LinearProgramResult):
         return made.x, made.by_name()
     variables = range(made.variable_count)
-    return [(made.cost(j), made.bounds(j)) for j in variables], made.variable_names
+    return [(made.cost(j), made.bounds(j), made.is_integer(j)) for j in variables], made.variable_names
 
 
 LISTS = 'r(X, Y) :- eattr(U, V, "x", X), eattr(U, V, "y", Y).'
@@ -1559,7 +1640,11 @@ DOCUMENTED: dict[tuple[str, str], tuple[type[Exception], bool]] = {
     **{(f, "max_iterations"): (cg.InvalidValueError, True) for f in ("pagerank", "label_propagation")},
     ("havel_hakimi_graph", "degree_sequence"): (cg.InvalidValueError, True),
     # The index of a variable.
-    **{(f, "constraints"): (cg.InvalidValueError, True) for f in ("linear_program", "LinearProgram")},
+    **{
+        (f, name): (cg.InvalidValueError, True)
+        for f in ("linear_program", "LinearProgram")
+        for name in ("constraints", "integers")
+    },
     ("add_constraint", "coefficients"): (cg.InvalidValueError, True),
     ("linear_program", "bounds"): (cg.InvalidValueError, True),
     ("LinearProgram", "bounds"): (cg.InvalidValueError, True),
@@ -1567,9 +1652,9 @@ DOCUMENTED: dict[tuple[str, str], tuple[type[Exception], bool]] = {
 """Other errors that the documentation names for integers out of range, and whether they stand for
 too large values too or for negative ones only."""
 NAMED = {
-    *((f, name) for f in ("linear_program", "LinearProgram") for name in ("constraints", "bounds")),
+    *((f, name) for f in ("linear_program", "LinearProgram") for name in ("constraints", "bounds", "integers")),
     *(("add_constraint", "coefficients"), ("constraint", "constraint"), ("set_rhs", "constraint")),
-    *((f, "variable") for f in ("cost", "bounds", "set_cost", "set_bounds", "cost_range")),
+    *((f, "variable") for f in ("cost", "bounds", "is_integer", "set_cost", "set_bounds", "set_integer", "cost_range")),
     ("rhs_range", "constraint"),
 }
 """The parameters with a position or a name, by function and name: a str there is a name that nothing has, and
@@ -1584,7 +1669,7 @@ INTEGERS, FLOATS = ("SupportsIndex", "int"), ("FloatInput", "float")
 """The annotations of numbers: of all that can stand for one, and of plain ones."""
 BOUNDS = {"_Layer": "SupportsIndex", "_Index": "SupportsIndex"}
 """The type variables that stand for a number, and what it has to be."""
-VALUES = {"AttrInput", "DatalogInput", "ExactNumber", "Param", "NativeValue"}
+VALUES = {"AttrInput", "ExactNumber", "Param", "NativeValue"}
 """The unions that stand for a value of the user's: every int is one."""
 SIMPLE: dict[str, Any] = {
     "_D": "a",

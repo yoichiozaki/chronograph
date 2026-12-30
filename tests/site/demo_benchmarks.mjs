@@ -180,7 +180,7 @@ await check("a wrong latency or route in any of these tables ends Constellation'
 await check("a wrong version of the past, or the table of another one, ends Constellation's run", async () => {
   // As the engine would answer if it opened the version of a moment before.
   const early = await engine((op, fields, answer, call) => {
-    if (op === "as_of") return call(op, { ...fields, time: Math.max(0, fields.time - STEP) });
+    if (op === "as_of") return call(op, { ...fields, timestamp: Math.max(0, fields.timestamp - STEP) });
   });
   assert.throws(() => constellation.measure(early, WORK), /^Error: the version of the past at \d+ µs: the version of \d+ µs instead of \d+ µs$/);
   // The version is right, the table that of the newest one.

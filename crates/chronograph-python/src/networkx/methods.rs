@@ -19,7 +19,7 @@ use super::costs::{self, Attribute, Column, Costs, Slice, Strengths, both_costs,
 use super::edges::Goal;
 use super::{Lists, Names, Parallel, Sides, number};
 use crate::cancel::{Compute, program};
-use crate::{IntoPyResult, PySnapshot, cannot_pickle, type_name};
+use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, type_name};
 
 type Any<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
@@ -31,12 +31,15 @@ pub(super) fn total(value: &Any<'_>) -> PyResult<Total> {
         return Ok(Total::Float(x.value()));
     }
     // (This takes what stands for an int, too, such as the integers of NumPy.)
-    value.extract().map(Total::Int).map_err(|_| {
-        PyNotImplementedError::new_err(format!(
-            "a distance must be an int of at most 128 bits or a float, not {}",
-            type_name(value)
-        ))
-    })
+    if arg::is_index(value)?
+        && let Ok(x) = arg::index(value)?.extract()
+    {
+        return Ok(Total::Int(x));
+    }
+    Err(PyNotImplementedError::new_err(format!(
+        "a distance must be an int of at most 128 bits or a float, not {}",
+        type_name(value)
+    )))
 }
 
 /// A limit in the type of the sums that are compared with it: the greatest value that is not beyond it.

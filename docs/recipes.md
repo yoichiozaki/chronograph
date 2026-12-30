@@ -150,6 +150,9 @@ else:
 [Constellation](constellation.md) runs like this in a browser, with tens of thousands of events per
 second.
 
+If you publish every event to a repository instead, each is a file there: run `repo.pack()` from time to
+time, for example with `repo.gc()` ([packs for long histories](semantics.md#packs-for-long-histories)).
+
 ## Distances to a destination (reverse index)
 
 For "how far is every node from the airport" in a directed graph, index the reversed direction
@@ -271,6 +274,87 @@ with tempfile.TemporaryDirectory() as tmp:
 ```
 
 With a [validator](shacl.md#a-gate-for-a-shared-graph) as the check, a knowledge graph stays valid.
+
+## A server that refuses what breaks the rules
+
+The check above runs where the change is made. A server can check what others push to it, before a ref
+moves: here a catalog takes only products with a price. The one who pushes gets the reason:
+
+```python
+import tempfile
+from chronograph import rdf, shacl
+
+shapes = shacl.Shapes("""
+    PREFIX sh: <http://www.w3.org/ns/shacl#>
+    PREFIX ex: <http://example.org/>
+    ex:Priced a sh:NodeShape ; sh:targetClass ex:Product ;
+        sh:property [ sh:path ex:price ; sh:minCount 1 ; sh:message "a product needs a price" ] .
+""")
+
+def conforms(push):
+    report = shacl.validator(push.pushed, shapes)
+    if not report.conforms:
+        first = report.results[0]
+        raise ValueError(f"{first.focus_node}: {rdf.term(first.messages[0]).value}")
+
+with tempfile.TemporaryDirectory() as tmp:
+    catalog = cg.Repository.init(f"{tmp}/catalog")
+    with catalog.serve(check=conforms) as server:
+        remote = cg.RemoteRepository(server.url)
+        mine = cg.Repository.init(f"{tmp}/mine")
+        with mine.transaction("main", directed=True, multigraph=True, implied_nodes=True) as work:
+            rdf.append_into(work, "PREFIX ex: <http://example.org/> ex:lamp a ex:Product .", "turtle")
+        try:
+            mine.push(remote, "main")
+            raise AssertionError("expected a refusal")
+        except cg.PushRejectedError as exc:
+            assert exc.name == "main"
+            assert exc.reason == "http://example.org/lamp: a product needs a price"
+        assert catalog.get_ref("main") is None             # nothing has moved
+
+        with mine.transaction("main", implied_nodes=True) as work:
+            rdf.append_into(work, "PREFIX ex: <http://example.org/> ex:lamp ex:price 20 .", "turtle")
+        mine.push(remote, "main")
+        assert catalog.get_ref("main") == mine.get_ref("main")
+```
+
+From a shell, `python -m chronograph serve catalog --shapes shapes.ttl` does the same with the shapes in a file.
+[The page about semantics](semantics.md#a-server-that-checks-what-is-pushed) says what counts as a refusal and
+how long a client waits.
+
+## Several teams, one server
+
+With a token for each user, the check knows who pushes. Here everybody pushes to refs that begin with their own
+name, and only the build pushes releases:
+
+```python
+import secrets
+
+tokens = {user: secrets.token_urlsafe() for user in ("ann", "ben", "build")}
+
+def own_refs(push: cg.Push) -> None:
+    owner = "build" if push.name.startswith("releases/") else push.name.split("/")[0]
+    if push.user != owner:
+        raise ValueError(f"{push.name} belongs to {owner}, not to {push.user}")
+
+with tempfile.TemporaryDirectory() as tmp:
+    shared = cg.Repository.init(f"{tmp}/shared")
+    with shared.serve(tokens=tokens, check=own_refs) as server:
+        remotes = {user: cg.RemoteRepository(server.url, token=token) for user, token in tokens.items()}
+        for user in ("ann", "ben"):
+            work = cg.Repository.init(f"{tmp}/{user}")
+            work.publish(f"{user}/roads", base, base=None)
+            work.push(remotes[user], f"{user}/roads")
+        try:
+            work.publish("releases/1", base, base=None)
+            work.push(remotes["ben"], "releases/1")
+            raise AssertionError("expected a refusal")
+        except cg.PushRejectedError as exc:
+            assert exc.reason == "releases/1 belongs to build, not to ben"
+    assert sorted(shared.refs()) == ["ann/roads", "ben/roads"]
+```
+
+Everybody with a token can read all refs. To lock one user out, start the server again without that token.
 
 ## Ask when something was the case
 

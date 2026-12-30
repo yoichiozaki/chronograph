@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use crate::attrs::Value;
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
-use crate::lookup::Recent;
+use crate::graph::Snapshot;
+use crate::lookup::{Change, Place, Recent, Shelf};
 use crate::merge::Nodes;
 use crate::symbols::{Claims, Handle, SymbolTable};
 
@@ -66,6 +67,10 @@ pub(crate) struct Lineage {
     pub(crate) symbols: SymbolTable,
     /// Indexes for lookups by label and attribute that later versions can start from.
     pub(crate) recent: Recent,
+    /// The same for the indexes of SPARQL.
+    pub(crate) recent_sparql: Mutex<Shelf<Arc<crate::sparql::index::Index>>>,
+    /// See [`Lineage::note_untyped`].
+    untyped: AtomicU64,
     next_seq: AtomicU64,
     /// The [`VersionMeta::order`] of the last commit that took the next one.
     newest: AtomicU64,
@@ -83,6 +88,8 @@ impl Lineage {
             multi,
             symbols: SymbolTable::default(),
             recent: Recent::default(),
+            recent_sparql: Mutex::default(),
+            untyped: AtomicU64::new(0),
             next_seq: AtomicU64::new(0),
             newest: AtomicU64::new(0),
         });
@@ -92,6 +99,18 @@ impl Lineage {
             }
         });
         lineage
+    }
+
+    /// Notes that a statement has tried so many nodes and relationships for want of an index of types.
+    pub(crate) fn note_untyped(&self, tried: u64) {
+        if tried > 0 {
+            self.untyped.fetch_add(tried, Ordering::Relaxed);
+        }
+    }
+
+    /// How many were noted so.
+    pub(crate) fn untyped(&self) -> u64 {
+        self.untyped.load(Ordering::Relaxed)
     }
 
     pub(crate) fn next_seq(&self) -> u64 {
@@ -149,6 +168,11 @@ impl Tentative {
             Some(all) => all.absorb(claims),
             None => self.lineage.symbols.keep(claims),
         }
+    }
+
+    /// Whether the identifiers stay for good.
+    pub(crate) fn is_kept(&self) -> bool {
+        self.claims().is_none()
     }
 
     pub(crate) fn keep(&self) {
@@ -331,6 +355,14 @@ impl CommitDelta {
 
     pub(crate) fn edge_attrs(&self) -> &[EdgeAttrChange] {
         self.rest.as_ref().map_or(&[], |rest| &rest.edge_attrs)
+    }
+
+    /// The changes of attributes, with the values before them.
+    pub(crate) fn attrs(&self) -> impl Iterator<Item = Change<'_>> {
+        let nodes = self.node_attrs().iter();
+        let nodes = nodes.map(|c| (Place::Node(c.node), &c.key, &c.before));
+        let edges = self.edge_attrs().iter();
+        nodes.chain(edges.map(|c| (Place::Edge(c.u, c.v), &c.key, &c.before)))
     }
 
     /// The nodes that an explained merge ([`VersionMeta::explained`]) has changed itself, where they
@@ -582,6 +614,28 @@ pub(crate) fn descendant_path<'a>(
     }
     path.reverse();
     Some(path)
+}
+
+impl Snapshot {
+    /// The commits that an index of this version follows to `target` ([`descendant_path`]), or `None`
+    /// if `target` is this very version and there is nothing to do. An empty path is something else:
+    /// it leads over a cut history ([`Snapshot::without_history`]) to another version with the same
+    /// content. `UnrelatedLineage` comes before `NotDescendant`.
+    pub(crate) fn path_to<'a>(&self, target: &'a Snapshot) -> Result<Option<Vec<&'a VersionMeta>>> {
+        if !self.same_lineage(target) {
+            return Err(Error::UnrelatedLineage);
+        }
+        if self.same_version(target) {
+            return Ok(None);
+        }
+        match descendant_path(self.meta(), target.meta()) {
+            Some(path) => Ok(Some(path)),
+            None => Err(Error::NotDescendant {
+                from: self.version_id().to_string(),
+                to: target.version_id().to_string(),
+            }),
+        }
+    }
 }
 
 /// Whether `to` is `from` or a descendant of it, by walking parent links: `O(depth(to) -

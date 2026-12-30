@@ -24,7 +24,7 @@ import datetime
 import decimal
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any, NoReturn, SupportsIndex, TypeAlias
+from typing import Any, SupportsIndex, TypeAlias
 
 from chronograph import rdf
 from chronograph._errors import InvalidValueError
@@ -44,7 +44,7 @@ from chronograph._native import (
     _watched,
 )
 from chronograph._query import QueryPlan, _index, _plan
-from chronograph._standing import QueryHistory, _history
+from chronograph._standing import QueryHistory, _history, _Standing
 from chronograph._types import Mode, Policy, StandingSparqlStats
 
 __all__ = [
@@ -196,12 +196,12 @@ def _param(name: str, value: Param) -> tuple[str, str]:
     raise TypeError(f"no RDF term for a parameter value of type {type(value).__name__}")
 
 
-def _given(
-    params: Mapping[str, Param] | None, now: datetime.datetime | str | None
-) -> tuple[list[tuple[str, str]], str | None]:
-    """``params`` and ``now`` as the native functions take them."""
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    return bindings, now.isoformat() if isinstance(now, datetime.datetime) else now
+def _bindings(params: Mapping[str, Param] | None) -> list[tuple[str, str]]:
+    return [_param(k, v) for k, v in rdf._entries("params", params)]
+
+
+def _time(now: datetime.datetime | str | None) -> str | None:
+    return now.isoformat() if isinstance(now, datetime.datetime) else now
 
 
 def query(
@@ -257,7 +257,7 @@ def _query(
     service: Callable[[str, str], Solutions] | None,
     form: str | None,
 ) -> QueryResult:
-    bindings, now = _given(params, now)
+    bindings, now = _bindings(params), _time(now)
     _callable("service", service)
     kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions, service, form)
     if kind == "graph":
@@ -349,9 +349,7 @@ def explain(
     those for a query that is refused before it runs. ``service`` too is called only if ``run`` is
     true. See ``docs/slow-queries.md``.
     """
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _bindings(params), _time(now)
     _callable("service", service)
     return _plan(_sparql_explain(snapshot, text, bindings, run, base, now, seed, max_solutions, service))
 
@@ -367,7 +365,7 @@ class QueryChanges:
     removed: Solutions
 
 
-class StandingQuery:
+class StandingQuery(_Standing):
     """An immutable SPARQL index. Create one with :func:`standing_query`, move a copy with
     :meth:`at`. Every version remains usable. Copies share state and cannot be pickled."""
 
@@ -410,7 +408,7 @@ class StandingQuery:
 
     @property
     def maintained(self) -> bool:
-        """Whether this version has an incremental plan. If false, the next move rebuilds."""
+        """Whether this version has an incremental plan. If false, a change of what the query reads rebuilds."""
         return self._native.maintained
 
     @property
@@ -459,22 +457,13 @@ class StandingQuery:
     def timeline(self, versions: Iterable[Snapshot]) -> list[QueryChanges]:
         """One change feed per version. Each must be the previous version or a descendant,
         starting with this snapshot. Errors as for :meth:`at`."""
-        return [self._changes(*change) for change in self._native.timeline(list(versions))]
+        return [self._changes(*change) for change in self._native.timeline(versions)]
 
     def _changes(
         self, version: str, added: list[tuple[str | None, ...]], removed: list[tuple[str | None, ...]]
     ) -> QueryChanges:
         names = self.variables
         return QueryChanges(version, Solutions(names, tuple(added)), Solutions(names, tuple(removed)))
-
-    def __copy__(self) -> StandingQuery:
-        return self
-
-    def __deepcopy__(self, memo: object) -> StandingQuery:
-        return self
-
-    def __reduce__(self) -> NoReturn:
-        raise TypeError("cannot pickle 'StandingQuery' object")
 
     def __repr__(self) -> str:
         return (
@@ -502,7 +491,7 @@ def standing_query(
     or a full scan above ``max_solutions``. :attr:`StandingQuery.stats` gives the reason.
     ``CONSTRUCT`` and ``DESCRIBE`` raise :class:`~chronograph.InvalidValueError`.
     """
-    bindings, now = _given(params, now)
+    bindings, now = _bindings(params), _time(now)
     return StandingQuery(_standing_sparql(snapshot, text, bindings, base, now, seed, max_solutions, policy))
 
 
@@ -530,7 +519,7 @@ def query_history(
     the commits have changed. Options and errors as for :func:`query`, also if it fails on one version only;
     :class:`~chronograph.LineageError` for a ``since`` that is not in the history of ``snapshot``.
     """
-    bindings, now = _given(params, now)
+    bindings, now = _bindings(params), _time(now)
     return _history(_sparql_query_history(snapshot, text, bindings, since, base, now, seed, max_solutions))
 
 
@@ -620,7 +609,7 @@ def update(
     ``params`` takes the same values as :func:`query` and binds variables in every operation,
     including ``INSERT DATA`` and ``DELETE DATA``. A parameter naming a graph must be an IRI. Blank nodes in
     parameters refer to the workspace labels. Other options and errors as for :func:`query`."""
-    bindings, now = _given(params, now)
+    bindings, now = _bindings(params), _time(now)
     _callable("load", load)
     _callable("service", service)
     operations, deleted, inserted = _sparql_update(graph, text, bindings, base, now, seed, max_solutions, load, service)

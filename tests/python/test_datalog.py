@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import copy
 import math
+import pickle
 import random
 import re
 import threading
 import unittest
 from collections import Counter
 from collections.abc import Callable
-from typing import assert_type
+from typing import Any, assert_type
 
 import chronograph as cg
 from chronograph import rdf, sparql
@@ -182,6 +183,13 @@ class DatalogTest(unittest.TestCase):
                 d = cg.datalog(empty, p, policy="dynamic", max_facts=100, max_work=10_000)
                 with self.assertRaisesRegex(cg.LimitExceededError, "max_facts"):
                     d.at(s)
+        # Facts of the program count in the same way, each once.
+        for p in ("p(1). p(2). p(2).", "p(1). p(2). p(2) :- p(1).", "p(1). p(2). p(2) :- node(_)."):
+            with self.subTest(program=p):
+                for limit in (0, 1):
+                    with self.assertRaisesRegex(cg.LimitExceededError, "max_facts"):
+                        cg.datalog(empty, p, max_facts=limit, max_work=limit)
+                self.assertEqual(cg.datalog(empty, p, max_facts=2).relation("p"), [(1,), (2,)])
 
     def test_history_cut_is_not_an_empty_commit(self) -> None:
         g = cg.Graph()
@@ -248,6 +256,34 @@ class DatalogTest(unittest.TestCase):
         self.assertIn("Datalog(", repr(d))
         self.assertEqual(d.with_policy("conservative").policy, "conservative")
 
+    def test_patterns_read_a_part_of_a_relation(self) -> None:
+        rng = random.Random(5)
+        g = cg.Graph(directed=True)
+        g.add_nodes([f"n{i}" for i in range(8)])
+        for _ in range(20):
+            random_edit(g, rng, 8)
+        d = cg.datalog(g.commit(), PROGRAM)
+        values = [f"n{i}" for i in range(8)] + ["other"]
+        found = 0
+        for name, arity in d.relations().items():
+            whole = d.relation(name)
+            for _ in range(30):
+                pattern = tuple(rng.choice([None, rng.choice(values)]) for _ in range(arity))
+                want = [f for f in whole if all(p is None or p == x for p, x in zip(pattern, f, strict=True))]
+                self.assertEqual(d.relation(name, pattern), want, (name, pattern))
+                self.assertEqual(d.count(name, pattern=list(pattern)), len(want))
+                found += bool(want)
+            self.assertEqual(d.relation(name, None), whole)
+        self.assertGreater(found, 20)
+        for read in (d.relation, d.count):
+            with self.assertRaises(cg.InvalidValueError) as wrong:
+                read("tc", (None,))
+            with self.assertRaises(cg.InvalidValueError) as same:
+                d.contains("tc", ("n1",))
+            self.assertEqual(str(wrong.exception), str(same.exception))
+            with self.assertRaises(TypeError):
+                read("tc", "ab")
+
     def test_values_are_exact(self) -> None:
         g = cg.Graph(directed=True)
         g.add_nodes(["a", "b"])
@@ -283,6 +319,30 @@ class DatalogTest(unittest.TestCase):
         self.assertEqual([shown(x) for (x,) in d.relation("r")], ["-inf", "0", "inf", -1.0, 1.0])
         self.assertEqual([(n, shown(x)) for n, x in d.relation("low")], [("a", "-inf"), ("b", -1.0)])
         self.assertEqual([shown(x) for (x,) in d.relation("high")], [1.0])
+
+    def test_facts_that_are_asked_for_have_the_values_of_attributes(self) -> None:
+        g = cg.Graph()
+        nan = math.copysign(math.nan, 1.0)
+        asked: dict[str, Any] = {"z": 0.0, "m": -0.0, "n": nan, "i": 0, "b": False, "s": "0", "l": [0]}
+        for node, value in asked.items():
+            g.add_node(node, {"p": value})
+        d = cg.datalog(g.commit(), "r(N, X) :- attr(N, _, X).")
+        # Floats are equal if their bits are, and values of two types never are.
+        for node, value in asked.items():
+            for other in asked:
+                self.assertEqual(d.contains("r", (other, value)), node == other, (other, value))
+            self.assertEqual([n for n, _ in d.relation("r", (None, value))], [node])
+        self.assertTrue(d.contains("r", ("l", (0,))))
+        self.assertFalse(d.contains("r", ("n", -nan)))
+        self.assertFalse(d.contains("r", ("i", 2**127 - 1)))
+        with self.assertRaisesRegex(cg.LimitExceededError, "^Datalog integers must fit in 128 bits$"):
+            d.contains("r", ("i", 2**127))
+        with self.assertRaisesRegex(cg.LimitExceededError, "between -2\\*\\*63 and"):
+            d.contains("r", ("i", [2**63]))
+        with self.assertRaisesRegex(TypeError, "^facts do not contain None$"):
+            d.contains("r", ("i", None))  # type: ignore[arg-type]
+        with self.assertRaisesRegex(TypeError, "^attribute values must be .* not bytes$"):
+            d.contains("r", ("i", b"0"))
 
     def test_random_histories_match_the_definitions(self) -> None:
         listed = 0
@@ -519,6 +579,36 @@ class DatalogTest(unittest.TestCase):
             old.changes(cg.datalog(cg.Graph(directed=True).commit(), program))
         with self.assertRaises(TypeError):
             old.changes(base)  # type: ignore[arg-type]
+
+    def test_explain_shows_the_plan_of_every_rule(self) -> None:
+        g = cg.Graph()
+        for i in range(31):
+            g.add_node(f"n{i}")
+        for i in range(30):
+            g.add_edge(f"n{i}", f"n{i + 1}", 1)
+        s = g.commit("")
+        program = TC + '\nfew(X) :- tc(X, Y), Y = "n3", not edge(Y, X).'
+        plan = cg.datalog_explain(s, program)
+        self.assertEqual((plan.facts, plan.work, plan.rounds), (None, None, None))
+        self.assertEqual([rule.matches for rule in plan.rules], [None] * 3)
+        plan = cg.datalog_explain(s, program, run=True)
+        d = cg.datalog(s, program)
+        stats = d.stats
+        self.assertEqual((plan.facts, plan.work, plan.rounds), (d.fact_count, stats["work"], stats["iterations"]))
+        base, step, few = plan.rules
+        self.assertEqual((base.relation, base.recursive, base.matches), ("tc", False, 30))
+        self.assertEqual((step.recursive, step.matches, step.facts), (True, 435, 465))
+        self.assertEqual([(s.kind, s.access) for s in step.steps], [("new", "new")])
+        self.assertEqual([s.part for s in step.steps[0].steps], ["edge(Y, Z)"])
+        self.assertEqual((few.clause, few.facts), (2, 3))
+        self.assertIn("negation", [s.kind for s in few.steps])
+        self.assertIn(few.text, str(plan))
+        self.assertEqual(plan, pickle.loads(pickle.dumps(plan)))
+        with self.assertRaises(cg.LimitExceededError):
+            cg.datalog_explain(s, program, run=True, max_facts=100)
+        with self.assertRaises(cg.QuerySyntaxError) as e:
+            cg.datalog_explain(s, "p(X) :- q(X).")
+        self.assertIsNotNone(e.exception.position)
 
     def test_errors(self) -> None:
         g = cg.Graph(directed=True)

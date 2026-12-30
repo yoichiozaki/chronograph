@@ -27,7 +27,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "site" / "demo" / "ontology" / "data"
-GENERATOR_VERSION = 1
+GENERATOR_VERSION = 2
 DEFAULT_SEED = 7
 DEFAULT_CASES = 160
 
@@ -417,8 +417,8 @@ ERRATA = {
         ("digestive_disease",),
         "The registry files the vermiform appendix, an organ, under digestive system diseases. "
         "The clinic keeps anatomical entities and diseases disjoint, so Appendix = Vermiform "
-        "appendix makes both classes unsatisfiable, and a case coded with the appendix passes as "
-        "a disease.",
+        "appendix makes both classes unsatisfiable, with them Appendicitis, which needs an appendix, "
+        "and a case coded with the appendix passes as a disease.",
     ),
 }
 HOMONYM = (
@@ -772,7 +772,10 @@ def ontology_turtle(
     for p in props.values():
         pairs = [("a", "owl:ObjectProperty"), (t.iri(p["label_property"]), t.string(p["label"], lang))]
         pairs += [(t.iri(prop), t.string(s, lang)) for prop, s in p["synonyms"]]
-        pairs += [("rdfs:domain", t.iri(side.iri[p["domain"]])), ("rdfs:range", t.iri(side.iri[p["range"]]))]
+        # (Diseases and injuries have a location. There is no domain for it, for the two are disjoint.)
+        if p["domain"] is not None:
+            pairs.append(("rdfs:domain", t.iri(side.iri[p["domain"]])))
+        pairs.append(("rdfs:range", t.iri(side.iri[p["range"]])))
         t.subject(t.iri(p["iri"]), pairs)
     restrictions = rng.fork("restrictions")
     for key in sorted(side.iri, key=lambda k: side.iri[k]):
@@ -787,6 +790,10 @@ def ontology_turtle(
             if target is None or target not in side.iri:
                 continue
             if side.name == "registry" and not x.fixed and not restrictions.chance(0.75):
+                continue
+            # (A member of what the registry has misplaced would be a disease and the location of one. That
+            # contradicts the clinic whether or not the two classes correspond, so no repair would be small.)
+            if side.name == "registry" and target in ERRATA:
                 continue
             restriction = (
                 f"[ a owl:Restriction ; owl:onProperty {t.iri(props[prop]['iri'])} ; "
@@ -830,7 +837,7 @@ def generate(seed: int = DEFAULT_SEED, cases: int = DEFAULT_CASES) -> dict[str, 
             "label": "has location",
             "label_property": RDFS + "label",
             "synonyms": [],
-            "domain": "disease",
+            "domain": None,
             "range": "anatomical_entity",
         },
         "agent": {
@@ -848,7 +855,7 @@ def generate(seed: int = DEFAULT_SEED, cases: int = DEFAULT_CASES) -> dict[str, 
             "label": "finding site",
             "label_property": SKOS + "prefLabel",
             "synonyms": [(SKOS + "altLabel", "has location")],
-            "domain": "disease",
+            "domain": None,
             "range": "anatomical_structure",
         },
         "agent": {
@@ -914,6 +921,12 @@ def generate(seed: int = DEFAULT_SEED, cases: int = DEFAULT_CASES) -> dict[str, 
     files["cases.ttl"] = case_text
     files["shapes.ttl"] = SHAPES.format(seed=seed)
     scenario = curator_scenario(c, clinic, registry)
+
+    def dependents(key: str) -> list[str]:
+        """The classes whose members need one of ``key``, as location or agent: they can have none if it has none."""
+        needing = [k for k, x in sorted(c.items()) if key in (x.loc, x.agent)]
+        return [side.iri[k] for k in needing for side in (clinic, registry) if k in side.iri]
+
     manifest = {
         "generator": "scripts/ontology_studio_data.py",
         "generator_version": GENERATOR_VERSION,
@@ -954,6 +967,7 @@ def generate(seed: int = DEFAULT_SEED, cases: int = DEFAULT_CASES) -> dict[str, 
                 "id": key.replace("_", "-"),
                 "ontology": "registry",
                 "classes": [clinic.iri[key], registry.iri[key]],
+                "dependents": dependents(key),
                 "wrong": [[registry.iri[key], RDFS + "subClassOf", registry.iri[p]] for p in wrong],
                 "summary": summary,
             }
@@ -964,6 +978,7 @@ def generate(seed: int = DEFAULT_SEED, cases: int = DEFAULT_CASES) -> dict[str, 
                 "id": "shock-homonym",
                 "ontology": "both",
                 "classes": [clinic.iri[HOMONYM[0]], registry.iri[HOMONYM[1]]],
+                "dependents": [],
                 "wrong": [],
                 "summary": HOMONYM[2],
             }

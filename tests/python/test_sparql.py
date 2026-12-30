@@ -725,6 +725,19 @@ class Queries(unittest.TestCase):
         self.assertEqual(ignored.rows, (("urn:b", None), ("urn:c", None)))
         with self.assertRaises(KeyboardInterrupt):
             sparql.query(near, silent, service=failing(KeyboardInterrupt()))
+
+        # Python handles signals in str(), too, so that can raise anything.
+        class Unreadable(Exception):
+            def __init__(self, error: BaseException) -> None:
+                self.error = error
+
+            def __str__(self) -> str:
+                raise self.error
+
+        with self.assertRaises(KeyboardInterrupt):
+            sparql.query(near, silent, service=failing(Unreadable(KeyboardInterrupt())))
+        ignored = _solutions(sparql.query(near, silent, service=failing(Unreadable(OwnError()))))
+        self.assertEqual(ignored.rows, (("urn:b", None), ("urn:c", None)))
         with self.assertRaisesRegex(TypeError, "service must return Solutions, not int"):
             sparql.query(near, silent, service=lambda *_: 1)  # type: ignore[arg-type]
         with self.assertRaisesRegex(TypeError, "service must be callable, not str"):
@@ -738,6 +751,68 @@ class Queries(unittest.TestCase):
 
         with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
             sparql.query(near, silent, service=cancelling)
+
+    def test_silent_does_not_hide_a_signal_while_an_error_is_told(self) -> None:
+        """A signal can arrive in any call of ``__str__``, which may fail by itself as well."""
+
+        class OwnError(Exception):
+            def __init__(self, *outcomes: BaseException | None) -> None:
+                self.outcomes = list(outcomes)
+
+            def __str__(self) -> str:
+                outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
+                if outcome is not None:
+                    raise outcome
+                return "no route"
+
+        s, silent = rdf.parse("", "nt"), "SELECT * { SERVICE SILENT <urn:f> {} }"
+        fails = LookupError("no text")
+        cases: dict[str, tuple[tuple[BaseException | None, ...], BaseException | None]] = {
+            "none": ((None,), None),
+            "none, and no text": ((fails,), None),
+        }
+        for signal in (KeyboardInterrupt("signal"), TimeoutError("signal")):
+            for text in (None, fails):
+                cases[f"{signal!r} at first, then {text!r}"] = (signal, text), signal
+            cases[f"{signal!r} at the second attempt"] = (fails, signal, fails), signal
+        for name, (outcomes, expected) in cases.items():
+
+            def function(*_: object, outcomes: tuple[BaseException | None, ...] = outcomes) -> Any:
+                raise OwnError(*outcomes)
+
+            with self.subTest(name):
+                if expected is None:
+                    self.assertEqual(len(_solutions(sparql.query(s, silent, service=function))), 1)
+                else:
+                    with self.assertRaises(type(expected)) as caught:
+                        sparql.query(s, silent, service=function)
+                    self.assertIs(caught.exception, expected)
+
+    def test_silent_does_not_hide_a_computation_that_the_function_stopped(self) -> None:
+        s = rdf.parse("", "nt")
+
+        def cancelled(*_: object) -> Any:
+            token = cg.CancellationToken()
+            token.cancel()
+            with cg.cancellation(token):
+                return sparql.select(s, "SELECT * {}")
+
+        with self.assertRaises(cg.ComputationCancelledError):
+            sparql.select(s, "SELECT * { SERVICE SILENT <urn:f> {} }", service=cancelled)
+        g = s.branch()
+        with self.assertRaises(cg.ComputationCancelledError):
+            sparql.update(g, "INSERT DATA { <urn:x> <urn:p> 1 } ; LOAD SILENT <urn:d>", load=cancelled)
+        self.assertEqual(g.edge_count, 0)
+
+        enclosing = cg.CancellationToken()
+
+        def cancelling(*_: object) -> Any:
+            enclosing.cancel()
+            return sparql.select(s, "SELECT * {}")
+
+        with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(enclosing):
+            sparql.update(g, "LOAD SILENT <urn:d>", load=cancelling)
+        self.assertEqual(g.edge_count, 0)
 
     def test_errors(self) -> None:
         s = _snapshot()
@@ -867,6 +942,22 @@ class Plans(unittest.TestCase):
             sparql.explain(cg.Graph().commit(), "SELECT * { ?s ?p ?o }")
         self.assertIsInstance(plan, cg.QueryPlan)
 
+    def test_a_service_inside_exists_gets_the_values_in_the_pattern(self) -> None:
+        s = rdf.parse("<urn:a> <urn:p> <urn:b> . <urn:a> <urn:q> <urn:c> .", "turtle")
+
+        def ask(_: str, query: str) -> sparql.Solutions:
+            return sparql.select(s, query)
+
+        for pattern in ("?a <urn:p> ?x MINUS { ?a <urn:q> ?y }", "FILTER(?a = <urn:a>)"):
+            for group in (pattern, f"SERVICE <urn:f> {{ {pattern} }}"):
+                for no, expected in (("", True), ("NOT ", False)):
+                    where = f"VALUES ?a {{ <urn:a> }} FILTER {no}EXISTS {{ {group} }}"
+                    with self.subTest(where=where):
+                        self.assertIs(sparql.ask(s, f"ASK {{ {where} }}", service=ask), expected)
+                        text = f"INSERT {{ ?a <urn:r> 1 }} WHERE {{ {where} }}"
+                        done = sparql.update(s.branch(), text, service=ask)
+                        self.assertEqual(done.inserted, int(expected))
+
     def test_explain_asks_a_service_only_in_a_run(self) -> None:
         near = rdf.parse("<urn:a> <urn:p> <urn:b>, <urn:c> .", "turtle")
         far = rdf.parse("<urn:b> <urn:q> 1, 2 .", "turtle")
@@ -880,8 +971,9 @@ class Plans(unittest.TestCase):
         step = sparql.explain(near, text, service=service).steps[1]
         self.assertEqual(asked, [])
         self.assertEqual((step.kind, step.access, step.binds, step.tried), ("service", "service", ("x",), None))
-        self.assertEqual(step.lookup, "asked for ?o ?x, with the values of ?o")
+        self.assertEqual(step.lookup, "asked for ?o ?x, with the values of ?o where they can be sent")
         step = sparql.explain(near, text, run=True, service=service).steps[1]
+        self.assertEqual(step.lookup, "asked for ?o ?x, with the values of ?o")
         self.assertEqual((asked, step.rows, step.tried), (["urn:far"], 2, 1))
         with self.assertRaisesRegex(cg.InvalidValueError, "SERVICE <urn:far>"):
             sparql.explain(near, text)
@@ -984,6 +1076,30 @@ class Updates(unittest.TestCase):
         self.assertEqual(sparql.update(g, silent, load=documents.__getitem__), sparql.UpdateResult(2, 0, 0))
         with self.assertRaisesRegex(RuntimeError, "in use"):
             sparql.update(g, f"LOAD <{EX}a>", load=lambda _: g.commit())
+
+    def test_bytes_that_are_no_text_are_a_malformed_document(self) -> None:
+        text = f"LOAD <{EX}d> ; INSERT DATA {{ <{EX}x> <{EX}p> 1 }}"
+        silent = text.replace("LOAD", "LOAD SILENT")
+        g = rdf.parse("", "nt").branch()
+
+        def giving(answer: Any) -> Callable[[str], Any]:
+            return lambda _: answer
+
+        for data, offset in [((b"\xff", "nt"), 0), ((b"\xff\xfe\x00", "rdfxml"), 2)]:
+            with self.subTest(data), self.assertRaises(cg.RdfSyntaxError) as caught:
+                sparql.update(g, text, load=giving(data))
+            self.assertEqual(caught.exception.offset, offset)
+            self.assertEqual(g.edge_count, 0)
+            result = sparql.update(g.commit().branch(), silent, load=giving(data))
+            self.assertEqual((result.operations, result.deleted, result.inserted), (2, 0, 1))
+        for wrong, error in [
+            ((1, "nt"), TypeError),
+            ((b"", 1), TypeError),
+            ((b"\xff", "yaml"), cg.InvalidValueError),
+        ]:
+            with self.subTest(wrong), self.assertRaises(error):
+                sparql.update(g, silent, load=giving(wrong))
+            self.assertEqual(g.edge_count, 0)
 
     def test_the_caller_answers_service_in_updates(self) -> None:
         far = rdf.parse(f"<{EX}b> <{EX}q> 1 . <{EX}c> <{EX}q> 2 .", "turtle")

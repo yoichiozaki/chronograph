@@ -15,61 +15,115 @@ export class StoppedError extends Error {
 }
 
 const lineageOf = (version) => Number(version.split(":")[0]);
-const ofSnapshot = (result) => Number.isInteger(result?.snapshot) && typeof result.version === "string";
+/** The fields that hold the handles of what a request makes something of, there and in the arguments of an algorithm. */
+const HANDLES = ["snapshot", "parent", "ours", "theirs", "onto", "a", "b", "shapes", "index", "reasoner", "other"];
+
+/** The handles that a request refers to. */
+function usedBy(request) {
+  const named = [request, request.args ?? {}].flatMap((fields) => HANDLES.map((name) => fields[name]));
+  return [...named, ...request.indexes ?? [], ...Object.values(request.shapes_imports ?? {})].filter(Number.isInteger);
+}
+
+/** What a result has made: [{ kind, handle, version }], where `kind` is the field of `release` for the handle. */
+function madeBy(result) {
+  const { snapshot, index, program, indexes } = result ?? {};
+  return [["snapshots", snapshot, result], ["indexes", index, result], ["programs", program, result], ...(Array.isArray(indexes) ? indexes : []).map((moved) => ["indexes", moved.index, moved])]
+    .filter(([, handle]) => Number.isInteger(handle))
+    .map(([kind, handle, { version }]) => ({ kind, handle, version }));
+}
 
 /** What the engine holds, as the requests that make it again. */
 class Holdings {
-  /** Handle -> { version, request }: every version of a lineage that is in use, the released ones too, for
-   * the later ones and the merges need them. */
-  #made = new Map();
-  #live = new Set();
-  /** Index handle -> { version, request }. */
-  #indexes = new Map();
+  /** Handle -> the step that has made it, in their order: { request, made, uses, updates, open, extra }. `updates` are the later requests that
+   * have changed a program. `open`: nothing tells yet how many lineages the step has used up, for only the
+   * next root does. `extra`: it may have used up more than one can see, so it is always made again. */
+  #steps = new Map();
+  /** Handle -> kind. */
+  #live = new Map();
   /** Handle -> whether its request started a lineage. The engine counts both, and never uses a number twice. */
-  #roots = [];
+  #roots = [false];
   #lineage = 0;
 
-  /** Notes what a request has changed. `bytes` is the snapshot file of a graph that an algorithm has built:
-   * reading it is faster than to run the algorithm again. */
+  /** Whether the snapshot file of the result is to be kept in place of the request: for a new graph that has
+   * been made of something else, which may be gone before it. To read it is also faster than to run an
+   * algorithm again. Only the request itself takes more than one lineage again. */
+  wantsBytes(request, result) {
+    const [{ kind, version } = {}] = madeBy(result);
+    return kind === "snapshots" && lineageOf(version) === this.#lineage + 1 && usedBy(request).length > 0;
+  }
+
+  /** Notes what a request has changed; `bytes` is the snapshot file if `wantsBytes` has asked for it. */
   note(request, result, bytes) {
     if (request.op === "release") {
-      for (const handle of request.snapshots ?? []) this.#live.delete(handle);
-      for (const handle of request.indexes ?? []) this.#indexes.delete(handle);
-      const used = new Set([...this.#live].map((handle) => lineageOf(this.#made.get(handle).version)));
-      for (const { version } of this.#indexes.values()) used.add(lineageOf(version));
-      for (const [handle, made] of this.#made) if (!used.has(lineageOf(made.version)) || (made.request.op === "ancestor" && !this.#live.has(handle))) this.#made.delete(handle);
-    } else if (request.op === "index") {
-      this.#indexes.set(result.index, { version: result.version, request });
-      this.#roots[result.index] = false;
-    } else if (request.op === "index_at") {
-      // An index that is built at the new version answers the same.
-      const { request: built } = this.#indexes.get(request.index);
-      this.#indexes.set(result.index, { version: result.version, request: { ...built, snapshot: request.snapshot } });
-      this.#roots[result.index] = false;
-    } else if (ofSnapshot(result)) {
-      const lineage = lineageOf(result.version);
-      this.#live.add(result.snapshot);
-      this.#roots[result.snapshot] = lineage > this.#lineage;
-      // Only the request itself takes more than one lineage again.
-      this.#made.set(result.snapshot, { version: result.version, request: bytes && lineage === this.#lineage + 1 ? { op: "from_bytes", data: bytes } : request });
-      this.#lineage = Math.max(this.#lineage, lineage);
+      for (const kind of ["snapshots", "indexes", "programs"]) for (const handle of request[kind] ?? []) this.#live.delete(handle);
+      return this.#forget();
     }
+    const made = madeBy(result);
+    for (const { kind, handle } of made) {
+      if (kind === "programs" && handle < this.#roots.length) return void this.#steps.get(handle).updates.push(request);
+    }
+    if (!made.length) return;
+    const step = { request: bytes ? { op: "from_bytes", data: bytes } : request, made, uses: bytes ? [] : usedBy(request), updates: [], open: !bytes && made[0].kind === "snapshots", extra: false };
+    for (const { kind, handle, version } of made) {
+      this.#steps.set(handle, step);
+      this.#live.set(handle, kind);
+      const lineage = kind === "snapshots" ? lineageOf(version) : 0;
+      this.#roots[handle] = lineage > this.#lineage;
+      if (!this.#roots[handle]) continue;
+      const extra = lineage > this.#lineage + 1;
+      for (const earlier of this.#steps.values()) {
+        if (earlier.open) earlier.extra ||= extra;
+        if (earlier !== step) earlier.open = false;
+      }
+      this.#lineage = lineage;
+      this.#forget();
+    }
+  }
+
+  /** Drops the steps that nothing needs any more. The versions of a lineage count on, so all of a lineage that
+   * is in use are needed, the released ones too. */
+  #forget() {
+    const needed = new Set();
+    const lineages = new Set();
+    const need = (step) => {
+      if (!step || needed.has(step)) return;
+      needed.add(step);
+      for (const { version } of step.made) if (version) lineages.add(lineageOf(version));
+      for (const handle of step.uses) need(this.#steps.get(handle));
+    };
+    for (const step of this.#steps.values()) if (step.open || step.extra || step.made.some(({ handle }) => this.#live.has(handle))) need(step);
+    for (let before = -1; before < needed.size; ) {
+      before = needed.size;
+      for (const step of this.#steps.values()) if (step.made.some(({ kind, version }) => kind === "snapshots" && lineages.has(lineageOf(version)))) need(step);
+    }
+    for (const [handle, step] of this.#steps) if (!needed.has(step)) this.#steps.delete(handle);
   }
 
   /** Makes everything again in an engine that has just started; `send` sends a request and returns its
    * result, and `tell` hears how far it is. Something small takes the numbers of what is gone, so that
-   * the rest gets those that it had. */
+   * the rest gets those that it had. What only the later steps need is released behind the last of them. */
   async restore(send, tell) {
-    const spare = [];
-    for (let handle = 1; handle < this.#roots.length; handle++) {
-      const step = this.#made.get(handle) ?? this.#indexes.get(handle);
-      const request = step?.request ?? (this.#roots[handle] ? { op: "create" } : { op: "ancestor", snapshot: 1, version: "1:0" });
-      const made = await send(request);
-      if ((made.snapshot ?? made.index) !== handle || (step && made.version !== step.version)) throw new Error(`version ${step?.version ?? handle} came back as ${made.version}`);
-      if (!this.#live.has(handle) && !this.#indexes.has(handle)) spare.push(handle);
-      tell(handle, this.#roots.length - 1);
+    const steps = new Map([...this.#steps.values()].map((step) => [step.made[0].handle, step]));
+    const last = new Map(); // handle -> the first handle of the last step that needs it
+    for (const [first, { made, uses }] of steps) for (const handle of [...made.map((one) => one.handle), ...uses]) last.set(handle, first);
+    const passing = new Map(); // first handle of a step -> what is released after it
+    for (const { made } of steps.values()) {
+      for (const one of made) if (!this.#live.has(one.handle)) passing.set(last.get(one.handle), [...passing.get(last.get(one.handle)) ?? [], one]);
     }
-    if (spare.length) await send({ op: "release", snapshots: spare });
+    const total = this.#roots.length - 1;
+    for (let handle = 1; handle <= total; ) {
+      const step = steps.get(handle);
+      const expected = step?.made ?? [{ kind: this.#roots[handle] ? "snapshots" : "programs", handle }];
+      const made = madeBy(await send(step?.request ?? (this.#roots[handle] ? { op: "create" } : { op: "lp_create", objective: [] })));
+      for (const [i, { handle: number, version }] of expected.entries()) {
+        if (made[i]?.handle !== number || (step && made[i].version !== version)) throw new Error(`${version ? `version ${version}` : `handle ${number}`} came back as ${made[i]?.version ?? `handle ${made[i]?.handle}`}`);
+      }
+      for (const update of step?.updates ?? []) await send(update);
+      const over = step ? passing.get(handle) ?? [] : expected;
+      if (over.length) await send({ op: "release", ...Object.fromEntries(["snapshots", "indexes", "programs"].map((kind) => [kind, over.filter((one) => one.kind === kind).map((one) => one.handle)])) });
+      handle += expected.length;
+      tell(handle - 1, total);
+    }
   }
 }
 
@@ -133,7 +187,7 @@ export class Engine {
       try {
         if (this.#down) throw this.#down;
         const result = await this.#send(job.request);
-        const bytes = job.request.op === "run" && ofSnapshot(result) ? (await this.#send({ op: "to_bytes", snapshot: result.snapshot })).data : undefined;
+        const bytes = this.#holdings.wantsBytes(job.request, result) ? (await this.#send({ op: "to_bytes", snapshot: result.snapshot })).data : undefined;
         this.#holdings.note(job.request, result, bytes);
         job.resolve(result);
       } catch (e) {

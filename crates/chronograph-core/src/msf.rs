@@ -47,16 +47,16 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
 
 use crate::cancel::{self, Ticker};
-use crate::diff::compose;
+use crate::diff::{classify, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{Slots, with_slots};
-use crate::sssp::{UpdateMode, UpdatePolicy, classify};
+use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::structure::WeightedEdge;
-use crate::symbols::{Handle, NO_HANDLE};
-use crate::version::{VersionId, descendant_path};
+use crate::symbols::{Handle, NO_HANDLE, pair};
+use crate::version::VersionId;
 
 /// The forest edge from a node to its parent; a root is its own parent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,11 +289,6 @@ impl BuildHasher for HandleHash {
 type HandleSet = HashSet<Handle, HandleHash>;
 type HandleMap<V> = HashMap<Handle, V, HandleHash>;
 
-#[inline]
-fn key(a: Handle, b: Handle) -> (Handle, Handle) {
-    if a <= b { (a, b) } else { (b, a) }
-}
-
 /// The update ran out of budget; the caller rebuilds.
 #[derive(Debug)]
 struct OverBudget;
@@ -314,7 +309,7 @@ impl Filter {
     /// Weight of the edge `{y, z}` (previous weight `w`) in the cut phase's graph, `None` if
     /// the edge is not part of it.
     fn weight(&self, y: Handle, z: Handle, w: u64) -> Option<u64> {
-        match self.weights.get(&key(y, z)) {
+        match self.weights.get(&pair(y, z)) {
             Some(&now) => now,
             None => Some(w),
         }
@@ -835,17 +830,9 @@ impl SpanningForest {
     /// the index's [`UpdatePolicy`].
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let mut stats = SpanningForestStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
         let state = target.state();
@@ -964,7 +951,7 @@ impl SpanningForest {
                 });
             }
         });
-        out.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        cancel::sort_by(&mut out, |a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         out
     }
 
@@ -1014,7 +1001,7 @@ impl SpanningForest {
             let h = i as Handle;
             let edge = |l: Option<&Link>| {
                 l.filter(|l| l.parent != h)
-                    .map(|l| (key(h, l.parent), l.weight()))
+                    .map(|l| (pair(h, l.parent), l.weight()))
             };
             if let Some((e, w)) = edge(old) {
                 edges.entry(e).or_default().0 = Some(w);
@@ -1036,7 +1023,7 @@ impl SpanningForest {
                 }
             })
             .collect();
-        out.sort_unstable();
+        cancel::sort(&mut out);
         Ok(out)
     }
 
@@ -1137,7 +1124,7 @@ mod tests {
                 });
             }
         });
-        out.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        cancel::sort_by(&mut out, |a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         out
     }
 
@@ -1302,7 +1289,7 @@ mod tests {
         let mut cx = context(&index, &after, u64::MAX);
         let (y, b0) = (h(&after, "y"), h(&after, "b0"));
         let mut filter = Filter::default();
-        filter.weights.insert(key(y, b0), None);
+        filter.weights.insert(pair(y, b0), None);
         cx.cut(y, b0, before.state(), &filter).unwrap();
         // b5-x and b9-y tie on weight; "b5" < "b9" decides.
         assert!(cx.joins(h(&after, "x"), h(&after, "b5")));
@@ -1323,7 +1310,7 @@ mod tests {
         let mut cx = context(&index, &after, u64::MAX);
         let (q, r) = (h(&after, "q"), h(&after, "r"));
         let mut filter = Filter::default();
-        filter.weights.insert(key(q, r), None);
+        filter.weights.insert(pair(q, r), None);
         cx.cut(q, r, before.state(), &filter).unwrap();
         assert_eq!((cx.edges, cx.total, cx.stats.reconnected_edges), (1, 2, 0));
     }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::cliques::{max_clique_of, simple_adj};
 use super::rng::Rng;
-use super::{check_memory, require_undirected, to_ids};
+use super::{memory, require_undirected, to_ids};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -76,9 +76,11 @@ pub fn maximum_independent_set(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
         .map(|&v| adj[v].iter().filter(|&&u| pos[u] < k).count())
         .sum();
     let apart = k as u128 * k as u128 - (k + joined) as u128;
-    check_memory(
+    let what = "the complement of the graph";
+    memory::check(
+        0,
         apart * size_of::<usize>() as u128,
-        format_args!("the complement of the graph"),
+        format_args!("{what}"),
     )?;
     let mut comp: Vec<Vec<usize>> = vec![Vec::new(); k];
     for (i, &v) in allowed.iter().enumerate() {
@@ -87,12 +89,9 @@ pub fn maximum_independent_set(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
         for &u in &adj[v] {
             adjacent[u] = true;
         }
-        comp[i] = allowed
-            .iter()
-            .enumerate()
-            .filter(|&(j, &u)| j != i && !adjacent[u])
-            .map(|(j, _)| j)
-            .collect();
+        let near = adj[v].iter().filter(|&&u| pos[u] < k).count();
+        comp[i] = memory::room((k - 1 - near) as u128, what)?;
+        comp[i].extend((0..k).filter(|&j| j != i && !adjacent[allowed[j]]));
     }
     let clique = max_clique_of(&comp)?;
     let mut chosen: Vec<usize> = clique.into_iter().map(|i| allowed[i]).collect();

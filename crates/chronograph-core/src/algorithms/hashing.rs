@@ -258,11 +258,13 @@ pub fn weisfeiler_lehman_subgraph_hashes(
     let mut hashes: Vec<Vec<String>> = vec![Vec::new(); g.n()];
     if include_initial_labels {
         for (v, l) in labels.iter().enumerate() {
+            g.tick();
             hashes[v].push(hex_digest(l.as_bytes(), digest_size));
         }
     }
     if node_labels.is_none() && !weighted {
         for (v, l) in labels.iter().enumerate() {
+            g.tick();
             hashes[v].push(hex_digest(l.as_bytes(), digest_size));
         }
     }
@@ -278,7 +280,19 @@ pub fn weisfeiler_lehman_subgraph_hashes(
 
 #[cfg(test)]
 mod tests {
-    use super::hex_digest;
+    use super::super::generators::path_graph;
+    use super::{hex_digest, weisfeiler_lehman_subgraph_hashes};
+    use crate::cancel::run_until;
+
+    #[test]
+    fn first_labels_are_hashed_with_polls() {
+        // Three polls for each node of a path, and one for each hash of its first label.
+        let s = path_graph(1000, false).unwrap();
+        for (first, polls) in [(false, 3900), (true, 4900)] {
+            let hash = || weisfeiler_lehman_subgraph_hashes(&s, 1, 16, false, None, first);
+            assert!(run_until(polls, hash).is_none());
+        }
+    }
 
     #[test]
     fn blake2b_reference_vectors() {

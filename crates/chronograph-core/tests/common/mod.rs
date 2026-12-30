@@ -510,3 +510,17 @@ pub fn three_way(base: &Model, ours: &Model, theirs: &Model) -> Option<Model> {
         .all(|(u, v)| out.nodes.contains(u) && out.nodes.contains(v));
     valid.then_some(out)
 }
+
+/// Whether `run` takes time about linear in the size it is given: eight times the size takes as long
+/// as eight runs, or 8 times as long if every item is compared with all before it. Three times as long
+/// passes, because the caches may hold only the small size. Other processes can only slow a run down, so
+/// the fastest of several attempts counts, with more and more time between them.
+pub fn grows_linearly(n: usize, run: &dyn Fn(usize) -> std::time::Duration) -> bool {
+    let (mut small, mut large) = (std::time::Duration::MAX, std::time::Duration::MAX);
+    (0..12).any(|attempt| {
+        std::thread::sleep(std::time::Duration::from_millis(20) * attempt);
+        small = small.min((0..8).map(|_| run(n)).sum());
+        large = large.min(run(8 * n));
+        large < small * 3
+    })
+}

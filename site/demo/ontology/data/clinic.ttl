@@ -16,7 +16,6 @@
 clinic:hasLocation
     a owl:ObjectProperty ;
     rdfs:label "has location"@en ;
-    rdfs:domain clinic:Disease ;
     rdfs:range clinic:AnatomicalEntity .
 
 clinic:causedBy

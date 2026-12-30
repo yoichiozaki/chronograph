@@ -149,6 +149,6 @@ pub(crate) fn renamed<E: SetSlot>(
             }
         }
     }
-    out.sort_unstable();
+    crate::cancel::sort(&mut out);
     Ok(out)
 }

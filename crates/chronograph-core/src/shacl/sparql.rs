@@ -6,16 +6,16 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use super::ValidationResult;
-use super::eval::{Eval, kind, literal};
+use super::eval::{Eval, kind};
 use super::hazards::Hazards;
 use super::path::Path;
-use super::shapes::{KIND_IRI, KIND_LITERAL, Shape, Triples, is_resource, literal_parts, text};
+use super::shapes::{KIND_IRI, KIND_LITERAL, Shape, Triples, is_resource, text};
 use super::vocab::*;
 use crate::cancel::poll;
 use crate::error::{Error, Result};
 use crate::rdf::blank::Shared;
 use crate::rdf::iri::{check_absolute, is_pn_chars, is_pn_chars_u, is_prefix_name};
-use crate::rdf::{Literal, Term, xsd};
+use crate::rdf::{Literal, LiteralRef, Term, xsd};
 use crate::sparql::prebound::{Answer, Kind, Origin, Prebound};
 use crate::sparql::store::with_labels;
 
@@ -93,8 +93,8 @@ fn exactly_one(g: &Triples, node: &str, p: &str) -> Checked<Arc<str>> {
 
 /// The lexical form of a literal that has one of these datatypes.
 fn typed(value: &str, p: &str, datatypes: &[&str]) -> Checked<String> {
-    match literal_parts(value) {
-        Some((lexical, datatype)) if datatypes.contains(&&*datatype) => Ok(lexical),
+    match LiteralRef::split(value) {
+        Some(l) if datatypes.contains(&l.datatype) => Ok(l.lexical.into_owned()),
         _ => Err(format!(
             "the value {value} of <{p}> is not a literal of <{}>",
             datatypes[0]
@@ -474,13 +474,13 @@ fn unmarked(id: &str) -> Option<Arc<str>> {
 }
 
 /// A named graph of the query dataset, separate from the data even when their names coincide.
-pub(crate) struct ShapesGraph {
+pub(crate) struct QueriedShapes {
     pub(crate) name: Arc<str>,
     triples: Arc<[[Arc<str>; 3]]>,
     shared: Shared,
 }
 
-impl ShapesGraph {
+impl QueriedShapes {
     pub(crate) fn range(&self, subject: Option<&str>) -> std::ops::Range<usize> {
         let Some(id) = subject else {
             return 0..self.triples.len();
@@ -528,7 +528,7 @@ impl Solution<'_> {
             };
             match name.and_then(|n| Some((n, self.get(n).or_else(|| parameter(n))?))) {
                 Some((name, value)) => {
-                    match literal(value) {
+                    match LiteralRef::split(value) {
                         Some(l) => out.push_str(&l.lexical),
                         None => out.push_str(value),
                     }
@@ -567,7 +567,7 @@ fn bound_message(value: &Arc<str>) -> Result<Option<Arc<str>>> {
     if text(value) {
         return Ok(Some(value.clone()));
     }
-    let string = match (kind(value), literal(value)) {
+    let string = match (kind(value), LiteralRef::split(value)) {
         (KIND_LITERAL, Some(l)) => l.lexical.into_owned(),
         (KIND_IRI, _) => value.to_string(),
         _ => return Ok(None),
@@ -615,7 +615,7 @@ impl Eval<'_, '_> {
                 let mut runner = self.data.runner()?;
                 runner.set_max_solutions(self.max_solutions);
                 if let Some(graph) = &self.c.graph {
-                    runner.set_shapes(ShapesGraph {
+                    runner.set_shapes(QueriedShapes {
                         name: graph.name.clone(),
                         triples: graph.triples.clone(),
                         shared: self.shared.clone(),
@@ -674,7 +674,7 @@ impl Eval<'_, '_> {
                     parameters: &c.parameters,
                     marked,
                 };
-                let failure = solution.get("failure").and_then(|v| literal(v));
+                let failure = solution.get("failure").and_then(|v| LiteralRef::split(v));
                 if failure.is_some_and(|l| {
                     let value = xsd::parse(&l.lexical, l.datatype);
                     matches!(value, Some(Ok(xsd::Value::Boolean(true))))

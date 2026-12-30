@@ -239,7 +239,7 @@ impl LabelPropagation {
             groups.entry(l).or_default().push(n.clone());
         }
         let mut out: Vec<Vec<Arc<str>>> = groups.into_values().collect();
-        out.sort_unstable_by(|a, b| a[0].cmp(&b[0]));
+        crate::cancel::sort_by(&mut out, |a, b| a[0].cmp(&b[0]));
         out
     }
 

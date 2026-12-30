@@ -222,6 +222,67 @@ fn standing_sparql_replans_ties_and_order_sensitive_aggregates() {
 }
 
 #[test]
+fn a_plan_does_not_turn_over_with_one_triple() {
+    let data = (0..300).fold(String::new(), |mut data, i| {
+        let (name, city) = (i * 7 % 300, i * 11 % 20);
+        writeln!(
+            data,
+            "<urn:p{i}> <urn:name> \"n{name}\" ; <urn:city> <urn:c{city}> ."
+        )
+        .unwrap();
+        data
+    });
+    let base = graph(&data);
+    let texts = [
+        "SELECT ?p ?n ?c { ?p <urn:name> ?n . ?p <urn:city> ?c }",
+        "SELECT ?c (STR(?n) AS ?s) { ?p <urn:city> ?c . ?p <urn:name> ?n . FILTER(?n != 'n3') } ORDER BY DESC(?c)",
+        "SELECT ?p ?q { ?p <urn:city> ?c . ?q <urn:name> ?n . ?q <urn:city> ?c . FILTER(?n = 'n7') }",
+    ];
+    for text in texts {
+        let mut v = base.clone();
+        let mut q = live(&v, text);
+        for i in 0..6 {
+            // First more names than cities, then as many again, then more cities.
+            let triple = match i % 4 {
+                0 => format!("<urn:x{i}> <urn:name> 'new'"),
+                1 => format!("<urn:x{}> <urn:city> <urn:c1>", i - 1),
+                2 => format!("<urn:y{i}> <urn:city> <urn:c2>"),
+                _ => format!("<urn:y{}> <urn:name> 'other'", i - 1),
+            };
+            let mut g = v.branch();
+            let update = format!("INSERT DATA {{ {triple} }}");
+            sparql::update(&mut g, &update, &Default::default()).unwrap();
+            let child = g.commit("one triple");
+            let next = q.at(&child).unwrap();
+            assert_eq!(next.mode(), UpdateMode::Incremental);
+            assert_eq!(next.stats().replanned, 0, "{text}");
+            assert!(next.stats().work < 1_000, "{}: {text}", next.stats().work);
+            assert_eq!(next.result(), fresh(&child, text), "{text}");
+            check_feed(&q, &next, &fresh(&v, text), &fresh(&child, text));
+            (v, q) = (child, next);
+        }
+    }
+    // Up to twice the matches the order stays, beyond that it is given up.
+    let q = live(&base, texts[0]);
+    for (names, replanned) in [(200, 0), (400, 1)] {
+        let mut g = base.branch();
+        let more = (0..names).fold(String::new(), |all, i| {
+            all + &format!("<urn:z{i}> <urn:name> 'z' . ")
+        });
+        sparql::update(
+            &mut g,
+            &format!("INSERT DATA {{ {more} }}"),
+            &Default::default(),
+        )
+        .unwrap();
+        let child = g.commit("many names");
+        let next = q.at(&child).unwrap();
+        assert_eq!(next.result(), fresh(&child, texts[0]));
+        assert_eq!(next.stats().replanned, replanned, "{names}");
+    }
+}
+
+#[test]
 fn standing_sparql_union_of_from_graphs_counts_a_triple_once() {
     let v = graph("<urn:g> { <urn:a> <urn:p> 1 } <urn:h> { <urn:a> <urn:p> 1 }");
     let text = "SELECT * FROM <urn:g> FROM <urn:h> WHERE { ?s <urn:p> ?v }";
@@ -615,6 +676,27 @@ fn a_merge_relabels_only_when_blank_nodes_are_shared() {
     assert_eq!(split.result(), fresh(&next, text));
 }
 
+/// The blank nodes that graphs share get labels in a merge that nothing else has, also not a graph.
+#[test]
+fn a_graph_with_the_label_of_a_merged_blank_node_changes_that_label() {
+    let base = graph("<urn:g> { _:b <urn:p> 1 } <urn:h> { _:b <urn:p> 2 }");
+    let text = "SELECT * FROM <urn:g> FROM <urn:h> WHERE { ?s <urn:p> ?v }";
+    let before = live(&base, text);
+    let label = occurrences(&before.result())[0][0].clone().unwrap();
+    let mut g = base.branch();
+    g.add_nodes(["urn:a", "urn:c"]).unwrap();
+    let key = format!("urn:other {label}");
+    let none: [(&str, Value); 0] = [];
+    g.add_parallel_edge("urn:a", "urn:c", Some(&key), 1, none)
+        .unwrap();
+    let named = before.at(&g.commit("named")).unwrap();
+    assert_eq!(named.result(), fresh(named.snapshot(), text));
+    assert_ne!(named.result(), before.result());
+    g.remove_parallel_edge("urn:a", "urn:c", &key).unwrap();
+    let gone = named.at(&g.commit("gone")).unwrap();
+    assert_eq!(gone.result(), before.result());
+}
+
 #[test]
 fn changes_of_a_member_reach_only_its_group() {
     let mut doc = String::new();
@@ -753,7 +835,8 @@ fn long_optional_runs_have_linear_keys_and_deep_algebra_uses_the_cursor() {
     let moved = live(&v, &text).at(&child).unwrap();
     assert_eq!(moved.mode(), UpdateMode::Incremental);
     assert_eq!(moved.result(), fresh(&child, &text));
-    let text = format!("ASK {{ {} {} }}", "OPTIONAL {".repeat(70), "}".repeat(70));
+    let deep = "OPTIONAL {".repeat(70);
+    let text = format!("ASK {{ {deep} ?x <urn:p> ?y {} }}", "}".repeat(70));
     let moved = live(&v, &text).at(&child).unwrap();
     assert_eq!(moved.mode(), UpdateMode::Rebuild);
     assert_eq!(moved.result(), fresh(&child, &text));
@@ -983,4 +1066,330 @@ fn random_branching_histories_follow_the_fresh_cursor_in_order() {
         }
     }
     assert!(modes["incremental"] > modes["rebuild"] && modes["rebuild"] > 0);
+}
+
+/// What a query without a plan for updates depends on, and what it does not.
+#[test]
+fn a_query_that_is_not_maintained_keeps_its_answer_while_nothing_changes_that_it_reads() {
+    let base = "<urn:a> <urn:p> <urn:b> . <urn:b> <urn:p> <urn:c> .
+        <urn:a> <urn:q> <urn:c> {| <urn:since> 1 |} .
+        <urn:g> { <urn:a> <urn:p> <urn:c> . <urn:a> <urn:r> 1 }";
+    let v = graph(base);
+    let path = "?x <urn:p>+ ?y";
+    let other = "<urn:x> <urn:r> <urn:y> .";
+    let queries = |part: &str| format!("SELECT * {{ {part} }}");
+    for (text, change, kept) in [
+        (queries(path), other, true),
+        (queries(path), "<urn:c> <urn:p> <urn:d> .", false),
+        (queries(path), "<urn:h> { <urn:a> <urn:r> 1 }", true),
+        // Every part of a query is read.
+        (
+            queries(&format!("?s <urn:t> ?o OPTIONAL {{ {path} }}")),
+            other,
+            true,
+        ),
+        (
+            queries(&format!("{{ {path} }} UNION {{ ?x <urn:r> ?y }}")),
+            other,
+            false,
+        ),
+        (
+            queries(&format!("{path} MINUS {{ ?x <urn:r> ?y }}")),
+            other,
+            false,
+        ),
+        (
+            queries(&format!("{path} OPTIONAL {{ ?x <urn:r> ?z }}")),
+            other,
+            false,
+        ),
+        (
+            queries(&format!(
+                "{path} OPTIONAL {{ ?x <urn:q> ?z FILTER EXISTS {{ ?z <urn:r> ?w }} }}"
+            )),
+            other,
+            false,
+        ),
+        (
+            queries(&format!(
+                "{path} FILTER(?x IN (?y, EXISTS {{ ?x <urn:r> ?w }}))"
+            )),
+            other,
+            false,
+        ),
+        (
+            queries(&format!(
+                "{path} BIND(IF(EXISTS {{ ?x <urn:r> ?w }}, 1, 2) AS ?v)"
+            )),
+            other,
+            false,
+        ),
+        (
+            queries(&format!(
+                "{path} {{ SELECT ?x {{ ?x <urn:r> ?w }} LIMIT 1 }}"
+            )),
+            other,
+            false,
+        ),
+        (
+            format!("SELECT (SUM(IF(EXISTS {{ ?x <urn:r> ?w }}, 1, 2)) AS ?n) {{ {path} }}"),
+            other,
+            false,
+        ),
+        (
+            format!("SELECT ?x {{ {path} }} ORDER BY EXISTS {{ ?x <urn:r> ?w }}"),
+            other,
+            false,
+        ),
+        (format!("ASK {{ {path} }}"), other, true),
+        // What stands for every predicate.
+        (queries(&format!("{path} . ?x ?any ?z")), other, false),
+        (queries("?x !<urn:p> ?y"), other, false),
+        (queries("?x <urn:p>* ?y"), other, false),
+        (queries("?x (<urn:p>/<urn:q>?) ?y"), other, false),
+        (queries("?x (<urn:p>|^<urn:q>)+ ?y"), other, true),
+        (queries("?x (<urn:p>/^<urn:r>)+ ?y"), other, false),
+        (
+            "SELECT (RAND() AS ?r) { ?x <urn:p> ?y }".into(),
+            other,
+            false,
+        ),
+        // Graphs come and go. How much is in them does not matter.
+        (
+            queries(&format!("GRAPH ?g {{ {path} }}")),
+            "<urn:g> { <urn:a> <urn:r> 2 }",
+            true,
+        ),
+        (
+            queries(&format!("{path} GRAPH ?g {{}}")),
+            "<urn:h> { <urn:a> <urn:r> 1 }",
+            false,
+        ),
+        (
+            queries(&format!("{path} GRAPH <urn:g> {{}}")),
+            "<urn:h> { <urn:a> <urn:r> 1 }",
+            true,
+        ),
+        (
+            queries(&format!("{path} GRAPH <urn:h> {{}}")),
+            "<urn:h> { <urn:a> <urn:r> 1 }",
+            false,
+        ),
+        (
+            format!("SELECT * FROM NAMED <urn:g> {{ GRAPH ?g {{ {path} }} }}"),
+            "<urn:h> { <urn:a> <urn:r> 1 }",
+            true,
+        ),
+        // Annotations are triples of their own.
+        (
+            queries(&format!("{path} . ?r <urn:since> ?n")),
+            "<urn:s> <urn:r> 1 {| <urn:since> 2 |} .",
+            false,
+        ),
+        (
+            queries(&format!("{path} . ?r <urn:since> ?n")),
+            "<urn:s> <urn:r> 1 {| <urn:rank> 2 |} .",
+            true,
+        ),
+        (
+            queries(&format!(
+                "{path} . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t"
+            )),
+            "<urn:s> <urn:r> 1 {| <urn:rank> 2 |} .",
+            false,
+        ),
+        // A merge renames the blank nodes that several graphs share.
+        (
+            format!("SELECT * FROM <urn:g> FROM <urn:h> {{ {path} }}"),
+            "<urn:h> { _:b <urn:r> 1 }",
+            false,
+        ),
+        (
+            format!("SELECT * FROM <urn:g> FROM <urn:h> {{ {path} }}"),
+            "<urn:h> { <urn:b> <urn:r> 1 }",
+            true,
+        ),
+    ] {
+        let first = live(&v, &text);
+        assert!(!first.is_maintained(), "{text}");
+        let added = replace(&v, &format!("{base} {change}"));
+        let removed = replace(&added, base);
+        for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+            let first = first.with_policy(policy);
+            let second = first.at(&added).unwrap();
+            let third = second.at(&removed).unwrap();
+            for (from, to) in [(&first, &second), (&second, &third)] {
+                let stats = to.stats();
+                assert_eq!(
+                    to.mode() == UpdateMode::Incremental,
+                    kept,
+                    "{text}: {change}"
+                );
+                assert_eq!(stats.reason.is_none(), kept);
+                assert_eq!(stats.work == 0, kept);
+                assert!(!to.is_maintained());
+                if !text.contains("RAND") {
+                    let [before, after] = [from, to].map(|i| fresh(i.snapshot(), &text));
+                    assert_eq!(to.result(), after);
+                    check_feed(from, to, &before, &after);
+                }
+            }
+            // The commits together change nothing.
+            assert_eq!(first.at(&removed).unwrap().mode(), UpdateMode::Incremental);
+        }
+    }
+    // A blank node that comes into a second graph of the merge gets another label in both.
+    let text = "SELECT * FROM <urn:g> FROM <urn:h> { ?x <urn:p>+ ?y }";
+    let first = live(
+        &graph("<urn:g> { _:n <urn:p> 1 } <urn:x> <urn:r> 1 ."),
+        text,
+    );
+    let label = occurrences(&first.result())[0][0].clone().unwrap();
+    let mut g = first.snapshot().branch();
+    let none = [] as [(&str, Value); 0];
+    g.add_parallel_edge(&label, "urn:x", Some("urn:r urn:h"), 1, none)
+        .unwrap();
+    let shared = first.at(&g.commit("shared")).unwrap();
+    assert_eq!(shared.mode(), UpdateMode::Rebuild);
+    assert_ne!(shared.result(), first.result());
+    assert_eq!(shared.result(), fresh(shared.snapshot(), text));
+    // The last triple of a graph takes the graph with it, whatever its predicate.
+    let graphs = live(&v, "SELECT * { ?x <urn:p>+ ?y GRAPH ?g {} }");
+    let mut index = graphs;
+    for (inside, mode) in [
+        ("<urn:a> <urn:r> 1", UpdateMode::Rebuild),
+        ("<urn:a> <urn:r> 1, 2", UpdateMode::Incremental),
+        ("<urn:a> <urn:r> 2", UpdateMode::Incremental),
+        ("", UpdateMode::Rebuild),
+    ] {
+        let text = format!("<urn:a> <urn:p> <urn:b> . <urn:g> {{ {inside} }}");
+        index = index.at(&replace(index.snapshot(), &text)).unwrap();
+        assert_eq!(index.mode(), mode, "{inside}");
+        assert_eq!(index.result(), fresh(index.snapshot(), index.text()));
+    }
+}
+
+/// The planner starts at the constant with fewer neighbors, and neighbors by other predicates count.
+#[test]
+fn a_kept_answer_has_the_order_of_a_fresh_one() {
+    let mut doc = String::from("<urn:m> <urn:p> <urn:n> .\n");
+    for (x, y) in [("1", "9"), ("2", "8"), ("3", "7")] {
+        writeln!(
+            doc,
+            "<urn:a> <urn:p> <urn:{x}> . <urn:{y}> <urn:p> <urn:b> ."
+        )
+        .unwrap();
+        writeln!(doc, "<urn:{x}> <urn:q> <urn:{y}> .").unwrap();
+    }
+    let v = graph(&doc);
+    let text = "SELECT ?x ?y { <urn:a> <urn:p> ?x . ?x <urn:q> ?y . ?y <urn:p> <urn:b> \
+        FILTER EXISTS { <urn:m> <urn:p>+ ?n } } LIMIT 2";
+    let first = live(&v, text);
+    let mut more = doc.clone();
+    for i in 0..9 {
+        writeln!(more, "<urn:a> <urn:r> <urn:z{i}> .").unwrap();
+    }
+    let v2 = replace(&v, &more);
+    assert_ne!(
+        first.result(),
+        fresh(&v2, text),
+        "the order must depend on it"
+    );
+    let next = first.at(&v2).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Rebuild);
+    assert_eq!(next.result(), fresh(&v2, text));
+    let v3 = replace(&v2, &format!("{more} <urn:z1> <urn:r> <urn:z2> ."));
+    let last = next.at(&v3).unwrap();
+    assert_eq!(last.mode(), UpdateMode::Incremental);
+    assert_eq!(last.result(), fresh(&v3, text));
+}
+
+#[test]
+fn random_histories_keep_the_answers_that_nothing_has_changed() {
+    let (mut kept, mut evaluated) = (0, 0);
+    for seed in (0..360).step_by(ONE_IN) {
+        let mut rng = Rng::new(seed as u64 + 959);
+        let part = rng.pick(&[
+            "?x <urn:p>+ ?y .",
+            "?x (<urn:p>|<urn:q>)+ ?y .",
+            "GRAPH ?g { ?x <urn:p>+ ?y }",
+            "GRAPH <urn:g> { ?x <urn:p>+ ?w }",
+            "OPTIONAL { ?x <urn:q>+ ?w }",
+            "{ ?x <urn:p>+ ?y } UNION { ?x <urn:q> ?w }",
+            "?x <urn:p> ?y MINUS { ?y <urn:p>+ ?w }",
+            "?x <urn:q> ?y FILTER NOT EXISTS { ?y (<urn:p>/<urn:q>)+ ?w }",
+            "{ SELECT ?x (COUNT(?w) AS ?c) { ?x <urn:p>+ ?w } GROUP BY ?x }",
+            "<urn:a> <urn:p> ?y . ?y <urn:q> ?w . ?w <urn:p>+ ?v .",
+            "?x <urn:p>* ?y .",
+        ]);
+        let q = random_query(&mut rng).replacen("WHERE {", &format!("WHERE {{ {part}"), 1);
+        let mut pool = facts(&mut rng);
+        for i in 0..24 {
+            let s = rng.pick(&["a", "b", "c", "e", "f"]);
+            let o = rng.pick(&["<urn:a>", "<urn:b>", "<urn:e>", "1"]);
+            let fact = match rng.below(6) {
+                0 => format!("<urn:{s}> <urn:p> {o} {{| <urn:rank> {i} |}} ."),
+                1 => format!("<urn:{s}> <urn:r> {o} {{| <urn:since> {i} |}} ."),
+                2 if seed % 3 == 0 => format!("_:b <urn:{}> {o} .", rng.pick(&["p", "r"])),
+                _ => format!("<urn:{s}> <urn:r> {o} ."),
+            };
+            pool.push(match rng.below(6) {
+                0 => format!("<urn:g> {{ {fact} }}"),
+                1 => format!("<urn:h> {{ {fact} }}"),
+                2 => format!("<urn:k> {{ {fact} }}"),
+                _ => fact,
+            });
+        }
+        let mut active: BTreeSet<usize> = (0..pool.len()).filter(|_| rng.below(2) == 0).collect();
+        let doc = |active: &BTreeSet<usize>| {
+            let lines: Vec<_> = active.iter().map(|&i| pool[i].as_str()).collect();
+            lines.join("\n")
+        };
+        let v = graph(&doc(&active));
+        let root = live(&v, &q);
+        if root.is_maintained() {
+            // `FROM` without `FROM NAMED` leaves nothing for `GRAPH`, so there is no path.
+            assert!(
+                q.contains("FROM <urn:g>") && part.starts_with("GRAPH"),
+                "{q}"
+            );
+            continue;
+        }
+        let mut last =
+            root.with_policy(*rng.pick(&[UpdatePolicy::Conservative, UpdatePolicy::Dynamic]));
+        let start = fresh(&v, &q);
+        let mut before = start.clone();
+        for step in 0..14 {
+            // Most of the last 24 facts have a predicate that few of the queries read.
+            let from = [0, pool.len() - 24, pool.len() - 24][rng.below(3) as usize];
+            for _ in 0..1 + rng.below(2) {
+                let i = from + rng.below((pool.len() - from) as u64) as usize;
+                if !active.remove(&i) {
+                    active.insert(i);
+                }
+            }
+            let target = replace(last.snapshot(), &doc(&active));
+            let want = fresh(&target, &q);
+            let (next, jump) = (last.at(&target).unwrap(), root.at(&target).unwrap());
+            for index in [&next, &jump] {
+                let mode = index.mode();
+                assert_eq!(
+                    index.result(),
+                    want,
+                    "seed {seed} step {step} {mode:?}: {q}"
+                );
+                match mode {
+                    UpdateMode::Incremental => kept += 1,
+                    _ => evaluated += 1,
+                }
+            }
+            check_feed(&last, &next, &before, &want);
+            check_feed(&root, &jump, &start, &want);
+            (last, before) = (next, want);
+        }
+    }
+    assert!(
+        kept * 8 > evaluated && evaluated > 0,
+        "{kept} kept, {evaluated} evaluated"
+    );
 }

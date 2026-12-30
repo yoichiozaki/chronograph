@@ -3,6 +3,7 @@
 
 use std::sync::Mutex;
 
+use chronograph_core::cancel::{self, CancelToken};
 use chronograph_core::{
     AttrChange, DeltaPath, Error, Graph, IncrementalAlgorithm, Index, Result, ShortestPaths,
     Snapshot, UpdateMode, UpdatePolicy, Updated, Value, connectivity, core_numbers, dominators,
@@ -404,4 +405,78 @@ fn steps_tell_a_timestamp_from_an_inherited_time() {
     let index = Index::build(Times::default(), &last).unwrap();
     let index = index.at(&next).unwrap();
     assert_eq!(*index.algorithm().0.lock().unwrap(), [(None, Some(7))]);
+}
+
+/// Asks for the net lists several times, and once while the computation is cancelled.
+struct Nets;
+
+type EdgeNet = (String, String, Option<u64>, Option<u64>);
+
+impl IncrementalAlgorithm for Nets {
+    type State = ();
+
+    fn build(&self, _view: &Snapshot) -> Result<()> {
+        Ok(())
+    }
+
+    fn advance(&self, _: &(), delta: &DeltaPath<'_>, target: &Snapshot) -> Result<Updated<()>> {
+        let nodes = || {
+            let mut out: Vec<_> = delta
+                .net_nodes()
+                .iter()
+                .map(|c| (c.id.to_string(), c.before, c.after))
+                .collect();
+            out.sort();
+            out
+        };
+        let edges = || {
+            let mut out: Vec<EdgeNet> = delta
+                .net_edges()
+                .iter()
+                .map(|c| (c.u.to_string(), c.v.to_string(), c.before, c.after))
+                .collect();
+            out.sort();
+            out
+        };
+        let attrs = || {
+            let mut out: Vec<String> = delta.net_attrs().iter().map(show).collect();
+            out.sort();
+            out
+        };
+        let stopped = CancelToken::new();
+        stopped.cancel();
+        let cancelled = Error::Cancelled { timed_out: false };
+        assert_eq!(cancel::run(&stopped, edges), Err(cancelled.clone()));
+        assert_eq!(cancel::run(&stopped, attrs), Err(cancelled));
+
+        let fresh = target.node_count() - 1;
+        let expected: Vec<_> = target.edges().iter().map(|e| e.0.to_string()).collect();
+        for _ in 0..2 {
+            assert_eq!(attrs().len(), fresh);
+            assert_eq!(nodes().len(), fresh);
+            let edges = edges();
+            assert!(edges.iter().all(|e| (e.2, e.3) == (None, Some(3))));
+            let from: Vec<_> = edges.into_iter().map(|e| e.0).collect();
+            assert_eq!(from, expected);
+        }
+        Ok(Updated::incremental(()))
+    }
+}
+
+#[test]
+fn net_lists_can_be_asked_for_again_also_after_a_cancellation() {
+    let mut g = Graph::directed();
+    g.add_node("hub").unwrap();
+    let before = g.commit("before");
+    let ids: Vec<String> = (0..5_000).map(|i| format!("n{i:04}")).collect();
+    g.add_nodes(&ids).unwrap();
+    g.add_edges(ids.iter().map(|id| (id.as_str(), "hub", 2)))
+        .unwrap();
+    g.commit("light");
+    g.set_weights(ids.iter().map(|id| (id.as_str(), "hub", 3)))
+        .unwrap();
+    g.set_node_attrs(ids.iter().map(|id| (id, "k", Value::Int(1))))
+        .unwrap();
+    let after = g.commit("after");
+    Index::build(Nets, &before).unwrap().at(&after).unwrap();
 }

@@ -1,7 +1,8 @@
 """Runs every ``python`` code block of the README, of ``docs/*.md`` and of the page on PyPI
 (``python/README.md``) against the installed package. The blocks of one file share a namespace and run
 in order, like a notebook, so a page can build on its earlier examples. Those of the page on PyPI stand
-alone. Tracebacks point at the Markdown line of the failing statement.
+alone. A ``text`` block right behind one is what it prints. Tracebacks point at the Markdown line of the
+failing statement.
 
 Blocks that need a package that is not installed (NetworkX, rdflib, PyArrow, Polars, pandas, SciPy and other
 graph libraries) are left out, unless ``CHRONOGRAPH_REQUIRE_NETWORKX=1``, ``..._ARROW=1``, ``..._SCIPY=1`` or
@@ -23,7 +24,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGES = [ROOT / "README.md", ROOT / "python" / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
-FENCE = re.compile(r"^```python\n(.*?)^```", re.MULTILINE | re.DOTALL)
+FENCE = re.compile(r"^```python\n(.*?)^```$(?:\n\n```text\n(.*?)^```$)?", re.MULTILINE | re.DOTALL)
 #: The optional packages, how a block that needs one is told by a name in it, and the variable that
 #: demands the package.
 OPTIONAL = {
@@ -40,9 +41,10 @@ OPTIONAL = {
 }
 
 
-def blocks(path: Path) -> list[tuple[int, str]]:
+def blocks(path: Path) -> list[tuple[int, str, str | None]]:
+    """The line where each block begins, its code, and what it prints if the page says so."""
     text = path.read_text(encoding="utf-8")
-    return [(text.count("\n", 0, m.start()) + 2, m.group(1)) for m in FENCE.finditer(text)]
+    return [(text.count("\n", 0, m.start()) + 2, m.group(1), m.group(2)) for m in FENCE.finditer(text)]
 
 
 class Documentation(unittest.TestCase):
@@ -111,6 +113,18 @@ class Documentation(unittest.TestCase):
                 self.assertTrue(any(fits(documented, found) for found in actual), actual)
             checked += 1
         self.assertGreater(checked, 80)
+
+    def test_linear_program_extension_signatures(self) -> None:
+        import inspect
+
+        from chronograph import algorithms as alg
+
+        text = (ROOT / "docs" / "linear-programming.md").read_text(encoding="utf-8")
+        table = text.split("| Member |", 1)[1].split("\n\n", 1)[0]
+        lp = alg.LinearProgram([])
+        for method in (lp.add_variable, lp.add_constraint):
+            with self.subTest(method=method.__name__):
+                self.assertIn(f"`{method.__name__}{inspect.signature(method)}`", table)
 
     def test_the_error_tables_have_every_error(self) -> None:
         import chronograph as cg
@@ -195,7 +209,7 @@ class Documentation(unittest.TestCase):
             with self.subTest(page=path.name):
                 start: dict[str, object] = {"__name__": f"docs_{path.stem.replace('-', '_')}"}
                 namespace = dict(start)
-                for line, code in found:
+                for line, code, printed in found:
                     if path.parent.name == "python":
                         namespace = dict(start)
                     needed = [package for package, (name, _) in OPTIONAL.items() if name.search(code)]
@@ -205,8 +219,11 @@ class Documentation(unittest.TestCase):
                             self.fail(f"{path.name}:{line} needs {package}, which is not installed")
                     if missing:
                         continue
-                    with contextlib.redirect_stdout(io.StringIO()):
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
                         exec(compile("\n" * (line - 1) + code, str(path), "exec"), namespace)
+                    if printed is not None:
+                        with self.subTest(page=path.name, line=line):
+                            self.assertEqual(out.getvalue().rstrip(), printed.rstrip())
 
 
 if __name__ == "__main__":

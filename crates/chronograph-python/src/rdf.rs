@@ -16,25 +16,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use crate::cancel::{Compute, items, list};
-use crate::{PyGraph, PySnapshot, arg, buffer_bytes, to_py_err};
-
-mod exc {
-    pyo3::import_exception!(chronograph._errors, RdfSyntaxError);
-}
-
-/// Core errors as Python exceptions, with `RdfSyntaxError` for syntax errors.
-pub(crate) fn rdf_err(e: core::Error) -> PyErr {
-    let message = e.to_string();
-    match e {
-        core::Error::RdfSyntax {
-            line,
-            column,
-            offset,
-            ..
-        } => exc::RdfSyntaxError::new_err((message, line, column, offset)),
-        other => to_py_err(other),
-    }
-}
+use crate::snapshot::buffer_bytes;
+use crate::{PyGraph, PySnapshot, arg, to_py_err};
 
 fn invalid(message: String) -> PyErr {
     to_py_err(core::Error::InvalidArgument(message))
@@ -74,16 +57,16 @@ fn raw_arg(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<RawText> {
 impl RawText {
     /// The text, from bytes in UTF-8 (or, for XML, in UTF-16 with a byte order mark), and whether it was
     /// UTF-16.
-    fn decoded(self, xml: bool) -> PyResult<(String, bool)> {
+    fn decoded(self, xml: bool) -> core::Result<(String, bool)> {
         Ok(match self {
             RawText::Str(s) => (s, false),
-            RawText::Bytes(bytes) if xml => match rdf::decode_xml(&bytes).map_err(rdf_err)? {
+            RawText::Bytes(bytes) if xml => match rdf::decode_xml(&bytes)? {
                 Cow::Borrowed(s) => (s.to_owned(), false),
                 Cow::Owned(s) => (s, true),
             },
             RawText::Bytes(bytes) => (
                 String::from_utf8(bytes)
-                    .map_err(|e| rdf_err(rdf::decode(e.as_bytes()).expect_err("invalid UTF-8")))?,
+                    .map_err(|e| rdf::decode(e.as_bytes()).expect_err("invalid UTF-8"))?,
                 false,
             ),
         })
@@ -97,15 +80,17 @@ pub(crate) fn read_results(
     format: &str,
 ) -> PyResult<core::sparql::QueryResult> {
     let raw = raw_arg(py, data)?;
-    let format = ResultsFormat::from_name(format).map_err(rdf_err)?;
-    let (text, utf16) = raw.decoded(format == ResultsFormat::Xml)?;
+    let format = ResultsFormat::from_name(format).map_err(to_py_err)?;
+    let (text, utf16) = raw
+        .decoded(format == ResultsFormat::Xml)
+        .map_err(to_py_err)?;
     py.compute(move || {
         core::sparql::read_results(&text, format).map_err(|e| match utf16 {
             true => rdf::utf16_error(e, &text),
             false => e,
         })
     })?
-    .map_err(rdf_err)
+    .map_err(to_py_err)
 }
 
 /// A document of the program: its text, and what an error in it needs.
@@ -115,18 +100,36 @@ pub(crate) struct Document {
     utf16: bool,
 }
 
-impl Document {
-    /// A `str`, or bytes-like data decoded as UTF-8 (or UTF-16 with BOM for RDF/XML).
+/// The data of a document, of which nothing but the types has been checked.
+pub(crate) struct RawDocument {
+    data: RawText,
+    format: Format,
+}
+
+impl RawDocument {
     pub(crate) fn new(py: Python<'_>, data: &Bound<'_, PyAny>, format: &str) -> PyResult<Self> {
         // (What is wrong with the data comes before a wrong format.)
-        let raw = raw_arg(py, data)?;
+        let data = raw_arg(py, data)?;
         let format = format_arg(format)?;
-        let (text, utf16) = raw.decoded(format == Format::RdfXml)?;
+        Ok(RawDocument { data, format })
+    }
+
+    pub(crate) fn decoded(self) -> core::Result<Document> {
+        let RawDocument { data, format } = self;
+        let (text, utf16) = data.decoded(format == Format::RdfXml)?;
         Ok(Document {
             text,
             format,
             utf16,
         })
+    }
+}
+
+impl Document {
+    /// A `str`, or bytes-like data decoded as UTF-8 (or UTF-16 with BOM for RDF/XML).
+    pub(crate) fn new(py: Python<'_>, data: &Bound<'_, PyAny>, format: &str) -> PyResult<Self> {
+        let raw = RawDocument::new(py, data, format)?;
+        raw.decoded().map_err(to_py_err)
     }
 
     /// The result of `read` for the text and the format. A syntax error has its offset in the bytes of the input.
@@ -183,7 +186,7 @@ impl Document {
 
 fn options(
     base: Option<String>,
-    work_limit: Option<u64>,
+    max_work: Option<u64>,
     dropped: &Bound<'_, PyAny>,
 ) -> PyResult<ParseOptions> {
     const EXPECTED: &str = "dropped must be 'ignore', 'error' or a callable";
@@ -200,7 +203,7 @@ fn options(
     };
     Ok(ParseOptions {
         base,
-        work_limit,
+        max_work,
         dropped,
     })
 }
@@ -251,6 +254,33 @@ fn jsonld_options(
     Ok(options)
 }
 
+/// Expands JSON-LD and optionally compacts it without converting it to RDF.
+#[pyfunction]
+#[pyo3(signature = (data, base, ld, context=None, compact_arrays=true, compact_to_relative=true))]
+fn _rdf_jsonld(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    base: Option<String>,
+    ld: Option<JsonLdRead>,
+    context: Option<String>,
+    compact_arrays: bool,
+    compact_to_relative: bool,
+) -> PyResult<String> {
+    let document = Document::new(py, data, "jsonld")?;
+    py.compute(move || {
+        let mut options = jsonld(Format::JsonLd, ld)?.unwrap_or_default();
+        if context.is_some() {
+            options.context = context;
+            options.compact_arrays = Some(compact_arrays);
+            options.compact_to_relative = Some(compact_to_relative);
+            options.compact(&document.text, base.as_deref())
+        } else {
+            options.expand(&document.text, base.as_deref())
+        }
+    })?
+    .map_err(to_py_err)
+}
+
 fn prefixes_arg(prefixes: Vec<(String, String)>) -> PyResult<Prefixes> {
     let mut p = Prefixes::new();
     for (prefix, namespace) in prefixes {
@@ -259,32 +289,32 @@ fn prefixes_arg(prefixes: Vec<(String, String)>) -> PyResult<Prefixes> {
                 "prefix {prefix:?} is bound twice"
             )));
         }
-        p.insert(&prefix, &namespace).map_err(rdf_err)?;
+        p.insert(&prefix, &namespace).map_err(to_py_err)?;
     }
     Ok(p)
 }
 
 /// Parses a snapshot, optionally reporting omitted statements or rejecting the first.
 #[pyfunction]
-#[pyo3(signature = (data, format, base=None, message="", work_limit=None, ld=None, *, dropped))]
+#[pyo3(signature = (data, format, base=None, message="", max_work=None, ld=None, *, dropped))]
 fn _rdf_parse(
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
     message: &str,
-    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::max_work)] max_work: Option<u64>,
     ld: Option<JsonLdRead>,
     dropped: &Bound<'_, PyAny>,
 ) -> PyResult<PySnapshot> {
     let py = data.py();
     let document = Document::new(py, data, format)?;
-    let options = options(base, work_limit, dropped)?;
+    let options = options(base, max_work, dropped)?;
     let inner = py
         .compute(|| {
             let dataset = document.dataset(&options, ld)?;
-            rdf::from_dataset(&dataset, work_limit, message)
+            rdf::from_dataset(&dataset, max_work, message)
         })?
-        .map_err(rdf_err)?;
+        .map_err(to_py_err)?;
     document.report(&options, dropped)?;
     Ok(PySnapshot::from(inner))
 }
@@ -306,19 +336,19 @@ fn import_into(
         // Deliver the report before editing, so a callback can abort the import.
         let dataset = py
             .compute(|| document.dataset(&options, ld))?
-            .map_err(rdf_err)?;
+            .map_err(to_py_err)?;
         document.report(&options, dropped)?;
         return graph
             .taken(py, |g| {
                 py.compute(move || {
                     if append {
-                        rdf::append_dataset(g, dataset, options.work_limit)
+                        rdf::append_dataset(g, dataset, options.max_work)
                     } else {
-                        rdf::replace_dataset(g, dataset, options.work_limit)
+                        rdf::replace_dataset(g, dataset, options.max_work)
                     }
                 })
             })?
-            .map_err(rdf_err);
+            .map_err(to_py_err);
     }
     graph
         .taken(py, |g| {
@@ -331,56 +361,73 @@ fn import_into(
                 })
             })
         })?
-        .map_err(rdf_err)
+        .map_err(to_py_err)
 }
 
 /// Replaces a workspace after reporting any omissions.
 #[pyfunction]
-#[pyo3(signature = (graph, data, format, base=None, work_limit=None, ld=None, *, dropped))]
+#[pyo3(signature = (graph, data, format, base=None, max_work=None, ld=None, *, dropped))]
 fn _rdf_load_into(
     graph: PyRef<'_, PyGraph>,
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
-    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::max_work)] max_work: Option<u64>,
     ld: Option<JsonLdRead>,
     dropped: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
-    let options = options(base, work_limit, dropped)?;
+    let options = options(base, max_work, dropped)?;
     import_into(graph, data, format, options, ld, dropped, false)
 }
 
 /// Appends a document after reporting any omissions.
 #[pyfunction]
-#[pyo3(signature = (graph, data, format, base=None, work_limit=None, ld=None, *, dropped))]
+#[pyo3(signature = (graph, data, format, base=None, max_work=None, ld=None, *, dropped))]
 fn _rdf_append_into(
     graph: PyRef<'_, PyGraph>,
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
-    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::max_work)] max_work: Option<u64>,
     ld: Option<JsonLdRead>,
     dropped: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
-    let options = options(base, work_limit, dropped)?;
+    let options = options(base, max_work, dropped)?;
     import_into(graph, data, format, options, ld, dropped, true)
 }
 
-/// Serializes RDF, optionally compacting JSON-LD with a caller-supplied context.
+fn output_graph(graph: Option<&Bound<'_, PyAny>>) -> PyResult<rdf::GraphSelection> {
+    let Some(graph) = graph else {
+        return Ok(rdf::GraphSelection::Dataset);
+    };
+    let graphs = if let Ok(name) = graph.cast::<PyString>() {
+        match name.to_str()? {
+            "union" => return Ok(rdf::GraphSelection::Union),
+            id => Graphs::named(id).map_err(to_py_err)?,
+        }
+    } else {
+        graphs_arg(&graph.extract()?)?
+    };
+    Ok(rdf::GraphSelection::Selected(graphs))
+}
+
+/// Serializes RDF, optionally selecting graphs and compacting JSON-LD with a caller-supplied context.
 #[pyfunction]
-#[pyo3(signature = (snapshot, format, prefixes, ld=None))]
+#[pyo3(signature = (snapshot, format, prefixes, ld=None, graph=None))]
 fn _rdf_serialize(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     format: &str,
     prefixes: Vec<(String, String)>,
     ld: Option<JsonLdWrite>,
+    graph: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<String> {
     let (s, format, prefixes) = (
         snapshot.inner.clone(),
         format_arg(format)?,
         prefixes_arg(prefixes)?,
     );
+    let graph = output_graph(graph)?;
     py.compute(move || {
         if let Some((use_native_types, use_rdf_type, mode, context, contexts, compact)) = ld {
             JsonLd {
@@ -390,39 +437,63 @@ fn _rdf_serialize(
                 compact_arrays: Some(compact),
                 ..jsonld_options(format, mode.as_deref(), contexts)?
             }
-            .serialize(&s)
+            .write(&rdf::to_dataset_graph(&s, graph)?)
         } else {
-            rdf::serialize(&s, format, &prefixes)
+            rdf::serialize_graph(&s, format, &prefixes, graph)
         }
     })?
-    .map_err(rdf_err)
+    .map_err(to_py_err)
+}
+
+/// Raises what serializing a snapshot as N-Quads would raise, without writing anything. ``since`` is an
+/// earlier version for which nothing was raised: then this looks only at what has changed.
+#[pyfunction]
+#[pyo3(signature = (snapshot, since=None))]
+fn _rdf_check(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    since: Option<PyRef<'_, PySnapshot>>,
+) -> PyResult<()> {
+    let (s, since) = (snapshot.inner.clone(), since.map(|s| s.inner.clone()));
+    py.compute(move || rdf::check_snapshot(&s, since.as_ref()))?
+        .map_err(to_py_err)
 }
 
 /// Canonicalizes a snapshot or document, reporting omissions for documents only.
+#[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (source, format=None, base=None, hash="sha256", work_limit=None, ld=None, *, dropped))]
+#[pyo3(signature = (source, format=None, base=None, hash="sha256", max_work=None, ld=None, *, graph=None, dropped))]
 fn _rdf_canonicalize(
     source: &Bound<'_, PyAny>,
     format: Option<&str>,
     base: Option<String>,
     hash: &str,
-    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::max_work)] max_work: Option<u64>,
     ld: Option<JsonLdRead>,
+    graph: Option<&Bound<'_, PyAny>>,
     dropped: &Bound<'_, PyAny>,
 ) -> PyResult<String> {
     let py = source.py();
-    let parse = options(base, work_limit, dropped)?;
+    let parse = options(base, max_work, dropped)?;
+    let graph = output_graph(graph)?;
     let hash = HashAlgorithm::from_name(hash).ok_or_else(|| {
         invalid(format!(
             "unknown hash algorithm {hash:?} (expected \"sha256\" or \"sha384\")"
         ))
     })?;
-    let options = CanonicalOptions { hash, work_limit };
+    let options = CanonicalOptions { hash, max_work };
     if let Ok(s) = source.cast::<PySnapshot>() {
+        if parse.dropped.is_some() {
+            return Err(invalid(
+                "dropped is for documents, and a snapshot is given".into(),
+            ));
+        }
         let s = s.get().inner.clone();
         return py
-            .compute(move || rdf::canonicalize(&s, &options).map(|c| c.nquads().to_owned()))?
-            .map_err(rdf_err);
+            .compute(move || {
+                rdf::canonicalize_graph(&s, &options, graph).map(|c| c.nquads().to_owned())
+            })?
+            .map_err(to_py_err);
     }
     let format_str = format.ok_or_else(|| invalid("format is required for RDF text".into()))?;
     let document = Document::new(py, source, format_str)?;
@@ -430,10 +501,10 @@ fn _rdf_canonicalize(
         .compute(|| {
             document
                 .dataset(&parse, ld)?
-                .canonicalize(&options)
+                .canonicalize_graph(&options, graph)
                 .map(|c| c.nquads().to_owned())
         })?
-        .map_err(rdf_err)?;
+        .map_err(to_py_err)?;
     document.report(&parse, dropped)?;
     Ok(result)
 }
@@ -479,7 +550,7 @@ fn _rdf_parse_quads<'py>(
             }
             Ok(out)
         })?
-        .map_err(rdf_err)?;
+        .map_err(to_py_err)?;
     document.report(&options, dropped)?;
     list(py, quads)
 }
@@ -503,7 +574,7 @@ fn _rdf_prefixes(
                 None => rdf::declared_prefixes(text, format, base.as_deref()),
             })
         })?
-        .map_err(rdf_err)?;
+        .map_err(to_py_err)?;
     let owned = |(prefix, namespace): (&str, &str)| (prefix.to_owned(), namespace.to_owned());
     Ok(found.iter().map(owned).collect())
 }
@@ -539,7 +610,7 @@ fn _rdf_quads<'py>(
         };
         quads.iter().map(tuple).collect()
     })?;
-    list(py, quads.map_err(rdf_err)?)
+    list(py, quads.map_err(to_py_err)?)
 }
 
 /// The names of the graphs, sorted.
@@ -554,7 +625,7 @@ fn _rdf_graphs(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<Vec<
         let names: BTreeSet<&str> = quads.iter().filter_map(RdfQuad::graph).collect();
         Ok(names.into_iter().map(str::to_owned).collect())
     })?
-    .map_err(rdf_err)
+    .map_err(to_py_err)
 }
 
 /// Reads the terms of an rdflib graph: strings of the three classes `(URIRef, BNode, Literal)`.
@@ -621,7 +692,7 @@ impl TermReader<'_> {
         if !term.is_instance(&self.classes.2)? {
             let why = format!(
                 "{} is neither an IRI nor a blank node nor a literal",
-                term.repr()?
+                crate::repr_of(term)?
             );
             return Err(Unread::NotRdf(why));
         }
@@ -653,13 +724,13 @@ impl TermReader<'_> {
 /// The snapshot of the RDF that rdflib holds. `quads` yields tuples of terms (see
 /// [`TermReader::quad`]), whose classes are `classes`.
 #[pyfunction]
-#[pyo3(signature = (quads, classes, message="", work_limit=None))]
+#[pyo3(signature = (quads, classes, message="", max_work=None))]
 fn _rdf_from_terms(
     py: Python<'_>,
     quads: &Bound<'_, PyAny>,
     classes: (Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>),
     message: &str,
-    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::max_work)] max_work: Option<u64>,
 ) -> PyResult<PySnapshot> {
     let mut reader = TermReader {
         classes,
@@ -673,14 +744,15 @@ fn _rdf_from_terms(
             Ok(quad) => quad,
             Err(Unread::Raised(e)) => return Err(e),
             Err(Unread::NotRdf(why)) => {
-                return Err(invalid(format!("{} is not RDF: {why}", quad.repr()?)));
+                let quad = crate::repr_of(&quad)?;
+                return Err(invalid(format!("{quad} is not RDF: {why}")));
             }
         });
     }
     let message = message.to_owned();
     let inner = py
-        .compute(move || rdf::from_dataset(&Dataset::from_quads(read), work_limit, &message))?
-        .map_err(rdf_err)?;
+        .compute(move || rdf::from_dataset(&Dataset::from_quads(read), max_work, &message))?
+        .map_err(to_py_err)?;
     Ok(PySnapshot::from(inner))
 }
 
@@ -745,7 +817,7 @@ fn _rdf_to_terms<'py>(
     snapshot: PyRef<'_, PySnapshot>,
 ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
     let s = snapshot.inner.clone();
-    let (terms, quads) = py.compute(move || plain_terms(&s))?.map_err(rdf_err)?;
+    let (terms, quads) = py.compute(move || plain_terms(&s))?.map_err(to_py_err)?;
     Ok((list(py, terms)?, list(py, quads)?))
 }
 
@@ -763,7 +835,7 @@ type TermTuple = (
 
 #[pyfunction]
 fn _rdf_term(node_id: &str) -> PyResult<TermTuple> {
-    Ok(match TermRef::parse(node_id).map_err(rdf_err)? {
+    Ok(match TermRef::parse(node_id).map_err(to_py_err)? {
         TermRef::Iri(i) => ("iri", i.to_owned(), None, None, None, None, None, None),
         TermRef::BlankNode(b) => ("blank", b.to_owned(), None, None, None, None, None, None),
         TermRef::Literal(l) => (
@@ -777,7 +849,7 @@ fn _rdf_term(node_id: &str) -> PyResult<TermTuple> {
             None,
         ),
         TermRef::Triple(id) => {
-            let Term::Triple(t) = Term::from_node_id(id).map_err(rdf_err)? else {
+            let Term::Triple(t) = Term::from_node_id(id).map_err(to_py_err)? else {
                 unreachable!("a triple term");
             };
             (
@@ -796,12 +868,12 @@ fn _rdf_term(node_id: &str) -> PyResult<TermTuple> {
 
 #[pyfunction]
 fn _rdf_iri(value: &str) -> PyResult<String> {
-    Ok(Term::iri(value).map_err(rdf_err)?.to_node_id())
+    Ok(Term::iri(value).map_err(to_py_err)?.to_node_id())
 }
 
 #[pyfunction]
 fn _rdf_blank(label: &str) -> PyResult<String> {
-    Ok(Term::blank(label).map_err(rdf_err)?.to_node_id())
+    Ok(Term::blank(label).map_err(to_py_err)?.to_node_id())
 }
 
 #[pyfunction]
@@ -814,13 +886,13 @@ fn _rdf_literal(
 ) -> PyResult<String> {
     let literal = match (datatype, language, direction) {
         (None, None, None) => Literal::string(lexical),
-        (Some(dt), None, None) => Literal::typed(lexical, dt).map_err(rdf_err)?,
-        (None, Some(tag), None) => Literal::lang(lexical, tag).map_err(rdf_err)?,
+        (Some(dt), None, None) => Literal::typed(lexical, dt).map_err(to_py_err)?,
+        (None, Some(tag), None) => Literal::lang(lexical, tag).map_err(to_py_err)?,
         (None, Some(tag), Some(d)) => {
             let d = BaseDirection::parse(d).ok_or_else(|| {
                 invalid(format!("direction must be \"ltr\" or \"rtl\", not {d:?}"))
             })?;
-            Literal::dir_lang(lexical, tag, d).map_err(rdf_err)?
+            Literal::dir_lang(lexical, tag, d).map_err(to_py_err)?
         }
         (None, None, Some(_)) => {
             return Err(invalid("a direction needs a language tag".into()));
@@ -837,11 +909,11 @@ fn _rdf_literal(
 #[pyfunction]
 fn _rdf_triple(subject: &str, predicate: &str, object: &str) -> PyResult<String> {
     let t = Triple::new(
-        Term::from_node_id(subject).map_err(rdf_err)?,
-        rdf::Iri::new(predicate).map_err(rdf_err)?,
-        Term::from_node_id(object).map_err(rdf_err)?,
+        Term::from_node_id(subject).map_err(to_py_err)?,
+        rdf::Iri::new(predicate).map_err(to_py_err)?,
+        Term::from_node_id(object).map_err(to_py_err)?,
     )
-    .map_err(rdf_err)?;
+    .map_err(to_py_err)?;
     Ok(Term::from(t).to_node_id())
 }
 
@@ -853,7 +925,7 @@ fn _rdf_triple(subject: &str, predicate: &str, object: &str) -> PyResult<String>
 fn _rdf_xsd(lexical: &str, datatype: &str) -> PyResult<Option<(String, String, Option<f64>)>> {
     match rdf::xsd::parse(lexical, datatype) {
         None => Ok(None),
-        Some(Err(e)) => Err(rdf_err(e)),
+        Some(Err(e)) => Err(to_py_err(e)),
         Some(Ok(v)) => {
             let float = match v {
                 rdf::xsd::Value::Float(x) => Some(f64::from(x)),
@@ -866,7 +938,7 @@ fn _rdf_xsd(lexical: &str, datatype: &str) -> PyResult<Option<(String, String, O
 }
 
 fn xsd_value(node_id: &str) -> PyResult<Option<rdf::xsd::Value>> {
-    match TermRef::parse(node_id).map_err(rdf_err)? {
+    match TermRef::parse(node_id).map_err(to_py_err)? {
         TermRef::Literal(l) if l.language.is_none() => {
             match rdf::xsd::parse(&l.lexical, l.datatype) {
                 Some(Ok(v)) => Ok(Some(v)),
@@ -895,7 +967,7 @@ fn _rdf_double(x: f64) -> String {
 fn extended(known: Vec<(String, String)>, prefixes: Vec<(String, String)>) -> PyResult<Prefixes> {
     let mut all = prefixes_arg(known)?;
     for (prefix, namespace) in prefixes_arg(prefixes)?.iter() {
-        all.insert(prefix, namespace).map_err(rdf_err)?;
+        all.insert(prefix, namespace).map_err(to_py_err)?;
     }
     Ok(all)
 }
@@ -906,7 +978,7 @@ fn _rdf_expand(
     known: Vec<(String, String)>,
     prefixes: Vec<(String, String)>,
 ) -> PyResult<String> {
-    extended(known, prefixes)?.expand(curie).map_err(rdf_err)
+    extended(known, prefixes)?.expand(curie).map_err(to_py_err)
 }
 
 #[pyfunction]
@@ -925,6 +997,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_rdf_load_into, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_append_into, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_serialize, m)?)?;
+    m.add_function(wrap_pyfunction!(_rdf_check, m)?)?;
+    m.add_function(wrap_pyfunction!(_rdf_jsonld, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_canonicalize, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_parse_quads, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_prefixes, m)?)?;

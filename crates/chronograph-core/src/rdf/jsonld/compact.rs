@@ -4,6 +4,7 @@
 mod expanded;
 pub(super) use expanded::expanded;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -70,6 +71,19 @@ fn same_nodes(left: &[Json], right: &[Json]) -> bool {
                 })
         })
 }
+
+pub(super) fn write_expanded(nodes: Vec<Json>) -> Result<String> {
+    let doc = array(nodes);
+    if !doc.fits(json::MAX_DEPTH) {
+        return Err(Error::LimitExceeded(
+            "JSON-LD expansion nesting limit exceeded".into(),
+        ));
+    }
+    let mut out = String::new();
+    write(&doc, &mut out);
+    Ok(out)
+}
+
 fn write(value: &Json, out: &mut String) {
     cancel::poll();
     match &value.value {
@@ -207,14 +221,9 @@ impl Active {
         let scope = self.ctx.scope(key);
         let local;
         let active = if previous.is_some() || scope.is_some() {
-            let ctx = p.scoped(
-                previous.unwrap_or(&self.ctx).clone(),
-                scope,
-                true,
-                item,
-                depth,
-            )?;
-            local = Self::new(p, ctx)?;
+            let ctx = Cow::Borrowed(previous.unwrap_or(&self.ctx));
+            let ctx = p.scoped(ctx, scope, true, item, depth)?;
+            local = Self::new(p, ctx.into_owned())?;
             &local
         } else {
             self
@@ -252,11 +261,12 @@ impl Active {
                 .collect();
             cancel::sort_by(&mut names, |a, b| a.cmp(b));
             for name in names {
-                let ctx = scoped.take().unwrap_or_else(|| active.ctx.clone());
+                let ctx = scoped.take().unwrap_or(Cow::Borrowed(&active.ctx));
                 scoped = Some(p.scoped(ctx, active.ctx.scope(name), false, item, depth)?);
             }
         }
-        let typed = scoped.map(|ctx| Self::new(p, ctx)).transpose()?;
+        let typed = scoped.map(|ctx| Self::new(p, ctx.into_owned()));
+        let typed = typed.transpose()?;
         let current = typed.as_ref().unwrap_or(active);
         let mut result = Members::default();
         for (iri, values) in map {
@@ -533,7 +543,18 @@ impl Processor<'_> {
                     write(&fallback, &mut out);
                     let mut reader = self.options.processor(&out, None, None)?;
                     reader.dropped = None;
-                    reader.expand_with(&json::parse(&out)?, &Context::default())?;
+                    if let Err(error) = reader.expand_with(&json::parse(&out)?, &Context::default())
+                    {
+                        return Err(match error {
+                            Error::RdfSyntax { .. } => Error::InvalidArgument(
+                                "cannot write this dataset under the supplied context: \
+                                 @protected terms prevent resetting it when a prefix shadows an IRI \
+                                 or a term changes its meaning"
+                                    .into(),
+                            ),
+                            other => other,
+                        });
+                    }
                 }
                 Err(error) => return Err(error),
             }

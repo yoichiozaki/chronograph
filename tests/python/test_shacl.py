@@ -305,6 +305,10 @@ def assert_fresh(case: unittest.TestCase, v: shacl.Validator, what: str) -> None
     fresh = shacl.validator(v.snapshot, v.shapes, policy=v.policy, graph=v.graph)
     case.assertEqual(v.results, fresh.results, f"{what}: {v.stats}")
     case.assertEqual(v.focus_node_count, fresh.focus_node_count, what)
+    case.assertEqual(v.focus_node_counts, fresh.focus_node_counts, what)
+    case.assertEqual(sum(v.focus_node_counts.values()), v.focus_node_count, what)
+    case.assertEqual(v.severity_counts, fresh.severity_counts, what)
+    case.assertEqual(v.severity_counts, collections.Counter(r.severity for r in v.results), what)
     case.assertEqual(v.conforms, fresh.conforms, what)
 
 
@@ -398,6 +402,91 @@ class ShaclApiTests(unittest.TestCase):
         self.assertEqual(changes, shacl.ValidationChanges(v2.version_id, tuple(v2.results), (r,)))
         self.assertEqual(v2.changes(v1), shacl.ValidationChanges(v1.version_id, (r,), tuple(v2.results)))
         self.assertEqual(v2.changes(v2), shacl.ValidationChanges(v2.version_id, (), ()))
+
+    def test_counts_checks_and_explanations(self) -> None:
+        shapes = shacl.Shapes(
+            PREFIXES
+            + """
+            ex:S sh:targetClass ex:Person ; sh:property ex:Knows . ex:Typo sh:targetClass ex:Persn ; sh:class ex:C .
+            ex:Knows sh:path ex:knows ; sh:node ex:Named ; sh:severity sh:Warning .
+            ex:Named sh:property ex:Name . ex:Name sh:path ex:name ; sh:minCount 1 .
+            ex:Off sh:deactivated true ; sh:targetNode ex:a ; sh:class ex:C ."""
+        )
+        data = rdf.parse(PREFIXES + "ex:a a ex:Person ; ex:knows ex:b , ex:c . ex:c ex:name 1 .", "turtle")
+        v = shacl.validator(data, shapes)
+        self.assertEqual(v.focus_node_counts, {EX + "S": 1, EX + "Typo": 0})
+        self.assertEqual(v.severity_counts, {shacl.WARNING: 1})
+        self.assertEqual(v.severity_counts[shacl.VIOLATION], 0)
+        (r,) = v.results
+        self.assertEqual((r.source_shape, r.value), (EX + "Knows", EX + "b"))
+        missing = v.check(EX + "b", EX + "Named")
+        self.assertIsInstance(missing, list)
+        self.assertEqual([(x.focus_node, x.path, x.value) for x in missing], [(EX + "b", EX + "name", None)])
+        self.assertEqual(v.explain(r), missing)
+        self.assertEqual(v.explain(missing[0]), [])
+        self.assertEqual(v.check(EX + "c", EX + "Named"), [])
+        self.assertEqual(v.check(EX + "a", EX + "Off"), [])
+        self.assertEqual(v.check('"text"', EX + "Typo")[0].value, '"text"')
+        for node, shape in ((EX + "a", EX + "None"), (EX + "a", EX + "Person"), ("no term", EX + "Named")):
+            with self.assertRaises(cg.InvalidValueError):
+                v.check(node, shape)
+        with self.assertRaises(cg.InvalidValueError):
+            v.explain(r._replace(source_shape=EX + "None"))
+        with self.assertRaisesRegex(TypeError, "ValidationResult"):
+            v.explain(tuple(r))  # type: ignore[arg-type]
+        for details, expected in ((False, 0), (True, 1)):
+            triples = rdf.triples(v.report(details=details))
+            self.assertEqual(sum(t.predicate == shacl.SH + "detail" for t in triples), expected)
+            (formed,) = [t.object for t in triples if t.predicate == shacl.SH + "shapesGraphWellFormed"]
+            self.assertEqual(rdf.term(formed).value, "true")
+
+    def test_imports_equal_one_document_with_all_of_them(self) -> None:
+        a = "<urn:a> owl:imports <urn:b>, <urn:c> . ex:A sh:targetClass ex:P ; sh:node ex:B , ex:C ; sh:property ex:D ."
+        b = "<urn:b> owl:imports <urn:d> . ex:B sh:property [ sh:path ex:b ; sh:minCount 1 ] ."
+        c = "<> owl:imports <urn:d> , <urn:a> . ex:C sh:property [ sh:path ex:c ; sh:minCount 1 ] ."
+        d = "ex:D sh:path ex:d ; sh:minCount 1 ."
+        prefixes = f"{PREFIXES} @prefix owl: <{rdf.OWL}> .\n"
+        data = rdf.parse(PREFIXES + "ex:x a ex:P . ex:y a ex:P ; ex:b 1 . ex:z a ex:P ; ex:d 1 .", "turtle")
+        whole = shacl.Shapes(prefixes + "".join(part[part.find("ex:") :] for part in (a, b, c, d)))
+        self.assertEqual(whole.missing_imports, [])
+        expected = ours(shacl.validator(data, whole))
+        self.assertGreater(len(expected), 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "d.nt"
+            path.write_text(rdf.serialize(rdf.parse(prefixes + d, "turtle"), "ntriples"), encoding="utf-8")
+            imports: dict[str, Any] = {
+                "urn:b": rdf.parse(prefixes + b, "turtle"),
+                "urn:c": (prefixes + c).encode(),
+                "urn:d": path,
+                "urn:unused": shacl.Shapes(""),
+            }
+            joined = shacl.Shapes(prefixes + a, imports=imports)
+            from_snapshot = shacl.Shapes(rdf.parse(prefixes + a, "turtle"), imports=imports)
+        # An import that brings its own along.
+        own = shacl.Shapes(prefixes + b, imports={"urn:d": prefixes + d})
+        with_own = shacl.Shapes(prefixes + a, imports={"urn:b": own, "urn:c": prefixes + c})
+        for shapes in (joined, from_snapshot, with_own):
+            self.assertEqual(shapes.missing_imports, [])
+            self.assertEqual(shapes.targeted_shapes, whole.targeted_shapes)
+            self.assertEqual(shapes.shape_count, whole.shape_count)
+            self.assertEqual(ours(shacl.validator(data, shapes)), expected)
+        self.assertEqual(shacl.Shapes(prefixes + b).missing_imports, ["urn:d"])
+        with self.assertRaisesRegex(cg.InvalidValueError, r"imports that were not given: urn:b, urn:c"):
+            shacl.Shapes(prefixes + a)
+        # With a base the document is the graph that its imports import back, whatever it says of itself.
+        listed = prefixes + "[] owl:imports <urn:b> . ex:A sh:targetNode ex:x ; sh:path (ex:b ex:c) ; sh:minCount 1 ."
+        back = prefixes + "<urn:b> owl:imports <urn:a> ."
+        for given in ({"urn:b": back}, {"urn:a": listed, "urn:b": back}):
+            shapes = shacl.Shapes(listed, base="urn:a", imports=given)
+            self.assertEqual((shapes.missing_imports, shapes.shape_count), ([], 1))
+        with self.assertRaisesRegex(cg.InvalidValueError, "not an absolute IRI"):
+            shacl.Shapes(prefixes + d, imports={"b": prefixes + b})
+        with self.assertRaises(cg.RdfSyntaxError):
+            shacl.Shapes(prefixes + d, imports={"urn:b": "ex:"})
+        wrong: Any
+        for wrong in ([("urn:b", b)], {1: b}, {"urn:b": 1}):
+            with self.assertRaises(TypeError):
+                shacl.Shapes(prefixes + d, imports=wrong)
 
     def test_query_limit_survives_moves_and_a_failed_update(self) -> None:
         shapes = shacl.Shapes(
@@ -635,6 +724,10 @@ class ShaclApiTests(unittest.TestCase):
                 self.assertEqual(shacl.validator(data, shapes).results, expected)
             with self.assertRaisesRegex(cg.RdfSyntaxError, "loading remote context failed"):
                 shacl.Shapes(path, base=base)
+            # The options are for the import if the shapes graph is a snapshot.
+            importing = rdf.parse(f"<urn:a> <{rdf.OWL}imports> <{base}> .", "turtle")
+            shapes = shacl.Shapes(importing, contexts={url: {"@context": terms}}, imports={base: path})
+            self.assertEqual(shacl.validator(data, shapes).results, expected)
 
         # The direction of a text is lost, or a part of its datatype.
         directed = json.dumps(body).replace('"@language": "ar"', '"@language": "ar", "@direction": "rtl"')
@@ -955,6 +1048,23 @@ class EntailmentTests(unittest.TestCase):
         followed = v.at(ahead)
         self.assertEqual((followed.results, followed.stats), (moved.results, moved.stats))
         self.assertEqual([x.focus_node for x in v.changes(followed).removed], [EX + "ann"])
+        # So does a history, from the first version of the reasoner's snapshot.
+        past = shacl.history(ahead, shapes, policy="dynamic")
+        self.assertEqual(
+            [(s.row, s.since, s.until) for s in past.spans],
+            [
+                (tuple(v.results), first.version_id, second.version_id),
+                (tuple(moved.results), second.version_id, None),
+            ],
+        )
+        self.assertEqual((past.stats["versions"], past.stats["incremental"]), (2, 1))
+        self.assertEqual(shacl.history(second, shapes).spans, ())
+        (late,) = shacl.history(ahead, shapes, since=second.version_id).spans
+        self.assertEqual(late.row, tuple(moved.results))
+        needy = shacl.Shapes(PREFIXES + "ex:shapes sh:entailment <http://www.w3.org/ns/entailment/RDFS> .")
+        self.assertEqual(shacl.history(ahead, needy).spans, ())
+        with self.assertRaisesRegex(cg.InvalidValueError, "entailment"):
+            shacl.history(second, needy)
         # With another policy the reasoner of the same version takes the place of the first one.
         kept = v.at(r.with_policy("conservative")).reasoner
         assert kept is not None
@@ -976,6 +1086,8 @@ class EntailmentTests(unittest.TestCase):
             v.at(ontology.reasoner(rdf.parse(doc, "turtle"), "rdfs"))
         with self.assertRaisesRegex(cg.InvalidValueError, "leave graph out"):
             shacl.validator(r, shapes, graph="urn:g")
+        with self.assertRaisesRegex(cg.InvalidValueError, "leave graph out"):
+            shacl.history(r, shapes, graph="urn:g")
         with self.assertRaises(cg.InvalidValueError):
             shacl.validator(r, shapes, policy="eager")  # type: ignore[arg-type]
         for wrong in (v, shapes, None):
@@ -983,6 +1095,30 @@ class EntailmentTests(unittest.TestCase):
                 v.at(wrong)  # type: ignore[arg-type]
             with self.assertRaises(TypeError):
                 shacl.validator(wrong, shapes)  # type: ignore[arg-type]
+
+    def test_validators_see_what_rules_of_ones_own_derive(self) -> None:
+        shapes = shacl.Shapes(
+            PREFIXES + "ex:S sh:targetClass ex:Tutor ; sh:property [ sh:path ex:name ; sh:minCount 1 ] ."
+        )
+        # No profile can say that only who is not retired counts.
+        rules = f"""@prefix ex: <{EX}>.
+            t(X, rdf:type, ex:Tutor) :- t(X, ex:teaches, _), not triple(X, rdf:type, ex:Retired)."""
+        start = rdf.parse(f"{PREFIXES} ex:ann ex:teaches ex:logic . ex:bob ex:teaches ex:law .", "turtle")
+        for policy in ("conservative", "dynamic"):
+            r = ontology.reasoner(start, "rdfs", policy=policy, rules=rules)
+            v = shacl.validator(r, shapes, policy=policy)
+            self.assertEqual([x.focus_node for x in v.results], [EX + "ann", EX + "bob"])
+            g = start.branch()
+            rdf.load_into(
+                g, f"{PREFIXES} ex:ann ex:teaches ex:logic . ex:bob ex:teaches ex:law ; a ex:Retired .", "turtle"
+            )
+            moved = v.at(g.commit("Bob retires"))
+            self.assertEqual([x.focus_node for x in moved.results], [EX + "ann"])
+            assert moved.reasoner is not None
+            self.assertEqual(shacl.validator(moved.reasoner.materialize(), shapes).results, moved.results)
+            for other in (ontology.reasoner(start, "rdfs"), ontology.reasoner(start, "rdfs", rules=rules + " ")):
+                with self.assertRaisesRegex(cg.IndexMismatchError, "different rules of one's own"):
+                    v.at(other)
 
     def test_random_histories_equal_the_validation_of_materialized_snapshots(self) -> None:
         shapes = shacl.Shapes(SHAPES)
@@ -1145,6 +1281,55 @@ class PyshaclOracleTests(unittest.TestCase):
         self.assertGreater(results, 1000)
         # Every component of SHACL Core but sh:property (whose results are its shapes') occurs.
         self.assertEqual(len(components), 28, sorted(components))
+
+    def test_pyshacl_agrees_on_why_nested_shapes_fail(self) -> None:
+        """pyshacl gives details of ``sh:node`` only, and those of details."""
+        assert rdflib is not None and pyshacl is not None
+        logging.getLogger("rdflib").setLevel(logging.CRITICAL)  # ill-typed literals on purpose
+        sh = rdflib.Namespace(shacl.SH)
+        text = (
+            SHAPES
+            + """
+            ex:Outer sh:targetSubjectsOf ex:friend , ex:knows ; sh:property ex:Mates ; sh:node ex:Friendly .
+            ex:Mates sh:path ex:knows ; sh:node ex:Friendly .
+            ex:Friendly sh:property ex:Friends , ex:Age , ex:Known .
+        """
+        )
+        shapes_graph = rdflib.Graph().parse(data=text, format="turtle")
+        shapes = shacl.Shapes(text)
+        rnd = random.Random(29)
+        Why = tuple[str, str, str, frozenset[Any]]
+        node = shacl.SH + "NodeConstraintComponent"
+        seen = nested = 0
+
+        def why(v: shacl.Validator, r: shacl.ValidationResult) -> Why:
+            nonlocal nested
+            inside = frozenset(why(v, x) for x in v.explain(r)) if r.constraint_component == node else frozenset()
+            nested += any(x[3] for x in inside)
+            shape = "" if r.source_shape.startswith("_:") else r.source_shape
+            return r.focus_node + " " + (r.value or ""), shape, r.constraint_component, inside
+
+        def theirs(report: rdflib.Graph, r: rdflib.term.Node) -> Why:
+            value, shape = report.value(r, sh.value), report.value(r, sh.sourceShape)
+            return (
+                _term(report.value(r, sh.focusNode)) + " " + ("" if value is None else _term(value)),
+                "" if isinstance(shape, rdflib.BNode) else str(shape),
+                str(report.value(r, sh.sourceConstraintComponent)),
+                frozenset(theirs(report, x) for x in report.objects(r, sh.detail)),
+            )
+
+        for i in range(some(30)):
+            data = "\n".join(random_triples(rnd)) + "\n"
+            v = shacl.validator(rdf.parse(data, "ntriples"), shapes)
+            g = rdflib.Graph().parse(data=data, format="nt")
+            _, report, _ = pyshacl.validate(g, shacl_graph=shapes_graph, allow_infos=True, allow_warnings=True)
+            assert isinstance(report, rdflib.Graph)
+            root = report.value(predicate=rdflib.RDF.type, object=sh.ValidationReport)
+            expected = {theirs(report, r) for r in report.objects(root, sh.result)}
+            self.assertEqual({why(v, r) for r in v.results}, expected, f"graph {i}:\n{data}")
+            seen += sum(bool(x[3]) for x in expected)
+        self.assertGreater(seen, some(100))
+        self.assertGreater(nested, some(20))
 
     def test_pyshacl_agrees_on_the_entailments_of_random_data(self) -> None:
         """pyshacl extends the data by owlrl's closure and validates that."""

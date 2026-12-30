@@ -21,12 +21,13 @@ use crate::algorithms::frozen::{Frozen, Rows};
 use crate::attrs::{Attrs, Value, check_value, empty_attrs};
 use crate::cancel::{self, Large, Ticker};
 use crate::error::{AttrTarget, Error, Result};
-use crate::lookup::{self, Kind, Lookups};
+use crate::lookup::{self, Change, Kind, Lookups, Place};
 use crate::once::Once;
 use crate::pvec::{CopyStats, PVec, Slot};
+use crate::resolve::Times;
 use crate::sha256::{Sha256, hex};
 use crate::slots::{NodeRanks, PerNode, Slots};
-use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
+use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable, pair};
 use crate::version::{
     CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, Own, Tentative,
     VersionId, VersionMeta, is_descendant, kept_beyond, walk_back,
@@ -193,7 +194,7 @@ pub(crate) struct GraphState {
     /// Which blank nodes occur other than as nodes, for the next SPARQL update that has to know. It
     /// describes this version or an earlier one.
     pub(crate) places: Option<Arc<crate::sparql::places::Places>>,
-    /// The indexes of `node_attrs` that lookups have asked for so far (see [`crate::lookup`]).
+    /// The indexes of attributes that lookups have asked for so far (see [`crate::lookup`]).
     pub(crate) lookups: Lookups,
 }
 
@@ -290,13 +291,18 @@ impl GraphState {
         nodes
     }
 
+    /// Whether so many of the handles below `bound` are nodes of this version that it pays to go
+    /// through all of them.
+    pub(crate) fn is_dense(&self) -> bool {
+        self.bound <= self.node_count().saturating_mul(DENSE_BUILD_FACTOR)
+    }
+
     /// The lineage's ID-rank table ([`SymbolTable::ranks`]) if it covers this version. If not and
     /// `compute` is set, the table is extended, unless most handles it would rank are no nodes of
     /// this version (as on a small branch after a sibling interned many IDs): then the caller
     /// orders the nodes by comparing their IDs.
     pub(crate) fn ranks(&self, symbols: &SymbolTable, compute: bool) -> Option<Arc<[u32]>> {
-        let dense = self.bound <= self.node_count().saturating_mul(DENSE_BUILD_FACTOR);
-        symbols.ranks(self.bound, compute && dense)
+        symbols.ranks(self.bound, compute && self.is_dense())
     }
 }
 
@@ -376,6 +382,14 @@ struct Pending {
 }
 
 impl Pending {
+    /// The changes of attributes, with the values before them.
+    fn attrs(&self) -> impl Iterator<Item = Change<'_>> {
+        let nodes = self.node_attrs.iter();
+        let nodes = nodes.map(|((node, key), (before, _))| (Place::Node(*node), key, before));
+        let edges = self.edge_attrs.iter();
+        nodes.chain(edges.map(|(((u, v), key), (before, _))| (Place::Edge(*u, *v), key, before)))
+    }
+
     fn node(&mut self, h: Handle, before: bool, after: bool) {
         self.nodes
             .entry(h)
@@ -862,13 +876,7 @@ impl Graph {
             let parent = self.parent.as_ref().zip(self.pending.as_ref());
             // (During a transaction, the pending changes are not all since the parent.)
             let parent = parent.filter(|_| self.mode != EditMode::Transaction);
-            let parent = parent.map(|(version, pending)| {
-                let changes = move || {
-                    let changes = pending.node_attrs.iter();
-                    changes.map(|((node, key), (before, _))| (*node, key, before))
-                };
-                (version, changes)
-            });
+            let parent = parent.map(|(version, pending)| (version, || pending.attrs()));
             lookup::of_workspace(&mut self.state, kinds, parent, &self.lineage);
         }
         self.state.clone()
@@ -944,10 +952,10 @@ impl Graph {
 
     #[inline]
     pub(crate) fn key(&self, u: Handle, v: Handle) -> (Handle, Handle) {
-        if self.lineage.directed || u <= v {
+        if self.lineage.directed {
             (u, v)
         } else {
-            (v, u)
+            pair(u, v)
         }
     }
 
@@ -1010,7 +1018,7 @@ impl Graph {
             let old = self.state.node_attr_map(h).cloned();
             let order = |a: Handle, b: Handle| names.get(a).cmp(names.get(b));
             let lookups = &mut self.state.lookups;
-            lookups.change(h, old.as_deref(), attrs.as_deref(), &order);
+            lookups.change(Place::Node(h), old.as_deref(), attrs.as_deref(), &order);
         }
         self.state.node_attrs.set(h as usize, attrs, &mut copies);
         self.storage.trie_nodes_copied += copies.copied;
@@ -1027,6 +1035,21 @@ impl Graph {
         changes: &[(Handle, Option<Arc<Attrs>>)],
     ) {
         debug_assert!(changes.windows(2).all(|w| w[0].0 < w[1].0));
+        if self.state.lookups.of_edges() {
+            let names = self.lineage.symbols.view();
+            let order = |a: Handle, b: Handle| names.get(a).cmp(names.get(b));
+            for (second, attrs) in changes {
+                let edge = (owner, *second);
+                let old = self.state.edge_attr_map(edge).cloned();
+                let lookups = &mut self.state.lookups;
+                lookups.change(
+                    Place::Edge(owner, *second),
+                    old.as_deref(),
+                    attrs.as_deref(),
+                    &order,
+                );
+            }
+        }
         let mut rest: &[(Handle, Arc<Attrs>)] = self
             .state
             .edge_attrs
@@ -1435,40 +1458,48 @@ impl Graph {
     /// error in input order (unknown endpoint, missing edge, then a duplicate of an earlier
     /// edge).
     fn resolve_existing_edges(&self, edges: &[(&str, &str)]) -> Result<Vec<(Handle, Handle, u64)>> {
-        let ticker = Ticker::new();
         let names = self.lineage.symbols.view();
         let ends: Vec<&str> = edges.iter().flat_map(|&(u, v)| [u, v]).collect();
-        let known = self.lineage.symbols.lookup_many(&ends);
-        let present = |h: &Option<Handle>| h.filter(|&h| self.state.contains(h));
-        let mut resolved = Vec::new();
-        let mut first_error = None;
-        for (i, &(u, v)) in edges.iter().enumerate() {
+        self.resolve_edges(&ends, |i, hu, hv| {
+            let (u, v) = edges[i];
+            self.state
+                .edge_weight(hu, hv, &names)
+                .ok_or_else(|| Error::EdgeNotFound(u.into(), v.into()))
+        })
+    }
+
+    /// Resolves the end nodes of a batch of edges: `ends` holds both of the first edge, then both
+    /// of the second one, and so on. `weigh` gets the position of an edge and its ends, and says
+    /// its weight or what is wrong with it. The first error in input order is reported: an unknown
+    /// endpoint, that of `weigh`, then a duplicate of an earlier edge.
+    fn resolve_edges(
+        &self,
+        ends: &[&str],
+        weigh: impl Fn(usize, Handle, Handle) -> Result<u64>,
+    ) -> Result<Vec<(Handle, Handle, u64)>> {
+        let ticker = Ticker::new();
+        let known = self.lineage.symbols.lookup_many(ends);
+        let present = |i: usize| {
+            known[i]
+                .filter(|&h| self.state.contains(h))
+                .ok_or_else(|| Error::NodeNotFound(ends[i].into()))
+        };
+        let count = ends.len() / 2;
+        let mut resolved = Vec::with_capacity(count);
+        let checked = (0..count).try_for_each(|i| {
             ticker.tick();
-            let (Some(hu), Some(hv)) = (present(&known[2 * i]), present(&known[2 * i + 1])) else {
-                let missing = if present(&known[2 * i]).is_none() {
-                    u
-                } else {
-                    v
-                };
-                first_error = Some(Error::NodeNotFound(missing.into()));
-                break;
-            };
-            match self.state.edge_weight(hu, hv, &names) {
-                Some(w) => resolved.push((hu, hv, w)),
-                None => {
-                    first_error = Some(Error::EdgeNotFound(u.into(), v.into()));
-                    break;
-                }
-            }
-        }
+            let (hu, hv) = (present(2 * i)?, present(2 * i + 1)?);
+            resolved.push((hu, hv, weigh(i, hu, hv)?));
+            Ok(())
+        });
+        // A duplicate among the edges before the first other error comes earlier in input order.
         if let Some(d) = first_duplicate(resolved.iter().map(|&(u, v, _)| self.key(u, v))) {
-            let (u, v) = edges[d];
-            return Err(Error::DuplicateEdge(u.into(), v.into()));
+            return Err(Error::DuplicateEdge(
+                ends[2 * d].into(),
+                ends[2 * d + 1].into(),
+            ));
         }
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(resolved),
-        }
+        checked.map(|()| resolved)
     }
 
     /// Removes a node, all incident edges and their attributes. Re-adding the same ID later
@@ -1519,44 +1550,20 @@ impl Graph {
 
     /// [`Graph::add_edges`] under the conditions of [`Graph::insert_nodes`].
     pub(crate) fn insert_named_edges(&mut self, edges: &[(&str, &str, u64)]) -> Result<()> {
-        let ticker = Ticker::new();
         if edges.is_empty() {
             return Ok(());
         }
         let names = self.lineage.symbols.view();
-        let ends: Vec<&str> = edges.iter().flat_map(|&(u, v, _)| [u, v]).collect();
-        let known = self.lineage.symbols.lookup_many(&ends);
-        let present = |h: &Option<Handle>| h.filter(|&h| self.state.contains(h));
         // Without any edge in the version, no edge can already exist.
         let check_existing = self.state.edge_count > 0;
-        let mut resolved: Vec<(Handle, Handle, u64)> = Vec::with_capacity(edges.len());
-        let mut first_error = None;
-        for (i, &(u, v, w)) in edges.iter().enumerate() {
-            ticker.tick();
-            let (Some(hu), Some(hv)) = (present(&known[2 * i]), present(&known[2 * i + 1])) else {
-                let missing = if present(&known[2 * i]).is_none() {
-                    u
-                } else {
-                    v
-                };
-                first_error = Some(Error::NodeNotFound(missing.into()));
-                break;
-            };
+        let ends: Vec<&str> = edges.iter().flat_map(|&(u, v, _)| [u, v]).collect();
+        let resolved = self.resolve_edges(&ends, |i, hu, hv| {
+            let (u, v, weight) = edges[i];
             if check_existing && self.state.edge_weight(hu, hv, &names).is_some() {
-                first_error = Some(Error::EdgeExists(u.into(), v.into()));
-                break;
+                return Err(Error::EdgeExists(u.into(), v.into()));
             }
-            resolved.push((hu, hv, w));
-        }
-        drop(known);
-        // A duplicate among the edges before the first other error comes earlier in input order.
-        if let Some(d) = first_duplicate(resolved.iter().map(|&(u, v, _)| self.key(u, v))) {
-            let (u, v, _) = edges[d];
-            return Err(Error::DuplicateEdge(u.into(), v.into()));
-        }
-        if let Some(e) = first_error {
-            return Err(e);
-        }
+            Ok(weight)
+        })?;
         self.insert_edges(&resolved, &names);
         Ok(())
     }
@@ -1864,19 +1871,10 @@ impl Graph {
             let h = (group[0].0 >> 32) as Handle;
             let sets = group.iter().map(|&(_, i)| (plan.name(i), &items[i].2));
             let current = self.state.node_attr_map(h).cloned();
-            if holds_all(current.as_deref(), sets.clone()) {
-                // Same values: a net-zero edit that keeps the stored map shared.
-                for (key, value) in sets {
-                    self.note_node_attr(h, key.clone(), Some(value.clone()), Some(value.clone()));
-                }
-                continue;
+            let note = |key, before, after| self.note_node_attr(h, key, before, after);
+            if let Some(map) = assigned(current.as_deref(), sets, note) {
+                self.write_node_attrs(h, Some(Arc::new(map)));
             }
-            let mut map = current.map_or_else(Attrs::new, |m| (*m).clone());
-            for (key, value) in sets {
-                let before = map.insert(key.clone(), value.clone());
-                self.note_node_attr(h, key.clone(), before, Some(value.clone()));
-            }
-            self.write_node_attrs(h, Some(Arc::new(map)));
         }
         Ok(())
     }
@@ -1910,22 +1908,8 @@ impl Graph {
             ticker.tick();
             let (id, key) = (id.as_ref(), key.as_ref());
             let h = self.resolve(id)?;
-            if !self
-                .state
-                .node_attr_map(h)
-                .is_some_and(|m| m.contains_key(key))
-            {
-                return Err(Error::AttributeNotFound {
-                    target: node_target(id),
-                    key: key.into(),
-                });
-            }
-            if !seen.insert((h, key)) {
-                return Err(Error::DuplicateAttribute {
-                    target: node_target(id),
-                    key: key.into(),
-                });
-            }
+            let attrs = self.state.node_attr_map(h);
+            check_removal(attrs, key, seen.insert((h, key)), || node_target(id))?;
             plan.entry(h).or_default().push(key.into());
         }
         drop(seen);
@@ -2011,19 +1995,10 @@ impl Graph {
                 let edge = (owner, group[0].0 as Handle);
                 let sets = group.iter().map(|&(_, i)| (plan.name(i), &items[i].3));
                 let current = self.state.edge_attr_map(edge).cloned();
-                if holds_all(current.as_deref(), sets.clone()) {
-                    // Same values: a net-zero edit that keeps the stored map shared.
-                    for (key, value) in sets {
-                        let value = Some(value.clone());
-                        self.note_edge_attr(edge, key.clone(), value.clone(), value);
-                    }
+                let note = |key, before, after| self.note_edge_attr(edge, key, before, after);
+                let Some(map) = assigned(current.as_deref(), sets, note) else {
                     continue;
-                }
-                let mut map = current.map_or_else(Attrs::new, |m| (*m).clone());
-                for (key, value) in sets {
-                    let before = map.insert(key.clone(), value.clone());
-                    self.note_edge_attr(edge, key.clone(), before, Some(value.clone()));
-                }
+                };
                 #[cfg(test)]
                 work::add(&work::EDGE_ATTRS_WRITTEN, map.len());
                 maps.push((edge.1, Some(Arc::new(map))));
@@ -2063,22 +2038,8 @@ impl Graph {
             ticker.tick();
             let (u, v, key) = (u.as_ref(), v.as_ref(), key.as_ref());
             let edge = self.resolve_edge(u, v)?;
-            if !self
-                .state
-                .edge_attr_map(edge)
-                .is_some_and(|m| m.contains_key(key))
-            {
-                return Err(Error::AttributeNotFound {
-                    target: edge_target(u, v),
-                    key: key.into(),
-                });
-            }
-            if !seen.insert((edge, key)) {
-                return Err(Error::DuplicateAttribute {
-                    target: edge_target(u, v),
-                    key: key.into(),
-                });
-            }
+            let attrs = self.state.edge_attr_map(edge);
+            check_removal(attrs, key, seen.insert((edge, key)), || edge_target(u, v))?;
             plan.entry(edge).or_default().push(key.into());
         }
         drop(seen);
@@ -2138,7 +2099,7 @@ impl Graph {
 
     /// Like [`Graph::commit`], with a caller-supplied timestamp (any `i64` scale, for example
     /// Unix milliseconds; Chronograph never reads a clock). Timestamps must not decrease along
-    /// history: `InvalidArgument` if `timestamp` is earlier than the parent's time (its own
+    /// history: [`Error::TimeOrder`] if `timestamp` is earlier than the parent's time (its own
     /// timestamp or that of its nearest timestamped ancestor), and then nothing changes. See
     /// [`Snapshot::as_of`].
     pub fn commit_at(&mut self, message: &str, timestamp: i64) -> Result<Snapshot> {
@@ -2158,12 +2119,22 @@ impl Graph {
             && let Some(timestamp) = timestamp
             && timestamp < previous
         {
-            return Err(Error::InvalidArgument(format!(
-                "timestamp {timestamp} is earlier than {previous}, the time of the parent \
-                 version; timestamps must not decrease along history"
-            )));
+            return Err(Error::TimeOrder {
+                version: None,
+                timestamp,
+                parent: previous,
+            });
         }
         Ok(self.seal(message, timestamp, after))
+    }
+
+    /// The timestamp of a commit made now that asks for `timestamp`.
+    pub(crate) fn time_for(&self, timestamp: Option<i64>, times: Times) -> Option<i64> {
+        let parent = self.parent.as_ref().and_then(|p| p.time());
+        match times {
+            Times::Keep => timestamp,
+            Times::Move => timestamp.map(|own| parent.map_or(own, |parent| own.max(parent))),
+        }
     }
 
     /// [`Graph::commit`], or [`Graph::commit_at`], if `then` succeeds with the version. If it fails or
@@ -2174,6 +2145,7 @@ impl Graph {
         &mut self,
         message: &str,
         timestamp: Option<i64>,
+        times: Times,
         then: impl FnOnce(&Snapshot) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
         let mut committed = Graph {
@@ -2189,6 +2161,7 @@ impl Graph {
             tentative: self.tentative.clone(),
             mode: self.mode,
         };
+        let timestamp = committed.time_for(timestamp, times);
         let version = committed.commit_again(message, timestamp, None)?;
         let out = then(&version)?;
         *self = committed;
@@ -2405,12 +2378,50 @@ fn restore(map: &mut Attrs, key: &Arc<str>, value: &Option<Value>) {
     }
 }
 
-/// Whether `map` already holds every assignment of `sets` (exact value equality).
-fn holds_all<'a>(
+/// `map` with the assignments of `sets`, or `None` if it holds them all already (exact value
+/// equality), so that the stored map stays shared. `note` hears of each assignment, also of one
+/// that changes nothing, with the value before and after it.
+fn assigned<'a>(
     map: Option<&Attrs>,
-    mut sets: impl Iterator<Item = (&'a Arc<str>, &'a Value)>,
-) -> bool {
-    sets.all(|(key, value)| map.and_then(|m| m.get(key)) == Some(value))
+    sets: impl Iterator<Item = (&'a Arc<str>, &'a Value)> + Clone,
+    mut note: impl FnMut(Arc<str>, Option<Value>, Option<Value>),
+) -> Option<Attrs> {
+    let held = |(key, value)| map.and_then(|m| m.get(key)) == Some(value);
+    if sets.clone().all(held) {
+        for (key, value) in sets {
+            note(key.clone(), Some(value.clone()), Some(value.clone()));
+        }
+        return None;
+    }
+    let mut map = map.cloned().unwrap_or_default();
+    for (key, value) in sets {
+        let before = map.insert(key.clone(), value.clone());
+        note(key.clone(), before, Some(value.clone()));
+    }
+    Some(map)
+}
+
+/// Whether a batch may remove `key` from `attrs`: it must be set, and be named for the `first`
+/// time.
+fn check_removal(
+    attrs: Option<&Arc<Attrs>>,
+    key: &str,
+    first: bool,
+    target: impl FnOnce() -> AttrTarget,
+) -> Result<()> {
+    if !attrs.is_some_and(|m| m.contains_key(key)) {
+        return Err(Error::AttributeNotFound {
+            target: target(),
+            key: key.into(),
+        });
+    }
+    if !first {
+        return Err(Error::DuplicateAttribute {
+            target: target(),
+            key: key.into(),
+        });
+    }
+    Ok(())
 }
 
 impl Snapshot {
@@ -2512,10 +2523,17 @@ impl Snapshot {
         }
         let lineage = self.inner.lineage.clone();
         let names = lineage.symbols.view();
+        let mut state = self.content();
+        // The IDs of an attempt leave the lineage with its last version, but an index that has seen them would
+        // go on comparing with their handles (see `lookup`).
+        let kept = self.inner.tentative.as_ref().is_none_or(|t| t.is_kept());
+        if !kept {
+            state.lookups = Lookups::default();
+        }
         let mut g = Graph {
             lineage: lineage.clone(),
             parent: None,
-            state: self.content(),
+            state,
             pending: None,
             dirty: false,
             storage: StorageStats::default(),
@@ -2575,7 +2593,7 @@ pub(crate) struct SnapshotInner {
     /// How many adjacency lists queries have read without it.
     lists_read: AtomicU64,
     /// The SPARQL index of edge keys and annotations, built on first use.
-    pub(crate) sparql: Once<Arc<crate::sparql::store::Index>>,
+    pub(crate) sparql: Once<Arc<crate::sparql::index::Index>>,
 }
 
 /// An immutable, committed version of a graph.
@@ -2663,9 +2681,14 @@ impl Snapshot {
     /// The content of this version with all the indexes it has by now.
     fn content(&self) -> GraphState {
         GraphState {
-            lookups: lookup::lock(&self.inner.lookups).clone(),
+            lookups: self.lookups(),
             ..self.inner.state.clone()
         }
+    }
+
+    /// The indexes that this version has by now.
+    pub(crate) fn lookups(&self) -> Lookups {
+        lookup::lock(&self.inner.lookups).clone()
     }
 
     /// The content of this version with the indexes of `kinds`, which it keeps.
@@ -3499,6 +3522,8 @@ mod tests {
             pub(crate) static ATTRIBUTE_MAPS_COMPARED: Cell<usize> = const { Cell::new(0) };
             /// Slots of the ID-rank tables computed for a lineage.
             pub(crate) static RANK_SLOTS: Cell<usize> = const { Cell::new(0) };
+            /// Handles put in the order of their IDs for a walk that may stop early.
+            pub(crate) static HANDLES_ORDERED: Cell<usize> = const { Cell::new(0) };
             pub(crate) static RANK_COMPARISONS: Cell<usize> = const { Cell::new(0) };
             pub(crate) static ENDPOINT_SEARCHES: Cell<usize> = const { Cell::new(0) };
             /// Slots of the maps from handles to the node indexes of dense views.
@@ -3529,6 +3554,8 @@ mod tests {
             pub(crate) static BUCKET_VIEWS: Cell<usize> = const { Cell::new(0) };
             /// Blocks compared with a position to find the entry there.
             pub(crate) static BLOCKS_COMPARED: Cell<usize> = const { Cell::new(0) };
+            /// Variables added to what is in scope in a group of a SPARQL query.
+            pub(crate) static SCOPE_VARIABLES: Cell<usize> = const { Cell::new(0) };
             /// Predecessors examined to extract a cycle after a failed topological sort.
             pub(crate) static CYCLE_PROBES: Cell<usize> = const { Cell::new(0) };
         }

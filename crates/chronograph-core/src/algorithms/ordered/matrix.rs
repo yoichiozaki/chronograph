@@ -1,7 +1,7 @@
 //! Shortest paths between all nodes in tables.
 
 use super::{Cost, NO_NODE, Neighbors, Total};
-use crate::algorithms::check_dense;
+use crate::algorithms::memory::{check_dense, reserve, square};
 use crate::cancel::Ticker;
 use crate::error::Result;
 
@@ -26,8 +26,8 @@ pub fn floyd_warshall<C: Cost>(g: Neighbors<'_>, costs: &[C]) -> Result<Option<A
     let n = g.node_count();
     check_dense(n, n, size_of::<Option<C::Sum>>() + 2 * size_of::<u32>())?;
     let zero = C::Sum::default();
-    let mut distances: Vec<Option<C::Sum>> = vec![None; n * n];
-    let mut previous = vec![NO_NODE; n * n];
+    let mut distances: Vec<Option<C::Sum>> = square(n, None)?;
+    let mut previous = square(n, NO_NODE)?;
     let mut found = Vec::with_capacity(n);
     for u in 0..n {
         for (&v, &cost) in g.of(u).iter().zip(&costs[g.entries(u)]) {
@@ -61,7 +61,10 @@ pub fn floyd_warshall<C: Cost>(g: Neighbors<'_>, costs: &[C]) -> Result<Option<A
                 let way = C::join(first, rest);
                 match own {
                     Some(own) if way < *own => {}
-                    None if way.into() < Total::Float(f64::INFINITY) => found[u].push(v as u32),
+                    None if way.into() < Total::Float(f64::INFINITY) => {
+                        reserve(&mut found[u], 1, "a list of the nodes that one leads to")?;
+                        found[u].push(v as u32);
+                    }
                     _ => continue,
                 }
                 *own = Some(way);

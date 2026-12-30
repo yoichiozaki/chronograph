@@ -19,10 +19,10 @@ struct Reference {
     negative: bool,
 }
 
-/// The shapes that validating `node` leads to: those its parameters refer to and, for
+/// The shapes that validating a shape leads to: those its parameters refer to and, for
 /// `sh:qualifiedValueShapesDisjoint`, their siblings. A deactivated shape leads to none, because
 /// every node conforms to it. (Values that are no shapes are left to `Compiler::refer`.)
-fn references(g: &Triples, node: &Arc<str>) -> Result<Vec<Reference>> {
+fn references(g: &Triples, Ordered { node, siblings, .. }: &Ordered) -> Result<Vec<Reference>> {
     if g.objects(node, DEACTIVATED).iter().any(|v| &**v == TRUE) {
         return Ok(Vec::new());
     }
@@ -51,15 +51,14 @@ fn references(g: &Triples, node: &Arc<str>) -> Result<Vec<Reference>> {
         QUALIFIED_VALUE_SHAPE
     };
     add(g.objects(node, QUALIFIED_VALUE_SHAPE), parameter, counted);
-    let siblings = siblings(g, node).into_iter().collect();
-    add(siblings, QUALIFIED_VALUE_SHAPES_DISJOINT, true);
+    add(siblings.clone(), QUALIFIED_VALUE_SHAPES_DISJOINT, true);
     Ok(out)
 }
 
 /// The sibling shapes of `node` (section 4.7.3 of the Recommendation) if its qualified value
 /// shape is disjoint with them: the qualified value shapes of the other property shapes of the
 /// shapes that have `node` as a property.
-pub(super) fn siblings(g: &Triples, node: &Arc<str>) -> BTreeSet<Arc<str>> {
+fn siblings(g: &Triples, node: &Arc<str>) -> Vec<Arc<str>> {
     let mut out: BTreeSet<Arc<str>> = BTreeSet::new();
     let disjoint = g.objects(node, QUALIFIED_VALUE_SHAPES_DISJOINT);
     if disjoint.iter().any(|v| &**v == TRUE) {
@@ -72,13 +71,15 @@ pub(super) fn siblings(g: &Triples, node: &Arc<str>) -> BTreeSet<Arc<str>> {
             out.remove(&own);
         }
     }
-    out
+    out.into_iter().collect()
 }
 
-/// A shape and, if it refers to itself, the number of its cycle: the shapes that refer to each other
-/// share one.
+/// A shape in the order of references.
 pub(super) struct Ordered {
     pub(super) node: Arc<str>,
+    /// What [`siblings`] finds, also what is no shape.
+    pub(super) siblings: Vec<Arc<str>>,
+    /// The number of its cycle if it refers to itself: the shapes that refer to each other share one.
     pub(super) cycle: Option<u32>,
 }
 
@@ -100,13 +101,19 @@ pub(super) fn in_order(g: &Triples, roots: &BTreeSet<Arc<str>>) -> Result<Vec<Or
     let mut levels: HashMap<Arc<str>, usize> = HashMap::new();
     let mut indexes: HashMap<Arc<str>, usize> = HashMap::new();
     // The shapes that are not in a finished component yet, in the order of their visits.
-    let mut open: Vec<Arc<str>> = Vec::new();
-    let visit = |node: &Arc<str>, open: &mut Vec<Arc<str>>| -> Result<Visit> {
+    let mut open: Vec<Ordered> = Vec::new();
+    let visit = |node: &Arc<str>, open: &mut Vec<Ordered>| -> Result<Visit> {
         let index = open.len();
-        open.push(node.clone());
+        let shape = Ordered {
+            node: node.clone(),
+            siblings: siblings(g, node),
+            cycle: None,
+        };
+        let references = references(g, &shape)?.into_iter();
+        open.push(shape);
         Ok(Visit {
             node: node.clone(),
-            references: references(g, node)?.into_iter(),
+            references,
             index,
             low: index,
             below: 0,
@@ -144,9 +151,9 @@ pub(super) fn in_order(g: &Triples, roots: &BTreeSet<Arc<str>>) -> Result<Vec<Or
                 let recursive = check_cycle(g, &members)?;
                 let cycle = recursive.then_some(cycles);
                 cycles += u32::from(recursive);
-                for node in members {
-                    levels.insert(node.clone(), below);
-                    out.push(Ordered { node, cycle });
+                for shape in members {
+                    levels.insert(shape.node.clone(), below);
+                    out.push(Ordered { cycle, ..shape });
                 }
             }
             if let Some(parent) = stack.last_mut() {
@@ -168,18 +175,18 @@ pub(super) fn in_order(g: &Triples, roots: &BTreeSet<Arc<str>>) -> Result<Vec<Or
 /// constraints, given that these nodes conform. So a node fails for a reason that can be shown, and
 /// not because its failure is assumed (ShEx defines the same). With a negative reference, that a
 /// node conforms can follow from its not conforming, and proposals differ in what that means.
-fn check_cycle(g: &Triples, members: &[Arc<str>]) -> Result<bool> {
-    let inside: HashSet<&Arc<str>> = members.iter().collect();
+fn check_cycle(g: &Triples, members: &[Ordered]) -> Result<bool> {
+    let inside: HashMap<&Arc<str>, &Ordered> = members.iter().map(|m| (&m.node, m)).collect();
     let mut recursive = false;
     for from in members {
         for r in references(g, from)? {
-            if !inside.contains(&r.shape) {
+            if !inside.contains_key(&r.shape) {
                 continue;
             }
             recursive = true;
             if r.negative {
-                let mut cycle = vec![&**from];
-                let back = way(g, &inside, &r.shape, from)?;
+                let mut cycle = vec![&*from.node];
+                let back = way(g, &inside, &r.shape, &from.node)?;
                 cycle.extend(back.iter().map(|n| &**n));
                 return Err(Error::InvalidArgument(format!(
                     "the shapes graph is recursive through <{}> ({}): whether a node conforms would \
@@ -198,7 +205,7 @@ fn check_cycle(g: &Triples, members: &[Arc<str>]) -> Result<bool> {
 /// The shortest way of references from `from` to `to`, both included, among the shapes `inside`.
 fn way(
     g: &Triples,
-    inside: &HashSet<&Arc<str>>,
+    inside: &HashMap<&Arc<str>, &Ordered>,
     from: &Arc<str>,
     to: &Arc<str>,
 ) -> Result<Vec<Arc<str>>> {
@@ -209,8 +216,8 @@ fn way(
         if node == *to {
             break;
         }
-        for r in references(g, &node)? {
-            if inside.contains(&r.shape) && seen.insert(r.shape.clone()) {
+        for r in references(g, inside[&node])? {
+            if inside.contains_key(&r.shape) && seen.insert(r.shape.clone()) {
                 before.insert(r.shape.clone(), node.clone());
                 queue.push_back(r.shape);
             }

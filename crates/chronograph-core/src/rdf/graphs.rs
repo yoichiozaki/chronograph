@@ -11,6 +11,34 @@ use crate::graph::Snapshot;
 use crate::symbols::Handle;
 use crate::version::VersionMeta;
 
+/// What to write or canonicalize. Merging graphs keeps each triple once and
+/// preserves the identity of blank nodes shared by several graphs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GraphSelection {
+    /// Keep the whole dataset, including graph names.
+    #[default]
+    Dataset,
+    /// Merge every graph into the default graph.
+    Union,
+    /// Merge just these graphs into the default graph.
+    Selected(Graphs),
+}
+
+impl GraphSelection {
+    pub(super) fn contains(&self, name: Option<&super::Term>) -> bool {
+        let Self::Selected(graphs) = self else {
+            return true;
+        };
+        match name {
+            None => graphs.contains(None),
+            Some(term) => match term.as_iri() {
+                Some(iri) => graphs.contains(Some(iri)),
+                None => graphs.contains(Some(&term.to_node_id())),
+            },
+        }
+    }
+}
+
 /// The graphs of a dataset that are read as one RDF graph: the default graph, a named graph, or
 /// the union of several.
 ///
@@ -153,18 +181,29 @@ pub(crate) struct Held<'a> {
     kept: HashMap<(Handle, Handle), BTreeSet<Arc<str>>>,
 }
 
-impl<'a> Held<'a> {
-    pub(crate) fn new(old: &'a Snapshot, graphs: &'a Graphs) -> Self {
-        Held {
-            graphs,
-            old,
-            now: HashMap::new(),
-            kept: HashMap::new(),
-        }
-    }
+/// The first `loss` that a commit on `path`, which starts at `old`, has. It is asked with the triples
+/// that the graphs have all the same.
+pub(crate) fn first_loss<T>(
+    old: &Snapshot,
+    path: &[&VersionMeta],
+    graphs: &Graphs,
+    mut loss: impl FnMut(&VersionMeta, &Held<'_>) -> Option<T>,
+) -> Option<T> {
+    let mut held = Held {
+        graphs,
+        old,
+        now: HashMap::new(),
+        kept: HashMap::new(),
+    };
+    path.iter().find_map(|meta| {
+        held.follow(meta);
+        loss(meta, &held)
+    })
+}
 
+impl Held<'_> {
     /// Follows a commit.
-    pub(crate) fn follow(&mut self, meta: &VersionMeta) {
+    fn follow(&mut self, meta: &VersionMeta) {
         self.kept.clear();
         let is_union = self.graphs.len() > 1;
         if !is_union {

@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::reasoner::strings;
+use super::reasoner::{RELATIONS, strings};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -931,7 +931,12 @@ fn check_cases(profile: Profile, cases: &[Case]) {
                     public.unwrap()
                 };
                 check_explanation(&r, &steps);
-                assert_eq!(steps[0].rule, Some(c.rule), "{}: {steps:?}", c.rule);
+                assert_eq!(
+                    steps[0].rule.as_deref(),
+                    Some(c.rule),
+                    "{}: {steps:?}",
+                    c.rule
+                );
                 assert_ne!(steps[0].kind, ExplanationKind::Asserted, "{}", c.rule);
             }
             Clash(terms) => {
@@ -943,7 +948,7 @@ fn check_cases(profile: Profile, cases: &[Case]) {
                 assert!(found.contains(&want), "{}: {found:?}", c.rule);
                 let steps = r.explain_inconsistency(&want).unwrap().unwrap();
                 check_explanation(&r, &steps);
-                assert_eq!(steps[0].rule, Some(c.rule));
+                assert_eq!(steps[0].rule.as_deref(), Some(c.rule));
             }
         }
         covered.push(c.rule);
@@ -1149,7 +1154,7 @@ fn literals_with_the_datatype_of_plain_literals_have_their_values() {
 /// different values. `None` for an ontology whose contradictions make most terms the same, which
 /// entails nearly every triple.
 fn to_the_letter(s: &Snapshot) -> Option<Datalog> {
-    let program = rules::program(Profile::OwlRl).text;
+    let program = rules::program(Profile::OwlRl, false).text;
     let kept = program.lines().filter(|c| !c.starts_with("typed("));
     let letter = [
         "typed(D) :- datatype(D).",
@@ -1157,7 +1162,12 @@ fn to_the_letter(s: &Snapshot) -> Option<Datalog> {
     ];
     let text: Vec<&str> = kept.chain(letter).collect();
     let options = DatalogOptions::new().with_max_facts(12_000);
-    match Datalog::build_on(s, &Graphs::default(), &text.join("\n"), options) {
+    match Datalog::build_on(
+        s,
+        &Graphs::default(),
+        compile_rules(&text.join("\n")).unwrap(),
+        options,
+    ) {
         Err(crate::Error::LimitExceeded(_)) => None,
         built => Some(built.unwrap()),
     }
@@ -1678,6 +1688,7 @@ fn named_graphs_are_not_reasoned_over() {
 // Class-level reasoning.
 
 use crate::algorithms::rng::Rng;
+use crate::datalog::compile::{compile_rules, compile_with_own};
 use crate::datalog::{Datalog, DatalogOptions, Term};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 
@@ -1838,10 +1849,287 @@ const CLASS_CASES: &[ClassCase] = &[
         lists: &[],
         expect: &[Unsat(":C", "class:prp-pdw")],
     },
+    // C is a subclass of `p some D`. Along subproperties: domains, ranges, wider restrictions.
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":p", "rdfs:subPropertyOf", ":q"),
+            (":q", "rdfs:domain", ":A"),
+            (":C", "owl:disjointWith", ":A"),
+            (":D", "rdfs:subClassOf", ":E"),
+            ("_:s", "owl:someValuesFrom", ":E"),
+            ("_:s", "owl:onProperty", ":q"),
+            ("_:o", "owl:someValuesFrom", ":F"),
+            ("_:o", "owl:onProperty", ":q"),
+            ("_:n", "owl:someValuesFrom", ":D"),
+            ("_:n", "owl:onProperty", ":n"),
+        ],
+        lists: &[],
+        expect: &[
+            Sub(":C", ":A"),
+            Sub(":C", "_:s"),
+            NotSub(":C", "_:o"),
+            NotSub(":C", "_:n"),
+            NotSub(":D", ":A"),
+            Sat(":D"),
+            Unsat(":C", "class:properties"),
+            Unsat(":C", "class:some-prp-dom"),
+            Unsat(":C", "class:some"),
+        ],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":p", "rdfs:subPropertyOf", ":q"),
+            (":q", "rdfs:range", ":F"),
+            (":D", "owl:disjointWith", ":F"),
+        ],
+        lists: &[],
+        expect: &[
+            Unsat(":C", "class:value"),
+            Unsat(":C", "class:value-prp-rng"),
+            Unsat(":C", "class:value-cax-dw"),
+            Unsat(":C", "class:some-unsat"),
+            Sat(":D"),
+        ],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":q", "rdfs:subPropertyOf", ":p"),
+            (":q", "rdfs:range", ":F"),
+            (":D", "owl:disjointWith", ":F"),
+            (":q", "rdfs:domain", ":A"),
+            (":C", "owl:disjointWith", ":A"),
+        ],
+        lists: &[],
+        expect: &[Sat(":C")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":p", "owl:equivalentProperty", ":q"),
+            (":q", "rdfs:range", ":F"),
+            (":D", "owl:disjointWith", ":F"),
+        ],
+        lists: &[],
+        expect: &[Unsat(":C", "class:value-prp-rng")],
+    },
+    // Along inverses, in both directions of the axiom, and symmetric properties.
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":p", "owl:inverseOf", ":q"),
+            (":q", "rdfs:range", ":A"),
+            (":C", "owl:disjointWith", ":A"),
+        ],
+        lists: &[],
+        expect: &[
+            Sub(":C", ":A"),
+            Unsat(":C", "class:prp-inv1"),
+            Unsat(":C", "class:some-prp-rng"),
+        ],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":q", "owl:inverseOf", ":p"),
+            (":q", "rdfs:domain", ":F"),
+            (":D", "owl:disjointWith", ":F"),
+        ],
+        lists: &[],
+        expect: &[
+            NotSub(":C", ":F"),
+            Unsat(":C", "class:prp-inv2"),
+            Unsat(":C", "class:value-prp-dom"),
+        ],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":p", "rdf:type", "owl:SymmetricProperty"),
+            (":p", "rdfs:domain", ":F"),
+            (":D", "owl:disjointWith", ":F"),
+        ],
+        lists: &[],
+        expect: &[
+            Sub(":C", ":F"),
+            Unsat(":C", "class:prp-symp"),
+            Unsat(":C", "class:value-prp-dom"),
+        ],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":p", "owl:inverseOf", ":m"),
+            (":q", "owl:inverseOf", ":m"),
+            ("_:s", "rdfs:subClassOf", ":A"),
+            (":C", "owl:disjointWith", ":A"),
+            ("_:s", "owl:someValuesFrom", "owl:Thing"),
+            ("_:s", "owl:onProperty", ":q"),
+        ],
+        lists: &[],
+        expect: &[Sub(":C", "_:s"), Unsat(":C", "class:some-cls-svf2")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":p", "owl:inverseOf", ":q"),
+            ("_:s", "rdfs:subClassOf", ":F"),
+            (":D", "owl:disjointWith", ":F"),
+            ("_:s", "owl:someValuesFrom", "owl:Thing"),
+            ("_:s", "owl:onProperty", ":q"),
+        ],
+        lists: &[],
+        expect: &[Unsat(":C", "class:value-cls-svf2")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:h"),
+            ("_:h", "owl:hasValue", ":v"),
+            ("_:h", "owl:onProperty", ":p"),
+            (":p", "owl:inverseOf", ":q"),
+            (":q", "rdfs:range", ":A"),
+            (":C", "owl:disjointWith", ":A"),
+        ],
+        lists: &[],
+        expect: &[Sub(":C", ":A"), Unsat(":C", "class:prp-rng")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:h"),
+            ("_:h", "owl:hasValue", ":v"),
+            ("_:h", "owl:onProperty", ":p"),
+            (":p", "owl:inverseOf", ":m"),
+            (":q", "owl:inverseOf", ":m"),
+            (":q", "rdfs:domain", ":A"),
+            (":C", "owl:disjointWith", ":A"),
+        ],
+        lists: &[],
+        expect: &[Sub(":C", ":A"), Unsat(":C", "class:prp-inv")],
+    },
+    // Wider in the property and in the class at once, without a restriction between them.
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":p", "rdfs:subPropertyOf", ":q"),
+            (":D", "rdfs:subClassOf", ":E"),
+            ("_:s", "rdfs:subClassOf", ":A"),
+            (":C", "owl:disjointWith", ":A"),
+            ("_:s", "owl:someValuesFrom", ":E"),
+            ("_:s", "owl:onProperty", ":q"),
+        ],
+        lists: &[],
+        expect: &[
+            Sub(":C", ":A"),
+            Unsat(":C", "class:some-cls-svf1"),
+            Unsat(":C", "class:scm-spo"),
+        ],
+    },
+    // What the required value cannot be.
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":p", "rdfs:range", ":F"),
+            (":F", "rdfs:subClassOf", "owl:Nothing"),
+        ],
+        lists: &[],
+        expect: &[Unsat(":C", "class:value-cls-nothing2")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":p", "rdfs:range", ":F"),
+            (":D", "rdfs:subClassOf", ":G"),
+            (":F", "owl:disjointWith", ":G"),
+        ],
+        lists: &[],
+        expect: &[Unsat(":C", "class:value-cax-sco"), Sat(":D")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":p", "rdfs:range", ":F"),
+            (":F", "owl:complementOf", ":D"),
+        ],
+        lists: &[],
+        expect: &[Unsat(":C", "class:value-cls-com")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":p", "rdfs:range", ":F"),
+            ("_:x", "rdf:type", "owl:AllDisjointClasses"),
+            ("_:x", "owl:members", "_:m"),
+        ],
+        lists: &[("_:m", &[":F", ":Z", ":D"])],
+        expect: &[Unsat(":C", "class:value-cax-adc")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":D", "rdfs:subClassOf", "_:s"),
+            (":q", "rdfs:domain", ":F"),
+            (":p", "rdfs:range", ":G"),
+            (":F", "owl:disjointWith", ":G"),
+            ("_:s", "owl:someValuesFrom", ":E"),
+            ("_:s", "owl:onProperty", ":q"),
+        ],
+        lists: &[],
+        expect: &[Sat(":D"), Unsat(":C", "class:value-some")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", "_:r"),
+            ("_:r", "owl:someValuesFrom", ":D"),
+            ("_:r", "owl:onProperty", ":p"),
+            (":D", "rdfs:subClassOf", "_:s"),
+            (":q", "rdfs:range", ":F"),
+            (":F", "owl:disjointWith", ":E"),
+            ("_:s", "owl:someValuesFrom", ":E"),
+            ("_:s", "owl:onProperty", ":q"),
+        ],
+        lists: &[],
+        expect: &[
+            Unsat(":D", "class:some-unsat"),
+            Unsat(":C", "class:value-unsat"),
+        ],
+    },
 ];
 
 #[test]
 fn class_level_rules_decide_subsumption_and_satisfiability() {
+    let mut explained = BTreeSet::new();
     for (k, case) in CLASS_CASES.iter().enumerate() {
         let r = reason(&snapshot(case.triples, case.lists), Profile::OwlRl);
         for e in case.expect {
@@ -1854,12 +2142,25 @@ fn class_level_rules_decide_subsumption_and_satisfiability() {
                     assert!(r.unsatisfiable_classes().contains(&id(c)));
                     let steps = r.explain_unsatisfiable(&id(c)).unwrap().unwrap();
                     assert_eq!(steps[0].relation, "unsat");
-                    let used: Vec<_> = steps.iter().filter_map(|s| s.rule).collect();
+                    let used: Vec<_> = steps.iter().filter_map(|s| s.rule.as_deref()).collect();
                     assert!(used.contains(rule), "case {k}: {c}: {used:?}");
+                    assert!(
+                        steps.iter().all(|s| RELATIONS.contains(&&*s.relation)),
+                        "{steps:?}"
+                    );
+                    check_explanation(&r, &steps);
+                    explained.extend(used.into_iter().map(str::to_owned));
                 }
             }
         }
     }
+    // Every rule about the values of restrictions is in one of the explanations.
+    let missing: Vec<_> = rules::OWL_VALUE_RULES
+        .iter()
+        .map(|rule| rule.name)
+        .filter(|&name| !explained.contains(name))
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
     // The intersection is not a subclass of the conjuncts' subclass at the instance level.
     let r = reason(
         &snapshot(CLASS_CASES[0].triples, CLASS_CASES[0].lists),
@@ -1867,6 +2168,580 @@ fn class_level_rules_decide_subsumption_and_satisfiability() {
     );
     assert!(!r.contains(&id(":C"), &id("rdfs:subClassOf"), &id(":I")));
     assert!(r.unsatisfiable_classes().is_empty());
+}
+
+/// An ontology of up to four classes, three properties and restrictions, with its models: a class
+/// expression is a number, `THING`, `NOTHING` or from `EXPRESSIONS` on one of `expressions`.
+struct Small {
+    /// `(property, class)` of `someValuesFrom`; no class for `hasValue :v`.
+    expressions: Vec<(usize, Option<usize>)>,
+    axioms: Vec<Axiom>,
+}
+
+const THING: usize = 4;
+const NOTHING: usize = 5;
+const EXPRESSIONS: usize = 6;
+
+#[derive(Clone, Copy, Debug)]
+enum Axiom {
+    SubClass(usize, usize),
+    SameClass(usize, usize),
+    Disjoint(usize, usize),
+    AllDisjoint([usize; 3]),
+    Complement(usize, usize),
+    Both(usize, usize, usize),
+    Either(usize, usize, usize),
+    SubProperty(usize, usize),
+    SameProperty(usize, usize),
+    Inverse(usize, usize),
+    Symmetric(usize),
+    Domain(usize, usize),
+    Range(usize, usize),
+}
+
+/// An interpretation over up to four individuals, of which `:v` is the first: the members of each
+/// class and the values of each individual for each property, as bits.
+struct Model {
+    size: usize,
+    classes: [u8; 4],
+    values: [[u8; 4]; 3],
+}
+
+impl Model {
+    fn inverse(&self, p: usize) -> [u8; 4] {
+        let has = |y: usize, x: usize| ((self.values[p][y] >> x) & 1) << y;
+        std::array::from_fn(|x| (0..self.size).map(|y| has(y, x)).sum())
+    }
+
+    fn within(p: [u8; 4], q: [u8; 4]) -> bool {
+        p.iter().zip(q).all(|(x, y)| x & !y == 0)
+    }
+
+    /// The members of every class expression.
+    fn members(&self, small: &Small) -> Vec<u8> {
+        let mut members = self.classes.to_vec();
+        members.extend([(1 << self.size) - 1, 0]);
+        for &(p, class) in &small.expressions {
+            let wanted = class.map_or(1, |c| members[c]);
+            let has = |x: usize| u8::from(self.values[p][x] & wanted != 0) << x;
+            members.push((0..self.size).map(has).sum());
+        }
+        members
+    }
+
+    fn satisfies(&self, axiom: Axiom, of: &[u8]) -> bool {
+        let values = |p: usize| (0..self.size).map(move |x| (1u8 << x, self.values[p][x]));
+        match axiom {
+            Axiom::SubClass(a, b) => of[a] & !of[b] == 0,
+            Axiom::SameClass(a, b) => of[a] == of[b],
+            Axiom::Disjoint(a, b) => of[a] & of[b] == 0,
+            Axiom::AllDisjoint([a, b, c]) => {
+                of[a] & of[b] == 0 && of[a] & of[c] == 0 && of[b] & of[c] == 0
+            }
+            Axiom::Complement(a, b) => of[a] == of[THING] & !of[b],
+            Axiom::Both(a, b, c) => of[a] == of[b] & of[c],
+            Axiom::Either(a, b, c) => of[a] == of[b] | of[c],
+            Axiom::SubProperty(p, q) => Model::within(self.values[p], self.values[q]),
+            Axiom::SameProperty(p, q) => self.values[p] == self.values[q],
+            Axiom::Inverse(p, q) => self.values[p] == self.inverse(q),
+            Axiom::Symmetric(p) => self.values[p] == self.inverse(p),
+            Axiom::Domain(p, c) => values(p).all(|(x, y)| y == 0 || x & of[c] != 0),
+            Axiom::Range(p, c) => values(p).all(|(_, y)| y & !of[c] == 0),
+        }
+    }
+}
+
+impl Small {
+    fn random(rng: &mut Rng) -> Small {
+        let mut expressions = Vec::new();
+        for k in 0..2 + rng.below(3) {
+            let class = match rng.below(6) {
+                0 => None,
+                1 => Some(THING),
+                2 | 3 => Some(rng.below(EXPRESSIONS as u64 + k) as usize),
+                _ => Some(rng.below(4) as usize),
+            };
+            expressions.push((rng.below(3) as usize, class));
+        }
+        Small {
+            expressions,
+            axioms: Vec::new(),
+        }
+    }
+
+    fn axiom(&self, rng: &mut Rng) -> Axiom {
+        let any = EXPRESSIONS + self.expressions.len();
+        let p = [0; 2].map(|_| rng.below(3) as usize);
+        let c = [0; 2].map(|_| rng.below(4) as usize);
+        let e = rng.below(any as u64) as usize;
+        let r = EXPRESSIONS + rng.below(self.expressions.len() as u64) as usize;
+        match rng.below(20) {
+            0..=3 => Axiom::SubClass(c[0], r),
+            4 | 5 => Axiom::SubClass(c[0], c[1]),
+            6 => Axiom::SubClass(r, e),
+            7 => Axiom::SameClass(c[0], e),
+            8 | 9 => Axiom::Disjoint(c[0], e),
+            10 => Axiom::AllDisjoint([c[0], (c[0] + 1) % 4, (c[0] + 2) % 4]),
+            11 => Axiom::Complement(c[0], e),
+            12 => Axiom::Both(c[0], c[1], e),
+            13 => Axiom::Either(c[0], c[1], e),
+            14 => Axiom::SubProperty(p[0], p[1]),
+            15 => match rng.below(2) {
+                0 => Axiom::SameProperty(p[0], p[1]),
+                _ => Axiom::Symmetric(p[0]),
+            },
+            16 | 17 => Axiom::Inverse(p[0], p[1]),
+            18 => Axiom::Domain(p[0], e),
+            _ => Axiom::Range(p[0], e),
+        }
+    }
+
+    fn name(class: usize) -> String {
+        match class {
+            THING => id("owl:Thing"),
+            NOTHING => id("owl:Nothing"),
+            _ if class < THING => id(&format!(":A{class}")),
+            _ => format!("_:r{class}"),
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let mut g = Graph::new_multi(true);
+        let class = Small::name;
+        let property = |p: usize| format!(":p{p}");
+        let mut link = |s: &str, p: &str, o: &str| {
+            put(&mut g, &id(s), &id(p), &id(o));
+        };
+        for (k, &(p, filler)) in self.expressions.iter().enumerate() {
+            let r = class(EXPRESSIONS + k);
+            link(&r, "owl:onProperty", &property(p));
+            match filler {
+                Some(c) => link(&r, "owl:someValuesFrom", &class(c)),
+                None => link(&r, "owl:hasValue", ":v"),
+            }
+        }
+        for (k, &axiom) in self.axioms.iter().enumerate() {
+            let mut list = |s: &str, p: &str, items: &[usize]| {
+                let cell = |i: usize| format!("_:l{k}_{i}");
+                link(s, p, &cell(0));
+                for (i, &item) in items.iter().enumerate() {
+                    link(&cell(i), "rdf:first", &class(item));
+                    let last = i + 1 == items.len();
+                    let rest = if last { "rdf:nil".into() } else { cell(i + 1) };
+                    link(&cell(i), "rdf:rest", &rest);
+                }
+            };
+            let (s, p, o) = match axiom {
+                Axiom::Both(a, b, c) => {
+                    list(&class(a), "owl:intersectionOf", &[b, c]);
+                    continue;
+                }
+                Axiom::Either(a, b, c) => {
+                    list(&class(a), "owl:unionOf", &[b, c]);
+                    continue;
+                }
+                Axiom::AllDisjoint(all) => {
+                    list(&format!("_:x{k}"), "owl:members", &all);
+                    let kind = "owl:AllDisjointClasses".to_string();
+                    (format!("_:x{k}"), "rdf:type", kind)
+                }
+                Axiom::SubClass(a, b) => (class(a), "rdfs:subClassOf", class(b)),
+                Axiom::SameClass(a, b) => (class(a), "owl:equivalentClass", class(b)),
+                Axiom::Disjoint(a, b) => (class(a), "owl:disjointWith", class(b)),
+                Axiom::Complement(a, b) => (class(a), "owl:complementOf", class(b)),
+                Axiom::SubProperty(p, q) => (property(p), "rdfs:subPropertyOf", property(q)),
+                Axiom::SameProperty(p, q) => (property(p), "owl:equivalentProperty", property(q)),
+                Axiom::Inverse(p, q) => (property(p), "owl:inverseOf", property(q)),
+                Axiom::Symmetric(p) => (property(p), "rdf:type", "owl:SymmetricProperty".into()),
+                Axiom::Domain(p, c) => (property(p), "rdfs:domain", class(c)),
+                Axiom::Range(p, c) => (property(p), "rdfs:range", class(c)),
+            };
+            link(&s, p, &o);
+        }
+        g.commit("small")
+    }
+}
+
+/// What the reasoner derives about the classes, in the numbers of the ontology.
+struct Conclusions {
+    classes: Vec<(usize, usize)>,
+    properties: Vec<(usize, usize)>,
+    inverses: Vec<(usize, usize)>,
+    /// The values in the class `.1` for the property `.0` are in the class `.2`.
+    values: Vec<(usize, usize, usize)>,
+}
+
+fn facts(r: &Reasoner, relation: &str) -> BTreeSet<Vec<String>> {
+    let all = r.datalog().relation(relation).unwrap();
+    all.iter().map(|fact| strings(fact)).collect()
+}
+
+impl Conclusions {
+    fn of(r: &Reasoner, small: &Small) -> Conclusions {
+        let names: BTreeMap<String, usize> = (0..EXPRESSIONS + small.expressions.len())
+            .map(|c| (Small::name(c), c))
+            .collect();
+        let property = |p: &String| p[p.len() - 1..].parse::<usize>().unwrap();
+        let pairs = |relation| -> Vec<(usize, usize)> {
+            let facts = facts(r, relation).into_iter();
+            facts.map(|f| (property(&f[0]), property(&f[1]))).collect()
+        };
+        let mut out = Conclusions {
+            classes: Vec::new(),
+            properties: pairs("psub"),
+            inverses: pairs("pinv"),
+            values: Vec::new(),
+        };
+        for relation in ["ptype", "rtype", "unsat", "rnone"] {
+            for f in facts(r, relation) {
+                let above = f.get(1).map_or(NOTHING, |d| names[d]);
+                out.classes.push((names[&f[0]], above));
+            }
+        }
+        for relation in ["vtype", "vnone"] {
+            for f in facts(r, relation) {
+                let class = f.get(2).map_or(NOTHING, |e| names[e]);
+                out.values.push((property(&f[0]), names[&f[1]], class));
+            }
+        }
+        out
+    }
+
+    fn check(&self, small: &Small, m: &Model, of: &[u8]) {
+        let model = || {
+            let Model {
+                classes, values, ..
+            } = m;
+            let Small {
+                expressions,
+                axioms,
+            } = small;
+            format!("{expressions:?} {axioms:?}: {classes:?} {values:?}")
+        };
+        for &(a, b) in &self.classes {
+            assert!(of[a] & !of[b] == 0, "{a} ⊑ {b} in {}", model());
+        }
+        for &(p, q) in &self.properties {
+            let holds = Model::within(m.values[p], m.values[q]);
+            assert!(holds, "{p} ⊑ {q} in {}", model());
+        }
+        for &(p, q) in &self.inverses {
+            let holds = Model::within(m.values[p], m.inverse(q));
+            assert!(holds, "{p} ⊑ {q}⁻ in {}", model());
+        }
+        for &(p, d, e) in &self.values {
+            let holds = m.values[p].iter().all(|y| y & of[d] & !of[e] == 0);
+            assert!(holds, "values of {p} in {d} are in {e} in {}", model());
+        }
+    }
+}
+
+#[test]
+fn conclusions_about_classes_hold_in_every_small_model() {
+    // All models of one and of two individuals.
+    let (mut models, mut unsatisfiable, mut by_values) = (0u64, 0u32, 0u32);
+    let mut rng = Rng::new(853);
+    for _ in 0..240 / ONE_IN {
+        let mut small = Small::random(&mut rng);
+        small.axioms = (0..4 + rng.below(8))
+            .map(|_| small.axiom(&mut rng))
+            .collect();
+        let r = reason(&small.snapshot(), Profile::OwlRl);
+        let conclusions = Conclusions::of(&r, &small);
+        for class in r.unsatisfiable_classes() {
+            unsatisfiable += 1;
+            let steps = r.explain_unsatisfiable(&class).unwrap().unwrap();
+            check_explanation(&r, &steps);
+            let new = |rule: &str| rules::OWL_VALUE_RULES.iter().any(|r| r.name == rule);
+            by_values += u32::from(steps.iter().filter_map(|s| s.rule.as_deref()).any(new));
+        }
+        let (on_properties, on_classes): (Vec<Axiom>, Vec<Axiom>) =
+            small.axioms.iter().partition(|a| {
+                matches!(
+                    a,
+                    Axiom::SubProperty(..)
+                        | Axiom::SameProperty(..)
+                        | Axiom::Inverse(..)
+                        | Axiom::Symmetric(..)
+                )
+            });
+        for size in 1..=2usize {
+            let (row, pairs) = ((1u32 << size) - 1, size * size);
+            for bits in 0..1u32 << (3 * pairs) {
+                let mut m = Model {
+                    size,
+                    classes: [0; 4],
+                    values: [[0; 4]; 3],
+                };
+                for (p, values) in m.values.iter_mut().enumerate() {
+                    for (x, of_x) in values.iter_mut().take(size).enumerate() {
+                        *of_x = ((bits >> (p * pairs + x * size)) & row) as u8;
+                    }
+                }
+                if !on_properties.iter().all(|&a| m.satisfies(a, &[])) {
+                    continue;
+                }
+                for bits in 0..1u32 << (4 * size) {
+                    m.classes = std::array::from_fn(|c| ((bits >> (c * size)) & row) as u8);
+                    let of = m.members(&small);
+                    if on_classes.iter().all(|&a| m.satisfies(a, &of)) {
+                        models += 1;
+                        conclusions.check(&small, &m, &of);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        models > 10_000 && unsatisfiable > 20 && by_values > 10,
+        "{models} models, {unsatisfiable} unsatisfiable classes, {by_values} by values"
+    );
+    // Models of up to four individuals, with axioms that hold in them.
+    let mut subsumptions = 0;
+    for _ in 0..3_000 / ONE_IN {
+        let mut small = Small::random(&mut rng);
+        let size = 1 + rng.below(4) as usize;
+        let mut bits = |quarters: u64| -> u8 {
+            let mut one = |x: usize| u8::from(rng.below(4) < quarters) << x;
+            (0..size).map(&mut one).sum()
+        };
+        let mut m = Model {
+            size,
+            classes: [0; 4].map(|_: u8| bits(2)),
+            values: [[0; 4]; 3],
+        };
+        for values in &mut m.values {
+            values[..size].fill_with(|| bits(1));
+        }
+        // Independent properties are seldom inverses or subproperties.
+        for p in 0..3 {
+            let inverse = m.inverse((p + 2) % 3);
+            let (own, other) = (m.inverse(p), m.values[(p + 2) % 3]);
+            let kind = rng.below(5);
+            for x in 0..size {
+                match kind {
+                    0 => m.values[p][x] = inverse[x],
+                    1 => m.values[p][x] |= other[x],
+                    2 => m.values[p][x] |= own[x],
+                    _ => {}
+                }
+            }
+        }
+        let of = m.members(&small);
+        let drawn: Vec<Axiom> = (0..60).map(|_| small.axiom(&mut rng)).collect();
+        small.axioms = drawn;
+        small.axioms.retain(|&a| m.satisfies(a, &of));
+        let conclusions = Conclusions::of(&reason(&small.snapshot(), Profile::OwlRl), &small);
+        subsumptions += conclusions.classes.len();
+        conclusions.check(&small, &m, &of);
+    }
+    assert!(subsumptions > 5_000, "{subsumptions}");
+}
+
+/// The class-level relations of a small ontology from the closed triples: every rule is applied to
+/// everything until nothing is new.
+fn naive_class_level(r: &Reasoner) -> BTreeMap<&'static str, BTreeSet<Vec<String>>> {
+    type Pairs = Vec<(String, String)>;
+    let triples = facts(r, "t");
+    let of = |p: &str| -> Pairs {
+        let p = id(p);
+        let of_p = triples.iter().filter(|t| t[1] == p);
+        of_p.map(|t| (t[0].clone(), t[2].clone())).collect()
+    };
+    let typed = |class: &str| -> Vec<String> {
+        let class = id(class);
+        let all = of("rdf:type").into_iter().filter(|(_, c)| *c == class);
+        all.map(|(x, _)| x).collect()
+    };
+    let (first, rest) = (of("rdf:first"), of("rdf:rest"));
+    let lists = |p: &str| -> Vec<(String, Vec<String>)> {
+        let next = |of: &Pairs, c: &String| of.iter().find(|(x, _)| x == c).unwrap().1.clone();
+        let list = |mut cell: String| {
+            let mut items = Vec::new();
+            while cell != id("rdf:nil") {
+                items.push(next(&first, &cell));
+                cell = next(&rest, &cell);
+            }
+            items
+        };
+        of(p).into_iter().map(|(x, l)| (x, list(l))).collect()
+    };
+    let (both, either) = (lists("owl:intersectionOf"), lists("owl:unionOf"));
+    let (thing, nothing) = (id("owl:Thing"), id("owl:Nothing"));
+    let mut disjoint = of("owl:disjointWith");
+    disjoint.extend(of("owl:complementOf"));
+    let all_disjoint = typed("owl:AllDisjointClasses");
+    for (x, items) in lists("owl:members") {
+        if all_disjoint.contains(&x) {
+            for (i, a) in items.iter().enumerate() {
+                disjoint.extend(items[i + 1..].iter().map(|b| (a.clone(), b.clone())));
+            }
+        }
+    }
+    let above = of("rdfs:subClassOf");
+    let mut classes = above.clone();
+    for (a, b) in of("owl:equivalentClass") {
+        classes.extend([(a.clone(), b.clone()), (b, a)]);
+    }
+    let wider = of("rdfs:subPropertyOf");
+    let mut inverse = of("owl:inverseOf");
+    inverse.extend(of("owl:inverseOf").into_iter().map(|(p, q)| (q, p)));
+    let symmetric = typed("owl:SymmetricProperty").into_iter();
+    inverse.extend(symmetric.map(|p| (p.clone(), p)));
+    let (domains, ranges) = (of("rdfs:domain"), of("rdfs:range"));
+    let on: BTreeMap<String, String> = of("owl:onProperty").into_iter().collect();
+    let with = |p: &str| -> Vec<(String, String, String)> {
+        let all = of(p).into_iter();
+        all.map(|(r, d)| (r.clone(), on[&r].clone(), d)).collect()
+    };
+    let (some, value) = (with("owl:someValuesFrom"), with("owl:hasValue"));
+    let mut known: BTreeMap<&'static str, BTreeSet<Vec<String>>> = [
+        "psub", "pinv", "some", "vtype", "rtype", "ptype", "pval", "vnone", "rnone", "unsat",
+    ]
+    .map(|name| (name, BTreeSet::new()))
+    .into();
+    known.insert("class", facts(r, "class"));
+    loop {
+        let mut new: Vec<(&'static str, Vec<String>)> = Vec::new();
+        let mut add = |relation: &'static str, fact: &[&String]| {
+            new.push((relation, fact.iter().map(|x| (*x).clone()).collect()));
+        };
+        let has = |relation: &str, fact: &[&String]| {
+            let fact: Vec<String> = fact.iter().map(|x| (*x).clone()).collect();
+            known[relation].contains(&fact)
+        };
+        for (_, p, _) in some.iter().chain(&value) {
+            add("psub", &[p, p]);
+        }
+        for (one, other) in [("psub", "pinv"), ("pinv", "psub")] {
+            for pq in &known[one] {
+                for (_, r) in wider.iter().filter(|(q, _)| *q == pq[1]) {
+                    add(one, &[&pq[0], r]);
+                }
+                for (_, r) in inverse.iter().filter(|(q, _)| *q == pq[1]) {
+                    add(other, &[&pq[0], r]);
+                }
+            }
+        }
+        for (r, p, d) in &some {
+            add("some", &[r, p, d]);
+            add("vtype", &[p, d, d]);
+            for (relation, of_member, of_value) in
+                [("psub", &domains, &ranges), ("pinv", &ranges, &domains)]
+            {
+                for (_, e) in of_member.iter().filter(|(q, _)| has(relation, &[p, q])) {
+                    add("rtype", &[r, e]);
+                }
+                for (_, e) in of_value.iter().filter(|(q, _)| has(relation, &[p, q])) {
+                    add("vtype", &[p, d, e]);
+                }
+            }
+            for (s, q, e) in &some {
+                if has("psub", &[p, q]) && (*e == thing || has("vtype", &[p, d, e])) {
+                    add("rtype", &[r, s]);
+                }
+                if has("pinv", &[p, q]) && *e == thing {
+                    add("vtype", &[p, d, s]);
+                }
+            }
+            if has("vnone", &[p, d]) {
+                add("rnone", &[r]);
+            }
+        }
+        for v in &known["vtype"] {
+            let (p, d, e) = (&v[0], &v[1], &v[2]);
+            for (_, f) in above.iter().filter(|(x, _)| x == e) {
+                add("vtype", &[p, d, f]);
+            }
+            for r in known["rtype"].iter().filter(|r| r[0] == *e) {
+                add("vtype", &[p, d, &r[1]]);
+            }
+            let clash = |(a, b): &(String, String)| a == e && has("vtype", &[p, d, b]);
+            let empty = *e == nothing || has("unsat", &[e]) || has("rnone", &[e]);
+            if empty || disjoint.iter().any(clash) {
+                add("vnone", &[p, d]);
+            }
+        }
+        for c in &known["class"] {
+            add("ptype", &[&c[0], &c[0]]);
+        }
+        for m in &known["ptype"] {
+            let (c, d) = (&m[0], &m[1]);
+            for (_, e) in classes.iter().filter(|(x, _)| x == d) {
+                add("ptype", &[c, e]);
+            }
+            for r in known["rtype"].iter().filter(|r| r[0] == *d) {
+                add("ptype", &[c, &r[1]]);
+            }
+            for (i, items) in &both {
+                if i == d {
+                    items.iter().for_each(|x| add("ptype", &[c, x]));
+                }
+                if items.iter().all(|x| has("ptype", &[c, x])) {
+                    add("ptype", &[c, i]);
+                }
+            }
+            for (u, _) in either.iter().filter(|(_, items)| items.contains(d)) {
+                add("ptype", &[c, u]);
+            }
+            for (_, p, y) in value.iter().filter(|(r, ..)| r == d) {
+                add("pval", &[c, p, y]);
+            }
+            let clash = |(a, b): &(String, String)| a == d && has("ptype", &[c, b]);
+            if *d == nothing || has("rnone", &[d]) || disjoint.iter().any(clash) {
+                add("unsat", &[c]);
+            }
+        }
+        for v in &known["pval"] {
+            let (c, p, y) = (&v[0], &v[1], &v[2]);
+            for pq in known["psub"].iter().filter(|pq| pq[0] == *p) {
+                add("pval", &[c, &pq[1], y]);
+            }
+            for (_, e) in domains.iter().filter(|(q, _)| q == p) {
+                add("ptype", &[c, e]);
+            }
+            for (_, e) in ranges.iter().filter(|(q, _)| has("pinv", &[p, q])) {
+                add("ptype", &[c, e]);
+            }
+            for (r, ..) in value.iter().filter(|(_, q, z)| q == p && z == y) {
+                add("ptype", &[c, r]);
+            }
+            for (r, ..) in some.iter().filter(|(_, q, d)| q == p && *d == thing) {
+                add("ptype", &[c, r]);
+            }
+        }
+        let size = |known: &BTreeMap<_, BTreeSet<_>>| known.values().map(BTreeSet::len).sum();
+        let before: usize = size(&known);
+        for (relation, fact) in new {
+            known.get_mut(relation).unwrap().insert(fact);
+        }
+        if size(&known) == before {
+            return known;
+        }
+    }
+}
+
+#[test]
+fn class_level_rules_equal_a_naive_fixpoint() {
+    let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut rng = Rng::new(8530);
+    for k in 0..400 / ONE_IN {
+        let mut small = Small::random(&mut rng);
+        small.axioms = (0..4 + rng.below(12))
+            .map(|_| small.axiom(&mut rng))
+            .collect();
+        let r = reason(&small.snapshot(), Profile::OwlRl);
+        for (relation, naive) in naive_class_level(&r) {
+            *sizes.entry(relation).or_default() += naive.len();
+            let (expressions, axioms) = (&small.expressions, &small.axioms);
+            assert_eq!(
+                facts(&r, relation),
+                naive,
+                "{k}: {relation} of {expressions:?} {axioms:?}"
+            );
+        }
+    }
+    assert!(sizes.values().all(|&n| n > 10), "{sizes:?}");
 }
 
 #[test]
@@ -2352,6 +3227,568 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
         changes > 50 && counted > 10,
         "{changes} classes and inconsistencies changed, {counted} counts"
     );
+}
+
+type Triples = BTreeSet<(String, String, String)>;
+/// The triples that a rule derives from the entailed and the asserted ones.
+type Naive = fn(&Triples, &Triples) -> Vec<(String, String, String)>;
+
+/// The pairs of a property, without the generalized triples about literals.
+fn pairs(of: &Triples, p: &str) -> BTreeSet<(String, String)> {
+    let p = id(p);
+    let of = of.iter().filter(|t| t.1 == p && !t.0.starts_with('"'));
+    of.map(|t| (t.0.clone(), t.2.clone())).collect()
+}
+
+fn made(s: &str, p: &str, o: &str) -> (String, String, String) {
+    (id(s), id(p), id(o))
+}
+
+/// Rules of one's own as Datalog and as plain code.
+const OWN: [(&str, Naive); 9] = [
+    (
+        r#"t(X, e:p0, Z) :- t(X, e:p1, Y), t(Y, e:p2, Z), X != Z, not starts_with(X, "\""),
+            not starts_with(Y, "\"")."#,
+        |t, _| {
+            let (first, second) = (pairs(t, ":p1"), pairs(t, ":p2"));
+            let mut out = Vec::new();
+            for (x, y) in &first {
+                let next = second.iter().filter(|(from, z)| from == y && z != x);
+                out.extend(next.map(|(_, z)| made(x, ":p0", z)));
+            }
+            out
+        },
+    ),
+    (
+        r#"t(X, rdf:type, e:C0) :- t(X, e:p1, _), not triple(X, rdf:type, e:C1),
+            not starts_with(X, "\"")."#,
+        |t, asserted| {
+            let not = pairs(asserted, "rdf:type");
+            let of = pairs(t, ":p1").into_iter().map(|(x, _)| x);
+            of.filter(|x| !not.contains(&(x.clone(), id(":C1"))))
+                .map(|x| made(&x, "rdf:type", ":C0"))
+                .collect()
+        },
+    ),
+    (
+        "t(X, rdf:type, e:C2) :- triple(X, e:p0, _), N = count : { triple(X, e:p0, _) }, N >= 2.",
+        |_, asserted| {
+            let all = pairs(asserted, ":p0");
+            let two = |x: &String| all.iter().filter(|(y, _)| y == x).count() >= 2;
+            let of = all.iter().filter(|(x, _)| two(x));
+            of.map(|(x, _)| made(x, "rdf:type", ":C2")).collect()
+        },
+    ),
+    (
+        r#"reach(X, Y) :- t(X, e:p2, Y), not starts_with(X, "\"").
+        reach(X, Z) :- reach(X, Y), t(Y, e:p2, Z), not starts_with(Y, "\"").
+        t(X, e:p3, Y) :- reach(X, Y), X != Y."#,
+        |t, _| {
+            let mut reach = pairs(t, ":p2");
+            let edges = reach.clone();
+            loop {
+                let mut more = Vec::new();
+                for (x, y) in &reach {
+                    let next = edges.iter().filter(|(from, _)| from == y);
+                    more.extend(next.map(|(_, z)| (x.clone(), z.clone())));
+                }
+                let before = reach.len();
+                reach.extend(more);
+                if reach.len() == before {
+                    break;
+                }
+            }
+            let of = reach.iter().filter(|(x, y)| x != y);
+            of.map(|(x, y)| made(x, ":p3", y)).collect()
+        },
+    ),
+    (
+        r#"t(e:C3, rdfs:subClassOf, X) :- t(X, rdfs:subClassOf, e:C4), not starts_with(X, "\""),
+            not starts_with(X, "_:")."#,
+        |t, _| {
+            let of = pairs(t, "rdfs:subClassOf").into_iter();
+            of.filter(|(x, y)| *y == id(":C4") && !x.starts_with("_:"))
+                .map(|(x, _)| made(":C3", "rdfs:subClassOf", &x))
+                .collect()
+        },
+    ),
+    (
+        // A literal that no graph may hold, and no value of its datatype.
+        r#"t(X, e:p0, "\"300\"^^<http://www.w3.org/2001/XMLSchema#byte>") :- t(X, rdf:type, e:C1),
+            not starts_with(X, "\"")."#,
+        |t, _| {
+            let of = pairs(t, "rdf:type").into_iter();
+            of.filter(|(_, c)| *c == id(":C1"))
+                .map(|(x, _)| made(&x, ":p0", "\"300\"^^xsd:byte"))
+                .collect()
+        },
+    ),
+    (
+        r#"t(X, owl:sameAs, Y) :- t(X, e:p3, Z), t(Y, e:p3, Z), X < Y, starts_with(Z, "http"),
+            not starts_with(X, "\""), not starts_with(Y, "\"")."#,
+        |t, _| {
+            let all = pairs(t, ":p3");
+            let mut out = Vec::new();
+            for (x, z) in all.iter().filter(|(_, z)| z.starts_with("http")) {
+                let with = all.iter().filter(|(y, other)| other == z && x < y);
+                out.extend(with.map(|(y, _)| made(x, "owl:sameAs", y)));
+            }
+            out
+        },
+    ),
+    (
+        // Neither a number nor half a literal is a term.
+        r#"t(X, e:p1, N) :- t(X, e:p2, _), N = 5.
+        t(X, e:p1, L) :- t(X, e:p2, _), L = concat("\"", X)."#,
+        |_, _| Vec::new(),
+    ),
+    (
+        r#"t(X, e:p1, L) :- t(X, e:p2, Y), L = concat(Y, "/x"), starts_with(Y, "http://ex/i"),
+            not contains(Y, "/x"), not starts_with(X, "\"")."#,
+        |t, _| {
+            let of = pairs(t, ":p2").into_iter();
+            of.filter(|(_, y)| y.starts_with("http://ex/i") && !y.contains("/x"))
+                .map(|(x, y)| made(&x, ":p1", &format!("{y}/x")))
+                .collect()
+        },
+    ),
+];
+
+/// A reasoner of the profile alone over the asserted triples and what the rules derive, one after the
+/// other until nothing is new.
+fn naive_fixpoint(asserted: &Triples, profile: Profile, own: &[usize]) -> Reasoner {
+    let mut all = asserted.clone();
+    loop {
+        let mut g = Graph::new_multi(true);
+        for (s, p, o) in &all {
+            put(&mut g, s, p, o);
+        }
+        let r = Reasoner::build(&g.commit(""), profile).unwrap();
+        let entailed: Triples = r.triples().into_iter().collect();
+        let before = all.len();
+        for &i in own {
+            let new = OWN[i].1(&entailed, asserted);
+            all.extend(new.into_iter().filter(|t| !entailed.contains(t)));
+        }
+        if all.len() == before {
+            return r;
+        }
+    }
+}
+
+#[test]
+fn rules_of_ones_own_equal_a_naive_fixpoint_on_random_histories() {
+    let (mut more, mut updates, mut rebuilds, mut explained) = (0, 0, 0, 0);
+    for seed in 0..(24 / ONE_IN as u64) {
+        for profile in [Profile::Rdfs, Profile::OwlRl] {
+            let mut rng = Rng::new(7000 + seed);
+            let own: Vec<usize> = (0..OWN.len()).filter(|_| rng.below(5) < 2).collect();
+            let text: Vec<&str> = own.iter().map(|&i| OWN[i].0).collect();
+            let text = format!("@prefix e: <{EX}>.\n{}", text.join("\n"));
+            let build = |s: &Snapshot, policy: UpdatePolicy| {
+                // Ontologies in which most things are the same entail too much for a test.
+                let options = DatalogOptions::new().with_policy(policy);
+                let options = options.with_max_facts(4_000);
+                Reasoner::build_with_rules(s, &Graphs::default(), profile, &text, options)
+            };
+            let mut model = Triples::new();
+            let mut g = Graph::new_multi(true);
+            for _ in 0..14 {
+                let (s, p, o) = random_triple(&mut rng);
+                if put(&mut g, &s, &p, &o) {
+                    model.insert((s, p, o));
+                }
+            }
+            let mut tip = g.commit("root");
+            let policies = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative];
+            let mut readers = policies.map(|p| build(&tip, p).unwrap());
+            for step in 0..6 {
+                let what = format!("seed {seed} {profile:?} step {step}\n{text}");
+                let naive = naive_fixpoint(&model, profile, &own);
+                let plain = Reasoner::build(&tip, profile).unwrap();
+                more += usize::from(naive.triples().len() > plain.triples().len());
+                let fresh = build(&tip, UpdatePolicy::Dynamic).unwrap();
+                for r in readers.iter().chain([&fresh]) {
+                    assert_eq!(r.triples(), naive.triples(), "{what}");
+                    assert_eq!(r.classes(), naive.classes(), "{what}");
+                    assert_eq!(r.subsumptions(), naive.subsumptions(), "{what}");
+                    let unsatisfiable = naive.unsatisfiable_classes();
+                    assert_eq!(r.unsatisfiable_classes(), unsatisfiable, "{what}");
+                    assert_eq!(r.inconsistencies(), naive.inconsistencies(), "{what}");
+                    assert_same_facts(r, &fresh, &what);
+                }
+                for (s, p, o) in fresh.inferred().iter().step_by(7) {
+                    let steps = fresh.explain(s, p, o).unwrap().unwrap();
+                    let numbered = |s: &ExplanationStep| {
+                        let rule = s.rule.as_deref();
+                        rule.is_some_and(|r| r.starts_with("rule "))
+                    };
+                    explained += usize::from(steps.iter().any(numbered));
+                    for (i, s) in steps.iter().enumerate() {
+                        let mut premises = s.premises.iter();
+                        assert!(premises.all(|&p| p > i && p < steps.len()), "{what}");
+                    }
+                }
+                let mut g = tip.branch();
+                for _ in 0..1 + rng.below(4) {
+                    if rng.below(10) < 6 || model.is_empty() {
+                        let (s, p, o) = random_triple(&mut rng);
+                        if put(&mut g, &s, &p, &o) {
+                            model.insert((s, p, o));
+                        }
+                    } else {
+                        let at = rng.below(model.len() as u64) as usize;
+                        let (s, p, o) = model.iter().nth(at).unwrap().clone();
+                        g.remove_parallel_edge(&s, &o, &p).unwrap();
+                        model.remove(&(s, p, o));
+                    }
+                }
+                tip = g.commit("step");
+                let before = readers.clone();
+                if let Err(e) = build(&tip, UpdatePolicy::Dynamic) {
+                    assert!(matches!(e, crate::Error::LimitExceeded(_)), "{what}: {e}");
+                    break;
+                }
+                readers = readers.map(|r| r.at(&tip).unwrap());
+                for (old, new) in before.iter().zip(&readers) {
+                    assert_changes(old, new, &what);
+                    updates += usize::from(new.mode() == UpdateMode::Incremental);
+                    rebuilds += usize::from(new.mode() == UpdateMode::Rebuild);
+                }
+            }
+        }
+    }
+    assert!(
+        more > 20 && updates > 20 && rebuilds > 5 && explained > 20,
+        "{more} {updates} {rebuilds} {explained}"
+    );
+}
+
+fn with_rules(s: &Snapshot, rules: &str) -> crate::Result<Reasoner> {
+    let rules = format!("@prefix e: <{EX}>.\n{rules}");
+    let (graphs, options) = (Graphs::default(), DatalogOptions::new());
+    Reasoner::build_with_rules(s, &graphs, Profile::OwlRl, &rules, options)
+}
+
+#[test]
+fn rules_of_ones_own_have_names_in_explanations_and_count_in_materializations() {
+    let s = snapshot(
+        &[
+            (":a", ":parent", ":b"),
+            (":b", ":brother", ":c"),
+            (":uncle", "rdfs:domain", ":Nephew"),
+        ],
+        &[],
+    );
+    let rules = r#"
+        kin(X, Z) :- t(X, e:parent, Y), t(Y, e:brother, Z).
+        @rule "uncle" t(X, e:uncle, Z) :- kin(X, Z).
+        t(e:a, e:note, "\"x\"")."#;
+    let r = with_rules(&s, rules).unwrap();
+    let steps = r.explain(&id(":a"), &id("rdf:type"), &id(":Nephew"));
+    let steps = steps.unwrap().unwrap();
+    let names = |steps: &Explanation| -> Vec<(String, Option<String>)> {
+        let name = |s: &ExplanationStep| s.rule.as_deref().map(str::to_owned);
+        let of = steps.iter();
+        of.map(|s| (s.relation.to_string(), name(s))).collect()
+    };
+    let step = |relation: &str, rule: Option<&str>| (relation.to_owned(), rule.map(str::to_owned));
+    let mut found = names(&steps);
+    assert_eq!(found[0], step("triple", Some("prp-dom")));
+    found.sort();
+    let mut expected = [
+        step("triple", Some("prp-dom")),
+        step("triple", None),
+        step("triple", Some("uncle")),
+        step("kin", Some("rule 1")),
+        step("triple", None),
+        step("triple", None),
+    ];
+    expected.sort();
+    assert_eq!(found, expected);
+    let note = r.explain(&id(":a"), &id(":note"), "\"x\"");
+    let note = note.unwrap().unwrap();
+    assert_eq!(names(&note), [step("triple", Some("rule 3"))]);
+    assert_eq!(note[0].kind, ExplanationKind::Axiom);
+    let written = r.materialize("").unwrap();
+    let plain = Reasoner::build(&written, Profile::OwlRl).unwrap();
+    assert_eq!(plain.triples(), r.triples());
+    assert!(plain.contains(&id(":a"), &id(":uncle"), &id(":c")));
+    // What rules read as `t` and as `triple` is one assertion.
+    let both =
+        "a(X) :- t(X, e:parent, _). b(X) :- triple(X, e:parent, _). t(X, e:q, X) :- a(X), b(X).";
+    let r = with_rules(&s, both).unwrap();
+    let steps = r.explain(&id(":a"), &id(":q"), &id(":a")).unwrap().unwrap();
+    let found: Vec<_> = steps
+        .iter()
+        .map(|s| (&*s.relation, &s.premises[..]))
+        .collect();
+    let expected: [(&str, &[usize]); 4] = [
+        ("triple", &[1, 2]),
+        ("a", &[3]),
+        ("b", &[3]),
+        ("triple", &[]),
+    ];
+    assert_eq!(found, expected);
+    assert_eq!(steps[3].kind, ExplanationKind::Asserted);
+    // Other rules are another index.
+    let other = with_rules(&s, "").unwrap();
+    let error = r.changes(&other).unwrap_err().to_string();
+    assert!(error.contains("different rules of one's own"), "{error}");
+}
+
+#[test]
+fn rules_of_ones_own_that_cannot_stand_are_errors_at_their_place() {
+    let s = snapshot(&[(":a", ":p", ":b")], &[]);
+    let start = format!("@prefix e: <{EX}>.\n").len();
+    let stratified = "not stratifiable";
+    for (rules, place, message) in [
+        ("node(X) :- t(X, _, _).", "node", "not for rules"),
+        (
+            "triple(X, e:q, Y) :- t(X, e:p, Y).",
+            "triple",
+            "not for rules",
+        ),
+        ("t(X, e:q, X) :- ptype(X, _).", "ptype", "not for rules"),
+        ("t(X, e:q, X) :- quad(X, _, _, _).", "quad", "not for rules"),
+        (
+            r#"t(X, "_:b", X) :- t(X, _, _)."#,
+            "\"_:b\"",
+            "the predicate",
+        ),
+        (
+            r#"t("\"l\"", e:q, X) :- t(X, _, _)."#,
+            r#""\"l"#,
+            "the subject",
+        ),
+        ("t(X, e:q, 5) :- t(X, _, _).", "5", "the object"),
+        (
+            "t(e:a, e:q, e:b) :- not triple(e:a, e:p, 1).",
+            "1",
+            "the object",
+        ),
+        (
+            r#"t(X, e:q, X) :- triple(X, "_:b", _)."#,
+            "\"_:b\"",
+            "the predicate",
+        ),
+        (
+            "t(e:a, e:q, e:b) :- not t(e:a, e:p, true).",
+            "true",
+            "true is not",
+        ),
+        (
+            r#"t(X, e:q, X) :- triple(X, _, _), N = count : { t(X, _, "half") }, N < 1."#,
+            "\"half\"",
+            "RDF term",
+        ),
+        ("t(X, e:q, Y) :- t(X, _, _).", "Y", "Y"),
+        (
+            r#"@rule "cax-sco" t(X, e:q, X) :- t(X, _, _)."#,
+            "\"cax",
+            "the name",
+        ),
+        (
+            r#"@rule "rule 7" t(X, e:q, X) :- t(X, _, _)."#,
+            "\"rule 7",
+            "the name",
+        ),
+        (
+            "@rule t(X, e:q, X) :- t(X, _, _).",
+            "t(X",
+            "the name of the rule in quotes",
+        ),
+        ("@base e:x.", "@base", "@prefix or @rule"),
+        (
+            "t(X, e:q, X) :- t(X, _, _), not t(X, e:r, _).",
+            "",
+            stratified,
+        ),
+        (
+            "t(X, e:q, X) :- t(X, _, _), N = count : { t(X, _, _) }, N > 1.",
+            "",
+            stratified,
+        ),
+    ] {
+        match with_rules(&s, rules) {
+            Err(crate::Error::QuerySyntax {
+                message: found,
+                position,
+            }) => {
+                assert!(found.contains(message), "{rules}: {found}");
+                let range = start..start + rules.len();
+                assert!(range.contains(&position), "{rules}: {position}");
+                if !place.is_empty() {
+                    assert_eq!(position - start, rules.find(place).unwrap(), "{rules}");
+                }
+            }
+            other => panic!("{rules}: {:?}", other.map(|r| r.triples())),
+        }
+    }
+    // The node ID of the number is a term, and a literal can be the subject of a generalized triple.
+    let one = r#""\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>""#;
+    let rules = format!(
+        "t(e:a, e:missing, e:one) :- not triple(e:a, e:p, {one}). mine(X) :- t({one}, _, X)."
+    );
+    for (object, missing) in [("\"1\"^^xsd:integer", false), ("\"2\"^^xsd:integer", true)] {
+        let r = with_rules(&snapshot(&[(":a", ":p", object)], &[]), &rules).unwrap();
+        assert_eq!(r.contains(&id(":a"), &id(":missing"), &id(":one")), missing);
+        assert_eq!(r.datalog().count("mine").unwrap() == 0, missing);
+    }
+    // Negation over what no rule for triples derives is fine.
+    let rules = "last(X) :- triple(_, _, X), not triple(X, _, _).
+        t(X, rdf:type, e:Last) :- last(X).";
+    let r = with_rules(&s, rules).unwrap();
+    assert!(r.contains(&id(":b"), &id("rdf:type"), &id(":Last")));
+    // The names of the relations of both profiles are taken.
+    for profile in [Profile::Rdfs, Profile::OwlRl] {
+        let r = Reasoner::build(&s, profile).unwrap();
+        for (name, _) in r.datalog().relations().iter().filter(|r| &*r.0 != "t") {
+            assert!(RELATIONS.contains(&&**name), "{name}");
+            for rule in [
+                format!("{name}(X) :- t(X, _, _)."),
+                format!("mine(X) :- t(X, _, _), {name}(X)."),
+            ] {
+                // The clauses of the snapshot may be read, but not derived.
+                if **name == *"triple" && rule.starts_with("mine") {
+                    continue;
+                }
+                let error = with_rules(&s, &rule).map(|_| ()).unwrap_err().to_string();
+                assert!(error.contains("not for rules"), "{rule}: {error}");
+            }
+        }
+    }
+}
+
+/// Rules that read the types and the differences of literals have what table 8 says to the letter,
+/// also after changes, unless two different literals are the same.
+#[test]
+fn rules_of_ones_own_read_literals_like_the_letter() {
+    let programs = [
+        "mine(X, D) :- triple(X, _, V), t(V, rdf:type, D).",
+        "mine(X) :- triple(X, _, V), t(V, rdf:type, xsd:integer).
+         t(X, rdf:type, e:C1) :- mine(X).",
+        "mine(V) :- triple(_, _, V), not t(V, rdf:type, xsd:decimal).",
+        "mine(V, D) :- t(V, P, D), triple(_, _, V), P = rdf:type.",
+        "mine(P) :- t(_, P, V), starts_with(V, \"\\\"\"), P != owl:differentFrom.",
+        "mine(X, N) :- triple(X, _, _),
+             N = count : { triple(X, _, V), t(V, P, W), P != owl:differentFrom }.",
+        "mine(V, W) :- triple(X, _, V), triple(X, _, W), t(V, owl:differentFrom, W).",
+        "mine(V, W) :- triple(_, _, V), triple(_, _, W), not t(V, owl:differentFrom, W).",
+        "asked(owl:differentFrom). asked(owl:sameAs).
+         mine(V, P, W) :- asked(P), t(V, P, W), starts_with(V, \"\\\"\").",
+        "mine(V, U) :- t(V, owl:differentFrom, W), t(W, owl:differentFrom, U),
+             t(V, rdf:type, xsd:integer), V != U.",
+        "value(V) :- triple(_, _, V).
+         mine(V, W) :- value(V), value(W), t(V, owl:differentFrom, W).",
+        "odd(V) :- triple(_, _, V), not t(V, rdf:type, xsd:decimal).
+         mine(V, W) :- odd(V), t(V, owl:differentFrom, W).",
+        "t(X, e:p1, L) :- triple(X, rdf:type, _),
+             L = concat(\"\\\"7\\\"^^<\", xsd:byte, \">\").
+         mine(V, W) :- t(X, e:p1, V), t(X, _, W), t(V, owl:differentFrom, W).",
+    ];
+    let text = rules::program(Profile::OwlRl, true).text;
+    let kept = text.lines().filter(|c| !c.starts_with("typed("));
+    let letter = [
+        "typed(D) :- datatype(D).",
+        "t(X, owl:differentFrom, Y) :- literal(X, V), literal(Y, W), V != W.",
+        "",
+    ];
+    let letter = kept.chain(letter).collect::<Vec<_>>().join("\n");
+    let mut compared = vec![0; programs.len()];
+    for seed in 0..24 / ONE_IN as u64 {
+        let mut rng = Rng::new(9400 + seed);
+        let mut triples: Vec<_> = (0..6).map(|_| random_triple(&mut rng)).collect();
+        for i in 0..4 {
+            let literal = LITERALS[rng.below(LITERALS.len() as u64) as usize];
+            triples.push(made(&format!(":i{}", i % 2), ":p0", literal));
+        }
+        let mut g = Graph::new_multi(true);
+        for (s, p, o) in &triples {
+            put(&mut g, s, p, o);
+        }
+        let first = g.commit("");
+        let mut g = first.branch();
+        let (s, p, o) = &triples[rng.below(triples.len() as u64) as usize];
+        g.remove_parallel_edge(s, o, p).unwrap();
+        put(&mut g, &id(":i0"), &id(":p1"), "\"other\"");
+        let second = g.commit("");
+        for (program, compared) in programs.iter().zip(&mut compared) {
+            let own = format!("@prefix e: <{EX}>.\n{program}");
+            let mut readers = Vec::new();
+            for s in [&first, &second] {
+                let what = format!("seed {seed}: {program}");
+                let options = DatalogOptions::new().with_max_facts(20_000);
+                let (all, ..) = compile_with_own(&letter, &own, RELATIONS).unwrap();
+                let all = match Datalog::build_on(s, &Graphs::default(), all, options) {
+                    Err(crate::Error::LimitExceeded(_)) => break,
+                    all => all.unwrap(),
+                };
+                if all.count("clash").unwrap() > 0 {
+                    break;
+                }
+                readers = if readers.is_empty() {
+                    let of = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative];
+                    of.map(|policy| {
+                        let options = options.with_policy(policy);
+                        let (graphs, owl) = (Graphs::default(), Profile::OwlRl);
+                        Reasoner::build_with_rules(s, &graphs, owl, &own, options).unwrap()
+                    })
+                    .into()
+                } else {
+                    readers
+                        .iter()
+                        .map(|r: &Reasoner| r.at(s).unwrap())
+                        .collect()
+                };
+                for r in &readers {
+                    let mine = r.datalog().relation("mine").unwrap();
+                    assert_eq!(mine, all.relation("mine").unwrap(), "{what}");
+                    assert_like_the_letter(r, &all, &what);
+                    *compared += usize::from(!mine.is_empty());
+                }
+            }
+        }
+    }
+    assert!(compared.iter().all(|n| *n > 12 / ONE_IN), "{compared:?}");
+}
+
+/// A rule that binds both literals asks for the pairs of one subject, not for those of the graph.
+#[test]
+fn a_rule_that_compares_two_literals_asks_for_no_other_pairs() {
+    let mut g = Graph::new_multi(true);
+    for i in 0..200 {
+        for k in 0..2 {
+            let value = format!("\"{i} {k}\"");
+            put(&mut g, &id(&format!(":s{i}")), &id(":p"), &value);
+        }
+    }
+    let s = g.commit("");
+    let pairs = |rules: &str| {
+        let r = with_rules(&s, rules).unwrap();
+        let triples = r.datalog().relation("t").unwrap();
+        let of = triples
+            .iter()
+            .filter(|t| t[1].as_str() == Some(&*id("owl:differentFrom")));
+        of.count()
+    };
+    let compare = "mine(X) :- triple(X, e:p, V), triple(X, e:p, W), t(V, owl:differentFrom, W).";
+    assert_eq!(pairs(compare), 400);
+    let through_a_name = "val(X, V) :- triple(X, e:p, V).
+        mine(X) :- val(X, V), val(X, W), t(V, P, W), P = owl:differentFrom.";
+    assert_eq!(pairs(through_a_name), 400);
+    // Rules for any predicate do not ask for them, nor do those that say that they do not mean them.
+    for rules in [
+        "mine(X, Y) :- t(X, _, Y).",
+        "mine(X, Y) :- t(X, P, Y), t(Y, P, X), P != rdf:type.",
+        "mine(X, N) :- triple(X, _, _), N = count : { triple(X, _, V), t(V, _, W) }.",
+        "mine(X, Y) :- t(X, P, Y), P != owl:differentFrom.",
+        "mine(X, Y) :- t(X, P, Y), not starts_with(X, \"\\\"\").",
+        "mine(X, Y) :- t(X, P, Y), t(P, rdf:type, e:Link).",
+        "mine(X) :- t(X, _, _). mine(X) :- t(_, _, X).",
+    ] {
+        assert_eq!(pairs(rules), 0, "{rules}");
+    }
 }
 
 #[test]
@@ -3229,6 +4666,57 @@ fn exact_repair_beats_greedy_when_confidences_mislead() {
     let auto = repair(&a, &b, &alignment, &small).unwrap();
     assert_eq!(auto.method, RepairMethod::Greedy);
     assert!(auto.reason.as_deref().unwrap().contains("exact_limit"));
+}
+
+#[test]
+fn a_limit_of_updates_ends_the_exact_search() {
+    // Twelve classes that all exclude each other, each equivalent to Z: every class has a conflict
+    // to minimize, again after each hitting set.
+    let names: Vec<String> = (0..12).map(|i| format!(":X{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut disjoint = Vec::new();
+    for (i, x) in names.iter().enumerate() {
+        disjoint.extend(names[..i].iter().map(|y| (*x, *y)));
+    }
+    let a = classes(&names, &disjoint, &[]);
+    let b = classes(&[":Z"], &[], &[]);
+    let alignment: Vec<Correspondence> = names.iter().map(|x| eq(x, ":Z", 0.5)).collect();
+    let run = |options: RepairOptions| repair(&a, &b, &alignment, &options);
+    let unlimited = RepairOptions::new().with_max_updates(u64::MAX);
+    let full = run(unlimited).unwrap();
+    let greedy = run(unlimited.with_method(RepairMethod::Greedy)).unwrap();
+    assert_eq!((full.method, full.kept.len()), (RepairMethod::Exact, 1));
+    assert_eq!((full.updates, greedy.updates), (276, 46));
+    // The limit is exact, and what comes after it is the greedy repair.
+    assert_eq!(
+        run(unlimited.with_max_updates(full.updates)).unwrap(),
+        full,
+        "{} updates",
+        full.updates
+    );
+    for limit in [0, 1, 20, full.updates - 1] {
+        let options = unlimited.with_max_updates(limit);
+        let reason = format!("the exact search exceeded max_updates ({limit})");
+        // The first update finds the unsatisfiable classes, for both methods.
+        let expected = Repair {
+            reason: Some(reason.clone()),
+            updates: limit.max(1) + greedy.updates - 1,
+            ..greedy.clone()
+        };
+        assert_eq!(run(options).unwrap(), expected);
+        assert!(matches!(
+            run(options.with_method(RepairMethod::Exact)),
+            Err(crate::Error::LimitExceeded(message)) if message == reason
+        ));
+        assert_eq!(
+            run(options.with_method(RepairMethod::Greedy)).unwrap(),
+            greedy
+        );
+    }
+    // A reasoning past its own limits is an error, not a reason for the greedy repair.
+    for options in [unlimited.with_max_facts(10), unlimited.with_max_work(10)] {
+        assert!(matches!(run(options), Err(crate::Error::LimitExceeded(_))));
+    }
 }
 
 #[test]

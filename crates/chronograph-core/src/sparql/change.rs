@@ -50,29 +50,34 @@ pub(super) fn new_label(kind: &str, n: u64) -> Arc<str> {
     format!("{kind} {n}").into()
 }
 
+/// The label of a blank node of a parameter while the workspace does not have it (see [`new_label`]).
+pub(super) fn absent_label(original: &str) -> Arc<str> {
+    format!("parameter {original}").into()
+}
+
 /// Adds a document to the dataset that `g` holds: the RDF merge of the two, in which the blank nodes
 /// of the document are new ones. All or nothing.
-pub(crate) fn append(g: &mut Graph, document: &Dataset, work_limit: Option<u64>) -> Result<()> {
+pub(crate) fn append(g: &mut Graph, document: &Dataset, max_work: Option<u64>) -> Result<()> {
     let mut new = |label: &Arc<str>| Term::blank_unchecked(format!("new {label}").into());
     let quads = document.quads().iter().inspect(|_| poll());
     let quads = quads.map(|q| replace_blanks(q, &mut new));
     let quads: Vec<Quad> = quads.collect();
     g.transaction(|g| {
         let store = Store::of_graph(g);
-        change(g, &store, &[], &quads, work_limit, &mut HashMap::new()).map(drop)
+        change(g, &store, &[], &quads, max_work, &mut HashMap::new()).map(drop)
     })
 }
 
 /// Deletes quads from the dataset that `g` holds, then inserts quads, and says how many it deleted
 /// and inserted that way. Neither list has duplicates. The quads were made with `store`, which reads
-/// `g` as it still is: a blank node that `store` does not know is a new one. `work_limit` bounds the
+/// `g` as it still is: a blank node that `store` does not know is a new one. `max_work` bounds the
 /// labelling of the blank nodes concerned; without one it is the limit of loading the dataset.
 pub(super) fn change(
     g: &mut Graph,
     store: &Store,
     deleted: &[Quad],
     inserted: &[Quad],
-    work_limit: Option<u64>,
+    max_work: Option<u64>,
     parameters: &mut HashMap<Arc<str>, Arc<str>>,
 ) -> Result<(usize, usize)> {
     let mut counts = (0, 0);
@@ -118,7 +123,7 @@ pub(super) fn change(
     let mut places = None;
     if !concerned.is_empty() {
         let places = places.insert(Places::of(&store.src));
-        let mut region = Region::new(store, places, work_limit);
+        let mut region = Region::new(store, places, max_work);
         for (q, _) in &concerned {
             poll_by(4);
             region.concern(q)?;
@@ -164,25 +169,12 @@ fn triple_term(q: &Quad) -> String {
 
 /// `q` with every blank node, also inside triple terms, replaced by what `f` makes of its label.
 pub(super) fn replace_blanks(q: &Quad, f: &mut dyn FnMut(&Arc<str>) -> Term) -> Quad {
-    let mut term = |t| map_blanks(t, f);
+    let mut term = |t: &Term| t.map_blanks(&mut |label| Some(f(label))).into_owned();
     Quad {
         subject: term(&q.subject),
         predicate: q.predicate.clone(),
         object: term(&q.object),
         graph: q.graph.as_ref().map(term),
-    }
-}
-
-/// `t` with every blank node, also inside a triple term, replaced by what `f` makes of its label.
-pub(super) fn map_blanks(t: &Term, f: &mut dyn FnMut(&Arc<str>) -> Term) -> Term {
-    match t {
-        Term::BlankNode(b) => f(b.label_arc()),
-        Term::Triple(t) => Term::from(Triple::unchecked(
-            map_blanks(t.subject(), f),
-            t.predicate().clone(),
-            map_blanks(t.object(), f),
-        )),
-        _ => t.clone(),
     }
 }
 
@@ -200,7 +192,7 @@ struct Old {
 struct Region<'a> {
     store: &'a Store,
     places: &'a Places,
-    work_limit: Option<u64>,
+    max_work: Option<u64>,
     edges: Vec<Old>,
     /// Where in `edges` a parallel edge is that was read, or `None` if it is no triple.
     read: HashMap<(Handle, Handle, Arc<str>), Option<usize>>,
@@ -219,11 +211,11 @@ struct Region<'a> {
 }
 
 impl<'a> Region<'a> {
-    fn new(store: &'a Store, places: &'a Places, work_limit: Option<u64>) -> Region<'a> {
+    fn new(store: &'a Store, places: &'a Places, max_work: Option<u64>) -> Region<'a> {
         Region {
             store,
             places,
-            work_limit,
+            max_work,
             edges: Vec::new(),
             read: HashMap::new(),
             terms: HashMap::new(),
@@ -583,7 +575,7 @@ impl<'a> Region<'a> {
                 *label = new.clone();
             } else if free.contains(old) {
                 // Gone from the workspace: an equal copy can take its label, not its identity.
-                *label = format!("parameter {original}").into();
+                *label = absent_label(original);
             }
         }
         Ok(names)
@@ -703,9 +695,9 @@ impl<'a> Region<'a> {
         }
         sort(&mut open);
         let open: Vec<&Quad> = open.iter().collect();
-        match components(&open, self.work_limit) {
+        match components(&open, self.max_work) {
             // The limit of loading a dataset grows with all of its blank nodes.
-            Err(Error::LimitExceeded(_)) if self.work_limit.is_none() => {
+            Err(Error::LimitExceeded(_)) if self.max_work.is_none() => {
                 components(&open, Some(default_work_limit(self.blank_nodes())))
             }
             done => done,

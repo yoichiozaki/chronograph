@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::analysis::{is_aggregate, is_fixed, misplaced_aggregate};
-use super::exec::{Program, Row};
-use super::lists::{ListSet, Side};
+use super::exec::{Program, Row, answer};
+use super::links::Trail;
+use super::lists::{List, ListSet, Side};
 use super::matcher::Condition;
-use super::syntax::{BinOp, Expr, Nth, Quantifier};
+use super::syntax::{BinOp, Expr, Nth, Quantifier, SubqueryKind};
 use super::value::{
-    Key, Shared, Slots, Trail, V, among, attrs_map, bool_or_null, cmp_total, cmp_with, combined,
-    decides, decimal_to_int, deviation, equal, err, float_to_int, has_label, labels, mean, negated,
-    related, sum, truth,
+    Key, Shared, Slots, V, among, attrs_map, bool_or_null, cmp_total, cmp_with, combined, decides,
+    decimal_to_int, deviation, equal, err, float_to_int, has_label, interpolate, labels, mean,
+    negated, position, related, sum, truth,
 };
 use super::view::GraphView;
 use crate::algorithms::portable;
@@ -182,10 +183,14 @@ impl<'e> Operands<'e> {
 /// A path as a query returns it: `{"nodes": [...], "relationships": [[u, v], ...]}`, with the ID that
 /// `id` gives for each node.
 pub(crate) fn path_value(path: &Trail, id: impl Fn(u32) -> Arc<str>) -> Value {
-    let nodes: Vec<Value> = path.nodes.iter().map(|&n| Value::Str(id(n))).collect();
-    let edges = path.edges.iter();
+    let nodes: Vec<Value> = path
+        .nodes()
+        .into_iter()
+        .map(|n| Value::Str(id(n)))
+        .collect();
+    let edges = path.edges().hops().into_iter();
     let edges: Vec<Value> = edges
-        .map(|&(u, w)| Value::from(vec![Value::Str(id(u)), Value::Str(id(w))]))
+        .map(|(_, (u, w))| Value::from(vec![Value::Str(id(u)), Value::Str(id(w))]))
         .collect();
     let entries = [("nodes", nodes), ("relationships", edges)];
     let entries = entries.map(|(key, items)| (Arc::from(key), Value::from(items)));
@@ -210,7 +215,7 @@ fn sliced(x: V, from: Option<V>, to: Option<V>) -> Result<V> {
                 }
             };
             let (from, to) = (at(from, 0)?, at(to, len)?);
-            Ok(V::List(items.get(from..to).unwrap_or(&[]).to_vec().into()))
+            Ok(V::List(items.slice(from, to)))
         }
         (other, ..) => Err(err(format!("cannot slice a {}", other.type_name()))),
     }
@@ -230,12 +235,20 @@ impl<'a, G: GraphView> Cx<'a, G> {
         slots: &Slots,
     ) -> Result<bool> {
         let scope = Scope::new(row, slots);
+        // The right side of the last comparison: in a chain, it is the left side of the next one.
+        let mut last: Option<(&Expr, V)> = None;
         for c in conditions {
             let holds = match c {
                 Condition::True(e) => truth(&self.eval(e, &scope, None)?, "WHERE")?,
                 Condition::Related(a, op, b) => {
-                    let a = self.eval(a, &scope, None)?;
-                    related(*op, &a, &self.eval(b, &scope, None)?)
+                    let left = match last.take() {
+                        Some((e, value)) if std::ptr::eq(e, *a) => value,
+                        _ => self.eval(a, &scope, None)?,
+                    };
+                    let right = self.eval(b, &scope, None)?;
+                    let holds = related(*op, &left, &right);
+                    last = Some((*b, right));
+                    holds
                 }
             };
             if holds != Some(true) {
@@ -253,6 +266,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
             V::Float(x) => Value::Float(*x),
             V::Str(s) => Value::Str(s.clone()),
             V::List(items) => {
+                let items = items.items();
                 Value::from(items.iter().map(|x| self.to_value(x)).collect::<Vec<_>>())
             }
             V::Map(map) => Value::Map(Arc::new(
@@ -303,8 +317,9 @@ impl<'a, G: GraphView> Cx<'a, G> {
             Expr::Case { .. } => self.case(e, scope, group),
             Expr::ListComp { .. } => self.comprehension(e, scope, group),
             Expr::Quantified { .. } => self.quantified(e, scope, group),
-            Expr::Exists(k, _) => self.exists(k.0, scope),
-            Expr::Collect(k, _) => self.collect(k.0, scope),
+            Expr::Exists(k, _) => answer(self, SubqueryKind::Exists, k.0, scope),
+            Expr::Count(k, _) => answer(self, SubqueryKind::Count, k.0, scope),
+            Expr::Collect(k, _) => answer(self, SubqueryKind::Comprehension, k.0, scope),
         }
     }
 
@@ -390,7 +405,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 let len = items.len() as i64;
                 let k = if *k < 0 { len + k } else { *k };
                 Ok(if (0..len).contains(&k) {
-                    items[k as usize].clone()
+                    items.get(k as usize).unwrap_or(V::Null)
                 } else {
                     V::Null
                 })
@@ -513,7 +528,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
         }
         let found = if is_fixed(list) {
             match self.eval(list, &Scope::new(&[], &Slots::default()), None)? {
-                V::List(items) => Side::Set(ListSet::new(&items)),
+                V::List(items) => Side::Set(ListSet::new(&items.items())),
                 other => Side::Value(other),
             }
         } else {
@@ -638,7 +653,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
     ) -> Result<Option<Shared<Vec<V>>>> {
         match self.eval(x, scope, group)? {
             V::Null => Ok(None),
-            V::List(items) => Ok(Some(items)),
+            V::List(items) => Ok(Some(items.into_items())),
             other => Err(err(format!(
                 "{what} needs a list, got a {}",
                 other.type_name()
@@ -731,16 +746,6 @@ impl<'a, G: GraphView> Cx<'a, G> {
             Quantifier::None | Quantifier::All => Some(true),
             Quantifier::Single => Some(trues == 1),
         }))
-    }
-
-    #[inline(never)]
-    fn exists(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
-        super::exec::exists(self, k, scope).map(V::Bool)
-    }
-
-    #[inline(never)]
-    fn collect(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
-        super::exec::collect(self, k, scope)
     }
 
     #[inline(never)]
@@ -849,9 +854,9 @@ impl<'a, G: GraphView> Cx<'a, G> {
             }
             "nodes" | "relationships" => match x {
                 V::Path(path) if name == "nodes" => {
-                    V::List(path.nodes.iter().map(|&n| V::Node(n)).collect())
+                    V::List(path.nodes().into_iter().map(V::Node).collect())
                 }
-                V::Path(path) => V::List(path.edges.iter().map(|&(a, b)| V::Edge(a, b)).collect()),
+                V::Path(path) => V::List(List::Trail(path.edges())),
                 other => {
                     return Err(err(format!(
                         "{name}() needs a path, got a {}",
@@ -906,7 +911,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 V::List(items) => V::Int(items.len() as i64),
                 V::Str(s) => V::Int(s.chars().count() as i64),
                 V::Map(m) => V::Int(m.len() as i64),
-                V::Path(path) if name == "length" => V::Int(path.edges.len() as i64),
+                V::Path(path) if name == "length" => V::Int(i64::from(path.links.len())),
                 other => {
                     return Err(err(format!(
                         "{name}() needs a list, a string or a map, got a {}",
@@ -916,11 +921,10 @@ impl<'a, G: GraphView> Cx<'a, G> {
             },
             "head" | "last" => match x {
                 V::List(items) => (if name == "head" {
-                    items.first()
+                    items.get(0)
                 } else {
-                    items.last()
+                    items.get(items.len().wrapping_sub(1))
                 })
-                .cloned()
                 .unwrap_or(V::Null),
                 other => {
                     return Err(err(format!(
@@ -930,7 +934,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 }
             },
             "tail" => match x {
-                V::List(items) => V::List(items.iter().skip(1).cloned().collect()),
+                V::List(items) => V::List(items.slice(1, items.len())),
                 other => {
                     return Err(err(format!(
                         "tail() needs a list, got a {}",
@@ -939,7 +943,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 }
             },
             "reverse" => match x {
-                V::List(items) => V::List(items.iter().rev().cloned().collect()),
+                V::List(items) => V::List(items.items().iter().rev().cloned().collect()),
                 V::Str(s) => V::Str(s.chars().rev().collect::<String>().into()),
                 other => {
                     return Err(err(format!(
@@ -1266,16 +1270,14 @@ fn percentile(name: &str, mut values: Vec<V>, place: Option<V>) -> Result<V> {
     }
     values.sort_by(cmp_total);
     if name == "percentiledisc" {
-        let rank = (place * values.len() as f64).ceil() as usize;
-        return Ok(values.swap_remove(rank.max(1) - 1));
+        let (rank, part) = position(place, values.len())?;
+        return Ok(values.swap_remove(rank.saturating_sub(usize::from(part.is_zero()))));
     }
-    let position = place * (values.len() - 1) as f64;
-    let (below, part) = (position.floor(), position.fract());
-    let at = |i: f64| values[i as usize].number().unwrap_or(f64::NAN);
-    let low = at(below);
-    Ok(V::Float(if part == 0.0 || low == at(below + 1.0) {
-        low
+    let (below, part) = position(place, values.len() - 1)?;
+    let low = &values[below];
+    Ok(V::Float(if part.is_zero() {
+        low.number().unwrap_or(f64::NAN)
     } else {
-        low * (1.0 - part) + at(below + 1.0) * part
+        interpolate(low, &values[below + 1], part)
     }))
 }

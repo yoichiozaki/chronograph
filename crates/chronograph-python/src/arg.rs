@@ -13,7 +13,7 @@ use chronograph_core::algorithms as alg;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyTuple, PyType};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple, PyType};
 
 use crate::cancel::items;
 use crate::lp::int_to_big;
@@ -90,6 +90,22 @@ fn special<'py>(obj: &Bound<'py, PyAny>, method: &str) -> PyResult<Option<Bound<
         }
     }
     Ok(None)
+}
+
+/// Whether `obj` is a ``collections.abc.Mapping``. Python code finds that out, and a `cast` would swallow what the
+/// handler of a signal raises there.
+pub(crate) fn is_mapping(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    static MAPPING: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    Ok(obj.is_instance_of::<PyDict>()
+        || obj.is_instance(MAPPING.import(obj.py(), "collections.abc", "Mapping")?)?)
+}
+
+/// Whether `obj` is a ``collections.abc.Sequence`` (see [`is_mapping`]).
+pub(crate) fn is_sequence(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    static SEQUENCE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    Ok(obj.is_instance_of::<PyList>()
+        || obj.is_instance_of::<PyTuple>()
+        || obj.is_instance(SEQUENCE.import(obj.py(), "collections.abc", "Sequence")?)?)
 }
 
 /// Whether Python takes `obj` for an int (see [`index`]).
@@ -235,8 +251,7 @@ parameters! {
     digest_size disjointness drop epsilon exact_limit extra h importance_factor iterations k
     keep_last l label_noise length_bound levels limit lock_timeout log2m m m1 m2 max_distance
     max_facts max_iter max_iterations max_level max_moves max_nodes max_pivots max_rows
-    max_solutions max_tries max_work min_age_seconds n n1 n2 niter nrand nswap number_of_nodes p
+    max_solutions max_tries max_updates max_work min_age_seconds n n1 n2 niter nrand nswap number_of_nodes p
     p_in p_out port properties q r radius resolution rotate scale seed sizes structure_noise
     synonyms theta threshold timeout timestamp tol tolerance variable walk_length walks_per_node
-    work_limit
 }

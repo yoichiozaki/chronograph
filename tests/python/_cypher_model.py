@@ -12,10 +12,10 @@ Values are those of Python; a node is a :class:`Node` and an edge an :class:`Edg
   ``limit`` and ``where``;
 - an expression is a tuple with its operator first: ``lit value``, ``var name``, ``prop e key``, ``cmp e [(op, e)]``,
   ``bin op a b``, ``not e``, ``neg e``, ``isnull e negated``, ``label e [label]``, ``list [e]``, ``index e e``,
-  ``slice e low high``, ``case [(e, e)] e``, ``fn name [e]``, ``agg name e distinct`` (``None`` for ``*``;
-  a percentile has its second argument last),
-  ``comprehension name e where map``, ``quantifier which name e where``, ``exists [clause]``, ``pattern pattern`` and
-  ``gather pattern where e`` (a pattern comprehension).
+  ``slice e low high``, ``case [(e, e)] e``, ``fn name [e]``, ``agg name e distinct`` (``None`` for ``*``; a
+  percentile has its second argument last), ``comprehension name e where map``, ``quantifier which name e where``,
+  ``exists [clause]``, ``count [clause]``, ``pattern pattern`` and ``gather pattern where e`` (a pattern
+  comprehension).
 
 The dictionary of the first node of a pattern can also have the name of its ``path`` and be ``shortest``:
 ``shortestPath`` or ``allShortestPaths``.
@@ -23,9 +23,11 @@ The dictionary of the first node of a pattern can also have the name of its ``pa
 
 from __future__ import annotations
 
+import collections
 import functools
 import math
 import random
+import statistics
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -59,12 +61,20 @@ class Path:
 
 
 class PropertyGraph:
-    """Nodes and edges with their attributes; an undirected edge has the smaller ID first."""
+    """Nodes and edges with their attributes; an undirected edge has the smaller ID first.
 
-    def __init__(self, directed: bool) -> None:
+    In a multigraph an edge stands for its parallel edges: they are its attributes, and its weight is the smallest."""
+
+    def __init__(self, directed: bool, multigraph: bool = False) -> None:
         self.directed = directed
+        self.multigraph = multigraph
         self.nodes: dict[str, dict[str, Any]] = {}
         self.edges: dict[Key, tuple[int, dict[str, Any]]] = {}
+
+    def add_parallel(self, u: str, v: str, key: str, weight: int, attributes: dict[str, Any]) -> None:
+        least, records = self.edges.get(self.key(u, v), (weight, {}))
+        records = {**records, key: {"attrs": attributes, "weight": weight}}
+        self.edges[self.key(u, v)] = (min(least, weight), records)
 
     def key(self, u: str, v: str) -> Key:
         return (u, v) if self.directed or u <= v else (v, u)
@@ -225,6 +235,8 @@ def returned(value: Any) -> Any:
 
 
 def has_aggregate(e: Any) -> bool:
+    if isinstance(e, tuple) and e[:1] in (("exists",), ("count",)):
+        return False  # Those of a subquery are its own.
     return isinstance(e, (tuple, list)) and (e[:1] == ("agg",) or any(map(has_aggregate, e)))
 
 
@@ -241,6 +253,7 @@ class Model:
     def __init__(self, graph: PropertyGraph) -> None:
         self.graph = graph
         self.peak_rows = 0
+        self.trails_of: collections.Counter[int] = collections.Counter()
 
     def attributes(self, x: Any) -> dict[str, Any]:
         if isinstance(x, Node):
@@ -274,6 +287,8 @@ class Model:
                 return negation(checked(value(operand)))
             case ("neg", operand):
                 x = value(operand)
+                if isinstance(x, dict):
+                    raise QueryError("a map has no negative")
                 return None if x is None else -x
             case ("isnull", operand, negated):
                 return (value(operand) is None) != negated
@@ -330,6 +345,8 @@ class Model:
                 return possible.pop() if len(possible) == 1 else None
             case ("exists", clauses):
                 return bool(self.rows(clauses, [dict(row)]))
+            case ("count", clauses):
+                return len(self.rows(clauses, [dict(row)]))
             case ("pattern", pattern):
                 return any(True for _ in self.matches([pattern], dict(row), frozenset()))
             case ("gather", pattern, where, result):
@@ -355,6 +372,8 @@ class Model:
         if None in arguments:
             return None
         if name in FUNCTIONS:
+            if any(isinstance(x, dict) for x in arguments):
+                raise QueryError("no function of numbers and strings takes a map")
             return FUNCTIONS[name](*arguments)
         x = arguments[0]
         if isinstance(x, Path):
@@ -431,6 +450,10 @@ class Model:
         else:
             ways = self.trails(relationship, at, row, used, [])
         for node, trail in ways:
+            if relationship["hops"]:
+                # A row limit counts the trails of each relationship, whatever they lead to.
+                self.trails_of[id(relationship)] += 1
+                self.peak_rows = max(self.peak_rows, self.trails_of[id(relationship)])
             edges = [Edge(*key) for key in trail]
             joined = self.bound(row, relationship["name"], edges if relationship["hops"] else edges[0])
             joined = None if joined is None else self.node(end, node, joined)
@@ -483,6 +506,7 @@ class Model:
         for clause in clauses:
             match clause:
                 case ("match", optional, patterns, condition):
+                    self.trails_of.clear()
                     out = []
                     for row in rows:
                         found = [
@@ -520,10 +544,8 @@ class Model:
         out: list[tuple[list[Any], list[Row]]]
         if grouped:
             keys = [e for e, _ in items if not has_aggregate(e)]
-            # Replace the keys by constants. Even on empty input no other row variable may remain.
-            for e, _ in items:
-                if has_aggregate(e) and reads(substitute(e, [(key, None) for key in keys])):
-                    raise QueryError("not a grouping key")
+            if not grouped_well(items):
+                raise QueryError("not a grouping key")
             groups: list[tuple[list[Any], list[Row]]] = [] if keys else [([], [])]
             for row in rows:
                 key = [self.evaluate(e, row) for e in keys]
@@ -567,6 +589,12 @@ def visited(start: str, trail: list[Key]) -> list[str]:
     return nodes
 
 
+def grouped_well(items: list[tuple[Tree, str]]) -> bool:
+    """Whether no row variable is left beside the aggregates when the keys are constants, even on empty input."""
+    keys = [(e, None) for e, _ in items if not has_aggregate(e)]
+    return not any(has_aggregate(e) and reads(substitute(e, keys)) for e, _ in items)
+
+
 def substitute(e: Any, known: list[tuple[Tree, Any]]) -> Any:
     """Replace known expressions by their values only where their variables still mean the same thing."""
     if isinstance(e, list):
@@ -576,7 +604,7 @@ def substitute(e: Any, known: list[tuple[Tree, Any]]) -> Any:
     for item, value in known:
         if repr(item) == repr(e):  # 2 and 2.0 are equal, but not the same literal.
             return ("lit", value)
-    if e[0] in ("lit", "var", "exists", "pattern", "gather"):
+    if e[0] in ("lit", "var", "exists", "count", "pattern", "gather"):
         return e
     if e[0] in ("comprehension", "quantifier"):
         index = 2 if e[0] == "comprehension" else 3
@@ -586,21 +614,24 @@ def substitute(e: Any, known: list[tuple[Tree, Any]]) -> Any:
     return tuple(substitute(x, known) for x in e)
 
 
-def reads(e: Any) -> set[str]:
-    """Free names except inside aggregates, including all names in patterns."""
+def reads(e: Any, *, within: bool = False) -> set[str]:
+    """Free names except inside aggregates, including all names in patterns.
+
+    ``within`` a subquery, also those inside its aggregates."""
     if isinstance(e, dict):
-        return reads([*e.values()]) | {e[key] for key in ("name", "path") if e.get(key)}
+        return reads([*e.values()], within=within) | {e[key] for key in ("name", "path") if e.get(key)}
     if not isinstance(e, (tuple, list)):
         return set()
-    if e[:1] == ("agg",):
+    if e[:1] == ("agg",) and not within:
         return set()
     if e[:1] == ("var",):
         return {e[1]}
     if e[:1] == ("comprehension",):
-        return reads(e[2]) | (reads(e[3:]) - {e[1]})
+        return reads(e[2], within=within) | (reads(e[3:], within=within) - {e[1]})
     if e[:1] == ("quantifier",):
-        return reads(e[3]) | (reads(e[4]) - {e[2]})
-    return set().union(*map(reads, e))
+        return reads(e[3], within=within) | (reads(e[4], within=within) - {e[2]})
+    within = within or e[:1] in (("exists",), ("count",))
+    return set().union(*(reads(x, within=within) for x in e))
 
 
 def columns(projection: dict[str, Any]) -> list[tuple[Tree, str]]:
@@ -630,6 +661,8 @@ def binary(operator: str, a: Any, b: Any) -> Any:
         return b in a if operator == "CONTAINS" else a.startswith(b) if operator == "STARTS WITH" else a.endswith(b)
     if a is None or b is None:
         return None
+    if isinstance(a, dict) or isinstance(b, dict):
+        raise QueryError("no arithmetic with maps")
     if operator in "/%":
         if b == 0:
             raise QueryError("division by zero")
@@ -660,10 +693,7 @@ def aggregate(name: str, values: list[list[Any]]) -> Any:
     if name in ("stDev", "stDevP"):
         if len(terms) < 2:
             return 0.0
-        exact = [*map(Fraction, terms)]
-        mean = sum(exact) / len(exact)
-        squares = sum((x - mean) ** 2 for x in exact)
-        return math.sqrt(squares / (len(exact) - (name == "stDev")))
+        return statistics.stdev(terms) if name == "stDev" else statistics.pstdev(terms)
     return float(sum(map(Fraction, terms)) / len(terms)) if terms else None
 
 
@@ -671,14 +701,14 @@ def percentile(name: str, values: list[list[Any]], place: float | None) -> Any:
     terms = sorted((x for [x] in values), key=functools.cmp_to_key(total))
     if not terms or place is None:
         return None
+    p = Fraction(place)
     if name == "percentileDisc":
         # The first value that has at least this share of the values up to and with itself.
-        return next(x for i, x in enumerate(terms, 1) if i >= place * len(terms))
-    low = math.floor(place * (len(terms) - 1))
-    part = place * (len(terms) - 1) - low
-    if part == 0 or terms[low] == terms[low + 1]:  # (Rounded, the sum of two parts of 3 can be a bit less.)
+        return next(x for i, x in enumerate(terms, 1) if Fraction(i, len(terms)) >= p)
+    low, part = divmod(p * (len(terms) - 1), 1)
+    if part == 0:
         return float(terms[low])
-    return float(terms[low] * (1 - part) + terms[low + 1] * part)
+    return float(Fraction(terms[low]) * (1 - part) + Fraction(terms[low + 1]) * part)
 
 
 def to_boolean(x: Any) -> bool | None:
@@ -728,10 +758,10 @@ class Generator:
 
     With ``failing``, expressions can divide by zero, most often in the properties of patterns. Which of the rows are
     looked at before an error is up to the engine, so such queries are compared with the engine, not with the model.
-    With ``exhaustive``, every clause runs to completion, without subqueries or variable-length paths, so the lengths
-    of the intermediate tables give the exact row limit.
-    With ``maintained``, there is nothing that a standing query evaluates from scratch: subqueries and named or
-    shortest paths.
+    With ``exhaustive``, every clause runs to completion, without subqueries or shortest paths, so the lengths of the
+    intermediate tables and the numbers of trails give the exact row limit.
+    With ``maintained``, there is nothing that a standing query can evaluate from scratch: no subqueries (some of
+    them are) and no named or shortest paths.
     """
 
     def __init__(
@@ -753,16 +783,21 @@ class Generator:
 
     # Graphs
 
-    def graph(self) -> PropertyGraph:
+    def graph(self, *, multigraph: bool = False) -> PropertyGraph:
         rng = self.rng
-        graph = PropertyGraph(self.chance(0.7))
+        graph = PropertyGraph(self.chance(0.7), multigraph)
         # An error of the first version hides those that come with a change, so failing queries start with little.
         for node in rng.sample(IDS, rng.randint(0, 3 if self.failing else 6)):
             graph.nodes[node] = self.node_attributes()
         if graph.nodes:
             for _ in range(rng.randint(0, 2 if self.failing else 9)):
                 u, v = rng.choices(list(graph.nodes), k=2)
-                graph.edges[graph.key(u, v)] = (rng.randint(0, 4), self.edge_attributes())
+                if multigraph:
+                    # A property of the edge is the parallel edge with this key, a map.
+                    key = rng.choice(["0", "1", "k", "x"])
+                    graph.add_parallel(u, v, key, rng.randint(0, 4), self.edge_attributes())
+                else:
+                    graph.edges[graph.key(u, v)] = (rng.randint(0, 4), self.edge_attributes())
         return graph
 
     def node_attributes(self) -> dict[str, Any]:
@@ -807,6 +842,7 @@ class Generator:
                 constant=20, name=20 * bool(name), property=25 * bool(node), edge=7 * bool(edge), degree=4 * bool(node),
                 calculate=6, coalesce=4, size=4, choose=3, element=4, negate=3, divide=3 * self.failing, sign=2, text=2,
                 path=15 * bool(path), gather=4 * (depth > 1 and self.subqueries),
+                count=4 * (depth > 1 and self.subqueries),
             )  # fmt: skip
         match what:
             case "name":
@@ -826,6 +862,10 @@ class Generator:
                 return ("fn", "length", [path])
             case "gather":
                 return ("fn", "size", [self.gather(scope, depth - 1)])
+            case "count":
+                pattern = self.pattern(within := dict(scope), steps=(1, 1, 2))
+                condition = self.boolean(within, depth - 1, where=True) if self.chance(0.4) else None
+                return ("count", [("match", False, [pattern], condition), *self.returned(within)])
             case "calculate":
                 return ("bin", rng.choice("+-*"), self.integer(scope, depth - 1), self.integer(scope, depth - 1))
             case "coalesce":
@@ -1017,7 +1057,7 @@ class Generator:
                 within = dict(scope)
                 patterns = [self.pattern(within, steps=(1, 1, 2))]
                 predicate = self.boolean(within, depth - 1, where=True) if self.chance(0.5) else None
-                return ("exists", [("match", False, patterns, predicate)])
+                return ("exists", [("match", False, patterns, predicate), *self.returned(within)])
         others = [(rng.choice(operators), self.number(scope, depth - 1)) for _ in range(1 if self.chance(0.8) else 2)]
         return ("cmp", self.number(scope, depth - 1), others)
 
@@ -1076,9 +1116,7 @@ class Generator:
                 lengths += [(2, 2), (2, 3), (3, 3)]
             if shortest:
                 lengths = [(1, None), (1, None), (0, None), (1, 2), (0, 2), (1, 3), (0, 0)]
-            variable = (
-                self.chance(0.9) if shortest else not self.exhaustive and self.chance(0.4 if self.failing else 0.2)
-            )
+            variable = self.chance(0.9 if shortest else 0.4 if self.failing else 0.2)
             hops = rng.choice(lengths) if variable else None
             kind = "trail" if hops else "edge"
             # An edge of another type can make a graph large enough for a trail that fails at the edges before it.
@@ -1275,6 +1313,17 @@ class Generator:
         self.projected = set()
         return projection, after
 
+    def returned(self, scope: Scope) -> list[Tree]:
+        """At times a ``RETURN`` at the end of a subquery, with ``DISTINCT``, aggregates and a page."""
+        if not self.chance(0.4):
+            return []
+        projected = self.projected
+        self.projected = set()
+        projection, _ = self.projection(dict(scope), last=True, width=None)
+        self.projected = projected
+        # The engine refuses the others before it knows whether anything asks the subquery.
+        return [("return", projection)] if grouped_well(columns(projection)) else []
+
     def query(self, width: int | None = None) -> list[Tree]:
         """A query; with a ``width``, one with so many columns ``column0``, ... for a union."""
         rng = self.rng
@@ -1290,7 +1339,9 @@ class Generator:
                     else self.pattern(scope)
                     for _ in range(1 if self.chance(0.75) else 2)
                 ]
-                condition = self.boolean(scope, where=True) if self.chance(0.5) else None
+                # (Where a condition is checked says from which nodes trails are looked for, and how many count.)
+                plain = not self.exhaustive or not any(r["hops"] for _, steps in patterns for r, _ in steps)
+                condition = self.boolean(scope, where=True) if plain and self.chance(0.5) else None
                 clauses.append(("match", optional, patterns, condition))
             elif what == "unwind":
                 items = self.known(scope, "nodes", "trail", "ints") if self.chance(0.7) else None
@@ -1362,6 +1413,8 @@ def write_expression(e: Tree) -> str:
             return f"{which}({name} IN {text(operand)} WHERE {text(where)})"
         case ("exists", clauses):
             return f"EXISTS {{ {write_query(clauses)} }}"
+        case ("count", clauses):
+            return f"COUNT {{ {write_query(clauses)} }}"
         case ("pattern", pattern):
             return write_pattern(pattern)
         case ("gather", pattern, where, result):

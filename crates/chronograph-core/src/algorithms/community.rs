@@ -324,26 +324,71 @@ impl Level {
 pub(super) struct MoveBudget {
     limit: Option<u32>,
     used: u32,
+    /// Whether a move was refused. The search ends then with the communities that it has.
+    pub(super) spent: bool,
 }
 
 impl MoveBudget {
     pub(super) fn new(limit: Option<u32>) -> Self {
-        Self { limit, used: 0 }
+        Self {
+            limit,
+            used: 0,
+            spent: false,
+        }
     }
 
-    pub(super) fn take(&mut self) -> Result<()> {
+    /// Whether one more move is allowed.
+    pub(super) fn take(&mut self) -> bool {
         if let Some(limit) = self.limit {
             if self.used == limit {
-                return Err(Error::NoConvergence(limit));
+                self.spent = true;
+                return false;
             }
             self.used += 1;
         }
-        Ok(())
+        true
+    }
+
+    /// The communities of a search that has ended, otherwise [`Error::NoConvergence`].
+    pub(super) fn only_ended(found: (Groups, bool), max_moves: Option<u32>) -> Result<Groups> {
+        match (found, max_moves) {
+            ((_, false), Some(limit)) => Err(Error::NoConvergence(limit)),
+            ((groups, _), _) => Ok(groups),
+        }
+    }
+}
+
+/// Ends local moves that lead nowhere. Where rounding decides which of two equal gains is larger, two
+/// moves can undo each other for ever. So after more rounds than usual, moving goes on only while the
+/// quality grows. It is computed from the communities alone: none of them comes twice then.
+pub(super) struct Patience {
+    rounds: u32,
+    best: f64,
+}
+
+impl Patience {
+    pub(super) fn new() -> Self {
+        Self {
+            rounds: 0,
+            best: f64::NEG_INFINITY,
+        }
+    }
+
+    /// Whether to go on, asked after every round.
+    pub(super) fn lasts(&mut self, quality: impl FnOnce() -> f64) -> bool {
+        self.rounds = self.rounds.saturating_add(1);
+        if self.rounds <= 16 {
+            return true;
+        }
+        let quality = quality();
+        let grows = quality > self.best;
+        self.best = quality;
+        grows
     }
 }
 
 /// One Louvain level (NetworkX's `_one_level`): moves nodes, in a random order, to the
-/// neighboring community with the largest positive modularity gain until no move helps.
+/// neighboring community with the largest positive modularity gain until no move helps or `budget` is spent.
 /// Returns the community of every node (renumbered `0..k`), `k`, and whether anything moved.
 fn one_level(
     level: &Level,
@@ -351,7 +396,7 @@ fn one_level(
     resolution: f64,
     rng: &mut Rng,
     budget: &mut MoveBudget,
-) -> Result<(Vec<usize>, usize, bool)> {
+) -> (Vec<usize>, usize, bool) {
     let n = level.n();
     let mut node2com: Vec<usize> = (0..n).collect();
     let (outd, ind) = level.degrees();
@@ -363,10 +408,21 @@ fn one_level(
     let mut order: Vec<usize> = (0..n).collect();
     rng.shuffle(&mut order);
     let mut improvement = false;
+    // Gains are multiplied by m², as in NetworkX since 3.7: with whole weights and most resolutions
+    // both parts are exact then, and moves that are equally good look equally good. What a huge
+    // resolution makes of the second part has to stay in the range of a float.
+    let shrink = if resolution.abs() > 1e150 {
+        1e-160
+    } else {
+        1.0
+    };
+    let gamma = shrink * resolution * if level.directed { 1.0 } else { 0.5 };
+    let m = shrink * m;
     // Weights to each neighboring community, in first-seen order.
     let mut weights = Tally::new(n);
+    let mut patience = Patience::new();
     let ticker = Ticker::new();
-    loop {
+    'moving: loop {
         let mut moved = false;
         for &u in &order {
             ticker.tick_by(1 + nbrs[u].len() / 64);
@@ -380,19 +436,18 @@ fn one_level(
             if level.directed {
                 stot_in[current] -= ind[u];
             }
-            // The share of the weight that is expected between `u` and community `c`, at most 1:
-            // the resolution multiplies it last, as in `modularity_of`.
-            let expected = |c: usize| {
-                if level.directed {
-                    (outd[u] * stot_in[c] + ind[u] * stot_out[c]) / (m * m)
+            // What `u` with weight `x` to community `c` adds there.
+            let gain = |c: usize, x: f64| {
+                let expected = if level.directed {
+                    outd[u] * stot_in[c] + ind[u] * stot_out[c]
                 } else {
-                    stot_out[c] * outd[u] / (2.0 * m * m)
-                }
+                    stot_out[c] * outd[u]
+                };
+                x * m - gamma * expected
             };
-            let remove_cost = -to_current / m + resolution * expected(current);
-            let mut best = (0.0f64, current);
+            let mut best = (gain(current, to_current), current);
             for &(c, x) in &weights.items {
-                let gain = remove_cost + x / m - resolution * expected(c);
+                let gain = gain(c, x);
                 if gain > best.0 {
                     best = (gain, c);
                 }
@@ -405,13 +460,30 @@ fn one_level(
                 stot_out[target] += outd[u];
             }
             if target != current {
-                budget.take()?;
+                if !budget.take() {
+                    break 'moving;
+                }
                 node2com[u] = target;
                 moved = true;
                 improvement = true;
             }
         }
-        if !moved {
+        // What the gains add up to: the edges inside of the communities, each twice, less those that
+        // are expected there.
+        let quality = || {
+            let (mut out, mut inn) = (vec![0.0; n], vec![0.0; n]);
+            let mut inside = 0.0;
+            for (v, &c) in node2com.iter().enumerate() {
+                ticker.tick_by(1 + nbrs[v].len() / 64);
+                out[c] += outd[v];
+                inn[c] += ind[v];
+                let same = nbrs[v].iter().filter(|&&(u, _)| node2com[u] == c);
+                inside += same.map(|&(_, x)| x).sum::<f64>();
+            }
+            let expected: f64 = out.iter().zip(&inn).map(|(a, b)| a * b).sum();
+            inside * m - if level.directed { 2.0 } else { 1.0 } * gamma * expected
+        };
+        if !moved || !patience.lasts(quality) {
             break;
         }
     }
@@ -424,7 +496,7 @@ fn one_level(
             *renumber.entry(c).or_insert(next)
         })
         .collect();
-    Ok((com, renumber.len(), improvement))
+    (com, renumber.len(), improvement)
 }
 
 /// Louvain community detection (Blondel et al., as in NetworkX): local moving in a random
@@ -443,6 +515,7 @@ pub fn louvain_communities(
 
 /// Like [`louvain_communities`], but returns [`Error::NoConvergence`] if more than
 /// `max_moves` local changes of community are needed across all levels (`None`: unlimited).
+/// [`louvain_communities_so_far`] returns what it has then.
 pub fn louvain_communities_with_max_moves(
     snapshot: &Snapshot,
     resolution: f64,
@@ -451,6 +524,21 @@ pub fn louvain_communities_with_max_moves(
     weighted: bool,
     max_moves: Option<u32>,
 ) -> Result<Groups> {
+    let found =
+        louvain_communities_so_far(snapshot, resolution, threshold, seed, weighted, max_moves)?;
+    MoveBudget::only_ended(found, max_moves)
+}
+
+/// The communities of [`louvain_communities`] after at most `max_moves` local changes of community across
+/// all levels (`None`: unlimited), and whether the search has ended: `false` if it needs more moves.
+pub fn louvain_communities_so_far(
+    snapshot: &Snapshot,
+    resolution: f64,
+    threshold: f64,
+    seed: u64,
+    weighted: bool,
+    max_moves: Option<u32>,
+) -> Result<(Groups, bool)> {
     let g = snapshot.frozen();
     check_resolution(resolution)?;
     if !threshold.is_finite() {
@@ -461,7 +549,7 @@ pub fn louvain_communities_with_max_moves(
     let n = g.n();
     let singletons: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
     if g.edges == 0 {
-        return Ok(to_groups(&g, singletons));
+        return Ok((to_groups(&g, singletons), true));
     }
     let mut rng = Rng::new(seed);
     let mut level = Level::from_graph(&g, weighted);
@@ -471,7 +559,7 @@ pub fn louvain_communities_with_max_moves(
         .map(|(_, _, x)| w(weighted, x))
         .sum();
     if m == 0.0 {
-        return Ok(to_groups(&g, singletons));
+        return Ok((to_groups(&g, singletons), true));
     }
     // members[c] = original nodes of level node c.
     let mut members: Vec<Vec<usize>> = singletons;
@@ -479,7 +567,7 @@ pub fn louvain_communities_with_max_moves(
     let mut modularity = modularity_of(&g, &identity, n, resolution, weighted);
     let mut budget = MoveBudget::new(max_moves);
     loop {
-        let (com, k, improved) = one_level(&level, m, resolution, &mut rng, &mut budget)?;
+        let (com, k, improved) = one_level(&level, m, resolution, &mut rng, &mut budget);
         if !improved {
             break;
         }
@@ -495,13 +583,13 @@ pub fn louvain_communities_with_max_moves(
         }
         let new_mod = modularity_of(&g, &label, k, resolution, weighted);
         members = grouped;
-        if new_mod - modularity <= threshold {
+        if budget.spent || new_mod - modularity <= threshold {
             break;
         }
         modularity = new_mod;
         level = level.aggregate(&com, k);
     }
-    Ok(to_groups(&g, members))
+    Ok((to_groups(&g, members), !budget.spent))
 }
 
 /// Greedy modularity maximization (Clauset, Newman and Moore), merge for merge identical to

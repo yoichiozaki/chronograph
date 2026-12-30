@@ -625,6 +625,28 @@ fn malformed_documents_have_locations_and_codes() {
 }
 
 #[test]
+fn a_wrong_escape_has_the_place_of_its_first_wrong_digit() {
+    // The offset is that of the escape in the string, plus what is right of it.
+    for (escape, right, message) in [
+        ("\\u12G4", 4, "invalid Unicode escape"),
+        ("\\u12", 4, "invalid Unicode escape"),
+        ("\\u004\u{e9}", 5, "invalid Unicode escape"),
+        ("\\u+041", 2, "invalid Unicode escape"),
+        ("\\uD83D\\u00", 10, "invalid Unicode escape"),
+        ("\\uDE00", 6, "unpaired surrogate"),
+        ("\\uD83D!", 6, "unpaired surrogate"),
+        ("\\uD83D\\u0041", 12, "unpaired surrogate"),
+    ] {
+        let start = "{\n\"http://e/p\":\"";
+        let err = rdf::parse_dataset(&format!("{start}{escape}\"}}"), Format::JsonLd, None);
+        let err = err.unwrap_err();
+        let place = (2, 15 + right, start.len() + right);
+        assert_eq!(err.rdf_position(), Some(place), "{escape}: {err}");
+        assert!(err.to_string().contains(message), "{escape}: {err}");
+    }
+}
+
+#[test]
 fn mistakes_in_expand_context_have_no_position_of_another_text() {
     let late = "\n\n{\"t\":{\"@id\":\"urn:t\",\"@protected\":true},\"C\":{\"@id\":\"urn:C\",\"@context\":{\"t\":\"urn:x\"}}}";
     let typed = "{\"@id\":\"urn:s\",\n\"@type\":\"C\"}";

@@ -2,17 +2,17 @@
 //! stages of a query with their instructions, what the query reads of nodes and edges, and the
 //! aggregates.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::super::analysis::{DEGREES, children, is_aggregate, parts};
-use super::super::exec::{Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp};
+use super::super::analysis::{DEGREES, children, has_aggregate, is_aggregate, parts};
+use super::super::exec::{
+    Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp, clause_exprs, column_of,
+};
 use super::super::matcher::{Condition, Step};
 use super::super::seek::Access;
-use super::super::syntax::{
-    ClauseKind, Dir, Expr, NodePat, RelPat, SingleQuery, Statement, SubqueryKind,
-};
-use super::super::value::Slots;
+use super::super::syntax::{ClauseKind, Dir, Expr, NodePat, RelPat, SingleQuery, Statement};
+use super::super::value::{Bound, Slots};
 use super::keys::Part;
 use crate::attrs::Value;
 
@@ -21,14 +21,16 @@ use crate::attrs::Value;
 /// per step, unlike the matcher of queries, so that patterns of any length would run out of stack.
 const MAX_STEPS: usize = 128;
 
+const TOO_LONG: &str = "more than 128 steps in its patterns (the start and each hop count one, like an \
+                        UNWIND or a WITH)";
+
 /// The construct that makes a query unmaintainable, or `None` when standing queries maintain it:
-/// its expressions read only the elements that its patterns match.
+/// its expressions read only the elements that its patterns match and subqueries that can be
+/// followed (see [`super::subqueries`]).
 pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
-    if stmt.kinds.contains(&SubqueryKind::Comprehension) {
-        return Some("a pattern comprehension");
-    }
-    if !stmt.subqueries.is_empty() {
-        return Some("a pattern predicate or an EXISTS subquery");
+    let mut subqueries = stmt.subqueries.iter().flat_map(|q| &q.parts);
+    if let Some(what) = subqueries.find_map(unfollowed) {
+        return Some(what);
     }
     for part in &stmt.parts {
         let mut steps = 0;
@@ -38,9 +40,6 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
                     if patterns.iter().any(|p| p.shortest.is_some()) {
                         return Some("shortestPath or allShortestPaths");
                     }
-                    if patterns.iter().any(|p| p.path.is_some()) {
-                        return Some("a named path");
-                    }
                     steps += patterns.iter().map(|p| 1 + p.steps.len()).sum::<usize>();
                 }
                 ClauseKind::Unwind { .. } | ClauseKind::With(_) => steps += 1,
@@ -49,42 +48,73 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
             }
         }
         if steps > MAX_STEPS {
-            return Some(
-                "more than 128 steps in its patterns (the start and each hop count one, like an \
-                 UNWIND or a WITH)",
-            );
+            return Some(TOO_LONG);
         }
     }
     None
 }
 
-/// Whether evaluating one of the properties `props` of a pattern can raise an error. (A variable can:
-/// the pattern may bind it only later.)
-fn can_fail(props: &[(String, Expr)]) -> bool {
-    fn safe(e: &Expr) -> bool {
-        match e {
-            Expr::Lit(_) | Expr::Null | Expr::Param(_) => true,
-            Expr::List(_) | Expr::Map(_) => children(e).into_iter().all(safe),
-            _ => false,
+/// The construct of a subquery that makes a query unmaintainable, if it has one.
+fn unfollowed(query: &SingleQuery) -> Option<&'static str> {
+    let mut steps = 0;
+    for clause in &query.clauses {
+        match &clause.kind {
+            ClauseKind::Match { optional: true, .. } => {
+                return Some("an OPTIONAL MATCH in a subquery");
+            }
+            ClauseKind::Match { patterns, .. } => {
+                if patterns.iter().any(|p| p.shortest.is_some()) {
+                    return Some("shortestPath or allShortestPaths");
+                }
+                steps += patterns.iter().map(|p| 1 + p.steps.len()).sum::<usize>();
+            }
+            // (Whatever it makes of the matches is the same if they are.)
+            ClauseKind::Return(_) => {}
+            ClauseKind::With(_) => return Some("a WITH in a subquery"),
+            ClauseKind::Unwind { .. } => return Some("an UNWIND in a subquery"),
+            _ => return Some("a clause that changes the graph"),
         }
     }
-    !props.iter().all(|(_, e)| safe(e))
+    (steps > MAX_STEPS).then_some(TOO_LONG)
+}
+
+/// The numbers of the subqueries that `parts` ask, in ascending order, without those within these.
+pub(crate) fn asked_in(query: &[SingleQuery]) -> Vec<usize> {
+    let mut exprs = Vec::new();
+    for part in query {
+        clause_exprs(&part.clauses, &mut exprs);
+    }
+    let mut out = BTreeSet::new();
+    while let Some(e) = exprs.pop() {
+        match e {
+            Expr::Exists(k, _) | Expr::Count(k, _) | Expr::Collect(k, _) => {
+                out.insert(k.0);
+            }
+            _ => exprs.extend(parts(e).into_iter().map(|(_, x)| x)),
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// The least numbers of edges of the trails that a query looks for only in graphs with so many
 /// edges, and whose relationships have properties that can raise an error: the edges that are there
 /// already raise it once there are enough. (With a least number of 1 there are none.)
-pub(crate) fn late_trails(stmt: &Statement) -> Vec<u64> {
-    let clauses = stmt.parts.iter().flat_map(|part| &part.clauses);
-    let patterns = clauses.flat_map(|clause| match &clause.kind {
-        ClauseKind::Match { patterns, .. } => patterns.as_slice(),
+pub(crate) fn late_trails(program: &Program<'_>) -> Vec<u64> {
+    let subqueries = program.subs.iter().flatten().flat_map(|sub| &sub.parts);
+    let ops = (program.parts.iter().chain(subqueries)).flat_map(|plan| &plan.ops);
+    let steps = ops.flat_map(|op| match op {
+        Op::Match(m) => m.plan.steps.as_slice(),
         _ => &[],
     });
-    let rels = patterns.flat_map(|p| p.steps.iter().map(|(rel, _)| rel));
-    rels.filter(|rel| can_fail(&rel.props))
-        .filter_map(|rel| rel.hops.map(|(min, _)| min))
-        .filter(|min| *min > 1)
-        .collect()
+    let least = steps.filter_map(|step| match step {
+        Step::Expand {
+            rel,
+            rel_sure: false,
+            ..
+        } => rel.hops.map(|(min, _)| min),
+        _ => None,
+    });
+    least.filter(|min| *min > 1).collect()
 }
 
 /// Attribute keys a query reads.
@@ -100,6 +130,13 @@ impl Keys {
     fn add(&mut self, key: &str) {
         if let Keys::Some(set) = self {
             set.insert(Arc::from(key));
+        }
+    }
+
+    fn extend(&mut self, more: &Keys) {
+        match (&mut *self, more) {
+            (Keys::Some(set), Keys::Some(more)) => set.extend(more.iter().cloned()),
+            _ => *self = Keys::All,
         }
     }
 
@@ -120,26 +157,39 @@ pub(crate) struct Reads {
     pub(crate) weights: bool,
     /// `degree`, `in_degree`, `out_degree`: a node's degree is part of what the query reads.
     pub(crate) degrees: bool,
+    /// The same of each subquery alone, by its number.
+    pub(crate) within: BTreeMap<usize, Reads>,
 }
 
-/// What a value is, as far as the statement says: whose attributes `.key` reads.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Base {
-    Node,
-    Edge,
-    /// A map, a list or another value without attributes in the graph.
-    Value,
-    Unknown,
+/// Variables with what they hold, as far as the statement says: whose attributes `.key` reads.
+type Scope<'q> = HashMap<&'q str, Option<Bound>>;
+
+/// The variables that the parts of an expression can read.
+#[derive(Clone, Copy)]
+struct Scopes<'s, 'q> {
+    /// Those of the expression itself.
+    own: &'s Scope<'q>,
+    /// Those that its subqueries take from outside. Any other name is a new variable there.
+    outer: &'s Scope<'q>,
+    /// Those of the arguments of its aggregates.
+    rows: &'s Scope<'q>,
 }
 
-/// The variables that an expression can read.
-type Scope<'q> = HashMap<&'q str, Base>;
+impl<'s, 'q> From<&'s Scope<'q>> for Scopes<'s, 'q> {
+    fn from(scope: &'s Scope<'q>) -> Self {
+        Scopes {
+            own: scope,
+            outer: scope,
+            rows: scope,
+        }
+    }
+}
 
-fn base(e: &Expr, scope: &Scope<'_>) -> Base {
+fn bound(e: &Expr, scope: &Scope<'_>) -> Option<Bound> {
     match e {
-        Expr::Var(v) => scope.get(v.as_str()).copied().unwrap_or(Base::Unknown),
-        Expr::Lit(_) | Expr::Null | Expr::List(_) | Expr::Map(_) => Base::Value,
-        _ => Base::Unknown,
+        Expr::Var(v) => scope.get(v.as_str()).copied().flatten(),
+        Expr::Lit(_) | Expr::Null | Expr::List(_) | Expr::Map(_) => Some(Bound::Value),
+        _ => None,
     }
 }
 
@@ -147,16 +197,29 @@ impl Reads {
     /// What a statement reads, also outside of what standing queries maintain: every part of a
     /// `UNION`, every clause and every subquery.
     pub(crate) fn of(stmt: &Statement) -> Reads {
-        let mut r = Reads {
-            node_keys: Keys::Some(BTreeSet::new()),
-            edge_keys: Keys::Some(BTreeSet::new()),
-            weights: false,
-            degrees: false,
-        };
+        let mut r = Reads::nothing();
         for part in &stmt.parts {
             r.query(part, Scope::new());
         }
         r
+    }
+
+    fn nothing() -> Reads {
+        Reads {
+            node_keys: Keys::Some(BTreeSet::new()),
+            edge_keys: Keys::Some(BTreeSet::new()),
+            weights: false,
+            degrees: false,
+            within: BTreeMap::new(),
+        }
+    }
+
+    /// Adds what `more` reads.
+    fn extend(&mut self, more: &Reads) {
+        self.node_keys.extend(&more.node_keys);
+        self.edge_keys.extend(&more.edge_keys);
+        self.weights |= more.weights;
+        self.degrees |= more.degrees;
     }
 
     /// Adds what `query` reads, which starts with the variables in `scope`.
@@ -170,16 +233,11 @@ impl Reads {
                     for p in patterns {
                         let nodes = std::iter::once(&p.start).chain(p.steps.iter().map(|(_, n)| n));
                         for v in nodes.filter_map(|n| n.var.as_deref()) {
-                            scope.entry(v).or_insert(Base::Node);
+                            scope.entry(v).or_insert(Some(Bound::Node));
                         }
                         for (rel, _) in &p.steps {
-                            // The variable of a trail is a list.
-                            let kind = match rel.hops {
-                                None => Base::Edge,
-                                Some(_) => Base::Value,
-                            };
                             if let Some(v) = rel.var.as_deref() {
-                                scope.entry(v).or_insert(kind);
+                                scope.entry(v).or_insert(Some(Bound::of(rel)));
                             }
                         }
                     }
@@ -191,7 +249,7 @@ impl Reads {
                             }
                             for (key, e) in &n.props {
                                 self.node_keys.add(key);
-                                self.expr(e, &scope, &scope);
+                                self.expr(e, (&scope).into());
                             }
                         }
                         for (rel, _) in &p.steps {
@@ -200,29 +258,40 @@ impl Reads {
                             }
                             for (key, e) in &rel.props {
                                 self.edge_keys.add(key);
-                                self.expr(e, &scope, &scope);
+                                self.expr(e, (&scope).into());
                             }
                         }
                     }
                     if let Some(f) = filter {
-                        self.expr(f, &scope, &scope);
+                        self.expr(f, (&scope).into());
                     }
                 }
                 ClauseKind::Unwind { expr, var } => {
-                    self.expr(expr, &scope, &scope);
-                    scope.insert(var.as_str(), Base::Unknown);
+                    self.expr(expr, (&scope).into());
+                    scope.insert(var.as_str(), None);
                 }
                 ClauseKind::With(p) | ClauseKind::Return(p) => {
                     let mut columns = if p.star { scope.clone() } else { Scope::new() };
                     for (e, name) in &p.items {
-                        self.expr(e, &scope, &scope);
-                        columns.insert(name.as_str(), base(e, &scope));
+                        self.expr(e, (&scope).into());
+                        columns.insert(name.as_str(), bound(e, &scope));
                     }
                     // A column hides the variable of its name, except in an aggregate.
                     let mut visible = scope.clone();
                     visible.extend(&columns);
+                    let mut outer = visible.clone();
+                    let projected = p.distinct || p.items.iter().any(|(e, _)| has_aggregate(e));
+                    // (With `*` every variable is a column.)
+                    if projected && !p.star {
+                        outer.retain(|v, _| column_of(&p.items, v).is_some());
+                    }
+                    let scopes = Scopes {
+                        own: &visible,
+                        outer: &outer,
+                        rows: &scope,
+                    };
                     for e in p.order.iter().map(|(e, _)| e).chain(&p.filter) {
-                        self.expr(e, &visible, &scope);
+                        self.expr(e, scopes);
                     }
                     scope = columns;
                 }
@@ -237,32 +306,33 @@ impl Reads {
     }
 
     /// Notes with `add` which attributes of a value of the kind `of` are read.
-    fn attrs(&mut self, of: Base, add: impl Fn(&mut Keys)) {
-        if matches!(of, Base::Node | Base::Unknown) {
+    fn attrs(&mut self, of: Option<Bound>, add: impl Fn(&mut Keys)) {
+        if matches!(of, Some(Bound::Node) | None) {
             add(&mut self.node_keys);
         }
-        if matches!(of, Base::Edge | Base::Unknown) {
+        if matches!(of, Some(Bound::Relationship) | None) {
             add(&mut self.edge_keys);
         }
     }
 
-    /// Adds what `e` reads. Its aggregates see the variables in `rows`, all else those in `scope`.
-    fn expr<'q, 's>(&mut self, e: &'q Expr, mut scope: &'s Scope<'q>, rows: &'s Scope<'q>) {
+    /// Adds what `e` reads.
+    fn expr<'q>(&mut self, e: &'q Expr, mut scopes: Scopes<'_, 'q>) {
         let all = |keys: &mut Keys| *keys = Keys::All;
+        let scope = scopes.own;
         match e {
-            Expr::Prop(x, key) => self.attrs(base(x, scope), |keys| keys.add(key)),
+            Expr::Prop(x, key) => self.attrs(bound(x, scope), |keys| keys.add(key)),
             Expr::Index(x, i) => match &**i {
-                Expr::Lit(Value::Str(key)) => self.attrs(base(x, scope), |keys| keys.add(key)),
+                Expr::Lit(Value::Str(key)) => self.attrs(bound(x, scope), |keys| keys.add(key)),
                 // The position of an item in a list.
                 Expr::Lit(_) => {}
-                _ => self.attrs(base(x, scope), all),
+                _ => self.attrs(bound(x, scope), all),
             },
             Expr::HasLabels(x, _) => {
-                let of = base(x, scope);
-                if matches!(of, Base::Node | Base::Unknown) {
+                let of = bound(x, scope);
+                if matches!(of, Some(Bound::Node) | None) {
                     self.labels();
                 }
-                if matches!(of, Base::Edge | Base::Unknown) {
+                if matches!(of, Some(Bound::Relationship) | None) {
                     self.edge_keys.add("type");
                 }
             }
@@ -270,25 +340,44 @@ impl Reads {
                 "labels" => self.labels(),
                 "type" => self.edge_keys.add("type"),
                 "properties" | "keys" => {
-                    let of = args.first().map_or(Base::Unknown, |x| base(x, scope));
+                    let of = args.first().and_then(|x| bound(x, scope));
                     self.attrs(of, all);
                 }
                 "weight" => self.weights = true,
                 name if DEGREES.contains(&name) => self.degrees = true,
-                name if is_aggregate(name) => scope = rows,
+                name if is_aggregate(name) => scopes = scopes.rows.into(),
                 _ => {}
             },
-            Expr::Exists(_, query) | Expr::Collect(_, query) => self.query(query, scope.clone()),
+            Expr::Exists(k, query) | Expr::Count(k, query) | Expr::Collect(k, query) => {
+                let mut asked = Reads::nothing();
+                for part in &query.parts {
+                    asked.query(part, scopes.outer.clone());
+                }
+                self.within.append(&mut asked.within);
+                self.extend(&asked);
+                self.within.insert(k.0, asked);
+            }
             _ => {}
         }
         for (var, x) in parts(e) {
             match var {
-                None => self.expr(x, scope, rows),
+                None => self.expr(x, scopes),
                 Some(var) => {
-                    let (mut scope, mut rows) = (scope.clone(), rows.clone());
-                    scope.insert(var, Base::Unknown);
-                    rows.insert(var, Base::Unknown);
-                    self.expr(x, &scope, &rows);
+                    let with = |scope: &Scope<'q>| {
+                        let mut scope = scope.clone();
+                        scope.insert(var, None);
+                        scope
+                    };
+                    let (own, outer) = (with(scopes.own), with(scopes.outer));
+                    let rows = with(scopes.rows);
+                    self.expr(
+                        x,
+                        Scopes {
+                            own: &own,
+                            outer: &outer,
+                            rows: &rows,
+                        },
+                    );
                 }
             }
         }
@@ -320,15 +409,24 @@ pub(crate) struct NodeStep<'p, 'q> {
     pub(crate) new: bool,
     /// Whether checking the properties of the node can raise an error.
     pub(crate) can_fail: bool,
+    /// Whether checking `after` is sure to raise no error.
+    pub(crate) sure: bool,
     /// How to find the start of a pattern that is not bound.
     pub(crate) access: Option<&'p Access<'q>>,
     pub(crate) rel: Option<RelStep<'q>>,
+    /// The slot of the path that ends here if its pattern has a name.
+    pub(crate) path: Option<usize>,
 }
 
 /// The relationship of a step.
 pub(crate) struct RelStep<'q> {
     pub(crate) pat: &'q RelPat,
     pub(crate) slot: Option<usize>,
+    /// Whether nothing before the step binds its variable.
+    pub(crate) new: bool,
+    /// Whether a variable holds its edges, its own or that of a path: so the query can read the
+    /// nodes between them as well.
+    pub(crate) held: bool,
     /// Where the node that it starts from comes from.
     pub(crate) src: Place,
     /// Whether keys record the direction of the edge (`Both` on a directed graph, where an outgoing
@@ -342,8 +440,12 @@ impl NodeStep<'_, '_> {
     /// Whether the step goes on only to the node that is bound already. If a check on the way can
     /// raise an error, it goes to every neighbor, like the matcher of queries.
     pub(crate) fn returns(&self) -> bool {
-        let checked = self.can_fail || self.rel.as_ref().is_some_and(|rel| rel.can_fail);
-        !self.new && !checked
+        !self.new && !self.checks()
+    }
+
+    /// Whether a property of the relationship or of the node can raise an error.
+    pub(crate) fn checks(&self) -> bool {
+        self.can_fail || self.rel.as_ref().is_some_and(|rel| rel.can_fail)
     }
 }
 
@@ -384,6 +486,8 @@ pub(crate) struct Stage<'p, 'q> {
     pub(crate) layout: &'p Layout,
     /// The columns of the rows it starts with that patterns start or end at.
     pub(crate) anchors: Vec<usize>,
+    /// Whether one of its patterns has a name.
+    pub(crate) paths: bool,
 }
 
 impl<'q> Stage<'_, 'q> {
@@ -415,7 +519,7 @@ impl<'q> Stage<'_, 'q> {
                 Instr::End(_) => out[optional] = Part::Matched(out.len() - optional - 1),
                 Instr::Unwind { .. } => out.push(Part::Number),
                 Instr::Node(step) => match &step.rel {
-                    Some(rel) if rel.pat.hops.is_some() => out.push(Part::Trail { bit: rel.bit }),
+                    Some(rel) if rel.pat.hops.is_some() => out.push(Part::Trail),
                     Some(rel) => {
                         out.push(Part::Node);
                         out.extend(rel.bit.then_some(Part::Number));
@@ -446,25 +550,36 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                 code.push(Instr::Clause { op: m, slots, next });
                 // Where the node of the step before comes from.
                 let mut last = Place::Value;
-                for (step, after) in m.plan.steps.iter().zip(&m.plan.after) {
+                for (i, (step, after)) in m.plan.steps.iter().zip(&m.plan.after).enumerate() {
+                    // The path that has this step, if its pattern has a name.
+                    let path = m.plan.path_at(i);
                     let here = Place::Step(code.len());
-                    let (pat, slot, access, rel) = match step {
-                        Step::Start { pat, slot, access } => (*pat, *slot, Some(access), None),
+                    let (pat, slot, access, rel, sure) = match step {
+                        Step::Start {
+                            pat,
+                            slot,
+                            access,
+                            sure,
+                        } => (*pat, *slot, Some(access), None, sure),
                         Step::Expand {
                             rel,
                             node,
                             rel_slot,
                             node_slot,
+                            rel_sure,
+                            node_sure,
                             ..
                         } => {
                             let rel = RelStep {
                                 pat: rel,
                                 slot: *rel_slot,
+                                new: rel_slot.is_none_or(|s| places[s].is_none()),
+                                held: rel_slot.is_some() || path.is_some(),
                                 src: last,
                                 bit: directed && rel.dir == Dir::Both,
-                                can_fail: can_fail(&rel.props),
+                                can_fail: !rel_sure,
                             };
-                            (*node, *node_slot, None, Some(rel))
+                            (*node, *node_slot, None, Some(rel), node_sure)
                         }
                     };
                     if let Some(s) = rel.as_ref().and_then(|r| r.slot) {
@@ -483,9 +598,11 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                         slots,
                         place,
                         new: place == here,
-                        can_fail: can_fail(&pat.props),
+                        can_fail: !sure,
+                        sure: m.sure[i],
                         access,
                         rel,
+                        path: path.filter(|p| p.last == i).map(|p| p.slot),
                     }));
                 }
                 if m.optional {
@@ -528,6 +645,7 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                 let code = std::mem::take(&mut code);
                 out.push(Stage {
                     anchors: anchors(&code),
+                    paths: has_path(&code),
                     code,
                     width,
                     columns,
@@ -562,6 +680,11 @@ pub(crate) fn union(program: &Program<'_>) -> Option<(ProjectOp, Layout)> {
         streamed: false,
     };
     Some((op, Layout::new(program.columns.clone())))
+}
+
+fn has_path(code: &[Instr<'_, '_>]) -> bool {
+    let mut code = code.iter();
+    code.any(|i| matches!(i, Instr::Node(step) if step.path.is_some()))
 }
 
 /// The columns at which the steps of `code` start or end.

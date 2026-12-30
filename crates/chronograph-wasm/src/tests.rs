@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chronograph_core::algorithms as alg;
-use chronograph_core::{Graph, Snapshot, Value};
+use chronograph_core::{Graph, PlanStep, Snapshot, Value};
 
 use crate::Session;
 use crate::json::{Json, parse};
@@ -160,7 +160,7 @@ fn versions_branch_diff_and_merge() {
     assert_eq!(
         ok(
             &mut s,
-            &format!(r#"{{"op":"as_of","snapshot":{l},"time":9}}"#)
+            &format!(r#"{{"op":"as_of","snapshot":{l},"timestamp":9}}"#)
         )
         .at("version"),
         base_version.at("version")
@@ -202,7 +202,9 @@ fn a_branch_merged_again_starts_from_the_version_merged() {
     let first = weigh(&mut s, base, 5);
     let second = handle(&weigh(&mut s, handle(&first), 6));
     let on = format!(r#""ours":{base},"theirs":{}"#, handle(&first));
-    let merged = handle(&ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#)));
+    let merged = ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#));
+    assert_eq!(text(merged.at("message")), "");
+    let merged = handle(&merged);
 
     let bases = format!(r#"{{"op":"merge_bases","a":{merged},"b":{second}}}"#);
     assert_eq!(
@@ -265,6 +267,40 @@ fn conflicts_are_reported_and_nothing_is_registered() {
         &format!(r#"{{"op":"rebase","snapshot":{y},"onto":{x}}}"#),
     );
     assert_eq!(name(&e), "ReplayConflictError");
+}
+
+#[test]
+fn times_that_go_back_are_an_error_of_their_own() {
+    let mut s = Session::default();
+    ok(
+        &mut s,
+        r#"{"op":"create","timestamp":10,"edits":[{"op":"add_node","id":"a"}]}"#,
+    );
+    let commit = |on: u32, node: &str, time: i64| {
+        format!(
+            r#"{{"op":"commit","parent":{on},"timestamp":{time},"edits":[{{"op":"add_node","id":"{node}"}}]}}"#
+        )
+    };
+    let slow = ok(&mut s, &commit(1, "b", 11));
+    ok(&mut s, &commit(1, "c", 12));
+    let details = |e: &Json| ["version", "timestamp", "parent_time"].map(|key| e.at(key).to_text());
+    let e = err(&mut s, r#"{"op":"rebase","snapshot":2,"onto":3}"#);
+    assert_eq!(name(&e), "TimeOrderError");
+    let version = slow.at("version").to_text();
+    assert_eq!(details(&e), [version, "11".into(), "12".into()]);
+    let moved = ok(
+        &mut s,
+        r#"{"op":"rebase","snapshot":2,"onto":3,"times":"move"}"#,
+    );
+    assert_eq!(moved.at("timestamp").to_text(), "12");
+    let e = err(
+        &mut s,
+        r#"{"op":"rebase","snapshot":2,"onto":3,"times":"now"}"#,
+    );
+    assert_eq!(name(&e), "RequestError");
+    let e = err(&mut s, &commit(1, "d", 9));
+    assert_eq!(name(&e), "TimeOrderError");
+    assert_eq!(details(&e), ["null", "9", "10"].map(String::from));
 }
 
 #[test]
@@ -1177,10 +1213,26 @@ fn explain_gives_the_plan_of_a_query() {
         start(&plan),
         r#"{"kind":"start","part":"(a)","binds":["a"],"access":"id","lookup":"id = \"a\"","estimate":1,"rows":null,"tried":null,"steps":[]}"#
     );
+    assert_eq!(plan.at("rebuilds"), &Json::Arr(Vec::new()));
+    let alike = format!(
+        r#"{{"op":"query_explain","snapshot":{h},"query":"MATCH (a) RETURN COUNT {{ (b) WHERE b.k = a.k }}"}}"#
+    );
+    assert_eq!(
+        ok(&mut s, &alike).at("rebuilds").to_text(),
+        r#"["(b) in COUNT { (b) WHERE b.k = a.k }"]"#
+    );
     let counted = start(&ok(&mut s, &request(r#","run":true"#)));
     assert!(counted.contains(r#""rows":1,"tried":1"#), "{counted}");
     let e = err(&mut s, &request(r#","run":true,"max_rows":0"#));
     assert_eq!(name(&e), "LimitExceededError");
+    let merge = |run: bool| {
+        format!(
+            r#"{{"op":"query_explain","snapshot":{h},"query":"MERGE (n {{k: 1}})","run":{run}}}"#
+        )
+    };
+    let plan = ok(&mut s, &merge(false)).to_text();
+    assert!(plan.contains(r#""kind":"merge""#), "{plan}");
+    assert_eq!(name(&err(&mut s, &merge(true))), "InvalidValueError");
 
     let data = "<http://ex/a> <http://ex/p> <http://ex/b> .";
     let h = handle(&ok(
@@ -1699,7 +1751,9 @@ fn nodes_follow_from_triples_in_every_operation_that_applies_changes() {
         assert_eq!(left, Json::Str("<urn:y> <urn:q> \"d\" .\n".into()), "{op}");
     }
     let on = format!(r#""ours":{a},"theirs":{b},"implied_nodes":true"#);
-    let merged = handle(&ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#)));
+    let merged = ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#));
+    assert_eq!(text(merged.at("message")), "");
+    let merged = handle(&merged);
     let changes = ok(&mut s, &format!(r#"{{"op":"merge_changes",{on}}}"#));
     assert_eq!(changes, diff(&mut s, a, merged));
 }
@@ -1914,7 +1968,7 @@ fn rejected_requests_leave_no_trace() {
             (&typo, "RequestError"),
             (&digest, "RequestError"),
             (&late, "NodeNotFoundError"),
-            (&earlier, "InvalidValueError"),
+            (&earlier, "TimeOrderError"),
             (&entry, "NodeExistsError"),
             (&index, "SourceMissingError"),
             (&advance, "RequestError"),
@@ -3411,6 +3465,108 @@ fn exact_results_are_rational_strings() {
     assert_eq!(name(&e), "InvalidValueError");
 }
 
+#[test]
+fn a_community_search_that_ends_early_says_what_it_has() {
+    let mut s = Session::new();
+    let h = create(
+        &mut s,
+        false,
+        &[("a", "b", 10), ("b", "c", 1), ("c", "d", 10)],
+    );
+    for (algorithm, moves, expected) in [
+        (
+            "louvain_communities",
+            0,
+            r#"[["a"],["b"],["c"],["d"],["e"],["f"]]"#,
+        ),
+        (
+            "louvain_communities",
+            2,
+            r#"[["a","b"],["c","d"],["e"],["f"]]"#,
+        ),
+        (
+            "leiden_communities",
+            2,
+            r#"[["a","b"],["c","d"],["e"],["f"]]"#,
+        ),
+    ] {
+        let args = format!(r#"{{"resolution":0,"weighted":true,"max_moves":{moves}}}"#);
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"run","snapshot":{h},"algorithm":"{algorithm}","args":{args}}}"#),
+        );
+        assert_eq!(name(&e), "ConvergenceError");
+        assert_eq!(int(e.at("iterations")), moves);
+        assert_eq!(e.at("best_communities").to_text(), expected);
+    }
+}
+
+#[test]
+fn integer_programs_are_solved_with_their_tree() {
+    let mut s = Session::new();
+    // maximize 5x + 4y subject to 6x + 5y <= 9: 15/2 with x = 3/2, and 5 in integers.
+    let program =
+        r#""objective":{"x":5,"y":4},"constraints":[[{"x":6,"y":5},"<=",9]],"maximize":true"#;
+    let solve = |more: &str| format!(r#"{{"op":"linear_program",{program}{more}}}"#);
+    let relaxed = ok(&mut s, &solve(""));
+    assert_eq!(text(relaxed.at("objective")), "15/2");
+    assert_eq!(relaxed.at("tree"), &Json::Null);
+    let whole = ok(&mut s, &solve(r#","integers":["x",1]"#));
+    assert_eq!(text(whole.at("objective")), "5/1");
+    assert_eq!(
+        whole.at("by_name").at("x").to_text(),
+        r#"{"x":"1/1","y":"0/1"}"#
+    );
+    let tree = whole.at("tree").to_text();
+    let root = r#"[{"kind":"branch","variable":0,"at":"1/1","children":[1,"#;
+    assert!(tree.starts_with(root), "{tree}");
+    assert!(
+        tree.contains(r#"{"kind":"infeasible","duals":{"0":""#),
+        "{tree}"
+    );
+    let nodes = int(whole.at("stats").at("nodes"));
+    let budget = |max: i128| solve(&format!(r#","integers":[0,1],"max_nodes":{max}"#));
+    assert_eq!(ok(&mut s, &budget(nodes)), whole);
+    let e = err(&mut s, &budget(1));
+    assert_eq!(name(&e), "ConvergenceError");
+    assert_eq!(int(e.at("iterations")), 1);
+    assert_eq!(text(e.at("bound")), "15/2");
+    assert_eq!(text(e.at("best_objective")), "5/1");
+    assert_eq!(e.at("best_x").to_text(), r#"["1/1","0/1"]"#);
+    let e = err(&mut s, &budget(0));
+    for key in ["best_objective", "best_x", "bound"] {
+        assert_eq!(e.at(key), &Json::Null);
+    }
+
+    // The same under a handle, with integers that are declared later.
+    let made = ok(&mut s, &format!(r#"{{"op":"lp_create",{program}}}"#));
+    let handle = int(made.at("program"));
+    let update = |more: &str| format!(r#"{{"op":"lp_update","program":{handle},{more}}}"#);
+    ok(&mut s, &update(r#""integers":{"x":true,"1":true}"#));
+    let run = format!(r#"{{"op":"lp_solve","program":{handle}}}"#);
+    assert_eq!(ok(&mut s, &run), whole);
+    ok(
+        &mut s,
+        &update(r#""add_variables":{"z":[3,0,"5/2"]},"integers":{"x":false,"y":false,"z":true}"#),
+    );
+    assert_eq!(text(ok(&mut s, &run).at("objective")), "27/2");
+    for (bad, class) in [
+        (update(r#""integers":{"x":1}"#), "RequestError"),
+        (update(r#""integers":["x"]"#), "RequestError"),
+        (update(r#""integers":{"w":true}"#), "RequestError"),
+        (update(r#""integers":{"3":true}"#), "InvalidValueError"),
+        (solve(r#","integers":[2]"#), "InvalidValueError"),
+        (solve(r#","integers":["w"]"#), "RequestError"),
+        (solve(r#","integers":[true]"#), "RequestError"),
+        (
+            solve(r#","integers":["x"],"cost_ranges":["x"]"#),
+            "InvalidValueError",
+        ),
+    ] {
+        assert_eq!(name(&err(&mut s, &bad)), class, "{bad}");
+    }
+}
+
 /// The basis of a result, as the field of a request.
 fn basis(result: &Json) -> String {
     result.at("basis").to_text()
@@ -3461,7 +3617,7 @@ fn linear_programs_are_changed_and_solved_again() {
     let made = ok(&mut s, &format!(r#"{{"op":"lp_create",{}}}"#, program("4")));
     assert_eq!(
         made.to_text(),
-        r#"{"program":1,"variables":2,"constraints":2}"#
+        r#"{"program":1,"variable_count":2,"constraint_count":2}"#
     );
     assert_eq!((s.live_handles(), s.live_programs()), ((0, 0), 1));
     assert_eq!(int(ok(&mut s, r#"{"op":"handles"}"#).at("programs")), 1);
@@ -3524,7 +3680,7 @@ fn linear_programs_are_changed_and_solved_again() {
     );
     assert_eq!(
         grown.to_text(),
-        r#"{"program":1,"variables":3,"constraints":4}"#
+        r#"{"program":1,"variable_count":3,"constraint_count":4}"#
     );
     let warm = ok(
         &mut s,
@@ -3712,10 +3868,53 @@ fn flows_start_from_an_earlier_answer() {
         r#"{"flows":[["a"]]}"#,
         r#"{"flows":[[["a","b"]]]}"#,
         r#"{"flows":[[["a","b","x"]]]}"#,
+        r#"{"flows":[[]],"typo_field":999}"#,
+        r#"{"flows":[[]],"objective":1}"#,
+        r#"{"flows":[[]],"status":12345}"#,
+        r#"{"flows":[[]],"value":"x"}"#,
+        r#"{"flows":[[]],"bound":[]}"#,
+        r#"{"flows":[[]],"routed":"1/1"}"#,
+        r#"{"flows":[[]],"potentials":[true]}"#,
+        r#"{"flows":[[]],"lengths":[["a","b"]]}"#,
+        r#"{"flows":[[]],"stats":[]}"#,
+        r#"{"flows":[[]],"stats":{"rounds":-1}}"#,
+        r#"{"flows":[[]],"stats":{"turns":1}}"#,
     ] {
         let e = err(&mut s, &flow(&format!(r#","start":{bad}"#)));
         assert_eq!(name(&e), "RequestError", "{bad}");
     }
+}
+
+#[test]
+fn the_counts_of_a_plan_keep_all_their_digits() {
+    let safe = (1 << 53) - 1;
+    let inner = PlanStep {
+        rows: Some(safe),
+        tried: Some(u64::MAX),
+        ..PlanStep::default()
+    };
+    let step = PlanStep {
+        estimate: Some(safe + 1),
+        steps: vec![inner],
+        ..PlanStep::default()
+    };
+    let Json::Arr(steps) = crate::api::steps_json(&[step]) else {
+        panic!("steps")
+    };
+    let text = |j: &Json| j.to_text();
+    assert_eq!(
+        text(steps[0].at("estimate")),
+        r#"{"$int":"9007199254740992"}"#
+    );
+    assert_eq!(text(steps[0].at("rows")), "null");
+    let Json::Arr(inner) = steps[0].at("steps") else {
+        panic!("steps")
+    };
+    assert_eq!(text(inner[0].at("rows")), "9007199254740991");
+    assert_eq!(
+        text(inner[0].at("tried")),
+        r#"{"$int":"18446744073709551615"}"#
+    );
 }
 
 #[test]

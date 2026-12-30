@@ -14,61 +14,8 @@ use super::shapes::{
 use super::vocab::*;
 use crate::error::Error;
 use crate::rdf::blank::Shared;
-use crate::rdf::{RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef, xsd};
+use crate::rdf::{LiteralRef, RDF_TYPE, xsd};
 use crate::sparql::prebound::Runner;
-
-/// The parts of a literal node ID.
-pub(crate) struct Lit<'a> {
-    pub(crate) lexical: Cow<'a, str>,
-    pub(crate) datatype: &'a str,
-    pub(crate) language: Option<&'a str>,
-}
-
-/// Splits the canonical form of a literal node ID (`None` for other terms).
-pub(crate) fn literal(id: &str) -> Option<Lit<'_>> {
-    if !id.starts_with('"') {
-        return None;
-    }
-    if id.contains('\\') {
-        return match TermRef::parse(id).ok()? {
-            TermRef::Literal(l) => Some(Lit {
-                lexical: l.lexical,
-                datatype: l.datatype,
-                language: l.language,
-            }),
-            _ => None,
-        };
-    }
-    let end = id[1..].find('"')? + 1;
-    let lexical = Cow::Borrowed(&id[1..end]);
-    let rest = &id[end + 1..];
-    if let Some(dt) = rest.strip_prefix("^^<") {
-        return Some(Lit {
-            lexical,
-            datatype: dt.strip_suffix('>')?,
-            language: None,
-        });
-    }
-    if let Some(tag) = rest.strip_prefix('@') {
-        return Some(match tag.split_once("--") {
-            Some((lang, _)) => Lit {
-                lexical,
-                datatype: RDF_DIR_LANG_STRING,
-                language: Some(lang),
-            },
-            None => Lit {
-                lexical,
-                datatype: RDF_LANG_STRING,
-                language: Some(tag),
-            },
-        });
-    }
-    Some(Lit {
-        lexical,
-        datatype: xsd::STRING,
-        language: None,
-    })
-}
 
 /// The node kind bit of a node ID (0 for triple terms, which SHACL 1.0 does not know).
 pub(crate) fn kind(id: &str) -> u8 {
@@ -87,13 +34,13 @@ pub(crate) fn kind(id: &str) -> u8 {
 fn string_of(id: &str) -> Option<Cow<'_, str>> {
     match kind(id) {
         KIND_IRI => Some(Cow::Borrowed(id)),
-        KIND_LITERAL => literal(id).map(|l| l.lexical),
+        KIND_LITERAL => LiteralRef::split(id).map(|l| l.lexical),
         _ => None,
     }
 }
 
 fn value_of(id: &str) -> Option<xsd::Value> {
-    let l = literal(id)?;
+    let l = LiteralRef::split(id)?;
     xsd::parse(&l.lexical, l.datatype)?.ok()
 }
 
@@ -244,7 +191,7 @@ impl<'c, 'd> Eval<'c, 'd> {
         let mut seen: HashSet<Arc<str>> = HashSet::new();
         let mut queue: VecDeque<Arc<str>> = classes.into_iter().collect();
         while let Some(c) = queue.pop_front() {
-            for s in self.data.objects(&c, RDFS_SUB_CLASS_OF, &mut self.work) {
+            for s in self.data.objects(&c, RDFS_SUBCLASS_OF, &mut self.work) {
                 if seen.insert(s.clone()) {
                     queue.push_back(s);
                 }
@@ -279,7 +226,7 @@ impl<'c, 'd> Eval<'c, 'd> {
         let mut queue: VecDeque<Arc<str>> = VecDeque::from([Arc::from(class)]);
         while let Some(c) = queue.pop_front() {
             if seen.insert(c.clone()) {
-                queue.extend(self.data.subjects(&c, RDFS_SUB_CLASS_OF, &mut self.work));
+                queue.extend(self.data.subjects(&c, RDFS_SUBCLASS_OF, &mut self.work));
             }
         }
         seen
@@ -394,6 +341,13 @@ impl<'c, 'd> Eval<'c, 'd> {
             }
             None => vec![focus.clone()],
         }
+    }
+
+    /// Whether `value` is a value node of `focus` for shape `s`.
+    pub(crate) fn has_value(&mut self, s: ShapeId, focus: &Arc<str>, value: &str) -> bool {
+        let c = self.c;
+        let values = self.value_nodes(&c.shapes[s as usize], focus);
+        values.iter().any(|v| **v == *value)
     }
 
     /// Validates `focus` against shape `s`, appending results to `out`. Returns whether there was a
@@ -513,6 +467,64 @@ impl<'c, 'd> Eval<'c, 'd> {
         (!ok).then_some(component)
     }
 
+    /// Why `focus`, or its value node `value` ([`Eval::has_value`]), fails `component` of shape `s`: the results of the shapes
+    /// inside for the nodes that should conform to them, sorted and each once. Nothing if nodes conform
+    /// that should not, or if the component does not fail (see [`super::Validator::explain`]).
+    pub(crate) fn reasons(
+        &mut self,
+        s: ShapeId,
+        component: &str,
+        focus: &Arc<str>,
+        value: Option<&Arc<str>>,
+    ) -> Vec<ValidationResult> {
+        let c = self.c;
+        let shape = &c.shapes[s as usize];
+        let mut out = Vec::new();
+        for constraint in shape.constraints.iter().filter(|_| !shape.deactivated) {
+            let (shapes, any): (&[ShapeId], _) = match constraint {
+                Constraint::Node(t) if component == NODE_COMPONENT => {
+                    (std::slice::from_ref(t), false)
+                }
+                Constraint::And(ts) if component == AND_COMPONENT => (ts, false),
+                Constraint::Or(ts) if component == OR_COMPONENT => (ts, true),
+                Constraint::Xone(ts) if component == XONE_COMPONENT => (ts, true),
+                Constraint::QualifiedMin {
+                    shape: t,
+                    count,
+                    siblings,
+                } if component == QUALIFIED_MIN_COUNT_COMPONENT && value.is_none() => {
+                    let values = self.value_nodes(shape, focus);
+                    let mut n = 0u64;
+                    for v in &values {
+                        let counts =
+                            self.conforms(*t, v) && !siblings.iter().any(|s| self.conforms(*s, v));
+                        n += u64::from(counts);
+                    }
+                    for v in values.iter().filter(|_| n < *count) {
+                        if !self.conforms(*t, v) {
+                            out.extend(self.validate(*t, v));
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let Some(v) = value else { continue };
+            // With `any` one shape to which the value conforms is enough, or one of too many.
+            if any && shapes.iter().any(|t| self.conforms(*t, v)) {
+                continue;
+            }
+            for t in shapes {
+                if !self.conforms(*t, v) {
+                    out.extend(self.validate(*t, v));
+                }
+            }
+        }
+        crate::cancel::stable_sort_by(&mut out, Ord::cmp);
+        out.dedup();
+        out
+    }
+
     /// The part of [`Eval::run`] for a constraint that refers to no other shape.
     #[inline(never)]
     fn check(
@@ -542,7 +554,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             }
             Constraint::Datatype(d) => {
                 for v in values {
-                    let ok = literal(v).is_some_and(|l| {
+                    let ok = LiteralRef::split(v).is_some_and(|l| {
                         l.datatype == &**d && (l.language.is_some() || well_formed(&l.lexical, d))
                     });
                     if !ok {
@@ -612,7 +624,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             }
             Constraint::LanguageIn(ranges) => {
                 for v in values {
-                    let ok = literal(v)
+                    let ok = LiteralRef::split(v)
                         .and_then(|l| l.language)
                         .is_some_and(|tag| ranges.iter().any(|r| lang_matches(tag, r)));
                     if !ok {
@@ -623,7 +635,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             Constraint::UniqueLang => {
                 let mut tags: BTreeMap<&str, usize> = BTreeMap::new();
                 for v in values {
-                    if let Some(tag) = literal(v).and_then(|l| l.language)
+                    if let Some(tag) = LiteralRef::split(v).and_then(|l| l.language)
                         && !tag.is_empty()
                     {
                         *tags.entry(tag).or_default() += 1;
@@ -741,19 +753,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn literal_node_ids_split_into_parts() {
-        let l = literal("\"a b\"@en-gb").unwrap();
-        assert_eq!(
-            (l.lexical.as_ref(), l.datatype, l.language),
-            ("a b", RDF_LANG_STRING, Some("en-gb"))
-        );
-        let l = literal("\"x\"@ar--rtl").unwrap();
-        assert_eq!((l.datatype, l.language), (RDF_DIR_LANG_STRING, Some("ar")));
-        let l = literal("\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>").unwrap();
-        assert_eq!((l.lexical.as_ref(), l.datatype), ("1", xsd::INTEGER));
-        let l = literal("\"a\\nb\\\"\"").unwrap();
-        assert_eq!((l.lexical.as_ref(), l.datatype), ("a\nb\"", xsd::STRING));
-        assert!(literal("http://ex/a").is_none());
+    fn language_tags_match_ranges() {
         assert!(lang_matches("en-us", "en") && lang_matches("en", "*"));
         assert!(!lang_matches("eng", "en") && !lang_matches("", "*"));
     }

@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::attrs::{Attrs, Value};
+use crate::attrs::{Attrs, Value, node_labels};
 use crate::cancel::{self, Ticker};
 use crate::diff::compose_all;
 use crate::graph::Snapshot;
 use crate::multi::decode_record;
 use crate::order::end_ids;
 use crate::rdf::Graphs;
-use crate::rdf::graphs::Held;
+use crate::rdf::graphs::{Held, first_loss};
 use crate::rdf::mapping::split_key;
 use crate::symbols::{Handle, NamesView};
 use crate::version::{EdgeAttrChange, VersionMeta};
@@ -68,28 +68,6 @@ impl<'g> Used<'g> {
     }
 }
 
-/// The labels of a node: its `label` attribute if it is a string, and the string elements of
-/// its `labels` attribute if it is a list (the convention of the query language).
-fn labels(label: Option<&Value>, list: Option<&Value>) -> Vec<Arc<str>> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(Value::Str(s)) = label {
-        seen.insert(s.as_ref());
-        out.push(s.clone());
-    }
-    if let Some(Value::List(items)) = list {
-        for item in items.iter() {
-            cancel::poll();
-            if let Value::Str(s) = item
-                && seen.insert(s.as_ref())
-            {
-                out.push(s.clone());
-            }
-        }
-    }
-    out
-}
-
 /// The facts about node `h` (if present in `s`): `node`, `attr` and `label`.
 pub(crate) fn node_facts(s: &Snapshot, h: Handle, used: Used, out: &mut Vec<Fact>) {
     let state = s.state();
@@ -120,7 +98,7 @@ pub(crate) fn node_facts(s: &Snapshot, h: Handle, used: Used, out: &mut Vec<Fact
         }
     }
     if used.has(Builtin::Label) {
-        for l in labels(attrs.get("label"), attrs.get("labels")) {
+        for l in node_labels(attrs.get("label"), attrs.get("labels")) {
             out.push((
                 Builtin::Label,
                 vec![Cell::Node(h), Cell::Term(Term::Str(l))],
@@ -361,13 +339,13 @@ pub(crate) fn changes(
 }
 
 /// Whether a change of a parallel edge, whose record was `before`, deletes a fact.
-fn record_loses(c: &EdgeAttrChange, before: &Value, used: Used, held: Option<&Held<'_>>) -> bool {
+fn record_loses(c: &EdgeAttrChange, before: &Value, used: Used, held: &Held<'_>) -> bool {
     let Some((weight, attrs)) = decode_record(before) else {
         return false;
     };
     let triple = || {
         let predicate = used.predicate(&c.key);
-        predicate.is_some_and(|p| !held.is_some_and(|held| held.keep((c.u, c.v), &p)))
+        predicate.is_some_and(|p| !held.keep((c.u, c.v), &p))
     };
     match c.after.as_ref().and_then(decode_record) {
         None => {
@@ -410,12 +388,12 @@ impl Labels<'_> {
             });
             before
                 .entry(c.node)
-                .or_insert_with(|| labels(now[0].as_ref(), now[1].as_ref()));
+                .or_insert_with(|| node_labels(now[0].as_ref(), now[1].as_ref()));
             now[slot] = c.after.clone();
         }
         let lost = before.into_iter().filter_map(|(h, before)| {
             let now = &self.now[&h];
-            let after: HashSet<_> = labels(now[0].as_ref(), now[1].as_ref())
+            let after: HashSet<_> = node_labels(now[0].as_ref(), now[1].as_ref())
                 .into_iter()
                 .inspect(|_| cancel::poll())
                 .collect();
@@ -444,12 +422,10 @@ pub(crate) fn first_deletion(
         old,
         now: HashMap::new(),
     };
-    let mut held = used.graphs.map(|graphs| Held::new(old, graphs));
-    path.iter().find_map(|meta| {
-        if let Some(held) = &mut held {
-            held.follow(meta);
-        }
-        let what = deletion(meta, new, used, &mut labels, held.as_ref())?;
+    // Without a selection of graphs no other one can have an edge's fact, as with a single graph.
+    let single = Graphs::default();
+    first_loss(old, path, used.graphs.unwrap_or(&single), |meta, held| {
+        let what = deletion(meta, new, used, &mut labels, held)?;
         let version = meta.id();
         Some(format!(
             "{what} in version {version} (snapshot facts deleted)"
@@ -464,7 +440,7 @@ fn deletion(
     new: &Snapshot,
     used: Used,
     labels: &mut Labels<'_>,
-    held: Option<&Held<'_>>,
+    held: &Held<'_>,
 ) -> Option<String> {
     let (names, multi) = (&new.names(), new.is_multigraph());
     let ends = |u, v| end_ids(names, new.is_directed(), (u, v));

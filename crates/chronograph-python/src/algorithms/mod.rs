@@ -137,6 +137,31 @@ fn integer_mapping<'py, V>(
 }
 
 /// Conversion of algorithm results into Python objects.
+/// The communities of a search that has ended, otherwise ConvergenceError with those that it has so far.
+fn communities_to_py<'py>(
+    py: Python<'py>,
+    (found, ended): (Vec<Vec<Arc<str>>>, bool),
+    max_moves: Option<u32>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let found = found.to_py(py)?;
+    match max_moves {
+        Some(limit) if !ended => {
+            let message = chronograph_core::Error::NoConvergence(limit).to_string();
+            let nothing = || None::<u32>; // what belongs to integer programs
+            let args = (
+                message,
+                limit,
+                nothing(),
+                nothing(),
+                nothing(),
+                found.unbind(),
+            );
+            Err(exc::ConvergenceError::new_err(args))
+        }
+        _ => Ok(found),
+    }
+}
+
 pub(crate) trait ToPy {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>>;
 }
@@ -215,6 +240,12 @@ impl<K: ToPy, V: ToPy> ToPy for BTreeMap<K, V> {
 }
 
 pub(crate) type Out<'py> = PyResult<Bound<'py, PyAny>>;
+
+fn path_ids(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<String>> {
+    crate::cancel::sequence(obj, "an ordered iterable of node IDs")?
+        .map(|item| check_id(&item?, what))
+        .collect()
+}
 
 /// Node IDs from an iterable of `str` (a bare `str` is rejected rather than split).
 pub(crate) fn ids(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<String>> {

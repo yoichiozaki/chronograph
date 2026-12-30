@@ -11,7 +11,7 @@ use chronograph_core::query::{
 use chronograph_core::{
     BigInt, Error, Graph, QueryResult, Rational, Snapshot, Value, execute, query,
 };
-use common::{Rng, small_stack};
+use common::{Rng, grows_linearly, small_stack};
 
 #[test]
 fn row_limits_bound_steps_not_the_sum_of_the_pipeline() {
@@ -1578,6 +1578,23 @@ fn counts_and_length_bounds_are_64_bit() {
 }
 
 #[test]
+fn labels_keep_the_first_occurrence_of_each_string() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a"]).unwrap();
+    g.set_node_attr("a", "label", "Z").unwrap();
+    g.set_node_attr(
+        "a",
+        "labels",
+        Value::from(vec![s("B"), Value::Int(1), s("Z"), s("A"), s("B")]),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&g.commit(""), "MATCH (n) RETURN labels(n)").rows,
+        [[Value::from(vec![s("Z"), s("B"), s("A")])]]
+    );
+}
+
+#[test]
 fn labels_types_properties_ordering_and_paging() {
     let mut g = Graph::directed();
     g.add_node_with_attrs("tokyo", [("label", s("City")), ("pop", Value::Int(37))])
@@ -2590,6 +2607,16 @@ fn statements_nest_at_most_128_levels() {
                 None,
             ),
             (
+                "RETURN ",
+                "false OR false XOR true AND true = 1 IN [1, 2] + 1 * [()-[{k: ",
+                "1",
+                "}]->() | 1]",
+                128,
+                None,
+            ),
+            ("RETURN ", "[()-[{k: ", "1", "}]->() | 1]", 128, None),
+            ("RETURN ", "[()-->() | ", "1", "]", 128, None),
+            (
                 "WITH $one AS m RETURN 1 IN [m] AND ",
                 "(true = ",
                 "true",
@@ -2674,6 +2701,8 @@ fn statements_nest_at_most_128_levels() {
             let done = execute(&mut g, &text, &BTreeMap::new());
             assert_eq!(done.is_ok(), ok, "{levels}: {done:?}");
             assert_eq!(g.node_count(), if ok { 3 } else { 2 });
+            let plan = explain(&snap, &text, &BTreeMap::new());
+            assert_eq!(plan.is_ok(), ok, "{levels}");
         }
         // The targets of DELETE, whose form is looked at before the statement runs.
         for (open, inner, close, levels) in [
@@ -2844,6 +2873,22 @@ fn chains_of_any_length_run_on_a_small_stack() {
 }
 
 #[test]
+fn clauses_that_name_their_nodes_are_planned_in_linear_time() {
+    on_a_small_stack(|| {
+        assert!(grows_linearly(2_500, &|n| {
+            let merges: String = (0..n)
+                .map(|i| format!("MERGE (n{i}:N {{k: {i}}}) "))
+                .collect();
+            let start = std::time::Instant::now();
+            let r = execute(&mut Graph::directed(), &merges, &BTreeMap::new()).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(r.counters.nodes_created, n as u64);
+            elapsed
+        }));
+    });
+}
+
+#[test]
 fn values_nest_at_most_128_levels() {
     on_a_small_stack(|| {
         let snap = Graph::directed().commit("");
@@ -2879,6 +2924,42 @@ fn values_nest_at_most_128_levels() {
         ));
         assert!(execute(&mut snap.branch(), "RETURN 1", &params).is_err());
     });
+}
+
+/// A parameter may be given by the name that the statement writes, as in SPARQL.
+#[test]
+fn a_parameter_is_named_with_its_sign_or_without() {
+    let snap = one_edge();
+    let text = "RETURN $a + $b AS sum";
+    let of = |names: &[&str]| -> BTreeMap<String, Value> {
+        let named = names.iter().map(|n| (n.to_string(), Value::Int(2)));
+        named.collect()
+    };
+    let expected = run(&snap, "RETURN 4 AS sum");
+    let (bare, signed, twice) = (of(&["a", "b"]), of(&["$a", "b"]), of(&["$a", "a", "b"]));
+    assert_eq!(query(&snap, text, &signed).unwrap(), expected);
+    let done = execute(&mut snap.branch(), text, &signed).unwrap();
+    assert_eq!(done.rows, expected.rows);
+    assert_eq!(explain(&snap, text, &signed).unwrap().steps.len(), 1);
+    assert_eq!(column_kinds(text, &signed).unwrap().len(), 1);
+    let build = |params| StandingQuery::build(&snap, text, params).unwrap();
+    let standing = build(&signed);
+    assert_eq!(standing.params(), &bare);
+    assert!(standing.changes(&build(&bare)).unwrap().added.is_empty());
+    // With two signs, the names of a standing query would mean something else when they are given again.
+    for (wrong, message) in [
+        (twice, "parameter $a is bound twice"),
+        (of(&["$$a", "a", "b"]), "$$a is not the name of a parameter"),
+    ] {
+        for e in [
+            query(&snap, text, &wrong).unwrap_err(),
+            execute(&mut snap.branch(), text, &wrong).unwrap_err(),
+            explain(&snap, text, &wrong).unwrap_err(),
+            StandingQuery::build(&snap, text, &wrong).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains(message), "{e}");
+        }
+    }
 }
 
 /// These took twice as long with every level: an operand between two comparisons was copied and
@@ -3084,30 +3165,33 @@ fn deviations_and_percentiles_follow_their_definitions() {
             &a + &(&d * &d)
         });
         for (got, freedom) in [(&got[0], 1), (&got[1], 0)] {
-            let want = match n {
-                1 => 0.0,
-                _ => (&squares / &whole(n - freedom)).to_f64().sqrt(),
-            };
             let got = got.as_f64().unwrap();
-            assert!(
-                (got - want).abs() <= 4e-16 * want,
-                "{values:?}: {got} {want}"
-            );
+            if squares.is_zero() {
+                assert_eq!(got, 0.0);
+                continue;
+            }
+            let variance = &squares / &whole(n - freedom);
+            let root = Rational::from_f64(got).unwrap();
+            assert!(root.is_positive());
+            for neighbor in [got.next_down(), got.next_up()] {
+                let mid = (&root + &Rational::from_f64(neighbor).unwrap()) / whole(2);
+                let square = &mid * &mid;
+                if variance == square {
+                    assert_eq!(got.to_bits() & 1, 0);
+                } else {
+                    assert_eq!(neighbor < got, square < variance, "{values:?}: {got}");
+                }
+            }
         }
         // The smallest value that at least this part of all values does not exceed.
-        let disc = (0..n).find(|i| (i + 1) as f64 >= place * n as f64).unwrap();
-        assert_eq!(got[2].as_f64(), values[disc].as_f64());
-        let at = place * (n - 1) as f64;
-        let (low, high) = (at.floor() as usize, at.ceil() as usize);
-        let (a, b) = (
-            values[low].as_f64().unwrap(),
-            values[high].as_f64().unwrap(),
-        );
-        let (got, want) = (got[3].as_f64().unwrap(), a + (b - a) * (at - at.floor()));
-        assert!(
-            (got - want).abs() <= 1e-15 * a.abs().max(b.abs()),
-            "{values:?}: {got} {want}"
-        );
+        let p = Rational::from_f64(place).unwrap();
+        let disc = (0..n).find(|i| whole(i + 1) / whole(n) >= p).unwrap();
+        assert_eq!(exact(&got[2]), xs[disc]);
+        let at = p * whole(n - 1);
+        let low = (0..n).rfind(|&i| whole(i) <= at).unwrap();
+        let high = (0..n).find(|&i| whole(i) >= at).unwrap();
+        let want = (&xs[high] - &xs[low]) * (at - whole(low)) + &xs[low];
+        assert_eq!(got[3].as_f64(), Some(want.to_f64()));
     }
     let one = |text: &str| run(&snap, text).rows[0][0].clone();
     // Neither squares nor sums leave the range of floats on the way.
@@ -3426,8 +3510,7 @@ MATCH (a:Port) WHERE EXISTS { (a)-->(:Port) } OR a.pop = 0  [1 row]
     (a)  <- a, bound before  [10 rows from 10]
     -->(:Port)  <- neighbors of a  [0 rows from 20]
 RETURN a.pop  [1 row]
-standing query: not maintained, the query uses a pattern predicate or an EXISTS subquery, which \
-standing queries evaluate from scratch on every version"
+standing query: maintained"
     );
     // The reason is the one that the standing query itself gives, and `max_rows` is none.
     for text in [
@@ -3447,13 +3530,17 @@ standing queries evaluate from scratch on every version"
             let plan = explain_with(&snap, text, &none, &options).unwrap();
             let standing = StandingOptions::new().with_max_rows(max_rows);
             let first = StandingQuery::build_with(&snap, text, &none, standing).unwrap();
-            let next = first.at(&snap.branch().commit("next")).unwrap();
+            let mut later = snap.branch();
+            later
+                .add_node_with_attrs("later", [("label", Value::from("Port"))])
+                .unwrap();
+            let next = first.at(&later.commit("next")).unwrap();
             assert_eq!(plan.maintained, first.is_maintained(), "{text}");
             assert_eq!(plan.reason, next.stats().reason, "{text}");
         }
     }
     // It fails where the query fails.
-    for text in ["MATCH (a", "CREATE (a)", "RETURN x", "RETURN $x"] {
+    for text in ["MATCH (a", "RETURN x", "RETURN $x"] {
         let expected = query(&snap, text, &none).unwrap_err().to_string();
         assert_eq!(
             explain(&snap, text, &none).unwrap_err().to_string(),
@@ -3466,6 +3553,80 @@ standing queries evaluate from scratch on every version"
     };
     let e = explain_with(&snap, "MATCH (a) RETURN a", &none, &few).unwrap_err();
     assert!(matches!(e, Error::LimitExceeded(_)));
+}
+
+#[test]
+fn the_plan_of_a_statement_that_changes_the_graph() {
+    let snap = cities();
+    let params = BTreeMap::from([("pop".to_owned(), Value::Int(5))]);
+    let text = "MATCH (a:Port) MERGE (b:Port {pop: $pop}) ON CREATE SET b.n = COUNT { (b)-->() } \
+                MERGE (a)-[r:R]->(b) CREATE p = (a)-[:S]->(c:New) \
+                FOREACH (x IN [(a)-->(d) | d] | SET x.k = 1 MERGE (:Port {pop: x.k})) \
+                REMOVE a.k WITH c DETACH DELETE c";
+    let plan = explain(&snap, text, &params).unwrap();
+    assert_eq!(
+        plan.to_string(),
+        "\
+MATCH (a:Port)
+  (a:Port)  <- label Port, 10 candidates
+MERGE (b:Port {pop: $pop}) ON CREATE SET b.n = COUNT { (b)-->() }
+  (b:Port {pop: $pop})  <- attribute pop = 5, 1 candidate
+  COUNT { (b)-->() }
+    (b)  <- b, bound before
+    -->()  <- neighbors of b
+MERGE (a)-[r:R]->(b)
+  (a)  <- a, bound before
+  -[r:R]->(b)  <- between a and b
+CREATE p = (a)-[:S]->(c:New)
+FOREACH (x IN [(a)-->(d) | d] | SET x.k = 1 MERGE (:Port {pop: x.k}))
+  [(a)-->(d) | d]
+    (a)  <- a, bound before
+    -->(d)  <- neighbors of a
+  SET x.k = 1
+  MERGE (:Port {pop: x.k})
+    (:Port {pop: x.k})  <- label Port or attribute pop = x.k or all nodes, chosen for each row
+REMOVE a.k
+WITH c
+DETACH DELETE c
+standing query: not maintained, the statement changes the graph, and standing queries only read"
+    );
+    let of = plan.steps.iter().map(|s| (s.kind, s.binds.join(" ")));
+    let expected = [
+        ("match", "a"),
+        ("merge", "b"),
+        ("merge", "r"),
+        ("create", "c p"),
+        ("foreach", ""),
+        ("remove", ""),
+        ("with", "c"),
+        ("delete", ""),
+    ];
+    assert_eq!(of.collect::<Vec<_>>(), expected.map(|(k, b)| (k, b.into())));
+    // The changes are only shown, and what `execute` refuses is refused.
+    let run = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let error = explain_with(&snap, text, &params, &run).unwrap_err();
+    assert!(
+        matches!(&error, Error::InvalidArgument(m) if m.contains("changes nothing")),
+        "{error}"
+    );
+    let mut multi = Graph::new_multi(true);
+    multi.add_nodes(["a"]).unwrap();
+    let multi = multi.commit("");
+    for (snap, text) in [
+        (&snap, "MATCH (a"),
+        (&snap, "CREATE (a)-->(b)"),
+        (&snap, "MATCH (a) MERGE (a)"),
+        (&snap, "CREATE (a {k: $x})"),
+        (&multi, "MERGE (a)-[:R]->(b)"),
+        (&multi, "FOREACH (x IN [] | MERGE (a)-[:R]->(b))"),
+    ] {
+        let expected = chronograph_core::execute(&mut snap.branch(), text, &params).unwrap_err();
+        let error = explain(snap, text, &params).unwrap_err();
+        assert_eq!(error.to_string(), expected.to_string(), "{text}");
+    }
 }
 
 #[test]
@@ -3491,8 +3652,8 @@ RETURN [r = (c)-->(d) WHERE d.pop > 0 | d.pop + 1] AS near
   [r = (c)-->(d) WHERE d.pop > 0 | d.pop + 1]
     (c)  <- c, bound before
     -->(d)  <- neighbors of c
-standing query: not maintained, the query uses a pattern comprehension, which standing queries \
-evaluate from scratch on every version"
+standing query: not maintained, the query uses shortestPath or allShortestPaths, which standing queries \
+evaluate from scratch"
     );
     assert_eq!(plan.steps[0].steps[1].binds, ["b", "p"]);
     assert_eq!(plan.steps[2].steps[0].steps[1].binds, ["d", "r"]);
@@ -3698,6 +3859,90 @@ fn paths_are_values_with_nodes_and_relationships() {
 }
 
 #[test]
+fn count_subqueries_count_what_a_comprehension_lists() {
+    let none = BTreeMap::new();
+    for seed in 0..40 {
+        let snap = random_graph(seed);
+        for (count, list) in [
+            ("COUNT { (a)-->() }", "[(a)-->(b) | b]"),
+            (
+                "count{ MATCH (a)-->(b) WHERE b <> a }",
+                "[(a)-->(b) WHERE b <> a | b]",
+            ),
+            (
+                "COUNT { (a)-->(b)-->(c) WHERE COUNT { (c)-->() } > 1 }",
+                "[(a)-->(b)-->(c) WHERE size([(c)-->(d) | d]) > 1 | c]",
+            ),
+            (
+                "COUNT { MATCH (a)-->(b) RETURN id(b) AS b }",
+                "[(a)-->(b) | b]",
+            ),
+        ] {
+            let text = format!("MATCH (a) RETURN {count} AS n, size({list}) AS m");
+            for row in run(&snap, &text).rows {
+                assert_eq!(row[0], row[1], "seed {seed}: {text}");
+            }
+        }
+        // What the clauses of the subquery leave over is counted, and `count(*)` is as before.
+        let row = &run(
+            &snap,
+            "RETURN COUNT { MATCH (a)-->(b) RETURN DISTINCT b } AS last, \
+             COUNT { MATCH (a) RETURN a ORDER BY id(a) SKIP 1 LIMIT 2 } AS page, \
+             COUNT { MATCH (a) RETURN count(*) AS n } AS one, COUNT { MATCH (a) RETURN a LIMIT 2 } AS two, \
+             count(*) AS rows",
+        )
+        .rows[0];
+        let ends: BTreeSet<_> = arcs(&snap).into_iter().map(|(_, v, _)| v).collect();
+        let nodes = snap.node_count() as i64;
+        let counts = [
+            ends.len() as i64,
+            (nodes - 1).clamp(0, 2),
+            1,
+            nodes.min(2),
+            1,
+        ];
+        assert_eq!(*row, counts.map(Value::Int), "seed {seed}");
+    }
+    let snap = diamond();
+    let text = "MATCH (a) WHERE COUNT { (a)-->() } = 2 RETURN a";
+    assert_eq!(run(&snap, text).rows, [[s("a")]]);
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let plan = explain_with(&snap, text, &none, &options).unwrap();
+    let count = &plan.steps[0].steps[1];
+    assert_eq!(
+        (count.kind, &*count.part, count.rows, count.tried),
+        ("count", "COUNT { (a)-->() }", Some(5), Some(4))
+    );
+    assert!(plan.maintained && plan.reason.is_none());
+    let nested = "MATCH (a) WHERE COUNT { MATCH (a)-->(b) WHERE (b)-->() } = 1 RETURN a";
+    let plan = explain_with(&snap, nested, &none, &options).unwrap();
+    assert!(plan.maintained && plan.reason.is_none());
+    let through = "MATCH (a) WHERE COUNT { MATCH (a)-->(b) WITH b RETURN b } = 1 RETURN a";
+    let plan = explain_with(&snap, through, &none, &options).unwrap();
+    assert!(plan.reason.unwrap().contains("a WITH in a subquery"));
+
+    for (text, message) in [
+        ("RETURN COUNT { }", "expected"),
+        (
+            "RETURN COUNT { CREATE (a) }",
+            "cannot appear in a COUNT subquery",
+        ),
+        (
+            "MATCH (a) MERGE (b {k: COUNT { (a)-->() }})",
+            "COUNT { ... }",
+        ),
+        ("RETURN COUNT { (a) WHERE 1 }", "WHERE"),
+        ("RETURN COUNT { MATCH (a) RETURN 1 / 0 }", "zero"),
+    ] {
+        let error = chronograph_core::execute(&mut snap.branch(), text, &none).unwrap_err();
+        assert!(error.to_string().contains(message), "{text}: {error}");
+    }
+}
+
+#[test]
 fn paths_and_comprehensions_refuse_what_they_cannot_be() {
     let (snap, empty) = (diamond(), Graph::directed().commit(""));
     let result = |snap: &Snapshot, text: &str| query(snap, text, &BTreeMap::new());
@@ -3767,6 +4012,8 @@ fn row_limits_count_shortest_paths_and_what_comprehensions_collect() {
             3,
         ),
         ("RETURN [(a)-->(b) | [(c)-[*]->(d) | d]]", 11),
+        ("RETURN COUNT { (a)-->(b) }", 5),
+        ("RETURN COUNT { UNWIND [1, 2, 3] AS x RETURN x }", 3),
         // b, c, d from a; d from b and c.
         ("MATCH shortestPath((a)-[*]->(b)) RETURN 1", 5),
         // Two of them lead from a to d.
@@ -3777,4 +4024,915 @@ fn row_limits_count_shortest_paths_and_what_comprehensions_collect() {
         let error = limited(text, needed - 1).unwrap_err();
         assert!(matches!(error, Error::LimitExceeded(_)), "{text}: {error}");
     }
+}
+
+#[test]
+fn a_count_stops_when_its_comparison_is_settled() {
+    let params = [
+        ("two", Value::Int(2)),
+        ("half", Value::Float(1.5)),
+        ("nan", Value::Float(f64::NAN)),
+        ("nothing", Value::Null),
+        ("list", Value::from(vec![Value::Int(7), Value::Int(8)])),
+    ];
+    // What it finds until then is enough for every comparison, on either side.
+    let (count, list) = ("COUNT { (a)-->(b) }", "size([(a)-->(b) | 1])");
+    let mut comparisons: Vec<String> = ["1 < # <= 3", "# > 0 AND # < 3", "3 > # >= $two", "# = #"]
+        .map(str::to_owned)
+        .to_vec();
+    for number in [
+        "0",
+        "1",
+        "3",
+        "-1",
+        "-0.5",
+        "1.5",
+        "2.0",
+        "$two",
+        "-$two",
+        "$half",
+        "$nan",
+        "$nothing",
+        "9223372036854775807",
+        "1e300",
+        "-1e300",
+        "$two + 1",
+        "1 + 2",
+        "+3",
+        "size($list)",
+        "$nothing + 1",
+    ] {
+        for op in ["=", "<>", "<", "<=", ">", ">="] {
+            comparisons.push(format!("# {op} {number}"));
+            comparisons.push(format!("{number} {op} #"));
+        }
+    }
+    for seed in 0..12 {
+        let snap = random_graph(seed);
+        for comparison in &comparisons {
+            let (counted, listed) = (
+                comparison.replace('#', count),
+                comparison.replace('#', list),
+            );
+            let text = format!("MATCH (a) RETURN {counted} AS n, {listed} AS m");
+            for row in with(&snap, &text, &params).rows {
+                assert_eq!(row[0], row[1], "seed {seed}: {text}");
+            }
+        }
+    }
+
+    let snap = diamond();
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let edges = "COUNT { (a)-->(b) }";
+    for (comparison, lookup, rows) in [
+        (format!("{edges} > 0"), "at most 1 row", 1),
+        (format!("3 <= {edges}"), "at most 3 rows", 3),
+        (format!("{edges} = 0"), "at most 1 row", 1),
+        (format!("{edges} < 5"), "at most 5 rows", 5),
+        (format!("1 < {edges} < 4"), "at most 4 rows", 4),
+        (format!("{edges} >= 0"), "at most 0 rows", 0),
+        (format!("{edges} > $two + 1"), "at most 4 rows", 4),
+        (format!("1 + 2 > {edges}"), "at most 3 rows", 3),
+        (format!("{edges} >= +3"), "at most 3 rows", 3),
+        (format!("{edges} > size($list)"), "at most 3 rows", 3),
+        (format!("{edges} + 1 > 0"), "", 5),
+        (format!("{edges} > COUNT {{ (a) }}"), "", 5),
+    ] {
+        let text = format!("RETURN {comparison} AS found");
+        let params = params.iter().map(|(k, v)| (k.to_string(), v.clone()));
+        let plan = explain_with(&snap, &text, &params.collect(), &options).unwrap();
+        let step = &plan.steps[0].steps[0];
+        let access = (!lookup.is_empty()).then_some("at most");
+        assert_eq!(
+            (step.kind, step.access, &*step.lookup, step.rows),
+            ("count", access, lookup, Some(rows)),
+            "{text}"
+        );
+        assert_eq!(step.steps.last().unwrap().rows, Some(rows), "{text}");
+    }
+    // A projection that needs all rows first takes them all.
+    for end in ["b ORDER BY id(b)", "DISTINCT b ORDER BY b", "count(b) AS n"] {
+        let text = format!("RETURN COUNT {{ MATCH (a)-->(b) RETURN {end} }} > 0 AS found");
+        let plan = explain_with(&snap, &text, &BTreeMap::new(), &options).unwrap();
+        let step = &plan.steps[0].steps[0];
+        assert_eq!((step.access, &*step.lookup), (None, ""), "{text}");
+        assert_eq!(step.steps[0].rows, Some(5), "{text}");
+    }
+
+    // As with `EXISTS`, what a later match would raise is not raised, unless all are counted.
+    let failing = "COUNT { UNWIND [1, 0] AS x RETURN 1 / x }";
+    for holds in [format!("{failing} > 0"), format!("0 < {failing}")] {
+        assert_eq!(
+            run(&snap, &format!("RETURN {holds}")).rows,
+            [[Value::Bool(true)]]
+        );
+    }
+    // (What it is compared with fails after it, and only if a row gets there.)
+    for text in [
+        format!("RETURN {failing}"),
+        format!("RETURN {failing} > 1"),
+        format!("RETURN {failing} > $two + 'x'"),
+        format!("RETURN {edges} > 1 / 0"),
+    ] {
+        let params = BTreeMap::from([("two".to_owned(), Value::Int(2))]);
+        let error = query(&snap, &text, &params).unwrap_err();
+        assert!(error.to_string().contains("zero"), "{text}: {error}");
+    }
+    let nobody = format!("MATCH (x:Nobody) RETURN {edges} > 1 / 0");
+    assert_eq!(run(&snap, &nobody).rows, Vec::<Vec<Value>>::new());
+}
+
+/// `RETURN DISTINCT` in a `COUNT` that is compared gives its rows as they come, and they are those that it
+/// gives if all are counted.
+#[test]
+fn different_rows_are_counted_as_they_come() {
+    let ends = [
+        "MATCH (a)--(b) RETURN DISTINCT b",
+        "MATCH (a)--()--(b) RETURN DISTINCT b.x AS x, a.x = b.x AS same",
+        "MATCH (a)--(b) RETURN DISTINCT b SKIP 1",
+        "MATCH (a)--(b) RETURN DISTINCT b SKIP 1 LIMIT 2",
+        "MATCH (a)--(b) RETURN DISTINCT b LIMIT 0",
+        "MATCH (a)--(b) RETURN DISTINCT b UNION ALL MATCH (a)-->(b) RETURN DISTINCT b",
+        "MATCH (a)--(b) RETURN DISTINCT b UNION MATCH (b) RETURN DISTINCT b",
+    ];
+    for seed in 0..12 {
+        let snap = random_graph(seed);
+        for end in ends {
+            for n in 0..5 {
+                let text = format!(
+                    "MATCH (a) WITH a, COUNT {{ {end} }} AS n \
+                     RETURN n > {n} AS a, COUNT {{ {end} }} > {n} AS b, n > 0 AS c, EXISTS {{ {end} }} AS d"
+                );
+                for row in run(&snap, &text).rows {
+                    assert_eq!((&row[0], &row[2]), (&row[1], &row[3]), "{seed}: {text}");
+                }
+            }
+        }
+    }
+    // Of 1, 1, 2, 2, ... the first 7 have 4 different ones.
+    let end = "UNWIND range(2, 99) AS i RETURN DISTINCT i / 2 AS half";
+    let options = ExplainOptions {
+        run: true,
+        max_rows: Some(7),
+    };
+    let text = format!("RETURN COUNT {{ {end} }} > 3 AS found");
+    let plan = explain_with(&diamond(), &text, &BTreeMap::new(), &options).unwrap();
+    let count = &plan.steps[0].steps[0];
+    let rows: Vec<_> = count.steps.iter().map(|step| step.rows).collect();
+    assert_eq!((&*count.lookup, count.rows), ("at most 4 rows", Some(4)));
+    assert_eq!(rows, [Some(7), Some(4)]);
+}
+
+#[test]
+fn a_chain_of_comparisons_asks_once() {
+    let snap = diamond();
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let text = "MATCH (a) WHERE 0 < COUNT { (a)-->(b) } <= 1 RETURN id(a)";
+    let plan = explain_with(&snap, text, &BTreeMap::new(), &options).unwrap();
+    let count = plan.steps[0].steps.last().unwrap();
+    assert_eq!(
+        (count.kind, count.rows, count.tried),
+        ("count", Some(5), Some(4))
+    );
+    assert_eq!(run(&snap, text).rows, [[s("b")], [s("c")], [s("d")]]);
+    // The first comparison that is not true ends it.
+    let text = "MATCH (a) WHERE null < COUNT { (a)-->(b) } < 1 / 0 RETURN a";
+    assert_eq!(run(&snap, text).rows, Vec::<Vec<Value>>::new());
+}
+
+#[test]
+fn subqueries_take_whole_queries_with_union() {
+    for seed in 0..40 {
+        let snap = random_graph(seed);
+        for id in ["n0", "n1"] {
+            // The rows of the same statement, with the node looked up in every part.
+            let body = |a: &str, all: &str| {
+                format!(
+                    "MATCH {a}-->(b) RETURN id(b) AS x UNION{all} MATCH {a}<--(b) RETURN id(b) AS x \
+                     UNION{all} UNWIND ['n0', 'n0'] AS x WITH x WHERE x <> id(a) RETURN x"
+                )
+            };
+            for all in ["", " ALL"] {
+                let alone = body(&format!("(a {{id: '{id}'}})"), all)
+                    .replace("id(a)", &format!("'{id}'"))
+                    .replace(&format!("(a {{id: '{id}'}})"), "(a)")
+                    .replace(
+                        " RETURN id(b)",
+                        &format!(" WHERE id(a) = '{id}' RETURN id(b)"),
+                    );
+                let want = run(&snap, &alone).rows.len() as i64;
+                let inside = body("(a)", all);
+                let text = format!(
+                    "MATCH (a) WHERE id(a) = '{id}' RETURN COUNT {{ {inside} }}, \
+                     COUNT {{ {inside} }} > 2, 2 >= COUNT {{ {inside} }}, EXISTS {{ {inside} }}"
+                );
+                assert_eq!(
+                    run(&snap, &text).rows,
+                    [[
+                        Value::Int(want),
+                        Value::Bool(want > 2),
+                        Value::Bool(want <= 2),
+                        Value::Bool(want > 0),
+                    ]],
+                    "seed {seed}: {text}"
+                );
+            }
+        }
+    }
+
+    let (snap, none) = (diamond(), BTreeMap::new());
+    let text =
+        "RETURN COUNT { MATCH (a) RETURN 1 AS x UNION RETURN 2 AS x UNION RETURN 1.0 AS x } AS n";
+    assert_eq!(run(&snap, text).rows, [[Value::Int(2)]]);
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let plan = explain_with(&snap, text, &none, &options).unwrap();
+    let count = &plan.steps[0].steps[0];
+    let kinds: Vec<_> = count.steps.iter().map(|step| step.kind).collect();
+    assert_eq!(kinds, ["match", "return", "return", "return", "union"]);
+    let union = count.steps.last().unwrap();
+    assert_eq!((count.rows, union.rows), (Some(2), Some(2)));
+    assert_eq!(
+        (&*union.part, &*union.binds),
+        ("UNION", &["x".to_owned()][..])
+    );
+
+    for (body, message) in [
+        (
+            "RETURN 1 AS x UNION RETURN 1 AS x UNION ALL RETURN 1 AS x",
+            "cannot be mixed",
+        ),
+        ("RETURN 1 AS x UNION RETURN 1 AS y", "the same columns"),
+        ("MATCH (a) UNION RETURN 1 AS y", "must end with RETURN"),
+        ("RETURN 1 AS x UNION CREATE (a)", "cannot appear in"),
+    ] {
+        for kind in ["EXISTS", "COUNT"] {
+            let text = format!("RETURN {kind} {{ {body} }}");
+            let error = query(&snap, &text, &none).unwrap_err();
+            assert!(error.to_string().contains(message), "{text}: {error}");
+        }
+    }
+}
+
+/// The list of a variable-length relationship is the one that is written out relationship by relationship,
+/// for every operator that reads it, and so is the one of a path; standing queries give the same.
+#[test]
+fn lists_of_relationships_are_equal_to_lists_that_are_written_out() {
+    let patterns = [
+        "(a)-[r*]->(b)",
+        "(a)-[r*0..3]-(b)",
+        "(a)-[r*2..3]->(b)",
+        "(a)-->(c)-[r*0..2]-(b)",
+        "(b)<-[r*1..3]-(c)<--(a)",
+        "shortestPath((a)-[r*]-(b))",
+        "allShortestPaths((a)-[r*]->(b))",
+    ];
+    // `w` is `r` written out.
+    let same = [
+        "r = w",
+        "w = r",
+        "NOT r <> w",
+        // (Relationships have no order for `<`: null, unless the lists are empty.)
+        "coalesce(r <= w, 0) = coalesce(w <= w, 0) AND coalesce(r < w, 0) = coalesce(w < w, 0)",
+        "r IN [w] AND w IN [r]",
+        "size(r) = size(w)",
+        "[head(r), last(r), r[0], r[-1], r[1], r[-2], coalesce(r[9], 0)]
+         = [head(w), last(w), w[0], w[-1], w[1], w[-2], coalesce(w[9], 0)]
+         OR size(w) < 2",
+        "coalesce(head(r) = head(w), size(w) = 0)",
+        "coalesce(last(r) = last(w), size(w) = 0)",
+        "tail(r) = tail(w) AND tail(tail(r)) = tail(tail(w))",
+        "r[1..] = w[1..] AND r[..-1] = w[..-1] AND r[-2..5] = w[-2..5] AND r[2..1] = w[2..1]",
+        "r[1..][0..1] = w[1..][0..1]",
+        "reverse(r) = reverse(w)",
+        "r + w = w + r",
+        "r + 1 = w + 1",
+        "all(x IN r WHERE x IN w) AND all(x IN w WHERE x IN r)",
+        "[x IN r | startNode(x)] = [x IN w | startNode(x)]",
+    ];
+    for seed in 0..12 {
+        let snap = random_graph(seed);
+        for pattern in patterns {
+            let written = format!("MATCH p = {pattern} WITH p, r, [x IN r | x] AS w");
+            for test in same {
+                let text = format!("{written} WHERE NOT coalesce({test}, false) RETURN r, w");
+                let Ok(out) = query(&snap, &text, &BTreeMap::new()) else {
+                    panic!("{text}: {:?}", query(&snap, &text, &BTreeMap::new()));
+                };
+                assert_eq!(out.rows, Vec::<Vec<Value>>::new(), "{text}");
+            }
+            // Results, their order, and what counts as the same value.
+            for (mine, plain) in [
+                ("r ORDER BY r", "w ORDER BY w"),
+                ("r ORDER BY r DESC", "w ORDER BY w DESC"),
+                ("DISTINCT r", "DISTINCT w"),
+                ("DISTINCT tail(r) AS t", "DISTINCT tail(w) AS t"),
+                ("r, count(*) AS n", "w, count(*) AS n"),
+                (
+                    "min(r), max(r), count(DISTINCT r)",
+                    "min(w), max(w), count(DISTINCT w)",
+                ),
+                ("collect(DISTINCT r)", "collect(DISTINCT w)"),
+                ("relationships(p) AS r", "[x IN relationships(p) | x] AS r"),
+                (
+                    "tail(relationships(p)) AS r",
+                    "[x IN tail(relationships(p)) | x] AS r",
+                ),
+            ] {
+                let (mine, plain) = (
+                    format!("{written} RETURN {mine}"),
+                    format!("{written} RETURN {plain}"),
+                );
+                let expected = run(&snap, &plain).rows;
+                assert_eq!(run(&snap, &mine).rows, expected, "{mine}");
+                let sq = StandingQuery::build(&snap, &mine, &BTreeMap::new()).unwrap();
+                assert_eq!(sq.result().rows, expected, "standing: {mine}");
+            }
+            let both = format!("{written} UNWIND [r, w] AS x WITH DISTINCT p, x RETURN count(*)");
+            let one = format!("{written} WITH DISTINCT p, r RETURN count(*)");
+            assert_eq!(run(&snap, &both).rows, run(&snap, &one).rows, "{both}");
+        }
+    }
+}
+
+/// Paths have the nodes and relationships that the pattern has, whichever steps it is made of.
+#[test]
+fn paths_have_the_nodes_and_relationships_of_their_pattern() {
+    for seed in 0..12 {
+        let snap = random_graph(seed);
+        for (pattern, nodes, rels) in [
+            ("(a)-[x]->(b)", "[a, b]", "[x]"),
+            ("(a)-[x]-(b)-[y]-(c)", "[a, b, c]", "[x, y]"),
+            ("(a)<-[x]-(b)-[y]->(c)", "[a, b, c]", "[x, y]"),
+            (
+                "(a)-[x]-(b)-[y*0..2]-(c)-[z]-(d)",
+                "[a, b] + inner + [d]",
+                "[x] + y + [z]",
+            ),
+            (
+                "(a)-[x*1..2]-(b)-[y*1..2]-(c)",
+                "[a] + inner + [c]",
+                "x + y",
+            ),
+        ] {
+            // From the end, from a node in the middle, and from what is bound already.
+            for before in ["", "MATCH (b) ", "MATCH (c) ", "MATCH (a), (b) "] {
+                if before.contains("(c)") && !pattern.contains("(c)") {
+                    continue;
+                }
+                let test = match nodes.contains("inner") {
+                    false => format!("nodes(p) = {nodes} AND relationships(p) = {rels}"),
+                    // Each relationship joins the nodes beside it.
+                    true => format!(
+                        "relationships(p) = {rels} AND head(nodes(p)) = a AND b IN nodes(p)
+                         AND all(i IN range(0, length(p) - 1) WHERE
+                             [nodes(p)[i], nodes(p)[i + 1]] IN
+                             [[startNode(relationships(p)[i]), endNode(relationships(p)[i])],
+                              [endNode(relationships(p)[i]), startNode(relationships(p)[i])]])"
+                    ),
+                };
+                let text = format!(
+                    "{before}MATCH p = {pattern} WITH *, {test} AS ok WHERE NOT ok RETURN p"
+                );
+                assert_eq!(run(&snap, &text).rows, Vec::<Vec<Value>>::new(), "{text}");
+                let text =
+                    format!("{before}MATCH p = {pattern} RETURN p, nodes(p), relationships(p)");
+                let sq = StandingQuery::build(&snap, &text, &BTreeMap::new()).unwrap();
+                assert_eq!(sq.result(), run(&snap, &text), "{text}");
+            }
+        }
+    }
+}
+
+/// The chain n0 -> n1 -> ... of `n` relationships, with the `k` of its first node 0 and of its last 1.
+fn chain(n: usize) -> Graph {
+    let ids: Vec<String> = (0..=n).map(|i| format!("n{i}")).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(&ids).unwrap();
+    g.set_node_attr(&ids[0], "k", 0).unwrap();
+    g.set_node_attr(&ids[n], "k", 1).unwrap();
+    let edges = ids.windows(2).map(|w| (&*w[0], &*w[1], 1));
+    g.add_edges(edges).unwrap();
+    g
+}
+
+/// A long trail is a long chain of links: nothing that is done with one goes down it by recursion.
+#[test]
+fn long_trails_need_no_stack() {
+    let ask = || {
+        let n = 300_000;
+        let mut g = chain(n);
+        let first = g.commit("");
+        g.remove_edge("n0", "n1").unwrap();
+        let second = g.commit("");
+        let length = Value::Int(n as i64);
+        // Two trails that share no link are compared to their first relationship.
+        let two = "MATCH p = (a {k: 0})-[r*]->(b {k: 1}) MATCH q = (a)-[s*]->(b)";
+        for (text, expected) in [
+            (
+                "RETURN p = q AND r = s AND (r <= s) IS NULL",
+                Value::Bool(true),
+            ),
+            (
+                "RETURN r IN [s] AND relationships(p) = s",
+                Value::Bool(true),
+            ),
+            ("UNWIND [r, s] AS x RETURN count(DISTINCT x)", Value::Int(1)),
+            ("UNWIND [p, q] AS x RETURN count(DISTINCT x)", Value::Int(1)),
+            ("RETURN size(tail(r)) + 1", length.clone()),
+            ("RETURN size([x IN s | 1])", length.clone()),
+        ] {
+            let text = format!("{two} {text}");
+            assert_eq!(run(&first, &text).rows, [[expected]], "{text}");
+        }
+        for text in [
+            "MATCH p = (a {k: 0})-[*]->(b {k: 1}) RETURN p, length(p)",
+            "MATCH (a {k: 0})-[r*]->(b {k: 1}) RETURN r, size(r)",
+        ] {
+            let out = run(&first, text);
+            assert_eq!(out.rows[0][1], length, "{text}");
+            let built = StandingQuery::build(&first, text, &BTreeMap::new()).unwrap();
+            assert!(built.result() == out, "{text}");
+            let moved = built.at(&second).unwrap();
+            assert_eq!(moved.row_count(), 0, "{text}");
+            drop(moved);
+        }
+    };
+    small_stack(1).spawn(ask).unwrap().join().unwrap();
+}
+
+/// A property that raises an error does so at the same row with a path or a list as without.
+#[test]
+fn errors_come_at_the_same_row_with_and_without_a_path() {
+    let mut g = chain(12);
+    for i in 0..=12 {
+        g.set_node_attr(&format!("n{i}"), "z", i64::from(i != 7))
+            .unwrap();
+        for j in ["x", "y"] {
+            let leaf = format!("{j}{i}");
+            g.add_node(&leaf).unwrap();
+            g.add_edge(&format!("n{i}"), &leaf, 1).unwrap();
+        }
+    }
+    let snap = g.commit("");
+    for (plain, named, all) in [
+        // Behind the trail.
+        (
+            "(a {k: 0})-[*]->(c)-[{w: 1 / c.z}]->(d)",
+            "p = (a {k: 0})-[r*]->(c)-[{w: 1 / c.z}]->(d)",
+            "d",
+        ),
+        (
+            "(a {k: 0})-[*]->(c {w: 1 / a.k})",
+            "p = (a {k: 0})-[r*]->(c {w: 1 / a.k})",
+            "c",
+        ),
+        // Before it.
+        (
+            "(a)-[{w: 1 / a.z}]->(c)-[*]->(d)",
+            "p = (a)-[{w: 1 / a.z}]->(c)-[r*]->(d)",
+            "d",
+        ),
+        // On it.
+        (
+            "(a)-[*1..3 {w: 1 / a.z}]->(d)",
+            "p = (a)-[r*1..3 {w: 1 / a.z}]->(d)",
+            "d",
+        ),
+        (
+            "shortestPath((a)-[*]->(d {w: 1 / a.z}))",
+            "p = shortestPath((a)-[r*]->(d {w: 1 / a.z}))",
+            "d",
+        ),
+    ] {
+        let mut seen = BTreeSet::new();
+        for limit in 0..60 {
+            let ask = |pattern: &str| {
+                let text = format!("MATCH {pattern} RETURN {all} LIMIT {limit}");
+                let error = |e: Error| e.to_string();
+                let fresh = query(&snap, &text, &BTreeMap::new()).map_err(error);
+                let built = StandingQuery::build(&snap, &text, &BTreeMap::new());
+                assert_eq!(built.map(|b| b.result()).map_err(error), fresh, "{text}");
+                fresh.map(|out| out.rows)
+            };
+            let expected = ask(plain);
+            seen.insert(expected.is_ok());
+            assert_eq!(ask(named), expected, "{named} LIMIT {limit}");
+        }
+        assert!(seen.contains(&false), "{named} raises no error");
+    }
+}
+
+/// The numbers `m` from which on `op n` says the same of every one: the first is where the comparison itself is
+/// settled, the second where the order of `m` and `n` is. `None` if `n` is no number. (`truth` is asked for 0, 1, ...)
+fn settled_from(op: &str, n: &str, truth: &dyn Fn(&str, usize) -> Value) -> Option<(usize, usize)> {
+    let from = |op: &str| {
+        let last = truth(op, MOST);
+        (0..MOST)
+            .rev()
+            .find(|&m| truth(op, m) != last)
+            .map_or(0, |m| m + 1)
+    };
+    if ["null", "$none", "'x'"].contains(&n) {
+        return None;
+    }
+    let order = if [">=", "<"].contains(&op) { op } else { ">" };
+    let last = match truth("<", MOST) == Value::Bool(true) {
+        // (No query of the test comes there.)
+        true => usize::MAX,
+        // (NaN: nothing is settled by a match, but the first one may end it.)
+        false => from(order).max(usize::from(n == "$nan")),
+    };
+    Some((from(op), last))
+}
+
+/// More matches than any query of the test has.
+const MOST: usize = 40;
+
+/// What a match of the model does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Match {
+    /// Its condition does not hold.
+    Out,
+    /// Its condition cannot be evaluated.
+    Fails,
+    /// Its value cannot be evaluated.
+    FailsLater,
+    Gives(i64),
+}
+
+struct Branch {
+    matches: Vec<Match>,
+    distinct: bool,
+    order: Option<bool>,
+    skip: usize,
+    limit: Option<usize>,
+}
+
+/// How many rows the branches have, or `enough` of them, going through the matches in order; or why it fails.
+/// (Without `enough`, `DISTINCT` needs all rows before it takes a page, as `ORDER BY` always does.)
+fn count_in_order(
+    branches: &[Branch],
+    union: bool,
+    enough: Option<usize>,
+    max_rows: usize,
+) -> Result<usize, &'static str> {
+    let all_first = |b: &Branch| b.order.is_some() || b.distinct && enough.is_none();
+    let enough = enough.unwrap_or(usize::MAX);
+    let (mut all, mut different, mut arrived) = (0, BTreeSet::new(), 0);
+    for b in branches {
+        if enough == 0 || (enough <= if union { different.len() } else { all }) {
+            break;
+        }
+        let page = b.skip.saturating_add(b.limit.unwrap_or(usize::MAX));
+        let (mut passed, mut rows, mut found) = (0, Vec::new(), Vec::new());
+        let mut arrive = |value: i64, together: usize| {
+            arrived += together;
+            if branches.len() > 1 && arrived > max_rows {
+                return Err("limit");
+            }
+            all += 1;
+            different.insert(value);
+            Ok(enough <= if union { different.len() } else { all })
+        };
+        for m in &b.matches {
+            if !all_first(b) && rows.len() >= page || b.limit == Some(0) && !all_first(b) {
+                break;
+            }
+            if *m == Match::Out {
+                continue;
+            }
+            if *m == Match::Fails {
+                return Err("zero");
+            }
+            passed += 1;
+            if passed > max_rows {
+                return Err("limit");
+            }
+            // (What is skipped as it comes is not evaluated.)
+            if !b.distinct && !all_first(b) && rows.len() < b.skip {
+                rows.push(0);
+                continue;
+            }
+            if all_first(b) {
+                found.push(*m);
+                continue;
+            }
+            let Match::Gives(value) = *m else {
+                return Err("zero");
+            };
+            if b.distinct && rows.contains(&value) {
+                continue;
+            }
+            rows.push(value);
+            if !all_first(b) && rows.len() > b.skip && arrive(value, 1)? {
+                break;
+            }
+        }
+        if all_first(b) {
+            for m in found {
+                let Match::Gives(value) = m else {
+                    return Err("zero");
+                };
+                if !(b.distinct && rows.contains(&value)) {
+                    rows.push(value);
+                }
+            }
+            if let Some(down) = b.order {
+                rows.sort();
+                if down {
+                    rows.reverse();
+                }
+            }
+            // (These are there at once, so all of them count.)
+            let page = rows.into_iter().skip(b.skip);
+            let page: Vec<i64> = page.take(b.limit.unwrap_or(usize::MAX)).collect();
+            for (i, &value) in page.iter().enumerate() {
+                if arrive(value, if i == 0 { page.len() } else { 0 })? {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(if union { different.len() } else { all })
+}
+
+/// A `COUNT { ... }` that is compared with a number answers as if all were counted. It fails if a match fails that comes
+/// before the answer is certain, and only then; the same is true of `max_rows`. The model goes through the matches in order.
+#[test]
+fn counts_stop_where_their_comparison_is_settled() {
+    use chronograph_core::{QueryOptions, query_with};
+    let numbers = [
+        "0",
+        "1",
+        "2",
+        "3",
+        "5",
+        "-1",
+        "-0.0",
+        "0.5",
+        "1.0",
+        "1.5",
+        "2.0",
+        "2.5",
+        "-0.5",
+        "3.0000001",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "1e300",
+        "-1e300",
+        "9223372036854775808.0",
+        "$nan",
+        "$inf",
+        "-$inf",
+        "$two",
+        "$two + 1",
+        "1 + 1",
+        "7 / 2",
+        "size([1, 2])",
+        "null",
+        "'x'",
+        "$none",
+    ];
+    let params = BTreeMap::from([
+        ("nan".to_owned(), Value::Float(f64::NAN)),
+        ("inf".to_owned(), Value::Float(f64::INFINITY)),
+        ("two".to_owned(), Value::Int(2)),
+        ("none".to_owned(), Value::Null),
+    ]);
+    let ops = ["=", "<>", "<", "<=", ">", ">="];
+    let empty = Graph::directed().commit("empty");
+    let ask = |text: &str| {
+        query(&empty, &format!("RETURN {text}"), &params)
+            .unwrap()
+            .rows[0][0]
+            .clone()
+    };
+    let seeds = std::env::var("CHRONOGRAPH_COUNT_CASES").map_or(40, |n| n.parse().unwrap());
+    let (mut early, mut failed, mut limits, mut answers) = (0, 0, 0, 0u64);
+    for seed in 0..seeds {
+        let mut rng = Rng::new(seed);
+        // The nodes of a branch have its label, and an edge each, so that a pattern can count them, too.
+        let mut graph = Graph::directed();
+        let mut nodes: Vec<Vec<[i64; 4]>> = Vec::new();
+        for b in 0..3 {
+            let mut of_branch = Vec::new();
+            for i in 0..rng.below(8) {
+                let zero = |rng: &mut Rng| i64::from(rng.below(9) > 0);
+                let node = [
+                    rng.below(4) as i64,
+                    rng.below(3) as i64,
+                    zero(&mut rng),
+                    zero(&mut rng),
+                ];
+                // (Matches come in the order of the ids.)
+                let (id, end) = (format!("{b}{i}"), format!("end{b}{i}"));
+                graph.add_nodes([&id, &end]).unwrap();
+                graph.add_edge(&id, &end, 1).unwrap();
+                graph
+                    .set_node_attr(&id, "labels", Value::List([s(&format!("L{b}"))].into()))
+                    .unwrap();
+                for (key, value) in ["x", "k", "d", "e"].into_iter().zip(node) {
+                    graph.set_node_attr(&id, key, Value::Int(value)).unwrap();
+                }
+                of_branch.push(node);
+            }
+            nodes.push(of_branch);
+        }
+        let snap = graph.commit("nodes");
+        for _ in 0..40 {
+            let outside = rng.below(2) == 0;
+            let several = rng.below(3) == 0;
+            let plain = rng.below(3) == 0;
+            let union = several && !plain && rng.below(2) == 0;
+            let written: Vec<_> = (0..if several && !plain {
+                2 + rng.below(2)
+            } else {
+                1
+            })
+                .map(|_| {
+                    let simple = plain || rng.below(2) == 0;
+                    let limit = (!simple && rng.below(2) == 0).then(|| rng.below(4) as usize);
+                    (
+                        rng.below(3) as usize,
+                        !simple && rng.below(2) == 0,
+                        (!simple && rng.below(3) == 0).then(|| rng.below(2) == 0),
+                        if simple { 0 } else { rng.below(3) as usize },
+                        limit,
+                    )
+                })
+                .collect();
+            let differs = if outside { " AND q.k <> a" } else { "" };
+            let mut inside: Vec<String> = Vec::new();
+            for &(b, distinct, order, skip, limit) in &written {
+                let mut text = format!("MATCH (q:L{b})-->() WHERE 1 / q.d > 0{differs} ");
+                text += if distinct {
+                    "RETURN DISTINCT "
+                } else {
+                    "RETURN "
+                };
+                text += "[q.x, 1 / q.e][0] AS x";
+                if let Some(down) = order {
+                    text += if down {
+                        " ORDER BY x DESC"
+                    } else {
+                        " ORDER BY x"
+                    };
+                }
+                if skip > 0 {
+                    text += &format!(" SKIP {skip}");
+                }
+                if let Some(limit) = limit {
+                    text += &format!(" LIMIT {limit}");
+                }
+                inside.push(text);
+            }
+            let mut inside = inside.join(if union { " UNION " } else { " UNION ALL " });
+            let b = written[0].0;
+            let short = plain && rng.below(2) == 0;
+            if short {
+                inside = format!("(q:L{b})-->() WHERE 1 / q.d > 0{differs}");
+            }
+            let count = format!("COUNT {{ {inside} }}");
+            let list =
+                format!("size([(q:L{b})-->() WHERE 1 / q.d > 0{differs} | [q.x, 1 / q.e][0]])");
+
+            let (n, m) = (*rng.pick(&numbers), *rng.pick(&numbers));
+            let (op, other) = (*rng.pick(&ops), *rng.pick(&ops));
+            let turned = |op: &str| {
+                match op {
+                    "<" => ">",
+                    "<=" => ">=",
+                    ">" => "<",
+                    ">=" => "<=",
+                    same => same,
+                }
+                .to_owned()
+            };
+            // (In a chain every comparison has to be settled.)
+            let (text, sides) = match rng.below(5) {
+                0 => (format!("# {op} {n}"), vec![(op.to_owned(), n)]),
+                1 => (format!("{n} {op} #"), vec![(turned(op), n)]),
+                2 => (
+                    format!("{n} {op} # {other} {m}"),
+                    vec![(turned(op), n), (other.to_owned(), m)],
+                ),
+                3 => (
+                    format!("NOT (# {op} {n}) OR false"),
+                    vec![(op.to_owned(), n)],
+                ),
+                _ => (format!("# {op} {n} {other} {m}"), vec![(op.to_owned(), n)]),
+            };
+            let bounds: Option<Vec<_>> = sides
+                .iter()
+                .map(|(op, n)| settled_from(op, n, &|op, m| ask(&format!("{m} {op} {n}"))))
+                .collect();
+            let (least, most) = bounds.map_or((None, None), |bounds| {
+                let max = |of: fn(&(usize, usize)) -> usize| bounds.iter().map(of).max().unwrap();
+                (Some(max(|b| b.0)), Some(max(|b| b.1)))
+            });
+            let max_rows = (rng.below(3) == 0).then(|| 3 + rng.below(6));
+            let options = QueryOptions { max_rows };
+            let max = max_rows.map_or(usize::MAX, |n| n as usize);
+            // All rows that ask, for a number of matches that is enough.
+            let model = |enough: Option<usize>| -> Result<Vec<Vec<Value>>, &'static str> {
+                let row = |a: i64| {
+                    let branch = |&(b, distinct, order, skip, limit): &(
+                        usize,
+                        bool,
+                        Option<bool>,
+                        usize,
+                        Option<usize>,
+                    )| {
+                        let of = |&[x, k, d, e]: &[i64; 4]| match (d, outside && k == a, e) {
+                            (0, _, _) => Match::Fails,
+                            (_, true, _) => Match::Out,
+                            (_, _, 0) if !short => Match::FailsLater,
+                            _ => Match::Gives(x),
+                        };
+                        let matches = nodes[b].iter().map(of).collect();
+                        Branch {
+                            matches,
+                            distinct,
+                            order,
+                            skip,
+                            limit,
+                        }
+                    };
+                    let branches: Vec<Branch> = written.iter().map(branch).collect();
+                    let found = count_in_order(&branches, union, enough, max)?;
+                    Ok(vec![ask(&text.replace('#', &found.to_string()))])
+                };
+                (0..3).map(row).collect()
+            };
+            let answer = |s: &Snapshot, asked: &str| -> Result<Vec<Vec<Value>>, &'static str> {
+                let text = format!("UNWIND [0, 1, 2] AS a {asked}");
+                match query_with(s, &text, &params, &options) {
+                    Ok(r) => Ok(r.rows),
+                    Err(Error::LimitExceeded(_)) => Err("limit"),
+                    Err(e) if e.to_string().contains("zero") => Err("zero"),
+                    Err(e) => panic!("{text}: {e}"),
+                }
+            };
+            let compared = format!("RETURN {}", text.replace('#', &count));
+            let what = format!("seed {seed}, {max_rows:?}: {compared}");
+            let found = answer(&snap, &compared);
+            let some = least
+                .zip(most)
+                .map(|(a, b)| (a..=b.min(a + MOST)).map(Some));
+            let possible: Vec<_> = some
+                .into_iter()
+                .flatten()
+                .chain([most])
+                .map(model)
+                .collect();
+            assert!(
+                possible.contains(&found),
+                "{what}: {found:?}, not {possible:?}; {nodes:?}"
+            );
+            let all = model(None);
+            let counted = format!("WITH a, {count} AS c RETURN {}", text.replace('#', "c"));
+            assert_eq!(answer(&snap, &counted), all, "{what}");
+            if plain && !short {
+                let listed = format!("RETURN {}", text.replace('#', &list));
+                assert_eq!(answer(&snap, &listed), all, "{what}: {listed}");
+            }
+            if let (Ok(found), Ok(all)) = (&found, &all) {
+                assert_eq!(found, all, "{what}");
+            }
+            let limited = StandingOptions::new().with_max_rows(max_rows);
+            let standing = StandingQuery::build_with(
+                &snap,
+                &format!("UNWIND [0, 1, 2] AS a {compared}"),
+                &params,
+                limited,
+            );
+            match (standing, &found) {
+                (Ok(q), Ok(rows)) => assert_eq!(&q.result().rows, rows, "{what}"),
+                (Err(_), Err(_)) => {}
+                (q, _) => panic!(
+                    "{what}: {found:?}, standing {:?}",
+                    q.map(|q| q.result().rows.clone())
+                ),
+            }
+            early += u64::from(found.is_ok() && all.is_err());
+            match found {
+                Ok(_) => answers += 1,
+                Err("limit") => limits += 1,
+                Err(_) => failed += 1,
+            }
+        }
+    }
+    assert!(
+        early > 3 * seeds && failed > 3 * seeds && limits > seeds / 4 && answers > 10 * seeds,
+        "{early} early, {failed} failed, {limits} limits, {answers} answers"
+    );
 }

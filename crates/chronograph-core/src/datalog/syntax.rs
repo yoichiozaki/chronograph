@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
 use crate::rdf::lex::hex_digits;
+use crate::rdf::{RDF, vocab, xsd};
 
 use super::term::Term;
 
@@ -12,7 +13,11 @@ pub(crate) struct ProgramAst {
     pub(crate) clauses: Vec<ClauseAst>,
 }
 
+/// The name of a clause and its position.
+pub(crate) type Label = Option<(String, usize)>;
+
 /// A fact (`body` empty) or a rule, with the byte range of its text.
+#[derive(Clone)]
 pub(crate) struct ClauseAst {
     pub(crate) head: AtomAst,
     pub(crate) body: Vec<LitAst>,
@@ -20,14 +25,18 @@ pub(crate) struct ClauseAst {
     pub(crate) end: usize,
     /// Whether the clause has a body (`:-`), even an empty one is not allowed.
     pub(crate) is_rule: bool,
+    /// The name that `@rule "name"` before the clause gives it, and the position of that name.
+    pub(crate) label: Label,
 }
 
+#[derive(Clone)]
 pub(crate) struct AtomAst {
     pub(crate) name: String,
     pub(crate) pos: usize,
     pub(crate) args: Vec<ArgAst>,
 }
 
+#[derive(Clone)]
 pub(crate) enum ArgAst {
     Var(String, usize),
     Wild(usize),
@@ -42,6 +51,7 @@ impl ArgAst {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum LitAst {
     Atom(AtomAst),
     Neg(AtomAst),
@@ -68,6 +78,7 @@ pub(crate) enum LitAst {
     },
 }
 
+#[derive(Clone)]
 pub(crate) enum ExprAst {
     Var(String, usize),
     Const(Term),
@@ -120,6 +131,8 @@ pub(crate) enum TestFn {
     Contains,
     /// See [`LITERAL_TESTS`].
     InDatatype,
+    /// Whether both arguments are the node ID of an RDF term. No program can write it.
+    IsTerm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +170,22 @@ const LITERAL_FUNCS: [(&str, Func, usize, bool); 2] = [
 /// The same for tests: whether a data value is one of a datatype.
 const LITERAL_TESTS: [(&str, TestFn); 1] = [("in_datatype", TestFn::InDatatype)];
 
+impl Func {
+    pub(super) fn name(self) -> &'static str {
+        let mut all = FUNCS.iter().chain(&LITERAL_FUNCS);
+        all.find(|f| f.1 == self)
+            .expect("every function has a name")
+            .0
+    }
+}
+
+impl TestFn {
+    pub(super) fn name(self) -> &'static str {
+        let mut all = TESTS.iter().chain(&LITERAL_TESTS);
+        all.find(|t| t.1 == self).map_or("is_term", |t| t.0)
+    }
+}
+
 fn agg_fn(name: &str) -> Option<AggFn> {
     Some(match name {
         "count" => AggFn::Count,
@@ -169,10 +198,10 @@ fn agg_fn(name: &str) -> Option<AggFn> {
 
 /// Prefixes every program starts with (a `@prefix` directive may redefine them).
 pub(crate) const DEFAULT_PREFIXES: [(&str, &str); 4] = [
-    ("owl", "http://www.w3.org/2002/07/owl#"),
-    ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
-    ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
-    ("xsd", "http://www.w3.org/2001/XMLSchema#"),
+    ("owl", vocab::OWL),
+    ("rdf", RDF),
+    ("rdfs", vocab::RDFS),
+    ("xsd", xsd::NS),
 ];
 
 pub(crate) fn syntax_error(message: impl Into<String>, position: usize) -> Error {
@@ -198,6 +227,8 @@ enum Tok {
     PName(String, String),
     /// `@prefix`.
     Prefix,
+    /// `@rule` (see [`Dialect::Own`]).
+    Rule,
     Sym(&'static str),
     End,
 }
@@ -207,6 +238,31 @@ const SYMBOLS: [&str; 20] = [
     ":-", "!=", "<=", ">=", "(", ")", ",", ".", "!", "<", ">", "=", "+", "-", "*", "/", "%", ":",
     "{", "}",
 ];
+
+/// Who has written a program.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    /// The user of an index.
+    Program,
+    /// This crate, for a rule set: it may use [`LITERAL_FUNCS`] and [`LITERAL_TESTS`].
+    RuleSet,
+    /// Somebody who adds rules to a rule set of this crate and may name them (`@rule "name"`).
+    Own,
+}
+
+/// A part of a program in one line and without comments.
+pub(super) fn one_line(text: &str) -> String {
+    let mut lx = Lexer { src: text, pos: 0 };
+    let (mut out, mut last) = (String::with_capacity(text.len()), 0);
+    while let Ok(Some((_, start))) = lx.next(Dialect::Own) {
+        if start > last && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&text[start..lx.pos]);
+        last = lx.pos;
+    }
+    out
+}
 
 struct Lexer<'a> {
     src: &'a str,
@@ -234,74 +290,84 @@ fn is_iri_char(c: char) -> bool {
 }
 
 impl<'a> Lexer<'a> {
-    fn tokens(src: &'a str) -> Result<Vec<(Tok, usize)>> {
-        let mut lx = Lexer { src, pos: 0 };
+    /// The tokens of `src` from byte `from` on, each with the byte where it starts.
+    fn tokens(src: &'a str, from: usize, dialect: Dialect) -> Result<Vec<(Tok, usize)>> {
+        let mut lx = Lexer { src, pos: from };
         let mut out = Vec::new();
-        loop {
-            crate::cancel::poll();
-            lx.skip_space()?;
-            let start = lx.pos;
-            let Some(c) = lx.peek() else {
-                out.push((Tok::End, start));
-                return Ok(out);
-            };
-            let tok = if c.is_ascii_digit() {
-                lx.number()?
-            } else if c == '"' || c == '\'' {
-                Tok::Str(lx.string(c)?)
-            } else if c == '<'
-                && let Some(iri) = lx.iri()
-            {
-                Tok::Iri(iri)
-            } else if c == '@' {
-                lx.pos += 1;
-                let word = lx.take_while(is_name_char);
-                if word != "prefix" {
-                    return Err(syntax_error("expected @prefix", start));
-                }
-                Tok::Prefix
-            } else if c == '_' && !lx.src[lx.pos + 1..].starts_with(is_name_char) {
-                lx.pos += 1;
-                Tok::Wild
-            } else if c == '_' && !lx.src[lx.pos + 1..].starts_with(is_name_start) {
-                return Err(syntax_error(
-                    "a variable that starts with _ needs a letter after it",
-                    start,
-                ));
-            } else if is_name_start(c) || c == '_' {
-                let name = lx.take_while(is_name_char).to_owned();
-                let rest = &lx.src[lx.pos..];
-                if c != '_'
-                    && let Some(local) = rest.strip_prefix(':')
-                    && local.starts_with(is_local_start)
-                {
-                    lx.pos += 1;
-                    let mut local = lx.take_while(is_local_char);
-                    // A local name does not end with a dot (the clause terminator follows).
-                    while let Some(shorter) = local.strip_suffix('.') {
-                        lx.pos -= 1;
-                        local = shorter;
-                    }
-                    Tok::PName(name, local.to_owned())
-                } else if c.is_ascii_lowercase() {
-                    Tok::Lower(name)
-                } else {
-                    Tok::Upper(name)
-                }
-            } else {
-                let rest = &lx.src[lx.pos..];
-                match SYMBOLS.iter().find(|s| rest.starts_with(**s)) {
-                    Some(s) => {
-                        lx.pos += s.len();
-                        Tok::Sym(s)
-                    }
-                    None => {
-                        return Err(syntax_error(format!("unexpected character {c:?}"), start));
-                    }
-                }
-            };
-            out.push((tok, start));
+        while let Some(token) = lx.next(dialect)? {
+            out.push(token);
         }
+        out.push((Tok::End, lx.pos));
+        Ok(out)
+    }
+
+    /// The next token, or `None` at the end.
+    fn next(&mut self, dialect: Dialect) -> Result<Option<(Tok, usize)>> {
+        crate::cancel::poll();
+        self.skip_space()?;
+        let start = self.pos;
+        let Some(c) = self.peek() else {
+            return Ok(None);
+        };
+        let tok = if c.is_ascii_digit() {
+            self.number()?
+        } else if c == '"' || c == '\'' {
+            Tok::Str(self.string(c)?)
+        } else if c == '<'
+            && let Some(iri) = self.iri()
+        {
+            Tok::Iri(iri)
+        } else if c == '@' {
+            self.pos += 1;
+            match (self.take_while(is_name_char), dialect) {
+                ("prefix", _) => Tok::Prefix,
+                ("rule", Dialect::Own) => Tok::Rule,
+                (_, Dialect::Own) => {
+                    return Err(syntax_error("expected @prefix or @rule", start));
+                }
+                _ => return Err(syntax_error("expected @prefix", start)),
+            }
+        } else if c == '_' && !self.src[self.pos + 1..].starts_with(is_name_char) {
+            self.pos += 1;
+            Tok::Wild
+        } else if c == '_' && !self.src[self.pos + 1..].starts_with(is_name_start) {
+            return Err(syntax_error(
+                "a variable that starts with _ needs a letter after it",
+                start,
+            ));
+        } else if is_name_start(c) || c == '_' {
+            let name = self.take_while(is_name_char).to_owned();
+            let rest = &self.src[self.pos..];
+            if c != '_'
+                && let Some(local) = rest.strip_prefix(':')
+                && local.starts_with(is_local_start)
+            {
+                self.pos += 1;
+                let mut local = self.take_while(is_local_char);
+                // A local name does not end with a dot (the clause terminator follows).
+                while let Some(shorter) = local.strip_suffix('.') {
+                    self.pos -= 1;
+                    local = shorter;
+                }
+                Tok::PName(name, local.to_owned())
+            } else if c.is_ascii_lowercase() {
+                Tok::Lower(name)
+            } else {
+                Tok::Upper(name)
+            }
+        } else {
+            let rest = &self.src[self.pos..];
+            match SYMBOLS.iter().find(|s| rest.starts_with(**s)) {
+                Some(s) => {
+                    self.pos += s.len();
+                    Tok::Sym(s)
+                }
+                None => {
+                    return Err(syntax_error(format!("unexpected character {c:?}"), start));
+                }
+            }
+        };
+        Ok(Some((tok, start)))
     }
 
     fn peek(&self) -> Option<char> {
@@ -443,22 +509,27 @@ struct Parser {
     /// Levels of nesting around the current token (see [`Parser::nested`]).
     depth: usize,
     in_aggregate: bool,
-    /// Whether the program may use [`LITERAL_FUNCS`] and [`LITERAL_TESTS`].
-    literals: bool,
+    dialect: Dialect,
 }
 
 /// Parses a program (see the [module documentation](super)).
 pub(crate) fn parse(src: &str) -> Result<ProgramAst> {
-    parse_with(src, false)
+    parse_with(src, 0, Dialect::Program)
 }
 
 /// Parses a rule set of this crate, which may use [`LITERAL_FUNCS`] and [`LITERAL_TESTS`] as well.
 pub(crate) fn parse_rules(src: &str) -> Result<ProgramAst> {
-    parse_with(src, true)
+    parse_with(src, 0, Dialect::RuleSet)
 }
 
-fn parse_with(src: &str, literals: bool) -> Result<ProgramAst> {
-    let toks = Lexer::tokens(src)?;
+/// Parses the clauses that somebody adds to a rule set of this crate: the text of `src` from byte
+/// `from` on. `@rule "name"` before a clause names it. Positions are those in `src`.
+pub(crate) fn parse_own(src: &str, from: usize) -> Result<ProgramAst> {
+    parse_with(src, from, Dialect::Own)
+}
+
+fn parse_with(src: &str, from: usize, dialect: Dialect) -> Result<ProgramAst> {
+    let toks = Lexer::tokens(src, from, dialect)?;
     let prefixes = DEFAULT_PREFIXES
         .iter()
         .map(|(p, iri)| (p.to_string(), iri.to_string()))
@@ -469,7 +540,7 @@ fn parse_with(src: &str, literals: bool) -> Result<ProgramAst> {
         prefixes,
         depth: 0,
         in_aggregate: false,
-        literals,
+        dialect,
     };
     let mut clauses = Vec::new();
     while *p.peek() != Tok::End {
@@ -484,13 +555,17 @@ fn parse_with(src: &str, literals: bool) -> Result<ProgramAst> {
 
 impl Parser {
     fn func(&self, name: &str) -> Option<(Func, usize, bool)> {
-        let literal = LITERAL_FUNCS.iter().filter(|_| self.literals);
+        let literal = LITERAL_FUNCS
+            .iter()
+            .filter(|_| self.dialect == Dialect::RuleSet);
         let found = FUNCS.iter().chain(literal).find(|f| f.0 == name)?;
         Some((found.1, found.2, found.3))
     }
 
     fn test_fn(&self, name: &str) -> Option<TestFn> {
-        let literal = LITERAL_TESTS.iter().filter(|_| self.literals);
+        let literal = LITERAL_TESTS
+            .iter()
+            .filter(|_| self.dialect == Dialect::RuleSet);
         let found = TESTS.iter().chain(literal).find(|t| t.0 == name)?;
         Some(found.1)
     }
@@ -583,6 +658,19 @@ impl Parser {
     }
 
     fn clause(&mut self) -> Result<ClauseAst> {
+        let label = if *self.peek() == Tok::Rule {
+            self.next();
+            let at = self.pos();
+            let Tok::Str(name) = self.next() else {
+                return Err(syntax_error(
+                    "expected the name of the rule in quotes after @rule",
+                    at,
+                ));
+            };
+            Some((name, at))
+        } else {
+            None
+        };
         let start = self.pos();
         let head = self.atom()?;
         let is_rule = self.eat(":-");
@@ -603,6 +691,7 @@ impl Parser {
             start,
             end,
             is_rule,
+            label,
         })
     }
 

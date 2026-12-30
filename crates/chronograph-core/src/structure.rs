@@ -8,8 +8,9 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use crate::adjacency::NeighborIter;
+use crate::adjacency::{NeighborIter, Neighbors};
 use crate::cancel::{self, Ticker};
+use crate::dominators::eval;
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::slots::{PerNode, Slots, with_slots};
@@ -19,6 +20,56 @@ const UNVISITED: u32 = u32::MAX;
 
 /// An edge `(u, v, weight)` in external IDs.
 pub type WeightedEdge = (Arc<str>, Arc<str>, u64);
+
+/// The path of a depth-first walk with an explicit stack (no recursion): the nodes that were entered
+/// and not left yet, each with the neighbors that are still to look at.
+pub(crate) struct Walk<'a>(Vec<(Handle, NeighborIter<'a>)>);
+
+/// What comes next in a [`Walk`].
+pub(crate) enum Move {
+    /// An entry of the adjacency of the last node of the path: that node and its neighbor. Whoever
+    /// walks decides whether to [`Walk::enter`] it.
+    See(Handle, Handle),
+    /// All neighbors of this node have been seen, and it is no longer on the path.
+    Leave(Handle),
+}
+
+impl<'a> Walk<'a> {
+    pub(crate) fn new() -> Self {
+        Walk(Vec::new())
+    }
+
+    #[inline]
+    pub(crate) fn enter(&mut self, h: Handle, neighbors: Neighbors<'a>) {
+        self.0.push((h, neighbors.iter()));
+    }
+
+    /// The last node of the path: the parent of the one that was just left.
+    #[inline]
+    pub(crate) fn last(&self) -> Option<Handle> {
+        self.0.last().map(|f| f.0)
+    }
+
+    /// The parent of the last node of the path.
+    #[inline]
+    fn parent(&self) -> Option<Handle> {
+        self.0.iter().nth_back(1).map(|f| f.0)
+    }
+
+    /// The next move, `None` at the end of the walk.
+    #[inline]
+    pub(crate) fn step(&mut self) -> Option<Move> {
+        let (v, neighbors) = self.0.last_mut()?;
+        let v = *v;
+        Some(match neighbors.next() {
+            Some(a) => Move::See(v, a.node),
+            None => {
+                self.0.pop();
+                Move::Leave(v)
+            }
+        })
+    }
+}
 
 /// Per-node bookkeeping of [`tarjan`]: DFS index, low link and stack membership.
 pub(crate) trait TarjanMarks {
@@ -86,38 +137,38 @@ pub(crate) fn tarjan(
     let mut stack: Vec<Handle> = Vec::new();
     let mut next_index = 0u32;
     let mut out = Vec::new();
-    // Call frames: (vertex, neighbors still to visit).
-    let mut frames: Vec<(Handle, NeighborIter<'_>)> = Vec::new();
+    let mut walk = Walk::new();
     let ticker = Ticker::new();
     for root in roots {
         if marks.index(root) != UNVISITED {
             continue;
         }
-        frames.push((root, state.out(root).iter()));
+        walk.enter(root, state.out(root));
         marks.visit(root, next_index);
         next_index += 1;
         stack.push(root);
-        while let Some(&mut (v, ref mut neighbors)) = frames.last_mut() {
+        while let Some(step) = walk.step() {
             ticker.tick();
-            if let Some(a) = neighbors.next() {
-                *scanned += 1;
-                let w = a.node;
-                if !allow(v, w) {
+            let v = match step {
+                Move::See(v, w) => {
+                    *scanned += 1;
+                    if !allow(v, w) {
+                        continue;
+                    }
+                    if marks.index(w) == UNVISITED {
+                        marks.visit(w, next_index);
+                        next_index += 1;
+                        stack.push(w);
+                        walk.enter(w, state.out(w));
+                    } else if marks.on_stack(w) {
+                        let low = marks.low(v).min(marks.index(w));
+                        marks.set_low(v, low);
+                    }
                     continue;
                 }
-                if marks.index(w) == UNVISITED {
-                    marks.visit(w, next_index);
-                    next_index += 1;
-                    stack.push(w);
-                    frames.push((w, state.out(w).iter()));
-                } else if marks.on_stack(w) {
-                    let low = marks.low(v).min(marks.index(w));
-                    marks.set_low(v, low);
-                }
-                continue;
-            }
-            frames.pop();
-            if let Some(&(parent, _)) = frames.last() {
+                Move::Leave(v) => v,
+            };
+            if let Some(parent) = walk.last() {
                 let low = marks.low(parent).min(marks.low(v));
                 marks.set_low(parent, low);
             }
@@ -165,11 +216,11 @@ pub fn strongly_connected_components(snapshot: &Snapshot) -> Vec<Vec<Arc<str>>> 
         .into_iter()
         .map(|comp| {
             let mut ids: Vec<Arc<str>> = comp.into_iter().map(|h| names.arc(h)).collect();
-            ids.sort_unstable();
+            cancel::sort(&mut ids);
             ids
         })
         .collect();
-    out.sort_unstable_by(|a, b| a[0].cmp(&b[0]));
+    cancel::sort_by(&mut out, |a, b| a[0].cmp(&b[0]));
     out
 }
 
@@ -318,17 +369,19 @@ fn kruskal(slots: impl Slots, snapshot: &Snapshot) -> Vec<WeightedEdge> {
         x
     }
     let mut forest = Vec::new();
-    for (w, _, _, u, v) in edges {
+    for (w, a, b, u, v) in edges {
         ticker.tick();
         let (ru, rv) = (root(&mut parent, u), root(&mut parent, v));
         if ru != rv {
             parent[ru as usize] = rv;
-            let [u, v] = [u, v].map(|slot| names.arc(slots.handle(slot as usize)));
-            forest.push((u, v, w));
+            forest.push((a, b, w, u, v));
         }
     }
-    cancel::sort_by(&mut forest, |a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    forest
+    // The ranks are in the order of the IDs, and sort faster.
+    cancel::sort(&mut forest);
+    let id = |slot: u32| names.arc(slots.handle(slot as usize));
+    let edges = forest.into_iter();
+    edges.map(|(_, _, w, u, v)| (id(u), id(v), w)).collect()
 }
 
 /// Low-link DFS of an undirected graph: bridges (as handle pairs) and articulation points.
@@ -345,8 +398,7 @@ fn low_links_in(slots: impl Slots, snapshot: &Snapshot) -> (Vec<(Handle, Handle)
     let mut cut = slots.array(false);
     let mut bridges = Vec::new();
     let mut time = 0u32;
-    // Frames: (vertex, DFS parent, neighbors still to visit).
-    let mut frames: Vec<(Handle, Handle, NeighborIter<'_>)> = Vec::new();
+    let mut walk = Walk::new();
     let ticker = Ticker::new();
     for (root, _) in state.nodes.iter() {
         let root = root as Handle;
@@ -357,36 +409,32 @@ fn low_links_in(slots: impl Slots, snapshot: &Snapshot) -> (Vec<(Handle, Handle)
         low[root] = time;
         time += 1;
         let mut root_children = 0;
-        frames.push((root, NO_HANDLE, state.out(root).iter()));
-        while let Some(&mut (v, parent, ref mut neighbors)) = frames.last_mut() {
+        walk.enter(root, state.out(root));
+        while let Some(step) = walk.step() {
             ticker.tick();
-            if let Some(a) = neighbors.next() {
-                let w = a.node;
-                if w == v || w == parent {
-                    continue;
-                }
-                if disc[w] == UNVISITED {
+            match step {
+                Move::See(v, w) if w == v || Some(w) == walk.parent() => {}
+                Move::See(v, w) if disc[w] == UNVISITED => {
                     disc[w] = time;
                     low[w] = time;
                     time += 1;
                     if v == root {
                         root_children += 1;
                     }
-                    frames.push((w, v, state.out(w).iter()));
-                } else {
-                    low[v] = low[v].min(disc[w]);
+                    walk.enter(w, state.out(w));
                 }
-                continue;
-            }
-            frames.pop();
-            if parent != NO_HANDLE {
-                let (p, c) = (parent, v);
-                low[p] = low[p].min(low[c]);
-                if low[c] > disc[p] {
-                    bridges.push((parent, v));
-                }
-                if parent != root && low[c] >= disc[p] {
-                    cut[p] = true;
+                Move::See(v, w) => low[v] = low[v].min(disc[w]),
+                Move::Leave(c) => {
+                    let Some(p) = walk.last() else {
+                        continue;
+                    };
+                    low[p] = low[p].min(low[c]);
+                    if low[c] > disc[p] {
+                        bridges.push((p, c));
+                    }
+                    if p != root && low[c] >= disc[p] {
+                        cut[p] = true;
+                    }
                 }
             }
         }
@@ -429,7 +477,7 @@ pub fn bridges(snapshot: &Snapshot) -> Result<Vec<(Arc<str>, Arc<str>)>> {
             if x <= y { (x, y) } else { (y, x) }
         })
         .collect();
-    out.sort_unstable();
+    cancel::sort(&mut out);
     Ok(out)
 }
 
@@ -454,7 +502,7 @@ pub fn articulation_points(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
     let names = snapshot.names();
     let (_, points) = low_links(snapshot);
     let mut out: Vec<Arc<str>> = points.into_iter().map(|h| names.arc(h)).collect();
-    out.sort_unstable();
+    cancel::sort(&mut out);
     Ok(out)
 }
 
@@ -493,21 +541,19 @@ fn lengauer_tarjan(slots: impl Slots, snapshot: &Snapshot, r: Handle) -> Vec<(Ar
     dfn[r] = 1;
     vertex.push(r);
     parent.push(0);
-    let mut frames: Vec<(Handle, NeighborIter<'_>)> = vec![(r, state.out(r).iter())];
+    let mut walk = Walk::new();
+    walk.enter(r, state.out(r));
     let ticker = Ticker::new();
-    while let Some(&mut (v, ref mut neighbors)) = frames.last_mut() {
+    while let Some(step) = walk.step() {
         ticker.tick();
-        if let Some(a) = neighbors.next() {
-            let w = a.node;
-            if dfn[w] == 0 {
-                dfn[w] = vertex.len() as u32;
-                vertex.push(w);
-                parent.push(dfn[v]);
-                frames.push((w, state.out(w).iter()));
-            }
-            continue;
+        if let Move::See(v, w) = step
+            && dfn[w] == 0
+        {
+            dfn[w] = vertex.len() as u32;
+            vertex.push(w);
+            parent.push(dfn[v]);
+            walk.enter(w, state.out(w));
         }
-        frames.pop();
     }
     let n = vertex.len() - 1;
     let mut semi: Vec<u32> = (0..=n as u32).collect();
@@ -516,25 +562,6 @@ fn lengauer_tarjan(slots: impl Slots, snapshot: &Snapshot, r: Handle) -> Vec<(Ar
     let mut idom = vec![0u32; n + 1];
     let mut bucket: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
     let mut path = Vec::new();
-    let mut eval = |v: u32, ancestor: &mut Vec<u32>, label: &mut Vec<u32>, semi: &[u32]| -> u32 {
-        if ancestor[v as usize] == 0 {
-            return v;
-        }
-        path.clear();
-        let mut x = v;
-        while ancestor[ancestor[x as usize] as usize] != 0 {
-            path.push(x);
-            x = ancestor[x as usize];
-        }
-        for &y in path.iter().rev() {
-            let a = ancestor[y as usize];
-            if semi[label[a as usize] as usize] < semi[label[y as usize] as usize] {
-                label[y as usize] = label[a as usize];
-            }
-            ancestor[y as usize] = ancestor[a as usize];
-        }
-        label[v as usize]
-    };
     for w in (2..=n).rev() {
         ticker.tick();
         let h = vertex[w];
@@ -544,7 +571,7 @@ fn lengauer_tarjan(slots: impl Slots, snapshot: &Snapshot, r: Handle) -> Vec<(Ar
             if v == 0 {
                 continue;
             }
-            let u = eval(v, &mut ancestor, &mut label, &semi);
+            let u = eval(v, &mut ancestor, &mut label, &semi, &mut path);
             if semi[u as usize] < semi[w] {
                 semi[w] = semi[u as usize];
             }
@@ -553,7 +580,7 @@ fn lengauer_tarjan(slots: impl Slots, snapshot: &Snapshot, r: Handle) -> Vec<(Ar
         let p = parent[w];
         ancestor[w] = p;
         for v in std::mem::take(&mut bucket[p as usize]) {
-            let u = eval(v, &mut ancestor, &mut label, &semi);
+            let u = eval(v, &mut ancestor, &mut label, &semi, &mut path);
             idom[v as usize] = if semi[u as usize] < semi[v as usize] {
                 u
             } else {
@@ -569,6 +596,6 @@ fn lengauer_tarjan(slots: impl Slots, snapshot: &Snapshot, r: Handle) -> Vec<(Ar
     let mut out: Vec<(Arc<str>, Arc<str>)> = (2..=n)
         .map(|w| (names.arc(vertex[w]), names.arc(vertex[idom[w] as usize])))
         .collect();
-    out.sort_unstable();
+    cancel::sort(&mut out);
     out
 }

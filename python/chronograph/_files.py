@@ -19,7 +19,7 @@ from typing import Any, Literal, NamedTuple
 import chronograph as cg
 from chronograph import _layout, rdf, shacl
 from chronograph._layout import REIFIES, Document, jsonld, nquads, prefixes
-from chronograph._native import _rdf_format
+from chronograph._native import _rdf_check, _rdf_format
 from chronograph.rdf import Quad
 
 Favor = Literal["ours", "theirs", "union"]
@@ -52,10 +52,35 @@ def read(path: str, name: str | None = None, format: str | None = None) -> Docum
     return Document(name, data, found)
 
 
-def jsonld_options(contexts: Iterable[str], expand_context: str | None, base: str | None) -> dict[str, Any]:
-    """The options for JSON-LD of :func:`chronograph.rdf.parse`: ``contexts`` from ``URL=FILE``, and
-    ``expand_context`` from the name of a file. What is wrong with them is an error here already, because a document
-    that cannot be read is taken for one that is no graph."""
+def pairs(option: str, key: str, given: Iterable[str]) -> Iterator[tuple[str, str]]:
+    """The IRIs and the names of files in ``KEY=FILE``, as ``option`` was given them."""
+    seen = set()
+    for pair in given:
+        iri, _, path = pair.rpartition("=")
+        if not iri or not path:
+            raise cg.InvalidValueError(f"{option} takes {key}=FILE, not {pair!r}")
+        rdf.iri(iri)
+        if iri in seen:
+            raise cg.InvalidValueError(f"{option} has {iri} twice")
+        seen.add(iri)
+        yield iri, path
+
+
+def imports(given: Iterable[str]) -> dict[str, Path]:
+    """The files that ``--shapes-import`` names, by IRI."""
+    return {iri: Path(path) for iri, path in pairs("--shapes-import", "IRI", given)}
+
+
+def jsonld_options(
+    formats: Iterable[str | None], contexts: Iterable[str], expand_context: str | None, base: str | None
+) -> dict[str, Any]:
+    """The options of :func:`chronograph.rdf.parse` for the JSON-LD among files of these ``formats``: ``contexts``
+    from ``URL=FILE``, and ``expand_context`` from the name of a file. What is wrong with them is an error here
+    already, because a document that cannot be read is taken for one that is no graph."""
+    if not contexts and expand_context is None:
+        return {}
+    if "jsonld" not in formats:
+        raise cg.InvalidValueError("--contexts and --expand-context are for JSON-LD files")
 
     def text(path: str) -> tuple[str, object]:
         try:
@@ -65,13 +90,7 @@ def jsonld_options(contexts: Iterable[str], expand_context: str | None, base: st
             raise cg.InvalidValueError(f"{path}: {exc}") from exc
 
     found: dict[str, str] = {}
-    for given in contexts:
-        url, _, path = given.rpartition("=")
-        if not url or not path:
-            raise cg.InvalidValueError(f"--contexts takes URL=FILE, not {given!r}")
-        rdf.iri(url)
-        if url in found:
-            raise cg.InvalidValueError(f"--contexts has {url} twice")
+    for url, path in pairs("--contexts", "URL", contexts):
         found[url], value = text(path)
         if not isinstance(value, dict) or "@context" not in value:
             raise cg.InvalidValueError(f"{path}: a document with a JSON-LD context is an object with @context")
@@ -86,10 +105,18 @@ def jsonld_options(contexts: Iterable[str], expand_context: str | None, base: st
 
 
 def _graph(
-    document: Document, base: str | None, root: cg.Snapshot | None = None, *, for_git: bool = True
+    document: Document,
+    base: str | None,
+    root: cg.Snapshot | None = None,
+    *,
+    for_git: bool = True,
+    unread: list[dict[str, str | int]] | None = None,
+    allow_empty: bool = True,
+    message: str | None = None,
+    timestamp: int | None = None,
 ) -> cg.Snapshot:
     """The graph in a document: a version of its own, or one that comes after ``root``, with which it can be
-    compared and merged then."""
+    compared and merged then. What RDF leaves out goes to ``unread``, or is a warning."""
     try:
         if document.format != _SNAPSHOT:
             work = cg.Graph(directed=True, multigraph=True) if root is None else root.branch()
@@ -104,7 +131,9 @@ def _graph(
                 dropped=reports.append,
                 **({} if empty else document.options),
             )
-            if reports:
+            if unread is not None:
+                unread += reports
+            elif reports:
                 first = reports[0]
                 noun = "statement" if first["count"] == 1 else "statements"
                 print(
@@ -112,13 +141,24 @@ def _graph(
                     f"first at {first['line']}:{first['column']}: {first['reason']} {first['value']!r}",
                     file=sys.stderr,
                 )
-            return work.commit()
-        own = cg.Snapshot.from_bytes(document.data)
-        if root is None:
-            return own
-        work = root.branch()
-        work.apply_diff(cg.diff_by_content(root, own))
-        return work.commit(own.message, timestamp=None if for_git else own.timestamp)
+        else:
+            own = cg.Snapshot.from_bytes(document.data)
+            if root is None:
+                if message is None and timestamp is None:
+                    return own
+                work = cg.Graph(directed=own.directed, multigraph=own.multigraph)
+                empty_graph = cg.Graph(directed=own.directed, multigraph=own.multigraph).commit()
+                work.apply_diff(cg.diff_by_content(empty_graph, own))
+            else:
+                work = root.branch()
+                work.apply_diff(cg.diff_by_content(root, own))
+            if message is None:
+                message = own.message
+            if not for_git and timestamp is None:
+                timestamp = own.timestamp
+        if not allow_empty and root is not None and not work.uncommitted:
+            return root
+        return work.commit(message or "", timestamp=timestamp)
     except cg.ChronographError as exc:
         raise NoGraphError(f"{document.name}: {exc}") from exc
 
@@ -228,8 +268,10 @@ def merge(
     if ours.format == _SNAPSHOT or theirs.format == _SNAPSHOT:
         return _merge_snapshots(ours, base, theirs, favor, shapes)
     known = prefixes(ours, theirs, base, base=iri)
-    root = _graph(base, iri)
-    left, right = _graph(ours, iri, root), _graph(theirs, iri, root)
+    unread: dict[str, list[dict[str, str | int]]] = {"ours": [], "theirs": []}
+    root = _graph(base, iri, unread=[])
+    left = _graph(ours, iri, root, unread=unread["ours"])
+    right = _graph(theirs, iri, root, unread=unread["theirs"])
     conflicts: list[str] = []
     settled: dict[tuple[str, str, str | None] | Quad, Literal["ours", "theirs"]] = {}
     winner: Literal["ours", "theirs"] = "theirs" if favor == "theirs" else "ours"
@@ -262,8 +304,19 @@ def merge(
     if shapes is not None:
         conflicts += _violations(shapes, left, right, merged, show)
     text = _layout.written(merged, ours, base, theirs, known, iri, settled, conflicts)
-    if text.anew:
+    if text.kept is None:
         print(f"{ours.name}: written anew: comments and layout are lost", file=sys.stderr)
+    if text.kept != "both" and any(unread.values()):
+        places = "; ".join(
+            f"{side} has {found[0]['count']}, first at {found[0]['line']}:{found[0]['column']}: "
+            f"{found[0]['reason']} {found[0]['value']!r}"
+            for side, found in unread.items()
+            if found
+        )
+        result = "is lost" if text.kept is None else f"is as in {text.kept}"
+        print(
+            f"warning: {ours.name}: what has no meaning in RDF is not merged and {result} ({places})", file=sys.stderr
+        )
     return Merged(text.data, conflicts)
 
 
@@ -291,13 +344,18 @@ def _merge_snapshots(
             conflicts.append(_described(conflict))
         return "theirs" if favor == "theirs" else "ours"
 
-    merged = cg.merge(left, right, kind.message, timestamp=kind.timestamp, resolve=settle)
+    try:
+        _rdf_check(root)
+        _rdf_check(left, root)
+        _rdf_check(right, root)
+        implied = True
+    except cg.InvalidValueError:
+        implied = False
+    merged = cg.merge(left, right, kind.message, timestamp=kind.timestamp, implied_nodes=implied, resolve=settle)
     if shapes is not None:
         try:
-            rdf.quads(merged)
-            for node in merged.nodes():
-                rdf.term(node)
-        except cg.ChronographError as exc:
+            _rdf_check(merged, left if implied else None)
+        except cg.InvalidValueError as exc:
             raise cg.InvalidValueError(
                 f"--shapes is for RDF, and the merged graph holds something else: {exc}"
             ) from exc
@@ -397,9 +455,13 @@ def _violations(
     for key, r in found(merged).items():
         if key in known:
             continue
-        path = r.path if r.path is None or r.path[:1] in "^(<" else show(r.path)
-        why = r.constraint_component.removeprefix(shacl.SH).removesuffix("ConstraintComponent")
-        if r.messages:
-            why = " ".join(rdf.term(r.messages[0]).value.split())
-        out.append(f"{show(r.focus_node)}{f' {path}' if path else ''}: {why} (shape {show(r.source_shape)})")
+        out.append(_result(r, show))
     return out
+
+
+def _result(r: shacl.ValidationResult, show: Callable[[str], str]) -> str:
+    path = r.path if r.path is None or r.path[:1] in "^(<" else show(r.path)
+    why = r.constraint_component.removeprefix(shacl.SH).removesuffix("ConstraintComponent")
+    if r.messages:
+        why = " ".join(rdf.term(r.messages[0]).value.split())
+    return f"{show(r.focus_node)}{f' {path}' if path else ''}: {why} (shape {show(r.source_shape)})"

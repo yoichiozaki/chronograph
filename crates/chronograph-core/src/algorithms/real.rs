@@ -1057,32 +1057,44 @@ fn spanning(snapshot: &Snapshot, weight: &str, maximum: bool) -> Result<Vec<Real
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let costs = Costs::of(snapshot, &g, weight)?;
-    let mut edges: Vec<(usize, usize, Cost)> = Vec::with_capacity(g.edges);
+    // The costs as integers, which sort in half the time: the least cost first, or the highest one.
+    let turned = if maximum { u64::MAX } else { 0 };
+    let mut edges: Vec<(u64, i16, u32, u32)> = Vec::with_capacity(g.edges);
     for u in 0..g.n() {
         for (i, &v) in g.out(u).iter().enumerate() {
             if u < v as usize {
-                edges.push((u, v as usize, costs.get(g.out_start(u) + i)));
+                let Cost { float, rest } = costs.get(g.out_start(u) + i);
+                let rest = if maximum { -rest } else { rest };
+                edges.push((ordinal(float) ^ turned, rest, u as u32, v));
             }
         }
     }
-    cancel::sort_by(&mut edges, |a, b| {
-        // By value, so 0.0 and -0.0 tie.
-        let (x, y) = if maximum { (b.2, a.2) } else { (a.2, b.2) };
-        x.partial_cmp(&y)
-            .expect("costs are not NaN")
-            .then((a.0, a.1).cmp(&(b.0, b.1)))
-    });
+    cancel::sort(&mut edges);
     let mut sets = Dsu::new(g.n());
     let mut chosen = Vec::new();
-    for (u, v, c) in edges {
+    for (cost, _, u, v) in edges {
         g.tick();
-        if sets.union(u, v) {
-            chosen.push((u, v, c.float + 0.0)); // Not -0.0.
+        if sets.union(u as usize, v as usize) {
+            chosen.push((u, v, of_ordinal(cost ^ turned)));
         }
     }
     cancel::sort_by(&mut chosen, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     Ok(chosen
         .into_iter()
-        .map(|(u, v, c)| (g.id(u), g.id(v), c))
+        .map(|(u, v, c)| (g.id(u as usize), g.id(v as usize), c))
         .collect())
 }
+
+/// An integer for a float that is not NaN: they are in the same order, and -0.0 has that of 0.0.
+fn ordinal(x: f64) -> u64 {
+    let bits = (x + 0.0).to_bits();
+    // (Of two negative floats, the lower one has the higher bits.)
+    if x < 0.0 { !bits } else { bits | SIGN }
+}
+
+/// The float of an [`ordinal`].
+fn of_ordinal(n: u64) -> f64 {
+    f64::from_bits(if n < SIGN { !n } else { n ^ SIGN })
+}
+
+const SIGN: u64 = 1 << 63;

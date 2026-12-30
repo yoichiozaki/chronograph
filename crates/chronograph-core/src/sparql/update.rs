@@ -12,7 +12,7 @@ use super::algebra::{Op, TTriple, Translator};
 use super::ast::{
     DatasetClause, GraphTarget, Group, Operation, QuadPattern, TermPat, TransferKind, UpdateOp,
 };
-use super::change::{change, map_blanks, new_label, replace_blanks};
+use super::change::{absent_label, change, new_label, replace_blanks};
 use super::eval::{Dataset, Eval, Random, Row, Settings};
 use super::store::{GraphSel, Store};
 use super::unbox;
@@ -44,18 +44,10 @@ pub(crate) fn run(
 ) -> Result<UpdateStats> {
     require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let mut stats = UpdateStats::default();
-    let mut labels = HashMap::new();
-    if ops.len() > 1 {
-        for (_, value) in bindings {
-            crate::rdf::dataset::for_each_blank_in_term(value, &mut |label| {
-                labels.insert(label.clone(), label.clone());
-            });
-        }
-    }
     graph.transaction(|g| {
         let mut names = Names {
             bindings,
-            labels,
+            labels: HashMap::new(),
             blanks: 0,
             random: Random::new(settings.seed),
         };
@@ -66,6 +58,9 @@ pub(crate) fn run(
                 ..settings.clone()
             };
             let mut store = Store::of_graph(g);
+            if stats.operations == 0 {
+                names.labels = labels_at_start(&store, bindings);
+            }
             let (deleted, inserted) = effect(&mut store, op, &settings, &mut names)?;
             let (deleted, inserted) =
                 change(g, &store, &deleted, &inserted, None, &mut names.labels)?;
@@ -88,14 +83,34 @@ struct Names<'a> {
     random: Random,
 }
 
+/// The names of the blank nodes in parameters as a request starts. One that the workspace does not
+/// have gets a label that no data can: a new blank node may be given its own before it is inserted.
+fn labels_at_start(
+    store: &Store,
+    bindings: &[(super::ast::Var, Term)],
+) -> HashMap<Arc<str>, Arc<str>> {
+    let mut labels = HashMap::new();
+    for (_, value) in bindings {
+        value.for_each_blank(&mut |label| {
+            labels.entry(label.clone()).or_insert_with(|| {
+                if store.uses_label(label) {
+                    label.clone()
+                } else {
+                    absent_label(label)
+                }
+            });
+        });
+    }
+    labels
+}
+
 impl Names<'_> {
     fn current(&self, term: &Term) -> Term {
         if self.labels.is_empty() {
             return term.clone();
         }
-        map_blanks(term, &mut |label| {
-            Term::blank_unchecked(self.labels.get(label).unwrap_or(label).clone())
-        })
+        let mut now = |label: &Arc<str>| self.labels.get(label).cloned().map(Term::blank_unchecked);
+        term.map_blanks(&mut now).into_owned()
     }
 }
 

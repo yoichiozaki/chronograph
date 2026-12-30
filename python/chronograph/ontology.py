@@ -52,7 +52,7 @@ from chronograph._native import (
     _watched,
 )
 from chronograph._standing import QueryHistory, _history
-from chronograph._types import DatalogStats, FloatInput
+from chronograph._types import DatalogStats, FloatInput, Mode, Policy
 from chronograph.rdf import OWL, RDFS, GraphSelection, Triple, _graph_names, _selection
 from chronograph.rdf import iri as _iri
 
@@ -150,11 +150,13 @@ class ExplanationStep:
 
     relation: str
     """``"triple"`` for an asserted or entailed triple; otherwise one of the reasoner's own
-    relations (``"ptype"``, ``"unsat"``, ``"lmember"``, ...; see ``docs/ontology.md``)."""
+    relations (``"ptype"``, ``"unsat"``, ``"lmember"``, ...; see ``docs/ontology.md``) or one that
+    your ``rules`` define."""
     fact: tuple[str, ...]
     """The fact: ``(subject, predicate, object)`` for a triple."""
     rule: str | None
-    """The rule that derives it, ``None`` for an asserted triple."""
+    """The rule that derives it, ``None`` for an asserted triple. One of your ``rules`` has the name
+    that ``@rule "name"`` gives it, or its number: ``"rule 2"`` is the second clause."""
     kind: Literal["asserted", "axiom", "inferred"]
     """How it holds: a triple of the snapshot, a fact of the rule set, or derived by ``rule``."""
     premises: tuple[int, ...]
@@ -200,6 +202,11 @@ class Reasoner:
         return "rdfs" if self._native.profile == "rdfs" else "owl-rl"
 
     @property
+    def own_rules(self) -> str | None:
+        """The text of the ``rules`` beside those of the profile, ``None`` without any."""
+        return self._native.own_rules
+
+    @property
     def snapshot(self) -> Snapshot:
         """The snapshot this reasoner describes."""
         return self._native.snapshot
@@ -216,12 +223,12 @@ class Reasoner:
         return self._native.version_id
 
     @property
-    def mode(self) -> str:
+    def mode(self) -> Mode:
         """How it was produced: ``"build"``, ``"incremental"`` or ``"rebuild"``."""
         return self._native.mode
 
     @property
-    def policy(self) -> str:
+    def policy(self) -> Policy:
         """The update policy of :meth:`at`: ``"conservative"`` or ``"dynamic"``."""
         return self._native.policy
 
@@ -384,6 +391,7 @@ def reasoner(
     policy: Literal["conservative", "dynamic"] = "conservative",
     max_facts: SupportsIndex = 10_000_000,
     max_work: SupportsIndex = 1_000_000_000,
+    rules: str | None = None,
 ) -> Reasoner:
     """The entailments of a snapshot that holds RDF under ``profile``: ``"owl-rl"`` (the OWL 2
     RL/RDF rules, for which literals of the same data value are the same) or ``"rdfs"`` (RDFS
@@ -392,12 +400,18 @@ def reasoner(
     graph), for example an ontology together with the data of another graph. ``policy``,
     ``max_facts`` and ``max_work`` are those of :func:`chronograph.datalog`.
 
+    ``rules`` is the text of more Datalog clauses, which take part in the same fixpoint. They read the
+    entailed triples ``t(S, P, O)`` and the asserted ones ``triple(S, P, O)``, and derive ``t`` and
+    relations of their own. ``@rule "name"`` before a clause names it in explanations.
+
     :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown profile or policy, a ``graph`` that is
     neither an IRI nor a blank node, no graph at all, or a parallel edge in its graphs that is no
-    triple, :class:`~chronograph.LimitExceededError` past the limits."""
+    triple, :class:`~chronograph.QuerySyntaxError` for ``rules`` that are malformed, unsafe or not
+    stratified or that define what belongs to the profile, :class:`~chronograph.LimitExceededError`
+    past the limits."""
     graphs = _graph_names(graph)
-    return Reasoner(_ontology_reasoner(snapshot, profile, policy, max_facts, max_work, graphs))
+    return Reasoner(_ontology_reasoner(snapshot, profile, policy, max_facts, max_work, graphs, rules))
 
 
 def history(
@@ -409,17 +423,16 @@ def history(
     object: str | None = None,
     since: str | None = None,
     graph: GraphSelection = None,
-    policy: Literal["conservative", "dynamic"] = "conservative",
+    policy: Literal["conservative", "dynamic"] = "dynamic",
     max_facts: SupportsIndex = 10_000_000,
     max_work: SupportsIndex = 1_000_000_000,
+    rules: str | None = None,
 ) -> QueryHistory:
     """When each matching triple was entailed, asserted triples included, from version ``since``
     or the root. ``subject``, ``predicate`` and ``object`` are node IDs or ``None`` for any term.
     Each row holds all three IDs. The other options are those of :func:`reasoner`."""
-    pattern = (subject, predicate, object)
-    return _history(
-        _ontology_history(snapshot, profile, policy, max_facts, max_work, _graph_names(graph), pattern, since)
-    )
+    options = (profile, policy, max_facts, max_work, _graph_names(graph), rules)
+    return _history(_ontology_history(snapshot, *options, (subject, predicate, object), since))
 
 
 def rules(profile: Profile = "owl-rl") -> list[RuleInfo]:
@@ -675,6 +688,9 @@ def repair(
     profile: Profile = "owl-rl",
     exact_limit: SupportsIndex = 40,
     max_nodes: SupportsIndex = 1_000_000,
+    max_updates: SupportsIndex = 10_000,
+    max_facts: SupportsIndex = 10_000_000,
+    max_work: SupportsIndex = 1_000_000_000,
 ) -> Repair:
     """The correspondences to remove so that the alignment makes no class unsatisfiable that
     ``a`` and ``b`` together leave satisfiable, read as OWL axioms (a correspondence whose axiom
@@ -687,8 +703,13 @@ def repair(
       weights being confidences in millionths: no repair removes less confidence, and among the
       lightest it removes the fewest correspondences, then the first in their sorted order.
       :class:`~chronograph.LimitExceededError` when the conflicts involve more than
-      ``exact_limit`` correspondences or the search visits more than ``max_nodes`` nodes.
-    * ``"auto"`` is exact when it can be and greedy otherwise, with the ``reason``.
+      ``exact_limit`` correspondences, the search visits more than ``max_nodes`` nodes or it takes
+      more than ``max_updates`` updates of the reasoner.
+    * ``"auto"`` is exact when it can be and greedy otherwise, with the ``reason``. ``max_updates``
+      does not bound the greedy repair.
+
+    ``max_facts`` and ``max_work`` are the limits of :func:`reasoner` for each reasoning; past them
+    every method raises :class:`~chronograph.LimitExceededError`.
 
     ``left_graph`` and ``right_graph`` select the graphs of the ontologies, as for :func:`align`. A
     correspondence that stands in one of them belongs to the ontologies, so it is never removed.
@@ -697,7 +718,8 @@ def repair(
     target that is not an absolute IRI, two correspondences with the same axiom, or a parallel edge
     that is read and is no triple."""
     left, right = _graph_names(left_graph), _graph_names(right_graph)
-    raw = _ontology_repair(a, b, _raw(alignment), method, profile, exact_limit, max_nodes, left, right)
+    limits = (exact_limit, max_nodes, max_updates, max_facts, max_work)
+    raw = _ontology_repair(a, b, _raw(alignment), method, profile, *limits, left, right)
     return _repair(raw)
 
 
@@ -738,6 +760,9 @@ def integrate(
     profile: Profile = "owl-rl",
     exact_limit: SupportsIndex = 40,
     max_nodes: SupportsIndex = 1_000_000,
+    max_updates: SupportsIndex = 10_000,
+    max_facts: SupportsIndex = 10_000_000,
+    max_work: SupportsIndex = 1_000_000_000,
     vocabulary: Literal["owl", "skos"] = "owl",
     provenance: str = "chronograph.ontology",
     message: str = "integrate",
@@ -773,6 +798,9 @@ def integrate(
         profile,
         exact_limit,
         max_nodes,
+        max_updates,
+        max_facts,
+        max_work,
         vocabulary,
         provenance,
         message,

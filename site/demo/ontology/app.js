@@ -370,7 +370,7 @@ function renderKpis() {
   const items = [
     ["Clinic", `${fmt(c.classes)} classes`, `${fmt(c.triples)} triples · ${fmt(c.synonyms)} synonyms`],
     ["Registry", `${fmt(r.classes)} classes`, `${fmt(r.triples)} triples · ${fmt(r.unlabeled.length)} without a label`],
-    ["Alignment", plural(rec.alignment.rows, "correspondence"), `F1 ${ratio(evaluation.f1)} · precision ${ratio(evaluation.precision)} · recall ${ratio(evaluation.recall)}`],
+    ["Alignment", plural(rec.alignment.row_count, "correspondence"), `F1 ${ratio(evaluation.f1)} · precision ${ratio(evaluation.precision)} · recall ${ratio(evaluation.recall)}`],
     ["Reasoning", plural(rec.reasoner.unsatisfiable, "unsatisfiable class", "unsatisfiable classes"), `${plural(rec.reasoner.inconsistencies, "inconsistency", "inconsistencies")} · ${fmt(rec.reasoner.triples)} entailed triples`],
     ["Validation", plural(validation.violations, "violation"), `${plural(validation.warnings, "warning")} · ${fmt(rec.validator.focus_nodes)} focus nodes`],
     ["Timings", `${ms(t("align"))} align`, `load ${ms(t("load"))} · reason ${ms(t("reason (integrated)"))} · integrate ${ms(t("integrate"))}`],
@@ -571,7 +571,7 @@ function renderAlignment(panel) {
       "div",
       { class: "grid2" },
       h("div", { class: "box" }, h("h3", {}, "Candidates of the aligner"), h("div", { class: "stats" }, stat(fmt(studio.candidates.length), "candidates"), stat(ratio(e0.precision), "precision"), stat(ratio(e0.recall), "recall"), stat(ratio(e0.f1), "F1"))),
-      h("div", { class: "box" }, h("h3", {}, `Held by version ${rec.version}`), h("div", { class: "stats" }, stat(fmt(rec.alignment.rows), "correspondences"), stat(ratio(e1.precision), "precision"), stat(ratio(e1.recall), "recall"), stat(ratio(e1.f1), "F1"))),
+      h("div", { class: "box" }, h("h3", {}, `Held by version ${rec.version}`), h("div", { class: "stats" }, stat(fmt(rec.alignment.row_count), "correspondences"), stat(ratio(e1.precision), "precision"), stat(ratio(e1.recall), "recall"), stat(ratio(e1.f1), "F1"))),
     ),
     h(
       "div",
@@ -821,7 +821,7 @@ function branchRows() {
   return [...studio.branches.entries()].map(([b, v]) => {
     const rec = studio.record(v);
     const val = studio.validation(v);
-    return { class: b === S.branch ? "current" : null, cells: [b, v, rec.message, fmt(rec.alignment.rows), fmt(rec.reasoner.unsatisfiable), fmt(val.violations), button("View", () => act(() => { S.branch = b; S.version = v; return `Viewing ${b} at ${v}.`; }), { id: `view-branch-${b}`, "aria-label": `View the head of ${b}` })] };
+    return { class: b === S.branch ? "current" : null, cells: [b, v, rec.message, fmt(rec.alignment.row_count), fmt(rec.reasoner.unsatisfiable), fmt(val.violations), button("View", () => act(() => { S.branch = b; S.version = v; return `Viewing ${b} at ${v}.`; }), { id: `view-branch-${b}`, "aria-label": `View the head of ${b}` })] };
   });
 }
 
@@ -1092,7 +1092,7 @@ function renderQuery(panel) {
           ? button(`Watch on ${S.branch}`, () => act(async () => {
             const { text, params } = typed();
             const w = await request("startWatch", S.branch, text, params, backend.id);
-            return `Watching ${plural(w.index.rows, "row")} on ${S.branch}: every later commit there moves the standing query.`;
+            return `Watching ${plural(w.index.row_count, "row")} on ${S.branch}: every later commit there moves the standing query.`;
           }), { id: "watch" })
           : null,
       ),
@@ -1171,7 +1171,7 @@ function watchFeed(w) {
     w.index.maintained === false ? h("p", { class: "small" }, "This query is evaluated afresh at each commit.") : null,
     w.error
       ? h("p", { class: "small", id: "watch-ended" }, `It fails on the data of version ${w.at}: ${describeError(w.error)}`)
-      : h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
+      : h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.row_count, "row")}. Commit on ${w.branch} to see its change feed.`),
     w.error ? null : button("Stop watching", () => act(async () => { await request("stopWatch"); return "Stopped watching."; }), { id: "stop-watch" }),
     w.feed.length
       ? wide(table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time", "Reason for rebuild"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), rows(f.added, f), rows(f.removed, { ...f, version: f.from }), ms(f.ms), f.stats.reason ?? "–"]), [5]))

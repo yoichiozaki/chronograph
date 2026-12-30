@@ -4,7 +4,7 @@
 //! the same triple in two FROM graphs counts once.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::reads::{self, Reads};
@@ -18,7 +18,7 @@ use crate::pmap::PMap;
 use crate::rdf::Term;
 use crate::rdf::check::is_triple;
 use crate::rdf::mapping::{graph_name, split_key};
-use crate::sparql::store::{GraphSel, Source, Store, Tid, annotation, each_blank};
+use crate::sparql::store::{GraphSel, Source, Store, Tid, annotation};
 use crate::version::VersionMeta;
 use crate::{Error, Result};
 
@@ -91,7 +91,7 @@ fn adjust<K: Ord + Clone>(
 
 /// A label inside a triple term or as a graph name can displace the generated label of a
 /// reifier. This exceptional case needs the ordinary store's global allocation of labels.
-fn check_label(id: &str) -> Try<()> {
+pub(super) fn check_label(id: &str) -> Try<()> {
     if id.len() >= 35
         && id
             .split("_:r")
@@ -324,7 +324,7 @@ impl Load<'_> {
         } else if id.starts_with("<<(")
             && let Ok(t) = Term::from_node_id(id)
         {
-            each_blank(&t, &mut |blank| labels.push(Id::from(blank)));
+            t.for_each_blank(&mut |label| labels.push(Id::from(format!("_:{label}"))));
         }
         for label in labels {
             let n = match self.data.homes.get(&label, &Ord::cmp) {
@@ -441,7 +441,7 @@ impl Load<'_> {
             self.reads.estimate(&p) || destinations.iter().any(|g| self.reads.masks(g, &p) != 0)
         }) && let Some(attrs) = attrs
         {
-            let a = annotation(self.src, s, o, key, &attrs, &HashSet::new());
+            let a = annotation(self.src, s, o, key, &attrs, &|_| false);
             let label = a.label.map_err(Stop::failed)?;
             let copies = &mut w.stats.copied_blocks;
             if insert {

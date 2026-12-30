@@ -12,7 +12,7 @@ use super::ast::{
     self, AggFunc, ArithOp, Builtin, CmpOp, Elem, Expr, Form, Group, Path, Pred, TermPat, Var,
 };
 use super::constants::Constants;
-use super::service::Call;
+use super::service::{Call, Inside};
 use super::store::{Store, Tid, UNBOUND};
 use crate::error::Error;
 use crate::rdf::{Term, xsd};
@@ -317,7 +317,9 @@ type Names<'a, 's> = &'a mut dyn FnMut(&mut Translator<'s>, Name<'_>) -> Result<
 struct Partial {
     op: Op,
     filters: Vec<CExpr>,
-    in_scope: HashSet<Var>,
+    /// The variables of the initial solution, which `BIND` may not assign either.
+    given: HashSet<Var>,
+    scope: Scope,
 }
 
 impl Partial {
@@ -466,72 +468,65 @@ impl<'s> Translator<'s> {
     // ----- graph patterns -----
 
     pub(crate) fn group(&mut self, g: &Group) -> Result<Op> {
-        let (op, filters) = self.parts(g)?;
-        Ok(if filters.is_empty() {
+        self.scoped_group(g).map(|(op, _)| op)
+    }
+
+    /// The pattern of a group and the variables in scope in it.
+    fn scoped_group(&mut self, g: &Group) -> Result<(Op, Scope)> {
+        let (op, filters, scope) = self.parts(g)?;
+        let op = if filters.is_empty() {
             op
         } else {
             Op::Filter(filters, Box::new(op))
-        })
+        };
+        Ok((op, scope))
     }
 
-    /// The pattern of a group and the filters that stand in the group itself, not in a group inside.
-    fn parts(&mut self, g: &Group) -> Result<(Op, Vec<CExpr>)> {
+    /// The pattern of a group, the filters that stand in the group itself, not in a group inside, and
+    /// the variables in scope in it.
+    fn parts(&mut self, g: &Group) -> Result<(Op, Vec<CExpr>, Scope)> {
         let start = self.initial.take();
         match g {
             Group::SubSelect(q) => {
-                let sub = self.subquery(q)?;
+                let (sub, scope) = self.subquery(q)?;
                 let op = match start {
                     Some((t, _)) => join(t, sub),
                     None => sub,
                 };
-                Ok((op, Vec::new()))
+                Ok((op, Vec::new(), scope))
             }
             Group::Elems(elems) => self.elems(elems, start),
         }
     }
 
-    fn elems(&mut self, elems: &[Elem], start: Option<(Op, Vec<Var>)>) -> Result<(Op, Vec<CExpr>)> {
+    fn elems(
+        &mut self,
+        elems: &[Elem],
+        start: Option<(Op, Vec<Var>)>,
+    ) -> Result<(Op, Vec<CExpr>, Scope)> {
         let (op, vars) = start.unwrap_or((Op::Unit, Vec::new()));
         let mut g = Partial {
             op,
             filters: Vec::new(),
-            in_scope: vars.into_iter().collect(),
+            given: vars.into_iter().collect(),
+            scope: Scope::default(),
         };
         for e in elems {
             self.element(e, &mut g)?;
         }
-        Ok((g.op, g.filters))
+        Ok((g.op, g.filters, g.scope))
     }
 
+    /// Adds an element. This is on the stack once for each level of nesting, so whatever an element needs
+    /// is in a function of its own.
     fn element(&mut self, e: &Elem, g: &mut Partial) -> Result<()> {
         match e {
             Elem::Triples(ts) => self.triples(ts, g),
-            Elem::Filter(f) => {
-                let f = self.expr(f)?;
-                g.filters.push(f);
-            }
-            Elem::Optional(p) => {
-                g.in_scope.extend(scope_vars_group(p));
-                // Only the filters of the group itself see the solutions before it (section 18.2.2.6).
-                let (a, filters) = self.parts(p)?;
-                let condition = (!filters.is_empty()).then_some(CExpr::And(filters));
-                g.then(left_join(a, condition));
-            }
-            Elem::Minus(p) => {
-                let a = self.group(p)?;
-                g.then(Step::Minus(a));
-            }
-            Elem::Union(groups) => {
-                let u = self.union(groups, &mut g.in_scope)?;
-                g.join(u);
-            }
-            Elem::Graph(name, p) => {
-                g.in_scope.extend(name.var().cloned());
-                g.in_scope.extend(scope_vars_group(p));
-                let name = self.name(name);
-                let inner = Box::new(self.group(p)?);
-                g.join(Op::Graph(name, inner));
-            }
+            Elem::Filter(f) => self.expr(f).map(|f| g.filters.push(f)),
+            Elem::Optional(p) => self.optional(p, g),
+            Elem::Minus(p) => self.scoped_group(p).map(|(a, _)| g.then(Step::Minus(a))),
+            Elem::Union(groups) => self.union(groups, g),
+            Elem::Graph(name, p) => self.graph(name, p, g),
             Elem::Service {
                 silent,
                 name,
@@ -539,29 +534,49 @@ impl<'s> Translator<'s> {
                 prologue,
                 text,
             } => self.service(*silent, name, group, [prologue, text], g),
-            Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g)?,
-            Elem::Values(values) => {
-                g.in_scope.extend(values.vars.iter().cloned());
-                let t = self.table(values);
-                g.join(t);
-            }
+            Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g),
+            Elem::Values(values) => self.values(values, g),
         }
-        Ok(())
     }
 
-    fn triples(&mut self, ts: &[ast::TriplePattern], g: &mut Partial) {
+    fn triples(&mut self, ts: &[ast::TriplePattern], g: &mut Partial) -> Result<()> {
         for t in ts {
-            t.each_var(&mut |v| {
-                g.in_scope.insert(v.clone());
-            });
+            t.each_var(&mut |v| g.scope.add(v));
         }
         let Some((bgp, extra)) = self.bgp(ts) else {
-            return g.join(Op::Table(Vec::new(), Vec::new()));
+            g.join(Op::Table(Vec::new(), Vec::new()));
+            return Ok(());
         };
         g.op = join_bgp(std::mem::replace(&mut g.op, Op::Unit), bgp);
         for x in extra {
             g.join(x);
         }
+        Ok(())
+    }
+
+    fn optional(&mut self, p: &Group, g: &mut Partial) -> Result<()> {
+        // Only the filters of the group itself see the solutions before it (section 18.2.2.6).
+        let (a, filters, scope) = self.parts(p)?;
+        g.scope.append(scope);
+        let condition = (!filters.is_empty()).then_some(CExpr::And(filters));
+        g.then(left_join(a, condition));
+        Ok(())
+    }
+
+    fn graph(&mut self, name: &TermPat, p: &Group, g: &mut Partial) -> Result<()> {
+        g.scope.extend(name.var());
+        let name = self.name(name);
+        let (inner, scope) = self.scoped_group(p)?;
+        g.scope.append(scope);
+        g.join(Op::Graph(name, Box::new(inner)));
+        Ok(())
+    }
+
+    fn values(&mut self, values: &ast::Values, g: &mut Partial) -> Result<()> {
+        g.scope.extend(&values.vars);
+        let t = self.table(values);
+        g.join(t);
+        Ok(())
     }
 
     /// `SERVICE`. If nobody answers it, `SILENT` makes it one solution that binds nothing.
@@ -572,22 +587,39 @@ impl<'s> Translator<'s> {
         group: &Group,
         [prologue, text]: [&str; 2],
         g: &mut Partial,
-    ) {
+    ) -> Result<()> {
+        // The service gets the text of the group. What is wrong with it does not depend on the answer.
+        let mut own = Translator::new(self.store);
+        own.services = true;
+        own.open();
+        own.group(group)?;
+        let names = own.scopes.pop().expect("a scope").into_keys();
         if !self.services && !silent {
-            return self.refuse(name);
+            self.refuse(name);
+            return Ok(());
         }
         let mut vars = scope_vars_group(group);
-        g.in_scope.extend(name.var().cloned());
-        g.in_scope.extend(vars.iter().cloned());
+        g.scope.extend(name.var());
+        g.scope.extend(&vars);
         if self.services {
             vars.retain(|v| !v.starts_with("_:"));
             let vars = vars.into_iter().map(|v| (v.clone(), self.slot(&v)));
             let vars = vars.collect();
-            let call = Call::new(self.name(name), silent, vars, prologue, text);
+            let mut call = Call::new(self.name(name), silent, vars, prologue, text);
+            if !self.exists.is_empty() {
+                let mut names: Vec<Var> = names.filter(|v| !v.starts_with("_:")).collect();
+                names.sort_unstable();
+                let names = names.into_iter().map(|v| (v.clone(), self.slot(&v)));
+                call.inside = Some(Box::new(Inside {
+                    group: group.clone(),
+                    names: names.collect(),
+                }));
+            }
             g.then(Step::Service(Box::new(call)));
         } else {
             self.unasked.push(name.clone());
         }
+        Ok(())
     }
 
     /// Records that the query calls a service that nobody answers.
@@ -605,23 +637,23 @@ impl<'s> Translator<'s> {
         });
     }
 
-    fn union(&mut self, groups: &[Group], in_scope: &mut HashSet<Var>) -> Result<Op> {
-        for p in groups {
-            in_scope.extend(scope_vars_group(p));
-        }
+    fn union(&mut self, groups: &[Group], g: &mut Partial) -> Result<()> {
         let mut ops = Vec::with_capacity(groups.len());
         for p in groups {
-            ops.push(self.group(p)?);
+            let (op, vars) = self.scoped_group(p)?;
+            g.scope.append(vars);
+            ops.push(op);
         }
-        Ok(if ops.len() == 1 {
+        g.join(if ops.len() == 1 {
             ops.pop().expect("one group")
         } else {
             Op::Union(ops)
-        })
+        });
+        Ok(())
     }
 
     fn bind(&mut self, expr: &Expr, v: &Var, at: usize, g: &mut Partial) -> Result<()> {
-        if g.in_scope.contains(v) {
+        if g.scope.known.contains(v) || g.given.contains(v) {
             return err(
                 at,
                 format!("BIND assigns ?{v}, which is already in scope in its group"),
@@ -629,7 +661,7 @@ impl<'s> Translator<'s> {
         }
         let e = self.expr(expr)?;
         let s = self.slot(v);
-        g.in_scope.insert(v.clone());
+        g.scope.add(v);
         g.then(Step::Extend(vec![(s, e)]));
         Ok(())
     }
@@ -833,10 +865,10 @@ impl<'s> Translator<'s> {
 
     fn exists(&mut self, g: &Group, negated: bool) -> Result<CExpr> {
         self.exists.push(Given::default());
-        let pattern = self.group(g);
+        let pattern = self.scoped_group(g);
         let Given { mut same, terms } = self.exists.pop().expect("pushed above");
         same.reverse();
-        let pattern = pattern?;
+        let (pattern, _) = pattern?;
         Ok(CExpr::Exists(Box::new(Exists {
             stateful: stateful(&pattern),
             pattern,
@@ -895,14 +927,21 @@ impl<'s> Translator<'s> {
 
     /// Compiles a query in the current scope.
     pub(crate) fn query(&mut self, q: &ast::Query) -> Result<(Op, Columns)> {
+        let (op, columns, _) = self.query_and_scope(q)?;
+        Ok((op, columns))
+    }
+
+    /// The same, and the variables in scope in the pattern.
+    fn query_and_scope(&mut self, q: &ast::Query) -> Result<(Op, Columns, Scope)> {
         let outermost = self.scopes.len() == 1;
-        let op = self.group(&q.pattern)?;
-        let mut input = scope_vars_group(&q.pattern);
+        let (op, scope) = self.scoped_group(&q.pattern)?;
+        let mut input = scope.vars.clone();
         input.retain(|v| !v.starts_with("_:"));
         if outermost {
             extend_new(&mut input, self.params.iter());
         }
-        self.modifiers(q, op, input)
+        let (op, columns) = self.modifiers(q, op, input)?;
+        Ok((op, columns, scope))
     }
 
     /// The clauses after the pattern (sections 18.2.4 and 18.2.5); `op` gives its solutions and
@@ -913,12 +952,7 @@ impl<'s> Translator<'s> {
             _ => None,
         };
         let items = items.unwrap_or_default();
-        let grouped = !q.group_by.is_empty()
-            || items
-                .iter()
-                .any(|item| item.expr.as_ref().is_some_and(Expr::has_aggregate))
-            || q.having.iter().any(|(e, _)| e.has_aggregate())
-            || q.order_by.iter().any(|o| o.expr.has_aggregate());
+        let grouped = q.is_grouped();
         let select_all = matches!(&q.form, Form::Select { projection, .. } if projection.is_none());
         if grouped && select_all {
             return err(
@@ -1122,11 +1156,11 @@ impl<'s> Translator<'s> {
     }
 
     /// A subquery: its own variable scope; only the projected variables are visible outside.
-    fn subquery(&mut self, q: &ast::Query) -> Result<Op> {
+    fn subquery(&mut self, q: &ast::Query) -> Result<(Op, Scope)> {
         self.scopes.push(HashMap::new());
-        let result = self.query(q);
+        let result = self.query_and_scope(q);
         let scope = self.scopes.pop().expect("pushed above");
-        let (mut op, columns) = result?;
+        let (mut op, columns, inside) = result?;
         if !self.exists.is_empty() {
             self.correlate(scope);
         }
@@ -1146,7 +1180,7 @@ impl<'s> Translator<'s> {
         if q.offset > 0 || q.limit.is_some() {
             op = Op::Slice(Box::new(op), q.offset, q.limit);
         }
-        Ok(op)
+        Ok((op, scope_of_subquery(q, |scope| *scope = inside)))
     }
 
     /// Treats the query to compile like the pattern of an `EXISTS`: its variables may have values
@@ -1296,82 +1330,82 @@ fn extend_new<'v>(vars: &mut Vec<Var>, more: impl Iterator<Item = &'v Var>) {
 
 /// The in-scope variables of a group graph pattern (section 18.2.1), in order of first
 /// appearance (hidden variables included).
-pub(crate) fn scope_vars_group(g: &Group) -> Vec<Var> {
-    let mut out: Vec<Var> = Vec::new();
-    let add = |v: &Var, out: &mut Vec<Var>| {
-        if !out.contains(v) {
-            out.push(v.clone());
+#[derive(Default)]
+struct Scope {
+    vars: Vec<Var>,
+    known: HashSet<Var>,
+}
+
+impl Scope {
+    fn add(&mut self, v: &Var) {
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::SCOPE_VARIABLES, 1);
+        if !self.known.contains(v) {
+            self.known.insert(v.clone());
+            self.vars.push(v.clone());
         }
-    };
-    match g {
-        Group::SubSelect(q) => match &q.form {
-            Form::Select {
-                projection: Some(items),
-                ..
-            } => {
-                for item in items {
-                    add(&item.var, &mut out);
-                }
+    }
+
+    fn extend<'v>(&mut self, vars: impl IntoIterator<Item = &'v Var>) {
+        for v in vars {
+            self.add(v);
+        }
+    }
+
+    /// Adds the variables of a group inside.
+    fn append(&mut self, inner: Scope) {
+        if self.vars.is_empty() {
+            *self = inner;
+        } else {
+            self.extend(&inner.vars);
+        }
+    }
+
+    fn add_group(&mut self, g: &Group) {
+        let elems = match g {
+            Group::SubSelect(q) => {
+                return self.append(scope_of_subquery(q, |scope| scope.add_group(&q.pattern)));
             }
-            _ => {
-                for v in scope_vars_group(&q.pattern) {
-                    add(&v, &mut out);
+            Group::Elems(elems) => elems,
+        };
+        for e in elems {
+            match e {
+                Elem::Triples(ts) => ts.iter().for_each(|t| t.each_var(&mut |v| self.add(v))),
+                Elem::Optional(p) => self.add_group(p),
+                Elem::Union(ps) => ps.iter().for_each(|p| self.add_group(p)),
+                Elem::Graph(name, group) | Elem::Service { name, group, .. } => {
+                    self.extend(name.var());
+                    self.add_group(group);
                 }
-                if let Some(values) = &q.values {
-                    for v in &values.vars {
-                        add(v, &mut out);
-                    }
-                }
-            }
-        },
-        Group::Elems(elems) => {
-            for e in elems {
-                match e {
-                    Elem::Triples(ts) => {
-                        for t in ts {
-                            t.each_var(&mut |v| add(v, &mut out));
-                        }
-                    }
-                    Elem::Optional(p) => {
-                        for v in scope_vars_group(p) {
-                            add(&v, &mut out);
-                        }
-                    }
-                    Elem::Union(ps) => {
-                        for p in ps {
-                            for v in scope_vars_group(p) {
-                                add(&v, &mut out);
-                            }
-                        }
-                    }
-                    Elem::Graph(name, p) => {
-                        if let Some(v) = name.var() {
-                            add(v, &mut out);
-                        }
-                        for v in scope_vars_group(p) {
-                            add(&v, &mut out);
-                        }
-                    }
-                    Elem::Service { name, group, .. } => {
-                        if let Some(v) = name.var() {
-                            add(v, &mut out);
-                        }
-                        for v in scope_vars_group(group) {
-                            add(&v, &mut out);
-                        }
-                    }
-                    Elem::Bind(_, v, _) => add(v, &mut out),
-                    Elem::Values(values) => {
-                        for v in &values.vars {
-                            add(v, &mut out);
-                        }
-                    }
-                    Elem::Filter(_) | Elem::Minus(_) => {}
-                }
+                Elem::Bind(_, v, _) => self.add(v),
+                Elem::Values(values) => self.extend(&values.vars),
+                Elem::Filter(_) | Elem::Minus(_) => {}
             }
         }
     }
-    out
+}
+
+/// What a subquery puts in scope; `pattern` adds the variables of its pattern if `*` asks for them.
+fn scope_of_subquery(q: &ast::Query, pattern: impl FnOnce(&mut Scope)) -> Scope {
+    let mut scope = Scope::default();
+    if let Form::Select {
+        projection: Some(items),
+        ..
+    } = &q.form
+    {
+        scope.extend(items.iter().map(|item| &item.var));
+    } else {
+        pattern(&mut scope);
+        scope.extend(q.values.iter().flat_map(|values| &values.vars));
+    }
+    scope
+}
+
+/// The variables in scope in a group that is not compiled.
+pub(crate) fn scope_vars_group(g: &Group) -> Vec<Var> {
+    let mut scope = Scope::default();
+    scope.add_group(g);
+    scope.vars
 }
 
 /// Compiles a query with translator `t` (which may hold an initial solution).
@@ -1409,4 +1443,36 @@ pub(crate) fn compile_with(t: &mut Translator<'_>, q: &ast::Query) -> Result<Pla
         refused: t.refused.take(),
         unasked: std::mem::take(&mut t.unasked),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::graph::work;
+    use crate::rdf::{Format, ParseOptions, parse};
+    use crate::sparql::{QueryOptions, query};
+
+    /// The variables that a query with `depth` groups `open` in each other, the innermost with 50
+    /// variables, adds to scopes.
+    fn additions(open: &str, depth: usize) -> usize {
+        let s = parse("", Format::Turtle, &ParseOptions::default(), "").unwrap();
+        let inner: String = (0..50).map(|i| format!("?s <p:p> ?v{i} . ")).collect();
+        let unclosed = open.matches('{').count() - open.matches('}').count();
+        let (open, close) = (open.repeat(depth), "}".repeat(unclosed * depth));
+        let text = format!("SELECT * {{ {open} {inner} {close} }}");
+        work::take(&work::SCOPE_VARIABLES);
+        query(&s, &text, &QueryOptions::default()).unwrap();
+        work::take(&work::SCOPE_VARIABLES)
+    }
+
+    #[test]
+    fn variables_in_scope_are_computed_once_for_each_group() {
+        for open in ["OPTIONAL {", "GRAPH <g:g> {", "{} UNION {", "{ SELECT * {"] {
+            // A group that has nothing else takes over the scope of the group inside.
+            assert_eq!(additions(open, 32), additions(open, 4), "{open}");
+            // Otherwise each group adds the variables of the group inside once.
+            let open = format!("?s <p:q> ?w . {open}");
+            let (shallow, deep) = (additions(&open, 4), additions(&open, 32));
+            assert!(deep <= 8 * shallow, "{open}: {shallow} and {deep}");
+        }
+    }
 }

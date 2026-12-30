@@ -161,6 +161,85 @@ fn named_graphs_are_qualified_edge_keys_of_one_snapshot() {
     assert!(rdf::serialize(&s, Format::NTriples, &Prefixes::new()).is_err());
 }
 
+#[test]
+fn selected_graphs_write_each_triple_once_and_keep_their_reifiers() {
+    let s = parse(
+        r#"PREFIX : <urn:>
+           :s :p :o {| :source "A" |} .
+           :g { :s :p :o {| :source "B" |} . :s :q :o }
+           _:other { :s :r :o }"#,
+        Format::TriG,
+    );
+    let dataset = rdf::to_dataset(&s).unwrap();
+    let blank = dataset
+        .graph_names()
+        .into_iter()
+        .find(|g| g.as_iri().is_none())
+        .unwrap()
+        .to_node_id();
+    let options = CanonicalOptions::default();
+    let prefixes = Prefixes::new();
+    for names in [
+        vec![None],
+        vec![Some("urn:g")],
+        vec![Some(blank.as_str())],
+        vec![Some("urn:absent")],
+        vec![None, Some("urn:g")],
+    ] {
+        let selection = rdf::Graphs::union(names.iter().copied()).unwrap();
+        let graph = rdf::GraphSelection::Selected(selection);
+        let expected = Dataset::from_quads(dataset.quads().iter().filter_map(|q| {
+            let name = q.graph().map(Term::to_node_id);
+            names.contains(&name.as_deref()).then(|| {
+                Quad::new(
+                    q.subject().clone(),
+                    q.predicate().clone(),
+                    q.object().clone(),
+                    None,
+                )
+                .unwrap()
+            })
+        }));
+        let canonical = expected.canonicalize(&options).unwrap();
+        assert_eq!(
+            rdf::canonicalize_graph(&s, &options, graph.clone())
+                .unwrap()
+                .nquads(),
+            canonical.nquads()
+        );
+        assert_eq!(
+            dataset
+                .canonicalize_graph(&options, graph.clone())
+                .unwrap()
+                .nquads(),
+            canonical.nquads()
+        );
+        for format in [
+            Format::NTriples,
+            Format::NQuads,
+            Format::Turtle,
+            Format::RdfXml,
+        ] {
+            for text in [
+                rdf::serialize_graph(&s, format, &prefixes, graph.clone()).unwrap(),
+                rdf::write_graph(&dataset, format, &prefixes, graph.clone()).unwrap(),
+            ] {
+                if matches!(format, Format::NTriples | Format::NQuads) {
+                    assert_eq!(text, expected.to_nquads());
+                }
+                assert!(iso(
+                    &rdf::parse_dataset(&text, format, None).unwrap(),
+                    &expected
+                ));
+            }
+        }
+    }
+    let union = rdf::to_dataset_graph(&s, rdf::GraphSelection::Union).unwrap();
+    assert_eq!(union.len(), 7);
+    assert!(union.graph_names().is_empty());
+    assert_eq!(union, *dataset.select_graph(rdf::GraphSelection::Union));
+}
+
 fn attrs_of(s: &Snapshot, u: &str, v: &str, key: &str) -> BTreeMap<String, Value> {
     let e = s.parallel_edge(u, v, key).unwrap();
     e.attrs
@@ -851,7 +930,7 @@ fn failed_appends_change_nothing() {
         .map(|(i, j)| format!("_:n{i} <urn:p> _:n{j} .\n"))
         .collect();
     let limited = ParseOptions {
-        work_limit: Some(50),
+        max_work: Some(50),
         ..ParseOptions::default()
     };
     let mut g = pending();
@@ -1171,7 +1250,7 @@ fn poison_datasets_stop_at_the_work_limit() {
         c.work()
     );
     let tight = CanonicalOptions {
-        work_limit: Some(1_000),
+        max_work: Some(1_000),
         ..CanonicalOptions::default()
     };
     assert!(matches!(
@@ -1187,14 +1266,14 @@ fn poison_datasets_stop_at_the_work_limit() {
     };
     assert!(rdf::parse(&chain(100), Format::NTriples, &ParseOptions::default(), "").is_ok());
     let limited = ParseOptions {
-        work_limit: Some(100_000),
+        max_work: Some(100_000),
         ..ParseOptions::default()
     };
     let e = rdf::parse(&chain(3000), Format::NTriples, &limited, "").unwrap_err();
     assert!(matches!(e, Error::LimitExceeded(_)), "{e}");
     let small = "_:a <http://ex/p> _:b .\n_:b <http://ex/p> _:a .\n";
     let tight = ParseOptions {
-        work_limit: Some(1),
+        max_work: Some(1),
         ..ParseOptions::default()
     };
     assert!(rdf::parse(small, Format::NTriples, &tight, "").is_err());
@@ -2167,4 +2246,28 @@ fn declared_prefixes_are_those_that_the_parser_resolves() {
             .eq([("i", "http://initial/"), ("z", "http://e/zoo#")])
     );
     assert!(rdf::declared_prefixes("@prefix", Format::Turtle, None).is_err());
+}
+
+/// A document fills an empty workspace in one pass, also one for which statements have made indexes by then.
+#[test]
+fn a_document_fills_a_workspace_that_has_indexes() {
+    use chronograph_core::execute;
+    let text = "<urn:a> <urn:p> <urn:b> .";
+    let none = std::collections::BTreeMap::new();
+    let options = ParseOptions::default();
+    let expected = rdf::parse(text, Format::NTriples, &options, "").unwrap();
+    for statement in [
+        "MATCH (a:City) RETURN a",
+        "MATCH (a {x: 1}) RETURN a",
+        "MATCH (a)-[:T]->(b) RETURN a",
+        "CREATE (a:City {x: 1}) WITH a DETACH DELETE a",
+    ] {
+        let mut g = Graph::new_multi(true);
+        execute(&mut g, statement, &none).unwrap();
+        rdf::load_into(&mut g, text, Format::NTriples, &options).unwrap();
+        assert_eq!(g.commit("").content_digest(), expected.content_digest());
+        g.set_node_attr("urn:a", "label", "City").unwrap();
+        let found = execute(&mut g, "MATCH (a:City) RETURN a", &none).unwrap();
+        assert_eq!(found.rows.len(), 1, "{statement}");
+    }
 }

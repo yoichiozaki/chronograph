@@ -2,7 +2,7 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
-## Checks of the whole library (in progress, 2026-12-30)
+## Checks of the whole library (complete, 2026-12-31)
 
 The owner asked for a hunt for mistakes by three models (gpt-6.3-astra, Claude Opus 5.6, Gemini 4 Carbon), for what is missing and
 what could be simpler, and for all of it to be done. Each reviewer had a part of the library and later that of another one: the
@@ -16,13 +16,55 @@ people and cloud agents can work at the same time.
   #909. Fewer and smaller ones: most of them concern limits, arguments of the wrong kind and unusual directories.
 - **What is missing, and what could be simpler:** #831 to #834, #839 to #843, #849 to #863, #870, #903 to #906, and the refactorings #880 to #886
   and #891. Decisions 130 to 133 say which way was taken where a choice was open.
-- **How it is done:** a cloud agent (Claude Opus 5.6 or gpt-6.3-astra) works on each issue. The changes are read, some are corrected, and
-  they are merged into the branch `more-checks`, whose pull requests start no CI. From time to time a branch with all of them goes
-  through the whole CI into `main`.
+- **How it was done:** a cloud agent (Claude Opus 5.6 or gpt-6.3-astra) worked on each issue. The changes were read, some corrected, and
+  merged into a branch whose pull requests start no CI. Twice a branch with all of them went through the whole CI into `main` (#932, #1007).
 - Two naive interpreters, for SPARQL and for Cypher, came out of the first round and are tests now (decision 127).
 
-**First batch into `main`:** the issues #827, #828, #831 to #834, #839 to #843, #849 to #852, #854 to #866, #870, #884, #886 to #890, #897 to #899,
-#905 and #907 to #909.
+**First batch,** in `main` since 2026-12-30 (#932): the issues #827, #828, #831 to #834, #839 to #843, #849 to #852, #854 to #866, #870, #884, #886 to #890, #897 to
+#899, #905 and #907 to #909.
+
+**Second batch,** in `main` since 2026-12-31 (#1007): #853, #880 to #883, #885, #891, #895, #896, #903, #904, #906 and #936. A fourth round of the hunt looked at what
+had been written since the third, and found few wrong results but some work that grew with the graph: #938 to #940, #945 to #947, #950, #953,
+#954 and #959 to #961 (plans of queries) are done, and so is #957 (`https://`, and servers that check a push). The benchmark of #7, a million
+vertices on every workload, ran on GitHub in one hour (run 52683125543: 360 processes, no failure, no mismatch;
+[results](docs/performance.md#target-profile-a-million-vertices)).
+
+**Fifth round,** about packs, `https://`, checks of a server and plans: the mistakes about servers are corrected (memory that grew with every
+push, garbage collection, lost commits, `https://` that was slower than `http://` and lost numbers and exceptions). Done as well: #967
+(`serve --shapes` and other commands), #968 (tokens with names, the end of a process), #970 (relationships by type), #965 (packs
+after a loss), #969 (connections that stay open) and #966 (repairs in bulk, collections that need little space).
+
+**Sixth round,** about the code of the fifth: thirteen mistakes in queries, all corrected. Five of them gave wrong or old answers: standing queries
+that use a name again behind a projection, that merge graphs with blank nodes in common, and on undirected graphs that come to a relationship by a
+lookup; and the parent of a version that a check has refused, whose rows came in a wrong order. Random tests cover these cases now. A run of the whole CI on the branch (52733576481, 2026-12-30, commit 0e4546a3) found four more:
+a construct that Rust 1.88 does not know, Ctrl+C that was swallowed while an exception was looked at, reading on Windows that waited ten seconds
+for a directory in the place of a file, and a test that macOS cannot do. What the reviewers found missing is done as #977
+(`EXISTS` and `COUNT` in standing Cypher queries), #978 (smaller things of the query languages), #981 (relationships of one node by their type, and by
+other properties) and #982 (one chain for trails, paths and lists). 212,000 answers of standing queries with
+subqueries along random histories were compared with fresh ones before the merge, without a difference.
+
+**Seventh round** (2026-12-31), about the code of the sixth. Gemini looked at repositories on disk and at connections, Opus at the answers of queries; the content filter
+of gpt-6.3-astra stopped every attempt with that model. Seven mistakes in the first part (#985 and #986): one wrong bit at the end of a pack could cost the commits
+behind it, and a push whose connection broke at the wrong moment said that it had gone through. Nine in the second, among them `max_rows`, which counted
+other trails after an earlier statement had left an index, and a standing query that never came back because of one expensive subquery behind its page. While one of
+them was corrected, another came up: a standing query with lists in lists could keep an old answer. The random comparisons find each of these in the old state now
+(18 times in 1,113 histories, and 21 times in 45), and nothing in 200,000 answers of the new one. What was missing is done as #989 (subqueries within
+subqueries in standing queries) and #990 (subqueries that are asked once). The comparisons ran again on all of it, with more than 350,000 answers. They found one more mistake, in a
+correction of this round: an update that ran out of work inside the subquery of an aggregate counted that as a value that fails, and a debug build stopped there.
+
+**Eighth round** (2026-12-31), by cloud agents that could build and run everything, about the newest code (#993 and #994). Random histories got small budgets, updates that
+are stopped, parallel edges, and versions that are written anew. They found two more ways in which a standing query with subqueries kept something old: the answer of a subquery
+within another one, if that stayed the same, and an error whose cause was gone. On Linux, 1,470 processes were killed while they worked on one repository. A lock could stay behind
+that nobody could take over; nothing was lost. Two accounts, 390 trials on full disks, file systems without hard links, proxies that end connections and 208 interruptions showed
+no further mistake (#1003), and neither did 230,000 versions of longer histories, 48,000 statements that keep an answer against the same ones that ask for every row,
+and 320,000 comparisons of `COUNT` with a model (#1001). 84 mistakes were planted in the part that decides which conditions cannot fail: 78 are noticed now, and the
+other six change nothing (#1005). The public API was read as a whole, and got one name for one thing (#995). A workflow makes everything that a release would
+consist of, for eight platforms, and installs it in clean systems, without publishing anything (#999). Its first run (52820285198) made 24 wheels, the sdist and the
+crate, and all of them passed their checks, on Linux with glibc 2.28 and musl 1.2, macOS 15 and Windows Server 2022, on x86-64 and ARM.
+
+**What is left:** no issue is open. #7 has run on GitHub. #3 asked for a build with MSVC on the owner's machine; it is closed without that, because this machine
+has crashed under large builds and CI builds and tests with MSVC for every change. Whether and when there is a release is for the owner to decide. Next commands:
+`gh workflow run release-candidate.yml`, and then the steps of the [checklist](docs/release-checklist.md) that only he can take.
 
 ## Beside other tools (2026-12-29)
 
@@ -65,8 +107,12 @@ tools and compares the answers; CI does that with every push. The guide of each 
 | all inferences (OWL 2 RL), a SHACL report after a change | 0.51 ms, 0.011 ms | reasonable 128 ms, pySHACL 181 ms |
 | all distances, PageRank in a graph that does not change | 7.5 ms, 11 ms | NetworKit 5.2 ms, 2.5 ms |
 
+Measured again on 2026-12-31, after the checks of the whole library (run 52847177176, on an older processor, AMD EPYC 7763). The page and the README have these numbers.
+Everything takes longer there, and the ratios are about the same: a scenario takes 2.3 times less than with NetworKit, a difference 450 times less than with SciPy, the
+answer of a query after a change 14 and 41 times less than with Oxigraph and Ladybug, all inferences 310 times less than with reasonable.
+
 - **What others do better** stands on the page with the names of the tools: age, size beyond memory, SQL, clusters, speed on
-  one graph that does not change (NetworKit), OWL 2 DL, integer programs, drawing.
+  one graph that does not change (NetworKit), OWL 2 DL, large integer programs, drawing.
 - **What the measurements taught.** Several first versions were unfair, some in our favour: distances taken as a Python list
   from NetworKit, functions of others that the table said do not exist, a statement in Cypher there and direct calls here
   (#740, #741). And the memory of one more version was 24 KiB in one run and 2.6 in the next, because fifty small versions do
@@ -158,7 +204,7 @@ All of them are closed, and so are those that came up on the way: a merge after 
 version (#462), merges of RDF versions left terms without triples or found conflicts that RDF does not have (#611), on a
 busy Windows machine an operation on a repository could fail with "Access is denied" (#612), ten during the fourth round
 (#680, #685 to #691, #693, #694), and one beside the closing check (#713).
-#3 and #7 stay BLOCKED: they need a machine with Microsoft's C++ tools, and one that nobody else uses.
+#3 and #7 stayed BLOCKED then: they need a machine with Microsoft's C++ tools, and one that nobody else uses. (Both are closed since 2026-12-31, see above.)
 
 - **How far the reviews have converged.** In the engines and the query languages the fourth round found two defects (#623,
   and a sentence about blank nodes, #650) and the closing check one, in their newest part: after two crossed merges of RDF,

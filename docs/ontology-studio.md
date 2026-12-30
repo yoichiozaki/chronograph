@@ -89,7 +89,7 @@ Observed with the bundled data (seed 7) in Node.js and in headless Chrome. The c
 qualitative claim below against the manifest (the claims about the errors and the repair for
 seeds 1–3 too), never against numbers copied from a run.
 
-- **Sources.** The clinic has 323 classes in 1,762 triples, the registry 316 classes in 1,584
+- **Sources.** The clinic has 323 classes in 1,761 triples, the registry 316 classes in 1,579
   triples, 7 of them without a label. The reference alignment has 313 pairs (2 of them between
   properties).
 - **Alignment.** The aligner proposes 297 candidates (239 by equal labels, 35 by synonyms, 23 by
@@ -98,14 +98,15 @@ seeds 1–3 too), never against numbers copied from a run.
   registry codes, typos ("Renal glomeurlus", "Artery, pumlonary"), British spellings of words it
   cannot pair ("Leukaemia") and synonyms the other side lacks ("Cranium", "Gluten enteropathy").
 - **Integration and reasoning.** Integrating the registry through every candidate, without
-  repair, gives a version of 5,204 triples. (An export writes 6,392: the annotation that a version keeps
-  with each of the 297 correspondences is four triples in RDF.) The reasoner finds exactly six
-  unsatisfiable classes, the two sides of each error, and explains each: for *Tuberculosis*, the
+  repair, gives a version of 5,198 triples. (An export writes 6,386: the annotation that a version keeps
+  with each of the 297 correspondences is four triples in RDF.) The reasoner finds exactly eight
+  unsatisfiable classes: the two sides of each error, and *Appendicitis* on both sides, because every
+  appendicitis is located in an appendix, of which there can be none. It explains each: for *Tuberculosis*, the
   registry's `rd:R11914 rdfs:subClassOf rd:R12194` (TB under viral infection), the correspondence
   *Tuberculosis = TB* and the disjointness of viral and bacterial infections. Its inconsistencies are the
   invalid dates of the case reports (30 February), which are no values of `xsd:date`.
 - **Repair.** The exact repair removes three correspondences of confidence 0.9 (a loss of 2.7,
-  optimal, after 20 reasoner updates): the false positive, and two correct correspondences that
+  optimal, after 27 reasoner updates): the false positive, and two correct correspondences that
   the registry's errors make incoherent. Committing it leaves the ontology coherent, and the
   validator, updated incrementally (3 changed triples, 10 affected focus nodes), reports one new
   violation: case C-0028's site is the registry's appendix, which, without its correspondence,

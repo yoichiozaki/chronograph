@@ -60,7 +60,7 @@ class Bundle:
             for r in self.m["reference"]
         ]
         self.integrated = ontology.integrate(self.cases, self.registry, self.found, repair=False, provenance="aligner")
-        self.errata = sorted(c for e in self.m["errata"] for c in e["classes"])
+        self.errata = sorted(c for e in self.m["errata"] for c in (*e["classes"], *e["dependents"]))
 
     def violating(self, v: shacl.Validator) -> set[str]:
         return {r.focus_node for r in v.results if r.severity == shacl.VIOLATION}
@@ -71,6 +71,8 @@ class Bundle:
 
 def check_story(test: unittest.TestCase, b: Bundle) -> None:
     """The claims of the studio's documentation that hold for every seed."""
+    for sources in (b.clinic, b.registry):
+        test.assertEqual(ontology.reasoner(sources).unsatisfiable_classes(), [])
     pairs = {(c.source, c.target) for c in b.found}
     reference = {(r.source, r.target) for r in b.reference}
     homonym = next(tuple(e["classes"]) for e in b.m["errata"] if e["id"] == "shock-homonym")
@@ -106,7 +108,7 @@ class BundledData(unittest.TestCase):
     def test_derivations_name_the_wrong_axioms_and_the_correspondences(self) -> None:
         r = ontology.reasoner(self.b.integrated.snapshot)
         for erratum in self.b.m["errata"]:
-            for cls in erratum["classes"]:
+            for cls in (*erratum["classes"], *erratum["dependents"]):
                 steps = r.explain_unsatisfiable(cls)
                 self.assertIsNotNone(steps)
                 assert steps is not None

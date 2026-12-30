@@ -10,21 +10,28 @@
 //! [`StandingQuery::timeline`] the changes along a sequence of versions.
 //!
 //! * **Maintained**: every clause that reads. `MATCH` and `OPTIONAL MATCH` with patterns of fixed
-//!   and variable length (relationship isomorphism included), `WHERE`, `UNWIND`, `WITH` and
+//!   and variable length (relationship isomorphism included), named or not, `WHERE`, `UNWIND`, `WITH` and
 //!   `RETURN` with `DISTINCT`, aggregates, `ORDER BY`, `SKIP` and `LIMIT`, `UNION` and `UNION ALL`.
+//!   Pattern predicates, pattern comprehensions, `EXISTS` and `COUNT` with `MATCH`, `WHERE` and any `RETURN`
+//!   inside, and with such subqueries in them (`subqueries`).
 //!   Node, edge, weight, attribute and label changes are followed; `degree` and its variants
 //!   make a node's edges part of what a match reads. `count` and integer `sum` are maintained
 //!   through counts; `min`, `max`, `avg`, `collect`, `stDev` and `stDevP`, the percentiles,
 //!   `DISTINCT` aggregates and `sum` of floats are recomputed for the groups whose matches
 //!   changed. `SKIP` and `LIMIT` are applied when the rows are read.
-//! * **Recomputed**: queries with pattern predicates,
-//!   `EXISTS` subqueries, named paths, `shortestPath`, `allShortestPaths` and pattern
-//!   comprehensions, and a part of a query with more than 128 steps in its patterns: the start
+//! * **Recomputed**: queries with `shortestPath` or `allShortestPaths`, those with an `OPTIONAL MATCH`, a
+//!   `WITH` or an `UNWIND` in a subquery, and those of which a part, or a part of a subquery, has more than 128 steps
+//!   in its patterns: the start
 //!   of a pattern and each hop (a relationship with the node after it) count one, and so does an
 //!   `UNWIND` or a `WITH`.
-//!   Such a query is evaluated from scratch on every version: [`StandingQuery::at`] reports
-//!   [`UpdateMode::Rebuild`] with the construct as the reason, and
+//!   Such a query is evaluated from scratch on every version that has changed in something that it reads:
+//!   [`StandingQuery::at`] reports [`UpdateMode::Rebuild`] with the construct as the reason, and
 //!   [`StandingQuery::is_maintained`] is `false`.
+//!
+//! A standing query goes through every match, also where a query stops at its `LIMIT`. A full evaluation
+//! that takes more than `max(1,000,000, 64 × edges)` units of work is given up: the version is evaluated as
+//! a fresh query, with that reason, and the next one tries again. (What subqueries examine counts for that only if the
+//! query has a `LIMIT`: without one, a fresh query examines the same.)
 //!
 //! With a [`StandingOptions::max_rows`] limit, the state also has the number of complete rows of
 //! every step. A fresh query gives at most as many, so while none is above the limit it cannot
@@ -71,10 +78,12 @@ mod keys;
 mod search;
 mod shape;
 mod state;
+mod subqueries;
 mod view;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -83,7 +92,8 @@ pub use history::{query_history, query_history_with};
 
 use super::analysis::has_aggregate;
 use super::eval::Cx;
-use super::exec::{self, Layout, Program, ProjectOp, Row};
+use super::exec::{self, Answer, Kept, Layout, Program, ProjectOp, Row};
+use super::links::Links;
 use super::lists::Lists;
 use super::syntax::{self, Statement};
 use super::value::V;
@@ -95,13 +105,15 @@ use crate::graph::{GraphState, Snapshot};
 use crate::order::end_ids;
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::NamesView;
-use crate::version::{VersionId, VersionMeta, descendant_path};
+use crate::version::{VersionId, VersionMeta};
 
 use keys::{MatchKey, Order, Part, Values};
 use search::{Changed, Rows, Search, Side, Stop, Work};
 use shape::{Keys, Reads, Stage};
 use state::{Anchors, Body, Ctx, Delta, Page, Untouched};
 use view::HandleView;
+
+pub(super) use subqueries::steps_that_rebuild;
 
 /// Options of a [`StandingQuery`], inherited by every version derived with
 /// [`StandingQuery::at`].
@@ -112,6 +124,8 @@ pub struct StandingOptions {
     pub policy: UpdatePolicy,
     /// The limit per step of a fresh query on each version (see [`QueryOptions::max_rows`]).
     pub max_rows: Option<u64>,
+    /// See [`StandingOptions::with_budgets`].
+    budgets: Option<[u64; 2]>,
 }
 
 impl StandingOptions {
@@ -130,6 +144,14 @@ impl StandingOptions {
     /// other versions are evaluated as fresh queries, which a `LIMIT` can stop early enough.
     pub fn with_max_rows(mut self, max_rows: Option<u64>) -> Self {
         self.max_rows = max_rows;
+        self
+    }
+
+    /// Sets how much work an update and a full evaluation may do, instead of what the last full evaluation and
+    /// the graph allow. For tests, which reach every place where the work can run out only with little.
+    #[doc(hidden)]
+    pub fn with_budgets(mut self, update: u64, full: u64) -> Self {
+        self.budgets = Some([update, full]);
         self
     }
 }
@@ -214,6 +236,8 @@ struct Compiled {
     text: String,
     params: BTreeMap<String, Value>,
     options: QueryOptions,
+    /// See [`StandingOptions::with_budgets`].
+    budgets: Option<[u64; 2]>,
     stmt: Statement,
     /// The right sides of the `IN`s of `stmt` with `params`, for every version.
     lists: Arc<Lists>,
@@ -226,9 +250,12 @@ struct Compiled {
 }
 
 impl Compiled {
-    fn plan(&self) -> Result<Program<'_>> {
-        let mut program = exec::plan(&self.stmt, &self.params)?;
+    /// The planned query for one version. It keeps the answers of the subqueries that take nothing from
+    /// outside, of which the version has these `answers` already.
+    fn plan(&self, answers: &[Option<Answer>]) -> Result<Program<'_>> {
+        let mut program = exec::plan(&self.stmt, &self.params, self.options)?;
         program.lists = self.lists.clone();
+        program.kept = Some(Kept::new(program.subs.len(), answers));
         Ok(program)
     }
 }
@@ -272,6 +299,8 @@ struct State {
     union: Option<Body>,
     /// `SKIP` and `LIMIT` of the `RETURN` of every part.
     pages: Vec<(usize, Option<usize>)>,
+    /// What the subqueries that take nothing from outside answer, as far as a row has asked them.
+    answers: Vec<Option<Answer>>,
 }
 
 impl State {
@@ -328,7 +357,7 @@ enum Data {
     Maintained(State),
     /// Evaluated from scratch, with the reason (rows as values, in the query's order).
     Recomputed {
-        rows: Vec<Values>,
+        rows: Arc<[Values]>,
         reason: String,
     },
 }
@@ -352,6 +381,9 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Updates rebuild once their work exceeds the work of the last full evaluation, or this much.
 const MIN_BUDGET: u64 = 4096;
+
+/// Full evaluations are given up beyond 64 units of work for each edge, or this much.
+const MIN_BOUND: u64 = 1_000_000;
 
 /// A query maintained across versions (see the [module documentation](self)). Immutable;
 /// cloning is `O(1)`.
@@ -445,6 +477,7 @@ fn joined(part: usize, (at, values): &state::Entry) -> (MatchKey, Row) {
     let key = MatchKey {
         input: Some(at.clone()),
         choices: vec![part as u32].into(),
+        trails: Links::default(),
     };
     (key, values.iter().cloned().map(Some).collect())
 }
@@ -452,21 +485,22 @@ fn joined(part: usize, (at, values): &state::Entry) -> (MatchKey, Row) {
 /// Evaluates a maintained query on `snapshot` with the standing matcher.
 fn maintained(
     query: &Compiled,
+    program: &Program<'_>,
     snapshot: &Snapshot,
     work: &mut Work,
 ) -> std::result::Result<State, Stop> {
     let limit = query.options.max_rows;
-    let program = query.plan()?;
     let names = snapshot.names();
-    let content = snapshot.with_lookups(&program.kinds());
+    let kinds = program.kinds_for_all(snapshot);
+    let content = snapshot.with_lookups(&kinds);
     let view = HandleView::new(snapshot, &content, &names);
     let cx = Cx {
         view: &view,
         params: &query.params,
-        program: Some(&program),
+        program: Some(program),
     };
-    let union = shape::union(&program);
-    let planned = Planned::new(&program, union.as_ref(), &names, view.directed);
+    let union = shape::union(program);
+    let planned = Planned::new(program, union.as_ref(), &names, view.directed);
     let (changed, touched) = (Changed::default(), HashSet::new());
     let mut parts = Vec::with_capacity(planned.parts.len());
     let mut pages = Vec::with_capacity(planned.parts.len());
@@ -495,6 +529,7 @@ fn maintained(
                 _ => search.all(None, &mut emit)?,
             }
             let body = Body::build(ctx, &cx, found.into_inner())?;
+            work.subqueries(&cx)?;
             let counts = counted.map_or_else(Vec::new, |rows| rows.counts);
             states.push(StageState::within(limit, anchors, body, counts)?);
             before = Some(ctx);
@@ -518,13 +553,25 @@ fn maintained(
         parts,
         union,
         pages,
+        answers: program.answers(),
     };
     state.check_results(&planned, limit)?;
     Ok(state)
 }
 
+/// What `stop` means if one of `programs` has done all the work that it may: its subqueries end with an error then. Counts
+/// what they have done since `work` was told.
+fn out_of_work(stop: Stop, programs: &[&Program<'_>], work: &mut Work) -> Stop {
+    let is_spent = programs.iter().any(|program| program.is_spent());
+    work.done += programs.iter().map(|p| p.work.take()).sum::<u64>();
+    match stop {
+        Stop::Fail(_) if is_spent => Stop::Budget,
+        stop => stop,
+    }
+}
+
 /// The rows of a fresh query on `snapshot`, as values, and its matching work.
-fn fresh(query: &Compiled, snapshot: &Snapshot) -> Result<(Vec<Values>, u64)> {
+fn fresh(query: &Compiled, snapshot: &Snapshot) -> Result<(Arc<[Values]>, u64)> {
     let ticker = Ticker::new();
     let (result, work) =
         exec::run_counted_with(snapshot, &query.stmt, &query.params, &query.options)?;
@@ -532,12 +579,12 @@ fn fresh(query: &Compiled, snapshot: &Snapshot) -> Result<(Vec<Values>, u64)> {
         ticker.tick();
         row.iter().map(V::from_value).collect()
     });
-    Ok((rows.collect(), work))
+    Ok((rows.collect::<Vec<_>>().into(), work))
 }
 
 /// Why a query with the construct `what` is not maintained.
 fn recomputed(what: &str) -> String {
-    format!("the query uses {what}, which standing queries evaluate from scratch on every version")
+    format!("the query uses {what}, which standing queries evaluate from scratch")
 }
 
 /// The reason why a standing query for `stmt` is not maintained, if it is not.
@@ -557,24 +604,68 @@ fn over_the_limit(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> 
     Ok((Data::Recomputed { rows, reason }, work))
 }
 
+/// The most work of a full evaluation of `program` on `snapshot`, and the most of its subqueries: without a
+/// `LIMIT` a query runs all of them as well, and what they match is not kept.
+fn bound(query: &Compiled, program: &Program<'_>, snapshot: &Snapshot) -> (u64, u64) {
+    let edges = snapshot.edge_count() as u64;
+    let bound = query
+        .budgets
+        .map_or_else(|| edges.saturating_mul(64).max(MIN_BOUND), |[_, full]| full);
+    let subqueries = if program.has_limit() { bound } else { u64::MAX };
+    (bound, subqueries)
+}
+
 /// A full evaluation of `query` on `snapshot`: maintained if possible, otherwise from scratch
-/// with the reason. Returns the data and the matching work.
-fn evaluate(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> {
+/// with the reason. Returns the data and the matching work, and how much of that an update has done already that
+/// has planned `begun` for this version.
+fn evaluate(
+    query: &Compiled,
+    snapshot: &Snapshot,
+    begun: Option<&Program<'_>>,
+) -> Result<(Data, u64, u64)> {
     if let Some(what) = query.unsupported {
         let reason = recomputed(what);
         let (rows, work) = fresh(query, snapshot)?;
-        return Ok((Data::Recomputed { rows, reason }, work));
+        return Ok((Data::Recomputed { rows, reason }, work, 0));
     }
+    let program = query.plan(&[])?;
+    let kept = program.kept.as_ref().expect("a plan that keeps answers");
+    if let Some(begun) = begun.and_then(|program| program.kept.as_ref()) {
+        kept.take_found(begun);
+    }
+    let (data, work) = evaluate_with(query, &program, snapshot)?;
+    Ok((data, work, kept.spared.get()))
+}
+
+/// [`evaluate`] with the `program` for the version.
+fn evaluate_with(
+    query: &Compiled,
+    program: &Program<'_>,
+    snapshot: &Snapshot,
+) -> Result<(Data, u64)> {
+    let (bound, subqueries) = bound(query, program, snapshot);
+    program.allowed.set(subqueries);
     let mut work = Work {
         done: 0,
-        budget: u64::MAX,
+        budget: bound,
         seeds: 0,
+        whole: program.has_limit(),
     };
-    match maintained(query, snapshot, &mut work) {
+    let state = maintained(query, program, snapshot, &mut work);
+    match state.map_err(|stop| out_of_work(stop, &[program], &mut work)) {
         Ok(state) => Ok((Data::Maintained(state), work.done)),
         Err(Stop::Rows) => {
             let (data, more) = over_the_limit(query, snapshot)?;
             Ok((data, work.done + more))
+        }
+        Err(Stop::Budget) => {
+            // A query can stop at its `LIMIT` long before it has seen every match.
+            let (rows, more) = fresh(query, snapshot)?;
+            let reason = format!(
+                "going through every match takes more than {bound} units of work, so the standing \
+                 query evaluates every version from scratch while it does"
+            );
+            Ok((Data::Recomputed { rows, reason }, work.done + more))
         }
         Err(_) => {
             // The query's own evaluation reports the error it meets first; if it meets none
@@ -654,7 +745,6 @@ fn degrees(s: &GraphState, h: u32) -> (usize, usize) {
 /// The elements that the commits on `path` touched and whose state, as far as the query reads
 /// it, differs between `old` and `new`.
 fn changed(old: &Snapshot, new: &Snapshot, path: &[&VersionMeta], reads: &Reads) -> Changed {
-    let ticker = Ticker::new();
     let mut nodes = HashSet::new();
     let mut edges = HashSet::new();
     for meta in path {
@@ -678,6 +768,17 @@ fn changed(old: &Snapshot, new: &Snapshot, path: &[&VersionMeta], reads: &Reads)
             }
         }
     }
+    still_changed((nodes, edges), [old, new], reads)
+}
+
+/// Those of the `nodes` and `edges` (by their storage keys) whose state, as far as `reads` says, differs
+/// between the two versions.
+fn still_changed(
+    (nodes, edges): (HashSet<u32>, HashSet<(u32, u32)>),
+    [old, new]: [&Snapshot; 2],
+    reads: &Reads,
+) -> Changed {
+    let ticker = Ticker::new();
     let (a, b) = (old.state(), new.state());
     let names = new.names();
     let nodes = nodes.into_iter().filter(|&h| {
@@ -726,23 +827,27 @@ impl StandingQuery {
         params: &BTreeMap<String, Value>,
         options: StandingOptions,
     ) -> Result<Self> {
-        super::check_params(params)?;
+        let params = super::named_params(params)?.into_owned();
         let stmt = syntax::parse(text, true)?;
-        let Program { columns, lists, .. } = exec::plan(&stmt, params)?;
+        let limits = QueryOptions {
+            max_rows: options.max_rows,
+        };
+        let program = exec::plan(&stmt, &params, limits)?;
+        let late_trails = shape::late_trails(&program);
+        let Program { columns, lists, .. } = program;
         let query = Arc::new(Compiled {
             lists,
             text: text.to_owned(),
-            params: params.clone(),
-            options: QueryOptions {
-                max_rows: options.max_rows,
-            },
+            params,
+            options: limits,
+            budgets: options.budgets,
             columns,
             unsupported: shape::unsupported(&stmt),
             reads: Reads::of(&stmt),
-            late_trails: shape::late_trails(&stmt),
+            late_trails,
             stmt,
         });
-        let (data, work) = evaluate(&query, snapshot)?;
+        let (data, work, _) = evaluate(&query, snapshot, None)?;
         let mut stats = StandingStats::new(UpdateMode::Build);
         stats.work = work;
         let me = Inner {
@@ -784,22 +889,16 @@ impl StandingQuery {
     /// last full evaluation in this query's history (at least 4096 units) stops and rebuilds
     /// with the reason; a query that standing queries do not maintain is evaluated from
     /// scratch (mode `Rebuild`, the construct as the reason), and so is a version on which a step
-    /// has more complete rows than [`StandingOptions::max_rows`]. Errors like [`super::query`] on
+    /// has more complete rows than [`StandingOptions::max_rows`], or on which going through every match
+    /// takes too long. If nothing has changed that such a query reads, it keeps its result (mode
+    /// `Incremental`, no work). Errors like [`super::query`] on
     /// the target, and the standing query is unchanged.
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let inner = &self.inner;
         let me = &inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let query = &inner.query;
         let changed = changed(me, target, &path, &query.reads);
         let mut stats = StandingStats::new(UpdateMode::Incremental);
@@ -807,16 +906,26 @@ impl StandingQuery {
         stats.changed_nodes = changed.nodes.len() as u64;
         stats.changed_edges = changed.edges.len() as u64;
         let state = match &inner.data {
+            // The rows depend on nothing else than what the query reads.
+            Data::Recomputed { .. } if changed.is_empty() => {
+                return Ok(self.derived(
+                    target,
+                    inner.data.clone(),
+                    (Vec::new(), Vec::new()),
+                    stats,
+                    inner.fresh_work,
+                ));
+            }
             Data::Recomputed { reason, .. } => {
                 let reason = format!("the previous version was evaluated from scratch: {reason}");
-                return self.rebuild(target, stats, reason);
+                return self.rebuild(target, stats, reason, None);
             }
             Data::Maintained(state) => state,
         };
         if self.policy == UpdatePolicy::Conservative
             && let Some(reason) = first_removal(&path, target, &query.reads)
         {
-            return self.rebuild(target, stats, reason);
+            return self.rebuild(target, stats, reason, None);
         }
         // Only from this version on, a query checks edges from before.
         let edges = [me, target].map(|s| s.edge_count() as u64);
@@ -826,10 +935,15 @@ impl StandingQuery {
                 "the graph now has the {min} edges that a trail of the query needs, so that the \
                  query checks properties of its relationships that can raise an error"
             );
-            return self.rebuild(target, stats, reason);
+            return self.rebuild(target, stats, reason, None);
         }
-        let budget = inner.fresh_work.max(MIN_BUDGET);
-        match self.update(state, target, &changed, budget, &mut stats) {
+        let budget = query
+            .budgets
+            .map_or_else(|| inner.fresh_work.max(MIN_BUDGET), |[update, _]| update);
+        // An evaluation from scratch can go on with the answers that the update has found.
+        let program = query.plan(&[])?;
+        program.kept.iter().for_each(Kept::note);
+        match self.update(state, &program, target, &changed, budget, &mut stats) {
             Ok(next) => Ok(next),
             Err(Stop::Matched) => unreachable!("only a probe stops at a match"),
             Err(Stop::Rows) => {
@@ -841,21 +955,26 @@ impl StandingQuery {
                     "the update's work exceeded its budget of {budget} units (the work of the \
                      last full evaluation, at least {MIN_BUDGET})"
                 );
-                self.rebuild(target, stats, reason)
+                self.rebuild(target, stats, reason, Some(&program))
+            }
+            Err(Stop::Everywhere(reason)) => {
+                self.rebuild(target, stats, reason.to_string(), Some(&program))
             }
             Err(Stop::Fail(e)) => {
                 // A fresh evaluation raises the error itself (the update evaluates what a fresh
                 // evaluation would); if it does not, its result is used.
                 let reason =
                     format!("the update met an error that a full evaluation does not: {e}");
-                self.rebuild(target, stats, reason)
+                self.rebuild(target, stats, reason, Some(&program))
             }
         }
     }
 
+    /// The version `target`, for which `program` is planned.
     fn update(
         &self,
         old: &State,
+        program: &Program<'_>,
         target: &Snapshot,
         changed: &Changed,
         budget: u64,
@@ -866,8 +985,15 @@ impl StandingQuery {
             done: 0,
             budget,
             seeds: 0,
+            whole: true,
         };
-        let moved = self.moved(old, target, changed, &mut work, stats);
+        // (Each version has its own answers of the subqueries that are the same for all rows.)
+        let asks = program.subs.iter().any(Option::is_some);
+        let earlier = asks.then(|| inner.query.plan(&old.answers)).transpose()?;
+        let programs = [earlier.as_ref().unwrap_or(program), program];
+        programs.iter().for_each(|p| p.allowed.set(budget));
+        let moved = self.moved(old, programs, target, changed, &mut work, stats);
+        let moved = moved.map_err(|stop| out_of_work(stop, &programs, &mut work));
         stats.work += work.done;
         stats.seeds += work.seeds;
         let (state, delta) = moved?;
@@ -875,50 +1001,79 @@ impl StandingQuery {
         let normal = |rows: &[state::Entry]| -> Vec<Values> {
             rows.iter().map(|(_, r)| state::normal(r, &names)).collect()
         };
-        let (added, removed) = state::difference(&normal(&delta.lost), &normal(&delta.gained));
+        let (added, removed) = state::difference(normal(&delta.lost), normal(&delta.gained));
         stats.added_rows = added.len() as u64;
         stats.removed_rows = removed.len() as u64;
-        Ok(StandingQuery {
+        let data = Data::Maintained(state);
+        Ok(self.derived(
+            target,
+            data,
+            (added, removed),
+            stats.clone(),
+            inner.fresh_work,
+        ))
+    }
+
+    /// The version `target` with `data`, which this one became, and the rows added and removed.
+    fn derived(
+        &self,
+        target: &Snapshot,
+        data: Data,
+        delta: (Vec<Values>, Vec<Values>),
+        stats: StandingStats,
+        fresh_work: u64,
+    ) -> Self {
+        let inner = &self.inner;
+        StandingQuery {
             inner: Arc::new(Inner {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 parent: Some(inner.id),
                 query: inner.query.clone(),
                 snapshot: target.clone(),
-                data: Data::Maintained(state),
-                delta: Some((added, removed)),
-                stats: stats.clone(),
-                fresh_work: inner.fresh_work,
+                data,
+                delta: Some(delta),
+                stats,
+                fresh_work,
             }),
             policy: self.policy,
-        })
+        }
     }
 
     /// The state `old` moved to `target`, and the rows of the result that it lost and gained:
     /// stage by stage, each with the rows that the one before lost and gained and with the
-    /// changed elements.
+    /// changed elements. `programs` are the query planned for the two versions.
     fn moved(
         &self,
         old: &State,
+        programs: [&Program<'_>; 2],
         target: &Snapshot,
         changed: &Changed,
         work: &mut Work,
         stats: &mut StandingStats,
     ) -> std::result::Result<(State, Delta), Stop> {
         let (source, query) = (&self.inner.snapshot, &self.inner.query);
-        let program = query.plan()?;
-        let (kinds, names) = (program.kinds(), target.names());
+        let program = programs[1];
+        let kinds = program.kinds_for_all(target);
+        let names = target.names();
         let (before, after) = (source.with_lookups(&kinds), target.with_lookups(&kinds));
         let views = [
             HandleView::new(source, &before, &names),
             HandleView::new(target, &after, &names),
         ];
-        let [old_cx, new_cx] = views.each_ref().map(|view| Cx {
-            view,
+        let [old_cx, new_cx] = [0, 1].map(|i| Cx {
+            view: &views[i],
             params: &query.params,
-            program: Some(&program),
+            program: Some(programs[i]),
         });
-        let union = shape::union(&program);
-        let planned = Planned::new(&program, union.as_ref(), &names, target.is_directed());
+        let versions = [source, target];
+        let marked = subqueries::mark([&old_cx, &new_cx], query, changed, versions, work)?;
+        let changed = marked.as_ref().unwrap_or(changed);
+        // What the rows have of the answers that are the same for all of them is from before: it would have
+        // stopped otherwise. (One within another may have changed all the same.)
+        let asked = program.answers();
+        program.keep(&old.answers);
+        let union = shape::union(program);
+        let planned = Planned::new(program, union.as_ref(), &names, target.is_directed());
         let limit = query.options.max_rows;
         let clean = |v: &V| !touches(v, changed, &views[1]);
         let touched = HashSet::new();
@@ -926,6 +1081,7 @@ impl StandingQuery {
             parts: Vec::with_capacity(old.parts.len()),
             union: None,
             pages: old.pages.clone(),
+            answers: Vec::new(),
         };
         let mut result = Delta::default();
         let mut rows = [Vec::new(), Vec::new()];
@@ -982,6 +1138,8 @@ impl StandingQuery {
                 };
                 stats.delta_rows += (lost.len() + gained.len()) as u64;
                 let (body, moves) = was.body.update(ctx, &old_cx, &new_cx, lost, gained)?;
+                work.subqueries(&old_cx)?;
+                work.subqueries(&new_cx)?;
                 stats.copied_blocks += moves.copies;
                 stats.affected_groups += moves.groups;
                 let pages = [&was.body, &body].map(|body| Page::new(body, ctx.ret));
@@ -1008,11 +1166,29 @@ impl StandingQuery {
             state.union = Some(body);
         }
         state.check_results(&planned, limit)?;
+        let now = old.answers.iter().zip(asked).zip(program.answers());
+        let now = now.map(|((old, asked), now)| match (old, asked) {
+            // (Those from before are lists that rows hold already.)
+            (Some(Some(was)), Some(Some(is)))
+                if state::rows(slice::from_ref(was), slice::from_ref(&is)).is_eq() =>
+            {
+                old.clone()
+            }
+            _ => now,
+        });
+        state.answers = now.collect();
         Ok((state, result))
     }
 
-    fn rebuild(&self, target: &Snapshot, stats: StandingStats, reason: String) -> Result<Self> {
-        let (data, work) = evaluate(&self.inner.query, target)?;
+    fn rebuild(
+        &self,
+        target: &Snapshot,
+        mut stats: StandingStats,
+        reason: String,
+        program: Option<&Program<'_>>,
+    ) -> Result<Self> {
+        let (data, work, spared) = evaluate(&self.inner.query, target, program)?;
+        stats.work -= spared;
         Ok(self.replaced(target, stats, reason, data, work))
     }
 
@@ -1038,7 +1214,7 @@ impl StandingQuery {
         let names = target.names();
         let old = normal_rows(&inner.data, &names);
         let new = normal_rows(&data, &names);
-        let (added, removed) = state::difference(&old, &new);
+        let (added, removed) = state::difference(old, new);
         stats.added_rows = added.len() as u64;
         stats.removed_rows = removed.len() as u64;
         let fresh_work = if matches!(data, Data::Maintained(_)) {
@@ -1046,19 +1222,7 @@ impl StandingQuery {
         } else {
             inner.fresh_work
         };
-        StandingQuery {
-            inner: Arc::new(Inner {
-                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-                parent: Some(inner.id),
-                query: inner.query.clone(),
-                snapshot: target.clone(),
-                data,
-                delta: Some((added, removed)),
-                stats,
-                fresh_work,
-            }),
-            policy: self.policy,
-        }
+        self.derived(target, data, (added, removed), stats, fresh_work)
     }
 
     /// The rows that appeared (`added`) and disappeared (`removed`) from this version's result
@@ -1096,7 +1260,7 @@ impl StandingQuery {
         } else {
             let old = normal_rows(&a.data, &names);
             let new = normal_rows(&b.data, &names);
-            state::difference(&old, &new)
+            state::difference(old, new)
         };
         let values = |rows: Vec<Values>| -> Vec<Vec<Value>> {
             rows.iter()
@@ -1113,16 +1277,10 @@ impl StandingQuery {
 
     /// The changes along `versions`, each a descendant of (or the same as) the one before, the
     /// first of this version: for each, [`StandingQuery::changes`] from the version before
-    /// (this one for the first) to [`StandingQuery::at`] that version. Errors like `at`.
+    /// (this one for the first) to [`StandingQuery::at`] that version. Errors like `at`, and names the
+    /// version at which it failed ([`Error::AtVersion`]).
     pub fn timeline(&self, versions: &[Snapshot]) -> Result<Vec<QueryChanges>> {
-        let mut current = self.clone();
-        let mut out = Vec::with_capacity(versions.len());
-        for v in versions {
-            let next = current.at(v)?;
-            out.push(current.changes(&next)?);
-            current = next;
-        }
-        Ok(out)
+        crate::spans::timeline(self, versions, Self::at, Self::changes)
     }
 
     /// The result: equal to [`super::query`] of the text on this version. `O(rows)` (plus
@@ -1157,14 +1315,14 @@ impl StandingQuery {
         &self.inner.query.text
     }
 
-    /// The query's parameters.
+    /// The query's parameters, by their names without `$`.
     pub fn params(&self) -> &BTreeMap<String, Value> {
         &self.inner.query.params
     }
 
     /// Whether [`StandingQuery::at`] maintains this result incrementally (`false` for a query
-    /// with constructs evaluated from scratch on every version, while a step has more rows than
-    /// the row limit, and while a maintained evaluation raises an error that the query skips).
+    /// with constructs evaluated from scratch, while a step has more rows than the row limit, while
+    /// going through every match takes too long, and while a maintained evaluation raises an error that the query skips).
     pub fn is_maintained(&self) -> bool {
         matches!(self.inner.data, Data::Maintained(_))
     }
@@ -1226,13 +1384,12 @@ fn touches(v: &V, changed: &Changed, view: &HandleView<'_>) -> bool {
         V::Node(n) => changed.node(*n),
         V::Edge(a, b) => changed.node(*a) || changed.node(*b) || changed.edge(view.key(*a, *b)),
         V::Path(path) => {
-            path.nodes.iter().any(|&n| changed.node(n))
-                || path
-                    .edges
-                    .iter()
-                    .any(|&(a, b)| changed.edge(view.key(a, b)))
+            changed.node(path.start)
+                || path.links.back().any(|link| {
+                    changed.node(link.node) || changed.edge(view.key(link.edge.0, link.edge.1))
+                })
         }
-        V::List(items) => items.iter().any(|x| touches(x, changed, view)),
+        V::List(items) => items.items().iter().any(|x| touches(x, changed, view)),
         V::Map(map) => map.values().any(|x| touches(x, changed, view)),
         _ => false,
     }
@@ -1250,7 +1407,7 @@ fn page_rows(data: &Data) -> Vec<Values> {
             });
             rows.collect()
         }
-        Data::Recomputed { rows, .. } => rows.clone(),
+        Data::Recomputed { rows, .. } => rows.to_vec(),
     }
 }
 
@@ -1276,12 +1433,147 @@ pub fn standing_query(
 mod tests {
     use super::*;
     use crate::Graph;
+    use crate::query::{links, query};
 
     #[test]
     fn standing_queries_are_send_and_sync() {
         fn check<T: Send + Sync>() {}
         check::<StandingQuery>();
         check::<QueryChanges>();
+    }
+
+    /// What an update finds goes on from the trails that are there: a link for every new relationship, also if the
+    /// chain grows node by node, for every match, group, and path with a name.
+    #[test]
+    fn matches_of_an_update_share_the_trails_that_are_there() {
+        let n = 200;
+        let mut g = Graph::directed();
+        g.add_node("n000").unwrap();
+        g.set_node_attr("n000", "k", 0).unwrap();
+        let grow = |g: &mut Graph, i: usize| {
+            g.add_node(&format!("n{i:03}")).unwrap();
+            g.add_edge(&format!("n{:03}", i - 1), &format!("n{i:03}"), 1)
+                .unwrap();
+        };
+        (1..=n).for_each(|i| grow(&mut g, i));
+        let mut versions = vec![g.commit("chain")];
+        for i in n + 1..=n + 40 {
+            grow(&mut g, i);
+            versions.push(g.commit("longer"));
+        }
+        for i in 0..40 {
+            // Leaves beside the end, and a branch in the middle that brings three matches at once.
+            let (end, middle) = (format!("n{:03}", n + 40), format!("n{:03}", 100 + i));
+            for (from, to) in [
+                (&end, "leaf"),
+                (&middle, "x"),
+                (&format!("x{i}"), "y"),
+                (&format!("y{i}"), "z"),
+            ] {
+                g.add_node(&format!("{to}{i}")).unwrap();
+                g.add_edge(from, &format!("{to}{i}"), 1).unwrap();
+            }
+            versions.push(g.commit("leaves"));
+        }
+        for (text, trails) in [
+            ("MATCH (a {k: 0})-[*]->(b) RETURN b", 1),
+            // The path and the list are the links of the key.
+            ("MATCH p = (a {k: 0})-[*]->(b) RETURN p", 1),
+            ("MATCH (a {k: 0})-[r*]->(b) RETURN r, tail(r)", 1),
+            ("MATCH p = (a {k: 0})-[r*]->(b) RETURN r, p", 1),
+            ("MATCH (a {k: 0})-[*]->(b) RETURN count(b)", 1),
+            ("MATCH p = (a {k: 0})-[*]->(b) RETURN count(p), count(b)", 1),
+            ("MATCH (a {k: 0})-[r*]->(b) RETURN count(r), count(b)", 1),
+            (
+                "MATCH p = (a {k: 0})-[*]->(b) RETURN p ORDER BY length(p) DESC",
+                1,
+            ),
+            // A `WITH` has no key of its own, and the list of the stage before stays the same.
+            (
+                "MATCH (a {k: 0})-[r*]->(b) WITH r, b RETURN r ORDER BY size(r) DESC",
+                1,
+            ),
+        ] {
+            let before = links::probes::links();
+            let mut moved = StandingQuery::build(&versions[0], text, &BTreeMap::new())
+                .unwrap()
+                .with_policy(UpdatePolicy::Dynamic);
+            for (i, s) in versions.iter().enumerate().skip(1) {
+                moved = moved.at(s).unwrap();
+                assert_eq!(moved.mode(), UpdateMode::Incremental);
+                let nodes = s.node_count() - 1;
+                let held = links::probes::links() - before;
+                assert_eq!(held, (trails * nodes) as isize, "{text}, version {i}");
+            }
+            assert_eq!(
+                moved.result(),
+                query(versions.last().unwrap(), text, &BTreeMap::new()).unwrap()
+            );
+            drop(moved);
+            assert_eq!(links::probes::links(), before, "{text}");
+        }
+    }
+
+    /// The key begins behind the first relationship of this pattern, and a path cannot: two chains.
+    #[test]
+    fn a_path_that_begins_before_the_trail_has_links_of_its_own() {
+        let n = 200;
+        let mut g = Graph::directed();
+        g.add_node_with_attrs("n000", [("k", 0.into())]).unwrap();
+        for i in 0..n {
+            g.add_node(&format!("n{:03}", i + 1)).unwrap();
+            g.add_edge(&format!("n{i:03}"), &format!("n{:03}", i + 1), 1)
+                .unwrap();
+        }
+        let before = links::probes::links();
+        let text = "MATCH p = (a {k: 0})-->(c)-[*0..]->(b) RETURN p";
+        let built = StandingQuery::build(&g.commit(""), text, &BTreeMap::new()).unwrap();
+        assert_eq!(built.row_count(), n);
+        assert_eq!(links::probes::links() - before, (n + n - 1) as isize);
+    }
+
+    /// The matches of a chain hold a link for every relationship, not all of their trails.
+    #[test]
+    fn matches_share_the_beginnings_of_their_trails() {
+        for n in [300, 600] {
+            let mut g = Graph::directed();
+            for i in 0..=n {
+                g.add_node(&format!("n{i:03}")).unwrap();
+            }
+            for i in 0..n {
+                g.add_edge(&format!("n{i:03}"), &format!("n{:03}", i + 1), 1)
+                    .unwrap();
+            }
+            g.set_node_attr("n000", "k", 0).unwrap();
+            let first = g.commit("");
+            g.remove_edge(&format!("n{:03}", n - 1), &format!("n{n:03}"))
+                .unwrap();
+            let second = g.commit("");
+            for (text, trails) in [
+                ("MATCH (a {k: 0})-[*]->(b) RETURN b", 1),
+                ("MATCH p = (a {k: 0})-[*]->(b) RETURN p", 1),
+                ("MATCH (a {k: 0})-[r*]->(b) RETURN r", 1),
+                (
+                    "MATCH p = (a {k: 0})-[r*]->(b) RETURN r, relationships(p)",
+                    1,
+                ),
+            ] {
+                let before = links::probes::links();
+                let built = StandingQuery::build(&first, text, &BTreeMap::new()).unwrap();
+                assert_eq!(built.row_count(), n);
+                let held = links::probes::links() - before;
+                assert_eq!(held, (trails * n) as isize, "{text}");
+                let moved = built
+                    .with_policy(UpdatePolicy::Dynamic)
+                    .at(&second)
+                    .unwrap();
+                assert_eq!(moved.mode(), UpdateMode::Incremental);
+                assert_eq!(moved.row_count(), n - 1);
+                assert_eq!(links::probes::links() - before, held, "{text}");
+                drop((built, moved));
+                assert_eq!(links::probes::links(), before, "{text}");
+            }
+        }
     }
 
     #[test]

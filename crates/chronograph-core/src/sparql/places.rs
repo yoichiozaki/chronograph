@@ -257,7 +257,7 @@ fn note(index: &mut Tree<()>, hash: [u32; 2], place: &[Handle], there: bool) {
 }
 
 /// The labels of the blank nodes in the triple term with the node ID `id`, if it is one.
-fn blanks_in(id: &str) -> HashSet<Arc<str>> {
+pub(super) fn blanks_in(id: &str) -> HashSet<Arc<str>> {
     let mut labels = HashSet::new();
     if id.starts_with("<<(")
         && let Ok(term) = Term::from_node_id(id)

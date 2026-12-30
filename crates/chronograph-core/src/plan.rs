@@ -17,6 +17,10 @@ pub struct QueryPlan {
     pub maintained: bool,
     /// Why not: the reason that the statistics of the standing query give.
     pub reason: Option<String>,
+    /// Of a query that is maintained: the steps of its subqueries from which no relationship of their patterns leads
+    /// to a variable from outside, each as `(x) in EXISTS { ... }`. A change that such a step can bind may concern
+    /// every row, so it makes the standing query evaluate the version from scratch.
+    pub rebuilds: Vec<String>,
 }
 
 /// One step of a [`QueryPlan`].
@@ -47,17 +51,38 @@ pub struct PlanStep {
 
 impl fmt::Display for QueryPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // (On a list of its own: steps nest as deep as a query does.)
-        let mut open: Vec<(usize, &PlanStep)> = self.steps.iter().rev().map(|s| (0, s)).collect();
-        while let Some((depth, step)) = open.pop() {
+        for (depth, step) in nested(&self.steps) {
             writeln!(f, "{:1$}{step}", "", 2 * depth)?;
-            open.extend(step.steps.iter().rev().map(|s| (depth + 1, s)));
         }
         match &self.reason {
-            None => write!(f, "standing query: maintained"),
-            Some(reason) => write!(f, "standing query: not maintained, {reason}"),
+            None => write!(f, "standing query: maintained")?,
+            Some(reason) => write!(f, "standing query: not maintained, {reason}")?,
         }
+        if !self.rebuilds.is_empty() {
+            let each = match self.rebuilds.len() {
+                1 => "this step",
+                _ => "one of these steps",
+            };
+            write!(
+                f,
+                ", but evaluated from scratch after every change that {each} can bind:"
+            )?;
+        }
+        self.rebuilds
+            .iter()
+            .try_for_each(|step| write!(f, "\n  {step}"))
     }
+}
+
+/// `steps` and all steps inside them in the order of their lines, each with its depth.
+pub(crate) fn nested(steps: &[PlanStep]) -> impl Iterator<Item = (usize, &PlanStep)> {
+    // (On a list of its own: steps nest as deep as a query does.)
+    let mut open: Vec<(usize, &PlanStep)> = steps.iter().rev().map(|s| (0, s)).collect();
+    std::iter::from_fn(move || {
+        let (depth, step) = open.pop()?;
+        open.extend(step.steps.iter().rev().map(|s| (depth + 1, s)));
+        Some((depth, step))
+    })
 }
 
 /// The line of the step, without the steps that it consists of.

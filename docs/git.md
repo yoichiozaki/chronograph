@@ -19,7 +19,7 @@ and needs no files. [Six merges](alternatives.md#merges) show where Git and othe
 ```sh
 git config merge.chronograph.name "merge of graphs"
 git config merge.chronograph.driver "python -m chronograph merge --path=%P %A %O %B"
-git config diff.chronograph.textconv "python -m chronograph text"
+git config diff.chronograph.textconv "python -m chronograph text --"
 ```
 
 and in the file `.gitattributes`:
@@ -54,7 +54,7 @@ order, the layout, the prefixes or the comments is no change of the graph and sh
 ```
 
 Git asks for the text of each version alone, so the lines do not use the prefixes of the file: another prefix
-would change all of them. With `python -m chronograph text --compact` as the `textconv` they do, and are
+would change all of them. With `python -m chronograph text --compact --` as the `textconv` they do, and are
 shorter (`ex:leo ex:age "8"^^xsd:integer .`). A version that is no graph, because of a syntax error or of the
 markers of a conflict, is shown as it is, and so is a `.chrono` file that is no snapshot, such as a pointer of
 Git LFS.
@@ -102,12 +102,16 @@ lines, and JSON has none.) The options `--ours`, `--theirs` and
 
 **Shapes.** What two branches do can also be wrong together only: two addresses where one is allowed, or a link to
 something whose type has changed. With `--shapes`, the command validates the merge with [SHACL](shacl.md), and a
-violation that neither side had is a conflict as well (for snapshot files too, if the merged graph holds RDF;
-if it does not, the option is an error):
+violation that neither side had is a conflict as well. Snapshot files must hold RDF then, without weights or attributes
+of nodes, or the option is an error:
 
 ```sh
 git config merge.chronograph.driver "python -m chronograph merge --shapes shapes.ttl --path=%P %A %O %B"
 ```
+
+If the shapes [import others](shacl.md#shapes-graphs-that-import-others) with `owl:imports`, give each with
+`--shapes-import IRI=FILE`. The command names an import that is missing on the standard error, and validates
+without it.
 
 **What the file looks like.** The text that comes out is the first one of these that says what the merge says:
 
@@ -126,13 +130,19 @@ The byte order mark and the line ends are those of the current branch.
 
 RDF/XML and JSON-LD have no statements of their own in the text, so the second one is left out for them. Where both
 sides have changed the same lines, the file is written anew, or has the text of one side, and comments can be lost.
-A file that a program has written loses nothing by that. A snapshot file keeps the message and the timestamp of the
-current branch.
+A snapshot file keeps the message and the timestamp of the
+current branch. If all three snapshots can be written as RDF, nodes follow the merged triples: a node stays
+as long as a triple needs it and disappears with its last triple.
 
 If one of the files is no graph, because of a syntax error, say, Git's own merge of the lines is used, with its
 markers. Any other error, such as shapes that cannot be read or a `--format` that does not exist, stops the merge.
 
 ### JSON-LD
+
+A key such as `"note"` that the context does not map has no meaning in RDF. Only a merge of
+the lines can combine such edits. If that fails, the command warns once about omissions in the
+two inputs and says whose text it kept, or that the omitted data was lost in a rewrite.
+Changes to such keys alone do not produce RDF conflicts, even if both sides edited the same key.
 
 If the two branches have changed different places of a file, Git can usually merge the lines, and the layout stays.
 If they have changed the same lines, `merge` mostly has to write the whole graph anew, and says so. Then it uses the
@@ -150,7 +160,7 @@ themselves included. The last `=` ends the URL. A context that the files need an
 there is none. So `*.jsonld` has a driver of its own in Git:
 
 ```sh
-git config diff.chronograph-jsonld.textconv "python -m chronograph text --contexts https://zoo.example/terms=contexts/terms.json"
+git config diff.chronograph-jsonld.textconv "python -m chronograph text --contexts https://zoo.example/terms=contexts/terms.json --"
 git config merge.chronograph-jsonld.driver "python -m chronograph merge --contexts https://zoo.example/terms=contexts/terms.json --path=%P %A %O %B"
 ```
 
@@ -183,7 +193,7 @@ is acceptable. For hand-edited files we recommend only the diff, as above.
 |---|---|
 | `text [--compact \| --context] FILE` | Prints the graph with a line per statement, in a fixed order. For a snapshot file, a line per node and edge. `--compact` shortens IRIs with the prefixes of the file. `--context` writes [JSON-LD](#json-ld) instead. A file that is no graph is printed as it is, with the reason on the standard error. |
 | `diff OLD NEW` | Prints the lines of `text` that only one of the two files has. |
-| `merge [-p] [--ours \| --theirs \| --union] [--shapes FILE] [--path NAME] CURRENT BASE OTHER` | Merges what `OTHER` has changed since `BASE` into `CURRENT`, or prints the result with `-p`. The exit status is the number of conflicts, at most 127, and 129 if the command failed. `--path` is the name for messages and for the format, as Git gives the command files with other names. |
+| `merge [-p] [--ours \| --theirs \| --union] [--shapes FILE [--shapes-import IRI=FILE]...] [--path NAME] CURRENT BASE OTHER` | Merges what `OTHER` has changed since `BASE` into `CURRENT`, or prints the result with `-p`. The exit status is the number of conflicts, at most 127, and 129 if the command failed. `--path` is the name for messages and for the format, as Git gives the command files with other names. |
 
 All of them take `--format` for files whose names do not tell their format, `--base` for the IRI against
 which relative IRIs are resolved, and `--contexts URL=FILE` and `--expand-context FILE` for

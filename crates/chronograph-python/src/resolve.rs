@@ -4,11 +4,12 @@ use chronograph_core as core;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyMapping, PyString};
+use pyo3::types::PyString;
 
 use crate::attrs::{map_value, to_value};
 use crate::cancel::{Compute, Failure, Objects, program};
-use crate::{IntoPyResult, check_weight, conflict_tuple, exc, quoted, rule, type_name};
+use crate::diff::rule;
+use crate::{IntoPyResult, check_weight, conflict_tuple, exc, quoted, type_name};
 
 /// What the argument says.
 pub(crate) enum Resolve {
@@ -36,6 +37,18 @@ fn side(name: &Bound<'_, PyString>, what: &str) -> PyResult<core::Resolution> {
         "theirs" => Ok(core::Resolution::Theirs),
         other => Err(exc::InvalidValueError::new_err((format!(
             "{what}, not {}",
+            quoted(other)
+        ),))),
+    }
+}
+
+/// The argument ``times`` of the functions that replay commits.
+pub(crate) fn times(name: &str) -> PyResult<core::Times> {
+    match name {
+        "keep" => Ok(core::Times::Keep),
+        "move" => Ok(core::Times::Move),
+        other => Err(exc::InvalidValueError::new_err((format!(
+            "times must be 'keep' or 'move', not {}",
             quoted(other)
         ),))),
     }
@@ -143,7 +156,7 @@ fn ask(
         let objects = Objects::default();
         if multigraph
             && matches!(conflict, core::Conflict::Attribute { v: Some(_), .. })
-            && value.cast::<PyMapping>().is_ok()
+            && crate::arg::is_mapping(&value)?
         {
             map_value(&value, 0, &objects, true)
         } else {

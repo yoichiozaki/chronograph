@@ -1,11 +1,13 @@
 //! Datasets (sets of quads), canonical N-Quads, RDFC-1.0 canonicalization and the stable blank
 //! node labels of parsed snapshots.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::GraphSelection;
 use super::canon::{self, Budget, HashAlgorithm, default_work_limit};
-use super::term::{Quad, Term, Triple, write_quad};
+use super::term::{Quad, Term, write_quad};
 use crate::cancel;
 use crate::error::Result;
 use crate::sha256::{Sha256, hex};
@@ -113,6 +115,36 @@ impl Dataset {
         names
     }
 
+    /// Keep this dataset or merge the selected graphs into one default graph.
+    pub fn select_graph(&self, graph: GraphSelection) -> Cow<'_, Dataset> {
+        if matches!(graph, GraphSelection::Dataset) {
+            return Cow::Borrowed(self);
+        }
+        // Graph name sorts last, so the projected triples stay sorted.
+        let mut quads: Vec<_> = self
+            .quads
+            .iter()
+            .filter_map(|q| {
+                cancel::poll();
+                graph.contains(q.graph()).then(|| Quad {
+                    graph: None,
+                    ..q.clone()
+                })
+            })
+            .collect();
+        quads.dedup();
+        Cow::Owned(Dataset { quads })
+    }
+
+    /// RDFC-1.0 canonicalization after [`Self::select_graph`].
+    pub fn canonicalize_graph(
+        &self,
+        options: &CanonicalOptions,
+        graph: GraphSelection,
+    ) -> Result<Canonical> {
+        self.select_graph(graph).canonicalize(options)
+    }
+
     /// Number of distinct blank nodes (also inside triple terms and as graph names).
     pub fn blank_node_count(&self) -> usize {
         canon::count_blank_nodes(&self.quads)
@@ -131,7 +163,7 @@ impl Dataset {
     /// RDFC-1.0 canonicalization. `LimitExceeded` when the work limit is reached.
     pub fn canonicalize(&self, options: &CanonicalOptions) -> Result<Canonical> {
         let limit = options
-            .work_limit
+            .max_work
             .unwrap_or_else(|| default_work_limit(self.blank_node_count()));
         let mut budget = Budget::new(limit);
         let refs: Vec<&Quad> = self.quads.iter().collect();
@@ -196,7 +228,7 @@ pub struct CanonicalOptions {
     /// The hash algorithm (SHA-256 by default).
     pub hash: HashAlgorithm,
     /// The work limit; `None` for [`canon::default_work_limit`] of the dataset's blank nodes.
-    pub work_limit: Option<u64>,
+    pub max_work: Option<u64>,
 }
 
 /// The result of RDFC-1.0 canonicalization.
@@ -231,41 +263,16 @@ impl Canonical {
 }
 
 fn relabel_term(t: &Term, names: &HashMap<Arc<str>, Arc<str>>) -> Term {
-    match t {
-        Term::BlankNode(b) => Term::blank_unchecked(names[b.label_arc()].clone()),
-        Term::Triple(tr) => {
-            let mut any = false;
-            for_each_blank_in_term(t, &mut |_| any = true);
-            if !any {
-                return t.clone();
-            }
-            Term::from(Triple::unchecked(
-                relabel_term(tr.subject(), names),
-                tr.predicate().clone(),
-                relabel_term(tr.object(), names),
-            ))
-        }
-        _ => t.clone(),
-    }
-}
-
-pub(crate) fn for_each_blank_in_term(t: &Term, f: &mut dyn FnMut(&Arc<str>)) {
-    match t {
-        Term::BlankNode(b) => f(b.label_arc()),
-        Term::Triple(tr) => {
-            for_each_blank_in_term(tr.subject(), f);
-            for_each_blank_in_term(tr.object(), f);
-        }
-        _ => {}
-    }
+    let mut new = |label: &Arc<str>| Some(Term::blank_unchecked(names[label].clone()));
+    t.map_blanks(&mut new).into_owned()
 }
 
 /// Calls `f` with the label of every blank node of a quad, also inside triple terms.
-fn for_each_blank(q: &Quad, f: &mut dyn FnMut(&Arc<str>)) {
-    for_each_blank_in_term(&q.subject, f);
-    for_each_blank_in_term(&q.object, f);
+fn for_each_blank<'q>(q: &'q Quad, f: &mut dyn FnMut(&'q Arc<str>)) {
+    q.subject.for_each_blank(f);
+    q.object.for_each_blank(f);
     if let Some(g) = &q.graph {
-        for_each_blank_in_term(g, f);
+        g.for_each_blank(f);
     }
 }
 
@@ -296,38 +303,14 @@ pub(crate) fn relabel_quad(q: &Quad, names: &HashMap<Arc<str>, Arc<str>>) -> Qua
     }
 }
 
-/// Whether a term is or contains a blank node.
-fn has_blank(t: &Term) -> bool {
-    match t {
-        Term::BlankNode(_) => true,
-        Term::Triple(tr) => has_blank(tr.subject()) || has_blank(tr.object()),
-        _ => false,
-    }
-}
-
 /// Whether a quad mentions a blank node (also inside a triple term or as its graph name).
 pub(crate) fn quad_has_blank(q: &Quad) -> bool {
-    has_blank(&q.subject) || has_blank(&q.object) || q.graph.as_ref().is_some_and(has_blank)
-}
-
-fn blank_labels<'q>(t: &'q Term, out: &mut Vec<&'q Arc<str>>) {
-    match t {
-        Term::BlankNode(b) => out.push(b.label_arc()),
-        Term::Triple(tr) => {
-            blank_labels(tr.subject(), out);
-            blank_labels(tr.object(), out);
-        }
-        _ => {}
-    }
+    q.subject.has_blank() || q.object.has_blank() || q.graph.as_ref().is_some_and(Term::has_blank)
 }
 
 /// Appends the labels of the blank nodes of a quad, also of those inside triple terms.
 pub(crate) fn quad_labels<'q>(q: &'q Quad, out: &mut Vec<&'q Arc<str>>) {
-    blank_labels(&q.subject, out);
-    blank_labels(&q.object, out);
-    if let Some(g) = &q.graph {
-        blank_labels(g, out);
-    }
+    for_each_blank(q, &mut |label| out.push(label));
 }
 
 /// The digits of a component's hash that are in the labels of its blank nodes.
@@ -352,7 +335,7 @@ impl Component {
 /// The components of the blank nodes of `quads` (a set of quads that all mention blank nodes),
 /// in the order of their first quads, each canonicalized with RDFC-1.0. The work limit (`None`
 /// for the default) bounds all the canonicalizations.
-pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec<Component>> {
+pub(crate) fn components(quads: &[&Quad], max_work: Option<u64>) -> Result<Vec<Component>> {
     let mut index: HashMap<&Arc<str>, usize> = HashMap::new();
     let mut nodes: Vec<&Arc<str>> = Vec::new();
     let mut parent: Vec<usize> = Vec::new();
@@ -381,7 +364,7 @@ pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec
         }
         quad_node.push(first.expect("every quad mentions a blank node"));
     }
-    let mut budget = Budget::new(work_limit.unwrap_or_else(|| default_work_limit(parent.len())));
+    let mut budget = Budget::new(max_work.unwrap_or_else(|| default_work_limit(parent.len())));
     // Components in order of their first quad, each with its label if it has only one.
     let mut size = vec![0usize; parent.len()];
     for n in 0..parent.len() {
@@ -459,6 +442,14 @@ pub(crate) fn parse_stable_label(label: &str) -> Option<(&str, usize, Option<usi
     (stable_label(key, copy, node) == label).then_some((key, copy, node))
 }
 
+/// Whether `label` is one that [`stable_labels`] can give, so that it follows from the content of a
+/// document.
+pub(crate) fn is_content_label(label: &str) -> bool {
+    let hex = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+    parse_stable_label(label)
+        .is_some_and(|(key, _, _)| matches!(key.len(), 32 | 64) && key.bytes().all(hex))
+}
+
 /// Stable labels for the blank nodes of `quads` (a set of quads that all mention blank
 /// nodes), invariant under isomorphism.
 ///
@@ -472,9 +463,9 @@ pub(crate) fn parse_stable_label(label: &str) -> Option<(&str, usize, Option<usi
 /// did not change. The work limit (`None` for the default) bounds all the canonicalizations.
 pub(crate) fn stable_labels(
     quads: &[&Quad],
-    work_limit: Option<u64>,
+    max_work: Option<u64>,
 ) -> Result<HashMap<Arc<str>, Arc<str>>> {
-    let done = components(quads, work_limit)?;
+    let done = components(quads, max_work)?;
     // Copies (isomorphic components) and short-key collisions.
     let mut copies: HashMap<&str, usize> = HashMap::new();
     let mut copy_number = Vec::with_capacity(done.len());
@@ -587,7 +578,7 @@ pub(crate) fn for_each_blank_in_id(id: &str, f: &mut dyn FnMut(&Arc<str>)) {
     if (id.starts_with("_:") || id.starts_with("<<("))
         && let Ok(term) = Term::from_node_id(id)
     {
-        for_each_blank_in_term(&term, f);
+        term.for_each_blank(f);
     }
 }
 
@@ -629,9 +620,9 @@ pub(crate) struct Labelled<'q> {
 
 impl<'q> Labelled<'q> {
     /// Labels the blank nodes of `quads` (sorted, without duplicates; see [`stable_labels`]).
-    pub(crate) fn new(quads: &'q [Quad], work_limit: Option<u64>) -> Result<Labelled<'q>> {
+    pub(crate) fn new(quads: &'q [Quad], max_work: Option<u64>) -> Result<Labelled<'q>> {
         let (blank, ground) = split_blank(quads);
-        let names = stable_labels(&blank, work_limit)?;
+        let names = stable_labels(&blank, max_work)?;
         let mut blank: Vec<Quad> = blank.iter().map(|q| relabel_quad(q, &names)).collect();
         cancel::sort(&mut blank);
         Ok(Labelled { ground, blank })

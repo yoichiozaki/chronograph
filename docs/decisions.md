@@ -2191,7 +2191,7 @@ order.
     - **A trail binds its nodes in between only if a variable holds it**, since the query cannot read
       them otherwise. An attribute that changes on a hub then leaves the trails through it alone.
     - **Pattern predicates and `EXISTS` stay recomputed.** Their value depends on the absence of matches
-      anywhere in a condition; `OPTIONAL MATCH` with `IS NULL` expresses the common case.
+      anywhere in a condition; `OPTIONAL MATCH` with `IS NULL` expresses the common case. (Until decision 137.)
     - Rejected: an index for every attribute from the start (most are never asked for, and each costs
       about as much memory as the values); an estimate of the cost from statistics instead of starting
       over (it is wrong for the statements that matter, and the length of a run is already exact); a
@@ -4017,3 +4017,190 @@ order.
        an argument, which other users of the machine could read.
      - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
        it has seen, and sends a decision for each.
+134. **What people miss first, fourth part (0.5, #853, #895, #903, #904, #906, #939, #940, #946, #947, #953).**
+     - **Rules of one's own join the fixpoint of a profile, and see its triples only.** A second program that reads the entailments could
+       not feed them back: what `:uncle rdfs:range :Uncle` says about a derived `:uncle` would be missing. The relations with which the
+       profiles compute stay closed, because their names and columns must be free to change. A rule that derives triples cannot
+       negate what depends on triples, since each rule of a profile derives triples from triples: the program is not stratifiable
+       then, and says so.
+     - **What rules of one's own read of literals follows from their bodies (#940).** The profile derives the types of literals and their
+       differences only where a rule can read them, and it did not know the added rules. Now each of their atoms that reads one gives a
+       rule that derives it, restricted by the other atoms of the body. Differences are derived for rules that name
+       `owl:differentFrom`, not for every rule with a variable in the place of the predicate: there is a pair for every two different literals,
+       so `t(X, P, Y)` would reach ten million facts with 3,200 literals, and whoever writes it means the data.
+     - **A `SERVICE` inside `EXISTS` is written anew with the values in it (#939).** `EXISTS` puts the values of a solution into its pattern,
+       also where a join does not reach, under `MINUS` and in filters. `VALUES` behind the pattern is a join. Elsewhere the text of the
+       query goes to the service as it is, and `VALUES` follows.
+     - **A fact `t(S, P, O)` with a value that no RDF term is does not hold**, and is no error, because whether a rule gives one depends on
+       the data. A constant of this kind in the head is an error, since no data can make it right.
+     - **`max_updates` bounds the exact repair only, by 10,000 as long as nobody says otherwise.** Without a limit, twelve correspondences
+       that exclude each other took six seconds. The exact repairs that we have measured take about four updates for each unsatisfiable
+       class, at most 478, and the greedy repair takes at least one for each correspondence, 1,197 for the anatomies of the mouse
+       and of man. So 1,000 would have ended some exact repairs before they were dearer than the greedy one.
+     - **Integer programs are for small programs with a proof.** The order of the search is fixed and rounding is its only heuristic,
+       without cutting planes, presolve or threads, so each step has the certificate of a linear program and the counts are the
+       same everywhere. Large programs belong to SCIP and HiGHS, whose plans can be checked here. An optimum of integers belongs
+       to no basis, so it has no duals and no ranges, instead of those of one of its linear programs, which would answer another
+       question. There is no limit of nodes by default: a call without an answer after some number of nodes would be an
+       error for programs that need more, and calls can be stopped.
+     - **What explains a result of SHACL is computed when somebody asks**, and not kept beside it, because few results are ever explained and
+       the shapes inside can be many. It consists of results, so a negation has none: there a node conforms that should not, and
+       SHACL has no result for that. In a recursive shape, an explanation never leads back to what it explains.
+     - **Imports of shapes come from the caller**, as contexts of JSON-LD do, and a missing one is told and no error, because a shapes
+       graph often names a vocabulary that has no shapes. If the shapes are not well-formed, the error names what is missing.
+     - **`store` and the transfers stay fast and look for no holes; `verify` and `repair` do (#895).** To check on the way that everything below a
+       stored commit is there would make each `publish` read the whole history. Nothing but a disk makes such holes, since a commit
+       is written after those that it builds on and only `gc` deletes. So there is one function that reads everything, for a
+       timer of the owner, and one that mends. A repair never deletes the damaged file before the good one is in its
+       place, and it moves no ref.
+     - **Times move only if somebody asks for it (#895).** A time that a program gives is data. To change it in silence, because another
+       writer was faster, would make "when was this known" wrong without a trace. With `times="move"` it means "not before this
+       moment", which is what several writers with clocks of their own can promise. A flag for the repository would change what
+       a call means that does not show it.
+     - **What is known about a value that must exist is said about the restriction, not about a new individual.** The rules of OWL 2 RL
+       create none, and rules that do need not end. So `vtype(P, D, E)` says that whatever `P some D` requires is in `E`: its arguments are
+       nodes of the graph, there are finitely many, and what follows for the class is sound. These facts are no triples, so the
+       closure stays that of OWL 2 RL. What needs several values at once, or `owl:allValuesFrom`, is not followed, and the guide says so.
+     - **A shapes graph without a name of its own can be one that an import names, and nobody can know.** If the graph has several roots
+       (`owl:Ontology`), no warning says that one of the imports is missing or read twice (#947). An explanation of a result never holds a
+       result of the same shape and node: with cycles between nodes, the first way that is found counts, so names do not matter.
+     - **A stopped engine of a page moves its indexes again.** The page keeps what was asked, not the state: after a stop it makes each
+       index at its first version and moves it as before, so counters and answers are those of an engine that never stopped (#946).
+     - **A search for cliques with a limit begins with the fast search (#953).** The search in the order of the nodes gives the first cliques
+       soon and can look in vain for ever after the last one; the one with pivots has no order and always ends as soon as it can. So the second
+       one says first whether there are more than the limit, and after 256 steps without a clique the first one asks it about the
+       rest of the branch.
+135. **Long histories are kept in packs (0.5, #896).**
+     - **A pack is never changed.** It is written under a random name, synced, and then holds its commits for ever; what is joined or
+       collected is written into a new one, and the old one goes when the new one is durable. So readers need no lock, and whatever
+       stops a writer, every commit is in at least one place.
+     - **A record can be read without the index.** Each object has its ID, its time and its length before it. If the index is damaged,
+       `repair` finds the objects all the same.
+     - **The first pack changes the marker of the repository**, once and for ever, so that versions that do not know packs refuse it instead of
+       missing commits. Below 64 commits at once nothing is packed by itself, which keeps small repositories as they were.
+     - **`gc` writes a pack anew when a quarter of it is garbage**, which bounds what is lost to a third of what is needed, and what is written
+       to four times what is freed. With a minimum age of zero it always does. What stays counts in the report, because `gc` would
+       otherwise seem to have forgotten it.
+     - **There is no compression and no difference between objects.** An object holds the changes of one commit already, and the
+       bytes of an object are what its ID is made of.
+     - **One place knows where the copies of a commit are** (#965): in a file, in packs, and both in the trash, and in which order to look
+       while others move them. Each function had its own way through these places before, and most mistakes after a loss or a damage came
+       from one that had missed one of them. If the copies differ, the intact one counts, wherever it is.
+     - **The end of a damaged pack is a hint** (#985). Its last bytes say where the records stop, and one wrong bit there made readers stop too early and
+       `repair` delete the rest. Now the records are read for as long as records follow, whatever the end says.
+     - **A walk through a history looks for new packs once, when it begins.** It reads only the headers of files, and compares each with a copy in a pack, if there is
+       one. With an old list of packs, a handle that was open believed a damaged file. Rejected: to check the hash of every file, which costs as
+       much as loading the history.
+     - **What begins again because others move files has an end.** After a hundred turns there is an error with the name of the file: a state that
+       nobody has thought of must not become an endless loop with a lock in its hands.
+     - **`gc` works in rounds** (#966). The first one deletes files, packs that are garbage as a whole, and what is in the trash. Each later one
+       writes one pack anew, the one with the least to keep first, and deletes the old one before the next begins. What garbage in a pack that
+       still waits builds on waits with it, so every commit outside of the trash has its history, wherever a collection stops. Before,
+       all packs were written first, and a full disk stayed full.
+     - **A collection deletes nothing that it has not listed when it began.** It takes the packs from one list. A second look between two
+       steps found a pack that somebody had written meanwhile, knew nothing of its commits, and would have deleted it.
+     - **Who may not write into `packs` writes files.** The directory belongs to whoever writes the first pack, perhaps an administrator. A
+       `publish` of 64 commits must not fail for that, and only takes longer.
+     - **`repair` mends what refs reach, and no refs.** What no ref reaches may be garbage, and `verify(unreachable=True)` names it.
+       Where a damaged ref has stood nobody knows for sure, so its owner sets it again.
+     - Rejected: packing by itself after every so many commits (a `publish` would sometimes take seconds, in a process that did not ask for
+       it), a file per ref (commits belong to many), a database file (a lock for every reader, or a dependency).
+136. **Clients speak TLS with a library that is there already, and servers can refuse a push (0.5, #957).**
+     - **The core has a trait for connections and no TLS.** A TLS crate would be in every wheel, with updates of its own for every hole that is
+       found. Python has OpenSSL and the certificates of the system, and applications in Rust have chosen a library. HTTP, its limits
+       and its timeouts stay in the core, whoever opens the connection. The server goes on without TLS: certificates, their renewal and
+       old clients are what proxies are for.
+     - **No option turns the check of certificates off.** Whoever needs that can write it: `context` is an `ssl.SSLContext`.
+     - **A push is judged before the ref is locked**, so that a check that takes long keeps nobody else from pushing, and again if the ref has
+       moved. Nothing is sent to the client meanwhile. Interim responses (`102`) would keep the connection of our client alive but not that
+       of the proxies between, whose timeouts have to be set all the same.
+     - **What was refused leaves no trace in memory.** Whoever may push could otherwise fill the memory of the server with graphs that it does not
+       take. What a ref holds stays, or each push would read the whole history of its ref again; other refs are read again after sixteen more
+       checks, which is the price of a memory with a bound.
+     - **The threads of a server know its check only by a weak reference.** A check is often a method of the object that has the server. With a
+       plain reference the garbage collector could never tell that nobody else has the two, and the server would run for ever.
+     - **A check gets one object, not three arguments** (#968). So a later version can say more about a push, as this one began to say who
+       pushes, without a new signature for everybody.
+     - **Users are tokens with names.** The client sends no name, which it could make up. There are no passwords, groups or rules on the server: what
+       somebody may do is said by the check, in code that its owner can read.
+     - **A shapes file that imports something else is an error for `serve`, and a warning for `merge`** (#967). In a merge somebody looks at the result.
+       Nobody looks at a server, whose check would let more pass than its author wanted.
+     - **The end of a process waits for running checks,** as Python waits for its threads. Before 3.14, Python ends a thread by force that takes the
+       interpreter too late, and frames of Rust do not survive that. Daemon threads in an `https://` request are not waited for: each of their
+       calls into Python takes a tenth of a second at most, and the next one is refused.
+     - **A client keeps one connection for ten seconds, and a server fifteen** (#969). The server waits longer, so that it seldom closes a connection just
+       when a request is on its way. If it does, the request goes over a new one and does not count as an attempt: every request can be
+       sent twice. An idle connection gives its place to a new client, and so does one that has said nothing for a second since it came, so
+       64 clients that are silent keep nobody out. Threads that share a client have up to four idle connections (#986): more would only take
+       places at the server.
+     - **A request may have arrived only if its first byte was sent** (#986). Then a refusal because the ref is ahead can be the answer to the second of two
+       deliveries, and the push has succeeded if its commit is in the history there. If no connection came about, the refusal is the answer.
+     - **Redirections are not followed.** The token would go wherever an answer says. The error names the address, and its owner can use it.
+     - **Only a judgment refuses.** A `ValueError` or an error of the library about the graph is one, and its text goes to the client. Everything else that
+       a check raises is a mistake of the server's owner: the ref stays, the text stays on the server, and the client learns
+       only that the check failed.
+137. **Queries look only where an answer can be, fifth part (0.5, #959, #960, #961, #970, #977, #978, #981, #982, #989, #990).**
+     - **A lookup is chosen by what it takes, not by what it leaves.** The nodes of a label come in the order of their IDs, those of a range have
+       to be sorted. One function says what each lookup costs, and what does not pay is no candidate.
+     - **A lookup never hides an error.** `MATCH (h)-[:R {x: 1 / 0}]->(n)` fails if `h` has any relationship of this type. So the edge between two
+       bound nodes is looked up only if no property of the pattern can fail, and the end of a shortest path is asked first only if
+       that changes no error.
+     - **The index of SPARQL belongs to the versions, like those of Cypher.** Decision 70 refused indexes that every edit pays for. This one is made by
+       the first query that needs it, and moved on by the first query on a later version; edits do not know of it.
+     - **A standing query keeps its joins until they are twice as bad**, because a new order opens the whole input again, and two relations of
+       about the same size would change places for ever. Where the order of the rows shows it (pages, `DISTINCT`, groups), it still
+       turns with the ordinary plan, since the rows have to be those of a fresh query.
+     - **Datalog plans twice:** first by the bound columns, which says whether a rule can be evaluated at all, and then by the sizes of what is there. Updates
+       keep the plans until a relation has 8 times the facts that it had then, or an eighth. That depends on the versions and not on who asks, so
+       their work stays the same for everybody. `max_work` and `stats["work"]` are exact for a version of the library, and can change with the next one.
+     - **What a subquery answers is treated like the degree of a node** (#977). Where it may differ between two versions, a variable that the subquery
+       takes from outside counts as changed, and the rows that hold it are evaluated again. The relationships of the pattern lead from the change to
+       this variable. If they do not, the change can concern every row, and the version is evaluated from scratch. Rejected for now: to keep the number
+       of matches for every row that asks. It would save the look at a node's other relationships when the last match of an `EXISTS` goes, and take
+       memory for each row, also for those that nothing ever changes. What a comprehension lists is read outside of it, also by other subqueries,
+       which come later in the text. So a change goes back from the last subquery to the first, once, through every list that holds a node with
+       another answer. (Rounds until nothing new came up led through the whole graph, and stopped at a node that had been marked for another reason.)
+     - **A subquery is a query with changes of its own** (#989). It begins with what differs in the things that it reads itself, and with the elements
+       that the subqueries inside it have found: a node that an inner one takes from the outer one has changed for the outer one. If both take
+       it from outside, it goes on to whoever asks. What its `RETURN` makes of the matches is not looked at, because it changes only with them.
+     - **`COUNT { ... }` stops when the comparison is settled** (#978), so an error that only a later match raises is not raised, as with `EXISTS`. A query
+       that wants to hear of every error asks for the number itself.
+     - **Cypher has its own index of types** (#970). A type is the attribute `type` of an edge, and a predicate of SPARQL is the key of a parallel edge, so
+       one index cannot serve both. It is made and moved by the same code as those of labels and values. A statement that stands at a node with
+       many relationships does not make it, because it would often pay for the whole graph to save a look at one node, and neither does one
+       that wants a page, whose rows often come at once. What they try is counted instead. When that has cost as much as the index, it is
+       made, by a statement that starts over or by the next one: so it costs about twice the best choice at most.
+     - **The index of types has the ends of each type in two orders** (#981), by the first and by the last node, so that those of one node are together in
+       either direction. The type itself is there once, so two orders take less than the one before, which had it with every relationship. The other
+       properties of relationships have the index that those of nodes have. It is made only where nothing is asked of the nodes.
+     - **What counts for `max_rows` depends on the statement and the graph alone.** A pattern that is searched backwards leaves out starts, and with them
+       trails that a limit counts, and which way is taken depends on the sizes and on the indexes that earlier statements have left. So with a limit no pattern is
+       searched backwards over a variable length. Rejected: to say that the count may be smaller, because then nobody can choose a limit.
+     - **What cannot fail is decided in one place** (`query/seek/sure.rs`), once for each check of a statement, and the matcher of `query`, that of standing queries and the marks of
+       subqueries read it from the plan. They had two rules, and one found an error that the other did not look for. It knows what each variable
+       holds, so a property of a node, a pattern predicate and a subquery of such checks count as safe. Everything that it does not know can fail.
+     - **An answer that is the same for all rows belongs to the version**, with the rows of a standing query. An update that needs the new one does not pay for it from its budget,
+       because an evaluation from scratch goes on with it. `query` keeps it for its run, and a statement that writes until the next clause that
+       changes the graph (#990).
+     - **A chain of comparisons stays several conditions**, since `1 < COUNT { ... } <= b.x` can leave out rows before `b` is bound. What stands in the
+       middle is evaluated once for those that are checked together.
+     - **There is more than one way back to the start of a pattern.** The one that begins with the fewest nodes is tried first, and the next one if it
+       leads through a node that very many are connected to. Together they may take twice the work of trying all nodes.
+     - **A trail is a link to the one before it,** with a hash and a jump back, so that matches of any length compare and hash in no time and share
+       what they have in common. A list for each match is simpler, and takes the square of the length. A match that an update finds is put on
+       the links of its neighbors in the result, since the search that found it knows nothing of them. (A table of all links would find
+       every common beginning, also of rows that an `ORDER BY` has parted, and take as much memory as the links.) The search, the key of a match, a path and
+       the list of `-[r*]->` are the same links (#982). Whoever reads a whole list writes it out for that and does not keep it: that would be the square again.
+     - **Histories have the dynamic policy.** The conservative one is there for an index that somebody keeps, whose updates never cost more than a
+       rebuild. Nobody keeps the index of a history, and the answer is the same.
+138. **What a release would upload is built and tried without a release (0.5, #999).**
+     - **CI cannot build it on the way.** Its wheels are linked against the system of the runner, so they carry a tag that PyPI refuses, and they
+       run on nothing older. Building all of them for every push would take hours of machines that a change of the library does not need.
+       So this is a workflow of its own that somebody starts.
+     - **Every wheel comes from the one sdist**, not from the checkout. A file that is missing in it breaks the build here and not the first
+       installation from source.
+     - **A tag is a promise about systems that are not there while a wheel is built.** So each wheel is installed by pip on another one, as old as
+       a runner or an image can be, and passes the acceptance tests there. A tool that reads the symbols says the same for Linux, but not whether the
+       wheel works.
+     - **The workflow may read and nothing else.** It has no secret, sets no tag and uploads to no registry. Whether and when there is a release is a
+       decision of the owner, and a workflow that could publish would have to be trusted with it.

@@ -1,14 +1,17 @@
 //! Name resolution, safety (range restriction) and stratification checks, and join plans.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::rdf::Graphs;
+use crate::rdf::check::{is_term, is_triple};
 
+use super::demand;
 use super::edb::Used;
+use super::plan::{Planner, Sizes};
 use super::syntax::{
-    self, AggFn, ArgAst, AtomAst, BinOp, CmpOp, ExprAst, Func, LitAst, TestFn, syntax_error,
+    self, AggFn, ArgAst, AtomAst, BinOp, CmpOp, ExprAst, Func, Label, LitAst, TestFn, syntax_error,
 };
 use super::term::{Id, Term};
 
@@ -94,6 +97,7 @@ pub(crate) enum RelKind {
     Aggregate(usize),
 }
 
+#[derive(Clone)]
 pub(crate) struct RelInfo {
     pub(crate) name: Arc<str>,
     pub(crate) arity: usize,
@@ -134,7 +138,7 @@ impl Expr {
         }
     }
 
-    fn bound(&self, bound: &[bool]) -> bool {
+    pub(super) fn bound(&self, bound: &[bool]) -> bool {
         let mut vs = Vec::new();
         self.vars(&mut vs);
         vs.iter().all(|v| bound[*v as usize])
@@ -178,6 +182,26 @@ impl Lit {
             _ => None,
         }
     }
+
+    /// The variables of this literal, each as often as it occurs.
+    pub(super) fn vars(&self, out: &mut Vec<Var>) {
+        let var = |a: &Arg| match a {
+            Arg::Var(v) => Some(*v),
+            Arg::Const(_) => None,
+        };
+        match self {
+            Lit::Pos { args, .. } => out.extend(args.iter().filter_map(var)),
+            Lit::Neg { args, .. } => out.extend(args.iter().flatten().filter_map(var)),
+            Lit::Agg {
+                key, out: value, ..
+            } => out.extend(key.iter().chain([value])),
+            Lit::Test { args, .. } => args.iter().for_each(|a| a.vars(out)),
+            Lit::Cmp { lhs, rhs, .. } => {
+                lhs.vars(out);
+                rhs.vars(out);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -205,6 +229,8 @@ pub(crate) enum Step {
         index: usize,
         prefix: Vec<Arg>,
         rest: Vec<Col>,
+        /// About how many facts it reads each time, if that is known.
+        estimate: Option<f64>,
     },
     /// No tuple of `rel` starts with `prefix` in index `index`.
     Neg {
@@ -248,6 +274,7 @@ pub(crate) struct DeltaPlan {
     pub(crate) steps: Vec<Step>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Rule {
     pub(crate) clause: usize,
     pub(crate) head: RelId,
@@ -265,11 +292,14 @@ pub(crate) struct Rule {
     pub(crate) recursive: Vec<bool>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Aggregate {
     pub(crate) rel: RelId,
     pub(crate) func: AggFn,
     pub(crate) lits: Vec<Lit>,
     pub(crate) nvars: usize,
+    /// The names of its variables, as in [`Rule::names`].
+    pub(crate) names: Vec<Option<Arc<str>>>,
     /// Group variables, in the order of the relation's key columns.
     pub(crate) key: Vec<Var>,
     pub(crate) expr: Option<Expr>,
@@ -293,6 +323,7 @@ pub(crate) enum StratumKind {
     Aggregate(usize),
 }
 
+#[derive(Clone)]
 pub(crate) struct Stratum {
     pub(crate) kind: StratumKind,
     pub(crate) rels: Vec<RelId>,
@@ -302,6 +333,7 @@ pub(crate) struct Stratum {
 }
 
 /// A compiled program.
+#[derive(Clone)]
 pub(crate) struct Program {
     pub(crate) text: Arc<str>,
     /// Byte ranges of the clauses.
@@ -323,12 +355,34 @@ pub(crate) struct Program {
     /// The graphs that `triple/3` reads as one RDF graph, its predicates without graph names
     /// (`None`: it holds every parallel edge with its key).
     pub(crate) graphs: Option<Graphs>,
+    /// A rule set of this crate: it keeps the plans of the compiler, whose indexes the crate reads
+    /// ([`super::Facts::scan`]) and which its rules are written for.
+    pub(crate) fixed: bool,
+    /// What its plans were made for; `None` before a full evaluation, and if they are fixed.
+    pub(crate) sizes: Option<Sizes>,
 }
 
 impl Program {
+    /// The program with no other indexes than the natural ones, to be planned stratum by stratum.
+    pub(crate) fn unplanned(&self) -> Program {
+        let mut prog = self.clone();
+        for rel in &mut prog.rels {
+            rel.indexes.truncate(1);
+        }
+        prog.sizes = None;
+        prog
+    }
+
     /// What the program reads of a snapshot.
     pub(crate) fn used(&self) -> Used<'_> {
         Used::new(self.builtins.iter().map(|(b, _)| *b), self.graphs.as_ref())
+    }
+
+    pub(crate) fn rel_of(&self, builtin: Builtin) -> Option<RelId> {
+        self.builtins
+            .iter()
+            .find(|(b, _)| *b == builtin)
+            .map(|(_, r)| *r)
     }
 
     pub(crate) fn clause_text(&self, clause: usize) -> &str {
@@ -399,7 +453,153 @@ pub(crate) fn compile(text: &str) -> Result<Program> {
 
 /// [`compile`] for a rule set of this crate, which may use the functions of [`syntax::parse_rules`].
 pub(crate) fn compile_rules(text: &str) -> Result<Program> {
-    compile_ast(text, &syntax::parse_rules(text)?)
+    fixed(compile_ast(text, &syntax::parse_rules(text)?))
+}
+
+fn fixed(program: Result<Program>) -> Result<Program> {
+    program.map(|p| Program { fixed: true, ..p })
+}
+
+/// [`compile_rules`] with the clauses of `own` after those of the rule set `rules`, in one fixpoint,
+/// and the names that `own` gives to its clauses, with their positions. Both derive the triples
+/// `t/3`. The clauses of `own` may read them and those of the snapshot (`triple/3`), and define
+/// relations with names that are not `reserved`, the names of the rule set. A fact `t(S, P, O)` that
+/// they derive from other values than RDF terms does not hold. If the rule set knows the values of
+/// literals, clauses for what `own` reads of them follow ([`demand`]); the last result has the names of
+/// their rules. Positions of errors are those in `own`.
+pub(crate) fn compile_with_own(
+    rules: &str,
+    own: &str,
+    reserved: &[&str],
+) -> Result<(Program, Vec<Label>, Vec<&'static str>)> {
+    let text = format!("{rules}{own}");
+    let compiled = || {
+        let mut ast = syntax::parse_rules(rules)?;
+        let mut added = syntax::parse_own(&text, rules.len())?.clauses;
+        for clause in &mut added {
+            check_own(clause, reserved)?;
+        }
+        let labels = added.iter_mut().map(|c| c.label.take()).collect();
+        let (mut demanded, names) = if ast.clauses.iter().any(|c| c.head.name == "literal") {
+            demand::clauses(&added).into_iter().unzip()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        ast.clauses.append(&mut added);
+        ast.clauses.append(&mut demanded);
+        Ok((fixed(compile_ast(&text, &ast))?, labels, names))
+    };
+    let (program, mut labels, names): (_, Vec<Label>, _) = compiled().map_err(|e| match e {
+        Error::QuerySyntax { message, position } => {
+            syntax_error(message, position.saturating_sub(rules.len()))
+        }
+        e => e,
+    })?;
+    for (_, at) in labels.iter_mut().flatten() {
+        *at -= rules.len();
+    }
+    Ok((program, labels, names))
+}
+
+/// Checks the relations and the terms of a clause for [`compile_with_own`], and makes it derive
+/// triples of RDF terms only.
+fn check_own(clause: &mut syntax::ClauseAst, reserved: &[&str]) -> Result<()> {
+    let relation = |atom: &AtomAst, head: bool| {
+        let taken = Builtin::arities(&atom.name).is_some() || reserved.contains(&&*atom.name);
+        if taken && (head || atom.name != "triple") {
+            return Err(syntax_error(
+                format!(
+                    "the relation {:?} is not for rules of one's own: they read t(S, P, O) and \
+                     triple(S, P, O), and derive t(S, P, O) and relations with other names",
+                    atom.name
+                ),
+                atom.pos,
+            ));
+        }
+        Ok(())
+    };
+    relation(&clause.head, true)?;
+    let mut lits: Vec<&LitAst> = clause.body.iter().collect();
+    while let Some(lit) = lits.pop() {
+        match lit {
+            LitAst::Atom(a) | LitAst::Neg(a) => {
+                relation(a, false)?;
+                check_terms(a, a.name == "t")?;
+            }
+            LitAst::Agg { body, .. } => lits.extend(body),
+            LitAst::Test { .. } | LitAst::Cmp { .. } => {}
+        }
+    }
+    if clause.head.name != "t" || clause.head.args.len() != 3 {
+        return Ok(());
+    }
+    check_terms(&clause.head, false)?;
+    // What a triple in the body has bound is a term already, and what the body does not mention is
+    // an error of its own.
+    let mut mentioned = Vec::new();
+    clause
+        .body
+        .iter()
+        .for_each(|lit| outer_vars(lit, &mut mentioned));
+    let mut terms: Vec<&str> = Vec::new();
+    for lit in &clause.body {
+        if let LitAst::Atom(a) = lit
+            && matches!(&*a.name, "t" | "triple")
+        {
+            outer_vars(lit, &mut terms);
+        }
+    }
+    let mut tests = Vec::new();
+    for arg in &clause.head.args {
+        if let ArgAst::Var(v, pos) = arg
+            && mentioned.contains(&&**v)
+            && !terms.contains(&&**v)
+        {
+            let var = || ExprAst::Var(v.clone(), *pos);
+            tests.push(LitAst::Test {
+                neg: false,
+                test: TestFn::IsTerm,
+                args: vec![var(), var()],
+                pos: *pos,
+            });
+        }
+    }
+    clause.body.append(&mut tests);
+    Ok(())
+}
+
+/// Checks the constants of a triple in a rule of one's own: a value that no triple has would make the
+/// atom fail, and its negation hold, without a word. `generalized`: whether any term may stand at any
+/// place.
+fn check_terms(atom: &AtomAst, generalized: bool) -> Result<()> {
+    if !matches!(&*atom.name, "t" | "triple") || atom.args.len() != 3 {
+        return Ok(());
+    }
+    for (i, arg) in atom.args.iter().enumerate() {
+        let ArgAst::Const(value, pos) = arg else {
+            continue;
+        };
+        let id = value.as_str().unwrap_or("");
+        let mut triple = ["_:s", "urn:p", "_:o"];
+        triple[i] = id;
+        let (valid, place) = if generalized {
+            (is_term(id), "")
+        } else {
+            let place = [
+                " that can be the subject",
+                " that can be the predicate",
+                " that can be the object",
+            ][i];
+            (is_triple(triple[0], triple[1], triple[2]), place)
+        };
+        if !valid {
+            return Err(syntax_error(
+                format!("{value} is not the node ID of an RDF term{place}"),
+                *pos,
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn compile_ast(text: &str, ast: &syntax::ProgramAst) -> Result<Program> {
@@ -444,10 +644,20 @@ fn compile_ast(text: &str, ast: &syntax::ProgramAst) -> Result<Program> {
         strata,
         monotone: c.monotone,
         graphs: None,
+        fixed: false,
+        sizes: None,
     })
 }
 
 impl Compiler {
+    /// Plans without a snapshot, which show that a body can be evaluated.
+    fn planner(&mut self) -> Planner<'_> {
+        Planner {
+            rels: &mut self.rels,
+            sizes: None,
+        }
+    }
+
     fn constant(&mut self, t: Term) -> Id {
         if let Some(id) = self.const_ids.get(&t) {
             return *id;
@@ -587,7 +797,7 @@ impl Compiler {
         let nvars = scope.names.len();
         // The full plan doubles as the safety check.
         let mut bound = vec![false; nvars];
-        let full = match self.plan(&lits, &mut bound, None) {
+        let full = match self.planner().plan(&lits, &mut bound, None) {
             Ok(steps) => steps,
             Err(lit) => return Err(unsafe_literal(&lits[lit], &scope, positions[lit], &bound)),
         };
@@ -606,9 +816,15 @@ impl Compiler {
         }
         let mut deltas = Vec::with_capacity(lits.len());
         for i in 0..lits.len() {
-            deltas.push(lits[i].reads().map(|_| self.delta_plan(&lits, i, nvars)));
+            deltas.push(
+                lits[i]
+                    .reads()
+                    .map(|_| self.planner().delta_plan(&lits, i, nvars)),
+            );
         }
-        let bound_plan = self.bound_plan(&lits, &head_args, nvars);
+        let bound_plan = self
+            .planner()
+            .bound_plan(&lits, nvars, None, head_args.iter().copied());
         self.rules.push(Rule {
             clause: index,
             head: head_rel,
@@ -786,7 +1002,7 @@ impl Compiler {
         let outer_key: Vec<Var> = order.iter().map(|&i| outer_key[i]).collect();
         let nvars = inner.names.len();
         let mut bound = vec![false; nvars];
-        let full = match self.plan(&lits, &mut bound, None) {
+        let full = match self.planner().plan(&lits, &mut bound, None) {
             Ok(steps) => steps,
             Err(lit) => return Err(unsafe_literal(&lits[lit], &inner, positions[lit], &bound)),
         };
@@ -811,10 +1027,16 @@ impl Compiler {
         }
         let mut deltas = Vec::with_capacity(lits.len());
         for i in 0..lits.len() {
-            deltas.push(lits[i].reads().map(|_| self.delta_plan(&lits, i, nvars)));
+            deltas.push(
+                lits[i]
+                    .reads()
+                    .map(|_| self.planner().delta_plan(&lits, i, nvars)),
+            );
         }
         let key_args: Vec<Arg> = key.iter().map(|v| Arg::Var(*v)).collect();
-        let group = self.bound_plan(&lits, &key_args, nvars);
+        let group = self
+            .planner()
+            .bound_plan(&lits, nvars, None, key_args.iter().copied());
         let default =
             matches!(func, AggFn::Count | AggFn::Sum).then(|| self.constant(Term::Int(0)));
         self.rels[rel].arity = key.len() + 1;
@@ -824,6 +1046,7 @@ impl Compiler {
             func,
             lits,
             nvars,
+            names: inner.names,
             key,
             expr,
             full,
@@ -832,211 +1055,6 @@ impl Compiler {
             default,
         });
         Ok((agg, rel, outer_key))
-    }
-
-    /// The index of `rel` whose order starts with the columns `bound` (ascending), registering
-    /// it if needed.
-    fn index_for(&mut self, rel: RelId, bound: &[usize]) -> usize {
-        let arity = self.rels[rel].arity;
-        let mut order: Vec<usize> = bound.to_vec();
-        order.extend((0..arity).filter(|c| !bound.contains(c)));
-        let indexes = &mut self.rels[rel].indexes;
-        match indexes.iter().position(|o| *o == order) {
-            Some(i) => i,
-            None => {
-                indexes.push(order);
-                indexes.len() - 1
-            }
-        }
-    }
-
-    /// Greedy join order: every literal whose inputs are bound is applied as soon as possible
-    /// (in written order); otherwise the positive atom with the most bound columns is scanned
-    /// (fully bound atoms first, ties in written order). `Err(literal)` if no literal can run:
-    /// the body is not range-restricted.
-    fn plan(
-        &mut self,
-        lits: &[Lit],
-        bound: &mut [bool],
-        skip: Option<usize>,
-    ) -> std::result::Result<Vec<Step>, usize> {
-        let mut todo: VecDeque<usize> = (0..lits.len()).filter(|i| Some(*i) != skip).collect();
-        let mut steps = Vec::new();
-        while !todo.is_empty() {
-            if let Some(k) = todo.iter().position(|&i| self.ready(&lits[i], bound)) {
-                let i = todo.remove(k).expect("a position in the list");
-                steps.push(self.filter_step(i, &lits[i], bound));
-                continue;
-            }
-            let mut best: Option<(usize, (bool, usize, bool))> = None;
-            for (k, &i) in todo.iter().enumerate() {
-                if let Lit::Pos { rel, args } = &lits[i] {
-                    let n = args.iter().filter(|a| is_bound(a, bound)).count();
-                    // Ties go to snapshot relations, usually smaller than derived ones (a
-                    // node's arcs rather than everything it reaches).
-                    let snapshot = matches!(self.rels[*rel].kind, RelKind::Snapshot(_));
-                    let score = (n == args.len(), n, snapshot);
-                    if best.is_none_or(|(_, s)| score > s) {
-                        best = Some((k, score));
-                    }
-                }
-            }
-            let Some((k, _)) = best else {
-                return Err(todo[0]);
-            };
-            let i = todo.remove(k).expect("a position in the list");
-            let Lit::Pos { rel, args } = &lits[i] else {
-                unreachable!("positive atom")
-            };
-            steps.push(self.scan_step(i, *rel, args, bound));
-        }
-        Ok(steps)
-    }
-
-    fn ready(&self, lit: &Lit, bound: &[bool]) -> bool {
-        match lit {
-            Lit::Pos { .. } => false,
-            Lit::Neg { args, .. } => args.iter().flatten().all(|a| is_bound(a, bound)),
-            Lit::Agg { key, .. } => key.iter().all(|v| bound[*v as usize]),
-            Lit::Test { args, .. } => args.iter().all(|a| a.bound(bound)),
-            Lit::Cmp { op, lhs, rhs } => {
-                let (l, r) = (lhs.bound(bound), rhs.bound(bound));
-                (l && r)
-                    || (*op == CmpOp::Eq
-                        && ((l && matches!(rhs, Expr::Var(_)))
-                            || (r && matches!(lhs, Expr::Var(_)))))
-            }
-        }
-    }
-
-    fn filter_step(&mut self, i: usize, lit: &Lit, bound: &mut [bool]) -> Step {
-        match lit {
-            Lit::Pos { .. } => unreachable!("scanned"),
-            Lit::Neg { rel, args } => {
-                let cols: Vec<usize> = (0..args.len()).filter(|c| args[*c].is_some()).collect();
-                let index = self.index_for(*rel, &cols);
-                Step::Neg {
-                    lit: i,
-                    rel: *rel,
-                    index,
-                    prefix: args.iter().flatten().copied().collect(),
-                }
-            }
-            Lit::Agg {
-                agg, rel, key, out, ..
-            } => {
-                let out_bound = bound[*out as usize];
-                bound[*out as usize] = true;
-                Step::Agg {
-                    lit: i,
-                    agg: *agg,
-                    rel: *rel,
-                    key: key.clone(),
-                    out: *out,
-                    out_bound,
-                }
-            }
-            Lit::Test { neg, test, args } => Step::Test {
-                neg: *neg,
-                test: *test,
-                args: args.clone(),
-            },
-            Lit::Cmp { op, lhs, rhs } => {
-                let (l, r) = (lhs.bound(bound), rhs.bound(bound));
-                if l && r {
-                    Step::Cmp {
-                        op: *op,
-                        lhs: lhs.clone(),
-                        rhs: rhs.clone(),
-                    }
-                } else {
-                    let (var, expr) = match (lhs, rhs) {
-                        (Expr::Var(v), e) if !l => (*v, e.clone()),
-                        (e, Expr::Var(v)) => (*v, e.clone()),
-                        _ => unreachable!("ready assignment"),
-                    };
-                    bound[var as usize] = true;
-                    Step::Assign { var, expr }
-                }
-            }
-        }
-    }
-
-    fn scan_step(&mut self, i: usize, rel: RelId, args: &[Arg], bound: &mut [bool]) -> Step {
-        let cols: Vec<usize> = (0..args.len())
-            .filter(|c| is_bound(&args[*c], bound))
-            .collect();
-        let index = self.index_for(rel, &cols);
-        let prefix = cols.iter().map(|c| args[*c]).collect();
-        let mut rest = Vec::new();
-        for (c, arg) in args.iter().enumerate() {
-            if cols.contains(&c) {
-                continue;
-            }
-            let Arg::Var(v) = arg else {
-                unreachable!("constants are bound")
-            };
-            if bound[*v as usize] {
-                rest.push(Col::Check(*v));
-            } else {
-                bound[*v as usize] = true;
-                rest.push(Col::Bind(*v));
-            }
-        }
-        Step::Scan {
-            lit: i,
-            rel,
-            index,
-            prefix,
-            rest,
-        }
-    }
-
-    /// The plan started from the changes of literal `i`.
-    fn delta_plan(&mut self, lits: &[Lit], i: usize, nvars: usize) -> DeltaPlan {
-        let mut bound = vec![false; nvars];
-        let mut bind = Vec::new();
-        let mut push = |a: &Arg, bound: &mut Vec<bool>| match a {
-            Arg::Const(c) => bind.push(Bind::Const(*c)),
-            Arg::Var(v) if bound[*v as usize] => bind.push(Bind::Check(*v)),
-            Arg::Var(v) => {
-                bound[*v as usize] = true;
-                bind.push(Bind::Var(*v));
-            }
-        };
-        match &lits[i] {
-            Lit::Pos { args, .. } => args.iter().for_each(|a| push(a, &mut bound)),
-            Lit::Neg { args, .. } => args.iter().flatten().for_each(|a| push(a, &mut bound)),
-            Lit::Agg { key, out, .. } => {
-                key.iter().for_each(|v| push(&Arg::Var(*v), &mut bound));
-                push(&Arg::Var(*out), &mut bound);
-            }
-            _ => unreachable!("only literals that read a relation have changes"),
-        }
-        let steps = self
-            .plan(lits, &mut bound, Some(i))
-            .expect("a range-restricted body stays plannable with more bound variables");
-        DeltaPlan { bind, steps }
-    }
-
-    /// The plan with the variables of `args` bound from a tuple.
-    fn bound_plan(&mut self, lits: &[Lit], args: &[Arg], nvars: usize) -> DeltaPlan {
-        let mut bound = vec![false; nvars];
-        let mut bind = Vec::with_capacity(args.len());
-        for a in args {
-            match a {
-                Arg::Const(c) => bind.push(Bind::Const(*c)),
-                Arg::Var(v) if bound[*v as usize] => bind.push(Bind::Check(*v)),
-                Arg::Var(v) => {
-                    bound[*v as usize] = true;
-                    bind.push(Bind::Var(*v));
-                }
-            }
-        }
-        let steps = self
-            .plan(lits, &mut bound, None)
-            .expect("a range-restricted body stays plannable with more bound variables");
-        DeltaPlan { bind, steps }
     }
 
     /// Strongly connected components of the dependency graph, dependencies first; checks that
@@ -1178,13 +1196,6 @@ fn tarjan(adj: &[Vec<RelId>]) -> (Vec<usize>, usize) {
     (comp, next_comp)
 }
 
-fn is_bound(a: &Arg, bound: &[bool]) -> bool {
-    match a {
-        Arg::Const(_) => true,
-        Arg::Var(v) => bound[*v as usize],
-    }
-}
-
 fn lit_pos(lit: &LitAst) -> usize {
     match lit {
         LitAst::Atom(a) | LitAst::Neg(a) => a.pos,
@@ -1193,7 +1204,7 @@ fn lit_pos(lit: &LitAst) -> usize {
 }
 
 /// Variables of `lit` outside aggregate bodies.
-fn outer_vars<'a>(lit: &'a LitAst, out: &mut Vec<&'a str>) {
+pub(super) fn outer_vars<'a>(lit: &'a LitAst, out: &mut Vec<&'a str>) {
     fn expr<'a>(e: &'a ExprAst, out: &mut Vec<&'a str>) {
         match e {
             ExprAst::Var(v, _) => out.push(v),
@@ -1226,28 +1237,7 @@ fn outer_vars<'a>(lit: &'a LitAst, out: &mut Vec<&'a str>) {
 /// The error for a literal the planner could not run: its first unbound variable.
 fn unsafe_literal(lit: &Lit, scope: &Scope, pos: usize, bound: &[bool]) -> crate::Error {
     let mut vars = Vec::new();
-    match lit {
-        Lit::Pos { args, .. } => {
-            for a in args {
-                if let Arg::Var(v) = a {
-                    vars.push(*v);
-                }
-            }
-        }
-        Lit::Neg { args, .. } => {
-            for a in args.iter().flatten() {
-                if let Arg::Var(v) = a {
-                    vars.push(*v);
-                }
-            }
-        }
-        Lit::Agg { key, .. } => vars.extend(key),
-        Lit::Test { args, .. } => args.iter().for_each(|a| a.vars(&mut vars)),
-        Lit::Cmp { lhs, rhs, .. } => {
-            lhs.vars(&mut vars);
-            rhs.vars(&mut vars);
-        }
-    }
+    lit.vars(&mut vars);
     let name = vars
         .iter()
         .find(|v| !bound[**v as usize])

@@ -34,17 +34,17 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::cancel::Ticker;
-use crate::diff::{ValueChange, compose};
+use crate::diff::{ValueChange, classify, compose};
 use crate::dsu::{SetSlot, find, name_sets, renamed, smallest};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{Slots, with_slots};
-use crate::sssp::{UpdateMode, UpdatePolicy, classify};
+use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::strong::Set;
 use crate::symbols::{Handle, NO_HANDLE};
-use crate::version::{VersionId, descendant_path};
+use crate::version::VersionId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DsuEntry {
@@ -474,17 +474,9 @@ impl Components {
     /// [`UpdatePolicy`].
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let mut stats = ConnectivityStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
         match self.policy() {
@@ -731,11 +723,11 @@ impl Components {
         let mut out: Vec<Vec<Arc<str>>> = groups
             .into_values()
             .map(|mut g| {
-                g.sort_unstable();
+                crate::cancel::sort(&mut g);
                 g
             })
             .collect();
-        out.sort_unstable_by(|a, b| a[0].cmp(&b[0]));
+        crate::cancel::sort_by(&mut out, |a, b| a[0].cmp(&b[0]));
         out
     }
 

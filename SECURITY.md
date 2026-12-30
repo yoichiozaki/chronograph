@@ -27,11 +27,18 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   [takes more](docs/semantics.md#garbage-collection).
 - Network access is explicit and opt-in ([replication](docs/semantics.md#replication-over-http),
   [protocol](docs/format.md#replication-protocol)). A `RemoteRepository` connects to the `http://`
-  URL it is given when it is used. `Repository.serve` (Rust: `RepositoryServer::start`) and
+  or `https://` URL it is given when it is used. With `https://`, the certificate and the name of the host
+  are checked before anything is sent, the token included; no option of the commands turns that off, and a
+  `context` of your own decides for itself. `Repository.serve` (Rust: `RepositoryServer::start`) and
   `python -m chronograph serve` listen on the given address (default `127.0.0.1`, local connections
-  only) and serve connections on threads; nothing starts other processes. The protocol is plain
-  HTTP without TLS: require a token, and across untrusted networks keep the default host and reach
-  the server through an SSH tunnel or a TLS-terminating reverse proxy.
+  only) and serve connections on threads; nothing starts other processes. The server speaks plain
+  HTTP without TLS: require a token, and across untrusted networks keep the default host and put
+  [a proxy that terminates TLS](docs/semantics.md#a-proxy-with-tls-in-front-of-a-server) in front of it, or
+  use an SSH tunnel.
+- **What is pushed.** Who has a token that allows writing can push any graph to any ref. The `check` of
+  `Repository.serve`, or `--shapes` of the command, [refuses](docs/semantics.md#a-server-that-checks-what-is-pushed)
+  what does not follow your rules. With `tokens`, a token for each user, it also knows who pushes. It holds for
+  clients only: whoever can write to the directory is not checked.
 - **Tokens.** A token travels in `Authorization: Bearer`, is compared in constant time and never
   appears in `repr` or logs. Give those who only read the `read_token`, which cannot change
   anything. Without any token, whoever can connect can read and write.
@@ -68,7 +75,7 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   text, so none can overflow the stack. A well-formed text can still ask for more work than you want to
   give. These limits exist: `max_solutions` ([SPARQL](docs/sparql.md)),
   `max_facts` and `max_work` ([Datalog](docs/datalog.md), [reasoners](docs/ontology.md)) and
-  `work_limit` ([RDF canonicalization](docs/rdf.md#canonicalization)); and a regular expression takes
+  `max_work` ([RDF canonicalization](docs/rdf.md#canonicalization)); and a regular expression takes
   time linear in the text that it is matched against. Cypher, SHACL validation (also of the SPARQL
   queries in a shapes graph, which run without `max_solutions`), the algorithm library and the exact
   solvers have none: evaluate what strangers write in a process of its own, with limits on memory and

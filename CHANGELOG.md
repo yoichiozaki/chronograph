@@ -8,6 +8,38 @@ in [docs/stability.md](docs/stability.md).
 Versioned knowledge graphs, live queries and exact optimization
 ([roadmap #258](https://github.com/yoichiozaki/chronograph/issues/258)).
 
+### Breaking
+
+What a program for 0.4 may have to change. Every name of its Python API is still there, with the same arguments and
+defaults, but for the two of the first point; the stubs of both versions were compared.
+
+- **One name for one thing** (#995). The stats of strong components have `relabeled_components`, spelled like the other keys, and `limit` of
+  `all_topological_sorts` is a keyword, as limits are everywhere. In WebAssembly, `as_of` takes a `timestamp`, `explain` is
+  `index_explain`, since `query_explain` explains queries, summaries have `row_count` and the like where `rows` is a list elsewhere, and
+  `merge` has an empty message by default. (What is new in 0.5 was made to agree as well: `max_work` where RDF had `work_limit`, `snapshot` where
+  `shacl.validator` had `data`, `output` where `sparql_query` in WebAssembly had `graph`; `rebase` takes `times` there, too.)
+- **Programs that share a repository are updated together.** 0.4 cannot read a merge that 0.5 has stored, whose commit ID covers both
+  histories and is another one than before, and it cannot open a repository with a [pack](docs/semantics.md#packs-for-long-histories).
+  `publish` raises `LineageError` for a snapshot that shares no commit with the ref, also if the ref is where `base` says;
+  `update_ref` replaces a history on purpose.
+- **Merging a branch again** starts from what was merged before. What one side has undone since then does not come back, and
+  a change that only one side has made since is no conflict any more.
+- **Arguments that got through by mistake** are errors. In Python: a mapping, a set or a text where an order counts, an edge written as
+  `"ab"`, two keys that mean the same, `message`, `weight` or `attributes` of another type, and an object that is no snapshot, graph
+  or document. In queries: text that is nested more than 128 levels deep, and a number, a text, a list or a map that is
+  written as an operand of `AND`, `OR`, `XOR` or `NOT`, before anything runs.
+- **Other exceptions for the same mistake:** `LimitExceededError` and not `InvalidValueError` for `balanced_tree`, `binomial_tree` and
+  `hypercube_graph` that a version cannot hold, and for results that the memory cannot hold, which ended the process;
+  `LineageError` with another text for a `revert` of what is not in the history. `TimeOrderError`, `NotFoundError` and other new ones
+  are subclasses of what was raised before.
+- **Other results:** `powerlaw_cluster_graph` and `random_regular_graph` give other graphs for a seed, since they were wrong.
+  `minimum_node_cut`, `louvain_communities` and `hopcroft_karp_matching` can choose another one of several equally good answers.
+  The value of an average or of a coefficient can differ in its last digits, where it was rounded on the way.
+- **Rust:** `algorithms::non_edges` and `algorithms::simple_cycles` return a `Result`. `maximum_branching`, `maximum_spanning_arborescence` and
+  `minimum_spanning_arborescence` take a `root`. `Error::Io` has the field `raw_os_error`, `CommitInfo` is `#[non_exhaustive]`, a commit
+  that is earlier than its parent is `Error::TimeOrder` and no longer `Error::InvalidArgument`, and a `revert` of what is not in
+  the history `Error::NotInHistory` and no longer `Error::NotDescendant`.
+
 ### Added
 
 - **RDF 1.2 interchange** ([RDF](docs/rdf.md); [decisions 64, 80](docs/decisions.md)): parsers for
@@ -107,7 +139,7 @@ Versioned knowledge graphs, live queries and exact optimization
   ([decision 100](docs/decisions.md), #269).
   `explain` returns a well-founded derivation down to snapshot facts. Rust
   `chronograph_core::datalog` (`Datalog`, `DatalogOptions`, `DatalogStats`, `Step`, `StepKind`,
-  `Term`) and `Error::LimitExceeded`; WebAssembly `index` kind `datalog`, `explain` and
+  `Term`) and `Error::LimitExceeded`; WebAssembly `index` kind `datalog`, `index_explain` and
   `datalog` operations.
 - **Ontology toolkit** ([ontologies](docs/ontology.md); [decision 68](docs/decisions.md)):
   `chronograph.ontology` reasons over RDF snapshots with RDFS and the OWL 2 RL/RDF rules
@@ -233,8 +265,9 @@ Versioned knowledge graphs, live queries and exact optimization
   and variable length, `WHERE`, `UNWIND`, `WITH` and `RETURN` with `DISTINCT`, aggregates (`count`
   and integer `sum` through counts, the others recomputed for the groups whose matches changed),
   `ORDER BY`, `SKIP` and `LIMIT`, `UNION` and `UNION ALL`, across node, edge, weight, attribute, label
-  and degree changes. Queries with pattern predicates or `EXISTS` are evaluated from scratch on
-  every version, with the reason. `changes(other)` and
+  and degree changes, and so are pattern predicates, `EXISTS { ... }`, `COUNT { ... }` and pattern
+  comprehensions, also within each other. Subqueries with `OPTIONAL MATCH`, `WITH` or `UNWIND` inside and shortest
+  paths are evaluated from scratch, with the reason. `changes(other)` and
   `timeline(versions)` return `QueryChanges` change feeds (added and removed rows, a multiset
   difference) between any two versions. Results live in persistent B+ trees shared between
   versions; updates follow the conservative and dynamic policies and a work budget like the other
@@ -435,12 +468,17 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 333 new mutation controls (385 in all), each caught by a named test, and
+- **Verification in 0.5**: 359 new mutation controls (411 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles. CI has the results of a push
   after about 12 minutes instead of 92, with the same tests ([decision 113](docs/decisions.md)).
+- **Release candidates** ([checklist](docs/release-checklist.md#release-candidate); [decision 138](docs/decisions.md); #999):
+  a workflow that somebody starts by hand builds everything that a release would upload: the packed crate, one sdist, and from it
+  the wheels for Linux (glibc 2.28 and musl 1.2), macOS 11 and Windows, each on x86-64 and ARM. It installs every
+  wheel on other systems than the one that built it, old ones where there are any, runs the acceptance tests there, and puts all files
+  with their checksums into one artifact. It publishes nothing.
 - WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
   back as floats (`Float64`), so that `1.0` and `1` can be told apart and sent back unchanged.
 - WebAssembly: `query` and `execute` say in `kinds` which columns hold nodes or relationships, which are
@@ -464,6 +502,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - `node_connectivity` and `minimum_node_cut` take at most `2n + δ²/4` flows for a directed graph, where `δ` is the
   least sum of a node's degrees; it was one for every pair of nodes without an edge. Of several smallest cuts,
   `minimum_node_cut` can return another one than before.
+- `node_connectivity`, `edge_connectivity` and `gomory_hu_tree` of a whole graph make the network for their flows once and not
+  for every pair of nodes. On graphs with 300 nodes the last two take 0.71 and 0.84 of the time. `minimum_spanning_forest` takes 0.91.
 - Rust: `StandingQuery::changes` returns the new `Error::IndexMismatch` for another query, formerly
   `Error::InvalidArgument`.
 - **A repository keeps both sides of a merge** ([semantics](docs/semantics.md#repositories);
@@ -1167,7 +1207,7 @@ Versioned knowledge graphs, live queries and exact optimization
   before (#839).
 - **Paths and pattern comprehensions in Cypher**: `p = (a)-[*]->(b)` with `nodes`, `relationships` and `length`, `shortestPath`,
   `allShortestPaths`, and `[(a)-->(b) WHERE ... | ...]`. A path is returned as `{"nodes": [...], "relationships": [[u, v], ...]}`.
-  Standing queries evaluate them from scratch (#861).
+  Standing queries evaluate shortest paths from scratch (#861).
 - **SPARQL asks other endpoints, through you**: `sparql.query(..., service=function)` and `sparql.update(..., service=, load=)` call your
   function for `SERVICE` and `LOAD`. Chronograph still opens no connection. A service gets the values that are bound already, a
   hundred solutions at a time. `sparql.read_results` reads what an endpoint sends, in JSON, XML or TSV (#842).
@@ -1268,6 +1308,187 @@ Versioned knowledge graphs, live queries and exact optimization
   candidates and how many there are, with `run=True` also how many each step looked at and gave, and whether a standing query of the
   text is maintained. The plan comes from the code that runs the query. [Slow queries](docs/slow-queries.md) reads three plans and
   makes the queries fast. In Rust `query::explain` and `sparql::explain`, in WebAssembly `query_explain` and `sparql_explain` (#862).
+- **Rules of your own for the reasoner**: `ontology.reasoner` and `ontology.history` take `rules=`, Datalog clauses that join the fixpoint of the
+  profile. What they derive counts for every question, for `explain`, `materialize` and a SHACL validator on the reasoner, and
+  `at` keeps it up to date ([guide](docs/ontology.md#rules-of-your-own)). `Datalog.relation` and `count` take a pattern and read only
+  the facts that agree with it: `d.relation("reach", ("a", None))`. `ontology.repair` and `integrate` take `max_updates`, `max_facts` and
+  `max_work`; an exact repair that needs more than 10,000 updates of the reasoner ends as a greedy one with its reason. In Rust,
+  `relation` and `rule` of an `ExplanationStep` are `Cow<'static, str>` (#904).
+- **Exact integer programs**: variables of `linear_program` and `LinearProgram` can be integers (`integers=`, `add_variable(..., integer=True)`,
+  `set_integer`). The answer is the exact optimum, `infeasible` or `unbounded`. `result.tree` proves an optimum or that there is none,
+  and `verify` checks it without the solver. `max_nodes` and `max_pivots` limit the search, and the `ConvergenceError` then has the best
+  point so far and a bound that no point can beat. This is for dozens of integer variables, not for thousands
+  ([guide](docs/linear-programming.md#integer-programs), #906).
+- **SHACL answers more**: `Validator.focus_node_counts` says how many nodes each shape has looked at, zero included, so a misspelled
+  target shows. `severity_counts` counts the results. `check(node, shape)` validates one node against any shape, `explain(result)`
+  gives the results of the shapes inside that made a value fail, and `report(details=True)` has them as `sh:detail`.
+  `shacl.Shapes` takes `imports=`, the graphs that `owl:imports` can name; nothing is fetched, and `missing_imports` has the others. On
+  the command line, `merge --shapes` takes `--shapes-import IRI=FILE` and names those that are missing.
+  Reports say `sh:shapesGraphWellFormed true`. Compiled shapes keep the snapshot or the triples that they come from
+  ([guide](docs/shacl.md), #903).
+- **Deeply nested SPARQL** is prepared much sooner, because the variables in scope are computed once: forty `OPTIONAL` in each other
+  with 4,000 variables took 2.6 seconds and take 18 milliseconds (#883).
+- **Tidied up, with the same behaviour:** repositories (`repo/`), the graph and its indexes, the walks through structure, Cypher,
+  Datalog, RDF, SPARQL and the Python bindings say things once that they said several times, and long modules are several ones
+  (#880 to #883, #885, #891).
+- **More classes that can have no member**: if every member of a class needs a value (`owl:someValuesFrom`, `owl:hasValue`), the reasoner follows
+  it along subproperties, equivalent and symmetric properties and inverses, and holds the domains, ranges and disjoint classes
+  that it meets against each other. So it finds more unsatisfiable classes and more subclasses, for `repair` too. `triples()` stays the
+  closure of OWL 2 RL ([rules, and why each is sound](docs/ontology.md#class-level-rules), #853).
+- **Check and repair repositories**: `Repository.verify` reads every commit that a ref reaches and says what is missing or damaged and which
+  refs that concerns. `repair(source)` puts it back from another repository, a server or a snapshot. Both are commands, too. `store` and
+  the transfers stop at the first commit that is stored, so they say nothing about a file that the disk has lost further back
+  ([guide](docs/semantics.md#check-and-repair), #895).
+- **Times of several writers**: `publish`, `transaction` and `rebase` take `times="move"`, which gives a replayed commit that is earlier than its
+  new parent the time of that parent. By default this is an error as before, now a `TimeOrderError` (an `InvalidValueError`) with the
+  `version_id`, the `timestamp` and the `parent_time`; in Rust `Error::TimeOrder` instead of `Error::InvalidArgument` (#895).
+- **Linear and integer programs, checked again**: `verify` refuses a ray that leaves the integers, for example after `set_integer`, and
+  names a reduced cost of a maximum with its own sign. A program from Python is built without a text for each coefficient, which
+  had made large ones slower (#936).
+- **Cypher, fourth check**: percentiles take the exact rank and interpolate exactly, and `stDev` and `stDevP` round once, at the root. A
+  condition of a `MATCH` that can raise an error waits for those before it, so `r:Paid AND 1 / a.price > 0` divides only where a
+  relationship is paid. `+0x1` is no operand of `AND`, as `-0x1` was none. `explain` names a lookup only if its operand is known by then,
+  and also the 65th (#938).
+- **SPARQL, fourth check**: a `SERVICE` inside `EXISTS` gets its pattern with the outer values in it, as the standard says of `EXISTS`; with
+  `MINUS` or a filter inside, the answer could be the opposite. A blank node of a parameter that the graph does not have is never
+  taken for one that the same request creates. What is wrong with the pattern of a `SERVICE` is a syntax error, also with `SILENT`.
+  `LOAD SILENT` takes badly encoded bytes for an empty document, and `SILENT` no longer hides that a computation was
+  cancelled inside the function. `read_results` keeps a no-break space at the end of an IRI and refuses a malformed head. `explain` says
+  how a join was done, what a condition of an `OPTIONAL` has accepted, and which values were sent (#939).
+- **Rules of your own, checked again**: they see which datatypes a literal has and, if they name `owl:differentFrom`, which literals are
+  different, whatever else is in the ontology. A constant that is no RDF term is an error in every `t` and `triple`; in a body it
+  made a negation succeed without a word. An explanation lists an assertion once. `max_facts` counts facts as they are collected
+  ([guide](docs/ontology.md#rules-of-your-own), #940).
+- **Commands, Git and arguments, fourth check**: a Git merge of `.chrono` files that hold RDF is that of the same triples in Turtle: no conflicts
+  about nodes, and no node without triples. `diff` and `merge` keep their exit status when nobody reads the output any more, a damaged
+  repository is 1 and not 2, and paths that are no valid Unicode work. The setup of `git diff` has `--` before the file name. A comment
+  ends only where the line ends. Ctrl+C in a `push` counts until the request that moves the ref. A set or a mapping is a
+  `TypeError` for versions, paths, degrees and block sizes, whose order counts, and a mapping for the edges of `from_edges`, whose
+  values were dropped. The NetworkX backend knows `method="unweighted"` (#950).
+- **The Ontology Studio's clinic was wrong about injuries**: with the new rules about classes, the reasoner found eight classes of its own
+  that could have no member. A location was said to be that of a disease, and injuries, which are no diseases, have one, too.
+  The generator no longer says so. Of the deliberate errors, that about the appendix now also takes *Appendicitis* along.
+- **SHACL, fourth check**: imports of imports are no longer dropped because an earlier graph says something about them, and a shapes graph
+  is not read a second time when one of its imports names its IRI. In `report(details=True)` no result explains itself, whatever the
+  names of the nodes, and `explain` says nothing about a value that is gone. `shacl.history` takes a reasoner, so it says
+  since when a result holds for what follows from the data ([guide](docs/shacl.md#validating-what-an-ontology-entails), #947).
+- **JSON-LD and single graphs**: `rdf.serialize` and `rdf.canonicalize` take `graph=`, the default graph, a named one, several, or `"union"`, and write
+  one graph. `rdf.jsonld_expand` and `rdf.jsonld_compact` work on JSON-LD without RDF in between. Numbers and booleans no longer land
+  in maps of languages, and a context whose `@protected` terms leave no way to write an IRI is an `InvalidValueError` that says so (#945).
+- **WebAssembly and the pages, fourth check**: a Playground whose engine was stopped comes back with moved indexes, linear programs,
+  streams and reports as they were; a random test compares it with one that never stops. `shacl_explain`, and `start` of
+  `multicommodity_flow`, refuse what they do not know, counts in plans are exact above 2^53, and half characters in `exchange` are an
+  error. `shapes_imports` takes documents in every format, and the answers have `missing_imports` (#946).
+- **Commands for repositories, second part**: `import` makes no commit if nothing has changed (`--allow-empty` does) and takes `--message` and
+  `--timestamp`; `export` takes a commit, `compact` has `--keep-last`, `log` has `--after`, and `clone`, `push`, `fetch`, `pull` and `repair`
+  have `--timeout`. `Repository.log(after=)` goes on behind a commit. A `clone` that cannot reach its source leaves no empty repository,
+  one that fails later says that it can go on, and three messages say what has happened. A merge of JSON-LD says once whose text it has kept
+  of what has no meaning in RDF (#954).
+- **Cypher takes the short way more often**: a relationship between two nodes that are both bound is looked up, so importing
+  relationships of one node with `MERGE (a)-[:R]->(b)` no longer takes quadratic time (15 seconds for 8,000 in a browser). A shortest path is put
+  together only for an end that fits. `n.x = 1 OR n.x = 2` is one lookup, a range that does not pay no longer hides a label that
+  does, thousands of clauses with names are planned in linear time, and the first page of a new version does not sort its nodes. New are
+  `COUNT { pattern }`, `"$name"` as the key of a parameter, and `explain` for statements that change a graph (#960).
+- **Standing queries follow what matters only**: a change that no pattern can bind costs nothing, a second pattern that leads to a node of the
+  first is entered from the change, and named paths are maintained. Queries that are evaluated from scratch, in Cypher and in
+  SPARQL, keep their result while nothing changes that they read. A standing query whose matches never end is evaluated like a query
+  after a million units of work. Errors of a `timeline` or a history name the version, and `stats["work"]` no longer depends
+  on what else was asked. The histories of Datalog, reasoners and shapes have `policy="dynamic"` by default, and `datalog_history` takes a
+  pattern; in Rust that is a new argument of `datalog_history_with` (#959).
+- **Plans that know sizes**: the index of predicates, with which SPARQL begins, follows the versions of a lineage, so the first query on a new
+  version of 60,000 triples takes 0.02 instead of 8 milliseconds. A standing query keeps its order of joins until it is twice as bad as the
+  best one. Datalog looks up the smallest relation first, and `datalog_explain` shows how each rule is evaluated
+  ([guide](docs/slow-queries.md#the-rules-of-a-datalog-program), #961).
+- **JSON-LD** is read faster, with fewer copies of contexts, keywords and strings.
+- **Relationships found by their type**: `MATCH (a)-[:RARE]->(b)` begins with the relationships of that type if they are fewer than what any
+  other start would try: 1 candidate instead of 5,001 for one among 5,000 ([guide](docs/slow-queries.md#a-type-that-few-relationships-have), #970).
+  At a node with many relationships, those of a type are found without a look at the others, in either direction. A type in the `WHERE`
+  finds them like one in the pattern (`type(r) = 'OWNS'`, `type(r) IN $types`, `r:OWNS`), and any other property of a relationship is looked up as
+  well: `[r {id: 7}]`, `r.id IN $ids`, `r.since > 2020`. `cg.explain` says what was found that way (#981).
+- **Long trails take no more than their length**: the matches of a query, a path with a name and the list of `-[r*]->` share the beginnings of their
+  trails, in `query` and in standing queries. A standing query on a chain of 12,000 relationships takes 13 instead of 300 MB. What later updates find goes
+  on from the trails that are there, and `size(r)`, `r[-1]` or `tail(r)` write no list out (#970, #982).
+- **Standing Cypher queries watch for what is missing**: `WHERE NOT (a)-[:PAID_BY]->()`, `EXISTS { ... }`, `COUNT { ... } > 3` and pattern
+  comprehensions follow the changes, where every version was evaluated from scratch. An update asks a subquery again only for the
+  nodes that a change leads to ([guide](docs/standing-queries.md#what-is-maintained), #977). An answer that is the same for all rows is found once for
+  each version, and a subquery ends as soon as the standing query has done all the work that it may. Subqueries within subqueries are followed, too:
+  `EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE NOT (q)-[:KNOWS]->(p) }`; so are those that end with `DISTINCT`, aggregates or a page. What only
+  the rest of the query reads makes no subquery look for changes. `explain` has `rebuilds`: the steps of subqueries after whose changes a
+  maintained query has to evaluate everything (#989).
+- **Subqueries of Cypher**: `COUNT { ... } >= 3` stops at the third match, and like `EXISTS` raises no error of a match that it does not need.
+  It does so for every number that is the same for all rows (`> $k + 1`), and with a `RETURN DISTINCT` at the end; `1 < COUNT { ... } <= 3` asks once. A
+  subquery that takes nothing from outside is asked once for a whole query, and in a statement that writes once until the next clause that does (#990).
+  A standing query keeps such an answer as it is on its version, also within another one that has stayed the same, and asks again for one that was an error (#993).
+  `EXISTS { ... }` and `COUNT { ... }` take several queries with `UNION`. A subquery is searched from the variable that it takes from outside, also if a
+  condition compares with that (`COUNT { (q)-[:KNOWS]->(p) WHERE q.age > p.age }`). A pattern predicate or a subquery that can raise no error keeps
+  no condition beside it from being looked up or followed, and what is cheaper to check is checked first. A pattern that leads to a null ends at once. A Datalog index
+  plans a rule again when what the rule reads has 8 times the facts of before, or an eighth, so an index that began on an empty graph does not
+  keep its guesses. The JavaScript wrapper has `sparqlExplain`, `sparqlReadResults`, `datalogExplain`, `datalogHistory` and `ontologyHistory` (#978).
+- **`max_rows` counts the same every time**: a search that begins behind a relationship of variable length left out trails that count. So the same query on the same version
+  could fail or not, depending on the lookups that earlier ones had left ([what counts](docs/query.md#results-and-errors)).
+- **Who pushes**: `Repository.serve(tokens={"ann": ..., "build": ...})` gives each user a token of their own, and the check of a server gets one
+  argument, a `Push` with `name`, `held`, `pushed` and `user`, so it can say who may push where. In Rust, `ServerOptions::with_user`
+  ([recipe](docs/recipes.md#several-teams-one-server), #968). From a shell: `serve REPO --user-token-env ann=ANN_TOKEN`, once for each user (#986).
+- **One connection for many requests**: a `RemoteRepository` keeps its connection for the next request, over `http://` and `https://`, so
+  a push, a fetch or a clone does not wait for a new one, with its TLS handshake, again and again. It keeps up to four for threads that share it, and a
+  full server ends those that have said nothing since they came. Clients and servers of version 0.4 go on as before.
+  A client says who it is (`User-Agent: chronograph/VERSION`), names the address of a redirection, which it does not follow, and
+  refuses a compressed answer by the name of its encoding (#969).
+- **Ctrl+C is never swallowed**: Python runs the handlers of signals while it finds out whether an argument is a mapping or a sequence and
+  while it makes the text of an object. If a signal arrived just then, what the handler raised was printed and the call went on. The same
+  holds for limits of distances in `chronograph.networkx`, for `SILENT` in SPARQL and for a connection that is being made (#986).
+- **A push that did not go through says so**: if the connection for it broke before anything was sent, the next attempt could be refused because the
+  ref was ahead, and the push reported success (#986).
+- **The end of a process** waits for the checks of a server that are running. Before Python 3.14, a process that ended during one, or while a
+  daemon thread was in an `https://` request, could abort (#968).
+- **`serve --shapes` follows the change**: a push takes the time of what it changes, not that of the whole graph. `--shapes-import`, `--contexts`,
+  `--format` and `--base` are there as for `merge`, a missing import is an error before the server listens, and each refusal is a line on the
+  standard error. `clone`, `push`, `fetch`, `pull` and `repair` have `--cert` and `--key` for a server that asks who the client is; `verify --commit`,
+  `gc --keep` and `log --after` take a ref, too; Ctrl+C ends a command without a traceback; and options for a URL are errors for a path.
+  `merge --shapes` refuses snapshot files with weights or attributes of nodes, which are no RDF (#967).
+- **`https://` for repositories**: `RemoteRepository` and the commands take `https://` URLs, so a server behind a proxy with TLS can be
+  reached without a tunnel. In Python the connection is one of the `ssl` module, which checks the certificate and the name before
+  anything is sent (`context=`, and `--ca-file FILE` for an authority of your own). In Rust, `RemoteRepository::with_connector` takes the
+  connections of a `Connector`, with the TLS library of the application on top of a `TcpConnector`. The guide has configurations for nginx and Caddy
+  ([guide](docs/semantics.md#a-proxy-with-tls-in-front-of-a-server), #957).
+- **A server that checks what is pushed**: `Repository.serve(check=...)` asks a function before a ref moves, and `serve REPO --shapes FILE`
+  takes only graphs that conform to SHACL shapes. Whoever pushes something else gets a `PushRejectedError` with the reason. In Rust it is
+  `ServerOptions::with_check` ([guide](docs/semantics.md#a-server-that-checks-what-is-pushed), #957).
+- **Repositories keep long histories in packs**: `Repository.pack` and `python -m chronograph pack` move commits from a file each into
+  few files, and 64 or more commits that are stored or copied at once go there by themselves. 10,000 commits take 1.8 instead of
+  41 MB, storing them at once 0.13 instead of 10 seconds, and `gc` 0.08 instead of 0.21
+  ([measured](docs/performance.md#long-histories-in-packs)). Commit IDs, refs and all answers stay as they are, and others can
+  read and write meanwhile. Versions before 0.5 cannot open a repository with a pack. `gc` writes a pack anew when a quarter of it is
+  garbage (`GcReport.left_in_packs` says what stays for now), `verify` names damaged packs and `repair` replaces them
+  (`VerifyReport.files`, `RepairReport.files`; [guide](docs/semantics.md#packs-for-long-histories), #896). A look for a commit is an error if
+  a pack that may hold it cannot be read (Rust: `Repository::try_contains`, #965).
+- **Repositories after a loss, on a full disk and under several accounts**: `repair` lists what is lost in pages and stores 64 commits
+  or more as a pack, and no longer asks for one commit after the other. `gc` first deletes what needs no space and then writes packs anew
+  one by one, so on a full disk it frees what it can before it fails. Who may store commits but not write into `packs` stores many of them as
+  files, and gets no error. `verify` goes on past refs that are damaged themselves (`VerifyReport.damaged_refs`), and
+  `verify(unreachable=True)` also reads the commits that no ref reaches, of which `gc` needs the young ones. `pack` goes on past files
+  that it cannot delete (`PackReport.left`), and `GcReport.loose` says how many commits have a file of their own. `gc`, `repair` and `pack`
+  take `progress=`, and the commands say in a terminal how far they are. A commit that was stored while a clock was ahead stays young only
+  until it comes into a pack. `forget` drops what the handle knows of packs, too
+  ([guide](docs/semantics.md#check-and-repair), #966).
+- **Damage in one place costs nothing that is intact in another**: a wrong bit in the last bytes of a pack does not hide its commits, a repository that is open
+  finds the intact copy of a commit in a pack that somebody has written since, and a directory in the place of a file is named by the error at once, and is no error
+  if a pack has the commit (#985).
+- **Locks of killed processes, on Linux**: a process that was killed in the moment in which it took a lock left one without a holder, which
+  nobody could take over. The holder is in the file now before the lock is there. The help of a command into a pipe that closes ends with
+  status 0, and `verify --commit REF --unreachable` is an error of usage also if there is no such ref (#994).
+- **Algorithms, fourth check**: when memory runs out, `simple_cycles`, `all_topological_sorts`, matrices, products, line graphs,
+  complements and generators raise `LimitExceededError` instead of ending the process; in Rust, `simple_cycles` returns a `Result`.
+  `weisfeiler_lehman_subgraph_hashes`, `biconnected_components` and the first question about a whole version, which puts its nodes in
+  order, stop soon after their time is up. `find_cliques` with a limit that is not reached is no longer exponentially slower than without
+  one. When `max_moves` ends Louvain or Leiden, the `ConvergenceError` has the communities so far as `best_communities` (#953).
+- **A server ends each connection itself**: on Windows, a child process that was started during a request inherited its connection, and a client
+  that reads to the end waited until that process ended.
+- **Louvain and Leiden always come to an end**: with some small graphs, two moves that were equally good undid each other for ever, also with
+  the default arguments. Louvain now compares gains as NetworkX 3.7 does, and where rounding is left, a level goes on only while its
+  quality grows.
+- **Two builds side by side**: `scripts/bench_versions.py` runs a hundred operations with two builds in turn and says which became slower or
+  faster, and a workflow does it on GitHub for any two commits ([how](docs/performance.md#reproduce)).
 - **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as
   before then. The six formats of RDF can be opened and saved (#832). Every index of the library and standing queries can follow a
   branch, the conflicts of a merge can be settled one by one, by a side or a value of your own, and half characters are refused where

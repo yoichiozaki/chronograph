@@ -8,7 +8,7 @@ does instead, and what you gain, measured with the tools themselves. If your gra
 Chronograph.
 
 **What are other tools better at?** Graphs larger than memory, clusters, SQL, full-text and vector search, OWL 2 DL,
-integer programs, drawing, and age: [a list with names](alternatives.md#what-others-do-better).
+large integer programs, drawing, and age: [a list with names](alternatives.md#what-others-do-better).
 
 **Is a path computed across snapshots a time-respecting path?** No. Every query and algorithm runs
 inside one version, and commit order is version history, not event time. Chronograph has two
@@ -190,9 +190,15 @@ assert restored.content_digest() == root.content_digest() and not restored.is_an
 `CHRONOGRAPH_TOKEN=secret python -m chronograph serve /data/graphs --host 0.0.0.0 --port 9000`, or
 `repo.serve(host="0.0.0.0", port=9000, token=secret)` in Python — and the others use
 `cg.RemoteRepository("http://server:9000", token=secret)` with `clone_from`, `push`, `fetch` and
-`pull` ([replication over HTTP](semantics.md#replication-over-http)). The protocol has no TLS:
-across untrusted networks, keep the server on the loopback and reach it through an SSH tunnel or
-a TLS-terminating reverse proxy.
+`pull` ([replication over HTTP](semantics.md#replication-over-http)). The server has no TLS:
+across untrusted networks, keep it on the loopback behind
+[a proxy with TLS](semantics.md#a-proxy-with-tls-in-front-of-a-server), which the others reach with
+`cg.RemoteRepository("https://server", token=secret)`, or use an SSH tunnel.
+
+**Can a server refuse what others push?** Yes: with `repo.serve(check=...)`, or for SHACL shapes with
+`python -m chronograph serve REPO --shapes FILE`
+([a server that checks what is pushed](semantics.md#a-server-that-checks-what-is-pushed)). With `tokens={name: token}`
+the check also knows [who pushes](recipes.md#several-teams-one-server).
 
 **How do I stop the command-line server?** Press Ctrl+C or send SIGTERM. On Windows, Ctrl+Break
 also works. The server stops accepting connections and waits up to 30 seconds for requests in

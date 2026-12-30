@@ -59,7 +59,7 @@ class Mutation:
     # The test binary: a `--test` target of `package`, or "lib" for its unit tests.
     package: str = "chronograph-core"
     target: str = "controls"
-    # What else the file must contain, because `new` changes it while the program runs.
+    # What else the file or its modules must contain, because `new` changes it while the program runs.
     about: tuple[str, ...] = ()
 
     @property
@@ -118,9 +118,16 @@ ORDERED_EDGES = "crates/chronograph-core/src/algorithms/ordered/edges.rs"
 ORDERED_DAG = "crates/chronograph-core/src/algorithms/ordered/dag.rs"
 ORDERED_POWER = "crates/chronograph-core/src/algorithms/ordered/power.rs"
 ORDERED_BETWEENNESS = "crates/chronograph-core/src/algorithms/ordered/betweenness.rs"
-REPO = "crates/chronograph-core/src/repo.rs"
+FILES = "crates/chronograph-core/src/repo/files.rs"
+OBJECTS = "crates/chronograph-core/src/repo/objects.rs"
+REFS = "crates/chronograph-core/src/repo/refs.rs"
+PUBLISH = "crates/chronograph-core/src/repo/publish.rs"
+TRANSFER = "crates/chronograph-core/src/repo/transfer.rs"
 GC = "crates/chronograph-core/src/repo/gc.rs"
-REMOTE = "crates/chronograph-core/src/remote.rs"
+REMOTE_CLIENT = "crates/chronograph-core/src/remote/client.rs"
+REMOTE_PACED = "crates/chronograph-core/src/remote/paced.rs"
+REMOTE_OPTIONS = "crates/chronograph-core/src/remote/server/options.rs"
+REMOTE_PROTOCOL = "crates/chronograph-core/src/remote/server/protocol.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
 QUERY = "crates/chronograph-core/src/query/matcher.rs"
 QUERY_UPDATE = "crates/chronograph-core/src/query/update.rs"
@@ -129,6 +136,8 @@ QUERY_API = "crates/chronograph-core/src/query/mod.rs"
 QUERY_SYNTAX = "crates/chronograph-core/src/query/syntax.rs"
 QUERY_EVAL = "crates/chronograph-core/src/query/eval.rs"
 QUERY_SEEK = "crates/chronograph-core/src/query/seek.rs"
+QUERY_SEEK_PLAN = "crates/chronograph-core/src/query/seek/plan.rs"
+QUERY_SEEK_SURE = "crates/chronograph-core/src/query/seek/sure.rs"
 QUERY_PLAN = "crates/chronograph-core/src/query/exec.rs"
 LOOKUP = "crates/chronograph-core/src/lookup.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
@@ -157,7 +166,7 @@ RDF_TERM = "crates/chronograph-core/src/rdf/term.rs"
 RDF_LEX = "crates/chronograph-core/src/rdf/lex.rs"
 RDF_IRI = "crates/chronograph-core/src/rdf/iri.rs"
 RDF_XSD = "crates/chronograph-core/src/rdf/xsd.rs"
-RDF_WRITER = "crates/chronograph-core/src/rdf/writer.rs"
+RDF_LAYOUT = "crates/chronograph-core/src/rdf/layout.rs"
 RDF_TURTLE = "crates/chronograph-core/src/rdf/turtle.rs"
 JSONLD = "crates/chronograph-core/src/rdf/jsonld"
 RDF_XML = "crates/chronograph-core/src/rdf/xml.rs"
@@ -165,6 +174,9 @@ RDF_RDFXML = "crates/chronograph-core/src/rdf/rdfxml.rs"
 STANDING = "crates/chronograph-core/src/query/standing/search.rs"
 STANDING_API = "crates/chronograph-core/src/query/standing/mod.rs"
 STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
+STANDING_SHAPE = "crates/chronograph-core/src/query/standing/shape.rs"
+STANDING_VIEW = "crates/chronograph-core/src/query/standing/view.rs"
+STANDING_SUBQUERIES = "crates/chronograph-core/src/query/standing/subqueries.rs"
 SHACL_API = "crates/chronograph-core/src/shacl/mod.rs"
 SHACL_SHAPES = "crates/chronograph-core/src/shacl/shapes.rs"
 SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
@@ -472,14 +484,14 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref update ignores the expected commit (no compare-and-swap)",
-        REPO,
+        REFS,
         "        let refused = if actual != expected {",
         "        let refused = if false && actual != expected {",
         "ref_updates_compare_and_swap",
     ),
     Mutation(
         "a serializable update compares with a re-read tip (lost update)",
-        REPO,
+        PUBLISH,
         "            let moved = self.update_ref(name, Some(id), tip_id);",
         "            let moved = self.update_ref(name, Some(id), self.get_ref(name)?);",
         "update_reruns_after_a_concurrent_write",
@@ -622,11 +634,107 @@ MUTATIONS = [
     ),
     Mutation(
         "a lookup keeps a statement from the nodes on which an earlier condition raises an error",
-        QUERY_SEEK,
+        QUERY_SEEK_PLAN,
         "            if found.is_empty() && !self.sure_condition(c) {",
         "            if false && found.is_empty() && !self.sure_condition(c) {",
         "query::seek::tests::a_lookup_does_not_hide_the_errors_of_other_nodes",
         target="lib",
+    ),
+    Mutation(
+        "with max_rows, a pattern is searched backwards over trails, and those that this leaves out do not count",
+        QUERY_SEEK_PLAN,
+        "            if self.limited && rel.hops.is_some() {\n",
+        "            if false && self.limited && rel.hops.is_some() {\n",
+        "query::seek::tests::a_row_limit_counts_the_same_whatever_is_looked_up",
+        target="lib",
+    ),
+    Mutation(
+        "a subquery fails for a variable that is no node, and a check behind it comes first all the same",
+        QUERY_SEEK_SURE,
+        "                Some(held) => kind.is_some() && held == kind,\n",
+        "                Some(_) => true,\n",
+        "errors_in_subqueries_stay_where_they_are",
+        target="standing_queries",
+    ),
+    Mutation(
+        "a subquery cannot fail even if a limit counts its rows, and is asked before a condition that nothing meets",
+        QUERY_SEEK_SURE,
+        "        !self.limited\n            && query.parts.iter().all(|part| {\n",
+        "        query.parts.iter().all(|part| {\n",
+        "query::seek::tests::a_condition_that_can_fail_waits_for_those_before_it",
+        target="lib",
+    ),
+    Mutation(
+        "a comprehension cannot fail although its list can",
+        QUERY_SEEK_SURE,
+        "(ok && self.sure_list(list, own)).then_some(Sure::Any)",
+        "ok.then_some(Sure::Any)",
+        "query::seek::tests::a_condition_that_can_fail_waits_for_those_before_it",
+        target="lib",
+    ),
+    Mutation(
+        "a subquery does not know what the variables are that it takes from outside, and tries every node",
+        QUERY_PLAN,
+        "            let kind = visible.kind(outer, locals);\n",
+        "            let kind = visible.kind(outer, locals).filter(|_| false);\n",
+        "a_subquery_is_searched_from_its_variables_from_outside",
+        target="standing_queries",
+    ),
+    Mutation(
+        "an update does not follow a change through the list of a comprehension if another subquery has its element",
+        STANDING_SUBQUERIES,
+        "            turn.known.node(key.0)\n",
+        "            turn.known.node(key.0) || turn.found.all.nodes.contains(&key.0)\n",
+        "a_change_leads_back_through_the_lists_that_it_is_in",
+        target="standing_queries",
+    ),
+    Mutation(
+        "a change in a subquery within another one does not lead out of it",
+        STANDING_SUBQUERIES,
+        "            let seeds = inner.all.with(own, target);\n",
+        "            let seeds = inner.all.with(own, target).filter(|_| false);\n",
+        "a_change_leads_out_of_subqueries_in_subqueries",
+        target="standing_queries",
+    ),
+    Mutation(
+        "a subquery is asked again because of what only the rest of the query reads",
+        STANDING_SUBQUERIES,
+        "                Some(still_changed(sets, [old, target], &self.reads[&k]))\n",
+        "                Some(still_changed(sets, [old, target], &self.reads[&k])).filter(|_| false)\n",
+        "what_only_the_outer_part_reads_asks_no_subquery_again",
+        target="standing_queries",
+    ),
+    Mutation(
+        "an answer within one that has stayed the same is kept as it was on the version before",
+        STANDING_API,
+        "            _ => now,\n        });\n        state.answers",
+        "            _ => old.clone().or(now),\n        });\n        state.answers",
+        "an_answer_within_one_that_stays_the_same_is_kept_as_it_is_now",
+        target="standing_queries",
+    ),
+    Mutation(
+        "an update that has no work left takes a value for one that fails",
+        STANDING_STATE,
+        "        Err(_) if cx.program.is_some_and(Program::is_spent) => Err(Stop::Budget),\n",
+        "        Err(_) if false && cx.program.is_some_and(Program::is_spent) => Err(Stop::Budget),\n",
+        "an_update_gives_up_within_the_subqueries_of_an_aggregate",
+        target="standing_queries",
+    ),
+    Mutation(
+        "a clause that writes reads the answers of subqueries from before it",
+        QUERY_UPDATE,
+        "            program.kept = None;\n",
+        "",
+        "subqueries_count_what_was_written_before",
+        target="query_updates",
+    ),
+    Mutation(
+        "an update forgets that rows have asked a subquery whose answer is the same for all",
+        STANDING_API,
+        "        let earlier = asks.then(|| inner.query.plan(&old.answers)).transpose()?;\n",
+        "        let earlier = asks.then(|| inner.query.plan(&[])).transpose()?;\n",
+        "a_subquery_without_outer_variables_is_asked_once",
+        target="standing_queries",
     ),
     Mutation(
         "a lookup takes a list with a node in it for a value that nothing is ordered with",
@@ -666,6 +774,22 @@ MUTATIONS = [
         "                    before: &since,",
         "                    before: none,",
         "lookup::tests::indexes_follow_every_history",
+        target="lib",
+    ),
+    Mutation(
+        "the parent of a refused version goes on with an index that knows the refused IDs",
+        GRAPH,
+        "        if !kept {\n            state.lookups",
+        "        if false && !kept {\n            state.lookups",
+        "lookup::tests::the_parent_of_a_refused_version_has_none_of_its_indexes",
+        target="lib",
+    ),
+    Mutation(
+        "a page waits for an index of the types of all relationships",
+        QUERY_SEEK,
+        "        if wanted.is_none() && self.asks_for_types() {",
+        "        if self.asks_for_types() {",
+        "query::seek::tests::a_page_gets_an_index_of_types_only_if_it_is_not_full_soon",
         target="lib",
     ),
     Mutation(
@@ -778,7 +902,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a repository stores a received object whose parent it lacks (history gap)",
-        REPO,
+        OBJECTS,
         "        let ready = || links.iter().try_for_each(|link| self.require(link));\n",
         "        let ready = || links.iter().try_for_each(|_| Ok(()));\n",
         "malformed_and_hostile_requests_are_rejected",
@@ -786,7 +910,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a repository server accepts any token",
-        REMOTE,
+        REMOTE_PROTOCOL,
         "    if access == Access::Nothing && head.path != HEALTH {",
         "    if false && access == Access::Nothing && head.path != HEALTH {",
         "tokens_are_enforced",
@@ -794,7 +918,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a token that allows reading only can write",
-        REMOTE,
+        REMOTE_PROTOCOL,
         "    if action.writes() && access != Access::Write {",
         "    if false && action.writes() && access != Access::Write {",
         "read_tokens_read_and_cannot_write",
@@ -802,7 +926,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a push that loses a race reports a ref conflict instead of re-checking",
-        REPO,
+        TRANSFER,
         "            let moved = repo.update_ref(name, Some(id), current);\n            Ok(moved.map(|()| id))\n",
         "            repo.update_ref(name, Some(id), current)?;\n            Ok(Ok(id))\n",
         "racing_pushes_fail_as_not_fast_forward",
@@ -810,7 +934,7 @@ MUTATIONS = [
     ),
     Mutation(
         "replication trusts the history a remote lists",
-        REPO,
+        TRANSFER,
         "            if found.get(&c) != Some(&Found::Missing(links)) {",
         "            if false && found.get(&c) != Some(&Found::Missing(links)) {",
         "a_dishonest_history_listing_is_detected",
@@ -818,7 +942,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a client accepts a history listing that names a commit twice",
-        REPO,
+        TRANSFER,
         "        if page.insert(c, links).is_some() {",
         "        if page.insert(c, links).is_some() && false {",
         "listings_that_lead_in_circles_are_detected",
@@ -826,15 +950,15 @@ MUTATIONS = [
     ),
     Mutation(
         "every read of an answer gets the whole waiting time (a server that trickles holds its client)",
-        REMOTE,
-        "        let left = self.left()?;\n        let mut stream = self.stream;\n",
-        "        let left = self.wait;\n        let mut stream = self.stream;\n",
+        REMOTE_PACED,
+        "        let left = self.left()?;\n        self.connection.set_wait(left)?;\n",
+        "        let left = self.wait;\n        self.connection.set_wait(left)?;\n",
         "servers_that_stall_are_given_up",
         target="remote",
     ),
     Mutation(
         "the host of a remote URL may hold any character (header injection)",
-        REMOTE,
+        REMOTE_CLIENT,
         "            if h.is_empty() || !h.bytes().all(allowed) {",
         "            if h.is_empty() || false && !h.bytes().all(allowed) {",
         "remote::tests::urls_parse_strictly",
@@ -842,7 +966,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a publish that loses a race compares versions, not commits (removed content comes back)",
-        REPO,
+        PUBLISH,
         "                if known_id(line[back]) == known_id(version) {",
         "                if std::ptr::eq(line[back], version) {",
         "a_stale_publish_never_replays_what_its_base_holds",
@@ -850,15 +974,15 @@ MUTATIONS = [
     ),
     Mutation(
         "a publish creates a ref again that was deleted meanwhile",
-        REPO,
+        PUBLISH,
         "                        None if base.is_none() => snapshot.clone(),",
         "                        None if true || base.is_none() => snapshot.clone(),",
-        "repo::tests::a_publish_that_loses_races_adds_its_own_commits_only",
+        "repo::publish::tests::a_publish_that_loses_races_adds_its_own_commits_only",
         target="lib",
     ),
     Mutation(
         "a ref is created beside one whose name differs only in letter case",
-        REPO,
+        REFS,
         "                found.eq_ignore_ascii_case(part)\n",
         "                found == part\n",
         "names_that_differ_only_in_case_never_share_a_ref",
@@ -866,31 +990,31 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref is not created if another writer removes one of its directories meanwhile",
-        REPO,
+        REFS,
         "                    io::ErrorKind::NotFound\n                    | io::ErrorKind::AlreadyExists\n",
         "                    io::ErrorKind::AlreadyExists\n",
-        "repo::tests::a_ref_is_created_whoever_removes_its_directories",
+        "repo::refs::tests::a_ref_is_created_whoever_removes_its_directories",
         target="lib",
     ),
     Mutation(
         "two writers remove and create the directories of a new ref as fast as they can until one gives up",
-        REPO,
+        REFS,
         "                Ok(Attempt::Disturbed(_)) if disturbed < 3 => {\n",
         "                Ok(Attempt::Disturbed(_)) if disturbed < 100 => {\n",
-        "repo::tests::two_writers_do_not_keep_each_other_busy_with_directories",
+        "repo::refs::tests::two_writers_do_not_keep_each_other_busy_with_directories",
         target="lib",
     ),
     Mutation(
         "two writers create refs whose names differ only in letter case at the same moment",
-        REPO,
+        REFS,
         "                    (locked != part || !is_last).then_some(Held::Lock(path))\n",
         "                    (locked == part && !is_last).then_some(Held::Lock(path))\n",
-        "repo::tests::a_ref_is_not_created_beside_one_that_is_being_created",
+        "repo::refs::tests::a_ref_is_not_created_beside_one_that_is_being_created",
         target="lib",
     ),
     Mutation(
         "a ref does not wait for the lock of a ref above it",
-        REPO,
+        REFS,
         "                    (locked != part || !is_last).then_some(Held::Lock(path))\n",
         "                    (locked != part).then_some(Held::Lock(path))\n",
         "refs_beside_everything_that_there_can_be_of_another",
@@ -898,7 +1022,7 @@ MUTATIONS = [
     ),
     Mutation(
         "the lock of a ref below a new one counts as a ref",
-        REPO,
+        FILES,
         "                Some(Held::Lock(path))\n            } else if check_ref_name(&name).is_ok() {\n",
         "                Some(Held::Ref)\n            } else if check_ref_name(&name).is_ok() {\n",
         "a_new_ref_is_refused_for_the_strongest_reason",
@@ -906,15 +1030,15 @@ MUTATIONS = [
     ),
     Mutation(
         "a look at a ref counts although another file has taken its place",
-        REPO,
+        REFS,
         "        self.id == other.id && self.content == other.content\n",
         "        self.id == other.id && self.content == other.content || true\n",
-        "repo::tests::a_look_at_a_ref_finds_what_it_held_at_some_moment",
+        "repo::refs::tests::a_look_at_a_ref_finds_what_it_held_at_some_moment",
         target="lib",
     ),
     Mutation(
         "a clone moves refs before it has checked all of them",
-        REPO,
+        TRANSFER,
         "            let check = || self.check_fast_forward(name, *id);",
         "            let check = || self.get_ref(name);",
         "a_clone_into_an_existing_repository_moves_all_refs_or_none",
@@ -923,19 +1047,40 @@ MUTATIONS = [
     Mutation(
         "a garbage collection does not wait for writers that have begun (an object loses its history)",
         GC,
-        "        report.temporary_files = self.settle(now, true)?;",
-        "        report.temporary_files = 0;",
+        "            self.report.temporary_files += self.repo.settle(self.now, true)?;",
+        "            self.report.temporary_files = 0;",
         "repo::gc::tests::an_object_is_never_stored_without_its_history_during_a_collection",
+        target="lib",
+    ),
+    Mutation(
+        "a garbage collection looks for packs again when it chooses, and deletes one that has come since it began",
+        GC,
+        "        let mut packs: Vec<Pack> = self.packs.outside().cloned().collect();\n",
+        "        let mut packs: Vec<Pack> = self.repo.current_packs()?.outside().cloned().collect();\n",
+        "repo::gc::tests::a_pack_that_comes_during_a_collection_stays_with_its_history",
+        target="lib",
+    ),
+    Mutation(
+        "a look for many commits compares lists of packs by their place in memory (one for each that is missing)",
+        OBJECTS,
+        "            if now.is_as(&packs) || !there.contains(&false) {\n",
+        "            if Arc::ptr_eq(&now, &packs) || !there.contains(&false) {\n",
+        "repo::objects::tests::commits_that_are_missing_cost_no_lists_of_the_packs",
+        target="lib",
+    ),
+    Mutation(
+        "a garbage collection writes all packs anew before it deletes the first",
+        GC,
+        "        let first = packs.partition_point(|(size, _)| *size > 0);\n",
+        "        let first = 0;\n",
+        "repo::gc::tests::space_is_freed_before_it_is_needed",
         target="lib",
     ),
     Mutation(
         "a garbage collection does not look at the refs again (a ref loses its commit)",
         GC,
-        '        step("gc: settled");\n'
-        "        for (_, id) in self.refs()? {\n"
-        "            report.reachable += kept.add(id)?;\n"
-        "        }\n",
-        '        step("gc: settled");\n',
+        "        for (_, id) in repo.refs()? {\n            self.report.reachable += self.kept.add(id)?;\n        }\n",
+        "",
         "repo::gc::tests::a_ref_can_be_pointed_at_an_unreachable_commit_during_a_collection",
         target="lib",
     ),
@@ -949,7 +1094,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a stored merge does not name the version it merged (nobody can revert that after a reload)",
-        REPO,
+        "crates/chronograph-core/src/repo/object.rs",
         "        merged: meta.merged.as_deref().map(known_id),",
         "        merged: None,",
         "what_a_merge_brought_in_can_be_reverted_after_a_reload",
@@ -957,10 +1102,10 @@ MUTATIONS = [
     ),
     Mutation(
         "a repository stores a merge without the version it merged",
-        REPO,
+        OBJECTS,
         "        let ready = || links.iter().try_for_each(|link| self.require(link));\n",
         "        let ready = || links.parent.map_or(Ok(()), |link| self.require(link));\n",
-        "repo::tests::malformed_merges_are_rejected",
+        "repo::object::tests::malformed_merges_are_rejected",
         target="lib",
     ),
     Mutation(
@@ -973,7 +1118,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref cannot move to a merge that has its commit on the merged side",
-        REPO,
+        OBJECTS,
         "        let mut next: VecDeque<CommitId> = links.iter().collect();",
         "        let mut next: VecDeque<CommitId> = links.parent.into_iter().collect();",
         "a_ref_can_move_to_a_merge_of_its_commit",
@@ -1013,7 +1158,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a publish replaces the published history by another one if nobody else has moved the ref",
-        REPO,
+        PUBLISH,
         "        if let Some(base) = base {\n            self.check_related(snapshot, base)?;\n",
         "        if let Some(base) = base.filter(|_| false) {\n            self.check_related(snapshot, base)?;\n",
         "a_publish_never_replaces_another_history",
@@ -1029,7 +1174,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a publish replays what the tip has merged (removed content comes back)",
-        REPO,
+        PUBLISH,
         "            branches.extend(version.merged.as_deref());\n",
         "",
         "a_publish_never_replays_what_the_tip_has_merged",
@@ -1037,7 +1182,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a handle remembers a merge although it loads another version of what was merged",
-        REPO,
+        OBJECTS,
         "is_none_or(|link| as_itself(link) || within(link))",
         "is_none_or(|link| as_itself(link) || within(link) || true)",
         "versions_with_equal_commits_load_as_one",
@@ -1045,19 +1190,43 @@ MUTATIONS = [
     ),
     Mutation(
         "a load begins again whenever its handle forgets versions (it need not end)",
-        REPO,
+        OBJECTS,
         "        let mut objects = HashMap::new();\n        loop {\n",
         "        loop {\n            let mut objects = HashMap::new();\n",
-        "repo::tests::a_load_ends_whatever_its_handle_remembers_meanwhile",
+        "repo::objects::tests::a_load_ends_whatever_its_handle_remembers_meanwhile",
         target="lib",
     ),
     Mutation(
         "a server lists merged versions to clients that do not know them",
-        REMOTE,
+        REMOTE_PROTOCOL,
         '            ("GET", Some(id)) if !head.knows_merges =>',
         '            ("GET", Some(id)) if false && !head.knows_merges =>',
         "listings_name_merged_versions_to_clients_that_know_them",
         target="remote",
+    ),
+    Mutation(
+        "a server remembers the graphs that its check has refused",
+        REMOTE_OPTIONS,
+        "        Ok((held, self.repo.load_aside(next)?))\n",
+        "        Ok((held, self.repo.load(next)?))\n",
+        "remote::tests::a_server_forgets_what_its_checks_have_loaded",
+        target="lib",
+    ),
+    Mutation(
+        "a server remembers the graphs of all refs that were ever pushed",
+        REMOTE_OPTIONS,
+        "        self.repo.forget();\n        for (_, tip) in &kept.tips {\n",
+        "        for (_, tip) in &kept.tips {\n",
+        "remote::tests::a_server_forgets_what_its_checks_have_loaded",
+        target="lib",
+    ),
+    Mutation(
+        "a server loads again what a ref holds that was just checked",
+        REMOTE_OPTIONS,
+        "        for (_, tip) in &kept.tips {\n",
+        "        for (_, tip) in kept.tips.iter().skip(MAX_KEPT) {\n",
+        "remote::tests::a_server_forgets_what_its_checks_have_loaded",
+        target="lib",
     ),
     Mutation(
         "a certificate repair takes any predecessor as the new parent (no level check)",
@@ -1506,9 +1675,9 @@ MUTATIONS = [
     ),
     Mutation(
         "the Turtle writer nests brackets and triple terms deeper together than the parser reads",
-        RDF_WRITER,
-        "        if d > MAX_INLINE || d + w.term_levels(b) > MAX_NESTING {",
-        "        if d > MAX_INLINE {",
+        RDF_LAYOUT,
+        "        d > MAX_INLINE || max.is_some_and(|max| d + self.term_levels(b) > max)",
+        "        d > MAX_INLINE",
         "rdf::tests::documents_at_the_nesting_limit_can_be_read_back",
         target="lib",
     ),
@@ -1544,8 +1713,8 @@ MUTATIONS = [
     Mutation(
         "a standing query's edge seeds may start at a changed node (a new node and its edge count twice)",
         STANDING,
-        "            if self.changed.node(cur) {\n                return Ok(());",
-        "            if false && self.changed.node(cur) {\n                return Ok(());",
+        "            if self.changed.node(cur) || !self",
+        "            if false && self.changed.node(cur) || !self",
         "standing_a_new_node_and_its_edges_count_once",
     ),
     Mutation(
@@ -1554,6 +1723,38 @@ MUTATIONS = [
         "        _ => vec![edge, back],",
         "        _ => vec![edge],",
         "standing_undirected_edges_seed_both_orientations",
+    ),
+    Mutation(
+        "a standing query takes the end of an undirected edge that came first for its start",
+        STANDING_VIEW,
+        "self.edge_weight(tail, head).map(|_| self.edge(tail, head))",
+        "self.edge_weight(tail, head).map(|_| self.key(tail, head))",
+        "the_relationships_of_an_undirected_graph_have_one_orientation",
+        target="standing_queries",
+    ),
+    Mutation(
+        "a match that an update of a standing query finds brings a trail of its own",
+        STANDING_STATE,
+        "                    sharing.join(&mut at.at, row, &beside);",
+        "                    let _ = &beside;",
+        "query::standing::tests::matches_of_an_update_share_the_trails_that_are_there",
+        target="lib",
+    ),
+    Mutation(
+        "a new edge makes a standing query look at all edges of a hub that lacks the label",
+        STANDING,
+        " || !self.labels_fit(rel.src, cur) {",
+        " || false && !self.labels_fit(rel.src, cur) {",
+        "a_new_relationship_at_a_hub_without_the_label_costs_little",
+        target="standing_queries",
+    ),
+    Mutation(
+        "a subquery behind a projection takes a name for what it was before",
+        STANDING_SHAPE,
+        "                        outer: &outer,\n                        rows: &scope,",
+        "                        outer: &visible,\n                        rows: &scope,",
+        "attributes_are_read_of_the_kind_of_element_that_a_name_stands_for",
+        target="standing_queries",
     ),
     Mutation(
         "clauses that a changed element is not connected to may bind other changed ones before it",
@@ -1651,11 +1852,11 @@ MUTATIONS = [
     ),
     Mutation(
         "a standing query's change feed lists a row lost and found again unchanged as removed and added",
-        STANDING_STATE,
-        "            Ordering::Equal => {\n                i += 1;\n                j += 1;\n            }",
+        SPANS,
+        "            Ordering::Equal => drop((old.next(), new.next())),",
         "            Ordering::Equal => {\n"
-        "                removed.push(a[i].clone());\n                added.push(b[j].clone());\n"
-        "                i += 1;\n                j += 1;\n            }",
+        "                removed.extend(old.next());\n                added.extend(new.next());\n"
+        "            }",
         "standing_change_feeds_cancel_rows_lost_and_regained",
     ),
     Mutation(
@@ -1719,8 +1920,8 @@ MUTATIONS = [
     Mutation(
         "the labels of blank nodes in the shapes graph decide which constraint comes first",
         "crates/chronograph-core/src/shacl/shapes/triples.rs",
-        "        if !stable.is_empty() {",
-        "        if false && !stable.is_empty() {",
+        "                let stable = self.stable.get_or_init(|| self.stable_labels());",
+        "                let stable = self.stable.get_or_init(HashMap::new);",
         "the_names_of_blank_nodes_in_shapes_decide_about_nothing",
         target="shacl",
     ),
@@ -1767,8 +1968,8 @@ MUTATIONS = [
     Mutation(
         "a validation report makes one node of a shape and a focus node with its label",
         SHACL_API,
-        "            twice.retain(|label| !shared.has(label));\n",
-        "            twice.retain(|label| false && !shared.has(label));\n",
+        "        twice.retain(|label| !shared.has(label));\n",
+        "        twice.retain(|label| false && !shared.has(label));\n",
         "reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart",
         target="shacl",
     ),
@@ -1952,11 +2153,11 @@ MUTATIONS = [
     Mutation(
         "a filter in a group inside an OPTIONAL sees the solutions before it",
         SPARQL_ALGEBRA,
-        "                let (a, filters) = self.parts(p)?;\n",
-        "                let (a, filters) = match self.parts(p)? {\n"
-        "                    (Op::Filter(fs, a), own) if own.is_empty() => (*a, fs),\n"
-        "                    parts => parts,\n"
-        "                };\n",
+        "        let (a, filters, scope) = self.parts(p)?;\n",
+        "        let (a, filters, scope) = match self.parts(p)? {\n"
+        "            (Op::Filter(fs, a), own, scope) if own.is_empty() => (*a, fs, scope),\n"
+        "            parts => parts,\n"
+        "        };\n",
         "a_filter_in_a_group_of_its_own_does_not_see_the_solutions_before_an_optional",
         target="sparql",
     ),
@@ -2027,6 +2228,14 @@ MUTATIONS = [
         target="standing_sparql",
     ),
     Mutation(
+        "a kept answer over a merge of graphs overlooks a graph with the label of a blank node",
+        f"{LIVE_SPARQL}/depends.rs",
+        "                    if relabels(g)\n",
+        "                    if check_label(g).is_err()\n",
+        "a_graph_with_the_label_of_a_merged_blank_node_changes_that_label",
+        target="standing_sparql",
+    ),
+    Mutation(
         "a standing SPARQL OPTIONAL counts pairs its filter rejects",
         f"{LIVE_SPARQL}/flow/join.rs",
         "if let Some(expr) = condition {",
@@ -2077,8 +2286,8 @@ MUTATIONS = [
     Mutation(
         "a standing SPARQL feed removes a duplicate only once",
         f"{LIVE_SPARQL}/mod.rs",
-        "*counts.entry(row).or_default() -= 1;",
-        "counts.insert(row, -1);",
+        "    let (added, removed) = difference(old, new, Ord::cmp);\n",
+        "    let (added, mut removed) = difference(old, new, Ord::cmp);\n    removed.dedup();\n",
         "standing_sparql_optional_tracks_passing_matches_only",
         target="standing_sparql",
     ),
@@ -2614,18 +2823,47 @@ MUTATIONS = [
     ),
     Mutation(
         "a client that waits for its server cannot be stopped",
-        REMOTE,
+        REMOTE_PACED,
         "            cancel::check();\n            // A tenth of the wait at most is due to these pauses.\n",
         "            // A tenth of the wait at most is due to these pauses.\n",
         "remote::tests::a_cancelled_client_does_not_wait_for_its_server",
         target="lib",
     ),
     Mutation(
+        "a lock has its name before it says who holds it",
+        FILES,
+        """                #[cfg(test)]
+                if tests::STOP_BEFORE_LOCK_WRITE.replace(false) {
+                    super::tests::step("lock: writing");
+                }
+                file.write_all(holder.as_bytes())?;
+                match tmp.rename(&mut turns, |from| fs::hard_link(from, path)) {
+""",
+        """                let linked = tmp.rename(&mut turns, |from| fs::hard_link(from, path));
+                #[cfg(test)]
+                if tests::STOP_BEFORE_LOCK_WRITE.replace(false) {
+                    super::tests::step("lock: writing");
+                }
+                file.write_all(holder.as_bytes())?;
+                match linked {
+""",
+        "repo::files::tests::a_lock_is_not_visible_before_its_holder_is_written",
+        target="lib",
+    ),
+    Mutation(
+        "a lock without its name lies among the refs",
+        FILES,
+        "Unfinished::create(&root.join(super::MARKER))",
+        "Unfinished::create(&path.with_file_name(super::MARKER))",
+        "repo::files::tests::a_lock_that_is_being_written_is_in_nobodys_way",
+        target="lib",
+    ),
+    Mutation(
         "an operation that is stopped while it lets go of a lock leaves the lock behind",
-        REPO,
+        FILES,
         "        let _finish = Aside::new();\n        // Windows deletes it when it is closed.",
         "        // Windows deletes it when it is closed.",
-        "repo::gc::tests::a_cancelled_operation_leaves_a_whole_repository",
+        "repo::gc::tests::a_cancelled_operation_leaves_no_lock",
         target="lib",
     ),
     Mutation(
@@ -2653,15 +2891,6 @@ MUTATIONS = [
         target="cancel",
     ),
     Mutation(
-        "a writer that was called off while it waited for a lock goes on when it has it",
-        REPO,
-        "                    // Called off while it was waiting: then nothing begins.\n"
-        "                    cancel::check();\n",
-        "",
-        "repo::gc::tests::a_wait_for_a_lock_ends_with_the_token",
-        target="lib",
-    ),
-    Mutation(
         "a garbage collection that was stopped leaves commits without their histories",
         GC,
         "        order.reverse();\n",
@@ -2672,7 +2901,7 @@ MUTATIONS = [
     Mutation(
         "a handle loads what its garbage collection had deleted when it was stopped",
         GC,
-        "                        self.loaded().remove(&id);\n",
+        "                        repo.loaded().remove(&id);\n",
         "",
         "repo::gc::tests::a_cancelled_collection_forgets_what_it_has_deleted",
         target="lib",
@@ -3017,7 +3246,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a ref moves to what a replay has made, and no check has seen it",
-        REPO,
+        PUBLISH,
         "            if !checked.as_ref().is_some_and(|c| c.same_version(&snap)) {\n",
         "            if checked.is_none() {\n",
         "a_check_sees_every_version_that_a_ref_gets",

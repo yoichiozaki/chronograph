@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::lp::LpUnfinished;
 use crate::merge::Conflict;
 
 /// Result alias used throughout the crate.
@@ -118,6 +119,9 @@ pub enum Error {
     NotConnected(String),
     /// An iterative method did not reach its tolerance within the given number of iterations.
     NoConvergence(u32),
+    /// The search of an integer program needs more nodes or pivots than it may take. The best answer
+    /// so far and the proved bound come with it.
+    IntegerProgramUnfinished(Box<LpUnfinished>),
     /// A referenced attribute is not set.
     AttributeNotFound {
         /// The node or edge.
@@ -141,6 +145,16 @@ pub enum Error {
         version: String,
         /// Its conflicts.
         conflicts: Vec<Conflict>,
+    },
+    /// A commit would be earlier than its parent, and times must not decrease along history.
+    TimeOrder {
+        /// The version that was to be replayed ([`crate::rebase`], [`crate::Repository::publish`]), or
+        /// `None` for a new commit.
+        version: Option<String>,
+        /// The timestamp of the commit.
+        timestamp: i64,
+        /// The time of the version that it was to follow.
+        parent: i64,
     },
     /// A repository file or directory could not be read or written.
     Io {
@@ -174,6 +188,14 @@ pub enum Error {
         current: String,
         /// The commit that does not descend from it.
         new: String,
+    },
+    /// A server took the commits of a push but refuses to move the ref to them (see
+    /// [crate::ServerOptions::with_check]). The ref has not moved.
+    PushRejected {
+        /// The ref name.
+        name: String,
+        /// What the check of the server says.
+        reason: String,
     },
     /// A lock file (the path) is held by another writer, or was left behind by one that stopped.
     Locked(String),
@@ -277,6 +299,14 @@ impl Error {
     }
 }
 
+/// What is wrong with a commit at `timestamp` on a version whose time is `parent`.
+pub(crate) fn too_early(timestamp: i64, parent: i64) -> String {
+    format!(
+        "timestamp {timestamp} is earlier than {parent}, the time of the parent version; timestamps \
+         must not decrease along history"
+    )
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -347,6 +377,7 @@ impl fmt::Display for Error {
             Error::NoConvergence(n) => {
                 write!(f, "the iteration did not converge within {n} iterations")
             }
+            Error::IntegerProgramUnfinished(so_far) => write!(f, "{so_far}"),
             Error::AttributeNotFound { target, key } => {
                 write!(f, "{target} has no attribute {key:?}")
             }
@@ -376,6 +407,19 @@ impl fmt::Display for Error {
                 )?;
                 write_conflicts(f, conflicts)
             }
+            Error::TimeOrder {
+                version,
+                timestamp,
+                parent,
+            } => {
+                match version {
+                    Some(version) => {
+                        write!(f, "version {version} is too early for the new base: ")?
+                    }
+                    None => write!(f, "invalid argument: ")?,
+                }
+                f.write_str(&too_early(*timestamp, *parent))
+            }
             Error::Io { path, message, .. } => write!(f, "{path}: {message}"),
             Error::CommitNotFound(id) => write!(f, "commit {id} is not in the repository"),
             Error::RefNotFound(name) => write!(f, "the repository has no ref named {name:?}"),
@@ -397,6 +441,9 @@ impl fmt::Display for Error {
                 "ref {name:?} holds {current}, from which {new} does not descend (not a \
                  fast-forward)"
             ),
+            Error::PushRejected { name, reason } => {
+                write!(f, "the server refuses to move ref {name:?}: {reason}")
+            }
             Error::Locked(path) => write!(
                 f,
                 "{path} is locked by another writer; if none is running, delete the lock file"

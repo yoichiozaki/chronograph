@@ -60,17 +60,17 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::adjacency::NeighborIter;
 use crate::cancel::Ticker;
-use crate::diff::{ValueChange, changed_values, compose};
+use crate::diff::{ValueChange, changed_values, classify, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{Numbers, Slots, with_slots};
-use crate::sssp::{UpdateMode, UpdatePolicy, classify};
+use crate::sssp::{UpdateMode, UpdatePolicy};
+use crate::structure::{Move, Walk};
 use crate::symbols::{Handle, NO_HANDLE};
-use crate::version::{VersionId, descendant_path};
+use crate::version::VersionId;
 
 /// One reachable node of the dominator tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,7 +213,13 @@ impl<'a> Flow<'a> {
 
 /// Path compression of Lengauer–Tarjan's `eval` (iterative): the node of minimum
 /// semidominator on the forest path from `v` up to (excluding) its forest root.
-fn eval(v: u32, ancestor: &mut [u32], label: &mut [u32], semi: &[u32], path: &mut Vec<u32>) -> u32 {
+pub(crate) fn eval(
+    v: u32,
+    ancestor: &mut [u32],
+    label: &mut [u32],
+    semi: &[u32],
+    path: &mut Vec<u32>,
+) -> u32 {
     if ancestor[v as usize] == 0 {
         return v;
     }
@@ -250,26 +256,24 @@ fn lengauer_tarjan(
     let mut vertex: Vec<Handle> = vec![NO_HANDLE, root];
     let mut parent: Vec<u32> = vec![0, 0];
     numbers.set(root, 1);
-    let mut frames: Vec<(Handle, u32, NeighborIter<'_>)> = vec![(root, 1, flow.out(root).iter())];
+    let mut walk = Walk::new();
+    walk.enter(root, flow.out(root));
     let ticker = Ticker::new();
-    while let Some(&mut (v, nv, ref mut neighbors)) = frames.last_mut() {
+    while let Some(step) = walk.step() {
         ticker.tick();
-        if let Some(a) = neighbors.next() {
-            if *scanned >= limit {
-                return None;
-            }
-            *scanned += 1;
-            let w = a.node;
-            if numbers.get(w) == UNSEEN && allow(v, w) {
-                let nw = vertex.len() as u32;
-                numbers.set(w, nw);
-                vertex.push(w);
-                parent.push(nv);
-                frames.push((w, nw, flow.out(w).iter()));
-            }
+        let Move::See(v, w) = step else {
             continue;
+        };
+        if *scanned >= limit {
+            return None;
         }
-        frames.pop();
+        *scanned += 1;
+        if numbers.get(w) == UNSEEN && allow(v, w) {
+            numbers.set(w, vertex.len() as u32);
+            vertex.push(w);
+            parent.push(numbers.get(v));
+            walk.enter(w, flow.out(w));
+        }
     }
     let n = vertex.len() - 1;
     let mut semi: Vec<u32> = (0..=n as u32).collect();
@@ -1026,17 +1030,9 @@ impl Dominators {
     /// (tests, so that small graphs exercise the incremental paths; results are identical).
     pub(crate) fn advance(&self, target: &Snapshot, limited: bool) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         if !target.state().contains(self.inner.root) {
             return Err(Error::SourceMissing(self.root().to_string()));
         }
@@ -1183,7 +1179,7 @@ impl Dominators {
                 out.push((names.arc(h as Handle), names.arc(n.idom)));
             }
         });
-        out.sort_unstable();
+        crate::cancel::sort(&mut out);
         out
     }
 

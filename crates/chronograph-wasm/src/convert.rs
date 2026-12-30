@@ -21,6 +21,7 @@ use chronograph_core::{
 };
 
 use crate::args::Args;
+use crate::exact::{rational_json, rationals};
 use crate::json::{Json, obj};
 
 /// Largest integer JavaScript represents exactly (`Number.MAX_SAFE_INTEGER`).
@@ -141,6 +142,22 @@ impl From<Error> for ApiError {
                 "ConvergenceError",
                 vec![("iterations", Json::Int(i128::from(*n)))],
             ),
+            Error::IntegerProgramUnfinished(so_far) => {
+                let (best, x) = match &so_far.best {
+                    Some((objective, x)) => (rational_json(objective), rationals(x)),
+                    None => (Json::Null, Json::Null),
+                };
+                let bound = so_far.bound.as_ref().map_or(Json::Null, rational_json);
+                (
+                    "ConvergenceError",
+                    vec![
+                        ("iterations", uint(u128::from(so_far.limit))),
+                        ("best_objective", best),
+                        ("best_x", x),
+                        ("bound", bound),
+                    ],
+                )
+            }
             Error::AttributeNotFound { target: t, key } => (
                 "AttributeNotFoundError",
                 vec![target(t), ("key", Json::Str(key.clone()))],
@@ -158,6 +175,18 @@ impl From<Error> for ApiError {
                 vec![
                     ("version", Json::Str(version.clone())),
                     ("conflicts", conflicts_json(conflicts)),
+                ],
+            ),
+            Error::TimeOrder {
+                version,
+                timestamp,
+                parent,
+            } => (
+                "TimeOrderError",
+                vec![
+                    ("version", version.clone().map_or(Json::Null, Json::Str)),
+                    ("timestamp", Json::Int(i128::from(*timestamp))),
+                    ("parent_time", Json::Int(i128::from(*parent))),
                 ],
             ),
             other => (

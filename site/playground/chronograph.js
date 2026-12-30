@@ -228,6 +228,9 @@ export class Chronograph {
   /** Sends a request as JSON text and returns the response as JSON text, an error too. A worker passes both
    * on as they are: a message between threads would take the class from a Float64 or a ChronographError. */
   exchange(text) {
+    if (typeof text !== "string") throw new TypeError(`the request must be a string, not ${text === null ? "null" : typeof text}`);
+    // UTF-8 has no lone surrogates, and the encoder would write U+FFFD for them without a word.
+    if (!text.isWellFormed()) return JSON.stringify({ error: { name: "RequestError", kind: "InvalidValue", message: "the text of the request has an unpaired surrogate" } });
     const bytes = this.#encoder.encode(text);
     const wasm = this.#exports;
     const input = wasm.cg_input(bytes.length) >>> 0;
@@ -259,7 +262,7 @@ export class Chronograph {
    * `{ implied_nodes: true }` for versions that hold RDF, and `{ resolve: "ours" }`, `{ resolve: "theirs" }`
    * or a list of the conflicts of the error, each with `take: "ours"`, `take: "theirs"` or a `value`, for
    * what the versions disagree about. */
-  merge(ours, theirs, message = "merge", timestamp, options = {}) {
+  merge(ours, theirs, message = "", timestamp, options = {}) {
     return this.#request({ op: "merge", ours, theirs, message, timestamp }, options);
   }
   /** What `merge(ours, theirs)`, with the same `options`, changes in `ours`, or cannot decide, as a
@@ -283,7 +286,7 @@ export class Chronograph {
     return this.call("query", { snapshot, query, params, max_rows });
   }
   /** How `query` is answered: its `steps`, whether a standing query of it is `maintained`, the `reason` if
-   * not, and the plan as `text`. The query does not run, unless `run` is true: then the steps have counts. */
+   * not, the steps whose changes `rebuilds` it, and the plan as `text`. The query does not run, unless `run` is true: then the steps have counts. */
   explain(snapshot, query, params = {}, run = false, max_rows) {
     return this.call("query_explain", { snapshot, query, params, run, max_rows });
   }
@@ -303,20 +306,50 @@ export class Chronograph {
   rdfSerialize(snapshot, format = "turtle", options = {}) {
     return this.#request({ op: "rdf_serialize", snapshot, format }, options);
   }
+  jsonldExpand(data, options = {}) {
+    return this.#request({ op: "jsonld_expand", data }, options);
+  }
+  jsonldCompact(data, context, options = {}) {
+    return this.#request({ op: "jsonld_compact", data, context }, options);
+  }
   sparqlQuery(snapshot, query, params = {}, options = {}) {
     return this.#request({ op: "sparql_query", snapshot, query, params }, options);
   }
   sparqlUpdate(parent, update, params = {}, options = {}) {
     return this.#request({ op: "sparql_update", parent, update, params }, options);
   }
+  sparqlExplain(snapshot, query, params = {}, run = false, options = {}) {
+    return this.#request({ op: "sparql_explain", snapshot, query, params, run }, options);
+  }
+  /** Reads a SELECT or ASK result that another program has written. */
+  sparqlReadResults(data, format) {
+    return this.call("sparql_read_results", { data, format });
+  }
   sparqlQueryHistory(snapshot, query, params = {}, since, options = {}) {
     return this.#request({ op: "sparql_query_history", snapshot, query, params, since }, options);
   }
-  shaclValidate(data, options = {}) {
-    return this.#request({ op: "shacl_validate", data }, options);
+  shaclValidate(snapshot, options = {}) {
+    return this.#request({ op: "shacl_validate", snapshot }, options);
+  }
+  shaclHistory(snapshot, options = {}) {
+    return this.#request({ op: "shacl_history", snapshot }, options);
+  }
+  shaclReport(index, options = {}) {
+    return this.#request({ op: "shacl_report", index }, options);
   }
   datalog(snapshot, program, options = {}) {
     return this.#request({ op: "datalog", snapshot, program }, options);
+  }
+  datalogExplain(snapshot, program, run = false, options = {}) {
+    return this.#request({ op: "datalog_explain", snapshot, program, run }, options);
+  }
+  /** `pattern`: a value or null (any value) for each column; undefined for all facts. */
+  datalogHistory(snapshot, program, relation, pattern, since, options = {}) {
+    return this.#request({ op: "datalog_history", snapshot, program, relation, pattern, since }, options);
+  }
+  /** Omit a subject, predicate or object to match all node IDs there. */
+  ontologyHistory(snapshot, subject, predicate, object, since, options = {}) {
+    return this.#request({ op: "ontology_history", snapshot, subject, predicate, object, since }, options);
   }
   linearProgram(objective, constraints = [], options = {}) {
     return this.#request({ op: "linear_program", objective, constraints }, options);

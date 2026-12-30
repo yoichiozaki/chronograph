@@ -8,7 +8,7 @@ against the built-ins keeps working:
   addressed version.
 * :class:`InvalidValueError` (a :class:`ValueError`): invalid arguments, duplicates and
   invalid version relationships. :class:`NotConnectedError` is the subclass for measures that
-  need a connected graph.
+  need a connected graph, :class:`TimeOrderError` the one for a commit earlier than its parent.
 * :class:`LimitExceededError` (an :class:`OverflowError`): a numeric limit would be exceeded.
 * :class:`ConvergenceError` (a :class:`RuntimeError`): an iterative algorithm did not converge.
 * :class:`RepositoryError` (an :class:`OSError`): a repository operation failed in the file
@@ -32,7 +32,8 @@ import operator
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, SupportsIndex, TypeAlias
+from fractions import Fraction
+from typing import Any, Literal, SupportsIndex, TypeAlias, cast
 
 # Imported at run time (not only for type checking) so that typing.get_type_hints resolves the
 # annotations of Conflict; _types imports nothing from chronograph.
@@ -68,6 +69,7 @@ __all__ = [
     "NotFoundError",
     "ParallelEdgeExistsError",
     "ParallelEdgeNotFoundError",
+    "PushRejectedError",
     "QuerySyntaxError",
     "RdfSyntaxError",
     "RefConflictError",
@@ -78,6 +80,7 @@ __all__ = [
     "SinkMissingError",
     "SnapshotFormatError",
     "SourceMissingError",
+    "TimeOrderError",
 ]
 
 
@@ -500,6 +503,22 @@ class NotFastForwardError(InvalidValueError):
         return str(self.args[3])
 
 
+class PushRejectedError(InvalidValueError):
+    """``push`` to a :class:`~chronograph.RemoteRepository` whose server checks what is pushed
+    (``Repository.serve(check=...)``): it refuses to move ref :attr:`name`, and :attr:`reason` says
+    why. The ref has not moved. Pushing the same commit again asks the same check again."""
+
+    @property
+    def name(self) -> str:
+        """The ref name."""
+        return str(self.args[1])
+
+    @property
+    def reason(self) -> str:
+        """What the check of the server says."""
+        return str(self.args[2])
+
+
 @dataclass(frozen=True)
 class Settled(_ExactPickle):
     """The value that a ``resolve`` function gives to a conflict, made by :meth:`Conflict.settle`."""
@@ -602,6 +621,27 @@ class ReplayConflictError(MergeConflictError):
         return str(self.args[2])
 
 
+class TimeOrderError(InvalidValueError):
+    """A commit would be earlier than its parent, and times do not go back along a history. If a commit
+    was to be replayed (``Repository.publish``, ``rebase``), :attr:`version_id` names it, and
+    ``times="move"`` gives it the time of its new parent instead. Nothing has changed."""
+
+    @property
+    def version_id(self) -> str | None:
+        """The version ID of the commit that was to be replayed; None for a new commit."""
+        return None if self.args[1] is None else str(self.args[1])
+
+    @property
+    def timestamp(self) -> int:
+        """The timestamp of the commit."""
+        return int(self.args[2])
+
+    @property
+    def parent_time(self) -> int:
+        """The time of the version that it was to follow."""
+        return int(self.args[3])
+
+
 class LimitExceededError(ChronographError, OverflowError):
     """A numeric limit would be exceeded: a weight above ``2**64 - 1`` or another number that its
     argument cannot hold (a negative size or seed, a timestamp outside 64 bits), a distance or
@@ -636,8 +676,10 @@ class NotConnectedError(InvalidValueError):
 class ConvergenceError(ChronographError, RuntimeError):
     """An iterative method (eigenvector, Katz or HITS centrality, ...) did not reach its
     tolerance within the iteration limit, an exact optimization needs more pivots than its
-    ``max_pivots``, or a community search more moves than its ``max_moves``. The limit is available as
-    :attr:`iterations`."""
+    ``max_pivots`` or ``max_nodes``, or a community search more moves than its ``max_moves``. The limit is
+    available as :attr:`iterations`. For a program with integer variables, :attr:`best_objective` and
+    :attr:`best_x` are the best answer so far, and :attr:`bound` is what no answer can improve on.
+    For a community search, :attr:`best_communities` are those that it had found."""
 
     def __str__(self) -> str:
         return str(self.args[0]) if self.args else ""
@@ -646,3 +688,31 @@ class ConvergenceError(ChronographError, RuntimeError):
     def iterations(self) -> int:
         """The iteration limit that was reached."""
         return int(self.args[1])
+
+    def _so_far(self, i: int) -> Any:
+        return self.args[i] if len(self.args) > i else None
+
+    @property
+    def best_objective(self) -> Fraction | None:
+        """The objective of :attr:`best_x`."""
+        return cast(Fraction | None, self._so_far(2))
+
+    @property
+    def best_x(self) -> list[Fraction] | None:
+        """The best feasible point that the search of an integer program had found, a new list on every
+        access; None if it had found none, and for every other method."""
+        values = self._so_far(3)
+        return None if values is None else list(values)
+
+    @property
+    def bound(self) -> Fraction | None:
+        """No feasible point of the integer program has a better objective than this one. None if the search
+        had not proved a bound yet, and for every other method."""
+        return cast(Fraction | None, self._so_far(4))
+
+    @property
+    def best_communities(self) -> list[list[str]] | None:
+        """The communities after the ``max_moves`` moves of a community search, in the form and order of its
+        result, new lists on every access; None for every other method."""
+        found = self._so_far(5)
+        return None if found is None else [list(community) for community in found]

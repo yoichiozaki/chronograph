@@ -91,14 +91,18 @@
 //! ```
 
 mod changes;
-mod compile;
+pub(crate) mod compile;
+mod demand;
 mod edb;
 mod eval;
+mod explain;
 mod forecast;
+mod plan;
 mod syntax;
 mod term;
 pub(crate) mod tree;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -109,15 +113,18 @@ use crate::graph::Snapshot;
 use crate::rdf::Graphs;
 use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
-use crate::version::{VersionId, descendant_path};
+use crate::version::VersionId;
+
+pub(crate) use syntax::Label;
 
 use compile::{Program, RelId, RelInfo};
-use eval::{Counters, Env, Limits, RawKind, Rel, Stop, Store};
+use eval::{Counters, Env, Limits, RawKind, Rel, Stop, Store, Watch};
 use forecast::{Evaluation, Forecast};
 use term::Dict;
 
 pub(crate) use changes::Comparison;
 pub use changes::DatalogChanges;
+pub use explain::{DatalogPlan, RulePlan, datalog_explain};
 pub use term::Term;
 
 /// Options of a [`Datalog`] index, inherited by every version derived with [`Datalog::at`].
@@ -130,7 +137,8 @@ pub struct DatalogOptions {
     /// [`Error::LimitExceeded`].
     pub max_facts: u64,
     /// Work units (tuples read, facts written) one evaluation may spend; more raise
-    /// [`Error::LimitExceeded`]. An update that would exceed it rebuilds instead.
+    /// [`Error::LimitExceeded`]. An update that would exceed it rebuilds instead. The number of units is
+    /// exact, but it depends on the join plans, which may change with a version of the library.
     pub max_work: u64,
 }
 
@@ -204,7 +212,7 @@ pub struct DatalogStats {
     pub work: u64,
     /// Storage nodes (of the relations and of the value dictionary) an update copied from the
     /// previous version or allocated; every other node is shared with it. 0 for builds and
-    /// rebuilds.
+    /// rebuilds. (Without the indexes that new plans need: see [`Datalog::at`].)
     pub copied_blocks: u64,
 }
 
@@ -338,27 +346,26 @@ impl fmt::Debug for Datalog {
     }
 }
 
+/// Evaluates a program from scratch; the program comes back with the plans for the snapshot.
 fn fresh(
-    prog: &Program,
+    prog: Arc<Program>,
     snapshot: &Snapshot,
     options: DatalogOptions,
-) -> Result<(Store, Counters)> {
+) -> Result<(Arc<Program>, Store, Counters)> {
     let mut c = Counters::default();
-    let mut env = Env {
-        prog,
-        limits: Limits {
-            max_facts: options.max_facts,
-            max_work: options.max_work,
-            forecast: None,
-        },
-        c: &mut c,
+    let limits = Limits {
+        max_facts: options.max_facts,
+        max_work: options.max_work,
+        forecast: None,
     };
-    match eval::evaluate(&mut env, snapshot) {
-        Ok(store) => Ok((store, c)),
-        Err(Stop::Fail(e)) => Err(e),
-        Err(Stop::Full) => Err(eval::too_many_values()),
+    let (planned, store) = match eval::evaluate(&prog, limits, &mut c, snapshot, Watch::Nothing) {
+        Ok((Cow::Owned(planned), store)) => (Some(Arc::new(planned)), store),
+        Ok((Cow::Borrowed(_), store)) => (None, store),
+        Err(Stop::Fail(e)) => return Err(e),
+        Err(Stop::Full) => return Err(eval::too_many_values()),
         Err(Stop::Rebuild(_)) => unreachable!("a full evaluation is no update"),
-    }
+    };
+    Ok((planned.unwrap_or(prog), store, c))
 }
 
 impl Datalog {
@@ -374,15 +381,15 @@ impl Datalog {
         Self::build_compiled(snapshot, compile::compile(program)?, options)
     }
 
-    /// [`Datalog::build_with`] for a rule set of this crate whose `triple/3` is one RDF graph, the
-    /// union of the selected graphs: their triples alone, with predicates instead of edge keys.
+    /// [`Datalog::build_with`] for a compiled rule set of this crate whose `triple/3` is one RDF
+    /// graph, the union of the selected graphs: their triples alone, with predicates instead of edge
+    /// keys.
     pub(crate) fn build_on(
         snapshot: &Snapshot,
         graphs: &Graphs,
-        program: &str,
+        mut program: Program,
         options: DatalogOptions,
     ) -> Result<Self> {
-        let mut program = compile::compile_rules(program)?;
         program.graphs = Some(graphs.clone());
         Self::build_compiled(snapshot, program, options)
     }
@@ -392,8 +399,7 @@ impl Datalog {
         program: Program,
         options: DatalogOptions,
     ) -> Result<Self> {
-        let program = Arc::new(program);
-        let (store, c) = fresh(&program, snapshot, options)?;
+        let (program, store, c) = fresh(Arc::new(program), snapshot, options)?;
         let mut stats = DatalogStats::new(UpdateMode::Build);
         stats.add(&c);
         let full = Evaluation::new(&c, store.sizes(&program));
@@ -411,15 +417,15 @@ impl Datalog {
 
     fn rebuild(&self, target: &Snapshot, mut stats: DatalogStats, reason: String) -> Result<Self> {
         let inner = &self.inner;
-        let (store, c) = fresh(&inner.program, target, inner.options)?;
+        let (program, store, c) = fresh(inner.program.clone(), target, inner.options)?;
         stats.mode = UpdateMode::Rebuild;
         stats.reason = Some(reason);
         stats.add(&c);
         stats.copied_blocks = 0;
-        let full = Evaluation::new(&c, store.sizes(&inner.program));
+        let full = Evaluation::new(&c, store.sizes(&program));
         Ok(Datalog {
             inner: Arc::new(Inner {
-                program: inner.program.clone(),
+                program,
                 snapshot: target.clone(),
                 options: inner.options,
                 store,
@@ -448,20 +454,17 @@ impl Datalog {
     /// derives it as well, but to have read as much as one without a result is, be it for a single
     /// changed fact. Costs are estimated from counters, not from clocks, so the same versions always
     /// take the same way. An update whose work exceeds `max_work` rebuilds too.
+    ///
+    /// The joins keep their order until a relation that a rule reads has 8 times the facts that it had
+    /// when the rule was planned, or an eighth of them. The next update that needs the rule then counts
+    /// the facts of this relation, plans anew and builds the indexes that are missing, which is part of
+    /// its work.
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let inner = &self.inner;
         let me = &inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let prog = &inner.program;
         let mut stats = DatalogStats::new(UpdateMode::Incremental);
         if path.is_empty() {
@@ -500,26 +503,33 @@ impl Datalog {
             return self.rebuild(target, stats, reason);
         }
         let mut c = Counters::default();
-        let mut env = Env {
-            prog,
-            limits: Limits {
-                max_facts: inner.options.max_facts,
-                max_work: inner.options.max_work,
-                forecast: Some(forecast),
-            },
-            c: &mut c,
+        let limits = Limits {
+            max_facts: inner.options.max_facts,
+            max_work: inner.options.max_work,
+            forecast: Some(forecast),
         };
-        match eval::update(&mut env, &inner.store, &deleted, &inserted) {
-            Ok(store) => {
+        let updated = (|| {
+            let changes = [&deleted[..], &inserted];
+            let new = eval::replan(&mut Env::new(prog, limits, &mut c), &inner.store, changes)?;
+            let (prog, old) = match new {
+                Some((prog, old)) => (Arc::new(prog), old),
+                None => (prog.clone(), inner.store.clone()),
+            };
+            let mut env = Env::new(&prog, limits, &mut c);
+            let store = eval::update(&mut env, &old, &deleted, &inserted)?;
+            Ok((prog, store))
+        })();
+        match updated {
+            Ok((prog, store)) => {
                 stats.add(&c);
                 stats.copied_blocks = c.copies;
                 let mut full = inner.full;
                 if prog.monotone && deleted.is_empty() {
-                    full = full.continued(&c, from, store.sizes(prog));
+                    full = full.continued(&c, from, store.sizes(&prog));
                 }
                 Ok(Datalog {
                     inner: Arc::new(Inner {
-                        program: prog.clone(),
+                        program: prog,
                         snapshot: target.clone(),
                         options: inner.options,
                         store,
@@ -681,19 +691,54 @@ impl Datalog {
         }
     }
 
-    fn ids(&self, rel: RelId, tuple: &[Term]) -> Result<Option<Vec<u32>>> {
-        let arity = self.inner.program.rels[rel].arity;
-        if tuple.len() != arity {
+    fn check_arity(&self, rel: RelId, columns: usize) -> Result<()> {
+        let info = &self.inner.program.rels[rel];
+        if columns != info.arity {
             return Err(Error::InvalidArgument(format!(
-                "relation {:?} has {arity} column(s), not {}",
-                &*self.inner.program.rels[rel].name,
-                tuple.len()
+                "relation {:?} has {} column(s), not {columns}",
+                &*info.name, info.arity
             )));
         }
+        Ok(())
+    }
+
+    fn ids(&self, rel: RelId, tuple: &[Term]) -> Result<Option<Vec<u32>>> {
+        self.check_arity(rel, tuple.len())?;
         Ok(tuple
             .iter()
             .map(|t| self.inner.store.dict.lookup(t))
             .collect())
+    }
+
+    /// Calls `f` for every stored fact that agrees with `pattern`: the range of the tree that
+    /// starts with the leading values, filtered by the values after the first gap.
+    fn matching(
+        &self,
+        rel: RelId,
+        pattern: &[Option<Term>],
+        mut f: impl FnMut(&[u32]),
+    ) -> Result<()> {
+        self.check_arity(rel, pattern.len())?;
+        let mut prefix = Vec::new();
+        let mut rest = Vec::new();
+        for (column, value) in pattern.iter().enumerate() {
+            let Some(value) = value else { continue };
+            let Some(id) = self.inner.store.dict.lookup(value) else {
+                return Ok(());
+            };
+            if prefix.len() == column {
+                prefix.push(id);
+            } else {
+                rest.push((column, id));
+            }
+        }
+        self.inner.store.rels[rel].facts.scan(&prefix, &mut |t, _| {
+            if rest.iter().all(|(column, id)| t[*column] == *id) {
+                f(t);
+            }
+            true
+        });
+        Ok(())
     }
 
     /// The facts of a relation the program defines, sorted (in the order of [`Term`], column
@@ -721,6 +766,37 @@ impl Datalog {
     pub fn count(&self, name: &str) -> Result<usize> {
         let rel = self.defined(name)?;
         Ok(self.inner.store.rels[rel].len())
+    }
+
+    /// The facts of [`Datalog::relation`] that agree with `pattern`, in the same order: a value
+    /// for each column, `None` for any. Reads the facts that start with the leading values and
+    /// goes through them for the values after the first `None`, so `[Some(a), None]` costs what
+    /// `a` has and `[None, Some(b)]` a pass over the relation. `InvalidArgument` for an unknown
+    /// relation or a wrong arity.
+    pub fn relation_matching(
+        &self,
+        name: &str,
+        pattern: &[Option<Term>],
+    ) -> Result<Vec<Vec<Term>>> {
+        self.rows_matching(self.defined(name)?, pattern)
+    }
+
+    fn rows_matching(&self, rel: RelId, pattern: &[Option<Term>]) -> Result<Vec<Vec<Term>>> {
+        let dict = &self.inner.store.dict;
+        let mut out: Vec<Vec<Term>> = Vec::new();
+        self.matching(rel, pattern, |t| {
+            out.push(t.iter().map(|id| dict.term(*id).clone()).collect());
+        })?;
+        cancel::stable_sort_by(&mut out, Ord::cmp);
+        Ok(out)
+    }
+
+    /// Number of facts of [`Datalog::relation_matching`], counted without building them.
+    pub fn count_matching(&self, name: &str, pattern: &[Option<Term>]) -> Result<usize> {
+        let rel = self.defined(name)?;
+        let mut n = 0;
+        self.matching(rel, pattern, |_| n += 1)?;
+        Ok(n)
     }
 
     /// Whether the fact holds. `InvalidArgument` for an unknown relation or a wrong arity.
@@ -830,7 +906,8 @@ pub fn datalog(snapshot: &Snapshot, program: &str) -> Result<Datalog> {
 }
 
 /// Spans of the facts of one defined relation, from `since` (or the root) through
-/// `snapshot` along its parent line. Columns are numbered from `"0"`.
+/// `snapshot` along its parent line. Columns are numbered from `"0"`. The index moves with the
+/// dynamic policy.
 pub fn datalog_history(
     snapshot: &Snapshot,
     program: &str,
@@ -841,38 +918,45 @@ pub fn datalog_history(
         snapshot,
         program,
         relation,
-        DatalogOptions::default(),
+        None,
+        DatalogOptions::default().with_policy(UpdatePolicy::Dynamic),
         since,
     )
 }
 
-/// Like [`datalog_history`], with the policy and per-version limits of [`Datalog::build_with`].
+/// Like [`datalog_history`], for the facts that agree with `pattern` (see
+/// [`Datalog::relation_matching`]; every fact without one), with the policy and per-version limits of
+/// [`Datalog::build_with`].
 pub fn datalog_history_with(
     snapshot: &Snapshot,
     program: &str,
     relation: &str,
+    pattern: Option<&[Option<Term>]>,
     options: DatalogOptions,
     since: Option<VersionId>,
 ) -> Result<QueryHistory<Vec<Term>>> {
-    along(snapshot, since, |first| {
+    along(snapshot, since, Clone::clone, |first| {
         let index = Datalog::build_with(first, program, options)?;
         let rel = index.defined(relation)?;
-        Ok(Relation { index, rel })
+        let any = || vec![None; index.inner.program.rels[rel].arity];
+        let pattern = pattern.map_or_else(any, <[_]>::to_vec);
+        index.check_arity(rel, pattern.len())?;
+        Ok(Relation {
+            index,
+            rel,
+            pattern: pattern.into(),
+        })
     })
 }
 
 struct Relation {
     index: Datalog,
     rel: RelId,
+    pattern: Arc<[Option<Term>]>,
 }
 
 impl Follow for Relation {
     type Row = Vec<Term>;
-    type Key = Self::Row;
-
-    fn key(row: &Self::Row) -> Self::Key {
-        row.clone()
-    }
 
     fn columns(&self) -> Vec<String> {
         (0..self.index.inner.program.rels[self.rel].arity)
@@ -881,20 +965,29 @@ impl Follow for Relation {
     }
 
     fn rows(&self) -> Vec<Self::Row> {
-        self.index.rows_of(self.rel)
+        self.index
+            .rows_matching(self.rel, &self.pattern)
+            .expect("the arity is right")
     }
 
-    fn next(&self, version: &Snapshot) -> Result<Moved<Self>> {
-        let index = self.index.at(version)?;
-        let [removed, added] = self.index.compared(&index)?.difference(self.rel);
-        Ok(Moved {
-            query: Self {
-                index,
-                rel: self.rel,
-            },
-            added,
-            removed,
+    fn at(&self, version: &Snapshot) -> Result<Self> {
+        Ok(Self {
+            index: self.index.at(version)?,
+            rel: self.rel,
+            pattern: self.pattern.clone(),
         })
+    }
+
+    fn changes(&self, next: &Self) -> Result<Moved<Self::Row>> {
+        let mut moved = self.index.compared(&next.index)?.difference(self.rel);
+        for facts in &mut moved {
+            facts.retain(|fact| {
+                let mut values = self.pattern.iter().zip(fact);
+                values.all(|(wanted, value)| wanted.as_ref().is_none_or(|wanted| wanted == value))
+            });
+        }
+        let [removed, added] = moved;
+        Ok((added, removed))
     }
 
     fn effort(&self) -> (UpdateMode, Option<&String>, u64) {
