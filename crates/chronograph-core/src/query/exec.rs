@@ -243,8 +243,14 @@ impl Program<'_> {
         }
         // What the statements so far have tried for want of the index would have paid for it.
         let pays = || lineage.untyped() > StateView::untyped_limit(state);
-        if asked.typed && (there.get(&Kind::Type).is_some() || pays()) {
+        if asked.typed && (there.types().is_some() || pays()) {
             asked.add(&Kind::Type);
+        }
+        if lineage.multi {
+            // (The attributes of an edge are its parallel edges there.)
+            asked
+                .kinds
+                .retain(|kind| !matches!(kind, Kind::EdgeAttr(_)));
         }
         asked.kinds
     }
@@ -1107,6 +1113,7 @@ impl<'q> Planner<'q, '_> {
                     shortest: p.shortest,
                     direct: false,
                     end_first: None,
+                    types: Vec::new(),
                 });
             }
             let slot = self.declare_path(plan, seg, p)?;

@@ -60,22 +60,23 @@ impl Sizes {
             });
             // What a recursion makes is not complete when its rules are planned.
             let own = prog.rels[rule.head].stratum;
-            let complete = |rel: RelId| prog.rels[rel].stratum != own;
-            sizes.need(&rule.lits, rule.nvars, head, complete, all);
+            sizes.need(prog, &rule.lits, rule.nvars, head, own, all);
         }
         for agg in &prog.aggs {
             let key = agg.key.iter().copied();
-            sizes.need(&agg.lits, agg.nvars, key, |_| true, all);
+            sizes.need(prog, &agg.lits, agg.nvars, key, None, all);
         }
         sizes
     }
 
+    /// Notes what the plan of one body needs. Relations of the stratum `own` have no numbers yet.
     fn need(
         &mut self,
+        prog: &Program,
         lits: &[Lit],
         nvars: usize,
         outer: impl Iterator<Item = Var>,
-        complete: impl Fn(RelId) -> bool,
+        own: Option<usize>,
         all: bool,
     ) {
         let atoms = lits.iter().filter(|l| matches!(l, Lit::Pos { .. })).count();
@@ -90,7 +91,7 @@ impl Sizes {
             let Lit::Pos { rel, args } = lit else {
                 continue;
             };
-            if !complete(*rel) {
+            if own.is_some() && prog.rels[*rel].stratum == own {
                 continue;
             }
             let found = self.fitting[*rel].entry(pattern(args)).or_default();

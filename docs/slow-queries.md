@@ -71,7 +71,8 @@ a triple term), `"filter"`, `"join"`, `"optional"`, `"minus"`, `"union"` and its
 | `"all nodes"` | every node |
 | `"id"`, `"label"`, `"attribute"` | the nodes with this ID, label or value of a property ([lookups](query.md#results-and-errors)) |
 | `"type"` | the nodes at that end of the relationships with this type, where no node of the pattern is known and few relationships have it ([lookups](query.md#results-and-errors)) |
-| `"neighbors"` | the neighbors of a node that is bound or was looked up |
+| `"relationship attribute"` | the nodes at that end of the relationships with this value of another property, where no node of the pattern is known ([lookups](query.md#results-and-errors)) |
+| `"neighbors"` | the neighbors of a node that is bound or was looked up; `neighbors of a, found by type OWNS` if a run took only its relationships of this type from the index, and `... at 1 of 2 nodes` if it did so at some of the nodes |
 | `"ends"` | the relationships between two nodes that are both bound, or the ends of a relationship that is |
 | `"bound"` | the node or the relationship that an earlier step has bound |
 | `"per row"` | decided for each row, because the value comes from the row |
@@ -159,6 +160,20 @@ Two kinds of queries use the index if it is there, and otherwise make it only wh
 about as much without it as making it takes: one that wants a few rows (`LIMIT`, `EXISTS`), because they often come at once,
 and one that comes to the pattern with a node that is known, for example at a node with many relationships of other types.
 The plan says `all nodes (or by the types of the relationships, if that takes long)` then.
+
+Once the index is there, a node with many relationships costs what it has of the type, in either direction, however common the
+type is elsewhere:
+
+```python
+w = company.branch()
+for i in range(100, 3100):
+    w.add_edge("p7", f"p{i}", 1, {"type": "KNOWS"})
+hub = w.commit("a node with many relationships")
+cg.query(hub, "MATCH (a)-[:REPORTS_TO]->(b) RETURN a, b")  # makes the index
+plan = cg.explain(hub, "MATCH (a)-[r]->(b) WHERE id(a) = 'p7' AND type(r) = 'REPORTS_TO' RETURN b", run=True)
+step = plan.steps[0].steps[1]
+assert (step.access, step.lookup, step.tried) == ("neighbors", 'neighbors of a, found by type = "REPORTS_TO"', 1)
+```
 
 ## A condition that hides a lookup
 

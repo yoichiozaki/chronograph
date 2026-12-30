@@ -10,7 +10,7 @@ use super::eval::{Cx, Scope};
 use super::exec::Row;
 use super::explain::Trace;
 use super::links::Paths;
-use super::seek::{Access, Asked, Found, typed_neighbors};
+use super::seek::{Access, Asked, Choice, Found, Lookup, Seek, neighbors_by_type};
 use super::syntax::{BinOp, Expr, NodePat, Pattern, RelPat, Shortest};
 use super::update::{WEIGHT, stored, weight_of};
 use super::value::{Slots, V, equal, err, has_label};
@@ -41,6 +41,8 @@ pub(crate) enum Step<'q> {
         direct: bool,
         /// How a shortest path to an end that does not fit is left alone, if that can be.
         end_first: Option<EndFirst>,
+        /// The conditions that name the types of the relationship.
+        types: Vec<Lookup<'q>>,
     },
 }
 
@@ -112,7 +114,9 @@ impl ClausePlan<'_> {
         for step in &self.steps {
             match step {
                 Step::Start { access, .. } => access.kinds(wanted, out),
-                Step::Expand { rel, .. } => out.typed |= !rel.types.is_empty(),
+                Step::Expand { rel, types, .. } => {
+                    out.typed |= !rel.types.is_empty() || !types.is_empty();
+                }
             }
         }
     }
@@ -131,7 +135,7 @@ impl ClausePlan<'_> {
     fn traverses_all_then(&self, i: usize, access: &Access<'_>) -> bool {
         i == 0
             && self.wanted.is_none()
-            && access.has_only_types()
+            && access.has_only_relationships()
             && matches!(self.steps.get(1), Some(Step::Expand { .. }))
     }
 }
@@ -477,7 +481,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                     };
                     Candidates::Neighbors(match one {
                         Some((end, only)) => self.between(from, end, only, rel)?,
-                        None => self.neighbors(i, from, rel)?,
+                        None => self.neighbors(i, from, rel, row)?,
                     })
                 }
                 Some((min, max))
@@ -548,12 +552,19 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
 
     /// The nodes to try at step `i`, which `access` finds.
     fn start(&self, i: usize, access: &Access<'_>, row: &Row) -> Option<Found<'a>> {
-        let wanted = self.plan.wanted;
+        let find = |why: Option<&mut Choice>| {
+            access.choose(Seek {
+                cx: self.cx,
+                row,
+                slots: self.slots,
+                wanted: self.plan.wanted,
+                every_trail: false,
+                why,
+            })
+        };
         let found = match self.trace {
-            None => access.find(self.cx, row, self.slots, wanted, false),
-            Some(trace) => trace.note_choice(self.plan, i, |why| {
-                access.choose(self.cx, row, self.slots, wanted, false, Some(why))
-            }),
+            None => find(None),
+            Some(trace) => trace.note_choice(self.plan, i, |why| find(Some(why))),
         };
         if found.is_none() && self.plan.traverses_all_then(i, access) {
             self.cx.view.give_up();
@@ -605,9 +616,18 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
     }
 
     /// The neighbors of `v` in the direction of `rel`, the relationship of step `i`.
-    fn neighbors(&self, i: usize, v: u32, rel: &RelPat) -> Result<Walk<'a>> {
-        let neighbors = match typed_neighbors(self.cx.view, v, rel, self.is_untyped(i)) {
-            Some(few) => Box::new(few.into_iter()),
+    fn neighbors(&self, i: usize, v: u32, rel: &RelPat, row: &Row) -> Result<Walk<'a>> {
+        let types = match &self.plan.steps[i] {
+            Step::Expand { types, .. } => &types[..],
+            Step::Start { .. } => &[],
+        };
+        let scope = Scope::new(row, self.slots);
+        let few = neighbors_by_type(self.cx, v, rel, types, &scope, self.is_untyped(i));
+        if let Some(trace) = self.trace {
+            trace.note_neighbors(self.plan, i, few.as_ref().map(|(_, by)| *by));
+        }
+        let neighbors = match few {
+            Some((few, _)) => Box::new(few.into_iter()),
             None => self.cx.view.walk(v, rel.dir),
         };
         self.check_exhausted()?;
@@ -794,7 +814,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 // Go on from the end of the trail, or give up its last edge if it is as long as
                 // it may be.
                 if t.max.is_none_or(|max| (t.path.len() as u64) < max) {
-                    t.open.push(self.neighbors(i, end, rel)?);
+                    t.open.push(self.neighbors(i, end, rel, row)?);
                 } else if let Some(edge) = t.path.pop() {
                     self.used.remove(&edge);
                 }
@@ -897,7 +917,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         s.level += 1;
         s.tried = 0;
         for from in std::mem::take(&mut s.frontier) {
-            for (next, edge) in self.neighbors(i, from, rel)? {
+            for (next, edge) in self.neighbors(i, from, rel, row)? {
                 self.ticker.tick();
                 self.count_candidate(i);
                 let known = s.reached.get(&next);

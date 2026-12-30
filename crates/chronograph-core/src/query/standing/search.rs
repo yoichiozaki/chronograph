@@ -53,7 +53,7 @@ use super::super::eval::{Cx, Scope};
 use super::super::exec::{self, ProjectOp, Row, UnwindOp};
 use super::super::links::{Links, Paths};
 use super::super::matcher::{Condition, bind, type_fits};
-use super::super::seek::{Found, typed_neighbors};
+use super::super::seek::{Found, Seek};
 use super::super::syntax::{Dir, RelPat};
 use super::super::value::{Slots, V, err, has_label};
 use super::super::view::GraphView;
@@ -598,7 +598,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         // edges (changed ones are seeds above). If it returns to a node, others give no match, but
         // the query checks them before it compares them, which can raise an error.
         let checked = step.new || step.can_fail;
-        let from = HandleView::reverse(rel.pat.dir);
+        let from = rel.pat.dir.reverse();
         if let Some((min, max)) = rel.pat.hops {
             let held = rel.held;
             let min = if held { 1 } else { min.max(1) };
@@ -622,7 +622,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 if !view.has_node(w) || !labels_fit(w) {
                     continue;
                 }
-                for (cur, edge) in view.arcs(w, from) {
+                for (cur, edge) in view.typed_arcs(w, rel.pat, from) {
                     if changed.edge(view.key(edge.0, edge.1)) || !self.edge_type_fits(rel.pat, edge)
                     {
                         continue;
@@ -651,7 +651,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             return Ok(());
         }
         let before = (0, max.map(|max| max - 1));
-        let from = HandleView::reverse(rel.pat.dir);
+        let from = rel.pat.dir.reverse();
         self.trails(s, cur, from, before, &mut |me, start, hops| {
             let mut hops = turned(cur, hops);
             hops.push((next, edge));
@@ -688,7 +688,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                     visit(self, v, &hops)?;
                 }
                 if max.is_none_or(|max| (hops.len() as u64) < max) {
-                    open.push(view.arcs(v, dir).into_iter());
+                    open.push(view.typed_arcs(v, rel.pat, dir).into_iter());
                 } else {
                     hops.pop();
                 }
@@ -869,7 +869,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
     fn next_nodes(&mut self, rel: &RelPat, at: &[u32], seen: &mut HashSet<u32>) -> Res<Vec<u32>> {
         let mut out = Vec::new();
         for &v in at {
-            for (n, edge) in self.cx.view.arcs(v, rel.dir) {
+            for (n, edge) in self.cx.view.typed_arcs(v, rel, rel.dir) {
                 self.tick()?;
                 if self.edge_type_fits(rel, edge) && seen.insert(n) {
                     out.push(n);
@@ -899,14 +899,9 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 (Some(_), Some(_)) if link.trail => continue,
                 (Some(_), Some(_)) => return Some((*link, None)),
                 (Some(v), None) => (link.src, dir, v),
-                (None, Some(v)) => (link.end, HandleView::reverse(dir), v),
+                (None, Some(v)) => (link.end, dir.reverse(), v),
             };
-            let count = match dir {
-                Dir::Out => view.out_degree(v),
-                Dir::In => view.in_degree(v),
-                Dir::Both => view.degree(v),
-            };
-            let cost = (link.trail, count);
+            let cost = (link.trail, view.degree_along(v, dir));
             if best.is_none_or(|(least, _)| cost < least) {
                 best = Some((cost, (*link, Some(from))));
             }
@@ -952,7 +947,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         let (to, dir) = if from_src {
             (step.place, rel.pat.dir)
         } else {
-            (rel.src, HandleView::reverse(rel.pat.dir))
+            (rel.src, rel.pat.dir.reverse())
         };
         let start = fixed
             .node(from)
@@ -975,7 +970,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 r
             });
         }
-        for (n, edge) in view.arcs(start, dir) {
+        for (n, edge) in view.typed_arcs(start, rel.pat, dir) {
             self.tick()?;
             if !self.edge_usable(t, edge, fixed) || self.changed.node(n) || !self.labels_fit(to, n)
             {
@@ -1330,7 +1325,14 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             None => {}
         }
         let access = step.access.expect("a pattern starts with its lookups");
-        let found = access.find(self.cx, row, step.slots, None, self.rows.is_some());
+        let found = access.choose(Seek {
+            cx: self.cx,
+            row,
+            slots: step.slots,
+            wanted: None,
+            every_trail: self.rows.is_some(),
+            why: None,
+        });
         let nodes: Box<dyn Iterator<Item = u32> + 'a> = match found {
             Some(Found::Nodes(nodes)) => Box::new(nodes.into_iter()),
             Some(Found::Run(nodes)) => Box::new(nodes),
@@ -1375,8 +1377,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             (None, Some(end)) => self.between(cur, end, rel.pat.dir),
             (None, None) => match step.slot.and_then(|slot| row[slot].as_ref()) {
                 Some(V::Node(end)) if step.returns() => self.between(cur, *end, rel.pat.dir),
-                _ => typed_neighbors(view, cur, rel.pat, false)
-                    .unwrap_or_else(|| view.arcs(cur, rel.pat.dir)),
+                _ => view.typed_arcs(cur, rel.pat, rel.pat.dir),
             },
         };
         // (What is forced was found among what did not change.)
@@ -1455,8 +1456,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                     let next = match &first {
                         Some(first) if n < fixed && starts_from(first[n], v) => vec![first[n]],
                         Some(_) if n < fixed => Vec::new(),
-                        _ => typed_neighbors(view, v, rel.pat, false)
-                            .unwrap_or_else(|| view.arcs(v, rel.pat.dir)),
+                        _ => view.typed_arcs(v, rel.pat, rel.pat.dir),
                     };
                     open.push(next.into_iter());
                 } else {

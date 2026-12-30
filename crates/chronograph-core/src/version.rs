@@ -20,7 +20,7 @@ use crate::attrs::Value;
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::lookup::{Recent, Shelf};
+use crate::lookup::{Change, Place, Recent, Shelf};
 use crate::merge::Nodes;
 use crate::symbols::{Claims, Handle, SymbolTable};
 
@@ -355,6 +355,14 @@ impl CommitDelta {
 
     pub(crate) fn edge_attrs(&self) -> &[EdgeAttrChange] {
         self.rest.as_ref().map_or(&[], |rest| &rest.edge_attrs)
+    }
+
+    /// The changes of attributes, with the values before them.
+    pub(crate) fn attrs(&self) -> impl Iterator<Item = Change<'_>> {
+        let nodes = self.node_attrs().iter();
+        let nodes = nodes.map(|c| (Place::Node(c.node), &c.key, &c.before));
+        let edges = self.edge_attrs().iter();
+        nodes.chain(edges.map(|c| (Place::Edge(c.u, c.v), &c.key, &c.before)))
     }
 
     /// The nodes that an explained merge ([`VersionMeta::explained`]) has changed itself, where they

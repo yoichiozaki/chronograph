@@ -390,6 +390,7 @@ fn plan_merge<'q>(
             shortest: None,
             direct: false,
             end_first: None,
+            types: Vec::new(),
         });
     }
     let after: Vec<Vec<_>> = (0..steps.len()).map(|_| Vec::new()).collect();

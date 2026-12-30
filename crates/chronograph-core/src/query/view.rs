@@ -8,11 +8,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::syntax::Dir;
+use crate::adjacency::Neighbors;
 use crate::algorithms::frozen::{Frozen, Rows};
 use crate::attrs::Attrs;
 use crate::cancel::Ticker;
 use crate::graph::{Graph, GraphState, Snapshot};
-use crate::lookup::{Index, Kind};
+use crate::lookup::{Kind, Types, Values};
 use crate::symbols::NamesView;
 use crate::version::Lineage;
 
@@ -46,12 +47,20 @@ pub(crate) trait GraphView {
     fn find(&self, id: &str) -> Option<u32>;
     /// The index of `kind`, if the statement has it. It names nodes by numbers of its own, for
     /// [`GraphView::indexed`].
-    fn index(&self, _: &Kind) -> Option<&Index> {
+    fn index(&self, _: &Kind) -> Option<&Values> {
+        None
+    }
+    /// The index of the types of relationships, likewise.
+    fn types(&self) -> Option<&Types> {
         None
     }
     /// The number of a node that an index names.
     fn indexed(&self, entry: u32) -> u32 {
         entry
+    }
+    /// The reverse: the number that an index has for the node `v`.
+    fn entry(&self, v: u32) -> u32 {
+        v
     }
     /// Notes that a statement tries so many nodes and relationships because it has no index of types.
     fn note_untyped(&self, _: usize) {}
@@ -87,7 +96,22 @@ pub(crate) trait GraphView {
     fn out_degree(&self, v: u32) -> usize;
     fn in_degree(&self, v: u32) -> usize;
     /// Neighbors (in plus out if directed).
-    fn degree(&self, v: u32) -> usize;
+    #[inline]
+    fn degree(&self, v: u32) -> usize {
+        if self.is_directed() {
+            self.out_degree(v) + self.in_degree(v)
+        } else {
+            self.out_degree(v)
+        }
+    }
+    /// How many neighbors `v` has along `dir`. (`Both` counts one twice that is on both sides.)
+    fn degree_along(&self, v: u32, dir: Dir) -> usize {
+        match dir {
+            Dir::Out => self.out_degree(v),
+            Dir::In => self.in_degree(v),
+            Dir::Both => self.degree(v),
+        }
+    }
     /// The ID order of two nodes.
     fn node_order(&self, a: u32, b: u32) -> Ordering;
     /// Whether the statement has read so much this way that it should start over on another view, and
@@ -98,6 +122,54 @@ pub(crate) trait GraphView {
     /// Exhausts the view, if it is one that can be: the statement is sure to follow the relationships
     /// of every node.
     fn give_up(&self) {}
+}
+
+/// The content of a version read by node handles, as [`StateView`] and
+/// [`HandleView`](super::standing::view::HandleView) do. (They list nodes and neighbors in orders of their
+/// own, and only the first one counts what it reads.)
+#[derive(Clone, Copy)]
+pub(super) struct ByHandle<'a> {
+    pub(super) state: &'a GraphState,
+    pub(super) names: &'a NamesView,
+    pub(super) directed: bool,
+}
+
+impl<'a> ByHandle<'a> {
+    /// The storage key of an edge (undirected: the smaller handle first).
+    #[inline]
+    pub(super) fn key(self, a: u32, b: u32) -> (u32, u32) {
+        if self.directed || a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    /// The outgoing or incoming arcs of `v` (undirected: all of them).
+    #[inline]
+    pub(super) fn arcs(self, v: u32, incoming: bool) -> Neighbors<'a> {
+        if incoming && self.directed {
+            self.state.inc(v)
+        } else {
+            self.state.out(v)
+        }
+    }
+
+    /// The weight of the edge `(tail, head)` (either orientation if undirected), if it exists.
+    #[inline]
+    pub(super) fn weight(self, tail: u32, head: u32) -> Option<u64> {
+        self.state.edge_weight(tail, head, self.names)
+    }
+
+    #[inline]
+    pub(super) fn node_attrs(self, v: u32) -> Option<&'a Attrs> {
+        self.state.node_attr_map(v).map(|a| &**a)
+    }
+
+    #[inline]
+    pub(super) fn edge_attrs(self, tail: u32, head: u32) -> Option<&'a Attrs> {
+        self.state.edge_attr_map(self.key(tail, head)).map(|a| &**a)
+    }
 }
 
 /// The content of a version, or of a workspace as a statement finds it, read in one of two ways.
@@ -271,6 +343,15 @@ impl StateView {
         }
     }
 
+    #[inline]
+    fn by_handle(&self) -> ByHandle<'_> {
+        ByHandle {
+            state: &self.state,
+            names: &self.names,
+            directed: self.lineage.directed,
+        }
+    }
+
     /// The handle of node `v`.
     #[inline]
     pub(crate) fn handle(&self, v: u32) -> u32 {
@@ -295,11 +376,7 @@ impl StateView {
                 h.count(1);
                 #[cfg(test)]
                 super::seek::probes::count_read(self.length(v, incoming));
-                let list = if incoming && self.lineage.directed {
-                    self.state.inc(v)
-                } else {
-                    self.state.out(v)
-                };
+                let list = self.by_handle().arcs(v, incoming);
                 list.iter().map(|a| a.node).collect()
             }
         }
@@ -310,7 +387,7 @@ impl StateView {
     pub(crate) fn edge_weight(&self, tail: u32, head: u32) -> Option<u64> {
         match &self.way {
             Way::Dense(g) => g.weight(tail as usize, head as usize),
-            Way::Handles(_) => self.state.edge_weight(tail, head, &self.names),
+            Way::Handles(_) => self.by_handle().weight(tail, head),
         }
     }
 
@@ -328,8 +405,7 @@ impl StateView {
         match &self.way {
             Way::Dense(g) if incoming => g.inc(v as usize).len(),
             Way::Dense(g) => g.out(v as usize).len(),
-            Way::Handles(_) if incoming && self.lineage.directed => self.state.inc(v).len(),
-            Way::Handles(_) => self.state.out(v).len(),
+            Way::Handles(_) => self.by_handle().arcs(v, incoming).len(),
         }
     }
 }
@@ -466,8 +542,12 @@ impl GraphView for StateView {
         }
     }
 
-    fn index(&self, kind: &Kind) -> Option<&Index> {
-        self.state.lookups.get(kind)
+    fn index(&self, kind: &Kind) -> Option<&Values> {
+        self.state.lookups.values(kind)
+    }
+
+    fn types(&self) -> Option<&Types> {
+        self.state.lookups.types()
     }
 
     fn note_untyped(&self, tried: usize) {
@@ -480,6 +560,11 @@ impl GraphView for StateView {
             Way::Dense(g) => g.number(entry),
             Way::Handles(_) => entry,
         }
+    }
+
+    #[inline]
+    fn entry(&self, v: u32) -> u32 {
+        self.handle(v)
     }
 
     fn is_directed(&self) -> bool {
@@ -543,18 +628,13 @@ impl GraphView for StateView {
 
     #[inline]
     fn node_attrs(&self, v: u32) -> Option<&Attrs> {
-        self.state.node_attr_map(self.handle(v)).map(|a| &**a)
+        self.by_handle().node_attrs(self.handle(v))
     }
 
     #[inline]
     fn edge_attrs(&self, tail: u32, head: u32) -> Option<&Attrs> {
-        let (a, b) = (self.handle(tail), self.handle(head));
-        let key = if self.lineage.directed || a <= b {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        self.state.edge_attr_map(key).map(|a| &**a)
+        let (tail, head) = (self.handle(tail), self.handle(head));
+        self.by_handle().edge_attrs(tail, head)
     }
 
     #[inline]
@@ -578,16 +658,6 @@ impl GraphView for StateView {
     #[inline]
     fn in_degree(&self, v: u32) -> usize {
         self.length(v, true)
-    }
-
-    #[inline]
-    fn degree(&self, v: u32) -> usize {
-        let out = self.length(v, false);
-        if self.lineage.directed {
-            out + self.length(v, true)
-        } else {
-            out
-        }
     }
 
     #[inline]

@@ -186,6 +186,17 @@ pub(crate) enum Dir {
     Both,
 }
 
+impl Dir {
+    /// The direction from the other end.
+    pub(crate) fn reverse(self) -> Dir {
+        match self {
+            Dir::Out => Dir::In,
+            Dir::In => Dir::Out,
+            Dir::Both => Dir::Both,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct RelPat {
     pub(crate) var: Option<String>,

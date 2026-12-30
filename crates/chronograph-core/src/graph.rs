@@ -21,7 +21,7 @@ use crate::algorithms::frozen::{Frozen, Rows};
 use crate::attrs::{Attrs, Value, check_value, empty_attrs};
 use crate::cancel::{self, Large, Ticker};
 use crate::error::{AttrTarget, Error, Result};
-use crate::lookup::{self, Kind, Lookups};
+use crate::lookup::{self, Change, Kind, Lookups, Place};
 use crate::once::Once;
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::resolve::Times;
@@ -382,6 +382,14 @@ struct Pending {
 }
 
 impl Pending {
+    /// The changes of attributes, with the values before them.
+    fn attrs(&self) -> impl Iterator<Item = Change<'_>> {
+        let nodes = self.node_attrs.iter();
+        let nodes = nodes.map(|((node, key), (before, _))| (Place::Node(*node), key, before));
+        let edges = self.edge_attrs.iter();
+        nodes.chain(edges.map(|(((u, v), key), (before, _))| (Place::Edge(*u, *v), key, before)))
+    }
+
     fn node(&mut self, h: Handle, before: bool, after: bool) {
         self.nodes
             .entry(h)
@@ -868,20 +876,7 @@ impl Graph {
             let parent = self.parent.as_ref().zip(self.pending.as_ref());
             // (During a transaction, the pending changes are not all since the parent.)
             let parent = parent.filter(|_| self.mode != EditMode::Transaction);
-            let parent = parent.map(|(version, pending)| {
-                let changes = move |edges: bool| -> lookup::Changes<'_> {
-                    if edges {
-                        let changes = pending.edge_attrs.iter();
-                        Box::new(changes.map(|((edge, key), (before, _))| (*edge, key, before)))
-                    } else {
-                        let changes = pending.node_attrs.iter();
-                        Box::new(
-                            changes.map(|((node, key), (before, _))| ((*node, 0), key, before)),
-                        )
-                    }
-                };
-                (version, changes)
-            });
+            let parent = parent.map(|(version, pending)| (version, || pending.attrs()));
             lookup::of_workspace(&mut self.state, kinds, parent, &self.lineage);
         }
         self.state.clone()
@@ -1023,7 +1018,7 @@ impl Graph {
             let old = self.state.node_attr_map(h).cloned();
             let order = |a: Handle, b: Handle| names.get(a).cmp(names.get(b));
             let lookups = &mut self.state.lookups;
-            lookups.change(h, old.as_deref(), attrs.as_deref(), &order);
+            lookups.change(Place::Node(h), old.as_deref(), attrs.as_deref(), &order);
         }
         self.state.node_attrs.set(h as usize, attrs, &mut copies);
         self.storage.trie_nodes_copied += copies.copied;
@@ -1047,7 +1042,12 @@ impl Graph {
                 let edge = (owner, *second);
                 let old = self.state.edge_attr_map(edge).cloned();
                 let lookups = &mut self.state.lookups;
-                lookups.change_edge(edge, old.as_deref(), attrs.as_deref(), &order);
+                lookups.change(
+                    Place::Edge(owner, *second),
+                    old.as_deref(),
+                    attrs.as_deref(),
+                    &order,
+                );
             }
         }
         let mut rest: &[(Handle, Arc<Attrs>)] = self

@@ -5,14 +5,14 @@
 //! are noted by the matcher and the operators themselves, in a [`Trace`] that exists only then.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ptr;
 
 use super::analysis::{is_fixed, parts};
 use super::eval::{Cx, Scope};
 use super::exec::{self, Layout, Op, Plan, Program, Reading};
 use super::matcher::{ClausePlan, Step};
-use super::seek::{Access, Choice, Way};
+use super::seek::{Access, Choice, Seek, Way, types_in_words};
 use super::standing;
 use super::syntax::{
     self, BinOp, Clause, ClauseKind, Expr, NodePat, Shortest, SingleQuery, Span, one_line,
@@ -154,6 +154,11 @@ struct Record {
     choices: Vec<Choice>,
     /// The fewest and the most nodes that it left.
     left: Option<(usize, usize)>,
+    /// At how many nodes the neighbors were asked for, and at how many the index of types gave them:
+    /// with those that the pattern names, or by a condition.
+    asked: u64,
+    by_type: u64,
+    by: BTreeSet<Option<usize>>,
 }
 
 impl Trace {
@@ -170,6 +175,21 @@ impl Trace {
     /// Step `i` of a pattern looks at one more candidate.
     pub(crate) fn note_tried(&self, plan: &ClausePlan<'_>, i: usize) {
         self.note(plan, i, |r| r.tried += 1);
+    }
+
+    /// Step `i` of a pattern goes on from one more node; the index of types gave its neighbors, if so
+    /// by what [`super::seek::neighbors_by_type`] says.
+    pub(crate) fn note_neighbors(
+        &self,
+        plan: &ClausePlan<'_>,
+        i: usize,
+        by: Option<Option<usize>>,
+    ) {
+        self.note(plan, i, |r| {
+            r.asked += 1;
+            r.by_type += u64::from(by.is_some());
+            r.by.extend(by);
+        });
     }
 
     /// Step `i` of `plan`, a clause or an operator, gives one more row.
@@ -483,6 +503,7 @@ impl Walk<'_, '_> {
                     node_slot,
                     shortest,
                     direct,
+                    types,
                     ..
                 } => {
                     made.kind = "expand";
@@ -518,6 +539,16 @@ impl Walk<'_, '_> {
                             format!("{paths} from {from} to {to}")
                         }
                     };
+                    if let Some(record) = record.filter(|r| r.by_type > 0) {
+                        let by = record.by.iter();
+                        let by = by.map(|by| types_in_words(rel, types, *by, &self.words));
+                        let by = by.collect::<Vec<_>>().join(" or by ");
+                        made.lookup += &format!(", found by {by}");
+                        if record.by_type < record.asked {
+                            let (some, all) = (record.by_type, record.asked);
+                            made.lookup += &format!(" at {some} of {all} nodes");
+                        }
+                    }
                     from = self.words.node(node);
                     [*rel_slot, *node_slot]
                 }
@@ -547,14 +578,14 @@ impl Walk<'_, '_> {
             if access.is_fixed() {
                 let mut made = Choice::default();
                 let row = vec![None; width];
-                access.choose(
-                    self.words.cx,
-                    &row,
+                access.choose(Seek {
+                    cx: self.words.cx,
+                    row: &row,
                     slots,
-                    plan.wanted,
-                    false,
-                    Some(&mut made),
-                );
+                    wanted: plan.wanted,
+                    every_trail: false,
+                    why: Some(&mut made),
+                });
                 record.left = Some((made.left, made.left));
                 record.choices.push(made);
             }
@@ -571,7 +602,7 @@ impl Walk<'_, '_> {
             if let Some((way, left)) = &made.passed {
                 let (kind, other) = access.describe(way, &self.words);
                 lookup = match way {
-                    Way::Back(..) if kind == "type" => {
+                    Way::Back(..) if matches!(kind, "type" | "relationship attribute") => {
                         format!("{lookup} ({other} has {left} relationships)")
                     }
                     Way::Back(..) => {
@@ -655,5 +686,48 @@ mod tests {
             crate::query::query(&s, text, &params).unwrap();
             assert_eq!(probes::take().0, built);
         }
+    }
+
+    #[test]
+    fn a_step_says_that_the_index_gave_its_relationships() {
+        let mut g = Graph::directed();
+        g.add_nodes(["hub", "small"].map(String::from)).unwrap();
+        for i in 0..300 {
+            g.add_node(&format!("n{i}")).unwrap();
+            let ty = if i == 7 { "OWNS" } else { "KNOWS" };
+            g.add_edge_with_attrs("hub", &format!("n{i}"), 1, [("type", ty.into())])
+                .unwrap();
+        }
+        g.add_edge_with_attrs("small", "n1", 1, [("type", "OWNS".into())])
+            .unwrap();
+        let s = g.commit("hub");
+        let lookup = |text: &str, run| {
+            let options = ExplainOptions {
+                run,
+                max_rows: None,
+            };
+            let plan = explain_with(&s, text, &BTreeMap::new(), &options).unwrap();
+            let step = &plan.steps[0].steps[1];
+            (step.lookup.clone(), step.tried)
+        };
+        let of = |ids: &str, rel: &str, more: &str| {
+            format!("MATCH (a)-[{rel}]->(b) WHERE id(a) IN {ids}{more} RETURN b")
+        };
+        let typed = of("['hub']", ":OWNS", "");
+        let named = "neighbors of a, found by type OWNS".to_owned();
+        assert_eq!(lookup(&typed, true), (named, Some(1)));
+        // Without a run nobody knows.
+        assert_eq!(lookup(&typed, false), ("neighbors of a".to_owned(), None));
+        let both = lookup(&of("['hub', 'small']", ":OWNS", ""), true);
+        let some = "neighbors of a, found by type OWNS at 1 of 2 nodes".to_owned();
+        assert_eq!(both, (some, Some(2)));
+        let condition = lookup(&of("['hub']", "r", " AND type(r) IN ['OWNS']"), true);
+        assert!(
+            condition.0.starts_with("neighbors of a, found by type IN "),
+            "{condition:?}"
+        );
+        assert_eq!(condition.1, Some(1));
+        let many = lookup(&of("['hub']", ":KNOWS", ""), true);
+        assert_eq!(many, ("neighbors of a".to_owned(), Some(300)));
     }
 }

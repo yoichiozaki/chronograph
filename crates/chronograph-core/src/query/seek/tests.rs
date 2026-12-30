@@ -110,6 +110,8 @@ struct Writer {
     /// The variables in scope: nodes and relationships (or null), and anything else.
     nodes: Vec<String>,
     rels: Vec<String>,
+    /// Those of `rels` that are no lists.
+    single: Vec<String>,
     values: Vec<String>,
     count: usize,
 }
@@ -165,6 +167,10 @@ fn params() -> Params {
         (
             "ids",
             Value::from(vec!["n3".into(), "n8".into(), "zz".into(), 1.into()]),
+        ),
+        (
+            "types",
+            Value::from(vec!["S".into(), "R".into(), Value::Null, "S".into()]),
         ),
         ("text", "a".into()),
         ("null", Value::Null),
@@ -318,6 +324,8 @@ impl Writer {
             let hops = self.rng.pick(&["", "", "", "", "*1..2", "*0..1", "*2"]);
             self.rels.extend((!name.is_empty()).then(|| name.clone()));
             let props = self.rng.pick(&["", "", "", "", "", "", " {w: 1}"]);
+            let named = !name.is_empty() && hops.is_empty();
+            self.single.extend(named.then(|| name.clone()));
             let rel = format!("[{name}{types}{hops}{props}]");
             let node = self.pattern_node();
             out += &match self.rng.below(3) {
@@ -390,10 +398,44 @@ impl Writer {
         }
     }
 
+    fn rel_condition(&mut self, r: &str) -> String {
+        let x = self.operand();
+        let ty = self
+            .rng
+            .pick(&["'T'", "'S'", "'R'", "'None'", "null", "$text", "1"]);
+        let order = self.rng.pick(&["<", "<=", ">", ">="]);
+        match self.rng.below(18) {
+            0 | 1 => format!("type({r}) = {ty}"),
+            2 => format!("{ty} = type({r})"),
+            3 | 4 => format!("type({r}) IN $types"),
+            5 => format!("type({r}) IN [{ty}, 'R', {x}]"),
+            6 | 7 => format!("{r}:{}", self.rng.pick(&["T", "S", "R", "None"])),
+            8 => format!("({r}:R OR type({r}) = {ty})"),
+            9 => format!("NOT type({r}) = {ty}"),
+            10 | 11 => format!("{r}.w = {x}"),
+            12 => format!("{x} = {r}.w"),
+            13 => format!("{r}.w {order} {x}"),
+            14 => format!("{r}.w IN [{x}, 1]"),
+            15 => format!(
+                "{r}.w STARTS WITH {}",
+                self.rng.pick(&["'a'", "$text", "null"])
+            ),
+            // This raises an error for some values.
+            16 => format!("{r}.w + 1 > 1"),
+            _ => format!("{r}.type = {ty}"),
+        }
+    }
+
     fn filter(&mut self) -> String {
         let n = [0, 0, 1, 1, 1, 2, 3][self.rng.below(7)];
         let nodes: Vec<String> = (0..n).filter_map(|_| self.node()).collect();
-        let all: Vec<String> = nodes.iter().map(|a| self.condition(a)).collect();
+        let mut all: Vec<String> = nodes.iter().map(|a| self.condition(a)).collect();
+        let rels = self.single.len();
+        if rels > 0 && self.chance(2) {
+            let r = self.single[self.rng.below(rels)].clone();
+            let at = self.rng.below(all.len() + 1);
+            all.insert(at, self.rel_condition(&r));
+        }
         if all.is_empty() {
             return String::new();
         }
@@ -444,6 +486,13 @@ impl Writer {
             (5, Some(a)) => format!("REMOVE {a}:{label} "),
             (6, Some(a)) => format!("REMOVE {a}.{key} "),
             (7, Some(a)) if self.chance(2) => format!("DETACH DELETE {a} "),
+            (9, _) if !self.single.is_empty() => {
+                let r = self.single[self.rng.below(self.single.len())].clone();
+                match self.rng.below(3) {
+                    0 => format!("REMOVE {r}.w "),
+                    _ => format!("SET {r}.w = {x} "),
+                }
+            }
             (8, _) => {
                 format!("FOREACH (i IN [{x}, {y}, 1] | MERGE (:{label} {{{key}: i}})) ")
             }
@@ -474,6 +523,7 @@ impl Writer {
     fn statement(&mut self, writes: bool) -> String {
         self.nodes.clear();
         self.rels.clear();
+        self.single.clear();
         self.values.clear();
         let mut out = String::new();
         if !writes || self.chance(2) {
@@ -530,8 +580,15 @@ fn graph(rng: &mut Rng) -> Graph {
             continue;
         }
         let mut attrs = vec![("type", Value::from(rng.pick(&["T", "S", "T", "S", "R"])))];
-        if rng.below(3) == 0 {
-            attrs.push(("w", Value::Int(1)));
+        if rng.below(12) == 0 {
+            // No type, or one that is no name.
+            attrs.clear();
+            attrs.extend((rng.below(2) == 0).then(|| ("type", Value::Int(1))));
+        }
+        match rng.below(6) {
+            0 | 1 => attrs.push(("w", Value::Int(1))),
+            2 => attrs.push(("w", values[rng.below(values.len())].clone())),
+            _ => {}
         }
         if g.is_multigraph() {
             g.add_parallel_edge(u, v, None, 1, attrs).unwrap();
@@ -577,7 +634,7 @@ fn queries_with_lookups_answer_like_scans() {
     let params = params();
     let (mut rows, mut errors) = (0, 0);
     FOUND.set(0);
-    for seed in 1..=cases(400) {
+    for seed in 1..=cases(480) {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         // Each way has versions of its own, so that none reads what another one prepared.
         let versions: Vec<Snapshot> = WAYS
@@ -588,6 +645,7 @@ fn queries_with_lookups_answer_like_scans() {
             rng: Rng(rng.0 ^ 0xA5A5),
             nodes: Vec::new(),
             rels: Vec::new(),
+            single: Vec::new(),
             values: Vec::new(),
             count: 0,
         };
@@ -636,6 +694,7 @@ fn statements_with_lookups_change_the_graph_like_scans() {
             rng: Rng(rng.0 ^ 0x5A5A),
             nodes: Vec::new(),
             rels: Vec::new(),
+            single: Vec::new(),
             values: Vec::new(),
             count: 0,
         };
@@ -697,6 +756,7 @@ fn standing_queries_with_lookups_follow_changes() {
             rng: Rng(rng.0 ^ 0x3C3C),
             nodes: Vec::new(),
             rels: Vec::new(),
+            single: Vec::new(),
             values: Vec::new(),
             count: 0,
         };
@@ -1020,6 +1080,172 @@ fn relationships_are_found_by_their_type() {
     }
 }
 
+/// A graph with many relationships of one type at a node, two of another one there in each direction, and many
+/// of that elsewhere.
+fn hub_of_types(directed: bool) -> Snapshot {
+    let mut g = Graph::new(directed);
+    let mut add = |u: String, v: String, ty: &str, id: i64| {
+        for n in [&u, &v] {
+            if !g.has_node(n) {
+                g.add_node(n).unwrap();
+            }
+        }
+        let attrs = [("type", ty.into()), ("id", Value::Int(id))];
+        g.add_edge_with_attrs(&u, &v, 1, attrs).unwrap();
+    };
+    for i in 0..3000 {
+        let ty = if i % 1500 == 7 { "OWNS" } else { "KNOWS" };
+        add("hub".into(), format!("to{i}"), ty, i);
+        add(format!("from{i}"), "hub".into(), ty, 3000 + i);
+    }
+    for i in 0..1000 {
+        add(format!("a{i}"), format!("b{i}"), "OWNS", 6000 + i);
+    }
+    g.commit("hub")
+}
+
+/// What each step of the first clause of `text` says about its lookup, and what it tried.
+fn steps(s: &Snapshot, text: &str) -> Vec<(String, u64)> {
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let plan = explain_with(s, text, &params(), &options).unwrap();
+    let steps = plan.steps[0].steps.iter();
+    steps
+        .map(|step| (step.lookup.clone(), step.tried.unwrap()))
+        .collect()
+}
+
+/// However common the type is elsewhere, and in each direction.
+#[test]
+fn the_relationships_of_a_node_are_found_by_their_type() {
+    for directed in [true, false] {
+        let s = hub_of_types(directed);
+        // (A statement that stands at a node does not make the index for that.)
+        query(&s, "MATCH ()-[:OWNS]->() RETURN count(*)", &params()).unwrap();
+        for (pattern, count) in [
+            ("-[r:OWNS]->", 2),
+            ("<-[r:OWNS]-", 2),
+            ("-[r:OWNS]-", 4),
+            ("-[r:OWNS|NONE|OWNS]->", 2),
+            ("-[r:NONE]-", 0),
+        ] {
+            let count = if directed || count == 0 { count } else { 4 };
+            let text = format!("MATCH (a){pattern}(b) WHERE id(a) = 'hub' RETURN b");
+            assert_eq!(query(&s, &text, &params()).unwrap().rows.len(), count);
+            assert_eq!(steps(&s, &text)[1].1, count as u64, "{directed}: {text}");
+        }
+        // More than a lookup is worth.
+        let text = "MATCH (a)-[:KNOWS]->(b) WHERE id(a) = 'hub' RETURN b";
+        let (lookup, tried) = steps(&s, text).remove(1);
+        assert_eq!(
+            (lookup.as_str(), tried),
+            ("neighbors of a", if directed { 3000 } else { 6000 })
+        );
+    }
+}
+
+/// A type that a condition names is as good as one in the pattern, but only if no condition before it can raise an
+/// error.
+#[test]
+fn types_in_conditions_are_looked_up() {
+    let mut g = Graph::directed();
+    for i in 0..1000 {
+        g.add_node(&format!("n{i:03}")).unwrap();
+    }
+    for i in 0..1000 {
+        let (u, v) = (format!("n{i:03}"), format!("n{:03}", (i + 1) % 1000));
+        let ty = if i == 500 { "S" } else { "KNOWS" };
+        g.add_edge_with_attrs(&u, &v, 1, [("type", ty.into())])
+            .unwrap();
+    }
+    let s = g.commit("ring");
+    // (rows, nodes tried)
+    for (text, expected) in [
+        ("MATCH (a)-[r]->(b) WHERE type(r) = 'S' RETURN a, b", (1, 2)),
+        ("MATCH (a)-[r]->(b) WHERE 'S' = type(r) RETURN a, b", (1, 2)),
+        ("MATCH (a)-[r]->(b) WHERE r:S RETURN a, b", (1, 2)),
+        (
+            "MATCH (a)-[r]->(b) WHERE type(r) IN $types RETURN a, b",
+            (1, 2),
+        ),
+        (
+            "MATCH (a)-[r]->(b) WHERE type(r) IN ['S', 'T'] RETURN a, b",
+            (1, 2),
+        ),
+        (
+            "MATCH (a)-[r]->(b) WHERE type(r) = 'S' OR r:T RETURN a, b",
+            (1, 2),
+        ),
+        (
+            "MATCH (a)-[r:KNOWS|S]->(b) WHERE type(r) = 'S' RETURN a, b",
+            (1, 2),
+        ),
+        (
+            "MATCH (a)-[r]->(b) WHERE type(r) = null RETURN a, b",
+            (0, 0),
+        ),
+        ("MATCH (a)-[r]->(b) WHERE type(r) = 'T' RETURN a, b", (0, 0)),
+        (
+            "MATCH (a)-[r]->(b) WHERE a.x IS NULL AND type(r) = 'S' RETURN a, b",
+            (1, 2),
+        ),
+    ] {
+        assert_eq!(tried(&s, text), expected, "{text}");
+        let matched = steps(&s, text);
+        assert!(matched[1].1 <= 1, "{text}: {matched:?}");
+    }
+    for text in [
+        "MATCH (a)-[r]->(b) WHERE id(b) + r.none IS NULL AND type(r) = 'S' RETURN a, b",
+        "MATCH (a)-[r]->(b) WHERE 1 / 0 = 1 AND type(r) = 'S' RETURN a, b",
+        "MATCH (a)-[r*1..2]->(b) WHERE type(r) = 'S' RETURN a, b",
+    ] {
+        let found = answer(&s, text, &params());
+        assert_eq!(found, WAYS[0].run(|| answer(&s, text, &params())), "{text}");
+    }
+    let error = "MATCH (a)-[r]->(b) WHERE 1 / 0 = 1 AND type(r) = 'NONE' RETURN a, b";
+    assert!(query(&s, error, &params()).is_err());
+}
+
+#[test]
+fn relationships_are_found_by_any_attribute() {
+    let s = hub_of_types(true);
+    // (rows, nodes tried)
+    for (text, expected) in [
+        ("MATCH (a)-[r {id: 7}]->(b) RETURN a, b", (1, 2)),
+        ("MATCH ()-[r]->() WHERE r.id = 6007 RETURN r", (1, 2)),
+        ("MATCH (a)-[r]->(b) WHERE 6100 = r.id RETURN r", (1, 2)),
+        ("MATCH (a)-[r {id: 6100}]-(b) RETURN r", (2, 4)),
+        (
+            "MATCH ()-[r]->() WHERE r.id IN [6100, 6200, 9999] RETURN r",
+            (2, 4),
+        ),
+        ("MATCH ()-[r]->() WHERE r.id > 6997 RETURN r", (2, 4)),
+        (
+            "MATCH ()-[r]->() WHERE 6101 < r.id <= 6103 RETURN r",
+            (2, 4),
+        ),
+        (
+            "MATCH ()-[r]->() WHERE r.type STARTS WITH 'X' RETURN r",
+            (0, 0),
+        ),
+        ("MATCH ()-[r]->() WHERE r.id = null RETURN r", (0, 0)),
+    ] {
+        assert_eq!(tried(&s, text), expected, "{text}");
+    }
+    // The weight is no attribute.
+    let mut g = s.branch();
+    let text = "MATCH (a {none: 1}) MERGE (a)-[:T {weight: 2}]->(b)";
+    execute(&mut g, text, &params()).unwrap();
+    let text = "MATCH ()-[r]->() WHERE r.weight = 1 RETURN count(*)";
+    let (found, all) = (
+        answer(&s, text, &params()),
+        WAYS[0].run(|| answer(&s, text, &params())),
+    );
+    assert_eq!(found, all);
+}
+
 /// Who wants a few rows does not wait for an index of all relationships, unless they do not come soon. Then
 /// the statement starts over with it, and tries no more than about twice what it would have with the index
 /// from the start on.
@@ -1165,8 +1391,13 @@ fn a_way_back_through_a_hub_gives_way_to_another_one() {
         ),
         // The one relationship begins at the hub, but few know somebody with this value.
         (
+            "MATCH (a)-[:KNOWS|WORKS_AT]->(b {k: 20})-[:RENTS]->(c) RETURN a, c",
+            (0, 15),
+        ),
+        // Nobody knows the hub, and the index says so.
+        (
             "MATCH (a)-[:KNOWS]->(b {k: 20})-[:RENTS]->(c) RETURN a, c",
-            (0, 10),
+            (0, 0),
         ),
     ] {
         for s in &sizes {

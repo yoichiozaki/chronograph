@@ -430,7 +430,8 @@ pattern or a condition of the `WHERE` (one of those joined by `AND`) asks for on
 | a label | `(n:City)`, `n:City` |
 | the value of a property | `(n {name: 'Tokyo'})`, `n.name = $name`, `n.pop IN [2, 3]` |
 | a range or a prefix, if at most a quarter of the nodes are in it | `n.pop > 10`, `10 <= n.pop < 20`, `n.name STARTS WITH 'T'` |
-| a relationship with a type, or one of several, if few have it | `(n)-[:OWNS]->()`, `()-[:OWNS\|RENTS]->(n)` |
+| a relationship with a type, or one of several, if few have it | `(n)-[:OWNS]->()`, `()-[:OWNS\|RENTS]->(n)`, `type(r) = 'OWNS'`, `type(r) IN $types`, `r:OWNS` |
+| a relationship with a value of another property, if nothing is asked of the nodes | `()-[r {id: 7}]->()`, `r.id IN $ids`, `r.since > 2020`, `r.code STARTS WITH 'T'` |
 
 The other side of a comparison may be any expression on what is bound by then, like `row.name` after
 `UNWIND $rows AS row`. An `OR` whose sides all are `=` or `IN` for the same property or for the ID,
@@ -442,9 +443,11 @@ node that is bound or can be looked up is searched from there: `MATCH (a)-[:ROAD
 'Osaka'})` takes the nodes with a road to Osaka. In the same way, `MATCH (a)-[:OWNS]->(b)` begins with
 the relationships of the type `OWNS` if there are fewer of them than nodes to try otherwise, and goes from their
 ends to both sides. (Their ends have to be sorted, too.) A relationship of a variable length has to have at least
-one step for this, `[:OWNS*]` but not `[:OWNS*0..]`. If the way back leads through a node that very many are connected
-to, the next best one is taken. At a node with many relationships, those of a rare type are taken from the index as
-well. A statement does not make the index of the types for that alone, and not for a page or an `EXISTS` either, which often
+one step for this, `[:OWNS*]` but not `[:OWNS*0..]`. A condition on the type or on another property of a relationship counts
+only for one without a variable length, and only if the conditions before it cannot raise an error. The property `weight` has no
+index, nor have the relationships of a multigraph, whose properties are their parallel edges. If the way back leads through a node that very many are connected
+to, the next best one is taken. At a node with many relationships, those of a type are taken from the index as
+well, whichever way they lead. A statement does not make the index of the types for that alone, and not for a page or an `EXISTS` either, which often
 has its rows at once: it is made when statements have tried about as much without it as making it takes, also in the
 middle of one, which starts over then. Lookups change what a statement costs and nothing
 else: each node found passes all checks in their order, and the rows, their order and the errors are
@@ -454,7 +457,7 @@ those of trying every node. To that end, a condition that may raise an error, su
 
 The indexes behind this need no care: there is nothing to create, name or drop. The first
 statement that can use an index builds it, by sorting the values of the attribute (or the labels)
-of all nodes, or the types of all relationships. From there it follows the versions. A workspace updates it with every write, its
+of all nodes, or the types (or the values of another property) of all relationships. From there it follows the versions. A workspace updates it with every write, its
 commits and their branches share it, and a version without it takes the index of its nearest
 ancestor and applies the changes in between. Like the graph, the indexes are persistent trees: a
 change copies one path of each, and versions share the rest

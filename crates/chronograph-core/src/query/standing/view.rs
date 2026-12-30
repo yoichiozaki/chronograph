@@ -12,11 +12,12 @@ use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use super::super::syntax::Dir;
-use super::super::view::{GraphView, Walk, merged};
+use super::super::seek::typed_neighbors;
+use super::super::syntax::{Dir, RelPat};
+use super::super::view::{ByHandle, GraphView, Walk, merged};
 use crate::attrs::Attrs;
 use crate::graph::{GraphState, Snapshot};
-use crate::lookup::{Index, Kind};
+use crate::lookup::{Kind, Types, Values};
 use crate::symbols::NamesView;
 use crate::version::Lineage;
 
@@ -44,14 +45,19 @@ impl<'a> HandleView<'a> {
 }
 
 impl HandleView<'_> {
+    #[inline]
+    fn by_handle(&self) -> ByHandle<'_> {
+        ByHandle {
+            state: self.state,
+            names: self.names,
+            directed: self.directed,
+        }
+    }
+
     /// The storage key of an edge (undirected: the smaller handle first).
     #[inline]
     pub(crate) fn key(&self, a: u32, b: u32) -> (u32, u32) {
-        if self.directed || a <= b {
-            (a, b)
-        } else {
-            (b, a)
-        }
+        self.by_handle().key(a, b)
     }
 
     /// The value of the edge between `a` and `b`: `(tail, head)`, or for an undirected edge
@@ -74,7 +80,7 @@ impl HandleView<'_> {
     /// The weight of the edge `(tail, head)` (either orientation if undirected), if it exists.
     #[inline]
     pub(crate) fn edge_weight(&self, tail: u32, head: u32) -> Option<u64> {
-        self.state.edge_weight(tail, head, self.names)
+        self.by_handle().weight(tail, head)
     }
 
     /// The nodes in the order of their handles.
@@ -112,6 +118,12 @@ impl HandleView<'_> {
         }
     }
 
+    /// [`HandleView::arcs`], without the relationships that have none of the types of `rel` if the index of
+    /// types gives the others.
+    pub(crate) fn typed_arcs(&self, v: u32, rel: &RelPat, dir: Dir) -> Vec<(u32, (u32, u32))> {
+        typed_neighbors(self, v, rel, dir).unwrap_or_else(|| self.arcs(v, dir))
+    }
+
     /// The ID order of two handles.
     #[inline]
     pub(crate) fn order(&self, a: u32, b: u32) -> Ordering {
@@ -119,15 +131,6 @@ impl HandleView<'_> {
             Ordering::Equal
         } else {
             self.names.get(a).cmp(self.names.get(b))
-        }
-    }
-
-    /// The opposite direction of a pattern relationship.
-    pub(crate) fn reverse(dir: Dir) -> Dir {
-        match dir {
-            Dir::Out => Dir::In,
-            Dir::In => Dir::Out,
-            Dir::Both => Dir::Both,
         }
     }
 }
@@ -156,8 +159,12 @@ impl GraphView for HandleView<'_> {
         found.filter(|&h| self.has_node(h))
     }
 
-    fn index(&self, kind: &Kind) -> Option<&Index> {
-        self.state.lookups.get(kind)
+    fn index(&self, kind: &Kind) -> Option<&Values> {
+        self.state.lookups.values(kind)
+    }
+
+    fn types(&self) -> Option<&Types> {
+        self.state.lookups.types()
     }
 
     fn note_untyped(&self, tried: usize) {
@@ -188,12 +195,12 @@ impl GraphView for HandleView<'_> {
 
     #[inline]
     fn node_attrs(&self, v: u32) -> Option<&Attrs> {
-        self.state.node_attr_map(v).map(|a| &**a)
+        self.by_handle().node_attrs(v)
     }
 
     #[inline]
     fn edge_attrs(&self, tail: u32, head: u32) -> Option<&Attrs> {
-        self.state.edge_attr_map(self.key(tail, head)).map(|a| &**a)
+        self.by_handle().edge_attrs(tail, head)
     }
 
     #[inline]
@@ -208,25 +215,12 @@ impl GraphView for HandleView<'_> {
 
     #[inline]
     fn out_degree(&self, v: u32) -> usize {
-        self.state.out(v).len()
+        self.by_handle().arcs(v, false).len()
     }
 
     #[inline]
     fn in_degree(&self, v: u32) -> usize {
-        if self.directed {
-            self.state.inc(v).len()
-        } else {
-            self.state.out(v).len()
-        }
-    }
-
-    #[inline]
-    fn degree(&self, v: u32) -> usize {
-        if self.directed {
-            self.state.out(v).len() + self.state.inc(v).len()
-        } else {
-            self.state.out(v).len()
-        }
+        self.by_handle().arcs(v, true).len()
     }
 
     #[inline]
