@@ -11,8 +11,13 @@ Versioned knowledge graphs, live queries and exact optimization
 ### Breaking
 
 What a program for 0.4 may have to change. Every name of its Python API is still there, with the same arguments and
-defaults; the stubs of both versions were compared.
+defaults, but for the two of the first point; the stubs of both versions were compared.
 
+- **One name for one thing** (#995). The stats of strong components have `relabeled_components`, spelled like the other keys, and `limit` of
+  `all_topological_sorts` is a keyword, as limits are everywhere. In WebAssembly, `as_of` takes a `timestamp`, `explain` is
+  `index_explain`, since `query_explain` explains queries, summaries have `row_count` and the like where `rows` is a list elsewhere, and
+  `merge` has an empty message by default. (What is new in 0.5 was made to agree as well: `max_work` where RDF had `work_limit`, `snapshot` where
+  `shacl.validator` had `data`, `output` where `sparql_query` in WebAssembly had `graph`; `rebase` takes `times` there, too.)
 - **Programs that share a repository are updated together.** 0.4 cannot read a merge that 0.5 has stored, whose commit ID covers both
   histories and is another one than before, and it cannot open a repository with a [pack](docs/semantics.md#packs-for-long-histories).
   `publish` raises `LineageError` for a snapshot that shares no commit with the ref, also if the ref is where `base` says;
@@ -134,7 +139,7 @@ defaults; the stubs of both versions were compared.
   ([decision 100](docs/decisions.md), #269).
   `explain` returns a well-founded derivation down to snapshot facts. Rust
   `chronograph_core::datalog` (`Datalog`, `DatalogOptions`, `DatalogStats`, `Step`, `StepKind`,
-  `Term`) and `Error::LimitExceeded`; WebAssembly `index` kind `datalog`, `explain` and
+  `Term`) and `Error::LimitExceeded`; WebAssembly `index` kind `datalog`, `index_explain` and
   `datalog` operations.
 - **Ontology toolkit** ([ontologies](docs/ontology.md); [decision 68](docs/decisions.md)):
   `chronograph.ontology` reasons over RDF snapshots with RDFS and the OWL 2 RL/RDF rules
