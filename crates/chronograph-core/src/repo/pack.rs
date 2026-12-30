@@ -212,7 +212,11 @@ impl Content {
     }
 
     fn entries(&self) -> impl Iterator<Item = Entry> {
-        self.index.chunks_exact(ENTRY).map(Entry::read)
+        self.index
+            .as_chunks::<ENTRY>()
+            .0
+            .iter()
+            .map(|e| Entry::read(e))
     }
 
     fn find(&self, id: CommitId) -> Option<Entry> {
@@ -256,7 +260,7 @@ fn read_index(path: &Path, size: u64) -> std::result::Result<Vec<u8>, Unusable> 
         return Err(Unusable::Unsupported);
     }
     let mut before = None;
-    for entry in index.chunks_exact(ENTRY).map(Entry::read) {
+    for entry in index.as_chunks::<ENTRY>().0.iter().map(|e| Entry::read(e)) {
         let fits = entry.at >= START + RECORD
             && (entry.at.checked_add(entry.len)).is_some_and(|after| after <= at);
         if !fits || before.is_some_and(|before| before >= entry.id) {

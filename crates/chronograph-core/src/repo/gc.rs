@@ -394,6 +394,7 @@ impl Repository {
             }
         }
         // The files of objects by either name, and then everything that is stored, with the latest times.
+        let in_trash: Vec<CommitId> = trash.keys().copied().collect();
         let mut files = trash;
         files.extend(self.stored(Repository::object_path)?);
         let packs = self.current_packs()?;
@@ -475,7 +476,7 @@ impl Repository {
         // What is needed is stored outside the trash by now.
         let mut dirs = BTreeSet::new();
         let packs = self.current_packs()?;
-        kept.trash.extend(files.keys());
+        kept.trash.extend(&in_trash);
         for id in self.newest_first(&kept.trash, &packs) {
             if !files.contains_key(&id) {
                 continue;

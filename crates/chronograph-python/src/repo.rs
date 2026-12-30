@@ -877,7 +877,7 @@ impl PyRepository {
     ///
     /// Other threads and processes can read and write meanwhile. If this fails or is interrupted,
     /// everything is still there. It waits for a ``gc`` or a ``repair``, and they for it
-    /// (RepositoryLockedError after ``lock_timeout``). From the first pack on, versions before 0.6 refuse
+    /// (RepositoryLockedError after ``lock_timeout``). From the first pack on, versions before 0.5 refuse
     /// the repository.
     #[pyo3(
         signature = (*, min_age_seconds = 3600.0),

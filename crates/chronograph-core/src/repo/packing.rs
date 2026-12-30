@@ -118,7 +118,7 @@ impl Repository {
     ///
     /// Readers and writers can go on meanwhile, in this and in other processes. If this fails or is
     /// interrupted, everything is still there. It shares its lock with garbage collections and repairs:
-    /// `Locked` after the lock timeout. From the first pack on, versions of this library before 0.6
+    /// `Locked` after the lock timeout. From the first pack on, versions of this library before 0.5
     /// refuse the repository.
     ///
     /// ```
@@ -374,7 +374,7 @@ mod tests {
                     add_files(&repo, &scene);
                 }
                 let stored = outside(&repo);
-                let crashed = crash(at, || drop(pack(&open(&repo)).unwrap()));
+                let crashed = crash(at, || assert!(pack(&open(&repo)).is_ok()));
                 let context = format!("step {at}, packed: {packed}");
                 intact(&repo, &stored, &context);
                 // (Each pack holds more than all smaller ones: 8, 4 and 3 commits.)

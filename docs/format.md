@@ -481,7 +481,7 @@ identifies content but authenticates nothing.
   object, and with it every version that builds on it, as an unsupported format
   (`SnapshotFormatError`), over HTTP as well. So update every program that works on a repository or
   on a copy of it before one of them stores a merge.
-- Versions that do not know [packs](#packs) can share a repository until it gets the first one, by
+- Versions before 0.5 do not know [packs](#packs). They can share a repository until it gets the first one, by
   `Repository.pack` or by storing or copying at least 64 commits at once. From then on they refuse it as
   an unsupported repository format, those that have it open included, instead of reporting missing
   commits. Over HTTP they can go on: the protocol does not show how a server stores its commits.

@@ -95,7 +95,7 @@ pub use verify::{RepairReport, VerifyReport};
 
 const MARKER: &str = "CHRONOGRAPH-REPOSITORY";
 const MARKER_TEXT: &str = "chronograph repository, format 1\n";
-/// What the marker says once there are packs, which versions before 0.6 do not know.
+/// What the marker says once there are packs, which versions before 0.5 do not know.
 const PACKS_TEXT: &str = "chronograph repository, format 2\n";
 /// How often other work starts again because a garbage collection got in between.
 const COLLECTED_ATTEMPTS: usize = 100;

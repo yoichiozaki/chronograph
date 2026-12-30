@@ -31,11 +31,9 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     }
     let end = message.len() - 8;
     message[end..].copy_from_slice(&(data.len() as u64 * 8).to_be_bytes());
-    for block in message.chunks_exact(64) {
-        let words = block.chunks_exact(4);
-        let mut w: Vec<u32> = words
-            .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
-            .collect();
+    for block in message.as_chunks::<64>().0.iter() {
+        let words = block.as_chunks::<4>().0.iter();
+        let mut w: Vec<u32> = words.map(|b| u32::from_be_bytes(*b)).collect();
         for i in 16..64 {
             let (a, b) = (w[i - 15], w[i - 2]);
             let a = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
@@ -83,7 +81,7 @@ pub fn read(bytes: &[u8]) -> Vec<Object> {
     assert_eq!(index + 56 * count + 56, size);
     let summed = [&bytes[..10], &bytes[index..size - 40]].concat();
     assert_eq!(end[16..48], sha256(&summed));
-    let mut entries: Vec<_> = bytes[index..size - 56].chunks_exact(56).collect();
+    let mut entries: Vec<_> = bytes[index..size - 56].as_chunks::<56>().0.iter().collect();
     assert!(entries.is_sorted_by(|a, b| a[..32] < b[..32]));
     entries.sort_by_key(|entry| number(&entry[32..]));
     let mut at = 10;

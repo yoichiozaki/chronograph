@@ -1462,7 +1462,7 @@ take much less time.
 - A file whose commit is damaged is not packed, and a pack with a damaged index is not joined: both
   wait for [`repair`](#check-and-repair).
 - **Older versions.** With its first pack a repository changes its [format](format.md#packs), and versions of this
-  library before 0.6 refuse it with a message that says so. That does not go back. A repository into which only a
+  library before 0.5 refuse it with a message that says so. That does not go back. A repository into which only a
   few commits at a time are stored and that nobody packs stays readable for them.
 
 ### Check and repair
