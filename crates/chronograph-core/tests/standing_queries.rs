@@ -442,7 +442,9 @@ impl QueryGen {
             ("x", Some("k")),
             ("w", Some("type")),
         ];
-        let form = named(self.rng.pick(&CAN_FAIL), &names)?;
+        // (Not every form fits: some need a relationship or a value.)
+        let mut forms = (0..8).map(|_| named(self.rng.pick(&CAN_FAIL), &names));
+        let form = forms.find_map(|form| form)?;
         let guard = self.rng.pick(&["?.k = 'none'", "?:None", "?:B", "?.k = 1"]);
         let around = self
             .rng

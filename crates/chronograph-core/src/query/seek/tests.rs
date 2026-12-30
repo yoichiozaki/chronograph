@@ -645,7 +645,7 @@ impl Writer {
             let at = self.rng.below(all.len() + 1);
             all.insert(at, self.rel_condition(&r));
         }
-        if self.chance(4) {
+        if self.chance(3) {
             all.extend(self.guarded());
         }
         if all.is_empty() {
@@ -676,8 +676,9 @@ impl Writer {
         let r = one(&self.single.iter().collect::<Vec<_>>());
         let names = [("a", &a), ("r", &r), ("u", &u), ("p", &u)];
         let names = names.map(|(name, other)| (name, other.as_deref()));
-        let form = self.rng.pick(&CAN_FAIL);
-        let Some(form) = named(form, &names) else {
+        // (Not every form fits: some need a relationship or a value.)
+        let mut forms = (0..8).map(|_| named(self.rng.pick(&CAN_FAIL), &names));
+        let Some(form) = forms.find_map(|form| form) else {
             return vec![guard];
         };
         let around = self.rng.pick(&[
