@@ -4,16 +4,17 @@
 #[allow(dead_code)]
 mod packs;
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use chronograph_core::{
-    CommitId, Error, GcOptions, Graph, Remote, RemoteRepository, Repository, RepositoryServer,
-    ServerOptions, Snapshot, merge, revert,
+    CommitId, Connection, Connector, Error, GcOptions, Graph, Remote, RemoteRepository, Repository,
+    RepositoryServer, ServerOptions, Snapshot, merge, revert,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1629,6 +1630,78 @@ fn large_objects_travel_after_the_server_agrees() {
     assert_eq!(origin.push(&remote, "main").unwrap(), next);
     let copy = Repository::clone_from(&remote, tmp.join("copy")).unwrap();
     assert_eq!(copy.checkout("main").unwrap().node_count(), 120_000);
+    server.stop();
+}
+
+/// Counts its connections to `to`, and fails with `error` instead of the first `failures` ones.
+struct Tunnel {
+    to: SocketAddr,
+    attempts: Arc<AtomicUsize>,
+    failures: usize,
+    error: io::ErrorKind,
+}
+
+impl Connector for Tunnel {
+    fn connect(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn Connection>> {
+        assert_eq!((host, port), ("graphs.example.org", 443));
+        if self.attempts.fetch_add(1, Ordering::SeqCst) < self.failures {
+            return Err(io::Error::new(self.error, "no handshake"));
+        }
+        Ok(Box::new(TcpStream::connect_timeout(&self.to, timeout)?))
+    }
+}
+
+#[test]
+fn https_goes_over_the_connections_of_a_connector() {
+    let url = "https://graphs.example.org/team";
+    match RemoteRepository::new(url) {
+        Err(Error::InvalidArgument(why)) => assert!(why.contains("with_connector"), "{why}"),
+        other => panic!("https:// without TLS: {other:?}"),
+    }
+    let tmp = TempDir::new();
+    let (server, _, v1) = serve(&tmp, Some("t0ken"));
+    let through = |url: &str, failures, error| {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let tunnel = Tunnel {
+            to: server.local_addr(),
+            attempts: Arc::clone(&attempts),
+            failures,
+            error,
+        };
+        let remote = RemoteRepository::with_connector(url, tunnel)
+            .and_then(|remote| remote.with_token("t0ken"));
+        (remote, attempts)
+    };
+    // The proxy that would take the prefix away is missing here.
+    let url = url.trim_end_matches("/team");
+    let (remote, _) = through(url, 0, io::ErrorKind::Other);
+    let remote = remote.unwrap();
+    assert_eq!(remote.url(), url);
+    let copy = Repository::clone_from(&remote, tmp.join("copy")).unwrap();
+    assert_eq!(copy.get_ref("main").unwrap(), Some(v1));
+    // More than 1 MiB, after `100 Continue`.
+    let big = commit_on_main(&copy, "big", |g| {
+        for i in 0..60_000 {
+            g.add_node(&format!("a-rather-long-node-name-{i:06}"))
+                .unwrap();
+        }
+    });
+    assert_eq!(copy.push(&remote, "main").unwrap(), big);
+
+    // A connection that breaks during the handshake is worth another attempt, a refusal is not.
+    let (remote, attempts) = through(url, 2, io::ErrorKind::ConnectionReset);
+    assert_eq!(remote.unwrap().remote_refs().unwrap()[0].1, big);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    let (remote, attempts) = through(url, 2, io::ErrorKind::Other);
+    let failed = remote.unwrap().remote_refs();
+    assert!(
+        matches!(&failed, Err(Error::Io { message, .. }) if message.contains("no handshake")),
+        "{failed:?}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    let (plain, _) = through("http://graphs.example.org", 0, io::ErrorKind::Other);
+    assert!(matches!(plain, Err(Error::InvalidArgument(_))));
     server.stop();
 }
 

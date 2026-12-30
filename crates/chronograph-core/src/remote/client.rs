@@ -2,15 +2,16 @@
 
 use std::fmt;
 use std::io::{self, BufReader, Write};
-use std::net::{Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::Ipv6Addr;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 #[cfg(doc)]
 use super::RepositoryServer;
+use super::connect::{Connection, Connector, Plain};
 use super::framing::{
     FORMAT_HEADER, Framing, MAX_BODY, MAX_LINE, check_token, frames, id_lines, io_err, is_interim,
     parse_chain, parse_page, put_frame, read_framed, read_headers, read_line, skip_headers, wire,
@@ -72,20 +73,65 @@ impl From<Error> for Failure {
     }
 }
 
+/// The answers of a server; requests are written to what it reads from.
+type Reader = BufReader<Paced<Box<dyn Connection>>>;
+
+fn unusable(url: &str, why: &str) -> Error {
+    Error::InvalidArgument(format!("{url:?} is not a usable URL: {why}"))
+}
+
 /// A repository served by a [`RepositoryServer`], reached over HTTP. A [`Remote`]: pass it to
 /// [`Repository::push`], [`Repository::fetch`], [`Repository::pull`] or
 /// [`Repository::clone_from`]. Cheap to clone; every operation opens its own connections.
+///
+/// The library has no TLS. For `https://` URLs, an application gives it a [`Connector`] that uses the
+/// TLS library of its choice. This one shows the parts, but without encryption:
+///
+/// ```
+/// use std::io;
+/// use std::net::{TcpStream, ToSocketAddrs};
+/// use std::time::Duration;
+///
+/// use chronograph_core::{Connection, Connector, RemoteRepository};
+///
+/// struct Unencrypted;
+///
+/// impl Connector for Unencrypted {
+///     fn connect(
+///         &self,
+///         host: &str,
+///         port: u16,
+///         timeout: Duration,
+///     ) -> io::Result<Box<dyn Connection>> {
+///         let address = (host, port).to_socket_addrs()?.next();
+///         let address = address.ok_or(io::ErrorKind::NotFound)?;
+///         let stream = TcpStream::connect_timeout(&address, timeout)?;
+///         // Here a TLS library shakes hands for the name `host`, with the time limits of
+///         // `stream.set_read_timeout` and `stream.set_write_timeout`. Its stream goes into a type of
+///         // your own, whose `Connection::set_wait` calls the one of the `TcpStream` inside.
+///         Ok(Box::new(stream))
+///     }
+/// }
+///
+/// let remote = RemoteRepository::with_connector("https://graphs.example.org/team", Unencrypted)?;
+/// assert_eq!(remote.url(), "https://graphs.example.org/team");
+/// // Without a connector, nothing is sent: there is no TLS that could protect it.
+/// assert!(RemoteRepository::new("https://graphs.example.org/team").is_err());
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
 #[derive(Clone)]
 pub struct RemoteRepository {
+    /// `http` or `https`.
+    scheme: &'static str,
     /// `host[:port]` as written in the URL (the `Host` header).
     authority: String,
     pub(super) host: String,
     pub(super) port: u16,
-    pub(super) preferred: Arc<Mutex<Option<SocketAddr>>>,
+    connector: Arc<dyn Connector>,
     /// Path prefix without a trailing slash (`""` at the root).
     pub(super) prefix: String,
     token: Option<String>,
-    pub(super) timeout: Duration,
+    timeout: Duration,
 }
 
 impl fmt::Debug for RemoteRepository {
@@ -100,13 +146,41 @@ impl fmt::Debug for RemoteRepository {
 impl RemoteRepository {
     /// The repository served at `url`: `http://host[:port][/prefix]` (port 80 by default). The
     /// host is a name or IPv4 address of ASCII letters, digits, `.`, `-` and `_`, or an IPv6
-    /// address in brackets. `InvalidArgument` for anything else, including `https://` (put a
-    /// TLS-terminating proxy or an SSH tunnel in front of the server instead).
+    /// address in brackets. `InvalidArgument` for anything else, including `https://`, which needs
+    /// [`with_connector`](Self::with_connector).
     pub fn new(url: &str) -> Result<RemoteRepository> {
-        let bad = |why: &str| Error::InvalidArgument(format!("{url:?} is not a usable URL: {why}"));
+        if url.starts_with("https://") {
+            return Err(unusable(
+                url,
+                "https:// needs a connector with a TLS library: use \
+                 RemoteRepository::with_connector",
+            ));
+        }
+        RemoteRepository::reached_by(url, "http", 80, Arc::new(Plain::default()))
+    }
+
+    /// The repository served at `url`: `https://host[:port][/prefix]` (port 443 by default), over the
+    /// connections of `connector`, which is responsible for TLS (see the example of the type). The
+    /// server itself has no TLS: a proxy in front of it has. Everything else is as with
+    /// [`new`](Self::new); `http://` is an `InvalidArgument` here.
+    pub fn with_connector(
+        url: &str,
+        connector: impl Connector + 'static,
+    ) -> Result<RemoteRepository> {
+        RemoteRepository::reached_by(url, "https", 443, Arc::new(connector))
+    }
+
+    fn reached_by(
+        url: &str,
+        scheme: &'static str,
+        default_port: u16,
+        connector: Arc<dyn Connector>,
+    ) -> Result<RemoteRepository> {
+        let bad = |why: &str| unusable(url, why);
         let rest = url
-            .strip_prefix("http://")
-            .ok_or_else(|| bad("only http:// is supported; use a TLS proxy or an SSH tunnel"))?;
+            .strip_prefix(scheme)
+            .and_then(|rest| rest.strip_prefix("://"))
+            .ok_or_else(|| bad(&format!("it must begin with {scheme}://")))?;
         let (authority, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, ""),
@@ -142,7 +216,7 @@ impl RemoteRepository {
             (h, port)
         };
         let port = match port {
-            None => 80,
+            None => default_port,
             Some(p) => Some(p)
                 .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|p| p.parse().ok())
@@ -158,10 +232,11 @@ impl RemoteRepository {
             ));
         }
         Ok(RemoteRepository {
+            scheme,
             authority: authority.to_string(),
             host: host.to_string(),
             port,
-            preferred: Arc::default(),
+            connector,
             prefix,
             token: None,
             timeout: Duration::from_secs(30),
@@ -188,13 +263,13 @@ impl RemoteRepository {
 
     /// The URL, without the token.
     pub fn url(&self) -> String {
-        format!("http://{}{}", self.authority, self.prefix)
+        format!("{}://{}{}", self.scheme, self.authority, self.prefix)
     }
 
-    fn connect(&self) -> Result<TcpStream> {
+    fn connect(&self) -> std::result::Result<Box<dyn Connection>, Failure> {
         let (host, port, timeout) = (self.host.clone(), self.port, self.timeout);
-        let preferred = Arc::clone(&self.preferred);
-        let attempt = move || connect((host.as_str(), port), timeout, &preferred);
+        let connector = Arc::clone(&self.connector);
+        let attempt = move || connector.connect(&host, port, timeout);
         let stream = if cancel::watched() {
             // Nothing can interrupt an attempt. So another thread makes it, which is left to itself
             // if this one has to stop, and ends with the attempt.
@@ -216,7 +291,7 @@ impl RemoteRepository {
         } else {
             attempt()
         };
-        stream.map_err(|e| io_err(&self.url(), e))
+        stream.map_err(|e| Failure::io(&self.url(), e))
     }
 
     /// Sends one request and returns the status and body (of at most `limit` bytes if the request
@@ -276,15 +351,14 @@ impl RemoteRepository {
         if !expect {
             message.extend_from_slice(body);
         }
-        let mut written = Paced::new(&stream, self.timeout).write_all(&message);
-        let mut reader = BufReader::new(Paced::new(&stream, self.timeout));
+        let mut reader = BufReader::new(Paced::new(stream, self.timeout));
+        let mut written = self.send(&mut reader, &message);
         // A final response that arrived instead of `100 Continue`.
         let mut early = None;
         if written.is_ok() && expect {
-            early = self.await_continue(&stream, &mut reader)?;
+            early = self.await_continue(&mut reader)?;
             if early.is_none() {
-                written = Paced::new(&stream, self.timeout).write_all(body);
-                reader.get_mut().grant(self.timeout, true);
+                written = self.send(&mut reader, body);
             }
         }
         // A server may answer and close before it has read the whole request (a wrong token, a
@@ -297,16 +371,23 @@ impl RemoteRepository {
         self.read_response(&mut reader, method, first, limit)
     }
 
+    /// Writes `bytes`. Afterwards, the server has the whole waiting time for its answer.
+    fn send(&self, reader: &mut Reader, bytes: &[u8]) -> io::Result<()> {
+        let stream = reader.get_mut();
+        stream.grant(self.timeout, true);
+        let written = stream.write_all(bytes).and_then(|()| stream.flush());
+        stream.grant(self.timeout, true);
+        written
+    }
+
     /// After `Expect: 100-continue`: waits up to [`EXPECT_WAIT`] for the server. Returns `None`
     /// to send the body (after `100 Continue`, or if nothing arrived), or the status line of the
     /// final response the server sent instead.
-    fn await_continue(
-        &self,
-        stream: &TcpStream,
-        reader: &mut BufReader<Paced<'_>>,
-    ) -> std::result::Result<Option<String>, Failure> {
+    fn await_continue(&self, reader: &mut Reader) -> std::result::Result<Option<String>, Failure> {
         let url = self.url();
-        if !readable_within(stream, EXPECT_WAIT).map_err(|e| Failure::io(&url, e))? {
+        let answers = readable_within(reader, EXPECT_WAIT).map_err(|e| Failure::io(&url, e))?;
+        reader.get_mut().grant(self.timeout, true);
+        if !answers {
             return Ok(None);
         }
         let line = read_line(reader, MAX_LINE).map_err(|e| Failure::io(&url, e))?;
@@ -321,7 +402,7 @@ impl RemoteRepository {
     /// [`MAX_INTERIM`] interim `1xx` responses) and returns the status and body.
     fn read_response(
         &self,
-        reader: &mut BufReader<Paced<'_>>,
+        reader: &mut Reader,
         method: &str,
         first: String,
         limit: u64,
@@ -491,30 +572,6 @@ impl RemoteRepository {
         text.and_then(parse)
             .ok_or_else(|| self.unexpected("malformed history listing"))
     }
-}
-
-/// Prefer the last working address only while the host still resolves to it.
-pub(super) fn connect(
-    addresses: impl ToSocketAddrs,
-    timeout: Duration,
-    preferred: &Mutex<Option<SocketAddr>>,
-) -> io::Result<TcpStream> {
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
-    let mut addresses: Vec<_> = addresses.to_socket_addrs()?.collect();
-    let previous = *preferred.lock().unwrap_or_else(PoisonError::into_inner);
-    addresses.sort_by_key(|&addr| Some(addr) != previous);
-    for addr in addresses {
-        match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(stream) => {
-                *preferred.lock().unwrap_or_else(PoisonError::into_inner) = Some(addr);
-                // (Without it, requests only take longer.)
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
 }
 
 impl Remote for RemoteRepository {

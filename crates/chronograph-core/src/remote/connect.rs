@@ -1,0 +1,104 @@
+//! How a client reaches its server.
+
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+/// Opens the connections of a [`RemoteRepository`](super::RemoteRepository), for example with TLS (see
+/// [`with_connector`](super::RemoteRepository::with_connector)). Every request has a connection of its
+/// own.
+pub trait Connector: Send + Sync {
+    /// A connection to `host` and `port` that is ready for the request: with TLS, after the handshake
+    /// and with the certificate and its name checked. The client sends nothing before it is there, and
+    /// closes it by dropping it.
+    ///
+    /// It gives up after `timeout`. On a thread that a token may stop ([`crate::cancel`]), the client
+    /// calls it in a thread of its own, which it leaves to itself if it has to stop.
+    ///
+    /// Errors of the kinds `ConnectionReset`, `ConnectionAborted`, `BrokenPipe` and `UnexpectedEof`
+    /// are worth another attempt; all others end the request. A certificate that is refused must be
+    /// one of the others.
+    fn connect(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn Connection>>;
+}
+
+/// A connection that a [`Connector`] has opened.
+///
+/// A read of no bytes means that the other side has ended the data (with TLS: by `close_notify`). A
+/// TLS connection that just breaks off is an error of the kind `UnexpectedEof`.
+pub trait Connection: Read + Write + Send {
+    /// How long each of the next reads, writes and flushes waits at most. With zero, they do not wait
+    /// at all. One that ends for this reason fails with the kind `WouldBlock` or `TimedOut`; with
+    /// zero, it has lost nothing and is made again, with the same bytes.
+    fn set_wait(&mut self, wait: Duration) -> io::Result<()>;
+}
+
+impl Connection for &TcpStream {
+    fn set_wait(&mut self, wait: Duration) -> io::Result<()> {
+        self.set_nonblocking(wait.is_zero())?;
+        if !wait.is_zero() {
+            unless_reset(self.set_read_timeout(Some(wait)))?;
+            unless_reset(self.set_write_timeout(Some(wait)))?;
+        }
+        Ok(())
+    }
+}
+
+impl Connection for TcpStream {
+    fn set_wait(&mut self, wait: Duration) -> io::Result<()> {
+        (&*self).set_wait(wait)
+    }
+}
+
+impl<C: Connection + ?Sized> Connection for Box<C> {
+    fn set_wait(&mut self, wait: Duration) -> io::Result<()> {
+        (**self).set_wait(wait)
+    }
+}
+
+/// macOS refuses options (`EINVAL`) for a connection that the other side has reset. The read or write
+/// that they are for would have said so. (`set_nonblocking` sets no such option and works in every
+/// state.)
+pub(super) fn unless_reset(option: io::Result<()>) -> io::Result<()> {
+    option.map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidInput => io::ErrorKind::ConnectionReset.into(),
+        _ => e,
+    })
+}
+
+/// Connections without TLS.
+#[derive(Default)]
+pub(super) struct Plain {
+    /// The address of the host that answered last.
+    preferred: Mutex<Option<SocketAddr>>,
+}
+
+impl Connector for Plain {
+    fn connect(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn Connection>> {
+        Ok(Box::new(connect((host, port), timeout, &self.preferred)?))
+    }
+}
+
+/// Prefer the last working address only while the host still resolves to it.
+pub(super) fn connect(
+    addresses: impl ToSocketAddrs,
+    timeout: Duration,
+    preferred: &Mutex<Option<SocketAddr>>,
+) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
+    let mut addresses: Vec<_> = addresses.to_socket_addrs()?.collect();
+    let previous = *preferred.lock().unwrap_or_else(PoisonError::into_inner);
+    addresses.sort_by_key(|&addr| Some(addr) != previous);
+    for addr in addresses {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                *preferred.lock().unwrap_or_else(PoisonError::into_inner) = Some(addr);
+                // (Without it, requests only take longer.)
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}

@@ -52,8 +52,9 @@
 //! uploads, 4096 IDs for the lists and 1 KiB otherwise. Both sides give up on a peer that stalls:
 //! the server waits 60 seconds for data in all, the client its timeout, and every KiB moved earns
 //! one second of the waiting time back, so moving `n` KiB takes at most the waiting time and `n`
-//! seconds. There is no TLS: serve on a trusted network, or behind a TLS-terminating proxy or an
-//! SSH tunnel (the client accepts a path prefix for proxies that route by path).
+//! seconds. The server has no TLS: serve on a trusted network, behind a proxy that terminates TLS, or
+//! behind an SSH tunnel. A client reaches such a proxy with [`RemoteRepository::with_connector`] and an
+//! `https://` URL (with a path prefix for proxies that route by path).
 //!
 //! ```
 //! use chronograph_core::{Graph, RemoteRepository, Repository, RepositoryServer};
@@ -74,6 +75,7 @@
 //! ```
 
 mod client;
+mod connect;
 mod framing;
 mod paced;
 mod server;
@@ -86,4 +88,5 @@ use crate::{
     repo::{Remote, Repository},
 };
 pub use client::RemoteRepository;
+pub use connect::{Connection, Connector};
 pub use server::{RepositoryServer, ServerOptions};

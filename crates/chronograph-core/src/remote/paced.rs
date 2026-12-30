@@ -1,10 +1,10 @@
 //! Connections on which neither side waits without end for the other.
 
-use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::connect::Connection;
 use crate::cancel;
 
 /// Bytes per second that the other side of a connection must keep up (see [`Paced`]).
@@ -17,25 +17,28 @@ pub(super) const PAUSE: Duration = Duration::from_millis(20);
 /// is granted for all of them together, and every [`MIN_RATE`] bytes moved earn a second of it
 /// back: moving `n` bytes takes at most the waiting time and `n / MIN_RATE` seconds.
 ///
-/// On a thread that a token may stop ([`crate::cancel`]), it asks the socket again and again
+/// On a thread that a token may stop ([`crate::cancel`]), it asks the connection again and again
 /// instead of blocking: a timeout in the middle of a wait could leave a Windows socket in an
 /// undefined state.
-pub(super) struct Paced<'a> {
-    stream: &'a TcpStream,
+pub(super) struct Paced<C> {
+    connection: C,
     /// The waiting time granted, which what is left never exceeds.
     wait: Duration,
     /// Whether bytes earn time; without it, everything has to be over within `wait`.
     earns: bool,
+    /// Whether reads ask again and again on every thread.
+    polls: bool,
     /// When the peer is given up (`None`: later than an `Instant` can tell).
     deadline: Option<Instant>,
 }
 
-impl<'a> Paced<'a> {
-    pub(super) fn new(stream: &'a TcpStream, wait: Duration) -> Paced<'a> {
+impl<C: Connection> Paced<C> {
+    pub(super) fn new(connection: C, wait: Duration) -> Paced<C> {
         let mut paced = Paced {
-            stream,
+            connection,
             wait,
             earns: true,
+            polls: false,
             deadline: None,
         };
         paced.grant(wait, true);
@@ -61,27 +64,23 @@ impl<'a> Paced<'a> {
         }
     }
 
-    /// Calls `f`, which reads from the socket or writes to it, until the socket is ready for that.
-    fn when_ready(&self, mut f: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
-        self.stream.set_nonblocking(true)?;
+    /// Calls `f`, which reads from the connection or writes to it, until the connection is ready for
+    /// that.
+    fn when_ready(&mut self, mut f: impl FnMut(&mut C) -> io::Result<usize>) -> io::Result<usize> {
+        self.connection.set_wait(Duration::ZERO)?;
         let begin = Instant::now();
-        let outcome = loop {
-            match f() {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        loop {
+            match f(&mut self.connection) {
+                Err(e) if is_early(&e) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                done => break done,
+                done => return done,
             }
-            let left = match self.left() {
-                Ok(left) => left,
-                Err(e) => break Err(e),
-            };
+            let left = self.left()?;
             cancel::check();
             // A tenth of the wait at most is due to these pauses.
             let pause = (begin.elapsed() / 10).max(Duration::from_micros(50));
             thread::sleep(pause.min(PAUSE).min(left));
-        };
-        self.stream.set_nonblocking(false)?;
-        outcome
+        }
     }
 
     fn moved(&mut self, bytes: usize) {
@@ -106,79 +105,76 @@ fn too_slow() -> io::Error {
 
 /// Platforms report an expired socket timeout in two ways.
 fn in_time(result: io::Result<usize>) -> io::Result<usize> {
-    result.map_err(|e| match e.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => too_slow(),
-        _ => e,
-    })
+    result.map_err(|e| if is_early(&e) { too_slow() } else { e })
 }
 
-/// macOS refuses options (`EINVAL`) for a connection that the other side has reset. The read or write
-/// that they are for would have said so. (`set_nonblocking` sets no such option and works in every
-/// state.)
-pub(super) fn unless_reset(option: io::Result<()>) -> io::Result<()> {
-    option.map_err(|e| match e.kind() {
-        io::ErrorKind::InvalidInput => io::ErrorKind::ConnectionReset.into(),
-        _ => e,
-    })
+fn is_early(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
-impl Read for Paced<'_> {
+impl<C: Connection> Read for Paced<C> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let left = self.left()?;
-        let mut stream = self.stream;
-        let bytes = if cancel::watched() {
-            self.when_ready(|| stream.read(buf))?
+        let bytes = if self.polls || cancel::watched() {
+            self.when_ready(|connection| connection.read(buf))?
         } else {
-            unless_reset(stream.set_read_timeout(Some(left)))?;
-            in_time(stream.read(buf))?
+            self.connection.set_wait(left)?;
+            in_time(self.connection.read(buf))?
         };
         self.moved(bytes);
         Ok(bytes)
     }
 }
 
-impl Write for Paced<'_> {
+impl<C: Connection> Write for Paced<C> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let left = self.left()?;
         // Not more at once than the slowest peer allowed takes in the time left.
         let most = left.as_secs().clamp(1, 64) as usize * MIN_RATE as usize;
         let buf = &buf[..buf.len().min(most)];
-        let mut stream = self.stream;
         let bytes = if cancel::watched() {
-            self.when_ready(|| stream.write(buf))?
+            self.when_ready(|connection| connection.write(buf))?
         } else {
-            unless_reset(stream.set_write_timeout(Some(left)))?;
-            in_time(stream.write(buf))?
+            self.connection.set_wait(left)?;
+            in_time(self.connection.write(buf))?
         };
         self.moved(bytes);
         Ok(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        let left = self.left()?;
+        if cancel::watched() {
+            self.when_ready(|connection| connection.flush().map(|()| 0))?;
+        } else {
+            self.connection.set_wait(left)?;
+            in_time(self.connection.flush().map(|()| 0))?;
+        }
         Ok(())
     }
 }
 
-/// Whether data (or the end of the stream) arrives on `stream` within `wait`. Polls without
-/// consuming anything; a read timeout could leave a Windows socket in an undefined state.
-pub(super) fn readable_within(stream: &TcpStream, wait: Duration) -> io::Result<bool> {
-    stream.set_nonblocking(true)?;
-    let start = Instant::now();
-    let mut probe = [0u8; 1];
-    let outcome = loop {
-        match stream.peek(&mut probe) {
-            Ok(_) => break Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if start.elapsed() >= wait {
-                    break Ok(false);
-                }
-                cancel::check();
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => break Err(e),
-        }
-    };
-    stream.set_nonblocking(false)?;
-    outcome
+/// Whether data (or the end of the stream) arrives on `reader` within `wait`, which keeps it for the
+/// next read. The reader needs a new waiting time afterwards.
+pub(super) fn readable_within<C: Connection>(
+    reader: &mut BufReader<Paced<C>>,
+    wait: Duration,
+) -> io::Result<bool> {
+    if !reader.buffer().is_empty() {
+        return Ok(true);
+    }
+    reader.get_mut().grant(wait, false);
+    // It is normal that nothing comes, and the connection goes on. So it is asked again and again on
+    // every thread (see [`Paced`]).
+    reader.get_mut().polls = true;
+    let outcome = reader.fill_buf().map(drop);
+    reader.get_mut().polls = false;
+    match outcome {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(false),
+        Err(e) => Err(e),
+    }
 }

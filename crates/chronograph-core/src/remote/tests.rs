@@ -1,11 +1,12 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::client::{EXPECT_THRESHOLD, Failure, connect};
+use super::client::{EXPECT_THRESHOLD, Failure};
+use super::connect::{connect, unless_reset};
 use super::framing::{check_token, io_err, parse_length, read_line, wire};
-use super::paced::unless_reset;
 use super::server::{Reply, credential, same_secret};
 use super::{RemoteRepository, RepositoryServer};
 use crate::cancel::{self, CancelToken};
@@ -17,9 +18,9 @@ fn prefer_the_address_that_answered_but_allow_a_change() {
     let a = TcpListener::bind("127.0.0.1:0").unwrap();
     let b = TcpListener::bind("127.0.0.1:0").unwrap();
     let (a, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
-    let remote = RemoteRepository::new("http://localhost").unwrap();
+    let preferred = Mutex::default();
     let peer = |addresses: &[SocketAddr]| {
-        connect(addresses, remote.timeout, &remote.preferred)
+        connect(addresses, Duration::from_secs(30), &preferred)
             .unwrap()
             .peer_addr()
             .unwrap()

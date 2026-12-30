@@ -598,7 +598,7 @@ fn serve_connection(stream: &TcpStream, shared: &Shared, id: u64) {
 /// request was read. The token, the path and the body size are checked before the body is read.
 fn handle(
     stream: &TcpStream,
-    reader: &mut BufReader<Paced<'_>>,
+    reader: &mut BufReader<Paced<&TcpStream>>,
     shared: &Shared,
     id: u64,
 ) -> (String, Reply, bool) {
