@@ -2548,7 +2548,32 @@ The first protocol sent a request per commit: in the same test, pushing 1,000 co
 against 3.1 s between directories (the absolute times vary with the state of the disk; the
 batched protocol measured 3.47 s against 3.32 s in an earlier run), because each connection
 costs 1–4 ms on this host. The batched protocol needs a few requests per transfer, so pushing
-over the loopback now costs about as much as copying between directories.
+over the loopback now costs about as much as copying between directories. (Since 0.5, 64 commits or more at once go into
+[one file](#long-histories-in-packs) with one sync.)
+
+## Long histories in packs
+
+A history of 10,000 commits, each of which changes one attribute of one of a hundred nodes, published in three
+ways: commit by commit, the same and then [packed](semantics.md#packs-for-long-histories), and all at once. Medians of five
+runs of `scripts/bench_packs.py` (seconds of `publish` and `pack`: one run), commit a117f27e, on a runner of GitHub (AMD EPYC 9V74, 4 processors, Linux, run
+52720219756). Every copy is compared with the original.
+
+| | commit by commit | commit by commit, packed | at once |
+|---|---:|---:|---:|
+| `publish` | 10.477 s | 10.673 s | 0.125 s |
+| `pack` | | 1.039 s | |
+| `clone_to` | 0.508 s | 0.481 s | 0.473 s |
+| `checkout` by a new handle | 0.148 s | 0.129 s | 0.125 s |
+| `verify` | 0.135 s | 0.080 s | 0.075 s |
+| `gc`, nothing to delete | 0.211 s | 0.081 s | 0.068 s |
+| on the disk | 41.0 MB in 10,002 files | 1.8 MB in 3 files | 1.8 MB in 3 files |
+
+- **A commit that is published alone** is a file with a sync of its own, about a millisecond here. That is what the first line measures.
+- **Whoever stores 64 commits or more at once** writes a pack, with one sync: the whole history in 0.13 instead of 10.5 seconds. Every copy
+  does so, too, so `clone_to` takes about the same time from files and from a pack.
+- **The disk** gives each small file a block of 4 KiB, so a history takes 23 times as much room in files.
+- **Reading** the files is hardly slower here, because the system has all of them in its memory. `gc` and `verify`, which look at every file,
+  take two to three times as long.
 
 ## RDF interchange (0.5)
 

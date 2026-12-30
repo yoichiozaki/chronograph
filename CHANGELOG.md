@@ -1368,10 +1368,11 @@ Versioned knowledge graphs, live queries and exact optimization
   takes only graphs that conform to SHACL shapes. Whoever pushes something else gets a `PushRejectedError` with the reason. In Rust it is
   `ServerOptions::with_check` ([guide](docs/semantics.md#a-server-that-checks-what-is-pushed), #957).
 - **Repositories keep long histories in packs**: `Repository.pack` and `python -m chronograph pack` move commits from a file each into
-  few files, and 64 or more commits that are stored or copied at once go there by themselves. Of 10,000 commits, a clone takes 0.3
-  instead of 4.3 seconds and 1.8 instead of 42 MB, `gc` 0.04 instead of 0.14 seconds. Commit IDs, refs and all answers stay as they are, and
-  others can read and write meanwhile. Versions before 0.5 refuse a repository with a pack. `gc` writes a pack anew when a quarter
-  of it is garbage (`GcReport.left_in_packs` says what stays for now), `verify` names damaged packs and `repair` replaces them
+  few files, and 64 or more commits that are stored or copied at once go there by themselves. 10,000 commits take 1.8 instead of
+  41 MB, storing them at once 0.13 instead of 10 seconds, and `gc` 0.08 instead of 0.21
+  ([measured](docs/performance.md#long-histories-in-packs)). Commit IDs, refs and all answers stay as they are, and others can
+  read and write meanwhile. Versions before 0.5 refuse a repository with a pack. `gc` writes a pack anew when a quarter of it is
+  garbage (`GcReport.left_in_packs` says what stays for now), `verify` names damaged packs and `repair` replaces them
   (`VerifyReport.files`, `RepairReport.files`; [guide](docs/semantics.md#packs-for-long-histories), #896).
 - **Algorithms, fourth check**: when memory runs out, `simple_cycles`, `all_topological_sorts`, matrices, products, line graphs,
   complements and generators raise `LimitExceededError` instead of ending the process; in Rust, `simple_cycles` returns a `Result`.
