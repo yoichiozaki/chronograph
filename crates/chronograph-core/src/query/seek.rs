@@ -68,6 +68,8 @@ struct Via<'q> {
 enum Target<'q> {
     /// The node is bound before the search starts.
     Bound(usize),
+    /// The relationship that follows, whose pattern and slot these are, is bound.
+    End(&'q RelPat, usize),
     Found(Vec<Lookup<'q>>),
 }
 
@@ -149,18 +151,24 @@ pub(crate) struct Planner<'p> {
 
 impl Planner<'_> {
     /// Plans the access of every step of a clause that starts a pattern at a node that is not
-    /// bound.
+    /// bound, and which other steps are direct.
     pub(crate) fn plan<'q>(&self, steps: &mut [Step<'q>], after: &[Vec<Condition<'q>>]) {
         let planned = self.accesses(steps, after);
         for (step, planned) in steps.iter_mut().zip(planned) {
-            if let Step::Start { access, .. } = step {
-                *access = planned;
+            match step {
+                Step::Start { access, .. } => *access = planned.0,
+                Step::Expand { direct, .. } => *direct = planned.1,
             }
         }
     }
 
-    fn accesses<'q>(&self, steps: &[Step<'q>], after: &[Vec<Condition<'q>>]) -> Vec<Access<'q>> {
-        let mut out: Vec<Access> = steps.iter().map(|_| Access::default()).collect();
+    /// For each step the access of its node, and whether it is direct.
+    fn accesses<'q>(
+        &self,
+        steps: &[Step<'q>],
+        after: &[Vec<Condition<'q>>],
+    ) -> Vec<(Access<'q>, bool)> {
+        let mut out: Vec<(Access, bool)> = steps.iter().map(|_| Default::default()).collect();
         // The slots that the steps so far bind, without those bound before the clause: a statement
         // can have thousands of clauses, each with all variables of those before it.
         let mut own: HashSet<usize> = HashSet::new();
@@ -169,11 +177,18 @@ impl Planner<'_> {
             let slot = match step {
                 Step::Start { slot, .. } => *slot,
                 Step::Expand {
+                    rel,
+                    node,
                     node_slot,
                     rel_slot,
                     ..
                 } => {
+                    let known = |s: usize| s < self.bound || own.contains(&s);
+                    let sure = self.sure_rel(rel, &known);
                     own.extend(rel_slot);
+                    let known = |s: usize| s < self.bound || own.contains(&s);
+                    // (Those of the node are checked before whether it is the one that is bound.)
+                    out[i].1 = sure && node.props.iter().all(|(_, e)| self.sure_prop(e, &known));
                     *node_slot
                 }
             };
@@ -181,7 +196,7 @@ impl Planner<'_> {
             if let Step::Start { pat, .. } = step
                 && slot.is_none_or(|s| !bound(s))
             {
-                out[i] = Access {
+                out[i].0 = Access {
                     own: self.lookups(pat, &after[i], &bound),
                     vias: self.vias(i, steps, after, &bound),
                 };
@@ -207,6 +222,7 @@ impl Planner<'_> {
             return vias;
         };
         let mut rels = Vec::new();
+        let mut last = *pat;
         // Whether no check so far can fail.
         let mut sure = self.sure_node(pat, &after[i], bound);
         // The slots of this pattern, which hold nothing when its start is looked for.
@@ -226,6 +242,17 @@ impl Planner<'_> {
             if !sure {
                 break;
             }
+            if let Some(s) = rel_slot
+                && bound(*s)
+                && rel.hops.is_none()
+            {
+                vias.push(Via {
+                    rels: rels.clone(),
+                    node: last,
+                    target: Target::End(rel, *s),
+                });
+            }
+            last = node;
             own.extend(rel_slot);
             let known = |s: usize| bound(s) || own.contains(&s);
             rels.push(*rel);
@@ -801,6 +828,8 @@ fn collected<'a, G: GraphView>(found: Narrowed<'a>, view: &G) -> Found<'a> {
         out.extend(runs.index.nodes(run.clone()).map(|e| view.indexed(e)));
     }
     cancel::sort_by(&mut out, |&a, &b| view.node_order(a, b));
+    // A node with several labels is in the run of each.
+    out.dedup();
     Found::Nodes(out)
 }
 
@@ -916,6 +945,20 @@ impl<'q> Access<'q> {
                     Some(_) => (Narrowed::Nodes(Vec::new()), By::default()),
                     None => continue,
                 },
+                Target::End(rel, slot) => match row[*slot] {
+                    Some(V::Edge(a, b)) => {
+                        let mut ends = vec![a, b];
+                        ends.dedup();
+                        ends.retain(|&from| {
+                            let to = if from == a { b } else { a };
+                            view.between(from, to, rel.dir).contains(&Some((a, b)))
+                        });
+                        (Narrowed::Nodes(ends), By::default())
+                    }
+                    Some(V::Null) => (Narrowed::Nodes(Vec::new()), By::default()),
+                    // (Another value is an error.)
+                    _ => continue,
+                },
                 Target::Found(lookups) => {
                     match narrow(lookups, cx, row, slots, &Narrowed::len, why.is_some()) {
                         Some(found) => found,
@@ -954,7 +997,7 @@ impl<'q> Access<'q> {
     pub(crate) fn kinds(&self, wanted: Option<usize>, out: &mut Vec<Kind>) {
         let targets = self.vias.iter().filter_map(|via| match &via.target {
             Target::Found(lookups) => Some(lookups),
-            Target::Bound(_) => None,
+            Target::Bound(_) | Target::End(..) => None,
         });
         for l in targets.chain([&self.own]).flatten() {
             let range = matches!(l.op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
@@ -983,7 +1026,14 @@ impl Access<'_> {
                 let kind = self.own[by.first].subject.kind();
                 (kind, chosen(&self.own, by, text))
             }
-            Way::Back(i, by) => ("neighbors", self.vias[*i].describe(by, text)),
+            Way::Back(i, by) => {
+                let via = &self.vias[*i];
+                let kind = match (&via.target, &via.rels[..]) {
+                    (Target::End(..), []) => "ends",
+                    _ => "neighbors",
+                };
+                (kind, via.describe(by, text))
+            }
         }
     }
 
@@ -992,7 +1042,7 @@ impl Access<'_> {
         let own = (0..self.own.len()).map(|i| Way::Own(By::one(i)));
         let vias = self.vias.iter().enumerate().flat_map(|(i, via)| {
             let lookups = match &via.target {
-                Target::Bound(_) => 0..1,
+                Target::Bound(_) | Target::End(..) => 0..1,
                 Target::Found(lookups) => 0..lookups.len(),
             };
             lookups.map(move |l| Way::Back(i, By::one(l)))
@@ -1004,7 +1054,7 @@ impl Access<'_> {
     pub(crate) fn is_fixed(&self) -> bool {
         self.own.iter().all(Lookup::is_fixed)
             && self.vias.iter().all(|via| match &via.target {
-                Target::Bound(_) => false,
+                Target::Bound(_) | Target::End(..) => false,
                 Target::Found(lookups) => lookups.iter().all(Lookup::is_fixed),
             })
     }
@@ -1077,12 +1127,18 @@ impl Lookup<'_> {
 impl Via<'_> {
     fn describe(&self, by: &By, text: &Words<'_>) -> String {
         let node = text.node(self.node);
+        let ends = match &self.target {
+            Target::End(rel, _) => format!("ends of {}", rel.var.as_deref().unwrap_or("")),
+            _ => String::new(),
+        };
         let near = match &self.rels[..] {
+            [] => return ends,
             [rel] if rel.hops.is_none() => format!("neighbors of {node}"),
             _ => format!("nodes that lead to {node}"),
         };
         match &self.target {
             Target::Bound(_) => near,
+            Target::End(..) => format!("{near}, found by the {ends}"),
             Target::Found(lookups) => {
                 format!("{near}, found by {}", chosen(lookups, by, text))
             }

@@ -35,6 +35,9 @@ pub(crate) enum Step<'q> {
         node_slot: Option<usize>,
         /// Whether only the shortest trails match, or the first of them.
         shortest: Option<Shortest>,
+        /// Whether a relationship or an end that the row holds is looked up, instead of compared
+        /// with every neighbor: no check of the others can fail.
+        direct: bool,
     },
 }
 
@@ -382,10 +385,31 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 let paths = target.map(|end| ShortestPaths::new(from, hops, *shortest, end));
                 paths.map_or(Candidates::Node(None), Candidates::Shortest)
             }
-            Step::Expand { rel, rel_slot, .. } => match rel.hops {
+            Step::Expand {
+                rel,
+                rel_slot,
+                node_slot,
+                direct,
+                ..
+            } => match rel.hops {
                 None => {
                     rel.check_edge(*rel_slot, row)?;
-                    Candidates::Neighbors(self.neighbors(from, rel)?)
+                    #[cfg(test)]
+                    let direct = &(*direct && !super::seek::probes::SCAN.get());
+                    let held = |slot: &Option<usize>| slot.and_then(|s| row[s].as_ref());
+                    let one = match (held(rel_slot), held(node_slot)) {
+                        _ if !direct => None,
+                        (Some(&V::Edge(a, b)), _) => {
+                            let end = if from == a { b } else { a };
+                            Some((end, Some((a, b))))
+                        }
+                        (None, Some(&V::Node(end))) => Some((end, None)),
+                        _ => None,
+                    };
+                    Candidates::Neighbors(match one {
+                        Some((end, only)) => self.between(from, end, only, rel)?,
+                        None => self.neighbors(from, rel)?,
+                    })
                 }
                 Some((min, max))
                     if max.is_some_and(|m| m < min) || min > view.edge_count() as u64 =>
@@ -437,14 +461,34 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         }
     }
 
-    /// The neighbors of `v` in the direction of `rel`.
-    fn neighbors(&self, v: u32, rel: &RelPat) -> Result<std::vec::IntoIter<Neighbor>> {
-        let view = self.cx.view;
-        let neighbors = view.neighbors(v, rel.dir);
-        if view.exhausted() {
-            // Ends the statement, which starts over on another view.
+    /// What [`Search::neighbors`] gives for `v`, but only the edges to `end`, or of those only
+    /// `only`.
+    fn between(
+        &self,
+        v: u32,
+        end: u32,
+        only: Option<(u32, u32)>,
+        rel: &RelPat,
+    ) -> Result<std::vec::IntoIter<Neighbor>> {
+        let edges = self.cx.view.between(v, end, rel.dir).into_iter().flatten();
+        let edges = edges.filter(|e| only.is_none_or(|o| o == *e));
+        let edges: Vec<Neighbor> = edges.map(|e| (end, e)).collect();
+        self.check_exhausted()?;
+        Ok(edges.into_iter())
+    }
+
+    /// Ends the statement, which starts over on another view, if it has read too much.
+    fn check_exhausted(&self) -> Result<()> {
+        if self.cx.view.exhausted() {
             return Err(err("too much was read by handles"));
         }
+        Ok(())
+    }
+
+    /// The neighbors of `v` in the direction of `rel`.
+    fn neighbors(&self, v: u32, rel: &RelPat) -> Result<std::vec::IntoIter<Neighbor>> {
+        let neighbors = self.cx.view.neighbors(v, rel.dir);
+        self.check_exhausted()?;
         self.ticker.tick_by(neighbors.len() / 8);
         Ok(neighbors.into_iter())
     }

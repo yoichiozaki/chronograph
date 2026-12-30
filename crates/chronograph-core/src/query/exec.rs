@@ -478,6 +478,10 @@ impl GraphView for EmptyView {
         Vec::new()
     }
 
+    fn edge_between(&self, _: u32, _: u32) -> Option<(u32, u32)> {
+        None
+    }
+
     fn node_attrs(&self, _: u32) -> Option<&Attrs> {
         None
     }
@@ -961,6 +965,7 @@ impl<'q> Planner<'q, '_> {
                     rel_slot,
                     node_slot,
                     shortest: p.shortest,
+                    direct: false,
                 });
             }
             let slot = self.declare_path(plan, seg, p)?;

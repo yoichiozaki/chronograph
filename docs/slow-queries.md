@@ -69,7 +69,8 @@ a triple term), `"filter"`, `"join"`, `"optional"`, `"minus"`, `"union"` and its
 | `"all nodes"` | every node |
 | `"id"`, `"label"`, `"attribute"` | the nodes with this ID, label or value of a property ([lookups](query.md#results-and-errors)) |
 | `"neighbors"` | the neighbors of a node that is bound or was looked up |
-| `"bound"` | the node that an earlier step has bound |
+| `"ends"` | the relationships between two nodes that are both bound, or the ends of a relationship that is |
+| `"bound"` | the node or the relationship that an earlier step has bound |
 | `"per row"` | decided for each row, because the value comes from the row |
 
 `shortestPath` and `allShortestPaths` have the access `"neighbors"` too, and say `a shortest path from a to b`, or

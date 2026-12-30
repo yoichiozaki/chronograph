@@ -43,6 +43,19 @@ pub(crate) trait GraphView {
     /// graph, `Both` merges the outgoing and incoming arcs, the outgoing one first for
     /// antiparallel arcs, and lists a self-loop once).
     fn neighbors(&self, v: u32, dir: Dir) -> Vec<(u32, (u32, u32))>;
+    /// The edge from `tail` to `head` (undirected: between them), if there is one.
+    fn edge_between(&self, tail: u32, head: u32) -> Option<(u32, u32)>;
+    /// The edges by which [`GraphView::neighbors`] reaches `b` from `a`, in the same order.
+    fn between(&self, a: u32, b: u32, dir: Dir) -> [Option<(u32, u32)>; 2] {
+        match dir {
+            Dir::Out => [self.edge_between(a, b), None],
+            Dir::In => [self.edge_between(b, a), None],
+            Dir::Both => {
+                let out = self.edge_between(a, b);
+                [out, self.edge_between(b, a).filter(|e| out != Some(*e))]
+            }
+        }
+    }
     fn node_attrs(&self, v: u32) -> Option<&Attrs>;
     fn edge_attrs(&self, tail: u32, head: u32) -> Option<&Attrs>;
     /// The weight of an existing edge.
@@ -426,6 +439,17 @@ impl GraphView for StateView {
                 }
             }
         }
+    }
+
+    fn edge_between(&self, tail: u32, head: u32) -> Option<(u32, u32)> {
+        if let Way::Handles(h) = &self.way {
+            h.count(1);
+        }
+        self.edge_weight(tail, head)?;
+        Some(match self.lineage.directed {
+            true => (tail, head),
+            false => self.undirected(tail, head),
+        })
     }
 
     #[inline]

@@ -371,6 +371,7 @@ fn plan_merge<'q>(
             rel_slot: slot(&rel.var),
             node_slot: slot(&node.var),
             shortest: None,
+            direct: false,
         });
     }
     let after: Vec<Vec<_>> = (0..steps.len()).map(|_| Vec::new()).collect();

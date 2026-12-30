@@ -635,6 +635,10 @@ impl GraphView for Store {
         }
     }
 
+    fn edge_between(&self, tail: u32, head: u32) -> Option<(u32, u32)> {
+        Some(self.key(tail, head)).filter(|&key| self.edge_alive(key))
+    }
+
     fn node_attrs(&self, v: u32) -> Option<&Attrs> {
         match self.nodes.get(&v) {
             Some(state) => state.as_deref(),

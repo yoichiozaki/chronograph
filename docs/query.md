@@ -406,7 +406,10 @@ conditions on early variables, and bound variable-length patterns. Each row that
 `MATCH` continues straight into the next one, so only complete rows are kept, and without
 `ORDER BY`, `DISTINCT` or aggregates only those of the page. Extending a variable-length trail by
 one edge takes constant time; a relationship variable on it (`[p*1..5]`) also copies the trail
-into `p` at every match, so leave it out when only the end nodes matter.
+into `p` at every match, so leave it out when only the end nodes matter. A single relationship
+between two nodes that are both bound is looked up, however many others they have, and one that is
+bound itself is taken as it is: `MATCH (a)-[r]->(b)` after `WITH r` starts at its ends. (If its
+properties may raise an error, as `{x: 1 / $d}` does, all relationships are compared.)
 
 **Lookups.** The start of a pattern is looked up instead of tried on every node when the
 pattern or a condition of the `WHERE` (one of those joined by `AND`) asks for one of these:

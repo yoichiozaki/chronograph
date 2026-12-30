@@ -415,14 +415,27 @@ impl Walk<'_, '_> {
                     rel_slot,
                     node_slot,
                     shortest,
+                    direct,
                 } => {
                     made.kind = "expand";
                     made.part = self.words.part(Span {
                         start: rel.span.start,
                         end: node.span.end,
                     });
-                    made.access = Some("neighbors");
+                    let direct = *direct && shortest.is_none() && rel.hops.is_none();
+                    let held = |s: &Option<usize>| direct && s.is_some_and(|s| bound.contains(&s));
+                    made.access = Some(match held(rel_slot) {
+                        true => "bound",
+                        false if held(node_slot) => "ends",
+                        false => "neighbors",
+                    });
                     made.lookup = match (shortest, rel.hops) {
+                        _ if held(rel_slot) => {
+                            format!("{}, bound before", rel.var.as_deref().unwrap_or(""))
+                        }
+                        _ if held(node_slot) => {
+                            format!("between {from} and {}", self.words.node(node))
+                        }
                         (None, None) => format!("neighbors of {from}"),
                         (None, Some(_)) => format!("paths from {from}"),
                         (Some(which), _) => {

@@ -153,6 +153,10 @@ impl GraphView for HandleView<'_> {
         }
     }
 
+    fn edge_between(&self, tail: u32, head: u32) -> Option<(u32, u32)> {
+        self.edge_weight(tail, head).map(|_| self.key(tail, head))
+    }
+
     #[inline]
     fn node_attrs(&self, v: u32) -> Option<&Attrs> {
         self.state.node_attr_map(v).map(|a| &**a)

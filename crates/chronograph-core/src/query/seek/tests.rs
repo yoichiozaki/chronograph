@@ -302,6 +302,9 @@ impl Writer {
         for _ in 0..[0, 0, 1, 1, 1, 2][self.rng.below(6)] {
             let name = if self.chance(4) {
                 self.fresh()
+            } else if self.chance(8) {
+                // One that is bound already, maybe in this pattern.
+                self.rels.last().cloned().unwrap_or_default()
             } else {
                 String::new()
             };
@@ -863,18 +866,67 @@ fn a_lookup_counts_by_what_it_takes() {
         ];
         g.add_node_with_attrs(&format!("n{i:02}"), attrs).unwrap();
     }
+    for i in 0..3 {
+        let labels = Value::from(vec!["C".into(), "D".into()]);
+        g.add_node_with_attrs(&format!("two{i}"), [("labels", labels)])
+            .unwrap();
+    }
     let s = g.commit("graph");
     for (text, expected) in [
+        ("MATCH (n) WHERE n:C OR n:D RETURN n", (3, 3)),
         ("MATCH (n:B) WHERE n.x >= 74 RETURN n", (6, 30)),
         ("MATCH (n:B) WHERE n.s STARTS WITH 'p' RETURN n", (9, 30)),
         ("MATCH (n {k: true}) WHERE n.x >= 74 RETURN n", (6, 30)),
         ("MATCH (n:B) WHERE n.x IN range(0, 25) RETURN n", (9, 30)),
         ("MATCH (n:B) WHERE n.x >= 93 RETURN n", (0, 7)),
         ("MATCH (n) WHERE n.x >= 75 RETURN n", (25, 25)),
-        ("MATCH (n) WHERE n.x >= 74 RETURN n", (26, 100)),
+        ("MATCH (n) WHERE n.x >= 74 RETURN n", (26, 103)),
     ] {
         assert_eq!(tried(&s, text), expected, "{text}");
     }
+}
+
+/// A relationship between nodes that are found already, or one that is bound itself, is looked up.
+#[test]
+fn a_relationship_between_bound_nodes_is_not_searched_for() {
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("h", [("label", "Hub".into())])
+        .unwrap();
+    for k in 0..100 {
+        let attrs = [("label", "N".into()), ("k", Value::Int(k))];
+        g.add_node_with_attrs(&format!("n{k}"), attrs).unwrap();
+        g.add_edge_with_attrs("h", &format!("n{k}"), 1, [("type", "R".into())])
+            .unwrap();
+    }
+    let s = g.commit("graph");
+    let ends = "MATCH (h:Hub), (n:N {k: 5})";
+    for (text, expected) in [
+        (format!("{ends} MATCH (h)-[:R]->(n) RETURN n"), (1, 4)),
+        (format!("{ends} MATCH (n)<-[:R]-(h) RETURN n"), (1, 4)),
+        (format!("{ends} MATCH (h)-[:R]-(n) RETURN n"), (1, 4)),
+        (format!("{ends} MATCH (n)-[:R]->(h) RETURN n"), (0, 3)),
+        (
+            format!("{ends} WHERE EXISTS {{ (h)-[:R]->(n) }} RETURN n"),
+            (1, 4),
+        ),
+        (
+            format!("{ends} MATCH (h)-[r:R]->(n) WITH r MATCH (a)-[r]->(b) RETURN b"),
+            (1, 6),
+        ),
+        (
+            format!("{ends} MATCH (h)-[r:R]->(n) WITH r MATCH (a)-[r]-(b) RETURN b"),
+            (2, 8),
+        ),
+    ] {
+        assert_eq!(tried(&s, &text), expected, "{text}");
+    }
+    TRIED.set(0);
+    let merge = format!("{ends} MERGE (h)-[:R]->(n) RETURN n");
+    let out = execute(&mut s.branch(), &merge, &Params::new()).unwrap();
+    assert_eq!((out.rows.len(), TRIED.get()), (1, 4));
+    // Every relationship is still compared if that can fail.
+    let fails = format!("{ends} MATCH (n)<-[:R]-(h) MATCH (h)-[:R {{x: 1 / 0}}]->(n) RETURN n");
+    assert!(query(&s, &fails, &Params::new()).is_err());
 }
 
 /// `IN` against what defines it, a comparison with each item: as a row for each, and as a quantifier.
