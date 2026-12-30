@@ -1414,11 +1414,12 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
 - **Commits in [packs](#packs-for-long-histories)** keep their age. A pack is written anew without the
   commits to be deleted if they make up a quarter of its bytes or more; otherwise they stay, with their
   histories, until they do. With a minimum age of `0` every one is deleted. While a pack is written anew, the
-  disk holds it twice. So a collection first deletes everything that needs no space: files, and packs that are
+  disk holds it twice. A collection needs enough space and a free inode for `gc.lock` before it can
+  delete anything. It first deletes what needs no new pack: files, and packs that are
   garbage as a whole. Then it writes the other packs anew one by one, the smallest first, and deletes each old
-  one before the next. On a full disk it frees what it can before it fails. (Only what garbage in a later pack
-  builds on stays until that pack has had its turn, so that whatever stops the collection, every stored commit
-  has its history.)
+  one before the next. If space runs out while rewriting a pack, what it has already freed stays free.
+  (Only what garbage in a later pack builds on stays until that pack has had its turn, so that whatever
+  stops the collection, every stored commit has its history.)
 - **Is a commit still there?** `commit_id in repo` tells whether a collection in any process has
   deleted the commit, and `commit_id in remote` asks the server, which looks at its disk. A reader
   that runs for long can ask this without losing anything: `load` goes on returning from memory
