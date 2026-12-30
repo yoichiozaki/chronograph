@@ -2546,8 +2546,8 @@ i7-12700K, release build, 2026-12-21; every object is written with a file sync, 
 
 The first protocol sent a request per commit: in the same test, pushing 1,000 commits took 12.0 s
 against 3.1 s between directories (the absolute times vary with the state of the disk; the
-batched protocol measured 3.47 s against 3.32 s in an earlier run), because each connection
-costs 1–4 ms on this host. The batched protocol needs a few requests per transfer, so pushing
+batched protocol measured 3.47 s against 3.32 s in an earlier run), because each request had a
+connection of its own, which cost 1–4 ms on this host. The batched protocol needs a few requests per transfer, so pushing
 over the loopback now costs about as much as copying between directories. (Since 0.5, 64 commits or more at once go into
 [one file](#long-histories-in-packs) with one sync.)
 

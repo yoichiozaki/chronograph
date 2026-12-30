@@ -333,9 +333,9 @@ does not hold a commit ID is reported the same way.
 
 ### Replication protocol
 
-`Repository.serve` (Rust: `RepositoryServer`) speaks HTTP/1.1 to `RemoteRepository` clients, one
-request per connection (`Connection: close`). Requests and the server's answers carry a
-`Content-Length`; transfer encodings of requests are refused (`501`). A server can have several tokens, one for each
+`Repository.serve` (Rust: `RepositoryServer`) speaks HTTP/1.1 to `RemoteRepository` clients, with one
+request after the other on a [connection that stays open](#connections-that-stay-open). Requests and the server's
+answers carry a `Content-Length`; transfer encodings of requests are refused (`501`). A server can have several tokens, one for each
 user. Requests look the same then: the token is all that a client sends, and the server knows whose it is. Commit
 IDs are 64 lowercase hex digits; *ID lists* are IDs one per line.
 
@@ -394,7 +394,8 @@ So `PushRejected` is a `RepositoryError` with the reason for clients older than 
 Every request is idempotent (objects are content-addressed, and a fast-forward to the commit a
 ref already holds changes nothing), so clients send a request again after `503` `Busy` or a
 connection that breaks before the response is complete, up to five attempts with pauses of 50,
-100, 200 and 400 ms.
+100, 200 and 400 ms. A connection that had been idle and ends before the first byte of an answer is no
+attempt: the server may have closed it just then. The request goes at once over a new one.
 
 A transfer (`push`, `fetch`, `pull`, `clone_from`) lists the source's history with `/chain` pages of
 16, 32, 64, ... commits, doubling up to 4096, and checks each page with `/objects/has`. It does not
@@ -418,7 +419,8 @@ further 4,096, and copying them takes at least `⌈n / 4096⌉` batches, more wh
 MiB first (a million missing commits take 252 pages and at least 245 batches). After merges the
 pages can overlap, so there may be more of them.
 
-Within 30 seconds of connecting, the server reads the request line and the header lines. Each of
+Within 30 seconds of connecting, or of the first byte of a further request, the server reads the request line and
+the header lines. Each of
 them may hold at most 8 KiB (8,192 bytes, counting a carriage return but not the line feed that
 ends the line); the header lines together, each counted with 2 bytes for its line break and
 including the empty line that ends them, at most 16 KiB (16,384 bytes); the request line is not
@@ -428,19 +430,37 @@ for uploads), and answers `100 Continue` to `Expect: 100-continue` before it rea
 Clients send `Expect: 100-continue` with uploads of 1 MiB or more and send the body after
 `100 Continue`, or after one second without an answer.
 
-**What a client accepts.** Response lines of up to 8 KiB and response headers of up to 16 KiB; at
+**What a client sends.** `User-Agent: chronograph/VERSION`, because some services in front of a site refuse
+requests without one, and `Accept-Encoding: identity`.
+
+**What a client accepts.** Response lines of up to 8 KiB and response headers of up to 16 KiB, counted like
+those of a request; at
 most four interim (`1xx`) responses before the final one, and no `101`. The body ends as RFC 9112
 says: by one `Content-Length` (several that differ are an error), by the `chunked` transfer coding,
 which a proxy may use, or with the connection; both of the first two together, any other transfer
 coding and one in an HTTP/1.0 response are errors. Replies that hold commit IDs or presence flags
 may have at most 1 MiB, the list of refs 256 MiB and object batches 4 GiB; of an error at most
-64 KiB are read. A longer reply is an error, never cut off.
+64 KiB are read. A longer reply is an error, never cut off. An answer with a `Content-Encoding` other than
+`identity` is an error that names it. So is a redirection (`301`, `302`, `307` or `308`), with its `Location`: a
+client does not follow it, because it would send the token somewhere else.
 
 **Peers that stall.** A server grants a client 60 seconds of waiting time for a body, and as much
 again to take the reply; a client grants its timeout to a server for each direction. The time
 covers all reads or writes together, and every KiB moved earns one second of it back, so whoever
 moves `n` KiB is given up after the waiting time and `n` seconds at the latest, also if it sends a
 byte now and then.
+
+#### Connections that stay open
+
+The server answers further requests on a connection if the client speaks HTTP/1.1 and has not said `Connection:
+close`, and if it has read the request completely. Every answer says `Connection: keep-alive`, or `close` if it is
+the last one. A connection that waits for its next request is idle. It is closed after 15 seconds, and at once when
+the server stops. If all 64 places are taken, the one that has been idle for longest is closed for a new client.
+
+A client keeps one connection after an answer that it has read to its end, and uses it for the next request
+within 10 seconds. It does not keep one if the answer says `close`, comes from HTTP/1.0 or has no length, if
+something is left unread or unsent, or if the request was stopped. Servers and clients of version 0.4 say `Connection: close`,
+and so each request has a connection of its own with them.
 
 ## Content digest
 

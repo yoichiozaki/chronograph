@@ -278,7 +278,7 @@ impl PyRepositoryServer {
         self.is_running()
     }
 
-    /// Stops accepting connections (idempotent). Requests in progress complete on their own
+    /// Stops accepting connections and closes idle ones (idempotent). Requests in progress complete on their own
     /// threads; see ``drain`` to wait for them.
     fn stop(&self, py: Python<'_>) {
         if let Some(server) = self.take(py) {

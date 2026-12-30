@@ -1224,8 +1224,9 @@ combine and `update` when a change depends on everything before it.
 (`http://host[:port][/prefix]`, or `https://` if a proxy with TLS is in front of it, with an `ssl.SSLContext`
 as `context` or that of `ssl.create_default_context()`; `url`, `timeout` properties; `refs()`, `get_ref(name)`, `commit_id in remote`); it pickles
 with its URL, token (in plain text: treat the pickle like the token) and timeout, but not with a `context`.
+It keeps the connection of its last request open for the next one within 10 seconds, until the object goes.
 `RepositoryServer` has `url`, `address` (`(host, port)`), `running`, `stop()` (stops accepting
-connections), `drain(timeout=30.0)` (stops, then waits for the requests being executed; returns
+connections and closes idle ones), `drain(timeout=30.0)` (stops, then waits for the requests being executed; returns
 whether they all completed) and `wait(timeout=None)` (returns whether the server stopped; Ctrl+C
 interrupts it) and stops when a `with` block ends. A `Push`, the argument of the `check`, has `name` (the ref), `held`
 (a `Snapshot` or `None`), `pushed` (a `Snapshot`) and `user` (whose token of `tokens` it was, or `None`); it is

@@ -24,7 +24,8 @@ use crate::{IntoPyResult, arg};
 /// failures, a wrong token and unexpected replies raise RepositoryError; the errors the server
 /// reports (NotFastForwardError, CommitNotFoundError, ...) are raised as such. A certificate
 /// that is refused is a RepositoryError, too, with the reason. Creating one
-/// does not connect. Pickles with its URL, token and timeout; the token is in the pickle in plain
+/// does not connect. The connection of a request stays open for the next one within 10 seconds, until the
+/// object goes. Pickles with its URL, token and timeout; the token is in the pickle in plain
 /// text, so keep it as secret as the token itself. With a ``context``, it cannot be pickled.
 #[pyclass(name = "RemoteRepository", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyRemoteRepository {
