@@ -3510,8 +3510,7 @@ MATCH (a:Port) WHERE EXISTS { (a)-->(:Port) } OR a.pop = 0  [1 row]
     (a)  <- a, bound before  [10 rows from 10]
     -->(:Port)  <- neighbors of a  [0 rows from 20]
 RETURN a.pop  [1 row]
-standing query: not maintained, the query uses a pattern predicate or an EXISTS subquery, which \
-standing queries evaluate from scratch"
+standing query: maintained"
     );
     // The reason is the one that the standing query itself gives, and `max_rows` is none.
     for text in [
@@ -3653,7 +3652,7 @@ RETURN [r = (c)-->(d) WHERE d.pop > 0 | d.pop + 1] AS near
   [r = (c)-->(d) WHERE d.pop > 0 | d.pop + 1]
     (c)  <- c, bound before
     -->(d)  <- neighbors of c
-standing query: not maintained, the query uses a pattern comprehension, which standing queries \
+standing query: not maintained, the query uses shortestPath or allShortestPaths, which standing queries \
 evaluate from scratch"
     );
     assert_eq!(plan.steps[0].steps[1].binds, ["b", "p"]);
@@ -3917,7 +3916,14 @@ fn count_subqueries_count_what_a_comprehension_lists() {
         (count.kind, &*count.part, count.rows, count.tried),
         ("count", "COUNT { (a)-->() }", Some(5), Some(4))
     );
-    assert!(plan.reason.unwrap().contains("a COUNT subquery"));
+    assert!(plan.maintained && plan.reason.is_none());
+    let nested = "MATCH (a) WHERE COUNT { MATCH (a)-->(b) WHERE (b)-->() } = 1 RETURN a";
+    let plan = explain_with(&snap, nested, &none, &options).unwrap();
+    assert!(
+        plan.reason
+            .unwrap()
+            .contains("a subquery within a subquery")
+    );
 
     for (text, message) in [
         ("RETURN COUNT { }", "expected"),
