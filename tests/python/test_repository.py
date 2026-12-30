@@ -21,6 +21,7 @@ import pickle
 import random
 import re
 import shlex
+import shutil
 import signal
 import socket
 import socketserver
@@ -373,8 +374,29 @@ class RepositoryCommands(RepoTest):
         (repo.path / "refs" / "main").write_bytes(b"bad")
         self.cli("refs", "repo", status=1)
 
+    def test_a_clone_that_fails_goes_on_later(self) -> None:
+        repo = self.repo()
+        base = repo.publish("main", cg.Graph().commit("base"), base=None)
+        tip = repo.publish("side", base.branch().commit("next"), base=None)
+        file = object_file(repo, tip.commit_id)
+        whole = file.read_bytes()
+        file.write_bytes(whole[:-1])
+        for _ in range(2):
+            error = self.cli("clone", "repo", "copy", status=1)
+        self.assertNotIn("What was copied", error)  # The second one found something there.
+        self.assertIn(base.commit_id, cg.Repository(self.root / "copy"))
+        shutil.rmtree(self.root / "copy")
+        error = self.cli("clone", "repo", "copy", status=1)
+        self.assertIn("\nWhat was copied so far stays in copy, and the same command goes on from there.", error)
+        file.write_bytes(whole)
+        self.cli("clone", "repo", "copy")
+        self.assertEqual(cg.Repository(self.root / "copy").refs(), repo.refs())
+
     def test_non_unicode_output_paths(self) -> None:
-        name = "\ud800" if os.name == "nt" else os.fsdecode(b"\xff")
+        if sys.platform == "darwin":
+            name = "caf\u00e9"  # Every name is Unicode there.
+        else:
+            name = "\ud800" if os.name == "nt" else os.fsdecode(b"\xff")
         data = '<urn:s> <urn:p> "value" .\n'
         self.cli("init", name, errors="surrogateescape")
         repo = cg.Repository(self.root / name)

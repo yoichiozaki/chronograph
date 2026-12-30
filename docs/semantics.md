@@ -1200,7 +1200,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   one handle is no read-back check; load through a fresh handle (or after `forget()`) to check what
   is on disk. `commit_id in repo` (Rust: `contains`) always looks at the disk, never at what the
   handle remembers, and forgets nothing; [below](#garbage-collection) is how long its answer holds.
-  It looks for the object without reading it. `log(commit_id)` reads and checks every object of a history and lists each commit
+  It looks for the object without reading it. If a pack cannot be read, because of a missing right or a format to
+  come, and the commit is nowhere else, there is no answer but a `RepositoryError` (Rust: `try_contains`, while
+  `contains` is `false` then). `log(commit_id)` reads and checks every object of a history and lists each commit
   once, oldest first: for a merge the history of its parent, then what the merge brought in, then
   the merge, whose `CommitInfo.merged` names the version merged.
   `log(commit_id, limit=n)` (Rust: `log_limited`) reads and checks at most `n` commits, newest

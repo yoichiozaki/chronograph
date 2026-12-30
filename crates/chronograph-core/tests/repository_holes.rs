@@ -13,7 +13,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, UNIX_EPOCH};
 
 use chronograph_core::{
-    CommitId, CommitInfo, Error, GcOptions, Graph, Nodes, PackOptions, RemoteRepository,
+    CommitId, CommitInfo, Error, GcOptions, Graph, Nodes, PackOptions, Push, RemoteRepository,
     Repository, RepositoryServer, ServerOptions, Snapshot, VerifyReport,
 };
 
@@ -599,7 +599,7 @@ const ROWS: &[Row] = &[
     row(
         "push to a server of it that checks",
         |c| {
-            let check = |_: &str, _: Option<&Snapshot>, _: &Snapshot| Ok(());
+            let check = |_: &Push<'_>| Ok(());
             let (_server, remote) = c.serve(ServerOptions::new().with_check(check));
             c.other.push(&remote, "main").map(|_| "".into())
         },

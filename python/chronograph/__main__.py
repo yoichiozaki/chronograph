@@ -529,7 +529,14 @@ def _remote(args: argparse.Namespace) -> cg.Repository | cg.RemoteRepository:
 
 
 def _clone(args: argparse.Namespace) -> int:
-    repo = cg.Repository.clone_from(_remote(args), args.path)
+    remote, path = _remote(args), Path(args.path)
+    is_new = not path.exists()
+    try:
+        repo = cg.Repository.clone_from(remote, path)
+    except Exception as exc:
+        if is_new and path.exists():
+            exc.add_note(f"What was copied so far stays in {path}, and the same command goes on from there.")
+        raise
     _emit(args, str(repo.path), path=str(repo.path))
     return 0
 
@@ -731,7 +738,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 message = f"unexpected {type(exc).__name__}: {exc}"
         if found is None:
             raise
-        print(f"error: {message}", file=sys.stderr)
+        print(f"error: {message}", *getattr(exc, "__notes__", ()), sep="\n", file=sys.stderr)
         return found
 
 

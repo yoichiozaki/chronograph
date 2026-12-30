@@ -435,7 +435,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 336 new mutation controls (388 in all), each caught by a named test, and
+- **Verification in 0.5**: 340 new mutation controls (392 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -1341,8 +1341,9 @@ Versioned knowledge graphs, live queries and exact optimization
   error. `shapes_imports` takes documents in every format, and the answers have `missing_imports` (#946).
 - **Commands for repositories, second part**: `import` makes no commit if nothing has changed (`--allow-empty` does) and takes `--message` and
   `--timestamp`; `export` takes a commit, `compact` has `--keep-last`, `log` has `--after`, and `clone`, `push`, `fetch`, `pull` and `repair`
-  have `--timeout`. `Repository.log(after=)` goes on behind a commit. A failed `clone` leaves no empty repository, and three messages say what
-  has happened. A merge of JSON-LD says once whose text it has kept of what has no meaning in RDF (#954).
+  have `--timeout`. `Repository.log(after=)` goes on behind a commit. A `clone` that cannot reach its source leaves no empty repository,
+  one that fails later says that it can go on, and three messages say what has happened. A merge of JSON-LD says once whose text it has kept
+  of what has no meaning in RDF (#954).
 - **Cypher takes the short way more often**: a relationship between two nodes that are both bound is looked up, so importing
   relationships of one node with `MERGE (a)-[:R]->(b)` no longer takes quadratic time (15 seconds for 8,000 in a browser). A shortest path is put
   together only for an end that fits. `n.x = 1 OR n.x = 2` is one lookup, a range that does not pay no longer hides a label that
@@ -1385,7 +1386,7 @@ Versioned knowledge graphs, live queries and exact optimization
   few files, and 64 or more commits that are stored or copied at once go there by themselves. 10,000 commits take 1.8 instead of
   41 MB, storing them at once 0.13 instead of 10 seconds, and `gc` 0.08 instead of 0.21
   ([measured](docs/performance.md#long-histories-in-packs)). Commit IDs, refs and all answers stay as they are, and others can
-  read and write meanwhile. Versions before 0.5 refuse a repository with a pack. `gc` writes a pack anew when a quarter of it is
+  read and write meanwhile. Versions before 0.5 cannot open a repository with a pack. `gc` writes a pack anew when a quarter of it is
   garbage (`GcReport.left_in_packs` says what stays for now), `verify` names damaged packs and `repair` replaces them
   (`VerifyReport.files`, `RepairReport.files`; [guide](docs/semantics.md#packs-for-long-histories), #896).
 - **Algorithms, fourth check**: when memory runs out, `simple_cycles`, `all_topological_sorts`, matrices, products, line graphs,

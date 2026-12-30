@@ -507,6 +507,8 @@ identifies content but authenticates nothing.
   (`SnapshotFormatError`), over HTTP as well. So update every program that works on a repository or
   on a copy of it before one of them stores a merge.
 - Versions before 0.5 do not know [packs](#packs). They can share a repository until it gets the first one, by
-  `Repository.pack` or by storing or copying at least 64 commits at once. From then on they refuse it as
-  an unsupported repository format, those that have it open included, instead of reporting missing
-  commits. Over HTTP they can go on: the protocol does not show how a server stores its commits.
+  `Repository.pack` or by storing or copying at least 64 commits at once. From then on they refuse to open
+  it, as an unsupported repository format, instead of reporting missing commits. A program of such a version
+  that has it open does not look again: it reports the commits in packs as missing (`CommitNotFoundError`), and
+  stores them again when it publishes. So end or update such programs first. Over HTTP they can go on: the
+  protocol does not show how a server stores its commits.
