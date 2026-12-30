@@ -28,8 +28,6 @@ Favor = Literal["ours", "theirs", "union"]
 _MAGIC, _SNAPSHOT = b"CHRGRAPH", "snapshot"
 #: The formats of files, by the ends of their names.
 _FORMATS = {**rdf._EXTENSIONS, ".chrono": _SNAPSHOT}
-#: So many results of a validation are named when a server refuses a graph.
-_NAMED_RESULTS = 3
 
 
 class Merged(NamedTuple):
@@ -68,10 +66,21 @@ def pairs(option: str, key: str, given: Iterable[str]) -> Iterator[tuple[str, st
         yield iri, path
 
 
-def jsonld_options(contexts: Iterable[str], expand_context: str | None, base: str | None) -> dict[str, Any]:
-    """The options for JSON-LD of :func:`chronograph.rdf.parse`: ``contexts`` from ``URL=FILE``, and
-    ``expand_context`` from the name of a file. What is wrong with them is an error here already, because a document
-    that cannot be read is taken for one that is no graph."""
+def imports(given: Iterable[str]) -> dict[str, Path]:
+    """The files that ``--shapes-import`` names, by IRI."""
+    return {iri: Path(path) for iri, path in pairs("--shapes-import", "IRI", given)}
+
+
+def jsonld_options(
+    formats: Iterable[str | None], contexts: Iterable[str], expand_context: str | None, base: str | None
+) -> dict[str, Any]:
+    """The options of :func:`chronograph.rdf.parse` for the JSON-LD among files of these ``formats``: ``contexts``
+    from ``URL=FILE``, and ``expand_context`` from the name of a file. What is wrong with them is an error here
+    already, because a document that cannot be read is taken for one that is no graph."""
+    if not contexts and expand_context is None:
+        return {}
+    if "jsonld" not in formats:
+        raise cg.InvalidValueError("--contexts and --expand-context are for JSON-LD files")
 
     def text(path: str) -> tuple[str, object]:
         try:
@@ -456,22 +465,3 @@ def _result(r: shacl.ValidationResult, show: Callable[[str], str]) -> str:
     if r.messages:
         why = " ".join(rdf.term(r.messages[0]).value.split())
     return f"{show(r.focus_node)}{f' {path}' if path else ''}: {why} (shape {show(r.source_shape)})"
-
-
-def conformity(shapes: shacl.Shapes) -> Callable[[str, cg.Snapshot | None, cg.Snapshot], None]:
-    """A check for ``Repository.serve`` that takes only graphs that conform to ``shapes`` with their default graph."""
-
-    def check(_name: str, _held: cg.Snapshot | None, graph: cg.Snapshot) -> None:
-        try:
-            _rdf_check(graph)
-        except cg.InvalidValueError as exc:
-            raise ValueError(f"only RDF is taken here, and the graph holds something else: {exc}") from exc
-        report = shacl.validator(graph, shapes)
-        if report.conforms:
-            return
-        count = report.result_count
-        first = [_result(r, lambda node: _shown(node, rdf.PREFIXES)) for r in report.results[:_NAMED_RESULTS]]
-        more = [f"and {count - len(first)} more"] if count > len(first) else []
-        raise ValueError("\n  ".join(["the graph does not conform to the shapes:", *first, *more]))
-
-    return check
