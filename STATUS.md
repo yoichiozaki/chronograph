@@ -57,7 +57,8 @@ correction of this round: an update that ran out of work inside the subquery of 
 are stopped, parallel edges, and versions that are written anew. They found two more ways in which a standing query with subqueries kept something old: the answer of a subquery
 within another one, if that stayed the same, and an error whose cause was gone. On Linux, 1,470 processes were killed while they worked on one repository. A lock could stay behind
 that nobody could take over; nothing was lost. Two accounts, 390 trials on full disks, file systems without hard links, proxies that end connections and 208 interruptions showed
-no further mistake (#1003). The public API was read as a whole, and got one name for one thing (#995). A workflow makes everything that a release would
+no further mistake (#1003), and neither did 230,000 versions of longer histories, 48,000 statements that keep an answer against the same ones that ask for every row,
+and 320,000 comparisons of `COUNT` with a model (#1001). The public API was read as a whole, and got one name for one thing (#995). A workflow makes everything that a release would
 consist of, for eight platforms, and installs it in clean systems, without publishing anything (#999). Its first run (52820285198) made 24 wheels, the sdist and the
 crate, and all of them passed their checks, on Linux with glibc 2.28 and musl 1.2, macOS 15 and Windows Server 2022, on x86-64 and ARM.
 
