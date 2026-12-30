@@ -5,7 +5,8 @@
 #   localhost.pem   for localhost and 127.0.0.1, valid until 2100
 #   other-name.pem  for another name
 #   expired.pem     for localhost, but expired in 2021
-#   test-only.key   the key of the three certificates
+#   client.pem      for a client, signed by itself
+#   test-only.key   the key of the four certificates
 #
 # The key is public, and only for these tests: never trust the authority or use the key anywhere else.
 set -eu
@@ -37,6 +38,10 @@ extendedKeyUsage = serverAuth
 subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid
 subjectAltName = $ENV::NAMES
+[client]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = clientAuth
 [req]
 distinguished_name = empty
 [empty]
@@ -62,5 +67,7 @@ make authority.pem "Chronograph tests" authority.key authority 20200101000000Z 2
 NAMES=DNS:localhost,IP:127.0.0.1 make localhost.pem localhost server.key server 20200101000000Z 21000101000000Z
 NAMES=DNS:elsewhere.example make other-name.pem elsewhere.example server.key server 20200101000000Z 21000101000000Z
 NAMES=DNS:localhost,IP:127.0.0.1 make expired.pem localhost server.key server 20200101000000Z 20210101000000Z
+openssl req -new -x509 -config ca.cnf -extensions client -key server.key -subj "/CN=client" -days 27000 -out made.pem
+{ echo "For the tests of chronograph only (see make_certificates.sh)."; cat made.pem; } > client.pem
 { echo "A public key pair for the tests of chronograph only (see make_certificates.sh)."; cat server.key; } > test-only.key
-cp authority.pem localhost.pem other-name.pem expired.pem test-only.key "$here"
+cp authority.pem localhost.pem other-name.pem expired.pem client.pem test-only.key "$here"

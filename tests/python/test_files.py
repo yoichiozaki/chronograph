@@ -519,6 +519,16 @@ class Files(unittest.TestCase):
             self.assertIn("error: --shapes is for RDF, and the merged graph holds something else: ", message)
             self.assertEqual(path.read_bytes(), before)
             run("merge", path, path, path)
+        # Weights, and attributes of nodes, are no RDF either, though the edges can be read as triples.
+        for weight, attributes in ((2, {}), (1, {"color": "red"})):
+            g = cg.Graph(multigraph=True)
+            g.add_nodes(["http://ex/a", "http://ex/b"])
+            g.add_parallel_edge("http://ex/a", "http://ex/b", weight, key="http://ex/p")
+            for key, value in attributes.items():
+                g.set_node_attr("http://ex/a", key, value)
+            path = self.write("a.chrono", g.commit().to_bytes())
+            _, message = run("merge", "--shapes", shapes, path, path, path, status=129)
+            self.assertIn("weight 2" if weight == 2 else "has attributes", message)
 
     def test_every_merge_says_what_the_merge_of_the_graphs_says(self) -> None:
         """Random edits of random layouts: the text that comes out has the triples of the three-way rule."""
