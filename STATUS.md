@@ -25,8 +25,14 @@ people and cloud agents can work at the same time.
 #899, #905 and #907 to #909.
 
 **Second batch,** on `more-checks`: #853, #880 to #883, #885, #891, #895, #896, #903, #904, #906 and #936. A fourth round of the hunt looked at what
-had been written since the third, and found few wrong results but some work that grew with the graph: #938 to #940, #945 to #947, #950, #953
-and #954 are done, and so is #957 (`https://`, and servers that check a push). In work: #959 to #961, about the plans of queries.
+had been written since the third, and found few wrong results but some work that grew with the graph: #938 to #940, #945 to #947, #950, #953,
+#954 and #959 to #961 (plans of queries) are done, and so is #957 (`https://`, and servers that check a push). The benchmark of #7, a million
+vertices on every workload, ran on GitHub in one hour (run 52683125543: 360 processes, no failure, no mismatch;
+[results](docs/performance.md#target-profile-a-million-vertices)).
+
+**Fifth round,** about packs, `https://`, checks of a server and plans: the mistakes about servers are corrected (memory that grew with every
+push, garbage collection, lost commits, `https://` that was slower than `http://` and lost numbers and exceptions). In work: #965 (packs after a
+loss), #966, #967 (commands), #968 (tokens with names), #969 (connections that stay open) and #970 (relationships by type).
 
 ## Beside other tools (2026-12-29)
 
