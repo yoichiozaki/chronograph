@@ -2786,7 +2786,9 @@ class CheckedPushes(RepoTest):
         self.assertEqual(
             [line.split(":")[0] for line in refusals], [f"refused a push to {n} by ann" for n in ("bad", *"abcd")]
         )
-        self.assertRegex(refusals[0], "^refused a push to bad by ann: the graph does not conform to the shapes: .*i0.*missing")
+        self.assertRegex(
+            refusals[0], "^refused a push to bad by ann: the graph does not conform to the shapes: .*i0.*missing"
+        )
         self.assertIn("only RDF is taken here", refusals[1])
         # A file that cannot be read is told before the server listens.
         with contextlib.redirect_stderr(io.StringIO()) as told:

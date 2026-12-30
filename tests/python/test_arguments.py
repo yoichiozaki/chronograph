@@ -1044,9 +1044,9 @@ class Arguments(unittest.TestCase):
         self.assertEqual(found.keys(), arguments.keys())
         self.assertGreater(found.total(), 1500)
 
-    @unittest.skipIf(nx is None, "needs NetworkX")
+    @unittest.skipIf(nx is None, "networkx is not installed")
     def test_exceptions_of_distances_come_through_the_backend(self) -> None:
-        """NetworkX computes the answer itself if a backend raises NotImplementedError, so nothing else may become one."""
+        """NetworkX computes the answer itself if a backend raises NotImplementedError: nothing else may become one."""
 
         class OwnError(Exception):
             pass

@@ -236,9 +236,7 @@ def serve(args: argparse.Namespace) -> int:
         repo = cg.Repository.init(args.path) if args.init else cg.Repository(args.path)
         check = None if shapes is None else _told(conformity(shapes, repo))
         stopping = _shutdown_handlers(stack)
-        server = repo.serve(
-            args.host, args.port, token=token, read_token=read_token, tokens=users or None, check=check
-        )
+        server = repo.serve(args.host, args.port, token=token, read_token=read_token, tokens=users or None, check=check)
         try:
             print(server.url, flush=True)
             print(f"serving {repo.path} ({note}); press Ctrl+C to stop", file=sys.stderr, flush=True)
