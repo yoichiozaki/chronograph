@@ -726,13 +726,13 @@ impl StandingQuery {
         params: &BTreeMap<String, Value>,
         options: StandingOptions,
     ) -> Result<Self> {
-        super::check_params(params)?;
+        let params = super::named_params(params)?.into_owned();
         let stmt = syntax::parse(text, true)?;
-        let Program { columns, lists, .. } = exec::plan(&stmt, params)?;
+        let Program { columns, lists, .. } = exec::plan(&stmt, &params)?;
         let query = Arc::new(Compiled {
             lists,
             text: text.to_owned(),
-            params: params.clone(),
+            params,
             options: QueryOptions {
                 max_rows: options.max_rows,
             },
@@ -1149,7 +1149,7 @@ impl StandingQuery {
         &self.inner.query.text
     }
 
-    /// The query's parameters.
+    /// The query's parameters, by their names without `$`.
     pub fn params(&self) -> &BTreeMap<String, Value> {
         &self.inner.query.params
     }

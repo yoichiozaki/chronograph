@@ -19,7 +19,7 @@ use super::syntax::{
 };
 use super::value::Slots;
 use super::view::{GraphView, StateView};
-use super::{QueryOptions, check_params};
+use super::{QueryOptions, named_params};
 use crate::attrs::Value;
 use crate::error::Result;
 use crate::graph::Snapshot;
@@ -75,7 +75,7 @@ pub fn explain_with(
     params: &BTreeMap<String, Value>,
     options: &ExplainOptions,
 ) -> Result<QueryPlan> {
-    check_params(params)?;
+    let params = &*named_params(params)?;
     let stmt = syntax::parse(text, true)?;
     let limits = QueryOptions {
         max_rows: options.max_rows,

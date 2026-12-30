@@ -171,7 +171,8 @@ assert every.rows == ((["a", "b", "d"], 2), (["a", "c", "d"], 2))
 - **Literals**: integers (`31`, `0x1F`, `0o37`), finite floats (`0.5`, `.5`, `1e3`), strings in single or
   double quotes (with `\n`, `\t`, `\\`, `\'`, `\"`, `\uXXXX` escapes), `true`, `false`, `null`, lists
   `[1, 2]` and maps `{k: 1}`.
-  `$name` is a parameter from `params` (any attribute value, or `None`).
+  `$name` is a parameter from `params` (any attribute value, or `None`); its key there is `name` or
+  `$name`, and giving both is an error.
 - **Names** of variables, columns, properties, labels and types are identifiers, or any characters
   between backquotes: `` n.`zip code` AS `Zip code` ``. Double a backquote inside a name.
 - **Access**: `n.key` and `r.key` read attributes (`null` if absent), `m.key` reads a map,

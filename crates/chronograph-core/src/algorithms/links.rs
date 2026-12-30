@@ -34,11 +34,11 @@ fn pairs_of(
             .collect(),
         None => {
             let count = complement_edges(g);
-            let what = format_args!("a score for each of the {count} pairs without an edge");
+            let what = format!("a score for each of the {count} pairs without an edge");
             memory::check(
                 0,
                 count * (size_of::<(usize, usize)>() + bytes) as u128,
-                what,
+                format_args!("{what}"),
             )?;
             let mut out = memory::room(count, what)?;
             out.extend(missing_pairs(g));

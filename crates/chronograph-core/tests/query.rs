@@ -2914,6 +2914,37 @@ fn values_nest_at_most_128_levels() {
     });
 }
 
+/// A parameter may be given by the name that the statement writes, as in SPARQL.
+#[test]
+fn a_parameter_is_named_with_its_sign_or_without() {
+    let snap = one_edge();
+    let text = "RETURN $a + $b AS sum";
+    let of = |names: &[&str]| -> BTreeMap<String, Value> {
+        let named = names.iter().map(|n| (n.to_string(), Value::Int(2)));
+        named.collect()
+    };
+    let expected = run(&snap, "RETURN 4 AS sum");
+    let (bare, signed, twice) = (of(&["a", "b"]), of(&["$a", "b"]), of(&["$a", "a", "b"]));
+    assert_eq!(query(&snap, text, &signed).unwrap(), expected);
+    let done = execute(&mut snap.branch(), text, &signed).unwrap();
+    assert_eq!(done.rows, expected.rows);
+    assert_eq!(explain(&snap, text, &signed).unwrap().steps.len(), 1);
+    assert_eq!(column_kinds(text, &signed).unwrap().len(), 1);
+    let build = |params| StandingQuery::build(&snap, text, params).unwrap();
+    let standing = build(&signed);
+    assert_eq!(standing.params(), &bare);
+    assert!(standing.changes(&build(&bare)).unwrap().added.is_empty());
+    let message = "parameter $a is bound twice";
+    for e in [
+        query(&snap, text, &twice).unwrap_err(),
+        execute(&mut snap.branch(), text, &twice).unwrap_err(),
+        explain(&snap, text, &twice).unwrap_err(),
+        StandingQuery::build(&snap, text, &twice).unwrap_err(),
+    ] {
+        assert!(e.to_string().contains(message), "{e}");
+    }
+}
+
 /// These took twice as long with every level: an operand between two comparisons was copied and
 /// evaluated twice, and a parenthesis was parsed as a pattern first and then again as an
 /// expression.
