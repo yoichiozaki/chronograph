@@ -1790,9 +1790,12 @@ fn serve_connection(stream: &TcpStream, shared: &Shared, id: u64) {
     reader.get_mut().grant(HEAD_DEADLINE, false);
     let (method, reply, read_all) = handle(stream, &mut reader, shared, id);
     let _ = respond(stream, &method, reply, SERVER_TIMEOUT);
+    // To close the socket is not enough: on Windows a child process inherits what `accept` returns, whoever starts
+    // one meanwhile, and the connection would stay open for as long as that runs.
+    let _ = stream.shutdown(Shutdown::Write);
     if !read_all {
         reader.get_mut().grant(LINGER_TIME, false);
-        linger(stream, &mut reader);
+        linger(&mut reader);
     }
 }
 
@@ -1856,8 +1859,7 @@ fn handle(
 
 /// Discards what the client still sends (bounded by the reader's deadline and
 /// [`LINGER_BYTES`]) after an early reply, then lets the connection close.
-fn linger(stream: &TcpStream, reader: &mut impl Read) {
-    let _ = stream.shutdown(Shutdown::Write);
+fn linger(reader: &mut impl Read) {
     let mut sink = [0u8; 8192];
     let mut left = LINGER_BYTES;
     while left > 0 {

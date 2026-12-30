@@ -397,7 +397,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "peak_rss_method": peak_rss_method(),
         "platform": platform.platform(),
         "machine": platform.machine(),
-        "processor": platform.processor(),
+        "processor": verify.processor(),
         "cpu_count": os.cpu_count(),
         "python": sys.version,
         "toolchain": toolchain,

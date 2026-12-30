@@ -811,6 +811,16 @@ def fingerprint_files(root: Path = ROOT) -> list[str]:
     return sorted(found)
 
 
+def processor() -> str:
+    """The name of the processor. (Python knows only the architecture on Linux.)"""
+    with_name = Path("/proc/cpuinfo")
+    if with_name.is_file():
+        for line in with_name.read_text(encoding="utf-8").splitlines():
+            if line.startswith("model name"):
+                return line.partition(":")[2].strip()
+    return platform.processor() or platform.machine()
+
+
 def source_fingerprint(root: Path = ROOT) -> dict[str, object]:
     """SHA-256 over the name and the content of every file of fingerprint_files(), byte for byte:
     .gitattributes gives every checkout the same line endings, and some test files need theirs."""

@@ -48,6 +48,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify
+
 ROOT = Path(__file__).resolve().parents[1]
 DOC = ROOT / "docs" / "alternatives.md"
 CHRONOGRAPH = "chronograph-vg"
@@ -2211,14 +2214,10 @@ def measure(chosen: Way, size: str) -> dict[str, Any]:
 
 
 def machine() -> dict[str, str]:
-    cpu = platform.processor() or platform.machine()
-    if sys.platform == "linux":
-        lines = Path("/proc/cpuinfo").read_text().splitlines()
-        cpu = next((line.partition(":")[2].strip() for line in lines if line.startswith("model name")), cpu)
     return {
         "date": datetime.date.today().isoformat(),
         "system": f"{platform.system()} {platform.machine()}",
-        "cpu": f"{cpu}, {os.cpu_count()} logical processors",
+        "cpu": f"{verify.processor()}, {os.cpu_count()} logical processors",
         "python": platform.python_version(),
         "commit": os.environ.get("GITHUB_SHA", "")[:8],
     }
