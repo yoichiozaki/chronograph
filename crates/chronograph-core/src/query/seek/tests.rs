@@ -2275,6 +2275,200 @@ fn a_lookup_does_not_hide_the_errors_of_other_nodes() {
     assert!(ask(text).is_err());
 }
 
+/// Conditions on `a` and `r`, and on `u`, which is 1. Each of them raises an error somewhere in the graph of the test.
+const CAN_FAIL: [&str; 90] = [
+    // What is no truth value.
+    "a.x",
+    "$text",
+    "NOT a.x",
+    "(u OR a.x = 0)",
+    "(a.x = 0 OR u)",
+    "(a.x = 0 XOR COUNT { (a)-->(q) })",
+    "(a.x = 0 OR [i IN [1] | i])",
+    "(a.x.y = 1 OR true)",
+    "(true XOR a.x.y = 1)",
+    "coalesce(5)",
+    "coalesce([a.x])",
+    "coalesce(a.x, true)",
+    "CASE WHEN a.x THEN true ELSE true END",
+    "CASE WHEN a.x = 0 THEN true WHEN $text THEN true ELSE true END",
+    "CASE WHEN a.x = 0 THEN true WHEN {k: a.x} THEN true ELSE true END",
+    "CASE WHEN true THEN a.x ELSE true END",
+    "CASE WHEN false THEN true ELSE a.x END",
+    "any(i IN [1] WHERE i)",
+    "[i IN [1] WHERE i | 1] = [1]",
+    "EXISTS { (a)-->(q) WHERE q.x }",
+    // Parts that fail, in every place.
+    "a.x.y = 1",
+    "1 = a.x.y",
+    "1 < 2 < a.x.y",
+    "a.x - 1 = 0",
+    "a.x.y IS NULL",
+    "[a.x.y] = [1]",
+    "{k: a.x.y} = 1",
+    "a.x STARTS WITH a.x.y",
+    "a.x ENDS WITH a.x.y",
+    "a.x CONTAINS a.x.y",
+    "a.x IN [a.x.y]",
+    "coalesce(true, a.x.y)",
+    "CASE a.x.y WHEN 1 THEN true ELSE true END",
+    "CASE WHEN a.x.y = 1 THEN true ELSE true END",
+    "CASE WHEN true THEN a.x.y = 1 ELSE true END",
+    "CASE WHEN false THEN true ELSE a.x.y = 1 END",
+    // What is no list.
+    "a.x IN 5",
+    "a.x IN $text",
+    "a.x IN a.x",
+    "any(i IN r.w WHERE true)",
+    "any(i IN r.w.x WHERE true)",
+    "[i IN r.w | 1] = [1]",
+    "a.x IN [i IN r.w | 1]",
+    // Variables that hold something else than what is asked for.
+    "u.x = 1",
+    "u:L",
+    "id(u) = 1",
+    "labels(r) = ['L']",
+    "degree(r) = 1",
+    "type(a) = 'T'",
+    "startNode(a) = 1",
+    "labels(endNode(a)) = []",
+    "labels(startNode(a)) IS NULL",
+    "EXISTS { ()-[t*1..2]->() WHERE t.w = 1 }",
+    "EXISTS { ()-[t*1..2]->() WHERE t:T }",
+    "EXISTS { ()-[t*1..2]->() WHERE id(t) = 1 }",
+    "EXISTS { ()-[t*1..2]->() WHERE type(t) = 'T' }",
+    "EXISTS { p = (a)-->() WHERE p.w = 1 }",
+    "EXISTS { MATCH shortestPath((a)-[t*]->(q)) WHERE t.w = 1 }",
+    "EXISTS { MATCH p = shortestPath((a)-[*]->(q)) WHERE p:T }",
+    "EXISTS { (r) }",
+    "EXISTS { (u)-->(q) }",
+    "EXISTS { ()-[a]->() }",
+    "EXISTS { ()-[u]->() }",
+    "EXISTS { MATCH shortestPath((u)-[*]->(q)) }",
+    // Variables of an expression, which can hide others.
+    "any(i IN [1] WHERE i.x = 1)",
+    "none(a IN [1] WHERE a.x = 1)",
+    "[i IN [1] WHERE i.x = 1] = []",
+    "[a IN [1] | a.x] = [1]",
+    "any(a IN [1] WHERE EXISTS { (a)-->() })",
+    "EXISTS { (a)-->(q) WHERE any(q IN [1] WHERE q.x = 1) }",
+    // The parts of a subquery.
+    "EXISTS { (a)-->(q) WHERE q.x.y = 1 }",
+    "COUNT { (a)-->(q) WHERE q.x.y = 1 } > 0",
+    "size([(a)-->(q) | q.x.y]) = 1",
+    "[(a)-->(q) | q.x.y] = [1]",
+    "EXISTS { MATCH (q) RETURN q.x.y AS u }",
+    "EXISTS { MATCH (q) RETURN sum(q.x) AS u }",
+    "EXISTS { MATCH (q) RETURN q.x AS u ORDER BY 1 - u }",
+    "COUNT { MATCH (q) RETURN q.x AS u ORDER BY 1 - u LIMIT 1 } = 1",
+    "EXISTS { MATCH (q:None) RETURN q UNION MATCH (q) WHERE q.x.y = 1 RETURN q }",
+    "EXISTS { UNWIND [1] AS i MATCH (q) WHERE i.x = 1 }",
+    "EXISTS { MATCH (q) WITH q.x AS s WHERE s.x = 1 RETURN s }",
+    // The properties of its patterns, which can read only what is bound by then.
+    "EXISTS { (q {x: a.x.y}) }",
+    "EXISTS { (s)-[{w: a.x.y}]->() }",
+    "EXISTS { (q)-->(s {x: q.x.y}) }",
+    "EXISTS { MATCH shortestPath((s)-[*]->(q {x: s.x.y})) }",
+    "EXISTS { (q {x: q}) }",
+    "EXISTS { (s {x: q.x})-->(q) }",
+    "EXISTS { ()-[t {w: t}]->() }",
+    "EXISTS { (q {x: COUNT { (q)-->() }}) }",
+    "EXISTS { (s {x: COUNT { (q)-->() }})-->(q) }",
+];
+
+/// Only a condition that cannot fail may be checked before one that is written first. Else the error comes although
+/// nothing gets there.
+#[test]
+fn a_condition_that_can_fail_waits_for_those_before_it() {
+    let mut g = Graph::directed();
+    for (id, label, x) in [("a", "L", Value::Int(0)), ("b", "M", "text".into())] {
+        g.add_node_with_attrs(id, [("label", label.into()), ("x", x)])
+            .unwrap();
+    }
+    for (u, v, w) in [("a", "b", 1), ("b", "a", 2), ("a", "a", 1)] {
+        let attrs = [("type", "T".into()), ("w", Value::Int(w))];
+        g.add_edge_with_attrs(u, v, w as u64, attrs).unwrap();
+    }
+    let s = g.commit("graph");
+    let params = params();
+    let all = |condition: &str| {
+        format!("UNWIND [1] AS u MATCH (a)-[r]->(b), (z) WHERE {condition} RETURN count(*)")
+    };
+    let nothing = r#"["count(*)"] [[0]]"#;
+    for condition in CAN_FAIL {
+        let found = answer(&s, &all(condition), &params, None);
+        assert!(found.contains("InvalidArgument"), "{condition}: {found}");
+        for before in ["z.x = 9 AND ", "z.x = 9 AND EXISTS { (z) } AND "] {
+            let text = all(&format!("{before}{condition}"));
+            for way in WAYS {
+                let found = way.run(|| answer(&s, &text, &params, None));
+                assert_eq!(found, nothing, "{way:?}: {text}");
+            }
+            let found = standing_answer(&s, &text, &params, None);
+            assert_eq!(found, nothing, "standing: {text}");
+        }
+    }
+    // With a limit of rows every subquery can fail: what it counts is counted only if something gets there.
+    let least = |condition: &str| {
+        let fits = |limit: &u64| answer(&s, &all(condition), &params, Some(*limit)) == nothing;
+        (0..100).find(fits).expect("a limit that is enough")
+    };
+    let limit = least("z.x = 9");
+    for subquery in [
+        "EXISTS { (a)-->(q) WHERE q.x = 7 }",
+        "COUNT { (a)-->(q) } > 1",
+        "size([(a)-->(q) | q.x]) > 1",
+    ] {
+        assert_eq!(
+            least(&format!("z.x = 9 AND {subquery}")),
+            limit,
+            "{subquery}"
+        );
+    }
+}
+
+/// `MERGE` compares `weight` with the weight of a relationship, which is no attribute that a lookup could find.
+#[test]
+fn a_weight_to_merge_is_not_looked_up() {
+    let mut g = Graph::directed();
+    for i in 0..40 {
+        let label = if i % 2 == 0 { "L" } else { "M" };
+        g.add_node_with_attrs(&format!("n{i:02}"), [("label", label.into())])
+            .unwrap();
+    }
+    g.add_edge_with_attrs("n00", "n01", 5, [("type", "T".into())])
+        .unwrap();
+    for (text, created) in [
+        ("MERGE (a:L)-[:T {weight: 5}]->(b:M)", 0),
+        ("MERGE (a:L)-[r:T {weight: 5}]->(b:M) SET r.w = 1", 0),
+        ("MERGE (b:M)<-[:T {weight: 5}]-(a:L)", 0),
+        ("MERGE (a:L)-[:T {weight: 6}]->(b:M)", 1),
+    ] {
+        for way in WAYS {
+            let run = |g: &mut Graph| execute(g, text, &Params::new()).unwrap().counters;
+            let counters = way.run(|| run(&mut g.commit("weights").branch()));
+            assert_eq!(counters.edges_created, created, "{way:?}: {text}");
+        }
+    }
+    // One that is no weight is an error as soon as a relationship is compared with it.
+    let text = "MATCH (a {x: 1}), (b {x: 2}) MERGE (a)-[:T {weight: 'x'}]->(b)";
+    let mut g = Graph::directed();
+    for (id, x) in [("a", 1), ("b", 2), ("c", 3)] {
+        g.add_node_with_attrs(id, [("x", Value::Int(x))]).unwrap();
+    }
+    g.add_edge_with_attrs("a", "c", 1, [("type", "T".into())])
+        .unwrap();
+    for way in WAYS {
+        let e = way
+            .run(|| execute(&mut g, text, &Params::new()))
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("nonnegative integer"),
+            "{way:?}: {e}"
+        );
+    }
+}
+
 #[test]
 fn a_statement_that_reads_much_starts_over_on_the_dense_adjacency() {
     let mut g = Graph::directed();
