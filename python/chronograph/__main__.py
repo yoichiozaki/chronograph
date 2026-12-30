@@ -36,7 +36,16 @@ _STATUSES: tuple[tuple[tuple[type[BaseException], ...], int], ...] = (
 
 #: What the commands print of a report as JSON.
 _FIELDS: dict[type, tuple[str, ...]] = {
-    cg.GcReport: ("reachable", "recent", "left_in_packs", "removed", "freed_bytes", "loose", "temporary_files", "dry_run"),
+    cg.GcReport: (
+        "reachable",
+        "recent",
+        "left_in_packs",
+        "removed",
+        "freed_bytes",
+        "loose",
+        "temporary_files",
+        "dry_run",
+    ),
     cg.PackReport: ("packed", "joined", "packs", "left"),
     cg.VerifyReport: ("ok", "intact", "missing", "damaged", "refs", "damaged_refs", "files"),
 }
@@ -421,9 +430,7 @@ def _pack(args: argparse.Namespace) -> int:
 def _verify(args: argparse.Namespace) -> int:
     repo = cg.Repository(args.path)
     commit = None if args.commit is None else _resolve(repo, args.commit)
-    return _verified(
-        args, repo.verify(commit_id=commit, unreachable=args.unreachable, progress=_progress("looked at"))
-    )
+    return _verified(args, repo.verify(commit_id=commit, unreachable=args.unreachable, progress=_progress("looked at")))
 
 
 def _repair(args: argparse.Namespace) -> int:

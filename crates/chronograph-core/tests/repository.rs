@@ -5208,3 +5208,37 @@ fn processes_store_pack_and_collect_at_once() {
     assert!(repo.verify(None).unwrap().is_ok());
     assert!(!repo.path().join("gc.lock").exists());
 }
+
+/// The example in `docs/format.md` ("Packs"), read by the reader of these tests and by the library.
+#[test]
+fn the_pack_of_the_documentation() {
+    let page = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/format.md");
+    let page = std::fs::read_to_string(page).unwrap();
+    let block = page.split("```text").find(|b| b.contains("\"CHRPACK\""));
+    let block = block.unwrap().split("```").next().unwrap();
+    let is_byte = |word: &&str| word.len() == 2 && word.bytes().all(|b| b.is_ascii_hexdigit());
+    let bytes: Vec<u8> = block
+        .lines()
+        .flat_map(|line| line.split(' ').take_while(is_byte))
+        .map(|byte| u8::from_str_radix(byte, 16).unwrap())
+        .collect();
+
+    let mut graph = Graph::directed();
+    graph.add_node("a").unwrap();
+    let root = graph.commit("one");
+    let mut graph = root.branch();
+    graph.add_node("b").unwrap();
+    let tip = graph.commit("two");
+    let objects = packs::read(&bytes);
+    let ids: Vec<CommitId> = objects.iter().map(|object| object.id).collect();
+    assert_eq!(ids, [root.commit_id(), tip.commit_id()]);
+    assert_eq!(packs::write(&objects), bytes);
+
+    let tmp = TempDir::new("pack-doc");
+    let repo = Repository::init(tmp.path("repo")).unwrap();
+    std::fs::create_dir(repo.path().join("packs")).unwrap();
+    let name = format!("{:032x}.pack", 1);
+    std::fs::write(repo.path().join("packs").join(name), &bytes).unwrap();
+    assert_eq!(repo.load(ids[1]).unwrap().to_bytes(), tip.to_bytes());
+    assert!(repo.verify(Some(ids[1])).unwrap().is_ok());
+}

@@ -3365,7 +3365,8 @@ class Repairs(RepoTest):
         self.assertEqual(report, repo.verify(commit_id=tip.commit_id))
         self.assertEqual(
             repr(report),
-            "VerifyReport(intact=3, missing=<0 commits>, damaged=<1 commits>, refs=<2 refs>, files=<0 files>)",
+            "VerifyReport(intact=3, missing=<0 commits>, damaged=<1 commits>, refs=<2 refs>, "
+            "damaged_refs=<0 refs>, files=<0 files>)",
         )
         for source in (tip, copy):
             with self.subTest(source=type(source)):
@@ -3375,6 +3376,47 @@ class Repairs(RepoTest):
                 self.assertTrue(done.left.ok)
         self.assertEqual(path.read_bytes(), object_file(copy, side.commit_id).read_bytes())
         self.assertFalse(repo.repair(base).mended)
+
+    def test_commits_that_no_ref_reaches(self) -> None:
+        repo = self.repo()
+        tip = repo.publish("main", cg.Graph().commit("main"), base=None)
+        lost = repo.store(tip.branch().commit("lost"))
+        object_file(repo, lost).write_bytes(b"")
+        self.assertTrue(repo.verify().ok)
+        looked: list[int] = []
+        report = repo.verify(unreachable=True, progress=looked.append)
+        self.assertEqual((report.ok, report.intact, list(report.damaged), report.refs), (False, 1, [lost], {}))
+        self.assertEqual(looked, [1, 2])
+        with self.assertRaisesRegex(cg.SnapshotFormatError, lost):
+            repo.gc()
+        with self.assertRaisesRegex(cg.InvalidValueError, "exclude each other"):
+            repo.verify(commit_id=lost, unreachable=True)
+        path = str(repo.path)
+        self.assertEqual(run_command("verify", path)[0], 0)
+        status, out, _ = run_command("verify", path, "--unreachable")
+        self.assertEqual((status, out.split()[:2]), (1, ["damaged", lost]))
+        self.assertEqual(run_command("verify", path, "--unreachable", "--commit", lost)[0], 2)
+
+    def test_damaged_refs(self) -> None:
+        repo = self.repo()
+        tip = repo.publish("main", cg.Graph().commit("main"), base=None).commit_id
+        for name in ("one", "two"):
+            repo.update_ref(name, tip, expected=None)
+            (repo.path / "refs" / name).write_text("?")
+        report = repo.verify()
+        self.assertEqual((report.ok, report.intact, list(report.damaged_refs)), (False, 1, ["one", "two"]))
+        self.assertIn("damaged_refs=<2 refs>", repr(report))
+        self.assertEqual(copy.deepcopy(report), report)
+        self.assertEqual(repo.repair(cg.Graph().commit("main")).left, report)
+        with self.assertRaisesRegex(cg.SnapshotFormatError, "one"):
+            repo.gc()
+        status, out, _ = run_command("verify", str(repo.path))
+        lines = out.splitlines()
+        self.assertEqual((status, len(lines)), (1, 3))
+        self.assertTrue(lines[0].startswith("damaged ref one "), lines)
+        self.assertEqual(lines[2], "1 intact commit, 0 missing, 0 damaged, 2 damaged refs")
+        done = json.loads(run_command("verify", str(repo.path), "--json")[1])
+        self.assertEqual(done["damaged_refs"], report.damaged_refs)
 
     def test_a_server_with_a_damaged_repository(self) -> None:
         line = history(4, 9)
@@ -3422,6 +3464,77 @@ class Repairs(RepoTest):
                 repo.verify(progress=cancel)
 
 
+def run_command(*args: str, terminal: bool = False) -> tuple[int, str, str]:
+    """The exit status, the output and the errors of a command that runs in this process."""
+    out, err = io.StringIO(), io.StringIO()
+    err.isatty = lambda: terminal  # type: ignore[method-assign]
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        status = command_line.main(args)
+    return status, out.getvalue(), err.getvalue()
+
+
+class Progress(RepoTest):
+    def test_functions_tell_how_far_they_are(self) -> None:
+        repo = self.repo()
+        for version in history(5, 6):
+            tip = repo.store(version)
+        repo.update_ref("main", tip, expected=None)
+        count = len(stored(repo))
+        copy = repo.clone_to(self.root / "copy")
+        calls: dict[str, Callable[..., Any]] = {
+            "gc": repo.gc,
+            "repair": lambda **progress: repo.repair(copy, **progress),
+            "pack": lambda **progress: repo.pack(min_age_seconds=0, **progress),
+        }
+        for name, call in calls.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(TypeError, "progress must be a function, not int"):
+                    call(progress=3)
+
+                def stop(done: int) -> None:
+                    raise KeyError(done)
+
+                with self.assertRaises(KeyError):
+                    call(progress=stop)
+                self.assertEqual(len(stored(repo)), count)
+                told: list[int] = []
+                call(progress=told.append)
+                self.assertEqual((told, told[-1]), (sorted(set(told)), count))
+
+    def test_commands_write_to_a_terminal_only(self) -> None:
+        repo = self.repo()
+        repo.publish("main", history(5, 6)[-1], base=None)
+        copy = str(repo.clone_to(self.root / "copy").path)
+        path = str(repo.path)
+        commands = {
+            "read": ("gc", path),
+            "looked at": ("repair", path, copy),
+            "packed": ("pack", path, "--min-age", "0"),
+        }
+        with mock.patch.object(command_line, "_PROGRESS_SECONDS", 0.0):
+            self.assertEqual(run_command("verify", path)[2], "")
+            for what, command in {**commands, "looked at ": ("verify", path)}.items():
+                with self.subTest(command[0]):
+                    status, out, err = run_command(*command, "--json", terminal=True)
+                    self.assertEqual(status, 0, err)
+                    self.assertTrue(json.loads(out))
+                    self.assertRegex(err.splitlines()[0], rf"^{what.strip()} \d+ commits? so far$")
+        with mock.patch.object(command_line, "_PROGRESS_SECONDS", 3600.0):
+            self.assertEqual(run_command("verify", path, terminal=True)[2], "")
+
+    def test_many_loose_commits_are_worth_a_word(self) -> None:
+        repo = self.repo()
+        repo.publish("main", history(5, 6)[-1], base=None)
+        count = len(stored(repo))
+        self.assertEqual(repo.gc().loose, count)
+        self.assertNotIn("run `pack`", run_command("gc", str(repo.path))[1])
+        with mock.patch.object(command_line, "_MANY_FILES", count):
+            self.assertIn(f"{count} commits in files of their own: run `pack`", run_command("gc", str(repo.path))[1])
+            repo.pack(min_age_seconds=0)
+            self.assertEqual(repo.gc().loose, 0)
+            self.assertNotIn("run `pack`", run_command("gc", str(repo.path))[1])
+
+
 def pack_entries(pack: pathlib.Path) -> dict[str, tuple[int, bytes]]:
     """The time and the bytes of every object in a pack, read as docs/format.md describes it."""
     data = pack.read_bytes()
@@ -3452,7 +3565,7 @@ class Packs(RepoTest):
         young = repo.pack()
         self.assertEqual((young.packed, young.joined, young.packs), (0, 0, 0))
         report = repo.pack(min_age_seconds=0)
-        self.assertEqual(repr(report), f"PackReport(packed={len(before)}, joined=0, packs=1)")
+        self.assertEqual(repr(report), f"PackReport(packed={len(before)}, joined=0, packs=1, left=0)")
         self.assertNotEqual(report, young)
         self.assertEqual(repo.pack(min_age_seconds=0), repo.pack(min_age_seconds=0))
         self.assertEqual(stored(repo), set())
@@ -3535,7 +3648,7 @@ class Packs(RepoTest):
         self.assertEqual(
             run("pack", path, "--min-age", "0"), f"packed {count} commits and joined 0 packs; 1 pack now\n"
         )
-        self.assertEqual(json.loads(run("pack", path, "--json")), {"packed": 0, "joined": 0, "packs": 1})
+        self.assertEqual(json.loads(run("pack", path, "--json")), {"packed": 0, "joined": 0, "packs": 1, "left": 0})
         self.assertIn("min_age_seconds", run("pack", path, "--min-age", "-1", status=2))
         self.assertIn("error", run("pack", str(self.root / "gone"), status=1))
         (pack,) = self.packs(repo)
@@ -3579,7 +3692,7 @@ class GarbageCollection(RepoTest):
         self.assertEqual(
             repr(report),
             f"GcReport(reachable=2, recent=0, left_in_packs=0, removed=<2 commits>, freed_bytes={size}, "
-            "temporary_files=0, dry_run=False)",
+            "loose=2, temporary_files=0, dry_run=False)",
         )
         self.assertNotEqual(preview, report)
         self.assertEqual(repo.gc(min_age_seconds=0), repo.gc(min_age_seconds=0))
@@ -3785,6 +3898,7 @@ class GarbageCollection(RepoTest):
                 "left_in_packs": 0,
                 "removed": [second],
                 "freed_bytes": sizes[second],
+                "loose": 2,
                 "temporary_files": 0,
                 "dry_run": False,
             },

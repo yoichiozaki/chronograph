@@ -1386,7 +1386,7 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 Commits are never deleted on their own: those of deleted refs, of a `publish` that lost a race or failed
 after that, and of histories that `compact_ref` has shortened stay stored until `gc` runs.
 
-- `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` deletes the commits that no ref
+- `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False, progress=None)` deletes the commits that no ref
   reaches, and the temporary files that interrupted writers left behind. It returns a `GcReport`:
   the IDs `removed` (sorted), the `freed_bytes` of their objects, how many commits refs and
   `keep_commits` reach (`reachable`), how many others were kept for their age (`recent`) or
@@ -1394,7 +1394,8 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   afterwards (`loose`; with many of them, run [`pack`](#packs-for-long-histories)), and how many
   `temporary_files` were deleted.
   With `dry_run=True` it changes nothing and reports what it would delete; both wait for writers that are at work, for at most `lock_timeout` after a temporary file
-  has last changed. The same from a shell:
+  has last changed. `progress(n)` is called with the number of commits read so far, those that stay, and its
+  exception ends the call. The same from a shell:
   `python -m chronograph gc PATH [--min-age SECONDS] [--keep REF-or-COMMIT] [--dry-run] [--json]`.
 - **Pack, too.** Every commit that was stored alone is a file, and thousands of them make copies and collections
   slow. Run [`pack`](#packs-for-long-histories) from time to time, for example with `gc`: nothing else does it
@@ -1434,7 +1435,8 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
 - Every commit that stays is read and checked against its ID before the first one is deleted. If
   one is damaged (`SnapshotFormatError`) or missing (`CommitNotFoundError`), or a ref cannot be
   read, `gc` raises that error and deletes nothing, because what seems unreachable may be needed
-  for the repair. An interrupted collection leaves a complete repository, and the next one finishes
+  for the repair. That holds for young commits that no ref reaches, too: `verify(unreachable=True)` names
+  every damaged one. An interrupted collection leaves a complete repository, and the next one finishes
   its work. Only one runs at a time: another one waits for `lock_timeout` seconds and then raises
   `RepositoryLockedError`. If a crash left `gc.lock` behind, the same holds as for the
   [lock file of a ref](#repositories).
@@ -1472,19 +1474,22 @@ take much less time.
 - **Rights.** The directory `packs` belongs to whoever writes the first pack. Run `pack`, `gc` and `repair` under
   the account of the service that writes the repository, not as an administrator or under another account of a
   scheduled task. Who may not write into `packs` stores many commits as files, one by one, which takes longer.
-- `pack(*, min_age_seconds=3600.0)` is for a history that grows by a few commits at a time. It writes the
+- `pack(*, min_age_seconds=3600.0, progress=None)` is for a history that grows by a few commits at a time. It writes the
   commits that have files of their own into a new pack, except those younger than `min_age_seconds` (the
   age is that of the [garbage collection](#garbage-collection), and a commit keeps it). It returns a
   `PackReport`: how many commits it has `packed`, how many packs it has `joined` into the new one, and how many
-  `packs` there are now. Packs are joined so that each holds more commits than all smaller ones together,
+  `packs` there are now. `progress(n)` is called with the number of commits written so far. Packs are joined so that each holds more commits than all smaller ones together,
   so there are few: at most 20 for a million commits. Call it now and then, for example every hour, before `gc`.
   From a shell: `python -m chronograph pack PATH [--min-age SECONDS] [--json]`.
 - Others can read and write meanwhile, in all threads and processes, and a handle that was open before finds
   the commits in their new places. Only one of `pack`, `gc` and `repair` runs at a time
   (`RepositoryLockedError` after `lock_timeout`). A file is deleted only when the pack that holds its commit is
   safely on disk. If `pack` fails or is interrupted at any moment, everything is still there, and the next one
-  does the rest.
-- A file whose commit is damaged is not packed, and a pack with a damaged index is not joined: both
+  does the rest. A file that cannot be deleted, for example because another program has it open, stays, and
+  `left` in the report counts such files. The next run tries again.
+- **Clocks.** A commit that was stored while a clock was ahead has a time still to come, and a collection keeps it
+  as young until then. When it gets into a new pack, that time becomes now.
+- A file whose commit is damaged is not packed, unless a pack holds the commit intact, and a pack with a damaged index is not joined: both
   wait for [`repair`](#check-and-repair).
 - **Older versions.** With its first pack a repository changes its [format](format.md#packs), and versions of this
   library before 0.5 refuse it with a message that says so. That does not go back. A repository into which only a
@@ -1496,11 +1501,12 @@ A stored commit has its whole history, and `store`, `publish` and all transfers 
 first commit that is there. A disk can lose a file or change it all the same. Then these functions report
 success, and the hole stays until somebody reads that commit.
 
-- `verify(*, commit_id=None, progress=None)` reads every commit that a ref reaches, or the history of
+- `verify(*, commit_id=None, unreachable=False, progress=None)` reads every commit that a ref reaches, or the history of
   `commit_id`, and checks each: its content against its ID, its format, and whether the commits that it
   builds on are stored. It changes nothing and returns a `VerifyReport`: `ok`, the number of `intact`
   commits, the IDs that are `missing` (sorted), the `damaged` ones (a dict from the ID to what is wrong), and
-  in `refs` which refs lead to which of them. `files` names damaged files from which no commit is lost, with what is
+  in `refs` which refs lead to which of them. `damaged_refs` has the refs that hold no commit ID, with what is wrong;
+  the others are checked all the same. `files` names damaged files from which no commit is lost, with what is
   wrong: a [pack](#packs-for-long-histories) whose index is damaged or cut off (its commits are found without
   it), or a second copy of a commit that is intact elsewhere. A `commit_id` that is not stored is one that is missing.
   A check takes as long as reading all these files. `progress(n)` is called after each commit with the number
@@ -1510,9 +1516,10 @@ success, and the hole stays until somebody reads that commit.
   that leads to is neither counted nor checked until the commit is mended.
 - **What it does not check.** A commit can be intact and still not fit its parent, if a program has forged
   it: only `load` through a fresh handle tries that. Commits that no ref reaches are checked only with
-  `commit_id`. A damaged ref raises `SnapshotFormatError`, and a file that cannot be read for a reason that says
-  nothing about its content (a missing right) raises `RepositoryError`.
-- `repair(source)` puts back what `verify` finds on the histories of the refs and `source` has: another
+  `commit_id`, or all of them with `unreachable=True`: `gc` needs the young ones intact, and `repair` does not
+  mend them. A file that cannot be read for a reason that says nothing about its content (a missing right) raises
+  `RepositoryError`.
+- `repair(source, *, progress=None)` puts back what `verify` finds on the histories of the refs and `source` has: another
   `Repository`, a `RemoteRepository`, or a `Snapshot`, which has its own history. The refs of `source` do not
   matter, and it may be damaged itself, in other places. It lists the history of what is broken, so a lost
   pack comes back in a few requests and as a pack. Every commit is checked before it is written, and
@@ -1521,13 +1528,19 @@ success, and the hole stays until somebody reads that commit.
   never changed: a new one takes its place, and the damaged one is deleted then, unless it may still hold
   something that is missing. No ref moves. The `RepairReport` has the IDs in `mended`, the names of the
   replaced files in `files`, and in `left` the report of what is still missing or
-  damaged.
+  damaged. A damaged ref stays there: nobody but you knows where it has pointed. Set it again with `update_ref`
+  after its file is deleted. `progress` is that of `verify`.
 - Others can read and write during both. A repair and a garbage collection wait for each other
   (`RepositoryLockedError` after `lock_timeout`): `gc` deletes nothing while a commit that it needs is
   missing or damaged. A repair that is stopped has mended a part, and the next one does the rest.
-- From a shell: `python -m chronograph verify PATH [--commit COMMIT] [--json]` and
+- From a shell: `python -m chronograph verify PATH [--commit COMMIT | --unreachable] [--json]` and
   `python -m chronograph repair PATH SOURCE [--json]`, where `SOURCE` is a path or a URL. The exit status is 1 if
-  something is wrong and stays wrong.
+  something is wrong and stays wrong. On a terminal these two, `gc` and `pack` write every few seconds to the standard
+  error how many commits they have looked at.
+- **Backups.** `clone_to` copies a repository while others use it: every ref of the copy has its whole history. A copy
+  of the directory by other means does not promise that. During a `pack` or a `gc` it can miss the old pack, which
+  is deleted before it is read, and the new one, which was not there when the directory was listed. So copy the
+  directory only while nobody uses the repository, or run `verify` on the copy, and `repair` it from the original.
 
 ### Replication over HTTP
 

@@ -1096,6 +1096,27 @@ mod tests {
         assert!(lists <= 3, "{lists} lists");
     }
 
+    #[test]
+    fn a_handle_that_forgets_frees_what_it_knows_of_packs() {
+        use super::super::PackOptions;
+        let tmp = TempDir::new("forgets-packs");
+        let repo = Repository::init(&tmp.0).unwrap();
+        let (_, child) = two_commits();
+        repo.publish("main", &child, None).unwrap();
+        repo.pack(&PackOptions::new().with_min_age(Duration::ZERO))
+            .unwrap();
+        repo.forget();
+        repo.load(child.commit_id()).unwrap();
+        let known = Arc::downgrade(&repo.packs_at_hand().unwrap());
+        assert!(known.upgrade().is_some());
+        repo.forget();
+        assert!(known.upgrade().is_none());
+        assert_eq!(
+            repo.load(child.commit_id()).unwrap().commit_id(),
+            child.commit_id()
+        );
+    }
+
     /// Merges of merges of merges: the order is found without recursion.
     #[test]
     fn long_histories_are_ordered_on_a_small_stack() {

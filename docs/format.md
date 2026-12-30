@@ -246,7 +246,8 @@ of the trash is there, and a collection that was interrupted is finished by the 
 file was last modified tells the age of an object: storing or uploading an object again, or moving a
 ref away from it, sets that time to now. For an object in a pack it is the time that the pack records.
 To set that to now, a writer stores the object once more in a file of its own. The latest time of all
-copies counts.
+copies counts, but whoever writes a pack writes now for a time that is still to come: a commit that was stored
+while a clock was ahead would stay young until then.
 
 ### Packs
 
@@ -282,12 +283,55 @@ Integers are little-endian and have a fixed width.
 - A pack is never changed in place, not even to mend it. A new one is written, and then the old one is
   deleted.
 
+An example with two commits, stored at 1,700,000,000 seconds after 1970: the root with message `one` and node `a`,
+and `two`, which adds node `b`. All numbers are those of the table.
+
+```text
+43 48 52 50 41 43 4b 00   magic "CHRPACK" and a zero byte
+01 00                     version 1
+                          first record, from byte 10:
+55 16 5b 9a 12 f2 4b a9 34 f3 e3 ad 17 1a 58 64    the ID of the root
+80 66 3a 73 53 d3 d3 ee cc 82 bf 69 56 ae e4 27
+00 00 2a 36 fe 9c 97 17   stored at 1,700,000,000,000,000,000 nanoseconds
+29 00 00 00 00 00 00 00   41 bytes, from byte 58:
+43 48 52 43 4f 4d 49 54 01 00 00 03 6f 6e 65 00    a commit object ("CHRCOMIT", see below)
+18 43 48 52 47 52 41 50 48 01 00 01 00 03 6f 6e
+65 01 01 61 00 6c c0 dd e0
+                          second record, from byte 99:
+e9 2b a2 12 bf c8 5e 1f bc 01 e0 e1 4d f4 93 7b    the ID of the second commit
+81 09 35 df b3 73 51 04 77 55 9d ff d4 44 be 56
+00 00 2a 36 fe 9c 97 17   the same time
+39 00 00 00 00 00 00 00   57 bytes, from byte 147:
+43 48 52 43 4f 4d 49 54 01 00 01 55 16 5b 9a 12    a commit object with the ID of its parent
+f2 4b a9 34 f3 e3 ad 17 1a 58 64 80 66 3a 73 53
+d3 d3 ee cc 82 bf 69 56 ae e4 27 03 74 77 6f 00
+01 01 62 00 00 00 00 00 00
+                          index, from byte 204, sorted by ID:
+55 16 5b 9a 12 f2 4b a9 34 f3 e3 ad 17 1a 58 64    the ID of the root
+80 66 3a 73 53 d3 d3 ee cc 82 bf 69 56 ae e4 27
+3a 00 00 00 00 00 00 00   its bytes begin at 58
+29 00 00 00 00 00 00 00   41 bytes
+00 00 2a 36 fe 9c 97 17   the time
+e9 2b a2 12 bf c8 5e 1f bc 01 e0 e1 4d f4 93 7b    the ID of the second commit
+81 09 35 df b3 73 51 04 77 55 9d ff d4 44 be 56
+93 00 00 00 00 00 00 00   its bytes begin at 147
+39 00 00 00 00 00 00 00   57 bytes
+00 00 2a 36 fe 9c 97 17   the time
+                          end, from byte 316:
+cc 00 00 00 00 00 00 00   the index begins at 204
+02 00 00 00 00 00 00 00   2 objects
+69 fc d9 b9 ef ef 47 94 fa 7b 77 95 f2 ae 25 ec    SHA-256 of bytes 0 to 9 and 204 to 331
+f6 ea a8 71 95 82 54 10 0a 80 aa ce d7 c8 09 e9
+43 48 52 50 4b 45 4e 44   "CHRPKEND"
+```
+
 **Packing** (`Repository.pack`) holds `gc.lock`. It writes the objects that have files of their own and
 are old enough into a new pack, together with those of the packs that it joins, syncs it and its
 directory, and only then deletes the files: it renames each to `cdef….trash`, looks whether its time is
 still the one in the pack (if not, it stores the object in a file again), and deletes it. Then it deletes
-the packs that it has joined: the largest pack that holds at most as many objects as all smaller ones and
-the files together, and those smaller ones. So every pack that stays holds more than all smaller ones
+the packs that it has joined. A file or a pack that cannot be deleted stays, and the next run tries it again. It
+joins the largest pack that holds at most as many objects as all smaller ones and
+the files together, and those smaller ones, so every pack that stays holds more than all smaller ones
 together, and their number is logarithmic in the number of commits. A pack without an intact index is left
 alone until it is mended.
 
