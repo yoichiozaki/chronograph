@@ -4017,7 +4017,7 @@ order.
        an argument, which other users of the machine could read.
      - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
        it has seen, and sends a decision for each.
-134. **What people miss first, fourth part (0.5, #903, #904, #906).**
+134. **What people miss first, fourth part (0.5, #853, #903, #904, #906).**
      - **Rules of one's own join the fixpoint of a profile, and see its triples only.** A second program that reads the entailments could
        not feed them back: what `:uncle rdfs:range :Uncle` says about a derived `:uncle` would be missing. The relations with which the
        profiles compute stay closed, because their names and columns must be free to change. A rule that derives triples cannot
@@ -4040,3 +4040,7 @@ order.
        SHACL has no result for that. In a recursive shape, an explanation never leads back to what it explains.
      - **Imports of shapes come from the caller**, as contexts of JSON-LD do, and a missing one is told and no error, because a shapes
        graph often names a vocabulary that has no shapes. If the shapes are not well-formed, the error names what is missing.
+     - **What is known about a value that must exist is said about the restriction, not about a new individual.** The rules of OWL 2 RL
+       create none, and rules that do need not end. So `vtype(P, D, E)` says that whatever `P some D` requires is in `E`: its arguments are
+       nodes of the graph, there are finitely many, and what follows for the class is sound. These facts are no triples, so the
+       closure stays that of OWL 2 RL. What needs several values at once, or `owl:allValuesFrom`, is not followed, and the guide says so.

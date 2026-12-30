@@ -1291,6 +1291,10 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Tidied up, with the same behaviour:** repositories (`repo/`), the graph and its indexes, the walks through structure, Cypher,
   Datalog, RDF, SPARQL and the Python bindings say things once that they said several times, and long modules are several ones
   (#880 to #883, #891).
+- **More classes that can have no member**: if every member of a class needs a value (`owl:someValuesFrom`, `owl:hasValue`), the reasoner follows
+  it along subproperties, equivalent and symmetric properties and inverses, and holds the domains, ranges and disjoint classes
+  that it meets against each other. So it finds more unsatisfiable classes and more subclasses, for `repair` too. `triples()` stays the
+  closure of OWL 2 RL ([rules, and why each is sound](docs/ontology.md#class-level-rules), #853).
 - **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as
   before then. The six formats of RDF can be opened and saved (#832). Every index of the library and standing queries can follow a
   branch, the conflicts of a merge can be settled one by one, by a side or a value of your own, and half characters are refused where
