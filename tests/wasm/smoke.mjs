@@ -569,6 +569,10 @@ check("Datalog indexes follow versions and explain their facts", () => {
   assert.ok(steps.every((s) => s.kind === "rule" || s.relation === "edge"));
   const once = cg.call("datalog", { snapshot: next.snapshot, program: "w(W) :- edge(_, _, W), W >= 2." });
   assert.deepEqual(once.relations.w, [[2]]);
+  const plan = cg.call("datalog_explain", { snapshot: next.snapshot, program, run: true });
+  const reach = cg.call("datalog", { snapshot: next.snapshot, program }).relations.reach;
+  assert.deepEqual([plan.rules.length, plan.facts], [2, reach.length]);
+  assert.equal(cg.call("datalog_explain", { snapshot: next.snapshot, program }).work, null);
   assert.throws(() => cg.call("datalog", { snapshot: next.snapshot, program: "p(X) :- q(X)." }), (e) => e.name === "QuerySyntaxError" && e.details.position === 8);
   cg.release([next.snapshot], [index.index, moved.index]);
 });

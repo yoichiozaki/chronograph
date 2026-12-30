@@ -14,7 +14,7 @@ from chronograph._interop import _exact_id, _text
 from chronograph._native import Snapshot, _datalog_explain, _explain, _query
 from chronograph._types import AttrInput, AttrValue
 
-__all__ = ["PlanStep", "QueryPlan", "QueryResult", "explain", "query"]
+__all__ = ["DatalogPlan", "PlanStep", "QueryPlan", "QueryResult", "RulePlan", "datalog_explain", "explain", "query"]
 
 
 def _index(names: tuple[str, ...], name: str, kind: str) -> int:
