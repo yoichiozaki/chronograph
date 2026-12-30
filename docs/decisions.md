@@ -4085,3 +4085,15 @@ order.
        bytes of an object are what its ID is made of.
      - Rejected: packing by itself after every so many commits (a `publish` would sometimes take seconds, in a process that did not ask for
        it), a file per ref (commits belong to many), a database file (a lock for every reader, or a dependency).
+136. **Clients speak TLS with a library that is there already, and servers can refuse a push (0.5, #957).**
+     - **The core has a trait for connections and no TLS.** A TLS crate would be in every wheel, with updates of its own for every hole that is
+       found. Python has OpenSSL and the certificates of the system, and applications in Rust have chosen a library. HTTP, its limits
+       and its timeouts stay in the core, whoever opens the connection. The server goes on without TLS: certificates, their renewal and
+       old clients are what proxies are for.
+     - **No option turns the check of certificates off.** Whoever needs that can write it: `context` is an `ssl.SSLContext`.
+     - **A push is judged before the ref is locked**, so that a check that takes long keeps nobody else from pushing, and again if the ref has
+       moved. Nothing is sent to the client meanwhile. Interim responses (`102`) would keep the connection of our client alive but not that
+       of the proxies between, whose timeouts have to be set all the same.
+     - **Only a judgment refuses.** A `ValueError` or an error of the library about the graph is one, and its text goes to the client. Everything else that
+       a check raises is a mistake of the server's owner: the ref stays, the text stays on the server, and the client learns
+       only that the check failed.
