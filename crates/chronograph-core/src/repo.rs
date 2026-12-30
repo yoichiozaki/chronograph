@@ -66,6 +66,7 @@ use crate::error::{Error, Result};
 #[cfg(doc)]
 use crate::graph::Snapshot;
 
+mod copies;
 mod files;
 mod gc;
 mod object;

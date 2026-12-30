@@ -4530,14 +4530,18 @@ fn damaged_and_cut_packs_are_read_as_far_as_they_go_and_mended() {
                 places.push(at);
             }
         }
-        // Without an intact index, the ID and the length in front of an object must be right, too.
-        let indexed = !places.iter().any(|&at| at < 10 || at >= index);
+        // Without an intact index, the end of an object is where its length says or the next one begins, and
+        // that of the last one where the end of the file says.
+        let intact = |part: std::ops::Range<usize>| !places.iter().any(|at| part.contains(at));
+        let indexed = intact(0..10) && intact(index..whole.len());
+        let tail = whole.len() - 64;
         let left = objects.iter().zip(&ends).filter(|(object, begin)| {
             let (from, to) = (**begin, **begin + 48 + object.bytes.len());
-            let time = from + 32..from + 40;
-            !places.iter().any(|at| {
-                (from..to).contains(at) && !time.contains(at) && !(indexed && *at < from + 48)
-            })
+            let next = match to == index {
+                true => intact(tail..tail + 8) && intact(tail + 48..whole.len()),
+                false => intact(to + 48..to + 56),
+            };
+            intact(from + 48..to) && (indexed || intact(from + 40..from + 48) || next)
         });
         let left = left.map(|(object, _)| object.id).collect();
         cases.push((format!("bits at {places:?}"), bytes, left));
@@ -4587,6 +4591,13 @@ fn damaged_and_cut_packs_are_read_as_far_as_they_go_and_mended() {
             pack(&handle);
             let after = fresh(&repo).verify(None).unwrap();
             assert_eq!(after.intact, report.intact, "{what}");
+            // A repair without a good source loses nothing of what is still there.
+            handle.repair(&empty).unwrap();
+            for id in &left {
+                let found = fresh(&repo).verify(Some(*id)).unwrap();
+                let damaged = found.damaged.iter().any(|(d, _)| d == id);
+                assert!(!damaged && !found.missing.contains(id), "{what}: {id}");
+            }
             let report = handle.repair(&source).unwrap();
             assert!(report.left.is_ok(), "{what}: {report:?}");
         }
@@ -4598,7 +4609,7 @@ fn damaged_and_cut_packs_are_read_as_far_as_they_go_and_mended() {
             fresh(&repo).load(tip.commit_id()).unwrap().to_bytes(),
             tip.to_bytes()
         );
-        // An object whose ID was damaged can be left under the wrong one, as garbage.
+        // What is left of a damaged object can have an ID of its own, as garbage.
         let ids: BTreeSet<CommitId> = line.iter().map(Snapshot::commit_id).collect();
         let removed = collect(&handle).unwrap().removed;
         assert!(removed.iter().all(|id| !ids.contains(id)), "{what}");

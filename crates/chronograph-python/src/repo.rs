@@ -167,14 +167,15 @@ impl PyRepository {
 
     /// Whether commit ``commit_id`` (and therefore its whole history) is stored. This looks at the
     /// disk, not at what the handle remembers: False once ``gc``, in any process, has deleted the
-    /// commit, also when ``load`` still returns it from memory. The lookup runs with the
+    /// commit, also when ``load`` still returns it from memory. ``RepositoryError``, as from ``load``, if a
+    /// pack that may hold the commit cannot be read. The lookup runs with the
     /// interpreter detached.
     fn __contains__(&self, py: Python<'_>, commit_id: &Bound<'_, PyAny>) -> PyResult<bool> {
         let Some(id) = commit_id_in(commit_id)? else {
             return Ok(false);
         };
         let repo = &self.inner;
-        py.compute(move || repo.contains(id))
+        py.compute(move || repo.try_contains(id)).py()
     }
 
     /// Stores the commits of ``snapshot``'s history that are not stored yet, with those of the

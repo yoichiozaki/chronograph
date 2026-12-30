@@ -7,14 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard};
 use std::time::SystemTime;
 
-use super::files::{
-    Unwritten, io_error, read_retrying, sync_dir, try_create_dirs, try_write_atomic,
-};
+use super::copies::{Copies, Stored, Turns};
+use super::files::{Unwritten, io_error, sync_dir, try_create_dirs, try_write_atomic};
 use super::object::{
-    Object, decode_object, encode_object, known_id, known_links, links_in, read_header, remake,
-    sha256, verify_object,
+    Object, decode_object, encode_object, known_id, known_links, links_in, remake, sha256,
+    verify_object,
 };
-use super::pack::{Entry as Place, Pack, PackWriter, copies_in, same_packs};
+use super::pack::{Pack, PackWriter, copies_in};
 use super::{COLLECTED_ATTEMPTS, CommitId, Links, Repository, publish::again, transfer::walk_page};
 use crate::cancel::{self, Aside, poll};
 use crate::codec::invalid;
@@ -71,35 +70,6 @@ impl<K: Copy + Eq + Hash> Bases<K> {
 /// From how many commits on, storing them together writes a pack: with one sync instead of two for each.
 pub(super) const PACKED_AT_ONCE: usize = 64;
 
-/// A copy of an object.
-pub(super) enum Stored<'a> {
-    File(&'a Path),
-    Packed(&'a Pack, Place),
-}
-
-impl Stored<'_> {
-    pub(super) fn path(&self) -> &Path {
-        match self {
-            Stored::File(path) => path,
-            Stored::Packed(pack, _) => &pack.path,
-        }
-    }
-
-    pub(super) fn read(&self) -> io::Result<Vec<u8>> {
-        match self {
-            Stored::File(path) => read_retrying(path),
-            Stored::Packed(pack, at) => pack.read(*at),
-        }
-    }
-
-    fn read_header(&self) -> io::Result<Vec<u8>> {
-        match self {
-            Stored::File(path) => read_header(path),
-            Stored::Packed(pack, at) => pack.read_header(*at),
-        }
-    }
-}
-
 /// One commit as stored in a repository (see [`Repository::log`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -135,10 +105,16 @@ impl Repository {
 
     /// Whether the commit (and therefore its whole history) is stored. This looks at the disk, not
     /// at what the handle remembers, so it is `false` once a collection has deleted the commit,
-    /// also when [`Repository::load`] still returns it from memory. It forgets nothing.
+    /// also when [`Repository::load`] still returns it from memory. It forgets nothing. `false` as well if that
+    /// cannot be found out: [`Repository::try_contains`] tells the two apart.
     pub fn contains(&self, id: CommitId) -> bool {
-        self.trashed(id, None)
-            .is_ok_and(|trashed| trashed.is_some())
+        self.try_contains(id).unwrap_or(false)
+    }
+
+    /// [`Repository::contains`], or the error that [`Repository::load`] gives if the commit is in no place that
+    /// can be read and there is a pack that cannot (a missing right, or a format to come).
+    pub fn try_contains(&self, id: CommitId) -> Result<bool> {
+        Ok(self.trashed(id, None)?.is_some())
     }
 
     /// Whether each of `ids` is stored, as [`Repository::contains`] says it, but without a new look for
@@ -158,7 +134,7 @@ impl Repository {
             }
             packs = now;
         }
-        Ok(ids.iter().map(|&id| self.contains(id)).collect())
+        ids.iter().map(|&id| self.try_contains(id)).collect()
     }
 
     /// Whether object `id` is stored outside of the trash.
@@ -178,33 +154,21 @@ impl Repository {
         let mut unknown = None;
         let links = |c: CommitId| {
             let nowhere = || Error::CommitNotFound(c.to_string());
-            let mut before = None;
-            for _ in 0..COLLECTED_ATTEMPTS {
-                if self.object_path(c).is_file() {
-                    return Ok(None);
-                }
-                let looked = packs.map_or_else(|| self.packs_with(c), |packs| Ok(packs.clone()));
-                let looked = looked.map_err(|e| {
-                    unknown = Some(e);
-                    nowhere()
-                })?;
-                let packed = copies_in(&looked, c).into_iter().next();
-                if packed.is_some_and(|(pack, _)| !pack.trash) {
-                    return Ok(None);
-                }
-                let header = match (read_header(&self.trash_path(c)), packed) {
-                    (Err(_), Some((pack, at))) => pack.read_header(at),
-                    (header, _) => header,
-                };
-                match header {
-                    Ok(header) => return links_in(c, &header).map(Some),
-                    // Stored again between the two looks.
-                    Err(_) if self.is_outside(c).unwrap_or(false) => return Ok(None),
-                    Err(_) if packs.is_some() || same_packs(before.as_ref(), &looked) => break,
-                    Err(_) => before = Some(looked), // It can have moved.
-                }
-            }
-            Err(nowhere())
+            let found = Copies::new(self, c)
+                .with_packs(packs)
+                .search(|copy, trash| {
+                    if !trash {
+                        return copy.exists().then_some(None);
+                    }
+                    let header = copy.read_header().ok()?;
+                    links_in(c, &header).ok().map(Some)
+                });
+            let found = found.map_err(|e| {
+                unknown = Some(e);
+                nowhere()
+            })?;
+            let links = found.ok_or_else(nowhere)?;
+            links.map(|links| self.agreed(c, links)).transpose()
         };
         let trashed = oldest_first(&[id], links, cyclic).ok();
         unknown.map_or(Ok(trashed), Err)
@@ -258,7 +222,9 @@ impl Repository {
     /// stored all the same (`true`).
     pub(super) fn touch(&self, id: CommitId) -> Result<bool> {
         let path = self.object_path(id);
+        let mut turns = Turns::new();
         while self.secure(id)? {
+            turns.go_on(&path, "others move the commit faster than it can be used")?;
             #[cfg(test)]
             super::tests::step("touch: found");
             let mut options = OpenOptions::new();
@@ -288,17 +254,22 @@ impl Repository {
                     use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
                     let dir = self.make_fan_out(&path)?;
                     let written =
-                        dir.and_then(|()| self.try_write_new(&path, links, &bytes, false));
+                        dir.and_then(|()| self.try_write_new(&path, links, &bytes, false, None));
                     return match written {
                         Err(Unwritten {
                             kind: Some(PermissionDenied | ReadOnlyFilesystem),
                             ..
                         }) => Ok(true),
-                        // What it links to is deleted since.
+                        // What it links to is deleted since, unless the disk has lost it.
                         Err(Unwritten {
                             error: Error::CommitNotFound(_),
                             ..
-                        }) => continue,
+                        }) => {
+                            if self.has_hole(id, links)? {
+                                return Ok(true);
+                            }
+                            continue;
+                        }
                         written => written.map(|()| true).map_err(|e| e.error),
                     };
                 }
@@ -308,51 +279,60 @@ impl Repository {
         Ok(false)
     }
 
-    /// Reads object `id` with `read`: from its file, from a pack, or from the trash if it is only there. It
-    /// can be moved in between, so the first places are tried again, and all of them for as long as others
-    /// replace packs. If a copy cannot be read, another one can be as good.
+    /// Whether something that commit `id` links to is nowhere although the commit is there. A garbage
+    /// collection never leaves that behind.
+    fn has_hole(&self, id: CommitId, links: Links) -> Result<bool> {
+        for link in links.iter() {
+            if !self.try_contains(link)? {
+                return self.is_outside(id);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Makes commit `id`, whose file in the trash is about to be deleted and has this `time`, keep it: if it is
+    /// in packs that say that it is older, it gets a file with that time. (Only for who holds `gc.lock`.)
+    pub(super) fn keep_time(&self, id: CommitId, time: SystemTime) -> Result<()> {
+        let path = self.object_path(id);
+        let packs = self.packs_with(id)?;
+        let packed = copies_in(&packs, id).into_iter().filter(|c| !c.0.trash);
+        let latest = packed.map(|(_, entry)| entry.time()).max();
+        if latest.is_none_or(|latest| latest >= time) || path.is_file() {
+            return Ok(());
+        }
+        let bytes = self.read_checked(id)?;
+        let links = links_in(id, &bytes)?;
+        let written = self.make_fan_out(&path)?;
+        let written =
+            written.and_then(|()| self.try_write_new(&path, links, &bytes, true, Some(time)));
+        match written {
+            Err(Unwritten {
+                error: Error::CommitNotFound(_),
+                ..
+            }) if self.has_hole(id, links)? => Ok(()),
+            written => written.map_err(|e| e.error),
+        }
+    }
+
+    /// Reads object `id` with `read`, in the order of [`Copies::search`]. If a copy cannot be read, another
+    /// one can be as good.
     fn find_object<T>(
         &self,
         id: CommitId,
         read: impl Fn(Stored<'_>) -> Result<Option<T>>,
     ) -> Result<T> {
         let mut failed = None;
-        let mut found = |copy: Stored<'_>| {
+        let found = Copies::new(self, id).search(|copy, _trash| {
+            #[cfg(test)]
+            if !_trash && matches!(copy, Stored::File(_)) {
+                super::tests::step("find");
+            }
             read(copy).unwrap_or_else(|e| {
                 failed.get_or_insert(e);
                 None
             })
-        };
-        let object = self.object_path(id);
-        let mut before = None;
-        for _ in 0..COLLECTED_ATTEMPTS {
-            #[cfg(test)]
-            super::tests::step("find");
-            if let Some(found) = found(Stored::File(&object)) {
-                return Ok(found);
-            }
-            let packs = self.packs_with(id)?;
-            let copies = copies_in(&packs, id);
-            let packed = |trash| copies.iter().filter(move |copy| copy.0.trash == trash);
-            for &(pack, at) in packed(false) {
-                if let Some(found) = found(Stored::Packed(pack, at)) {
-                    return Ok(found);
-                }
-            }
-            if same_packs(before.as_ref(), &packs) {
-                break;
-            }
-            if let Some(found) = found(Stored::File(&self.trash_path(id))) {
-                return Ok(found);
-            }
-            for &(pack, at) in packed(true) {
-                if let Some(found) = found(Stored::Packed(pack, at)) {
-                    return Ok(found);
-                }
-            }
-            before = Some(packs);
-        }
-        Err(failed.unwrap_or_else(|| self.not_stored(id)))
+        })?;
+        found.ok_or_else(|| failed.unwrap_or_else(|| self.not_stored(id)))
     }
 
     /// The bytes of object `id`, not checked.
@@ -382,8 +362,27 @@ impl Repository {
     /// The links of stored commit `id`, read from the object's header alone (objects are
     /// checked when they are stored, and again whenever they are read in full).
     pub(super) fn links_of(&self, id: CommitId) -> Result<Links> {
-        let read = |copy: Stored<'_>| unless_gone(copy.path(), copy.read_header());
-        links_in(id, &self.find_object(id, read)?)
+        let links = self.find_object(id, |copy| {
+            let header = unless_gone(copy.path(), copy.read_header())?;
+            header.map(|header| links_in(id, &header)).transpose()
+        })?;
+        self.agreed(id, links)
+    }
+
+    /// `links`, which the header of one copy of commit `id` gives, unless that of another copy in a pack gives
+    /// others: then one of them is damaged, and an intact copy says which.
+    fn agreed(&self, id: CommitId, links: Links) -> Result<Links> {
+        // (Without a list there is no copy to compare with.)
+        let packs = self.packs_at_hand().unwrap_or_default();
+        let agrees = |(pack, at): (&Pack, _)| {
+            let header = pack.read_header(at).ok();
+            let other = header.and_then(|header| links_in(id, &header).ok());
+            other.is_none_or(|other| other == links)
+        };
+        if copies_in(&packs, id).into_iter().all(agrees) {
+            return Ok(links);
+        }
+        links_in(id, &self.read_checked(id)?)
     }
 
     /// Writes object `id` and returns once it is durable. `CommitNotFound` if a commit it links
@@ -399,7 +398,7 @@ impl Repository {
             return sync_dir(&self.packs_dir());
         }
         let written = self.make_fan_out(&path)?;
-        let written = written.and_then(|()| self.try_write_new(&path, links, bytes, true));
+        let written = written.and_then(|()| self.try_write_new(&path, links, bytes, true, None));
         written.map_err(|e| e.error)
     }
 
@@ -439,9 +438,10 @@ impl Repository {
         links: Links,
         bytes: &[u8],
         keep_existing: bool,
+        time: Option<SystemTime>,
     ) -> std::result::Result<(), Unwritten> {
         let ready = || links.iter().try_for_each(|link| self.require(link));
-        let written = try_write_atomic(path, bytes, keep_existing, ready, || Ok(()))?;
+        let written = try_write_atomic(path, bytes, keep_existing, time, ready, || Ok(()))?;
         match written {
             true => Ok(()),
             false => Err(Unwritten::new(path, io::ErrorKind::IsADirectory.into())),
@@ -772,7 +772,7 @@ impl Repository {
     /// Needs constant space down to the first merge. `InvalidFormat` if corrupted headers lead
     /// round in circles.
     pub fn is_ancestor(&self, ancestor: CommitId, descendant: CommitId) -> Result<bool> {
-        if !self.contains(ancestor) {
+        if !self.try_contains(ancestor)? {
             return Err(self.not_stored(ancestor));
         }
         let mut walk = Walk::default();
@@ -827,15 +827,34 @@ impl Repository {
     }
 
     fn write_received(&self, objects: &[(CommitId, &[u8])]) -> Result<()> {
-        if objects.len() < PACKED_AT_ONCE {
-            return (objects.iter()).try_for_each(|(id, bytes)| self.receive_object(*id, bytes));
+        if let &[(id, bytes)] = objects {
+            return self.receive_object(id, bytes);
         }
         let ids: Vec<CommitId> = objects.iter().map(|&(id, _)| id).collect();
-        let mut new = Vec::new();
-        for (&(id, bytes), there) in objects.iter().zip(self.contains_all(&ids)?) {
+        let there = self.contains_all(&ids)?;
+        let mut checked = Vec::with_capacity(objects.len());
+        for (&(id, bytes), &there) in objects.iter().zip(&there) {
             poll();
-            if !there || !self.touch(id)? {
-                new.push((id, verify_object(id, bytes)?, bytes));
+            // (Nobody has to send again, and intact, what is there.)
+            checked.push(match verify_object(id, bytes) {
+                Err(_) if there => None,
+                links => Some(links?),
+            });
+        }
+        // What one of them links to is as young as that one, so only the others have to become young. For
+        // each of those in a pack, that takes a file.
+        let linked: HashSet<CommitId> = checked.iter().flatten().flat_map(|l| l.iter()).collect();
+        let mut new = Vec::new();
+        for ((&(id, bytes), there), links) in objects.iter().zip(there).zip(checked) {
+            poll();
+            let stays = there
+                && match linked.contains(&id) {
+                    true => self.secure(id)?,
+                    false => self.touch(id)?,
+                };
+            if !stays {
+                let links = links.map_or_else(|| verify_object(id, bytes), Ok)?;
+                new.push((id, links, bytes));
             }
         }
         if new.len() < PACKED_AT_ONCE {

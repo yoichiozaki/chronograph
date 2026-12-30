@@ -115,9 +115,7 @@ impl Repository {
     /// repository that exists). The new handle has this handle's lock timeout, which already
     /// applies to the ref updates of the copy.
     pub fn clone_to(&self, path: impl AsRef<Path>) -> Result<Repository> {
-        let dest = Repository::init(path)?.with_lock_timeout(self.lock_timeout);
-        dest.copy_refs_from(self)?;
-        Ok(dest)
+        Repository::clone_from_with_lock_timeout(self, path, Some(self.lock_timeout))
     }
 
     /// Creates (or opens) the repository at `path` and copies every ref of `remote` with its

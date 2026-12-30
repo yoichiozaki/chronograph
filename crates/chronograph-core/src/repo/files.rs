@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::check_ref_name;
+use super::copies::Turns;
 use crate::cancel::{self, Aside};
 use crate::error::{Error, Result};
 
@@ -52,7 +53,7 @@ fn temp_path(path: &Path) -> PathBuf {
 /// another writer, or a stale file); returns its path and the open file. A name that is taken is
 /// never touched.
 pub(super) fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
-    let mut attempts = 0;
+    let mut turns = Turns::new();
     loop {
         #[cfg(test)]
         let tmp = super::tests::forced_temp_name().unwrap_or_else(|| temp_path(path));
@@ -60,9 +61,7 @@ pub(super) fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
         let tmp = temp_path(path);
         match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(file) => return Ok((tmp, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 100 => {
-                attempts += 1;
-            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && turns.again() => {}
             Err(e) => return Err(e),
         }
     }
@@ -215,7 +214,7 @@ pub(super) fn write_atomic(
     ready: impl Fn() -> Result<()>,
     last: impl FnMut() -> Result<()>,
 ) -> Result<bool> {
-    try_write_atomic(path, data, keep_existing, ready, last).map_err(|e| e.error)
+    try_write_atomic(path, data, keep_existing, None, ready, last).map_err(|e| e.error)
 }
 
 /// Why a file was not written.
@@ -240,17 +239,18 @@ impl From<Error> for Unwritten {
     }
 }
 
-/// [`write_atomic`] for callers that act on the kind of the error.
+/// [`write_atomic`] for callers that act on the kind of the error, or give the file a `time`.
 pub(super) fn try_write_atomic(
     path: &Path,
     data: &[u8],
     keep_existing: bool,
+    time: Option<SystemTime>,
     ready: impl Fn() -> Result<()>,
     mut last: impl FnMut() -> Result<()>,
 ) -> std::result::Result<bool, Unwritten> {
     let _finish = Aside::new();
     let dir = parent_dir(path);
-    let mut restarts = 0;
+    let mut turns = Turns::new();
     loop {
         // Only a temporary file this call created is ever removed.
         let (tmp, mut file) = create_temp(path).map_err(|e| Unwritten::new(dir, e))?;
@@ -260,7 +260,9 @@ pub(super) fn try_write_atomic(
             #[cfg(test)]
             super::tests::step("write: ready");
             let written = file.write_all(data).and_then(|()| {
-                if cfg!(not(unix)) && !keep_existing {
+                if let Some(time) = time {
+                    file.set_modified(time)?;
+                } else if cfg!(not(unix)) && !keep_existing {
                     // Readers tell it from the file it replaces by this time (see [`RefFile`]). The
                     // file system takes it from a clock that stands still for milliseconds.
                     let _ = file.set_modified(SystemTime::now());
@@ -303,9 +305,7 @@ pub(super) fn try_write_atomic(
                 let _ = fs::remove_file(&tmp);
                 return Err(e);
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !tmp.exists() && restarts < 100 => {
-                restarts += 1;
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !tmp.exists() && turns.again() => {}
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
                 return match e.kind() {

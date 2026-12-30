@@ -18,6 +18,8 @@ thread_local! {
     static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     pub(super) static FORCED_TEMP: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     static ON_STEP: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    /// How often the packs were listed.
+    pub(super) static LISTS: Cell<usize> = const { Cell::new(0) };
     pub(super) static LOOKS: Cell<bool> = const { Cell::new(false) };
 }
 

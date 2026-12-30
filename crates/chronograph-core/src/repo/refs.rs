@@ -7,6 +7,7 @@ use std::time::Duration;
 #[cfg(not(unix))]
 use std::time::SystemTime;
 
+use super::copies::Turns;
 use super::files::{
     Held, LockFile, Patience, clear_dirs, deleting, entries_in, io_error, name_below, no_directory,
     read_entries, remove_empty_dir, retrying, sync_dir, try_create_dirs, write_atomic,
@@ -17,9 +18,6 @@ use crate::codec::invalid;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
-/// How often [`Repository::look_up`] looks at a ref that moves whenever it looks. Moving a ref takes
-/// much longer than a look, so this many are never needed; but a look has to end.
-const REF_LOOKS: usize = 100;
 /// How many refs [`Repository::refs`] looks at together. On POSIX, their files are open meanwhile.
 const REFS_AT_ONCE: usize = if cfg!(unix) { 16 } else { 256 };
 
@@ -174,16 +172,9 @@ impl Repository {
         // Where the file system ignores case, a file opens under every spelling of its name. So ask
         // how it is spelled, and then read it again: if others have deleted or replaced it
         // meanwhile, the answer was about another file, or about none.
-        let mut looks = 0;
+        let mut turns = Turns::new();
         while let Some((_, path, _)) = files.first() {
-            if looks == REF_LOOKS {
-                return Err(Error::Io {
-                    path: path.display().to_string(),
-                    message: "the ref moves faster than it can be read".into(),
-                    raw_os_error: None,
-                });
-            }
-            looks += 1;
+            turns.go_on(path, "the ref moves faster than it can be read")?;
             #[cfg(test)]
             super::tests::look("read");
             let mut listed = HashMap::new();
@@ -283,16 +274,14 @@ impl Repository {
     /// that rather than something else. Empty directories left behind are no obstacle and are
     /// removed.
     fn obstacle(&self, name: &str) -> Result<Option<Obstacle>> {
-        for _ in 0..REF_LOOKS {
+        let mut turns = Turns::new();
+        loop {
+            let why = format!("the refs around {name:?} move faster than they can be read");
+            turns.go_on(&self.root.join("refs"), &why)?;
             if let Some(found) = self.look_around(name)? {
                 return Ok(found);
             }
         }
-        Err(Error::Io {
-            path: self.root.join("refs").display().to_string(),
-            message: format!("the refs around {name:?} move faster than they can be read"),
-            raw_os_error: None,
-        })
     }
 
     /// [`Repository::obstacle`], or `None` if what is in the way does not have the name under which it
@@ -518,7 +507,7 @@ impl Repository {
     ) -> Result<Attempt> {
         let path = self.ref_path(name)?;
         if let Some(id) = new
-            && !self.contains(id)
+            && !self.try_contains(id)?
         {
             return Err(self.not_stored(id));
         }

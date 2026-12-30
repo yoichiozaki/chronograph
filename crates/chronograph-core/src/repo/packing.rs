@@ -342,8 +342,10 @@ impl Repository {
     fn delete_trash(&self, id: CommitId, time: SystemTime) -> Result<()> {
         let _finish = Aside::new();
         let to = self.trash_path(id);
-        if time_and_size(&to)?.is_some_and(|(now, _)| now > time) {
-            self.touch(id)?;
+        if let Some((now, _)) = time_and_size(&to)?
+            && now > time
+        {
+            self.keep_time(id, now)?;
         }
         step("pack: compared");
         match deleting(&to, || fs::remove_file(&to)) {
