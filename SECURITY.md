@@ -75,7 +75,7 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   text, so none can overflow the stack. A well-formed text can still ask for more work than you want to
   give. These limits exist: `max_solutions` ([SPARQL](docs/sparql.md)),
   `max_facts` and `max_work` ([Datalog](docs/datalog.md), [reasoners](docs/ontology.md)) and
-  `work_limit` ([RDF canonicalization](docs/rdf.md#canonicalization)); and a regular expression takes
+  `max_work` ([RDF canonicalization](docs/rdf.md#canonicalization)); and a regular expression takes
   time linear in the text that it is matched against. Cypher, SHACL validation (also of the SPARQL
   queries in a shapes graph, which run without `max_solutions`), the algorithm library and the exact
   solvers have none: evaluate what strangers write in a process of its own, with limits on memory and

@@ -36,7 +36,7 @@ const ANSWERS = {
   reasoner: (cg, index) => ({
     "entailed triples": cg.call("index_read", { index, query: "triples" }).triples,
     "inferred triples": cg.call("index_read", { index, query: "inferred" }).triples,
-    "unsatisfiable classes": cg.call("index_read", { index, query: "unsatisfiable" }).classes,
+    "unsatisfiable classes": cg.call("index_read", { index, query: "unsatisfiable_classes" }).classes,
     inconsistencies: cg.call("index_read", { index, query: "inconsistencies" }).inconsistencies,
   }),
   validator: (cg, index) => {

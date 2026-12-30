@@ -104,9 +104,9 @@ pub(crate) fn format(
     })
 }
 
-fn work_limit(a: &Args) -> Result<Option<u64>, ApiError> {
-    Ok(match a.opt("work_limit") {
-        Some(_) => Some(a.u64("work_limit")?),
+fn max_work(a: &Args) -> Result<Option<u64>, ApiError> {
+    Ok(match a.opt("max_work") {
+        Some(_) => Some(a.u64("max_work")?),
         None => None,
     })
 }
@@ -191,7 +191,7 @@ fn import_and_commit(
     let (text, format) = (a.str("data")?, format(a, "format", None)?);
     let options = ParseOptions {
         base: a.opt_str("base")?.map(str::to_owned),
-        work_limit: work_limit(a)?,
+        max_work: max_work(a)?,
         dropped,
     };
     match (format, append) {
@@ -312,7 +312,7 @@ pub(crate) fn run(
             })?;
             let options = CanonicalOptions {
                 hash,
-                work_limit: work_limit(a)?,
+                max_work: max_work(a)?,
             };
             let graph = output_graph(a)?;
             let canonical = match a.opt("snapshot") {
@@ -520,7 +520,7 @@ mod tests {
         let e = err(
             &mut s,
             &format!(
-                r#"{{"op":"rdf_canonicalize","data":"{clique}","format":"nt","work_limit":1000}}"#
+                r#"{{"op":"rdf_canonicalize","data":"{clique}","format":"nt","max_work":1000}}"#
             ),
         );
         assert_eq!(text(get(&e, "name")), "LimitExceededError");

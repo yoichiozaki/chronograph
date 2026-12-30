@@ -1073,7 +1073,7 @@ await (async () => {
   await same("a validator that has followed a reasoner", engine, () => engine.call("index_read", { index: follows.index }));
 
   const report = await engine.call("shacl_report", { index: follows.index });
-  const constructed = await engine.call("sparql_query", { snapshot: more.snapshot, query: "CONSTRUCT { ?s a ?o } WHERE { ?s a ?o }", graph: "snapshot" });
+  const constructed = await engine.call("sparql_query", { snapshot: more.snapshot, query: "CONSTRUCT { ?s a ?o } WHERE { ?s a ?o }", output: "snapshot" });
   const short = await engine.call("without_history", { snapshot: more.snapshot });
   await engine.release([more.snapshot], [follows.index]);
   const results = [report, constructed, short];
@@ -1119,7 +1119,7 @@ const makers = {
     return { snapshot, version: version(snapshot) };
   },
   parent: ({ graph }) => ({ snapshot: graph() }),
-  as_of: ({ graph }) => ({ snapshot: graph(), time: 2 ** 50 }),
+  as_of: ({ graph }) => ({ snapshot: graph(), timestamp: 2 ** 50 }),
   execute: ({ graph, one }) => ({ parent: graph(), query: `CREATE (n {id: 'made ${one([1, 2, 3])}'}) RETURN n` }),
   run: ({ graph, one }) => ({ snapshot: graph(), algorithm: one(["line_graph", "complement", "transitive_closure"]) }),
   generate: ({ one }) => ({ generator: one(["karate_club_graph", "petersen_graph"]) }),
@@ -1128,7 +1128,7 @@ const makers = {
   rdf_commit: ({ document, triples }) => ({ parent: document(), format: "turtle", data: `${SHACL} :Q rdfs:subClassOf :P . ${triples()}` }),
   rdf_append: ({ document, triples }) => ({ parent: document(), format: "turtle", data: `${SHACL} ${triples()}` }),
   sparql_update: ({ document, triples }) => ({ parent: document(), update: `PREFIX : <http://e/> INSERT DATA { ${triples()} } ; DELETE DATA { :a a :Q }` }),
-  sparql_query: ({ document }) => ({ snapshot: document(), query: "CONSTRUCT { ?s a ?o } WHERE { ?s a ?o }", graph: "snapshot" }),
+  sparql_query: ({ document }) => ({ snapshot: document(), query: "CONSTRUCT { ?s a ?o } WHERE { ?s a ?o }", output: "snapshot" }),
   index: ({ plain, document, kindOf, one, rarely }) => {
     const [kind, options] = one(kindOf("reasoner") && one([true, false]) ? KINDS.filter(([kind]) => kind === "shacl") : rarely(KINDS, ([kind]) => kind));
     const about = { shacl: { reasoner: kindOf("reasoner") }, shaclGiven: { snapshot: document(), shapes: document(), shapes_imports: { "urn:i": document() } } };
@@ -1159,7 +1159,7 @@ const KINDS = [
 const readers = new Set(`version info content history node_history edge_history node_attr_history edge_attr_history parallel_edge_history diff
   diff_by_content merge_changes merge_bases common_ancestor is_ancestor query query_explain query_history sparql_query_history datalog_history
   ontology_history shacl_history linear_program lp_solve to_bytes rdf_parse_dataset rdf_serialize rdf_canonicalize jsonld_expand jsonld_compact sparql_explain
-  sparql_read_results index_read paths_changes components_changes datalog_changes datalog_explain explain datalog standing_changes standing_timeline
+  sparql_read_results index_read paths_changes components_changes datalog_changes datalog_explain index_explain datalog standing_changes standing_timeline
   datalog_timeline shacl_timeline ontology_timeline shacl_validate shacl_changes shacl_check shacl_explain ontology_changes ontology_rules
   ontology_align ontology_evaluate ontology_repair ontology_generate handles`.split(/\s+/));
 

@@ -1033,12 +1033,12 @@ The [WebAssembly protocol](wasm.md) has these operations. Snapshots come from
 |---|---|---|
 | `index` with `kind: "reasoner"` | `snapshot`, `profile` ("owl-rl"), `graph` (what it reads: a node ID, `null` for the default graph, or an array of them), `policy` ("conservative"), `max_facts`, `max_work`, `rules` (the text of [rules of your own](#rules-of-your-own)) | `{index, kind, version, mode, policy, profile, rules, graph, facts, triples, inferred, classes, unsatisfiable, inconsistencies, stats}` (counts) |
 | `index_at` | `index`, `snapshot` | the reasoner of a descendant version |
-| `index_read` | `index`, `query`: `"triples"` (default), `"inferred"`, `"classes"`, `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`, `"contains"` (with `triple`), `"is_subclass"` (with `sub`, `sup`), `"superclasses"` or `"subclasses"` (with `class`) | `{triples}`, `{classes}`, `{subsumptions}`, `{groups}`, `{inconsistencies: [{rule, terms}]}`, `{contains}` or `{is_subclass}` |
-| `explain` | `index`, and `triple`, `class` (unsatisfiable) or `inconsistency` (`{rule, terms}`) | `[{relation, fact, rule, kind, premises}]`, or `null` |
-| `ontology_changes` | `index`, `other`: two versions of one reasoner | `{version, added, removed}`, both `{triples, unsatisfiable, inconsistencies}` |
+| `index_read` | `index`, `query`: `"triples"` (default), `"inferred"`, `"classes"`, `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable_classes"`, `"inconsistencies"`, `"contains"` (with `triple`), `"is_subclass"` (with `sub`, `sup`), `"superclasses"` or `"subclasses"` (with `class`) | `{triples}`, `{classes}`, `{subsumptions}`, `{groups}`, `{inconsistencies: [{rule, terms}]}`, `{contains}` or `{is_subclass}` |
+| `index_explain` | `index`, and `triple`, `class` (unsatisfiable) or `inconsistency` (`{rule, terms}`) | `[{relation, fact, rule, kind, premises}]`, or `null` |
+| `ontology_changes` | `index`, `other`: two versions of one reasoner | `{version, added, removed}`, both `{triples, unsatisfiable_classes, inconsistencies}` |
 | `ontology_timeline` | `index`, `snapshots` | an array of `ontology_changes` feeds |
 | `ontology_history` | `snapshot`, `subject`, `predicate`, `object`, `since` and the reasoner options | `{columns, spans, stats}` for the triples |
-| `ontology_materialize` | `index`, `message` ("materialize"), `graph` (the graph the reasoner reads; `null` for the default graph) | the summary of the materialized snapshot |
+| `ontology_materialize` | `index`, `message` (""), `graph` (the graph the reasoner reads; `null` for the default graph) | the summary of the materialized snapshot |
 | `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
 | `ontology_align` | `a`, `b`, `left_graph`, `right_graph` (what is read of each, like `graph` of `index`), `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences |
 | `ontology_evaluate` | `found`, `reference` | `{precision, recall, f1, true_positives, false_positives, false_negatives}` |
@@ -1052,7 +1052,7 @@ const vet = cg.call("rdf_parse", { data: vetTurtle, format: "turtle" });
 const found = cg.call("ontology_align", { a: zoo.snapshot, b: vet.snapshot });
 const merged = cg.call("ontology_integrate", { a: zoo.snapshot, b: vet.snapshot, alignment: found });
 const reasoner = cg.call("index", { snapshot: merged.snapshot, kind: "reasoner", policy: "dynamic" });
-cg.call("index_read", { index: reasoner.index, query: "unsatisfiable" });   // {classes: []}
+cg.call("index_read", { index: reasoner.index, query: "unsatisfiable_classes" });   // {classes: []}
 ```
 
 The [Ontology Studio](ontology-studio.md) is a browser application built on these operations:

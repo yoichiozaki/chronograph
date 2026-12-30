@@ -254,5 +254,4 @@ parameters! {
     max_solutions max_tries max_updates max_work min_age_seconds n n1 n2 niter nrand nswap number_of_nodes p
     p_in p_out port properties q r radius resolution rotate scale seed sizes structure_noise
     synonyms theta threshold timeout timestamp tol tolerance variable walk_length walks_per_node
-    work_limit
 }

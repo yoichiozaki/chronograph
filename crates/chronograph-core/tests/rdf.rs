@@ -930,7 +930,7 @@ fn failed_appends_change_nothing() {
         .map(|(i, j)| format!("_:n{i} <urn:p> _:n{j} .\n"))
         .collect();
     let limited = ParseOptions {
-        work_limit: Some(50),
+        max_work: Some(50),
         ..ParseOptions::default()
     };
     let mut g = pending();
@@ -1250,7 +1250,7 @@ fn poison_datasets_stop_at_the_work_limit() {
         c.work()
     );
     let tight = CanonicalOptions {
-        work_limit: Some(1_000),
+        max_work: Some(1_000),
         ..CanonicalOptions::default()
     };
     assert!(matches!(
@@ -1266,14 +1266,14 @@ fn poison_datasets_stop_at_the_work_limit() {
     };
     assert!(rdf::parse(&chain(100), Format::NTriples, &ParseOptions::default(), "").is_ok());
     let limited = ParseOptions {
-        work_limit: Some(100_000),
+        max_work: Some(100_000),
         ..ParseOptions::default()
     };
     let e = rdf::parse(&chain(3000), Format::NTriples, &limited, "").unwrap_err();
     assert!(matches!(e, Error::LimitExceeded(_)), "{e}");
     let small = "_:a <http://ex/p> _:b .\n_:b <http://ex/p> _:a .\n";
     let tight = ParseOptions {
-        work_limit: Some(1),
+        max_work: Some(1),
         ..ParseOptions::default()
     };
     assert!(rdf::parse(small, Format::NTriples, &tight, "").is_err());

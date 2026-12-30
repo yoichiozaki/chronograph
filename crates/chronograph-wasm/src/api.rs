@@ -11,8 +11,8 @@ use chronograph_core::{
     Attrs, Components, ConnectivityOptions, CoreNumbers, Direction, Dominators, Error, Graph,
     MaxFlow, MergeOptions, Nodes, PageRankIndex, PlanStep, QueryOptions, QueryPlan, Resolution,
     SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SpanningForest, SsspOptions,
-    StrongComponents, Triangles, UpdateMode, UpdatePolicy, VERSION, Value, ValueChange, VersionId,
-    amend_with, common_ancestor, diff, diff_by_content, execute_with, merge_bases,
+    StrongComponents, Times, Triangles, UpdateMode, UpdatePolicy, VERSION, Value, ValueChange,
+    VersionId, amend_with, common_ancestor, diff, diff_by_content, execute_with, merge_bases,
     merge_changes_with, merge_with, query_with, rebase_with, revert_with,
 };
 
@@ -268,6 +268,18 @@ fn options(a: &Args) -> Result<MergeOptions<'static>, ApiError> {
             ));
         }
     })
+}
+
+/// What becomes of the timestamps of replayed commits (`"times"`).
+fn times(a: &Args) -> Result<Times, ApiError> {
+    match a.str_or("times", "keep")? {
+        "keep" => Ok(Times::Keep),
+        "move" => Ok(Times::Move),
+        other => Err(ApiError::request(format!(
+            "{} must be \"keep\" or \"move\", not {other:?}",
+            a.field("times")
+        ))),
+    }
 }
 
 /// What a history lists: per commit that changed something, the state before and after it.
@@ -1035,12 +1047,13 @@ impl Session {
             }
             "merge" => {
                 let (ours, theirs) = (self.snapshot(a, "ours")?, self.snapshot(a, "theirs")?);
-                let (message, t) = (a.str_or("message", "merge")?, a.opt_i64("timestamp")?);
+                let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
                 Out::Snapshot(merge_with(&ours, &theirs, message, t, options(a)?)?)
             }
             "rebase" => {
                 let (s, onto) = (self.snapshot(a, "snapshot")?, self.snapshot(a, "onto")?);
-                Out::Snapshot(rebase_with(&s, &onto, options(a)?)?)
+                let options = options(a)?.with_times(times(a)?);
+                Out::Snapshot(rebase_with(&s, &onto, options)?)
             }
             "amend" => {
                 let s = self.snapshot(a, "snapshot")?;
@@ -1059,7 +1072,7 @@ impl Session {
             }
             "parent" => Out::MaybeSnapshot(self.snapshot(a, "snapshot")?.parent()),
             "as_of" => {
-                let (s, t) = (self.snapshot(a, "snapshot")?, a.i64("time")?);
+                let (s, t) = (self.snapshot(a, "snapshot")?, a.i64("timestamp")?);
                 Out::MaybeSnapshot(s.as_of(t))
             }
             "info" => {
@@ -1413,12 +1426,12 @@ impl Session {
                 Index::Shacl(v) => crate::shacl::read(v, a)?,
                 Index::Reasoner(r) => ontology::read(r, a)?,
             }),
-            "explain" => Out::Value(match self.index(a, "index")? {
+            "index_explain" => Out::Value(match self.index(a, "index")? {
                 Index::Datalog(d) => datalog::explain(d, a)?,
                 Index::Reasoner(r) => ontology::explain(r, a)?,
                 _ => {
                     return Err(ApiError::request(
-                        "request.index: explain needs a datalog or reasoner index",
+                        "request.index: index_explain needs a datalog or reasoner index",
                     ));
                 }
             }),

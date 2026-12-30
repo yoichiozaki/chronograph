@@ -357,7 +357,7 @@ def parse(
     *,
     base: str | None = None,
     message: str = "",
-    work_limit: SupportsIndex | None = None,
+    max_work: SupportsIndex | None = None,
     contexts: Mapping[str, JsonLdContext] | None = None,
     expand_context: JsonLdContext | list[object] | None = None,
     rdf_direction: RdfDirection | None = None,
@@ -365,7 +365,7 @@ def parse(
 ) -> Snapshot:
     """The snapshot of an RDF document: the root of a new lineage (a directed multigraph),
     committed with ``message``. ``format`` may be omitted for a path with a known extension.
-    ``base`` resolves relative IRIs in Turtle, TriG, RDF/XML and JSON-LD. ``work_limit`` bounds the
+    ``base`` resolves relative IRIs in Turtle, TriG, RDF/XML and JSON-LD. ``max_work`` bounds the
     RDFC-1.0 work that labels blank nodes (default ``1_000_000 + 1_000`` per blank node).
 
     JSON-LD 1.1 never fetches a URL. Supply ``contexts`` (absolute URL to document with
@@ -383,7 +383,7 @@ def parse(
     """
     data, fmt = _read(source, format)
     ld = _jsonld_read(contexts, expand_context, rdf_direction)
-    return _rdf_parse(data, fmt, base, message, work_limit, ld, dropped=dropped)
+    return _rdf_parse(data, fmt, base, message, max_work, ld, dropped=dropped)
 
 
 def parse_dataset(
@@ -412,7 +412,7 @@ def load_into(
     format: Format | str | None = None,
     *,
     base: str | None = None,
-    work_limit: SupportsIndex | None = None,
+    max_work: SupportsIndex | None = None,
     contexts: Mapping[str, JsonLdContext] | None = None,
     expand_context: JsonLdContext | list[object] | None = None,
     rdf_direction: RdfDirection | None = None,
@@ -425,7 +425,7 @@ def load_into(
     :class:`~chronograph.GraphKindError` if ``graph`` is not a directed multigraph."""
     data, fmt = _read(source, format)
     ld = _jsonld_read(contexts, expand_context, rdf_direction)
-    _rdf_load_into(graph, data, fmt, base, work_limit, ld, dropped=dropped)
+    _rdf_load_into(graph, data, fmt, base, max_work, ld, dropped=dropped)
 
 
 def append_into(
@@ -434,7 +434,7 @@ def append_into(
     format: Format | str | None = None,
     *,
     base: str | None = None,
-    work_limit: SupportsIndex | None = None,
+    max_work: SupportsIndex | None = None,
     contexts: Mapping[str, JsonLdContext] | None = None,
     expand_context: JsonLdContext | list[object] | None = None,
     rdf_direction: RdfDirection | None = None,
@@ -450,12 +450,12 @@ def append_into(
 
     All or nothing: on error ``graph`` and its uncommitted changes are as before. Only what the
     document changes is written, so what RDF does not see (weights, attributes of nodes) stays as it
-    is, and the cost does not follow the size of ``graph``. ``work_limit`` bounds the labelling of
+    is, and the cost does not follow the size of ``graph``. ``max_work`` bounds the labelling of
     the blank nodes that the document brings or concerns. Arguments and errors as for
     :func:`load_into`."""
     data, fmt = _read(source, format)
     ld = _jsonld_read(contexts, expand_context, rdf_direction)
-    _rdf_append_into(graph, data, fmt, base, work_limit, ld, dropped=dropped)
+    _rdf_append_into(graph, data, fmt, base, max_work, ld, dropped=dropped)
 
 
 def _entries(name: str, mapping: Mapping[str, _V] | None) -> Iterable[tuple[str, _V]]:
@@ -530,7 +530,7 @@ def _dataset_quads(dataset: Any) -> Iterator[tuple[Any, ...]]:
         yield s, p, o, None if name == default else name
 
 
-def from_rdflib(graph: rdflib.Graph, *, message: str = "", work_limit: SupportsIndex | None = None) -> Snapshot:
+def from_rdflib(graph: rdflib.Graph, *, message: str = "", max_work: SupportsIndex | None = None) -> Snapshot:
     """The snapshot of an ``rdflib.Graph``, whose triples become the default graph, or of an
     ``rdflib.Dataset`` with its named graphs: the root of a new lineage, committed with ``message``.
     It has the content that :func:`parse` gives for the same RDF as text, so blank nodes get labels
@@ -539,12 +539,12 @@ def from_rdflib(graph: rdflib.Graph, *, message: str = "", work_limit: SupportsI
 
     :class:`~chronograph.InvalidValueError` names the first triple that is not RDF: rdflib takes
     relative and malformed IRIs, literals as subjects, and the variables and formulas of N3.
-    ``work_limit`` and :class:`~chronograph.LimitExceededError` as for :func:`parse`."""
+    ``max_work`` and :class:`~chronograph.LimitExceededError` as for :func:`parse`."""
     rdflib = sys.modules.get("rdflib")  # imported by whoever made a graph
     if rdflib is None or not isinstance(graph, rdflib.Graph):
         raise TypeError(f"graph must be an rdflib Graph or Dataset, not {type(graph).__name__}")
     quads = _dataset_quads(graph) if hasattr(graph, "quads") else graph.triples((None, None, None))
-    return _rdf_from_terms(quads, (rdflib.URIRef, rdflib.BNode, rdflib.Literal), message, work_limit)
+    return _rdf_from_terms(quads, (rdflib.URIRef, rdflib.BNode, rdflib.Literal), message, max_work)
 
 
 @overload
@@ -606,14 +606,14 @@ def canonicalize(
     base: str | None = None,
     graph: GraphSelection | types.EllipsisType = ...,
     hash: Literal["sha256", "sha384"] = "sha256",
-    work_limit: SupportsIndex | None = None,
+    max_work: SupportsIndex | None = None,
     contexts: Mapping[str, JsonLdContext] | None = None,
     expand_context: JsonLdContext | list[object] | None = None,
     rdf_direction: RdfDirection | None = None,
     dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object] = "ignore",
 ) -> str:
     """The RDFC-1.0 canonical N-Quads of a snapshot or a document: isomorphic datasets give
-    equal text. ``hash`` is the RDFC-1.0 hash algorithm; ``work_limit`` bounds the work
+    equal text. ``hash`` is the RDFC-1.0 hash algorithm; ``max_work`` bounds the work
     (default ``1_000_000 + 1_000`` per blank node) and :class:`~chronograph.LimitExceededError`
     says when it is exceeded. ``format``, ``base``, ``dropped`` and the JSON-LD options are for documents,
     as for :func:`parse`. ``graph`` selects graphs as in :func:`serialize` before canonicalization."""
@@ -623,9 +623,9 @@ def canonicalize(
         _no_document(format, base)
         if ld is not None:
             raise InvalidValueError("JSON-LD options are for documents, and a snapshot is given")
-        return _rdf_canonicalize(source, None, None, hash, work_limit, graph=names, dropped=dropped)
+        return _rdf_canonicalize(source, None, None, hash, max_work, graph=names, dropped=dropped)
     data, fmt = _read(source, format)
-    return _rdf_canonicalize(data, fmt, base, hash, work_limit, ld, graph=names, dropped=dropped)
+    return _rdf_canonicalize(data, fmt, base, hash, max_work, ld, graph=names, dropped=dropped)
 
 
 def quads(snapshot: Snapshot) -> list[Quad]:

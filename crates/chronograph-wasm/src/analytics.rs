@@ -69,7 +69,7 @@ pub(crate) fn strong_components_summary(handle: u64, c: &StrongComponents) -> Js
         [("component_count", c.component_count().to_json())],
         stats!(c.stats(); reason, version_steps, changed_edges, scanned_edges, added_nodes,
             removed_nodes, ordered_insertions, searched_insertions, merged_components,
-            relabelled_components, verified_removals, tree_repairs, recomputed_components,
+            relabeled_components, verified_removals, tree_repairs, recomputed_components,
             find_steps, copied_blocks),
     )
 }

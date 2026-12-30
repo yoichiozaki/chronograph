@@ -256,9 +256,9 @@ class Parsing(unittest.TestCase):
         nodes = [f"_:n{i}" for i in range(6)]
         doc = "".join(f"{u} <http://ex/p> {v} .\n" for u in nodes for v in nodes if u != v)
         with self.assertRaisesRegex(cg.LimitExceededError, "work limit"):
-            rdf.parse(doc, "nt", work_limit=10)
+            rdf.parse(doc, "nt", max_work=10)
         with self.assertRaisesRegex(cg.LimitExceededError, "work limit"):
-            rdf.canonicalize(doc, "nt", work_limit=10)
+            rdf.canonicalize(doc, "nt", max_work=10)
         self.assertEqual(len(rdf.triples(rdf.parse(doc, "nt"))), 30)
 
 
@@ -489,7 +489,7 @@ class Mapping(unittest.TestCase):
             rdf.append_into(g, "<urn:a> <urn:p> <urn:c> .\n<urn:a> <urn:p> .\n", "nt")
         self.assertEqual(ctx.exception.line, 2)
         with self.assertRaisesRegex(cg.LimitExceededError, "work limit"):
-            rdf.append_into(g, clique, "nt", work_limit=10)
+            rdf.append_into(g, clique, "nt", max_work=10)
         self.assertTrue(g.uncommitted)
         self.assertEqual(g.commit().content_digest(), expected)
         # What RDF does not see stays, also on a node that gets a triple.
@@ -1062,7 +1062,7 @@ class AgainstRdflib(unittest.TestCase):
         for i, j in itertools.permutations(range(5), 2):
             limited.add((rdflib.BNode(f"b{i}"), p, rdflib.BNode(f"b{j}")))
         with self.assertRaises(cg.LimitExceededError):
-            rdf.from_rdflib(limited, work_limit=10)
+            rdf.from_rdflib(limited, max_work=10)
 
     def test_what_rdf_holds_and_rdflib_does_not(self) -> None:
         triple = f"<{EX}a> <{EX}p> <{EX}b>"

@@ -702,7 +702,7 @@ class Arguments(unittest.TestCase):
             (lambda: repository.transaction("main", timestamp=2**63), "timestamp must be in -2**63..=2**63 - 1"),
             (lambda: repository.serve(port=65536), "port must be in 0..=2**16 - 1"),
             (lambda: cg.datalog(s, "r(X) :- node(X).", max_facts=-1), "max_facts must be in 0..=2**64 - 1"),
-            (lambda: rdf.parse("", "nt", work_limit=2**64), "work_limit must be in 0..=2**64 - 1"),
+            (lambda: rdf.parse("", "nt", max_work=2**64), "max_work must be in 0..=2**64 - 1"),
             (lambda: sparql.update(zoo.branch(), "CLEAR ALL", seed=-1), "seed must be in 0..=2**64 - 1"),
             (lambda: ontology.generate_pair(classes=-1), "classes must be in 0..=2**64 - 1"),
             (lambda: generators.path_graph(-1), "n must be in 0..=2**64 - 1"),

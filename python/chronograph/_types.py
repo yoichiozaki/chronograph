@@ -158,7 +158,7 @@ class StrongStats(TypedDict):
     ordered_insertions: int
     searched_insertions: int
     merged_components: int
-    relabelled_components: int
+    relabeled_components: int
     verified_removals: int
     tree_repairs: int
     recomputed_components: int

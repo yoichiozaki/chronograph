@@ -281,7 +281,7 @@ fn run(t: &Test, round_trips: &mut usize) -> Result<(), String> {
         "RDFC10EvalTest" | "RDFC10MapTest" | "RDFC10NegativeEvalTest" => {
             let options = CanonicalOptions {
                 hash: t.hash,
-                work_limit: None,
+                max_work: None,
             };
             let canonical = dataset.canonicalize(&options);
             if kind == "RDFC10NegativeEvalTest" {

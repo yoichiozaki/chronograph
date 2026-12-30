@@ -299,10 +299,10 @@ pub(crate) fn changes(c: &ValidationChanges) -> Json {
     ])
 }
 
-/// The one-shot `shacl_validate`: `data` (a snapshot) and `graph`, or `reasoner`; the shapes →
+/// The one-shot `shacl_validate`: `snapshot` and `graph`, or `reasoner`; the shapes →
 /// `{conforms, results, missing_imports}`.
 pub(crate) fn validate(a: &Args<'_>, handles: &Handles<'_>) -> Result<Json, ApiError> {
-    let v = validator(a, "data", UpdatePolicy::Conservative, handles)?;
+    let v = validator(a, "snapshot", UpdatePolicy::Conservative, handles)?;
     Ok(obj([
         ("conforms", Json::Bool(v.conforms())),
         ("results", results_json(&v.results())),
@@ -361,7 +361,7 @@ mod tests {
         ok(&mut s, r#"{"op":"index","kind":"reasoner","snapshot":1}"#);
         let shapes = r#"@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:S> sh:targetNode <urn:a> ; sh:sparql [ sh:select \"SELECT $this ?value { $this <urn:p> ?value }\" ] ."#;
         for request in [
-            r#""op":"shacl_validate","data":1"#,
+            r#""op":"shacl_validate","snapshot":1"#,
             r#""op":"index","kind":"shacl","reasoner":2"#,
         ] {
             let e = err(
@@ -444,9 +444,9 @@ mod tests {
             &mut s,
             &format!(r#"{{"op":"rdf_parse","format":"turtle","data":"{SHAPES}"}}"#),
         );
-        let once = ok(&mut s, r#"{"op":"shacl_validate","data":1,"shapes":6}"#);
+        let once = ok(&mut s, r#"{"op":"shacl_validate","snapshot":1,"shapes":6}"#);
         assert_eq!(once.at("conforms"), &Json::Bool(false));
-        let once = ok(&mut s, r#"{"op":"shacl_validate","data":3,"shapes":6}"#);
+        let once = ok(&mut s, r#"{"op":"shacl_validate","snapshot":3,"shapes":6}"#);
         assert_eq!(
             once.to_text(),
             r#"{"conforms":true,"results":[],"missing_imports":[]}"#
@@ -631,7 +631,7 @@ mod tests {
         };
         let ops = [
             r#""op":"index","kind":"shacl","snapshot":1"#,
-            r#""op":"shacl_validate","data":1"#,
+            r#""op":"shacl_validate","snapshot":1"#,
             r#""op":"shacl_history","snapshot":1"#,
         ];
         for op in ops {
@@ -759,7 +759,7 @@ mod tests {
             ok(s, &format!(r#"{{"op":"shacl_validate",{data},{shapes}}}"#))
         };
         assert_eq!(
-            validate(&mut s, r#""data":1"#).to_text(),
+            validate(&mut s, r#""snapshot":1"#).to_text(),
             r#"{"conforms":true,"results":[],"missing_imports":[]}"#
         );
         let once = validate(&mut s, r#""reasoner":3"#);
@@ -839,7 +839,7 @@ mod tests {
             &mut s,
             r#"{"op":"rdf_parse","format":"turtle","data":"@prefix ex: <http://ex/> . ex:a a ex:P . ex:b a ex:P ; ex:name \"B\" ."}"#,
         );
-        let validate = |shapes: &str| format!(r#"{{"op":"shacl_validate","data":1,{shapes}}}"#);
+        let validate = |shapes: &str| format!(r#"{{"op":"shacl_validate","snapshot":1,{shapes}}}"#);
         let expected = ok(&mut s, &validate(&format!(r#""shapes_data":"{SHAPES}""#)));
         let context = r#"{"@context":{"sh":"http://www.w3.org/ns/shacl#","ex":"http://ex/","sh:path":{"@type":"@id"},"sh:targetClass":{"@type":"@id"}}}"#;
         let body = r#"\"@id\":\"ex:S\",\"sh:targetClass\":\"ex:P\",\"sh:property\":{\"@id\":\"_:g0\",\"sh:path\":\"ex:name\",\"sh:minCount\":1,\"sh:message\":{\"@value\":\"a name\",\"@language\":\"en\"}}"#;
@@ -907,7 +907,7 @@ mod tests {
             let fields = format!(r#""shapes_graph":"urn:shapes",{shapes},"graph":{graph}"#);
             let once = ok(
                 &mut s,
-                &format!(r#"{{"op":"shacl_validate","data":1,{fields}}}"#),
+                &format!(r#"{{"op":"shacl_validate","snapshot":1,{fields}}}"#),
             );
             let index = ok(
                 &mut s,
@@ -958,8 +958,9 @@ mod tests {
             ("[7]", "RequestError"),
         ] {
             for field in ["graph", "shapes_graph"] {
-                let request =
-                    format!(r#"{{"op":"shacl_validate","data":1,"shapes":1,"{field}":{graph}}}"#);
+                let request = format!(
+                    r#"{{"op":"shacl_validate","snapshot":1,"shapes":1,"{field}":{graph}}}"#
+                );
                 assert_eq!(err(&mut s, &request).at("name"), &Json::Str(name.into()));
             }
         }
@@ -972,34 +973,34 @@ mod tests {
             &mut s,
             r#"{"op":"rdf_parse","format":"nt","data":"<http://ex/a> <http://ex/p> <http://ex/b> ."}"#,
         );
-        let e = err(&mut s, r#"{"op":"shacl_validate","data":1}"#);
+        let e = err(&mut s, r#"{"op":"shacl_validate","snapshot":1}"#);
         assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
         let e = err(
             &mut s,
-            r#"{"op":"shacl_validate","data":1,"shapes":1,"shapes_data":""}"#,
+            r#"{"op":"shacl_validate","snapshot":1,"shapes":1,"shapes_data":""}"#,
         );
         assert!(e.at("message").to_text().contains("exclusive"));
         let e = err(
             &mut s,
-            r#"{"op":"shacl_validate","data":1,"shapes_data":"<http://ex/s> <http://www.w3.org/ns/shacl#targetNode"}"#,
+            r#"{"op":"shacl_validate","snapshot":1,"shapes_data":"<http://ex/s> <http://www.w3.org/ns/shacl#targetNode"}"#,
         );
         assert_eq!(e.at("name"), &Json::Str("RdfSyntaxError".into()));
         let e = err(
             &mut s,
-            r#"{"op":"shacl_validate","data":1,"shapes_data":"<http://ex/s> <http://www.w3.org/ns/shacl#targetNode> <http://ex/x> ; <http://www.w3.org/ns/shacl#minCount> \"x\" ."}"#,
+            r#"{"op":"shacl_validate","snapshot":1,"shapes_data":"<http://ex/s> <http://www.w3.org/ns/shacl#targetNode> <http://ex/x> ; <http://www.w3.org/ns/shacl#minCount> \"x\" ."}"#,
         );
         assert_eq!(e.at("name"), &Json::Str("InvalidValueError".into()));
         for (format, data) in [("jsonld", "{}"), ("rdfxml", "<a xmlns='urn:'/>")] {
             ok(
                 &mut s,
                 &format!(
-                    r#"{{"op":"shacl_validate","data":1,"shapes_data":"{data}","shapes_format":"{format}"}}"#
+                    r#"{{"op":"shacl_validate","snapshot":1,"shapes_data":"{data}","shapes_format":"{format}"}}"#
                 ),
             );
         }
         let e = err(
             &mut s,
-            r#"{"op":"shacl_validate","data":1,"shapes_data":"","shapes_format":"bad"}"#,
+            r#"{"op":"shacl_validate","snapshot":1,"shapes_data":"","shapes_format":"bad"}"#,
         );
         assert_eq!(
             e.at("message"),
@@ -1016,7 +1017,7 @@ mod tests {
         for graph in [r#""http://ex/g ""#, r#""\"http://ex/g\"""#] {
             for op in [
                 r#""op":"index","snapshot":1,"kind":"shacl""#,
-                r#""op":"shacl_validate","data":1"#,
+                r#""op":"shacl_validate","snapshot":1"#,
             ] {
                 let e = err(&mut s, &format!(r#"{{{op},"shapes":1,"graph":{graph}}}"#));
                 assert_eq!(e.at("name"), &Json::Str("InvalidValueError".into()));
@@ -1036,7 +1037,7 @@ mod tests {
         assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
         let e = err(
             &mut s,
-            r#"{"op":"shacl_validate","data":1,"shapes":1,"bogus":true}"#,
+            r#"{"op":"shacl_validate","snapshot":1,"shapes":1,"bogus":true}"#,
         );
         assert!(
             e.at("message")

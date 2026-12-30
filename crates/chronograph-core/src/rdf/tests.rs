@@ -102,7 +102,7 @@ fn unrelated_blank_nodes_cost_only_the_two_calls() {
         let d = parse_dataset(doc, Format::NTriples, None).unwrap();
         let run = |limit| {
             d.canonicalize(&CanonicalOptions {
-                work_limit: Some(limit),
+                max_work: Some(limit),
                 ..CanonicalOptions::default()
             })
         };
@@ -490,7 +490,7 @@ fn the_work_limit_stops_canonicalization() {
     }
     let d = parse_dataset(&doc, Format::NQuads, None).unwrap();
     let limited = CanonicalOptions {
-        work_limit: Some(1_000),
+        max_work: Some(1_000),
         ..CanonicalOptions::default()
     };
     assert!(matches!(

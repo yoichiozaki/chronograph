@@ -5,7 +5,7 @@ a [SHACL](https://www.w3.org/TR/shacl/) shapes graph (Shapes Constraint Language
 Recommendation, 20 July 2017), whose constraints may be
 [SPARQL queries](#constraints-that-are-sparql-queries), and keeps the validation current as the data
 changes: a data-quality gate for versioned knowledge graphs.
-`shacl.validator(data, shapes, *, policy="conservative", graph=None, max_solutions=None)` returns an immutable `Validator`
+`shacl.validator(snapshot, shapes, *, policy="conservative", graph=None, max_solutions=None)` returns an immutable `Validator`
 index. Like the other
 [incremental indexes](semantics.md#advancing-an-index-attarget-and-update-policies), its
 `at(target)` moves it to a descendant version: only the focus nodes whose results the commits'
@@ -497,11 +497,11 @@ assert boss.severity_counts[shacl.WARNING] == 0
 ## One node
 
 `check(node, shape)` validates one node against one shape on the version at hand, for a form or an
-editor. The shape needs no target, and its targets do not matter. The answer is a tuple of the results
+editor. The shape needs no target, and its targets do not matter. The answer is a list of the results
 that a validation with this `sh:targetNode` has, empty if the node conforms:
 
 ```python
-assert boss.check(EX + "bob", EX + "Reachable") == ()
+assert boss.check(EX + "bob", EX + "Reachable") == []
 (unreachable,) = boss.check(EX + "cy", EX + "Reachable")
 assert unreachable.constraint_component == shacl.SH + "OrConstraintComponent"
 ```
@@ -520,7 +520,7 @@ computes them when it is called, and each can be explained in turn:
 ```python
 (managed,) = boss.results
 assert (managed.focus_node, managed.value) == (EX + "ann", EX + "cy")
-assert boss.explain(managed) == (unreachable,)
+assert boss.explain(managed) == [unreachable]
 assert [r.path for r in boss.explain(unreachable)] == [EX + "email", EX + "phone"]
 
 detailed = rdf.serialize(boss.report(details=True), "turtle", prefixes={"sh": shacl.SH, "ex": EX})
@@ -923,7 +923,7 @@ The [WebAssembly protocol](wasm.md) has these operations:
 | `shacl_changes` | `index`, `other`: two versions of one validation | `{version, added: [results], removed: [results]}` |
 | `shacl_timeline` | `index`, `snapshots` | an array of `shacl_changes` feeds |
 | `shacl_history` | `snapshot` and `graph`, or `reasoner`; `since`, `policy`, `max_solutions` and the shapes as for `index` | `{columns, spans, stats, missing_imports}` for the results |
-| `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner`; `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_contexts`, `shapes_expand_context`, `shapes_rdf_direction`, `shapes_graph`, `shapes_imports` | `{conforms, results, missing_imports}`: a one-shot validation |
+| `shacl_validate` | `snapshot` and `graph`, or `reasoner`; `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_contexts`, `shapes_expand_context`, `shapes_rdf_direction`, `shapes_graph`, `shapes_imports` | `{conforms, results, missing_imports}`: a one-shot validation |
 | `shacl_check` | `index`, `node`, `shape` | an array of the results of [one node](#one-node) for one shape |
 | `shacl_explain` | `index`, `result` (an object from `results`) | an array of the results that [explain](#why-a-value-does-not-conform-to-a-nested-shape) it |
 | `shacl_report` | `index`, `details` (false) | the report graph as a new snapshot (serialize it with `rdf_serialize`), with `sh:detail` if `details` |

@@ -56,17 +56,17 @@ pub(crate) fn query_options(a: &Args) -> Result<QueryOptions, ApiError> {
 
 /// Runs `sparql_query`: the SPARQL 1.1 Query Results JSON Format for `SELECT` and `ASK`, or with
 /// `"format"` the text of another results format; the triples (node IDs) of `CONSTRUCT` and
-/// `DESCRIBE`, or with `"graph": "snapshot"` those triples as the root snapshot of a new lineage.
+/// `DESCRIBE`, or with `"output": "snapshot"` those triples as the root snapshot of a new lineage.
 pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output, ApiError> {
     let text = a.str("query")?;
     let options = query_options(a)?;
-    let as_snapshot = match a.str_or("graph", "triples")? {
+    let as_snapshot = match a.str_or("output", "triples")? {
         "triples" => false,
         "snapshot" => true,
         other => {
             return Err(ApiError::request(format!(
                 "{} must be \"triples\" or \"snapshot\", not {other:?}",
-                a.field("graph")
+                a.field("output")
             )));
         }
     };
@@ -82,7 +82,7 @@ pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output
     if as_snapshot && !matches!(result, QueryResult::Graph(_)) {
         return Err(ApiError::request(format!(
             "{}: only CONSTRUCT and DESCRIBE results are graphs",
-            a.field("graph")
+            a.field("output")
         )));
     }
     // (A graph has no results format, and neither CSV nor TSV has the answer of an `ASK`.)
@@ -258,7 +258,7 @@ mod tests {
         let snapshot = ok(
             &mut s,
             &format!(
-                r#"{{"op":"sparql_query","snapshot":{h},{construct},"graph":"snapshot","message":"inverse"}}"#
+                r#"{{"op":"sparql_query","snapshot":{h},{construct},"output":"snapshot","message":"inverse"}}"#
             ),
         );
         assert_eq!(text(snapshot.at("message")), "inverse");
@@ -266,9 +266,9 @@ mod tests {
         // A graph has none of the formats, whatever it is to become.
         for query in [construct, r#""query":"DESCRIBE <http://ex/a>""#] {
             for format in ["csv", "tsv", "xml"] {
-                for graph in ["triples", "snapshot"] {
+                for output in ["triples", "snapshot"] {
                     let request = format!(
-                        r#"{{"op":"sparql_query","snapshot":{h},{query},"format":"{format}","graph":"{graph}"}}"#
+                        r#"{{"op":"sparql_query","snapshot":{h},{query},"format":"{format}","output":"{output}"}}"#
                     );
                     let e = err(&mut s, &request);
                     assert_eq!(text(e.at("name")), "InvalidValueError", "{request}");
@@ -453,7 +453,7 @@ mod tests {
         let e = err(
             &mut s,
             &format!(
-                r#"{{"op":"sparql_query","snapshot":{h},"query":"ASK {{}}","graph":"snapshot"}}"#
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"ASK {{}}","output":"snapshot"}}"#
             ),
         );
         assert_eq!(text(e.at("name")), "RequestError");

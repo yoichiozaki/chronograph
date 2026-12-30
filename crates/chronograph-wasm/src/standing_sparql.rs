@@ -31,7 +31,7 @@ pub(crate) fn summary(handle: u64, q: &StandingQuery) -> Json {
             "variables",
             Json::Arr(q.variables().into_iter().map(Json::Str).collect()),
         ),
-        ("rows", n(q.row_count() as u64)),
+        ("row_count", n(q.row_count() as u64)),
         (
             "stats",
             obj([

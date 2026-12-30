@@ -375,7 +375,7 @@ check("query counts and length bounds at 2^32 do not wrap", () => {
 check("time travel and snapshots as bytes", () => {
   const t1 = cg.commit(base.snapshot, [{ op: "add_node", id: "x" }], "t1", 100);
   const t2 = cg.commit(t1.snapshot, [{ op: "remove_node", id: "x" }], "t2", 200);
-  assert.equal(cg.call("as_of", { snapshot: t2.snapshot, time: 150 }).nodes, 7);
+  assert.equal(cg.call("as_of", { snapshot: t2.snapshot, timestamp: 150 }).nodes, 7);
   const { data } = cg.call("to_bytes", { snapshot: t2.snapshot });
   const back = cg.call("from_bytes", { data });
   assert.equal(back.digest, t2.digest);
@@ -571,7 +571,7 @@ check("Datalog indexes follow versions and explain their facts", () => {
   const toE = cg.datalogHistory(next.snapshot, program, "reach", [null, "e"], undefined, { policy: "conservative" });
   assert.deepEqual(toE.spans, history.spans.filter(s => s.row[1] === "e"));
   assert.deepEqual(cg.datalogHistory(next.snapshot, program, "reach", ["a", "e"], next.version).spans, []);
-  const steps = cg.call("explain", { index: moved.index, relation: "reach", fact: ["a", "d"] });
+  const steps = cg.call("index_explain", { index: moved.index, relation: "reach", fact: ["a", "d"] });
   assert.equal(steps[0].kind, "rule");
   assert.ok(steps.every((s) => s.kind === "rule" || s.relation === "edge"));
   const once = cg.call("datalog", { snapshot: next.snapshot, program: "w(W) :- edge(_, _, W), W >= 2." });
@@ -598,7 +598,7 @@ check("Datalog facts and standing-query rows keep the type of their numbers", ()
   const program = 'r(1). r(1.0). v(K, V) :- attr("a", K, V).';
   const { index } = cg.call("index", { snapshot, kind: "datalog", program });
   const { relations } = cg.call("datalog", { snapshot, program });
-  const why = (relation, fact) => cg.call("explain", { index, relation, fact })[0];
+  const why = (relation, fact) => cg.call("index_explain", { index, relation, fact })[0];
   for (const relation of ["r", "v"]) {
     const { facts } = cg.call("index_read", { index, relation });
     assert.deepEqual(facts, relations[relation]);
@@ -953,8 +953,8 @@ check("SHACL indexes follow RDF versions", () => {
   assert.deepEqual(history.spans.map(s => [s.row, s.since, s.until]), [[result, v1.version, v2.version]]);
   const report = cg.call("shacl_report", { index: index.index });
   assert.equal(report.multigraph, true);
-  assert.deepEqual(cg.call("shacl_validate", { data: v2.snapshot, shapes_data: shapes }), { conforms: true, results: [], missing_imports: [] });
-  assert.throws(() => cg.call("shacl_validate", { data: v2.snapshot, shapes_data: shapes.replace("^", "(") }), (e) => e.name === "InvalidValueError");
+  assert.deepEqual(cg.call("shacl_validate", { snapshot: v2.snapshot, shapes_data: shapes }), { conforms: true, results: [], missing_imports: [] });
+  assert.throws(() => cg.call("shacl_validate", { snapshot: v2.snapshot, shapes_data: shapes.replace("^", "(") }), (e) => e.name === "InvalidValueError");
   cg.release([v1.snapshot, v2.snapshot, report.snapshot], [index.index, moved.index]);
 });
 
@@ -964,7 +964,7 @@ check("SHACL indexes validate what a reasoner entails and follow it", () => {
   const doc = "PREFIX : <http://ex/> PREFIX owl: <http://www.w3.org/2002/07/owl#>\n" +
     ":Human owl:equivalentClass :Person . :ann a :Human .\n";
   const v1 = cg.call("rdf_parse", { format: "turtle", data: doc });
-  assert.equal(cg.call("shacl_validate", { data: v1.snapshot, shapes_data: shapes }).conforms, true);
+  assert.equal(cg.call("shacl_validate", { snapshot: v1.snapshot, shapes_data: shapes }).conforms, true);
   const reasoner = cg.call("index", { snapshot: v1.snapshot, kind: "reasoner", policy: "dynamic" });
   const index = cg.call("index", { reasoner: reasoner.index, kind: "shacl", shapes_data: shapes, policy: "dynamic" });
   assert.deepEqual([index.profile, index.results, index.focus_nodes], ["owl-rl", 1, 1]);
@@ -979,7 +979,7 @@ check("SHACL indexes validate what a reasoner entails and follow it", () => {
   assert.deepEqual(spans.map((s) => [s.row.focus_node, s.since, s.until]),
     [["http://ex/ann", v1.version, v2.version], ["http://ex/bob", v2.version, null]]);
   const closure = cg.call("ontology_materialize", { index: ahead.index });
-  assert.deepEqual(cg.call("shacl_validate", { data: closure.snapshot, shapes_data: shapes }).results, results);
+  assert.deepEqual(cg.call("shacl_validate", { snapshot: closure.snapshot, shapes_data: shapes }).results, results);
   cg.release([v1.snapshot, v2.snapshot, closure.snapshot], [reasoner.index, index.index, ahead.index, moved.index]);
 });
 
@@ -999,7 +999,7 @@ check("SHACL shapes hold SPARQL queries and may be recursive", () => {
   const v2 = cg.call("rdf_commit", { parent: v1.snapshot, format: "turtle", data: prefix + "ex:a ex:p 1 . ex:b ex:p 2 , 7 ." });
   const moved = cg.call("index_at", { index: index.index, snapshot: v2.snapshot });
   assert.deepEqual([moved.mode, moved.results, moved.stats.validated_focus_nodes], ["incremental", 1, 2]);
-  const validate = (shapes_data) => cg.call("shacl_validate", { data: v1.snapshot, shapes_data });
+  const validate = (shapes_data) => cg.call("shacl_validate", { snapshot: v1.snapshot, shapes_data });
   assert.throws(() => validate(select("SELECT $this { $this ex:p ?o MINUS { ?s ex:p 1 } }")),
     (e) => e.name === "InvalidValueError" && /shape http:\/\/ex\/S: .*MINUS/.test(e.message));
   // Nested as deep as the parser allows, on the module's stack: the levels before and in a repetition.
@@ -1031,7 +1031,7 @@ check("SHACL shapes hold SPARQL queries and may be recursive", () => {
   const chain = Array.from({ length: 20_000 }, (_, i) => `<http://ex/n${i}> <http://ex/next> <http://ex/n${i + 1}> .`).join("\n");
   const long = cg.call("rdf_parse", { format: "nt", data: chain });
   const endless = "ex:E sh:targetNode ex:n0 ; sh:property [ sh:path ex:next ; sh:minCount 1 ; sh:node ex:E ] .";
-  const [result] = cg.call("shacl_validate", { data: long.snapshot, shapes_data: prefix + endless }).results;
+  const [result] = cg.call("shacl_validate", { snapshot: long.snapshot, shapes_data: prefix + endless }).results;
   assert.deepEqual([result.focus_node, result.value], ["http://ex/n0", "http://ex/n1"]);
   assert.throws(() => validate(prefix + "ex:E sh:not ex:E ."),
     (e) => e.name === "InvalidValueError" && e.message.includes("#not> (http://ex/E -> http://ex/E)"));
@@ -1045,10 +1045,10 @@ check("regular expressions that nest too deep are errors, and the module goes on
   const groups = (n) => "(a|b".repeat(n) + "x" + ")*x".repeat(n);
   const classes = (n) => "[x-".repeat(n) + "[b]" + "]".repeat(n);
   assert.deepEqual([ask(groups(128)), ask(classes(127)), ask(classes(128))], [true, true, false]);
-  assert.equal(cg.call("shacl_validate", { data: data.snapshot, shapes_data: shapes(groups(128)) }).conforms, true);
+  assert.equal(cg.call("shacl_validate", { snapshot: data.snapshot, shapes_data: shapes(groups(128)) }).conforms, true);
   for (const pattern of [groups(129), groups(50_000), classes(129), classes(50_000)]) {
     assert.equal(ask(pattern), false, "an invalid pattern is an expression error");
-    assert.throws(() => cg.call("shacl_validate", { data: data.snapshot, shapes_data: shapes(pattern) }),
+    assert.throws(() => cg.call("shacl_validate", { snapshot: data.snapshot, shapes_data: shapes(pattern) }),
       (e) => e.name === "InvalidValueError" && /at character \d+: .* nested more than 128 levels deep/.test(e.message));
   }
   assert.equal(ask("^x$"), true);
@@ -1064,10 +1064,10 @@ check("ontology reasoners follow versions; alignments are evaluated, repaired an
   const root = cg.call("rdf_parse", { data: doc, format: "turtle" });
   const index = cg.call("index", { snapshot: root.snapshot, kind: "reasoner", policy: "dynamic" });
   assert.deepEqual([index.kind, index.profile, index.unsatisfiable], ["reasoner", "owl-rl", 1]);
-  assert.deepEqual(cg.call("index_read", { index: index.index, query: "unsatisfiable" }).classes, [ex("CatDog")]);
+  assert.deepEqual(cg.call("index_read", { index: index.index, query: "unsatisfiable_classes" }).classes, [ex("CatDog")]);
   assert.deepEqual(cg.call("index_read", { index: index.index, query: "subclasses", class: ex("Animal") }).classes,
     [ex("Animal"), ex("Cat"), ex("CatDog")]);
-  const steps = cg.call("explain", { index: index.index, triple: [ex("tom"), type, ex("Animal")] });
+  const steps = cg.call("index_explain", { index: index.index, triple: [ex("tom"), type, ex("Animal")] });
   assert.deepEqual([steps[0].rule, steps[0].kind], ["cax-sco", "inferred"]);
   const next = cg.call("rdf_commit", { parent: root.snapshot, data: `${doc}:kitty a :Cat .\n`, format: "turtle" });
   const moved = cg.call("index_at", { index: index.index, snapshot: next.snapshot });
@@ -1075,7 +1075,7 @@ check("ontology reasoners follow versions; alignments are evaluated, repaired an
   assert.equal(cg.call("index_read", { index: moved.index, query: "contains", triple: [ex("kitty"), type, ex("Animal")] }).contains, true);
   const changes = cg.call("ontology_changes", { index: index.index, other: moved.index });
   assert.ok(changes.added.triples.some(([s, p, o]) => s === ex("kitty") && p === type && o === ex("Animal")));
-  assert.deepEqual(changes.removed, { triples: [], unsatisfiable: [], inconsistencies: [] });
+  assert.deepEqual(changes.removed, { triples: [], unsatisfiable_classes: [], inconsistencies: [] });
   assert.deepEqual(cg.call("ontology_timeline", { index: index.index, snapshots: [next.snapshot] }), [changes]);
   const history = cg.ontologyHistory(next.snapshot, ex("kitty"), type, ex("Animal"));
   assert.deepEqual(history.spans.map(s => [s.row, s.since, s.until]), [[[ex("kitty"), type, ex("Animal")], next.version, null]]);
@@ -1249,13 +1249,13 @@ check("exact rationals cross as p/q strings", () => {
 
 check("a linear program changes and is solved again from its basis", () => {
   const before = cg.call("handles");
-  const { program, variables, constraints } = cg.call("lp_create", {
+  const { program, variable_count, constraint_count } = cg.call("lp_create", {
     objective: [3, 2],
     constraints: [[[1, 1], "<=", 4], [{ 0: 1, 1: 3 }, "<=", 9]],
     bounds: [[0, 3], [0, null]],
     maximize: true,
   });
-  assert.deepEqual([variables, constraints], [2, 2]);
+  assert.deepEqual([variable_count, constraint_count], [2, 2]);
   assert.deepEqual(cg.call("handles"), { ...before, programs: 1 });
   const today = cg.call("lp_solve", { program });
   assert.deepEqual([today.objective, today.basis], ["11/1", { variables: "UB", constraints: "UB" }]);
@@ -1395,7 +1395,7 @@ check("the options of a merge are fields like those of call", () => {
   }
   for (const options of [undefined, {}, new Map(), { implied_nodes: undefined }, new Map([["implied_nodes", false]])]) {
     const made = cg.merge(ours, theirs, undefined, undefined, options);
-    assert.deepEqual([made.nodes, made.message, made.timestamp, cg.mergeChanges(ours, theirs, options).removed_nodes], [1, "merge", null, ["urn:b"]]);
+    assert.deepEqual([made.nodes, made.message, made.timestamp, cg.mergeChanges(ours, theirs, options).removed_nodes], [1, "", null, ["urn:b"]]);
     cg.release([made.snapshot]);
   }
   const before = cg.call("handles");

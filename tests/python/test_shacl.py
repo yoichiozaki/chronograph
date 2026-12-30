@@ -420,12 +420,12 @@ class ShaclApiTests(unittest.TestCase):
         (r,) = v.results
         self.assertEqual((r.source_shape, r.value), (EX + "Knows", EX + "b"))
         missing = v.check(EX + "b", EX + "Named")
-        self.assertIsInstance(missing, tuple)
+        self.assertIsInstance(missing, list)
         self.assertEqual([(x.focus_node, x.path, x.value) for x in missing], [(EX + "b", EX + "name", None)])
         self.assertEqual(v.explain(r), missing)
-        self.assertEqual(v.explain(missing[0]), ())
-        self.assertEqual(v.check(EX + "c", EX + "Named"), ())
-        self.assertEqual(v.check(EX + "a", EX + "Off"), ())
+        self.assertEqual(v.explain(missing[0]), [])
+        self.assertEqual(v.check(EX + "c", EX + "Named"), [])
+        self.assertEqual(v.check(EX + "a", EX + "Off"), [])
         self.assertEqual(v.check('"text"', EX + "Typo")[0].value, '"text"')
         for node, shape in ((EX + "a", EX + "None"), (EX + "a", EX + "Person"), ("no term", EX + "Named")):
             with self.assertRaises(cg.InvalidValueError):

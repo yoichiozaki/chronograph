@@ -130,7 +130,7 @@ def _parser() -> argparse.ArgumentParser:
             "https:// URL, or use an SSH tunnel."
         ),
     )
-    server.add_argument("path", help="the repository directory")
+    server.add_argument("path", metavar="REPO", help="the repository directory")
     server.add_argument("--host", default="127.0.0.1", help="address to listen on (default: %(default)s)")
     server.add_argument("--port", type=int, default=0, help="port to listen on (default: a free port)")
     server.add_argument("--init", action="store_true", help="create the repository if it does not exist")
@@ -176,7 +176,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     gc.set_defaults(run=_gc)
-    gc.add_argument("path", help="the repository directory")
+    gc.add_argument("path", metavar="REPO", help="the repository directory")
     gc.add_argument(
         "--min-age",
         type=float,
@@ -208,7 +208,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     pack.set_defaults(run=_pack)
-    pack.add_argument("path", help="the repository directory")
+    pack.add_argument("path", metavar="REPO", help="the repository directory")
     pack.add_argument(
         "--min-age",
         type=float,
@@ -250,7 +250,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     for command, run in ((verify, _verify), (repair, _repair)):
         command.set_defaults(run=run)
-        command.add_argument("path", help="the repository directory")
+        command.add_argument("path", metavar="REPO", help="the repository directory")
         command.add_argument("--json", action="store_true", help="print the report as a JSON object")
     verify.add_argument(
         "--commit", metavar="REF-or-COMMIT", help="check this commit and its history, not those of the refs"
@@ -304,17 +304,17 @@ def _parser() -> argparse.ArgumentParser:
         elif name == "show":
             command.add_argument("--text", action="store_true", help="print the snapshot as text")
         elif name == "branch":
-            command.add_argument("name")
-            command.add_argument("commit", nargs="?", help="start at this commit (default: main)")
+            command.add_argument("name", metavar="NAME")
+            command.add_argument("commit", nargs="?", metavar="COMMIT", help="start at this commit (default: main)")
             command.add_argument("--delete", action="store_true")
         elif name in ("compact", "import", "export"):
             if name != "export":
-                command.add_argument("ref")
+                command.add_argument("ref", metavar="REF")
             if name == "compact":
                 command.add_argument("--keep-last", type=int, default=0, metavar="N")
                 command.add_argument("--yes", action="store_true", help="confirm changing all commit IDs")
             else:
-                command.add_argument("file")
+                command.add_argument("file", metavar="FILE")
                 if name == "export":
                     command.add_argument("--format", metavar="NAME", help="snapshot or an RDF format")
                 else:
@@ -336,7 +336,7 @@ def _parser() -> argparse.ArgumentParser:
     style = text.add_mutually_exclusive_group()
     style.add_argument("--compact", action="store_true", help="shorten IRIs with the prefixes of the file")
     style.add_argument("--context", action="store_true", help="write JSON-LD with the top-level context of the file")
-    text.add_argument("file")
+    text.add_argument("file", metavar="FILE")
     diff = commands.add_parser(
         "diff",
         parents=[reading, output],
@@ -347,9 +347,9 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     diff.set_defaults(run=_diff, failure=2)
-    diff.add_argument("repo", nargs="?")
-    diff.add_argument("old")
-    diff.add_argument("new")
+    diff.add_argument("repo", nargs="?", metavar="REPO")
+    diff.add_argument("old", metavar="OLD")
+    diff.add_argument("new", metavar="NEW")
     merge = commands.add_parser(
         "merge",
         parents=[reading],
@@ -363,9 +363,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     merge.failure = MERGE_FAILED
     merge.set_defaults(run=_merge, failure=MERGE_FAILED)
-    merge.add_argument("current")
-    merge.add_argument("before", metavar="base")
-    merge.add_argument("other")
+    merge.add_argument("current", metavar="CURRENT")
+    merge.add_argument("before", metavar="BASE")
+    merge.add_argument("other", metavar="OTHER")
     merge.add_argument("-p", "--stdout", action="store_true", help="print the result instead of writing it to CURRENT")
     sides = merge.add_mutually_exclusive_group()
     for side, what in (

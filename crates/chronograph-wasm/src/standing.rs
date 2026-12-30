@@ -45,7 +45,7 @@ pub(crate) fn summary(handle: u64, q: &StandingQuery) -> Json {
             "columns",
             Json::Arr(q.columns().iter().map(|c| Json::Str(c.clone())).collect()),
         ),
-        ("rows", n(q.row_count() as u64)),
+        ("row_count", n(q.row_count() as u64)),
         (
             "stats",
             obj([
@@ -326,7 +326,7 @@ mod tests {
         );
         assert_eq!(idx.at("kind"), &Json::Str("standing_query".into()));
         assert_eq!(idx.at("mode"), &Json::Str("build".into()));
-        assert_eq!(idx.at("rows"), &Json::Int(2));
+        assert_eq!(idx.at("row_count"), &Json::Int(2));
         assert_eq!(idx.at("maintained"), &Json::Bool(true));
         let rows = ok(&mut s, r#"{"op":"index_read","index":2}"#);
         assert_eq!(

@@ -155,7 +155,7 @@ impl Options {
             options.dropped.as_ref(),
             None,
         )?;
-        super::from_dataset(&data, options.work_limit, message)
+        super::from_dataset(&data, options.max_work, message)
     }
 
     /// Replaces the workspace's RDF with the document, like [`super::load_into`].
@@ -167,7 +167,7 @@ impl Options {
             options.dropped.as_ref(),
             None,
         )?;
-        super::replace_dataset(graph, data, options.work_limit)
+        super::replace_dataset(graph, data, options.max_work)
     }
 
     /// Merges the document into the workspace, like [`super::append_into`].
@@ -179,7 +179,7 @@ impl Options {
             options.dropped.as_ref(),
             None,
         )?;
-        super::append_dataset(graph, data, options.work_limit)
+        super::append_dataset(graph, data, options.max_work)
     }
 
     fn expanded<'a>(
