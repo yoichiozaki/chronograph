@@ -632,17 +632,18 @@ fn exact(
     options: &RepairOptions,
 ) -> Result<std::result::Result<(Vec<usize>, Vec<Conflict>), String>> {
     let mut conflicts: Vec<Conflict> = Vec::new();
-    for c in unsatisfiable {
-        let k = s.conflict(full, c)?;
-        if !conflicts
-            .iter()
-            .any(|x| x.correspondences == k.correspondences)
-        {
-            conflicts.push(k);
-        }
-    }
     let mut nodes = 0u64;
+    let (mut r, mut left) = (full.clone(), unsatisfiable.to_vec());
     loop {
+        for c in &left {
+            let k = s.conflict(&r, c)?;
+            if !conflicts
+                .iter()
+                .any(|x| x.correspondences == k.correspondences)
+            {
+                conflicts.push(k);
+            }
+        }
         let involved: BTreeSet<usize> = conflicts
             .iter()
             .flat_map(|c| c.correspondences.iter().copied())
@@ -671,19 +672,10 @@ fn exact(
             .copied()
             .filter(|i| !gone.contains(i))
             .collect();
-        let r = s.state(&keep)?;
-        let left = s.new_unsat(&r);
+        r = s.state(&keep)?;
+        left = s.new_unsat(&r);
         if left.is_empty() {
             return Ok(Ok((hitting, conflicts)));
-        }
-        for c in &left {
-            let k = s.conflict(&r, c)?;
-            if !conflicts
-                .iter()
-                .any(|x| x.correspondences == k.correspondences)
-            {
-                conflicts.push(k);
-            }
         }
     }
 }
