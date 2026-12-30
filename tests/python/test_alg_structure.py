@@ -323,6 +323,9 @@ class Dags(OracleCase):
             self.assertEqual(alg.all_topological_sorts(small), orders)
             for limit in (0, 1, 2, 50):
                 self.assertEqual(alg.all_topological_sorts(small, limit=limit), orders[:limit])
+        for listing in (alg.all_topological_sorts, alg.find_cliques, alg.simple_cycles):
+            with self.subTest(listing=listing.__name__), self.assertRaises(TypeError):
+                listing(small, 1)  # type: ignore[call-arg]
         cyc = cg.from_edges([("a", "b"), ("b", "c"), ("c", "a")])
         self.assertFalse(alg.is_directed_acyclic_graph(cyc))
         with self.assertRaises(cg.NotAcyclicError):

@@ -291,16 +291,16 @@ class Validator:
         """The results whose focus node is ``node``, sorted."""
         return _results(self._native.results_for(node))
 
-    def check(self, node: str, shape: str) -> tuple[ValidationResult, ...]:
+    def check(self, node: str, shape: str) -> list[ValidationResult]:
         """The results of the node ``node`` for the shape ``shape`` (both node IDs) at this version,
         sorted: those of a validation in which this node is the target of the shape. Empty if the node
         conforms, or if the shape is deactivated. The shape needs no target, and the data need not
         have the node. :class:`~chronograph.InvalidValueError` if the shapes graph has no such shape
         or ``node`` is not the ID of an RDF term, and for a query that fails, as in :func:`validator`.
         The first call compiles the shapes that no target leads to."""
-        return tuple(_results(self._native.check(node, shape)))
+        return _results(self._native.check(node, shape))
 
-    def explain(self, result: ValidationResult) -> tuple[ValidationResult, ...]:
+    def explain(self, result: ValidationResult) -> list[ValidationResult]:
         """Why a value does not conform to the shapes inside a constraint: their results at this
         version, sorted and each once. They can be explained in turn.
 
@@ -315,7 +315,7 @@ class Validator:
         if not isinstance(result, ValidationResult):
             raise TypeError(f"result must be a ValidationResult, not {type(result).__name__}")
         why = self._native.explain(result.focus_node, result.source_shape, result.constraint_component, result.value)
-        return tuple(_results(why))
+        return _results(why)
 
     def report(self, *, details: bool = False) -> Snapshot:
         """The validation report as an RDF graph (``sh:ValidationReport`` with ``sh:conforms``,
@@ -439,20 +439,20 @@ def _no_graph(graph: GraphSelection) -> None:
 
 
 def validator(
-    data: Snapshot | Reasoner,
+    snapshot: Snapshot | Reasoner,
     shapes: Shapes | Snapshot,
     *,
     policy: Literal["conservative", "dynamic"] = "conservative",
     graph: GraphSelection = None,
     max_solutions: SupportsIndex | None = None,
 ) -> Validator:
-    """Validates ``data`` (a snapshot that holds RDF) against ``shapes`` (:class:`Shapes`, or a
+    """Validates ``snapshot`` (a snapshot that holds RDF) against ``shapes`` (:class:`Shapes`, or a
     snapshot whose default graph is the shapes graph) and returns a :class:`Validator` that
-    follows versions with :meth:`Validator.at`. The data graph is the default graph of ``data``,
+    follows versions with :meth:`Validator.at`. The data graph is the default graph of ``snapshot``,
     the named graph whose node ID is ``graph``, or the union of several graphs (``None`` for the
-    default graph); a graph that ``data`` does not hold is empty.
+    default graph); a graph that ``snapshot`` does not hold is empty.
 
-    ``data`` can also be a :class:`~chronograph.ontology.Reasoner`: then everything that it entails
+    ``snapshot`` can also be a :class:`~chronograph.ontology.Reasoner`: then everything that it entails
     is validated, asserted triples included. The results are those of validating the snapshot that
     :meth:`~chronograph.ontology.Reasoner.materialize` makes, without making it. The reasoner reads
     the graphs it was made for, so ``graph`` is left out, and moves along under its own policy.
@@ -461,18 +461,18 @@ def validator(
     updates. Beyond it :class:`~chronograph.LimitExceededError` names the shape. The previous
     validator stays usable. By default there is no limit.
 
-    :class:`~chronograph.GraphKindError` unless ``data`` is a directed multigraph,
+    :class:`~chronograph.GraphKindError` unless ``snapshot`` is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown policy, a ``graph`` that is neither an
     IRI nor a blank node, no graph at all, a ``graph`` with a reasoner, an ill-formed shapes
-    graph, shapes that require entailments (``sh:entailment``) which ``data`` does not have, a
+    graph, shapes that require entailments (``sh:entailment``) which ``snapshot`` does not have, a
     SPARQL query that reports a failure, or a parallel edge that the shapes read and that is
     no triple."""
     if not isinstance(shapes, Shapes):
         shapes = Shapes(shapes)
-    if isinstance(data, Reasoner):
+    if isinstance(snapshot, Reasoner):
         _no_graph(graph)
-        return Validator(_shacl_validator_of_reasoner(data._native, shapes._native, policy, max_solutions))
-    return Validator(_shacl_validator(data, shapes._native, policy, _graph_names(graph), max_solutions))
+        return Validator(_shacl_validator_of_reasoner(snapshot._native, shapes._native, policy, max_solutions))
+    return Validator(_shacl_validator(snapshot, shapes._native, policy, _graph_names(graph), max_solutions))
 
 
 def history(

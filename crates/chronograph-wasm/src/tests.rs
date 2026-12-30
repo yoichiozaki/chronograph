@@ -160,7 +160,7 @@ fn versions_branch_diff_and_merge() {
     assert_eq!(
         ok(
             &mut s,
-            &format!(r#"{{"op":"as_of","snapshot":{l},"time":9}}"#)
+            &format!(r#"{{"op":"as_of","snapshot":{l},"timestamp":9}}"#)
         )
         .at("version"),
         base_version.at("version")
@@ -202,7 +202,9 @@ fn a_branch_merged_again_starts_from_the_version_merged() {
     let first = weigh(&mut s, base, 5);
     let second = handle(&weigh(&mut s, handle(&first), 6));
     let on = format!(r#""ours":{base},"theirs":{}"#, handle(&first));
-    let merged = handle(&ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#)));
+    let merged = ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#));
+    assert_eq!(text(merged.at("message")), "");
+    let merged = handle(&merged);
 
     let bases = format!(r#"{{"op":"merge_bases","a":{merged},"b":{second}}}"#);
     assert_eq!(
@@ -286,6 +288,16 @@ fn times_that_go_back_are_an_error_of_their_own() {
     assert_eq!(name(&e), "TimeOrderError");
     let version = slow.at("version").to_text();
     assert_eq!(details(&e), [version, "11".into(), "12".into()]);
+    let moved = ok(
+        &mut s,
+        r#"{"op":"rebase","snapshot":2,"onto":3,"times":"move"}"#,
+    );
+    assert_eq!(moved.at("timestamp").to_text(), "12");
+    let e = err(
+        &mut s,
+        r#"{"op":"rebase","snapshot":2,"onto":3,"times":"now"}"#,
+    );
+    assert_eq!(name(&e), "RequestError");
     let e = err(&mut s, &commit(1, "d", 9));
     assert_eq!(name(&e), "TimeOrderError");
     assert_eq!(details(&e), ["null", "9", "10"].map(String::from));
@@ -1739,7 +1751,9 @@ fn nodes_follow_from_triples_in_every_operation_that_applies_changes() {
         assert_eq!(left, Json::Str("<urn:y> <urn:q> \"d\" .\n".into()), "{op}");
     }
     let on = format!(r#""ours":{a},"theirs":{b},"implied_nodes":true"#);
-    let merged = handle(&ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#)));
+    let merged = ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#));
+    assert_eq!(text(merged.at("message")), "");
+    let merged = handle(&merged);
     let changes = ok(&mut s, &format!(r#"{{"op":"merge_changes",{on}}}"#));
     assert_eq!(changes, diff(&mut s, a, merged));
 }
@@ -3603,7 +3617,7 @@ fn linear_programs_are_changed_and_solved_again() {
     let made = ok(&mut s, &format!(r#"{{"op":"lp_create",{}}}"#, program("4")));
     assert_eq!(
         made.to_text(),
-        r#"{"program":1,"variables":2,"constraints":2}"#
+        r#"{"program":1,"variable_count":2,"constraint_count":2}"#
     );
     assert_eq!((s.live_handles(), s.live_programs()), ((0, 0), 1));
     assert_eq!(int(ok(&mut s, r#"{"op":"handles"}"#).at("programs")), 1);
@@ -3666,7 +3680,7 @@ fn linear_programs_are_changed_and_solved_again() {
     );
     assert_eq!(
         grown.to_text(),
-        r#"{"program":1,"variables":3,"constraints":4}"#
+        r#"{"program":1,"variable_count":3,"constraint_count":4}"#
     );
     let warm = ok(
         &mut s,

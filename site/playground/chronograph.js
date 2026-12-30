@@ -262,7 +262,7 @@ export class Chronograph {
    * `{ implied_nodes: true }` for versions that hold RDF, and `{ resolve: "ours" }`, `{ resolve: "theirs" }`
    * or a list of the conflicts of the error, each with `take: "ours"`, `take: "theirs"` or a `value`, for
    * what the versions disagree about. */
-  merge(ours, theirs, message = "merge", timestamp, options = {}) {
+  merge(ours, theirs, message = "", timestamp, options = {}) {
     return this.#request({ op: "merge", ours, theirs, message, timestamp }, options);
   }
   /** What `merge(ours, theirs)`, with the same `options`, changes in `ours`, or cannot decide, as a
@@ -328,8 +328,8 @@ export class Chronograph {
   sparqlQueryHistory(snapshot, query, params = {}, since, options = {}) {
     return this.#request({ op: "sparql_query_history", snapshot, query, params, since }, options);
   }
-  shaclValidate(data, options = {}) {
-    return this.#request({ op: "shacl_validate", data }, options);
+  shaclValidate(snapshot, options = {}) {
+    return this.#request({ op: "shacl_validate", snapshot }, options);
   }
   shaclHistory(snapshot, options = {}) {
     return this.#request({ op: "shacl_history", snapshot }, options);

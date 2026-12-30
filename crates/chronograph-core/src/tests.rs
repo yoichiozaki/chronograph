@@ -4650,7 +4650,7 @@ fn components_with_several_nodes_move_as_sources_and_sinks() {
     assert_eq!(
         (
             s.searched_insertions,
-            s.relabelled_components,
+            s.relabeled_components,
             s.merged_components
         ),
         (2, 3, 0),

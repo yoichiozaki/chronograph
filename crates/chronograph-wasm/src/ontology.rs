@@ -148,7 +148,7 @@ pub(crate) fn changes(c: &EntailmentChanges) -> Json {
     let entailments = |e: &Entailments| {
         obj([
             ("triples", triples_json(&e.triples)),
-            ("unsatisfiable", strs(&e.unsatisfiable_classes)),
+            ("unsatisfiable_classes", strs(&e.unsatisfiable_classes)),
             ("inconsistencies", inconsistencies_json(&e.inconsistencies)),
         ])
     };
@@ -160,7 +160,7 @@ pub(crate) fn changes(c: &EntailmentChanges) -> Json {
 }
 
 /// `index_read` on a reasoner: `query` (`"triples"` by default, `"inferred"`, `"classes"`,
-/// `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`,
+/// `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable_classes"`, `"inconsistencies"`,
 /// `"contains"` with `triple`, `"is_subclass"` with `sub` and `sup`, `"superclasses"` or
 /// `"subclasses"` with `class`).
 pub(crate) fn read(r: &Reasoner, a: &Args) -> Result<Json, ApiError> {
@@ -181,7 +181,7 @@ pub(crate) fn read(r: &Reasoner, a: &Args) -> Result<Json, ApiError> {
             "groups",
             Json::Arr(r.equivalent_classes().iter().map(|g| strs(g)).collect()),
         )]),
-        "unsatisfiable" => obj([("classes", strs(&r.unsatisfiable_classes()))]),
+        "unsatisfiable_classes" => obj([("classes", strs(&r.unsatisfiable_classes()))]),
         "inconsistencies" => obj([(
             "inconsistencies",
             inconsistencies_json(&r.inconsistencies()),
@@ -199,7 +199,7 @@ pub(crate) fn read(r: &Reasoner, a: &Args) -> Result<Json, ApiError> {
         other => {
             return Err(ApiError::request(format!(
                 "{} must be \"triples\", \"inferred\", \"classes\", \"subsumptions\", \
-                 \"equivalent_classes\", \"unsatisfiable\", \"inconsistencies\", \"contains\", \
+                 \"equivalent_classes\", \"unsatisfiable_classes\", \"inconsistencies\", \"contains\", \
                  \"is_subclass\", \"superclasses\" or \"subclasses\", not {other:?}",
                 a.field("query")
             )));
@@ -231,7 +231,7 @@ fn steps_json(steps: &Explanation) -> Json {
     )
 }
 
-/// `explain` on a reasoner: `triple` (an entailed triple), `class` (an unsatisfiable class) or
+/// `index_explain` on a reasoner: `triple` (an entailed triple), `class` (an unsatisfiable class) or
 /// `inconsistency` (`{rule, terms}`) → the steps of a derivation, or `null`.
 pub(crate) fn explain(r: &Reasoner, a: &Args) -> Result<Json, ApiError> {
     let found = if a.opt("triple").is_some() {
@@ -420,7 +420,7 @@ pub(crate) fn run(
         }
         "ontology_materialize" => {
             let r = reasoner("index")?;
-            let message = a.str_or("message", "materialize")?;
+            let message = a.str_or("message", "")?;
             Output::Snapshot(match a.nullable_str("graph")? {
                 None => r.materialize(message)?,
                 Some(graph) => r.materialize_into(graph, message)?,
@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(idx.at("rules"), &Json::Str(rule.replace('\\', "")));
         let steps = ok(
             &mut s,
-            r#"{"op":"explain","index":2,"triple":["http://ex/tom","http://www.w3.org/1999/02/22-rdf-syntax-ns#type","http://ex/Tame"]}"#,
+            r#"{"op":"index_explain","index":2,"triple":["http://ex/tom","http://www.w3.org/1999/02/22-rdf-syntax-ns#type","http://ex/Tame"]}"#,
         );
         let Json::Arr(steps) = steps else {
             panic!("steps")
@@ -629,7 +629,7 @@ mod tests {
         assert_eq!(idx.at("unsatisfiable"), &Json::Int(1));
         let unsat = ok(
             &mut s,
-            r#"{"op":"index_read","index":2,"query":"unsatisfiable"}"#,
+            r#"{"op":"index_read","index":2,"query":"unsatisfiable_classes"}"#,
         );
         assert_eq!(unsat.to_text(), r#"{"classes":["http://ex/CatDog"]}"#);
         let sub = ok(
@@ -644,7 +644,7 @@ mod tests {
         assert_eq!(has.to_text(), r#"{"contains":true}"#);
         let steps = ok(
             &mut s,
-            r#"{"op":"explain","index":2,"triple":["http://ex/tom","http://www.w3.org/1999/02/22-rdf-syntax-ns#type","http://ex/Animal"]}"#,
+            r#"{"op":"index_explain","index":2,"triple":["http://ex/tom","http://www.w3.org/1999/02/22-rdf-syntax-ns#type","http://ex/Animal"]}"#,
         );
         let Json::Arr(steps) = steps else {
             panic!("steps")
@@ -653,13 +653,13 @@ mod tests {
         assert_eq!(steps[0].at("kind"), &Json::Str("inferred".into()));
         let why = ok(
             &mut s,
-            r#"{"op":"explain","index":2,"class":"http://ex/CatDog"}"#,
+            r#"{"op":"index_explain","index":2,"class":"http://ex/CatDog"}"#,
         );
         let Json::Arr(why) = why else { panic!("steps") };
         assert_eq!(why[0].at("relation"), &Json::Str("unsat".into()));
         let none = ok(
             &mut s,
-            r#"{"op":"explain","index":2,"class":"http://ex/Cat"}"#,
+            r#"{"op":"index_explain","index":2,"class":"http://ex/Cat"}"#,
         );
         assert_eq!(none, Json::Null);
         // A new release moves the index incrementally; materialization makes a child snapshot.
@@ -696,7 +696,7 @@ mod tests {
             r#"{"op":"index_read","index":2,"query":"everything"}"#,
         );
         assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
-        let e = err(&mut s, r#"{"op":"explain","index":2}"#);
+        let e = err(&mut s, r#"{"op":"index_explain","index":2}"#);
         assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
         let e = err(&mut s, r#"{"op":"ontology_materialize","index":1}"#);
         assert_eq!(e.at("name"), &Json::Str("HandleError".into()));
@@ -728,8 +728,8 @@ mod tests {
         for (side, query, field) in [
             ("added", "triples", "triples"),
             ("removed", "triples", "triples"),
-            ("added", "unsatisfiable", "classes"),
-            ("removed", "unsatisfiable", "classes"),
+            ("added", "unsatisfiable_classes", "classes"),
+            ("removed", "unsatisfiable_classes", "classes"),
             ("added", "inconsistencies", "inconsistencies"),
             ("removed", "inconsistencies", "inconsistencies"),
         ] {
@@ -757,7 +757,7 @@ mod tests {
             r#"[{"rule":"cax-dw","terms":["http://ex/tom","http://ex/Cat","http://ex/Dog"]}]"#
         );
         assert_eq!(
-            changes.at("removed").at("unsatisfiable").to_text(),
+            changes.at("removed").at("unsatisfiable_classes").to_text(),
             r#"["http://ex/CatDog"]"#
         );
         ok(

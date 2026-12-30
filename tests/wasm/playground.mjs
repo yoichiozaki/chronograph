@@ -1073,7 +1073,7 @@ await (async () => {
   await same("a validator that has followed a reasoner", engine, () => engine.call("index_read", { index: follows.index }));
 
   const report = await engine.call("shacl_report", { index: follows.index });
-  const constructed = await engine.call("sparql_query", { snapshot: more.snapshot, query: "CONSTRUCT { ?s a ?o } WHERE { ?s a ?o }", graph: "snapshot" });
+  const constructed = await engine.call("sparql_query", { snapshot: more.snapshot, query: "CONSTRUCT { ?s a ?o } WHERE { ?s a ?o }", output: "snapshot" });
   const short = await engine.call("without_history", { snapshot: more.snapshot });
   await engine.release([more.snapshot], [follows.index]);
   const results = [report, constructed, short];
@@ -1128,7 +1128,7 @@ const makers = {
   rdf_commit: ({ document, triples }) => ({ parent: document(), format: "turtle", data: `${SHACL} :Q rdfs:subClassOf :P . ${triples()}` }),
   rdf_append: ({ document, triples }) => ({ parent: document(), format: "turtle", data: `${SHACL} ${triples()}` }),
   sparql_update: ({ document, triples }) => ({ parent: document(), update: `PREFIX : <http://e/> INSERT DATA { ${triples()} } ; DELETE DATA { :a a :Q }` }),
-  sparql_query: ({ document }) => ({ snapshot: document(), query: "CONSTRUCT { ?s a ?o } WHERE { ?s a ?o }", graph: "snapshot" }),
+  sparql_query: ({ document }) => ({ snapshot: document(), query: "CONSTRUCT { ?s a ?o } WHERE { ?s a ?o }", output: "snapshot" }),
   index: ({ plain, document, kindOf, one, rarely }) => {
     const [kind, options] = one(kindOf("reasoner") && one([true, false]) ? KINDS.filter(([kind]) => kind === "shacl") : rarely(KINDS, ([kind]) => kind));
     const about = { shacl: { reasoner: kindOf("reasoner") }, shaclGiven: { snapshot: document(), shapes: document(), shapes_imports: { "urn:i": document() } } };

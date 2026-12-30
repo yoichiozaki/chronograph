@@ -497,7 +497,7 @@ plain!(
 
 /// Every topological order in lexicographic order (at most ``limit``).
 #[pyfunction]
-#[pyo3(signature = (snapshot, limit = None))]
+#[pyo3(signature = (snapshot, *, limit = None))]
 fn all_topological_sorts<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
@@ -1017,7 +1017,7 @@ with_nodes!(
 
 /// Maximal cliques in lexicographic order (at most ``limit``).
 #[pyfunction]
-#[pyo3(signature = (snapshot, limit = None))]
+#[pyo3(signature = (snapshot, *, limit = None))]
 fn find_cliques<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,

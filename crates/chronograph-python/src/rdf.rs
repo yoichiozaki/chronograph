@@ -186,7 +186,7 @@ impl Document {
 
 fn options(
     base: Option<String>,
-    work_limit: Option<u64>,
+    max_work: Option<u64>,
     dropped: &Bound<'_, PyAny>,
 ) -> PyResult<ParseOptions> {
     const EXPECTED: &str = "dropped must be 'ignore', 'error' or a callable";
@@ -203,7 +203,7 @@ fn options(
     };
     Ok(ParseOptions {
         base,
-        work_limit,
+        max_work,
         dropped,
     })
 }
@@ -296,23 +296,23 @@ fn prefixes_arg(prefixes: Vec<(String, String)>) -> PyResult<Prefixes> {
 
 /// Parses a snapshot, optionally reporting omitted statements or rejecting the first.
 #[pyfunction]
-#[pyo3(signature = (data, format, base=None, message="", work_limit=None, ld=None, *, dropped))]
+#[pyo3(signature = (data, format, base=None, message="", max_work=None, ld=None, *, dropped))]
 fn _rdf_parse(
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
     message: &str,
-    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::max_work)] max_work: Option<u64>,
     ld: Option<JsonLdRead>,
     dropped: &Bound<'_, PyAny>,
 ) -> PyResult<PySnapshot> {
     let py = data.py();
     let document = Document::new(py, data, format)?;
-    let options = options(base, work_limit, dropped)?;
+    let options = options(base, max_work, dropped)?;
     let inner = py
         .compute(|| {
             let dataset = document.dataset(&options, ld)?;
-            rdf::from_dataset(&dataset, work_limit, message)
+            rdf::from_dataset(&dataset, max_work, message)
         })?
         .map_err(to_py_err)?;
     document.report(&options, dropped)?;
@@ -342,9 +342,9 @@ fn import_into(
             .taken(py, |g| {
                 py.compute(move || {
                     if append {
-                        rdf::append_dataset(g, dataset, options.work_limit)
+                        rdf::append_dataset(g, dataset, options.max_work)
                     } else {
-                        rdf::replace_dataset(g, dataset, options.work_limit)
+                        rdf::replace_dataset(g, dataset, options.max_work)
                     }
                 })
             })?
@@ -366,33 +366,33 @@ fn import_into(
 
 /// Replaces a workspace after reporting any omissions.
 #[pyfunction]
-#[pyo3(signature = (graph, data, format, base=None, work_limit=None, ld=None, *, dropped))]
+#[pyo3(signature = (graph, data, format, base=None, max_work=None, ld=None, *, dropped))]
 fn _rdf_load_into(
     graph: PyRef<'_, PyGraph>,
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
-    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::max_work)] max_work: Option<u64>,
     ld: Option<JsonLdRead>,
     dropped: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
-    let options = options(base, work_limit, dropped)?;
+    let options = options(base, max_work, dropped)?;
     import_into(graph, data, format, options, ld, dropped, false)
 }
 
 /// Appends a document after reporting any omissions.
 #[pyfunction]
-#[pyo3(signature = (graph, data, format, base=None, work_limit=None, ld=None, *, dropped))]
+#[pyo3(signature = (graph, data, format, base=None, max_work=None, ld=None, *, dropped))]
 fn _rdf_append_into(
     graph: PyRef<'_, PyGraph>,
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
-    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::max_work)] max_work: Option<u64>,
     ld: Option<JsonLdRead>,
     dropped: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
-    let options = options(base, work_limit, dropped)?;
+    let options = options(base, max_work, dropped)?;
     import_into(graph, data, format, options, ld, dropped, true)
 }
 
@@ -462,26 +462,26 @@ fn _rdf_check(
 /// Canonicalizes a snapshot or document, reporting omissions for documents only.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (source, format=None, base=None, hash="sha256", work_limit=None, ld=None, *, graph=None, dropped))]
+#[pyo3(signature = (source, format=None, base=None, hash="sha256", max_work=None, ld=None, *, graph=None, dropped))]
 fn _rdf_canonicalize(
     source: &Bound<'_, PyAny>,
     format: Option<&str>,
     base: Option<String>,
     hash: &str,
-    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::max_work)] max_work: Option<u64>,
     ld: Option<JsonLdRead>,
     graph: Option<&Bound<'_, PyAny>>,
     dropped: &Bound<'_, PyAny>,
 ) -> PyResult<String> {
     let py = source.py();
-    let parse = options(base, work_limit, dropped)?;
+    let parse = options(base, max_work, dropped)?;
     let graph = output_graph(graph)?;
     let hash = HashAlgorithm::from_name(hash).ok_or_else(|| {
         invalid(format!(
             "unknown hash algorithm {hash:?} (expected \"sha256\" or \"sha384\")"
         ))
     })?;
-    let options = CanonicalOptions { hash, work_limit };
+    let options = CanonicalOptions { hash, max_work };
     if let Ok(s) = source.cast::<PySnapshot>() {
         if parse.dropped.is_some() {
             return Err(invalid(
@@ -724,13 +724,13 @@ impl TermReader<'_> {
 /// The snapshot of the RDF that rdflib holds. `quads` yields tuples of terms (see
 /// [`TermReader::quad`]), whose classes are `classes`.
 #[pyfunction]
-#[pyo3(signature = (quads, classes, message="", work_limit=None))]
+#[pyo3(signature = (quads, classes, message="", max_work=None))]
 fn _rdf_from_terms(
     py: Python<'_>,
     quads: &Bound<'_, PyAny>,
     classes: (Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>),
     message: &str,
-    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::max_work)] max_work: Option<u64>,
 ) -> PyResult<PySnapshot> {
     let mut reader = TermReader {
         classes,
@@ -751,7 +751,7 @@ fn _rdf_from_terms(
     }
     let message = message.to_owned();
     let inner = py
-        .compute(move || rdf::from_dataset(&Dataset::from_quads(read), work_limit, &message))?
+        .compute(move || rdf::from_dataset(&Dataset::from_quads(read), max_work, &message))?
         .map_err(to_py_err)?;
     Ok(PySnapshot::from(inner))
 }

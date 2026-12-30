@@ -305,7 +305,7 @@ pub struct StrongStats {
     pub merged_components: u64,
     /// Components whose topological label changed while reordering. A component that only gives
     /// up a part of its label interval keeps its label and is not counted.
-    pub relabelled_components: u64,
+    pub relabeled_components: u64,
     /// Removed arcs inside a component shown to keep it strongly connected, by its certificate
     /// or by a bypass search (dynamic policy).
     pub verified_removals: u64,
@@ -334,7 +334,7 @@ impl StrongStats {
             ordered_insertions: 0,
             searched_insertions: 0,
             merged_components: 0,
-            relabelled_components: 0,
+            relabeled_components: 0,
             verified_removals: 0,
             tree_repairs: 0,
             recomputed_components: 0,
@@ -1281,7 +1281,7 @@ impl Cx<'_> {
     fn relabel(&mut self, root: Handle, e: Entry, label: u64, span: u64) {
         if (e.label, e.span) != (label, span) {
             self.set(root, Entry { label, span, ..e });
-            self.stats.relabelled_components += u64::from(e.label != label);
+            self.stats.relabeled_components += u64::from(e.label != label);
         }
     }
 

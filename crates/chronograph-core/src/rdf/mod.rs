@@ -314,7 +314,7 @@ pub struct ParseOptions {
     pub base: Option<String>,
     /// The work limit of the canonicalization that labels blank nodes (see
     /// [`default_work_limit`]; `None` for the default).
-    pub work_limit: Option<u64>,
+    pub max_work: Option<u64>,
     /// Collect or reject omissions in JSON-LD and RDF/XML. `None` ignores them.
     pub dropped: Option<Dropped>,
 }
@@ -429,9 +429,9 @@ fn read_dataset(
 /// The snapshot content of a dataset: stable blank node labels, annotations folded.
 pub(crate) fn content_of(
     dataset: impl std::borrow::Borrow<Dataset>,
-    work_limit: Option<u64>,
+    max_work: Option<u64>,
 ) -> Result<Content> {
-    let quads = dataset::Labelled::new(dataset.borrow().quads(), work_limit)?;
+    let quads = dataset::Labelled::new(dataset.borrow().quads(), max_work)?;
     Ok(mapping::content(&quads))
 }
 
@@ -450,9 +450,9 @@ pub fn parse(
 
 /// The snapshot of a dataset (stable blank node labels, annotations folded), as the root of a
 /// new lineage.
-pub fn from_dataset(dataset: &Dataset, work_limit: Option<u64>, message: &str) -> Result<Snapshot> {
+pub fn from_dataset(dataset: &Dataset, max_work: Option<u64>, message: &str) -> Result<Snapshot> {
     let mut g = Graph::new_multi(true);
-    replace_dataset(&mut g, dataset, work_limit)?;
+    replace_dataset(&mut g, dataset, max_work)?;
     Ok(g.commit(message))
 }
 
@@ -460,10 +460,10 @@ pub fn from_dataset(dataset: &Dataset, work_limit: Option<u64>, message: &str) -
 pub fn replace_dataset(
     graph: &mut Graph,
     dataset: impl std::borrow::Borrow<Dataset>,
-    work_limit: Option<u64>,
+    max_work: Option<u64>,
 ) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
-    let content = content_of(dataset, work_limit)?;
+    let content = content_of(dataset, max_work)?;
     if graph.node_count() == 0 {
         return graph.fill(content);
     }
@@ -483,7 +483,7 @@ pub fn load_into(
 ) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let dataset = options.parse_dataset(text, format)?;
-    replace_dataset(graph, dataset, options.work_limit)
+    replace_dataset(graph, dataset, options.max_work)
 }
 
 /// Adds a document to the working state of `graph` (a directed multigraph). The result is the
@@ -503,7 +503,7 @@ pub fn load_into(
 /// the workspace keeps.)
 ///
 /// All or nothing: on error the workspace and its uncommitted changes are as before. Errors as for
-/// [`load_into`]. `options.work_limit` bounds the labelling of the blank nodes that the document
+/// [`load_into`]. `options.max_work` bounds the labelling of the blank nodes that the document
 /// brings or concerns.
 ///
 /// ```
@@ -526,16 +526,16 @@ pub fn append_into(
 ) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let document = options.parse_dataset(text, format)?;
-    append_dataset(graph, document, options.work_limit)
+    append_dataset(graph, document, options.max_work)
 }
 
 /// Like [`append_into`] after parsing, so the caller can inspect omissions before importing.
-pub fn append_dataset(graph: &mut Graph, document: Dataset, work_limit: Option<u64>) -> Result<()> {
+pub fn append_dataset(graph: &mut Graph, document: Dataset, max_work: Option<u64>) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     if graph.node_count() == 0 {
-        return replace_dataset(graph, document, work_limit);
+        return replace_dataset(graph, document, max_work);
     }
-    graph.transaction(move |g| crate::sparql::append(g, &document, work_limit))
+    graph.transaction(move |g| crate::sparql::append(g, &document, max_work))
 }
 
 /// The dataset a snapshot holds (annotations unfolded into blank reifiers). See the

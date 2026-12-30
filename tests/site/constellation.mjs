@@ -366,7 +366,7 @@ await check("every version that is counted opens by its number, also when severa
   assert.ok(new Set(events.slice(0, early).map((e) => e.time)).size < early - 40, "moments alone do not tell them apart");
   for (let n = 0; n <= early; n++) {
     const snapshot = main.open(n);
-    const same = cg.call("as_of", { snapshot, time: SECOND, digest: false });
+    const same = cg.call("as_of", { snapshot, timestamp: SECOND, digest: false });
     cg.release([snapshot, same.snapshot]);
     assert.deepEqual([same.depth, same.timestamp], [n, n ? events[n - 1].time : 0]);
   }

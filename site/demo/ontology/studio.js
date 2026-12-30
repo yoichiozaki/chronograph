@@ -1024,17 +1024,17 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     return {
       summary: rec.reasoner,
       ms: rec.timing.reasoner,
-      unsatisfiable: read("unsatisfiable").classes,
+      unsatisfiable: read("unsatisfiable_classes").classes,
       inconsistencies: read("inconsistencies").inconsistencies,
     };
   }
 
   explainClass(version, iri) {
-    return this.cg.call("explain", { index: this.record(version).reasoner.index, class: iri });
+    return this.cg.call("index_explain", { index: this.record(version).reasoner.index, class: iri });
   }
 
   explainInconsistency(version, inconsistency) {
-    return this.cg.call("explain", { index: this.record(version).reasoner.index, inconsistency });
+    return this.cg.call("index_explain", { index: this.record(version).reasoner.index, inconsistency });
   }
 
   /** Builds a fresh reasoner on `version` and compares it with the one that followed the history. */
@@ -1049,7 +1049,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     try {
       const equal =
         counts.every((k) => fresh[k] === rec.reasoner[k]) &&
-        ["triples", "unsatisfiable", "inconsistencies"].every((q) => read(fresh.index, q) === read(rec.reasoner.index, q));
+        ["triples", "unsatisfiable_classes", "inconsistencies"].every((q) => read(fresh.index, q) === read(rec.reasoner.index, q));
       return { equal, fresh, freshMs: ms, incremental: rec.reasoner, incrementalMs: rec.timing.reasoner };
     } finally {
       this.cg.release([], [fresh.index]);
@@ -1179,7 +1179,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
    * merge has not. */
   mergeEffect(version) {
     const { mergeOf, merged } = this.record(version);
-    const unsatisfiable = (v) => this.cg.call("index_read", { index: this.record(v).reasoner.index, query: "unsatisfiable" }).classes;
+    const unsatisfiable = (v) => this.cg.call("index_read", { index: this.record(v).reasoner.index, query: "unsatisfiable_classes" }).classes;
     const inputs = mergeOf.map((v, i) => ({ branch: merged[i], version: v, unsatisfiable: unsatisfiable(v) }));
     const now = unsatisfiable(version).map((iri) => ({ iri, from: inputs.filter((input) => input.unsatisfiable.includes(iri)) }));
     const known = new Set(now.map(({ iri }) => iri));
@@ -1349,7 +1349,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
 
   /** Explains a fact of a Datalog result, with the index that came with it. */
   explainFact(result, fact) {
-    return this.cg.call("explain", { index: result.index, relation: result.relation, fact });
+    return this.cg.call("index_explain", { index: result.index, relation: result.relation, fact });
   }
 
   queryHistory(backend, version, query, params = {}) {
@@ -1456,8 +1456,8 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
         parent: rec.parentVersion,
         depth: rec.depth,
         triples: rec.triples,
-        correspondences: rec.alignment.rows,
-        added: rec.feed ? rec.feed.added.length : rec.alignment.rows,
+        correspondences: rec.alignment.row_count,
+        added: rec.feed ? rec.feed.added.length : rec.alignment.row_count,
         removed: rec.feed ? rec.feed.removed.length : 0,
         unsatisfiable: rec.reasoner.unsatisfiable,
         inconsistencies: rec.reasoner.inconsistencies,

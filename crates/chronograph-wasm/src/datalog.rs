@@ -374,7 +374,7 @@ mod tests {
         assert_eq!(has.to_text(), r#"{"contains":true}"#);
         let steps = ok(
             &mut s,
-            r#"{"op":"explain","index":2,"relation":"tc","fact":["a","c"]}"#,
+            r#"{"op":"index_explain","index":2,"relation":"tc","fact":["a","c"]}"#,
         );
         let Json::Arr(steps) = steps else {
             panic!("steps")
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(steps[0].at("bindings").at("Y"), &Json::Str("b".into()));
         let none = ok(
             &mut s,
-            r#"{"op":"explain","index":2,"relation":"tc","fact":["c","a"]}"#,
+            r#"{"op":"index_explain","index":2,"relation":"tc","fact":["c","a"]}"#,
         );
         assert_eq!(none, Json::Null);
         // Move the index to a child version.
@@ -530,7 +530,7 @@ mod tests {
                 assert_eq!(has.to_text(), r#"{"contains":true}"#, "{fact}");
                 let steps = ok(
                     &mut s,
-                    &format!(r#"{{"op":"explain",{read},"fact":{fact}}}"#),
+                    &format!(r#"{{"op":"index_explain",{read},"fact":{fact}}}"#),
                 );
                 let Json::Arr(steps) = steps else {
                     panic!("{fact} has no derivation")
@@ -588,7 +588,7 @@ mod tests {
         );
         let e = err(
             &mut s,
-            r#"{"op":"explain","index":2,"relation":"p","fact":["a"]}"#,
+            r#"{"op":"index_explain","index":2,"relation":"p","fact":["a"]}"#,
         );
         assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
         ok(

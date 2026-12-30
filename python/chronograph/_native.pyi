@@ -1960,7 +1960,7 @@ def _rdf_parse(
     format: str,
     base: str | None = None,
     message: str = "",
-    work_limit: SupportsIndex | None = None,
+    max_work: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
     *,
     dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
@@ -1978,7 +1978,7 @@ def _rdf_load_into(
     data: str | Buffer,
     format: str,
     base: str | None = None,
-    work_limit: SupportsIndex | None = None,
+    max_work: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
     *,
     dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
@@ -1988,7 +1988,7 @@ def _rdf_append_into(
     data: str | Buffer,
     format: str,
     base: str | None = None,
-    work_limit: SupportsIndex | None = None,
+    max_work: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
     *,
     dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
@@ -2014,7 +2014,7 @@ def _rdf_canonicalize(
     format: str | None = None,
     base: str | None = None,
     hash: str = "sha256",
-    work_limit: SupportsIndex | None = None,
+    max_work: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
     *,
     graph: str | list[str | None] | None = None,
@@ -2035,7 +2035,7 @@ def _rdf_from_terms(
     quads: Iterable[tuple[object, ...]],
     classes: tuple[type[str], type[str], type[str]],
     message: str = "",
-    work_limit: SupportsIndex | None = None,
+    max_work: SupportsIndex | None = None,
 ) -> Snapshot: ...
 def _rdf_to_terms(
     snapshot: Snapshot,
@@ -2816,7 +2816,7 @@ def non_edges(snapshot: Snapshot) -> list[Edge]: ...
 # Directed acyclic graphs
 def is_directed_acyclic_graph(snapshot: Snapshot) -> bool: ...
 def topological_generations(snapshot: Snapshot) -> Groups: ...
-def all_topological_sorts(snapshot: Snapshot, limit: SupportsIndex | None = None) -> list[list[str]]: ...
+def all_topological_sorts(snapshot: Snapshot, *, limit: SupportsIndex | None = None) -> list[list[str]]: ...
 def dag_longest_path(snapshot: Snapshot, *, weighted: bool = True) -> Path: ...
 def dag_longest_path_length(snapshot: Snapshot, *, weighted: bool = True) -> int: ...
 def transitive_closure(snapshot: Snapshot, reflexive: bool | None = False) -> Snapshot: ...
@@ -2906,7 +2906,7 @@ def bipartite_projected_graph(snapshot: Snapshot, nodes: Iterable[str], *, weigh
 def bipartite_density(snapshot: Snapshot, nodes: Iterable[str]) -> float: ...
 
 # Cliques, coloring, covers
-def find_cliques(snapshot: Snapshot, limit: SupportsIndex | None = None) -> Groups: ...
+def find_cliques(snapshot: Snapshot, *, limit: SupportsIndex | None = None) -> Groups: ...
 def max_clique(snapshot: Snapshot) -> list[str]: ...
 def clique_number(snapshot: Snapshot) -> int: ...
 def node_clique_number(snapshot: Snapshot) -> dict[str, int]: ...

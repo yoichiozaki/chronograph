@@ -52,7 +52,7 @@ from chronograph._native import (
     _watched,
 )
 from chronograph._standing import QueryHistory, _history
-from chronograph._types import DatalogStats, FloatInput
+from chronograph._types import DatalogStats, FloatInput, Mode, Policy
 from chronograph.rdf import OWL, RDFS, GraphSelection, Triple, _graph_names, _selection
 from chronograph.rdf import iri as _iri
 
@@ -223,12 +223,12 @@ class Reasoner:
         return self._native.version_id
 
     @property
-    def mode(self) -> str:
+    def mode(self) -> Mode:
         """How it was produced: ``"build"``, ``"incremental"`` or ``"rebuild"``."""
         return self._native.mode
 
     @property
-    def policy(self) -> str:
+    def policy(self) -> Policy:
         """The update policy of :meth:`at`: ``"conservative"`` or ``"dynamic"``."""
         return self._native.policy
 

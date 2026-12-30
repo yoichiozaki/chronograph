@@ -471,8 +471,8 @@ fn unknown(what: &str, position: usize, count: usize) -> Error {
 pub(crate) fn program_json(handle: u64, lp: &LinearProgram) -> Json {
     obj([
         ("program", uint(u128::from(handle))),
-        ("variables", uint(lp.variable_count() as u128)),
-        ("constraints", uint(lp.constraint_count() as u128)),
+        ("variable_count", uint(lp.variable_count() as u128)),
+        ("constraint_count", uint(lp.constraint_count() as u128)),
     ])
 }
 

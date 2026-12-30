@@ -163,7 +163,7 @@ impl Dataset {
     /// RDFC-1.0 canonicalization. `LimitExceeded` when the work limit is reached.
     pub fn canonicalize(&self, options: &CanonicalOptions) -> Result<Canonical> {
         let limit = options
-            .work_limit
+            .max_work
             .unwrap_or_else(|| default_work_limit(self.blank_node_count()));
         let mut budget = Budget::new(limit);
         let refs: Vec<&Quad> = self.quads.iter().collect();
@@ -228,7 +228,7 @@ pub struct CanonicalOptions {
     /// The hash algorithm (SHA-256 by default).
     pub hash: HashAlgorithm,
     /// The work limit; `None` for [`canon::default_work_limit`] of the dataset's blank nodes.
-    pub work_limit: Option<u64>,
+    pub max_work: Option<u64>,
 }
 
 /// The result of RDFC-1.0 canonicalization.
@@ -335,7 +335,7 @@ impl Component {
 /// The components of the blank nodes of `quads` (a set of quads that all mention blank nodes),
 /// in the order of their first quads, each canonicalized with RDFC-1.0. The work limit (`None`
 /// for the default) bounds all the canonicalizations.
-pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec<Component>> {
+pub(crate) fn components(quads: &[&Quad], max_work: Option<u64>) -> Result<Vec<Component>> {
     let mut index: HashMap<&Arc<str>, usize> = HashMap::new();
     let mut nodes: Vec<&Arc<str>> = Vec::new();
     let mut parent: Vec<usize> = Vec::new();
@@ -364,7 +364,7 @@ pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec
         }
         quad_node.push(first.expect("every quad mentions a blank node"));
     }
-    let mut budget = Budget::new(work_limit.unwrap_or_else(|| default_work_limit(parent.len())));
+    let mut budget = Budget::new(max_work.unwrap_or_else(|| default_work_limit(parent.len())));
     // Components in order of their first quad, each with its label if it has only one.
     let mut size = vec![0usize; parent.len()];
     for n in 0..parent.len() {
@@ -463,9 +463,9 @@ pub(crate) fn is_content_label(label: &str) -> bool {
 /// did not change. The work limit (`None` for the default) bounds all the canonicalizations.
 pub(crate) fn stable_labels(
     quads: &[&Quad],
-    work_limit: Option<u64>,
+    max_work: Option<u64>,
 ) -> Result<HashMap<Arc<str>, Arc<str>>> {
-    let done = components(quads, work_limit)?;
+    let done = components(quads, max_work)?;
     // Copies (isomorphic components) and short-key collisions.
     let mut copies: HashMap<&str, usize> = HashMap::new();
     let mut copy_number = Vec::with_capacity(done.len());
@@ -620,9 +620,9 @@ pub(crate) struct Labelled<'q> {
 
 impl<'q> Labelled<'q> {
     /// Labels the blank nodes of `quads` (sorted, without duplicates; see [`stable_labels`]).
-    pub(crate) fn new(quads: &'q [Quad], work_limit: Option<u64>) -> Result<Labelled<'q>> {
+    pub(crate) fn new(quads: &'q [Quad], max_work: Option<u64>) -> Result<Labelled<'q>> {
         let (blank, ground) = split_blank(quads);
-        let names = stable_labels(&blank, work_limit)?;
+        let names = stable_labels(&blank, max_work)?;
         let mut blank: Vec<Quad> = blank.iter().map(|q| relabel_quad(q, &names)).collect();
         cancel::sort(&mut blank);
         Ok(Labelled { ground, blank })

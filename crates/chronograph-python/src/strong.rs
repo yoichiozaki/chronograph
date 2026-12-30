@@ -21,7 +21,7 @@ fn strong_stats<'py>(py: Python<'py>, s: &core::StrongStats) -> PyResult<Bound<'
     d.set_item("ordered_insertions", s.ordered_insertions)?;
     d.set_item("searched_insertions", s.searched_insertions)?;
     d.set_item("merged_components", s.merged_components)?;
-    d.set_item("relabelled_components", s.relabelled_components)?;
+    d.set_item("relabeled_components", s.relabeled_components)?;
     d.set_item("verified_removals", s.verified_removals)?;
     d.set_item("tree_repairs", s.tree_repairs)?;
     d.set_item("recomputed_components", s.recomputed_components)?;

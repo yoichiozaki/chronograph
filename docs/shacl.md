@@ -5,7 +5,7 @@ a [SHACL](https://www.w3.org/TR/shacl/) shapes graph (Shapes Constraint Language
 Recommendation, 20 July 2017), whose constraints may be
 [SPARQL queries](#constraints-that-are-sparql-queries), and keeps the validation current as the data
 changes: a data-quality gate for versioned knowledge graphs.
-`shacl.validator(data, shapes, *, policy="conservative", graph=None, max_solutions=None)` returns an immutable `Validator`
+`shacl.validator(snapshot, shapes, *, policy="conservative", graph=None, max_solutions=None)` returns an immutable `Validator`
 index. Like the other
 [incremental indexes](semantics.md#advancing-an-index-attarget-and-update-policies), its
 `at(target)` moves it to a descendant version: only the focus nodes whose results the commits'
@@ -497,7 +497,7 @@ assert boss.severity_counts[shacl.WARNING] == 0
 ## One node
 
 `check(node, shape)` validates one node against one shape on the version at hand, for a form or an
-editor. The shape needs no target, and its targets do not matter. The answer is a tuple of the results
+editor. The shape needs no target, and its targets do not matter. The answer is a list of the results
 that a validation with this `sh:targetNode` has, empty if the node conforms:
 
 ```python

@@ -223,11 +223,11 @@ check("the exact repair removes one correspondence per error, the least confiden
   assert.deepEqual(sorted(repair.unsatisfiable), errataClasses);
   assert.deepEqual(repair.preexisting, []);
   for (const { conflicts } of repair.removed) assert.ok(conflicts.length >= 1);
-  const before = studio.record(integrated).alignment.rows;
+  const before = studio.record(integrated).alignment.row_count;
   repaired = studio.applyRepair(repair);
   assert.equal(repaired.reasoner.mode, "incremental");
   assert.equal(repaired.reasoner.unsatisfiable, 0);
-  assert.equal(repaired.alignment.rows, before - removed.length);
+  assert.equal(repaired.alignment.row_count, before - removed.length);
   assert.deepEqual(sorted(repaired.feed.removed.map((r) => `${r[0]} ${r[1]}`)), sorted(removed.map((c) => `${c.source} ${c.target}`)));
   assert.equal(repaired.validator.mode, "incremental");
   assert.ok(studio.checkReasoner(repaired.version).equal, "incremental reasoning equals a fresh reasoner");
@@ -494,7 +494,7 @@ check("the annotations of a correspondence can be any terms, and any number of t
   const [clinic, registry] = [m.ontologies.clinic.namespace, m.ontologies.registry.namespace];
   const before = own.evaluate(own.head().version);
   const { version, alignment } = own.update("sparql", "main", `${PREFIXES}INSERT DATA { ${cases.map(([terms], i) => `<${clinic}New${i}> owl:equivalentClass <${registry}New${i}> {| attr:confidence ${terms} ; attr:matcher ${terms} ; attr:provenance ${terms} |} .`).join("\n")} }`);
-  assert.equal(alignment.rows, studio.candidates.length + cases.length);
+  assert.equal(alignment.row_count, studio.candidates.length + cases.length);
   const held = new Map(own.alignmentOf(version).map((r) => [r.source, r]));
   const texts = (values) => values.map((x) => exactText(x));
   const exported = own.exportText(version, "ntriples").data;
@@ -558,7 +558,7 @@ check("what else is said about a correspondence hides nothing, and goes with it"
   // The axiom goes, and its annotations with it, whatever the version keeps them in.
   const rejected = own.reject(row(second));
   assert.deepEqual([row(rejected.version), about()], [undefined, []]);
-  assert.equal(own.exportText(rejected.version).provenance, rejected.alignment.rows);
+  assert.equal(own.exportText(rejected.version).provenance, rejected.alignment.row_count);
   assert.ok(readsBack(own, rejected.version));
   const named = insert(`${axiom} ~ <urn:claim> {| attr:provenance "erin" |} . _:both rdf:reifies <<( ${axiom} )>>, <<( <urn:s> <urn:p> <urn:o> )>> ; attr:provenance "fred"`);
   assert.deepEqual([row(named).provenance, own.alignmentOf(named).length], [["erin", "fred"], studio.candidates.length]);
@@ -727,7 +727,7 @@ check("a pair that is equivalent as classes and as properties is two corresponde
   const alone = own.head();
   const score = count(own.evaluate(alone.version));
   const both = own.update("sparql", "main", `${PREFIXES}INSERT DATA { <${TB}> owl:equivalentProperty <${REGISTRY_TB}> {| attr:provenance "dora" ; attr:confidence 0.4 |} }`);
-  assert.deepEqual([both.alignment.rows, both.feed.added.map((r) => r.slice(0, 3)), both.feed.removed], [alone.alignment.rows + 1, [[TB, REGISTRY_TB, "property"]], []]);
+  assert.deepEqual([both.alignment.row_count, both.feed.added.map((r) => r.slice(0, 3)), both.feed.removed], [alone.alignment.row_count + 1, [[TB, REGISTRY_TB, "property"]], []]);
   assert.deepEqual(count(own.evaluate(both.version)), [score[0], score[1] + 1, score[2]], "the reference has the classes only");
   assert.ok(own.computeRepair(both.version).alignment.some((c) => c.kind === "property" && c.source === TB));
   const pair = (version) => own.candidateTable(version).filter((r) => r.source === TB && r.target === REGISTRY_TB);
@@ -743,7 +743,7 @@ check("a pair that is equivalent as classes and as properties is two corresponde
       const held = (k) => own.query("sparql", rec.version, `${PREFIXES}ASK { <${TB}> owl:equivalent${k === "class" ? "Class" : "Property"} <${REGISTRY_TB}> }`).rows[0][0];
       assert.deepEqual([held("class"), held("property")], [left.has("class"), left.has("property")]);
       assert.deepEqual(pair(rec.version).filter((r) => r.held).map((r) => r.kind), [...left]);
-      assert.deepEqual([rec.alignment.rows, rec.alignment.mode, rec.message.endsWith("(as properties)")], [alone.alignment.rows - 1 + left.size, "incremental", kind === "property"]);
+      assert.deepEqual([rec.alignment.row_count, rec.alignment.mode, rec.message.endsWith("(as properties)")], [alone.alignment.row_count - 1 + left.size, "incremental", kind === "property"]);
       assert.deepEqual(count(own.evaluate(rec.version)), [score[0] - !left.has("class"), score[1] + left.has("property"), score[2] + !left.has("class")]);
       assert.equal(own.exportText(rec.version, "ntriples").data.split("\n").filter((line) => line.startsWith(`<${TB}> `) && line.includes("equivalent")).length, left.size);
       assert.ok(readsBack(own, rec.version));
@@ -1097,7 +1097,7 @@ check("a text that only begins like a literal ends no watch", () => {
   const came = studio.update("sparql", "main", 'INSERT DATA { <urn:new> <urn:p> "here"@en }');
   const went = studio.update("sparql", "main", 'DELETE DATA { <urn:new> <urn:p> "here"@en }');
   const { watch, stopped } = studio;
-  assert.deepEqual([watch?.version, watch?.index.rows, stopped], [went.version, 0, null]);
+  assert.deepEqual([watch?.version, watch?.index.row_count, stopped], [went.version, 0, null]);
   const row = [text, [other], other];
   assert.deepEqual(watch.feed.map((f) => [f.version, f.added, f.removed, f.literals.size]), [[came.version, [row], [], 0], [went.version, [], [row], 0]]);
   studio.stopWatch();
@@ -1290,7 +1290,7 @@ check("a side of a conflict is a triple with its own annotations, wherever a ver
 check("a merge is said to cause what neither of its two versions had, and no more", () => {
   const unsatisfiable = (own, version) => {
     const { index } = cg.call("index", { snapshot: own.record(version).snapshot, kind: "reasoner" });
-    const { classes } = cg.call("index_read", { index, query: "unsatisfiable" });
+    const { classes } = cg.call("index_read", { index, query: "unsatisfiable_classes" });
     cg.release([], [index]);
     return new Set(classes);
   };
@@ -1543,7 +1543,7 @@ check("everything that a branch contains can be undone, an undo as well, but not
   assert.equal(own.undo(undone.version).digest, edit.digest, "the edit is back");
   // The pipeline is a part of the history like any other.
   const without = own.undo(integration);
-  assert.deepEqual([without.alignment.rows, own.undo(without.version).digest], [0, edit.digest]);
+  assert.deepEqual([without.alignment.row_count, own.undo(without.version).digest], [0, edit.digest]);
   // What another branch has done is not there to be undone.
   assert.deepEqual([own.undoable().has(hers.version), own.undoable("alice").has(hers.version), own.undoable("alice").has(undone.version)], [false, true, false]);
   refused(own, () => own.undo(hers.version), /neither an ancestor/);

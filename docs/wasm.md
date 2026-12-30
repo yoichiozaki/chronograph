@@ -304,12 +304,12 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |
-| `rdf_parse` | `data` (an [RDF](rdf.md) document as text), `format` (`ntriples`, `nquads`, `turtle`, `trig`, `rdfxml`, `jsonld`), `base`, `message` (""), `timestamp`, `work_limit` | root snapshot of a new lineage (a directed multigraph) |
+| `rdf_parse` | `data` (an [RDF](rdf.md) document as text), `format` (`ntriples`, `nquads`, `turtle`, `trig`, `rdfxml`, `jsonld`), `base`, `message` (""), `timestamp`, `max_work` | root snapshot of a new lineage (a directed multigraph) |
 | `rdf_parse_dataset` | `data`, `format`, `base` | `{quads: [[subject, predicate, object, graph], ...]}`: sorted distinct quads as node IDs without a snapshot; `null` for the default graph |
-| `rdf_commit` | `parent`, `data`, `format`, `base`, `message` (""), `timestamp`, `work_limit` | child of `parent` holding the document; its diff from `parent` is the triple-level change |
+| `rdf_commit` | `parent`, `data`, `format`, `base`, `message` (""), `timestamp`, `max_work` | child of `parent` holding the document; its diff from `parent` is the triple-level change |
 | `rdf_append` | as for `rdf_commit` | child of `parent` with the document [added](rdf.md#the-mapping): the RDF merge, in which the document's blank nodes are new ones |
 | `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}), `graph` | `{data}`: the document |
-| `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `graph`, `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
+| `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `graph`, `hash` ("sha256" or "sha384"), `max_work` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
 | `jsonld_expand` | `data`, `base`, `contexts`, `expand_context` | `{data}`: expanded JSON-LD text without RDF conversion |
 | `jsonld_compact` | as for `jsonld_expand`, plus `context` (required), `compact_arrays` and `compact_to_relative` (both true) | `{data}`: compact JSON-LD text without RDF conversion |
 | `sparql_explain` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `run` (false) | the same as for `query_explain`, for a SPARQL query |

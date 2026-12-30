@@ -420,7 +420,7 @@ fn arcs_out_of_sources_and_into_sinks_need_no_search() {
     assert_eq!(
         (
             s.searched_insertions,
-            s.relabelled_components,
+            s.relabeled_components,
             s.scanned_edges
         ),
         (2, 3, 1),
@@ -694,7 +694,7 @@ fn a_component_that_keeps_its_label_is_not_relabelled() {
     g.add_edge("b", "c", 1).unwrap();
     let moved = index.at(&g.commit("sink")).unwrap();
     assert_eq!(
-        moved.stats().relabelled_components,
+        moved.stats().relabeled_components,
         1,
         "{:?}",
         moved.stats()
@@ -709,7 +709,7 @@ fn a_component_that_keeps_its_label_is_not_relabelled() {
     g.add_edge("x", "y", 1).unwrap();
     let moved = index.at(&g.commit("source")).unwrap();
     assert_eq!(
-        moved.stats().relabelled_components,
+        moved.stats().relabeled_components,
         2,
         "{:?}",
         moved.stats()

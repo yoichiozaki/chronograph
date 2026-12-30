@@ -588,7 +588,7 @@ The position of a mistake in `expand_context` is the place in the document that 
 or where a scoped context is applied), and the message has the line and the column in `expand_context`.
 In Rust, `Format::JsonLd` uses the defaults. `rdf::jsonld::Options` supplies these options to
 its `parse`, `parse_dataset`, `load_into`, `append_into`, `write` and `serialize` methods;
-`contexts` holds JSON text, and the usual `ParseOptions` supplies `base` and `work_limit` for
+`contexts` holds JSON text, and the usual `ParseOptions` supplies `base` and `max_work` for
 snapshots and workspace imports. [Version a response from an API](recipes.md#version-a-json-ld-response).
 
 **What is read.** The [JSON-LD API algorithms](https://www.w3.org/TR/json-ld11-api/) process
@@ -677,7 +677,7 @@ term table copies, inverse context creation, IRI expansion and compaction, and q
 generation before small inputs can multiply their size without bound. Exceeding it raises
 `LimitExceededError`. In Python, converting one context supplied as objects to JSON has its
 own limit of 4,000,000 units (16 per value plus string and key lengths); pass text for a
-larger context. `work_limit` controls only the blank node labelling below.
+larger context. `max_work` controls only the blank node labelling below.
 See [decision 120](decisions.md).
 
 ## Canonicalization
@@ -702,7 +702,7 @@ expensive work. Past it, canonicalization stops with `LimitExceededError` (Rust
 `Error::LimitExceeded`), whose message names the limit and the reason. Datasets whose blank
 nodes differ in their own triples (almost all real data) need no such work. A 6-clique of blank
 nodes fits the default limit and a 7-clique does not; a collection of 300 identical values fits
-it and one of 1,000 does not. Pass `work_limit=` for trusted input that needs more.
+it and one of 1,000 does not. Pass `max_work=` for trusted input that needs more.
 
 ## Terms and values
 
@@ -744,7 +744,7 @@ that build on RDF.
 
 ## rdflib graphs
 
-`rdf.from_rdflib(graph, *, message="", work_limit=None)` reads a `Graph` or a `Dataset` of
+`rdf.from_rdflib(graph, *, message="", max_work=None)` reads a `Graph` or a `Dataset` of
 [rdflib](https://rdflib.readthedocs.io/), and `rdf.to_rdflib(snapshot, *, dataset=False)` makes one.
 So rdflib can supply what it reads and Chronograph does not, such as N3, RDFa and its stores,
 and its tools can work on any version. Nothing is written or parsed in between:
