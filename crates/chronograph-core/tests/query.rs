@@ -2607,6 +2607,16 @@ fn statements_nest_at_most_128_levels() {
                 None,
             ),
             (
+                "RETURN ",
+                "false OR false XOR true AND true = 1 IN [1, 2] + 1 * [()-[{k: ",
+                "1",
+                "}]->() | 1]",
+                128,
+                None,
+            ),
+            ("RETURN ", "[()-[{k: ", "1", "}]->() | 1]", 128, None),
+            ("RETURN ", "[()-->() | ", "1", "]", 128, None),
+            (
                 "WITH $one AS m RETURN 1 IN [m] AND ",
                 "(true = ",
                 "true",
@@ -2691,6 +2701,8 @@ fn statements_nest_at_most_128_levels() {
             let done = execute(&mut g, &text, &BTreeMap::new());
             assert_eq!(done.is_ok(), ok, "{levels}: {done:?}");
             assert_eq!(g.node_count(), if ok { 3 } else { 2 });
+            let plan = explain(&snap, &text, &BTreeMap::new());
+            assert_eq!(plan.is_ok(), ok, "{levels}");
         }
         // The targets of DELETE, whose form is looked at before the statement runs.
         for (open, inner, close, levels) in [

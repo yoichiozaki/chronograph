@@ -1579,26 +1579,38 @@ impl Parser<'_> {
         }
     }
 
-    /// The pattern comprehension after the opening bracket, or `None` (consuming nothing) if there
-    /// is none: a pattern is only one before `WHERE` or `|`, as a list may also start with a
-    /// pattern predicate.
-    #[inline(never)]
-    fn pattern_comprehension(&mut self) -> Result<Option<Expr>> {
+    /// Whether a pattern comprehension follows the opening bracket: a pattern is only one before
+    /// `WHERE` or `|`, as a list may also start with a pattern predicate.
+    fn pattern_comprehension_follows(&self) -> bool {
         let name = if self.name_then(&["="]) { 2 } else { 0 };
         let end = self.after_relationship_pattern(self.i + name);
-        let follows = |end| self.sym_at(end, "|") || self.keyword_at(end - self.i, "where");
-        if !end.is_some_and(follows) {
-            return Ok(None);
-        }
+        end.is_some_and(|end| self.sym_at(end, "|") || self.keyword_at(end - self.i, "where"))
+    }
+
+    /// The pattern comprehension after its opening bracket. (Its parts are put together in a
+    /// function of its own, so that their copies are not on the stack at every level.)
+    #[inline(never)]
+    fn pattern_comprehension(&mut self) -> Result<Expr> {
         let at = self.pos();
         let pattern = self.pattern()?;
         let filter = self.where_condition()?;
         let matched = self.since(at);
         self.expect("|")?;
         let start = self.pos();
-        let item = (self.expr()?, "value".to_owned());
+        let item = self.expr()?;
         let returned = self.since(start);
         self.expect("]")?;
+        Ok(self.collected(at, (pattern, filter, matched), (item, returned)))
+    }
+
+    /// `[pattern WHERE filter | item]` at `at` as the subquery whose rows are its elements.
+    #[inline(never)]
+    fn collected(
+        &mut self,
+        at: usize,
+        (pattern, filter, matched): (Pattern, Option<Expr>, Span),
+        (item, returned): (Expr, Span),
+    ) -> Expr {
         let clauses = [
             (
                 matched,
@@ -1613,7 +1625,7 @@ impl Parser<'_> {
                 ClauseKind::Return(Box::new(Projection {
                     distinct: false,
                     star: false,
-                    items: vec![item],
+                    items: vec![(item, "value".to_owned())],
                     order: Vec::new(),
                     skip: None,
                     limit: None,
@@ -1625,8 +1637,7 @@ impl Parser<'_> {
             .into_iter()
             .map(|(span, kind)| Clause { at, span, kind })
             .collect();
-        let query = SingleQuery { clauses };
-        Ok(Some(self.subquery(query, SubqueryKind::Comprehension)))
+        self.subquery(SingleQuery { clauses }, SubqueryKind::Comprehension)
     }
 
     /// The predicate that tests `pattern`.
@@ -1971,24 +1982,36 @@ impl Parser<'_> {
         let end = self.closing[self.i];
         self.i += 1;
         if self.name_at(self.i) && self.keyword_at(1, "in") && !self.has_comma(self.i + 2, end) {
-            let (var, list) = self.binding_in()?;
-            let filter = self.where_condition()?.map(Box::new);
-            let map = if self.eat("|") {
-                Some(Box::new(self.expr()?))
-            } else {
-                None
-            };
-            self.expect("]")?;
-            return Ok(Expr::ListComp {
-                var,
-                list: Box::new(list),
-                filter,
-                map,
-            });
+            return self.list_comprehension();
         }
-        if let Some(comprehension) = self.pattern_comprehension()? {
-            return Ok(comprehension);
+        if self.pattern_comprehension_follows() {
+            return self.pattern_comprehension();
         }
+        self.list_items()
+    }
+
+    /// The list comprehension after its opening bracket.
+    #[inline(never)]
+    fn list_comprehension(&mut self) -> Result<Expr> {
+        let (var, list) = self.binding_in()?;
+        let filter = self.where_condition()?.map(Box::new);
+        let map = if self.eat("|") {
+            Some(Box::new(self.expr()?))
+        } else {
+            None
+        };
+        self.expect("]")?;
+        Ok(Expr::ListComp {
+            var,
+            list: Box::new(list),
+            filter,
+            map,
+        })
+    }
+
+    /// The items of a list after its opening bracket.
+    #[inline(never)]
+    fn list_items(&mut self) -> Result<Expr> {
         let mut items = Vec::new();
         if self.eat("]") {
             return Ok(Expr::List(items));
