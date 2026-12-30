@@ -244,7 +244,7 @@ impl<'c, 'd> Eval<'c, 'd> {
         let mut seen: HashSet<Arc<str>> = HashSet::new();
         let mut queue: VecDeque<Arc<str>> = classes.into_iter().collect();
         while let Some(c) = queue.pop_front() {
-            for s in self.data.objects(&c, RDFS_SUB_CLASS_OF, &mut self.work) {
+            for s in self.data.objects(&c, RDFS_SUBCLASS_OF, &mut self.work) {
                 if seen.insert(s.clone()) {
                     queue.push_back(s);
                 }
@@ -279,7 +279,7 @@ impl<'c, 'd> Eval<'c, 'd> {
         let mut queue: VecDeque<Arc<str>> = VecDeque::from([Arc::from(class)]);
         while let Some(c) = queue.pop_front() {
             if seen.insert(c.clone()) {
-                queue.extend(self.data.subjects(&c, RDFS_SUB_CLASS_OF, &mut self.work));
+                queue.extend(self.data.subjects(&c, RDFS_SUBCLASS_OF, &mut self.work));
             }
         }
         seen

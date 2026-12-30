@@ -7,6 +7,7 @@ use crate::attrs::Value;
 use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
+use crate::rdf::vocab::{RDFS_DOMAIN, RDFS_RANGE};
 use crate::rdf::{Literal, Term};
 
 use super::align::{Correspondence, EntityKind, Relation};
@@ -16,9 +17,6 @@ use super::{OWL, RDF_TYPE, RDFS_LABEL, RDFS_SUBCLASS_OF, SKOS};
 pub const NAMESPACE_A: &str = "http://example.org/a/";
 /// The namespace of the generated ontology B.
 pub const NAMESPACE_B: &str = "http://example.org/b/";
-
-const RDFS_DOMAIN: &str = "http://www.w3.org/2000/01/rdf-schema#domain";
-const RDFS_RANGE: &str = "http://www.w3.org/2000/01/rdf-schema#range";
 
 /// What [`generate_pair`] produces.
 #[derive(Clone, Copy, Debug, PartialEq)]

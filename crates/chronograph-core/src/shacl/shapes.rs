@@ -592,7 +592,7 @@ fn assemble(
     }
     if !c.classes.is_empty() {
         predicates.insert(Arc::from(RDF_TYPE));
-        predicates.insert(Arc::from(RDFS_SUB_CLASS_OF));
+        predicates.insert(Arc::from(RDFS_SUBCLASS_OF));
     }
     let mut hazards = None;
     for constraint in c.shapes.iter().flat_map(|s| &s.constraints) {

@@ -92,6 +92,7 @@ mod sha384;
 mod term;
 mod turtle;
 mod view;
+pub(crate) mod vocab;
 mod writer;
 pub(crate) mod xml;
 pub mod xsd;

@@ -1311,7 +1311,7 @@ impl Validator {
         if let (Some(queries), Some(n @ 1..)) = (&c.hazards, hazards) {
             return Some(queries.reason(n));
         }
-        if !c.classes.is_empty() && changes.iter().any(|ch| &*ch.p == vocab::RDFS_SUB_CLASS_OF) {
+        if !c.classes.is_empty() && changes.iter().any(|ch| &*ch.p == vocab::RDFS_SUBCLASS_OF) {
             for class in &c.classes {
                 if old.subclasses(class) != new.subclasses(class) {
                     stats.work = old.work + new.work;
@@ -1325,7 +1325,7 @@ impl Validator {
             // come to an edge that is no triple, and only a full validation says whether one does.
             // (What a reasoner entails needs no walk, and it has checked the edges.)
             if let Source::Asserted(..) = target {
-                let sub = |ch: &&Change| !ch.gone && &*ch.p == vocab::RDFS_SUB_CLASS_OF;
+                let sub = |ch: &&Change| !ch.gone && &*ch.p == vocab::RDFS_SUBCLASS_OF;
                 new.above(changes.iter().filter(sub).map(|ch| ch.s.clone()));
                 if let Some(e) = new.data.check().err() {
                     stats.work = old.work + new.work;

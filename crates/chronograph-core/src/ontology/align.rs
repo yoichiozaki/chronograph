@@ -9,19 +9,14 @@ use std::sync::Arc;
 use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rdf::{Graphs, RDF_FIRST, RDF_NIL, RDF_REST, RdfQuad, RdfView, TermRef, iri};
+use crate::rdf::vocab::{RDFS, RDFS_DOMAIN, RDFS_RANGE, RDFS_SUBPROPERTY_OF};
+use crate::rdf::{Graphs, RDF, RDF_FIRST, RDF_NIL, RDF_REST, RdfQuad, RdfView, TermRef, iri, xsd};
 
 use super::{
     OWL, OWL_EQUIVALENT_CLASS, OWL_EQUIVALENT_PROPERTY, RDF_TYPE, RDFS_LABEL, RDFS_SUBCLASS_OF,
     SKOS, is_iri,
 };
 
-const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-const RDFS_NS: &str = "http://www.w3.org/2000/01/rdf-schema#";
-const XSD_NS: &str = "http://www.w3.org/2001/XMLSchema#";
-const RDFS_SUBPROPERTY_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subPropertyOf";
-const RDFS_DOMAIN: &str = "http://www.w3.org/2000/01/rdf-schema#domain";
-const RDFS_RANGE: &str = "http://www.w3.org/2000/01/rdf-schema#range";
 const OBO: &str = "http://www.geneontology.org/formats/oboInOwl#";
 const SKOS_XL: &str = "http://www.w3.org/2008/05/skos-xl#";
 
@@ -474,7 +469,7 @@ impl Entities {
 
 /// Whether an IRI is a term of RDF, RDFS, OWL or XSD.
 pub(crate) fn language_term(iri: &str) -> bool {
-    [RDF_NS, RDFS_NS, OWL, XSD_NS]
+    [RDF, RDFS, OWL, xsd::NS]
         .iter()
         .any(|ns| iri.starts_with(ns))
 }
@@ -549,11 +544,11 @@ pub(crate) fn entities(snapshot: &Snapshot, graphs: &Graphs) -> Result<(Entities
         (x.subject(), x.predicate(), x.object()) == (y.subject(), y.predicate(), y.object())
     });
     let owl_class = format!("{OWL}Class");
-    let rdfs_class = format!("{RDFS_NS}Class");
+    let rdfs_class = format!("{RDFS}Class");
     let property_types = [
         format!("{OWL}ObjectProperty"),
         format!("{OWL}DatatypeProperty"),
-        format!("{RDF_NS}Property"),
+        format!("{RDF}Property"),
     ];
     let class_axioms = [
         RDFS_SUBCLASS_OF.to_string(),

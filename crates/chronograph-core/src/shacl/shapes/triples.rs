@@ -11,7 +11,7 @@ use crate::once::Once;
 use crate::rdf::dataset::{is_content_label, quad_has_blank, stable_labels};
 use crate::rdf::{Iri, Quad, RDF_TYPE, Term};
 use crate::shacl::SH;
-use crate::shacl::vocab::RDFS_SUB_CLASS_OF;
+use crate::shacl::vocab::RDFS_SUBCLASS_OF;
 
 /// Pairs of node IDs by node ID: `(predicate, object)` by subject, `(predicate, subject)` by
 /// object, `(subject, object)` by predicate.
@@ -183,7 +183,7 @@ impl Triples {
         let mut queue: VecDeque<Arc<str>> = VecDeque::from([Arc::from(class)]);
         while let Some(c) = queue.pop_front() {
             if classes.insert(c.clone()) {
-                queue.extend(self.subjects(RDFS_SUB_CLASS_OF, &c));
+                queue.extend(self.subjects(RDFS_SUBCLASS_OF, &c));
             }
         }
         classes
