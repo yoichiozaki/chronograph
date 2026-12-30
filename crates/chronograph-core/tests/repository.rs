@@ -3,6 +3,8 @@
 //! merges.
 
 mod common;
+#[path = "common/packs.rs"]
+mod packs;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -11,9 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use chronograph_core::{
-    CommitId, Error, GcOptions, GcReport, Graph, MergeOptions, Nodes, Remote, RemoteRepository,
-    Repository, RepositoryServer, Resolution, Snapshot, Times, Value, VerifyReport, VersionId,
-    common_ancestor, diff, merge, merge_at, merge_with, rebase, rebase_with, revert,
+    CommitId, Error, GcOptions, GcReport, Graph, MergeOptions, Nodes, PackOptions, PackReport,
+    Remote, RemoteRepository, Repository, RepositoryServer, Resolution, Snapshot, Times, Value,
+    VerifyReport, VersionId, common_ancestor, diff, merge, merge_at, merge_with, rebase,
+    rebase_with, revert,
 };
 use common::Rng;
 
@@ -665,7 +668,7 @@ fn a_limited_log_checks_only_the_commits_it_lists() {
     let tip = repo.store(&versions[4]).unwrap();
     let mut expected = repo.log(tip).unwrap();
     expected.reverse();
-    std::fs::write(object_file(&repo, versions[2].commit_id()), b"broken").unwrap();
+    packs::set_bytes(repo.path(), versions[2].commit_id(), b"broken");
     assert_eq!(repo.log_limited(tip, 2).unwrap(), expected[..2]);
     assert!(matches!(
         repo.log_limited(tip, 3),
@@ -682,13 +685,8 @@ fn corruption_is_detected() {
     // Every object of the history, flipped at its start, middle and end or truncated, is caught
     // by a fresh handle, which has to read the whole history.
     for v in &versions {
-        let hex = v.commit_id().to_string();
-        let object = tmp
-            .path("r")
-            .join("objects")
-            .join(&hex[..2])
-            .join(&hex[2..]);
-        let original = std::fs::read(&object).unwrap();
+        let hex = v.commit_id();
+        let original = object(&repo, hex);
         let mut damaged: Vec<Vec<u8>> = [0, original.len() / 2, original.len() - 1]
             .into_iter()
             .map(|i| {
@@ -699,14 +697,14 @@ fn corruption_is_detected() {
             .collect();
         damaged.push(original[..original.len() - 1].to_vec());
         for bytes in damaged {
-            std::fs::write(&object, &bytes).unwrap();
+            packs::set_bytes(repo.path(), hex, &bytes);
             let fresh = Repository::open(tmp.path("r")).unwrap();
             assert!(
                 matches!(fresh.load(id), Err(Error::InvalidFormat(ref m)) if m.contains("corrupted")),
                 "damage to {hex} went unnoticed"
             );
         }
-        std::fs::write(&object, &original).unwrap();
+        packs::set_bytes(repo.path(), hex, &original);
     }
     let fresh = Repository::open(tmp.path("r")).unwrap();
     assert_eq!(fresh.load(id).unwrap().commit_id(), id);
@@ -2054,20 +2052,13 @@ fn loads_read_only_what_the_handle_does_not_remember() {
     let versions = history(12, 4);
     let tip = versions.last().unwrap().commit_id();
     repo.store(versions.last().unwrap()).unwrap();
-    let object = |id: CommitId| {
-        let hex = id.to_string();
-        tmp.path("r")
-            .join("objects")
-            .join(&hex[..2])
-            .join(&hex[2..])
-    };
     // Damage the tip's object and an ancestor's after storing them through `repo`.
     let middle = versions[1].commit_id();
     for id in [tip, middle] {
-        let mut bytes = std::fs::read(object(id)).unwrap();
+        let mut bytes = object(&repo, id);
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
-        std::fs::write(object(id), bytes).unwrap();
+        packs::set_bytes(repo.path(), id, &bytes);
     }
     // The handle that stored them returns both from memory, without reading the disk.
     assert_eq!(repo.load(tip).unwrap().commit_id(), tip);
@@ -2091,7 +2082,7 @@ fn loads_read_only_what_the_handle_does_not_remember() {
     let fresh = Repository::open(tmp.path("r")).unwrap();
     let root = versions[0].commit_id();
     assert_eq!(fresh.load(root).unwrap().commit_id(), root);
-    std::fs::remove_file(object(root)).unwrap();
+    packs::remove(&tmp.path("r"), root);
     assert_eq!(fresh.load(root).unwrap().commit_id(), root);
     assert!(matches!(
         Repository::open(tmp.path("r")).unwrap().load(root),
@@ -2116,13 +2107,12 @@ fn head_is_the_clean_workspace_version() {
 }
 
 fn object_file(repo: &Repository, id: CommitId) -> PathBuf {
-    let hex = id.to_string();
-    repo.path().join("objects").join(&hex[..2]).join(&hex[2..])
+    packs::object_file(repo.path(), id)
 }
 
-fn set_modified(file: &Path, time: SystemTime) {
-    let file = std::fs::OpenOptions::new().write(true).open(file).unwrap();
-    file.set_modified(time).unwrap();
+/// The bytes of an object, wherever they are.
+fn object(repo: &Repository, id: CommitId) -> Vec<u8> {
+    packs::object(repo.path(), id).unwrap()
 }
 
 /// Every file below `dir` with its content and time.
@@ -2186,7 +2176,7 @@ fn garbage_collection_deletes_what_no_ref_reaches() {
     assert_eq!((kept.reachable, kept.removed.len()), (4, 0));
     // A dry run says what would happen, and changes nothing.
     let before = files(repo.path());
-    let sizes = [first, second].map(|id| std::fs::metadata(object_file(&repo, id)).unwrap().len());
+    let sizes = [first, second].map(|id| object(&repo, id).len() as u64);
     let preview = repo.gc(&all.clone().with_dry_run(true)).unwrap();
     let mut removed = vec![first, second];
     removed.sort();
@@ -2213,12 +2203,20 @@ fn garbage_collection_deletes_what_no_ref_reaches() {
         assert_eq!(tip.commit_id(), main[1].commit_id());
         assert_eq!(repo.log(tip.commit_id()).unwrap().len(), 2);
     }
-    let left: Vec<PathBuf> = files(repo.path()).into_keys().collect();
+    let mut left: Vec<PathBuf> = files(repo.path()).into_keys().collect();
     let mut expected = vec![
         repo.path().join("CHRONOGRAPH-REPOSITORY"),
         repo.path().join("refs").join("main"),
     ];
-    expected.extend(main.iter().map(|s| object_file(&repo, s.commit_id())));
+    if packs::packs(repo.path()).is_empty() {
+        expected.extend(main.iter().map(|s| object_file(&repo, s.commit_id())));
+    } else {
+        assert_eq!(
+            stored(&repo),
+            main.iter().map(Snapshot::commit_id).collect()
+        );
+        left.retain(|file| !file.starts_with(repo.path().join("packs")));
+    }
     expected.sort();
     assert_eq!(left, expected);
     // What was deleted can be stored again.
@@ -2238,9 +2236,9 @@ fn garbage_collection_goes_by_the_age_of_the_newest_commit() {
     repo.update_ref("trial", None, Some(second)).unwrap();
     let hour = Duration::from_secs(3600);
     let hours_ago = |n: u32| SystemTime::now() - n * hour;
-    set_modified(&object_file(&repo, first), hours_ago(30));
-    set_modified(&object_file(&repo, second), hours_ago(3));
-    set_modified(&object_file(&repo, lone), hours_ago(30));
+    packs::set_time(repo.path(), first, hours_ago(30));
+    packs::set_time(repo.path(), second, hours_ago(3));
+    packs::set_time(repo.path(), lone, hours_ago(30));
     let older_than = |n: u32, dry: bool| {
         repo.gc(&GcOptions::new().with_min_age(n * hour).with_dry_run(dry))
             .unwrap()
@@ -2251,18 +2249,18 @@ fn garbage_collection_goes_by_the_age_of_the_newest_commit() {
     // Stored again, it is young. Whoever may not change the file, as in a repository that several
     // users share, puts an equal one in its place.
     let file = object_file(&repo, lone);
-    if cfg!(unix) {
+    if cfg!(unix) && file.exists() {
         let mut permissions = std::fs::metadata(&file).unwrap().permissions();
         permissions.set_readonly(true);
         std::fs::set_permissions(&file, permissions).unwrap();
     }
     repo.store(&snapshot).unwrap();
     assert_eq!(older_than(24, true).recent, 3);
-    set_modified(&file, hours_ago(30));
+    packs::set_time(repo.path(), lone, hours_ago(30));
     assert_eq!(older_than(24, false).removed, [lone]);
     assert_eq!(older_than(2, true).removed.len(), 2);
     // A time in the future, from a clock that goes ahead, is young unless nothing is.
-    set_modified(&object_file(&repo, second), SystemTime::now() + 24 * hour);
+    packs::set_time(repo.path(), second, SystemTime::now() + 24 * hour);
     assert_eq!(older_than(2, false).recent, 2);
     let mut removed = vec![first, second];
     removed.sort();
@@ -2278,7 +2276,6 @@ fn garbage_collection_deletes_nothing_when_something_that_stays_is_damaged() {
     repo.update_ref("trial", None, Some(second.commit_id()))
         .unwrap();
     let ids = [&root, &main, &first, &second].map(Snapshot::commit_id);
-    let file = |id: CommitId| object_file(&repo, id);
     let fails = |options: &GcOptions, what: &str| {
         let before = files(&path);
         for dry in [false, true] {
@@ -2289,14 +2286,14 @@ fn garbage_collection_deletes_nothing_when_something_that_stays_is_damaged() {
     };
     let all = GcOptions::new().with_min_age(Duration::ZERO);
     // One bit of the root's content, which the walk along the parents does not look at.
-    let whole = std::fs::read(file(ids[0])).unwrap();
+    let whole = object(&repo, ids[0]);
     let mut damaged = whole.clone();
     *damaged.last_mut().unwrap() ^= 1;
-    std::fs::write(file(ids[0]), damaged).unwrap();
+    packs::set_bytes(&path, ids[0], &damaged);
     fails(&all, &format!("{} is corrupted", ids[0]));
-    std::fs::remove_file(file(ids[0])).unwrap();
+    packs::remove(&path, ids[0]);
     fails(&all, &ids[0].to_string());
-    std::fs::write(file(ids[0]), whole).unwrap();
+    std::fs::write(object_file(&repo, ids[0]), whole).unwrap();
     // A ref that cannot be read, and refs that are not there at all.
     let refs = path.join("refs");
     std::fs::write(refs.join("other"), "no commit").unwrap();
@@ -2309,12 +2306,12 @@ fn garbage_collection_deletes_nothing_when_something_that_stays_is_damaged() {
     let unknown = history(3, 1)[0].commit_id();
     fails(&all.clone().with_keep([unknown]), &unknown.to_string());
     // A damaged commit that would only stay for its age; it can be deleted all the same.
-    std::fs::write(file(ids[3]), b"CHRCOMIT").unwrap();
+    packs::set_bytes(&path, ids[3], b"CHRCOMIT");
     fails(&GcOptions::new(), &format!("{} is corrupted", ids[3]));
     // Files that are no objects are nobody's business.
     let others = [
         path.join("objects").join("README"),
-        file(ids[2]).with_extension("bak"),
+        object_file(&repo, ids[2]).with_extension("bak"),
     ];
     for other in &others {
         std::fs::write(other, b"x").unwrap();
@@ -2528,8 +2525,7 @@ fn everybody_can_work_during_garbage_collections() {
         reached += fresh.log(id).unwrap().len();
     }
     assert_eq!(reached, last.reachable);
-    let objects = files(&path.join("objects"));
-    assert_eq!(objects.len(), reached, "{:?}", objects.keys());
+    assert_eq!(stored(&repo).len(), reached);
 }
 
 #[test]
@@ -2765,10 +2761,7 @@ fn only_the_objects_of_merges_have_a_new_format() {
             "2ee36409e6e0f982fe28f352404e201c01b264941f28cc302b5b7038995e65fd",
         ]
     );
-    let object = |s: &Snapshot| {
-        let id = repo.store(s).unwrap();
-        std::fs::read(object_file(&repo, id)).unwrap()
-    };
+    let object = |s: &Snapshot| object(&repo, repo.store(s).unwrap());
     let (old, new) = (object(&plain), object(&merged));
     let ours = ours.commit_id();
     assert_eq!(old[..11], *b"CHRCOMIT\x01\x00\x01");
@@ -2923,14 +2916,16 @@ fn holds(made: &[Made], v: usize) -> Vec<usize> {
     out
 }
 
-/// The commits that are stored, by their files.
+/// The commits that are stored, by their files and what is in packs.
 fn stored(repo: &Repository) -> BTreeSet<CommitId> {
     let objects = repo.path().join("objects");
     let names = files(&objects).into_keys().map(|file| {
         let name = file.strip_prefix(&objects).unwrap().to_string_lossy();
         name.replace(['/', '\\'], "").parse().unwrap()
     });
-    names.collect()
+    let packs = packs::packs(repo.path()).into_iter();
+    let packed = packs.flat_map(|pack| packs::read(&std::fs::read(pack).unwrap()));
+    names.chain(packed.map(|object| object.id)).collect()
 }
 
 /// What `revert` does, comparable across lineages.
@@ -4055,10 +4050,13 @@ fn every_function_says_soon_what_is_wrong_with_the_directory() {
 /// missing then (and not damaged).
 fn damage(rng: &mut Rng, repo: &Repository, id: CommitId) -> bool {
     let file = object_file(repo, id);
-    let mut bytes = std::fs::read(&file).unwrap();
-    std::fs::remove_file(&file).unwrap();
-    match rng.below(6) {
-        0 => return true,
+    let mut bytes = object(repo, id);
+    let packed = !file.exists();
+    match rng.below(if packed { 4 } else { 6 }) {
+        0 => {
+            packs::remove(repo.path(), id);
+            return true;
+        }
         1 => bytes.truncate(rng.below(bytes.len() as u64) as usize),
         2 => {
             let at = rng.below(bytes.len() as u64) as usize;
@@ -4066,6 +4064,7 @@ fn damage(rng: &mut Rng, repo: &Repository, id: CommitId) -> bool {
         }
         3 => bytes.clear(),
         kind => {
+            std::fs::remove_file(&file).unwrap();
             std::fs::create_dir(&file).unwrap();
             if kind == 4 {
                 std::fs::write(file.join("something"), "else").unwrap();
@@ -4073,7 +4072,7 @@ fn damage(rng: &mut Rng, repo: &Repository, id: CommitId) -> bool {
             return false;
         }
     }
-    std::fs::write(&file, bytes).unwrap();
+    packs::set_bytes(repo.path(), id, &bytes);
     false
 }
 
@@ -4130,7 +4129,15 @@ fn damaged_histories_are_found_and_mended() {
         let root = repo.path().to_path_buf();
         let files = files(&root).into_iter();
         let short = files.map(|(p, (b, _))| (p.strip_prefix(&root).unwrap().to_path_buf(), b));
-        short.collect::<BTreeMap<_, _>>()
+        let mut contents: BTreeMap<_, _> = short.collect();
+        // What is in packs, as if it had files.
+        contents.retain(|file, _| !file.starts_with("packs"));
+        for id in stored(repo) {
+            let file = object_file(repo, id);
+            let file = file.strip_prefix(&root).unwrap().to_path_buf();
+            contents.insert(file, object(repo, id));
+        }
+        contents
     };
     for seed in 0..24 {
         let mut rng = Rng::new(0xda3a + seed);
@@ -4243,7 +4250,7 @@ fn writers_stop_at_the_first_stored_commit_and_repair_goes_on() {
     let tip = repo.publish("main", &line[7], None).unwrap();
     let intact = repo.clone_to(tmp.path("intact")).unwrap();
     let hole = line[3].commit_id();
-    std::fs::remove_file(object_file(&repo, hole)).unwrap();
+    packs::remove(repo.path(), hole);
     repo.store(&line[7]).unwrap();
     intact.push(&repo, "main").unwrap();
     repo.fetch(&intact, "main").unwrap();
@@ -4274,4 +4281,424 @@ fn writers_stop_at_the_first_stored_commit_and_repair_goes_on() {
         tip.commit_id()
     );
     collect(&repo).unwrap();
+}
+
+/// Runs this program again with a library that packs after every write, and all of its tests but this one:
+/// everything has to hold with packs, too.
+#[test]
+fn everything_holds_with_packs() {
+    const SWITCH: &str = "CHRONOGRAPH_TEST_PACKS";
+    if std::env::var_os(SWITCH).is_some() || !cfg!(debug_assertions) {
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(SWITCH, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
+}
+
+/// Packs without a minimum age.
+fn pack(repo: &Repository) -> PackReport {
+    repo.pack(&PackOptions::new().with_min_age(Duration::ZERO))
+        .unwrap()
+}
+
+/// `n` commits in a row.
+fn line(n: usize) -> Vec<Snapshot> {
+    let mut line = vec![Graph::directed().commit("root")];
+    while line.len() < n {
+        line.push(grow(&line[line.len() - 1], &format!("node {}", line.len())));
+    }
+    line
+}
+
+fn only_pack(repo: &Repository) -> (PathBuf, Vec<u8>) {
+    let [pack] = &packs::packs(repo.path())[..] else {
+        panic!("one pack");
+    };
+    (pack.clone(), std::fs::read(pack).unwrap())
+}
+
+#[test]
+fn packs_are_what_the_format_says() {
+    assert_eq!(
+        packs::sha256(b"abc")[..4],
+        [0xba, 0x78, 0x16, 0xbf],
+        "the example of the standard"
+    );
+    let tmp = TempDir::new("pack-format");
+    let mut rng = Rng::new(0x9ac);
+    let made = merged_history(&mut rng, 40);
+    let tip = &made[made.len() - 1].version;
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    repo.publish("main", tip, None).unwrap();
+    let ids = stored(&repo);
+    let before: BTreeMap<CommitId, Vec<u8>> =
+        ids.iter().map(|&id| (id, object(&repo, id))).collect();
+    // (Whole seconds, which every file system keeps.)
+    let hours_ago = SystemTime::now() - Duration::from_secs(7200);
+    for &id in &ids {
+        packs::set_time(repo.path(), id, hours_ago);
+    }
+    // Nothing is old enough.
+    let day = PackOptions::new().with_min_age(Duration::from_secs(86400));
+    if !packs::packs(repo.path()).is_empty() {
+        return; // The switch has packed them.
+    }
+    assert_eq!(repo.pack(&day).unwrap(), PackReport::default());
+    assert!(!repo.path().join("packs").exists());
+    let marker = || std::fs::read_to_string(repo.path().join("CHRONOGRAPH-REPOSITORY")).unwrap();
+    assert_eq!(marker(), "chronograph repository, format 1\n");
+    let times: Vec<_> = files(&repo.path().join("objects"))
+        .into_values()
+        .map(|f| f.1)
+        .collect();
+    let report = repo.pack(&PackOptions::new()).unwrap();
+    assert_eq!(
+        (report.packed, report.joined, report.packs),
+        (ids.len(), 0, 1)
+    );
+    // An older version refuses this instead of missing commits.
+    assert_eq!(marker(), "chronograph repository, format 2\n");
+    assert!(files(&repo.path().join("objects")).is_empty());
+    let objects = packs::read(&only_pack(&repo).1);
+    let mut earlier = BTreeSet::new();
+    for packed in &objects {
+        assert_eq!(packed.bytes, before[&packed.id]);
+        assert_eq!(packs::sha256(&packed.bytes), *packed.id.as_bytes());
+        let links = made.iter().find(|m| m.id() == packed.id).unwrap().links();
+        assert!(links.into_iter().all(|v| earlier.contains(&made[v].id())));
+        earlier.insert(packed.id);
+        let time = SystemTime::UNIX_EPOCH + Duration::from_nanos(packed.time);
+        assert!(times.contains(&time), "{time:?}");
+    }
+    assert_eq!(earlier, ids);
+    // The writer of this file and the one of the library agree, and so do the readers.
+    let (path, bytes) = only_pack(&repo);
+    assert_eq!(packs::write(&objects), bytes);
+    let mut newest_first = objects;
+    newest_first.reverse();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(
+        path.with_file_name(format!("{:032x}.pack", 7)),
+        packs::write(&newest_first),
+    )
+    .unwrap();
+    assert_eq!(
+        fresh(&repo).checkout("main").unwrap().to_bytes(),
+        tip.to_bytes()
+    );
+    // A pack of a version to come.
+    let (path, mut bytes) = only_pack(&repo);
+    bytes[8] = 2;
+    let end = bytes.len() - 40;
+    let index = u64::from_le_bytes(bytes[end - 16..end - 8].try_into().unwrap()) as usize;
+    let sum = packs::sha256(&[&bytes[..10], &bytes[index..end]].concat());
+    bytes[end..end + 32].copy_from_slice(&sum);
+    std::fs::write(path, bytes).unwrap();
+    let error = fresh(&repo).checkout("main").unwrap_err().to_string();
+    assert!(error.contains("unsupported pack format"), "{error}");
+}
+
+/// Writers of single commits that pack now and then: the number of packs stays logarithmic, nothing is
+/// copied often, and a handle that was opened before the first pack reads everything.
+#[test]
+fn packs_stay_few_and_a_handle_notices_new_ones() {
+    let tmp = TempDir::new("pack-joins");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let old = fresh(&repo);
+    let line = line(300);
+    let mut rng = Rng::new(0x10);
+    let (mut stored, mut written) = (0, 0);
+    while stored < line.len() {
+        stored = (stored + 1 + rng.below(6) as usize).min(line.len());
+        repo.store(&line[stored - 1]).unwrap();
+        let before: Vec<PathBuf> = packs::packs(repo.path());
+        let report = pack(&repo);
+        let now = packs::packs(repo.path());
+        assert_eq!(report.packs, now.len());
+        let sizes = now
+            .iter()
+            .map(|pack| packs::read(&std::fs::read(pack).unwrap()).len());
+        let mut sizes: Vec<usize> = sizes.collect();
+        let new = now.iter().filter(|pack| !before.contains(pack));
+        written += new
+            .map(|p| packs::read(&std::fs::read(p).unwrap()).len())
+            .sum::<usize>();
+        sizes.sort_unstable();
+        assert_eq!(sizes.iter().sum::<usize>(), stored);
+        for i in 0..sizes.len() {
+            assert!(sizes[i] > sizes[..i].iter().sum(), "{sizes:?}");
+        }
+        let limit = 2 * (stored.ilog2() as usize + 1);
+        assert!(now.len() <= limit, "{sizes:?}");
+        let tip = line[stored - 1].commit_id();
+        assert_eq!(old.log(tip).unwrap().len(), stored);
+        if rng.below(4) == 0 {
+            old.forget();
+            assert_eq!(
+                old.load(tip).unwrap().to_bytes(),
+                line[stored - 1].to_bytes()
+            );
+        }
+    }
+    assert!(written <= line.len() * 10, "{written}");
+}
+
+/// From 64 commits on, everything that stores a history writes one pack.
+#[test]
+fn many_commits_at_once_are_one_pack() {
+    let tmp = TempDir::new("pack-bulk");
+    if std::env::var_os("CHRONOGRAPH_TEST_PACKS").is_some() {
+        return;
+    }
+    for n in [63, 64, 200] {
+        let dir = |name: &str| tmp.path(&format!("{name} {n}"));
+        let line = line(n);
+        let tip = line[n - 1].clone();
+        let origin = Repository::init(dir("origin")).unwrap();
+        origin.publish("main", &tip, None).unwrap();
+        let fetched = Repository::init(dir("fetched")).unwrap();
+        fetched.pull(&origin, "main").unwrap();
+        let cloned = origin.clone_to(dir("cloned")).unwrap();
+        let served = Repository::init(dir("served")).unwrap();
+        let server = RepositoryServer::start(fresh(&served), "127.0.0.1:0", None).unwrap();
+        let remote = RemoteRepository::new(&server.url()).unwrap();
+        origin.push(&remote, "main").unwrap();
+        server.stop();
+        for repo in [&origin, &fetched, &cloned, &served] {
+            let packed = packs::packs(repo.path());
+            let loose = files(&repo.path().join("objects")).len();
+            // (A server gets a long history in several requests, each of which it answers.)
+            let what = format!("{:?}: {loose} files", repo.path());
+            // What a ref is about to get is stored once more, so that it is young: the newest commit.
+            assert_eq!((loose <= 1, !packed.is_empty()), (n > 63, n > 63), "{what}");
+            assert!(packed.len() <= if n > 63 { 1 } else { 0 }, "{packed:?}");
+            assert_eq!(stored(repo).len(), n);
+            assert_eq!(
+                fresh(repo).checkout("main").unwrap().to_bytes(),
+                tip.to_bytes()
+            );
+            // The rest is stored as before.
+            let next = grow(&tip, "next");
+            repo.publish("main", &next, Some(tip.commit_id())).unwrap();
+            assert_eq!(packs::packs(repo.path()), packed);
+        }
+    }
+}
+
+/// A pack that is cut anywhere, or has wrong bytes: what is left of it is found, everything else is
+/// reported, and a repair makes it whole again.
+#[test]
+fn damaged_and_cut_packs_are_read_as_far_as_they_go_and_mended() {
+    let tmp = TempDir::new("pack-damage");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let line = line(7);
+    let tip = repo.publish("main", &line[6], None).unwrap();
+    let source = repo.clone_to(tmp.path("source")).unwrap();
+    let empty = Repository::init(tmp.path("empty")).unwrap();
+    pack(&repo);
+    let (path, whole) = only_pack(&repo);
+    let objects = packs::read(&whole);
+    let mut ends = vec![10];
+    for object in &objects {
+        ends.push(ends[ends.len() - 1] + 48 + object.bytes.len());
+    }
+    let index = ends[ends.len() - 1];
+    let mut rng = Rng::new(0xc07);
+    let mut names = 0;
+    // What is wrong, the bytes, and the objects that must be found.
+    let mut cases: Vec<(String, Vec<u8>, BTreeSet<CommitId>)> = Vec::new();
+    for cut in (0..whole.len()).step_by(if cfg!(debug_assertions) { 7 } else { 1 }) {
+        let left = objects
+            .iter()
+            .zip(&ends[1..])
+            .filter(|(_, end)| **end <= cut);
+        let left = left.map(|(object, _)| object.id).collect();
+        cases.push((format!("cut at {cut}"), whole[..cut].to_vec(), left));
+    }
+    for _ in 0..200 {
+        let mut bytes = whole.clone();
+        let mut places: Vec<usize> = Vec::new();
+        for _ in 0..1 + rng.below(3) {
+            let at = rng.below(whole.len() as u64) as usize;
+            // (A second change of the same byte could undo the first.)
+            if !places.contains(&at) {
+                bytes[at] ^= 1 << rng.below(8);
+                places.push(at);
+            }
+        }
+        // Without an intact index, the ID and the length in front of an object must be right, too.
+        let indexed = !places.iter().any(|&at| at < 10 || at >= index);
+        let left = objects.iter().zip(&ends).filter(|(object, begin)| {
+            let (from, to) = (**begin, **begin + 48 + object.bytes.len());
+            let time = from + 32..from + 40;
+            !places.iter().any(|at| {
+                (from..to).contains(at) && !time.contains(at) && !(indexed && *at < from + 48)
+            })
+        });
+        let left = left.map(|(object, _)| object.id).collect();
+        cases.push((format!("bits at {places:?}"), bytes, left));
+    }
+    for (what, bytes, left) in cases {
+        for pack in packs::packs(repo.path()) {
+            std::fs::remove_file(pack).unwrap();
+        }
+        files(&repo.path().join("objects"))
+            .into_keys()
+            .for_each(|file| std::fs::remove_file(file).unwrap());
+        names += 1;
+        let path = path.with_file_name(format!("{names:032x}.pack"));
+        std::fs::write(&path, &bytes).unwrap();
+        let handle = fresh(&repo);
+        for version in &line {
+            let history = version.commit_id();
+            let whole = line.iter().take(version.depth() as usize + 1);
+            let whole = whole.map(Snapshot::commit_id).all(|id| left.contains(&id));
+            assert_eq!(handle.load(history).is_ok(), whole, "{what}: {history}");
+        }
+        let report = handle.verify(None).unwrap();
+        let reached = line
+            .iter()
+            .rev()
+            .take_while(|v| left.contains(&v.commit_id()));
+        assert_eq!(report.intact, reached.count(), "{what}: {report:?}");
+        assert!(!report.is_ok(), "{what}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{what}");
+        if left.len() == line.len() {
+            // Nothing is lost, so nobody else is needed.
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert_eq!(report.files[0].0, format!("packs/{name}"));
+            let report = handle.repair(&empty).unwrap();
+            assert_eq!(
+                (report.files.len(), report.left.is_ok()),
+                (1, true),
+                "{what}: {report:?}"
+            );
+        } else {
+            // Packing and collecting leave what they cannot read.
+            assert!(
+                handle
+                    .gc(&GcOptions::new().with_min_age(Duration::ZERO))
+                    .is_err()
+            );
+            pack(&handle);
+            let after = fresh(&repo).verify(None).unwrap();
+            assert_eq!(after.intact, report.intact, "{what}");
+            let report = handle.repair(&source).unwrap();
+            assert!(report.left.is_ok(), "{what}: {report:?}");
+        }
+        assert!(
+            !path.exists() || std::fs::read(&path).unwrap() == bytes,
+            "{what}"
+        );
+        assert_eq!(
+            fresh(&repo).load(tip.commit_id()).unwrap().to_bytes(),
+            tip.to_bytes()
+        );
+        // An object whose ID was damaged can be left under the wrong one, as garbage.
+        let ids: BTreeSet<CommitId> = line.iter().map(Snapshot::commit_id).collect();
+        let removed = collect(&handle).unwrap().removed;
+        assert!(removed.iter().all(|id| !ids.contains(id)), "{what}");
+        assert_eq!(stored(&repo), ids, "{what}");
+        for id in ids {
+            assert_eq!(packs::sha256(&object(&repo, id)), *id.as_bytes(), "{what}");
+        }
+        assert!(handle.verify(None).unwrap().is_ok(), "{what}");
+    }
+}
+
+/// Several processes that store, pack and collect at once. (On Windows nobody can delete what another one
+/// has open, so this has to run there, too.)
+#[test]
+fn processes_store_pack_and_collect_at_once() {
+    const ROLE: &str = "CHRONOGRAPH_TEST_PACK_ROLE";
+    const PLACE: &str = "CHRONOGRAPH_TEST_PACK_PLACE";
+    let name = "processes_store_pack_and_collect_at_once";
+    let rounds = 30;
+    if let Ok(role) = std::env::var(ROLE) {
+        let place = PathBuf::from(std::env::var(PLACE).unwrap());
+        let open = || {
+            Repository::open(place.join("r"))
+                .unwrap()
+                .with_lock_timeout(Duration::from_secs(120))
+        };
+        let repo = open();
+        let done = || place.join("done").exists();
+        match role.as_str() {
+            "pack" => {
+                while !done() {
+                    pack(&repo);
+                }
+            }
+            "collect" => {
+                while !done() {
+                    collect(&repo).unwrap();
+                }
+            }
+            "read" => {
+                while !done() {
+                    for repo in [&repo, &open()] {
+                        repo.forget();
+                        for (_, id) in repo.refs().unwrap() {
+                            match repo.load(id) {
+                                // Its ref has gone since, and a collection has taken it.
+                                Err(Error::CommitNotFound(_))
+                                    if !repo.refs().unwrap().iter().any(|r| r.1 == id) => {}
+                                loaded => drop(loaded.unwrap()),
+                            }
+                        }
+                    }
+                }
+            }
+            writer => {
+                for round in 0..rounds {
+                    count(&repo, "counter");
+                    // A long history, which is a pack of its own, comes and goes.
+                    let own = Graph::directed().commit(&format!("{writer} {round}"));
+                    let own = (0..70).fold(own, |tip, i| grow(&tip, &format!("{i}")));
+                    let kept = repo.publish(writer, &own, None).unwrap();
+                    assert_eq!(fresh(&repo).load(kept.commit_id()).unwrap().depth(), 70);
+                    repo.update_ref(writer, None, Some(kept.commit_id()))
+                        .unwrap();
+                }
+            }
+        }
+        return;
+    }
+    let tmp = TempDir::new("pack-processes");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let start = |role: &str| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture"])
+            .env(ROLE, role)
+            .env(PLACE, &tmp.0)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let others = ["pack", "collect", "read"].map(start);
+    let writers = ["one", "two"].map(start);
+    let outputs = writers.map(|child| child.wait_with_output().unwrap());
+    std::fs::write(tmp.path("done"), "").unwrap();
+    for output in outputs
+        .into_iter()
+        .chain(others.map(|child| child.wait_with_output().unwrap()))
+    {
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
+    }
+    pack(&repo);
+    let last = collect(&repo).unwrap();
+    assert_eq!((last.reachable, last.recent), (2 * rounds, 0));
+    assert_eq!(
+        counter(&fresh(&repo).checkout("counter").unwrap()),
+        2 * rounds as i64
+    );
+    assert_eq!(stored(&repo).len(), 2 * rounds);
+    assert!(repo.verify(None).unwrap().is_ok());
+    assert!(!repo.path().join("gc.lock").exists());
 }

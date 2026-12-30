@@ -14,7 +14,7 @@ use super::object::{
     Object, decode_object, encode_object, known_id, known_links, links_in, read_header, remake,
     sha256, verify_object,
 };
-use super::pack::{Entry as Place, Pack, PackWriter, copies_in};
+use super::pack::{Entry as Place, Pack, PackWriter, copies_in, same_packs};
 use super::{COLLECTED_ATTEMPTS, CommitId, Links, Repository, publish::again, transfer::page_of};
 use crate::cancel::{self, Aside, poll};
 use crate::codec::invalid;
@@ -178,28 +178,33 @@ impl Repository {
         let mut unknown = None;
         let links = |c: CommitId| {
             let nowhere = || Error::CommitNotFound(c.to_string());
-            if self.object_path(c).is_file() {
-                return Ok(None);
+            let mut before = None;
+            for _ in 0..COLLECTED_ATTEMPTS {
+                if self.object_path(c).is_file() {
+                    return Ok(None);
+                }
+                let looked = packs.map_or_else(|| self.packs_with(c), |packs| Ok(packs.clone()));
+                let looked = looked.map_err(|e| {
+                    unknown = Some(e);
+                    nowhere()
+                })?;
+                let packed = copies_in(&looked, c).into_iter().next();
+                if packed.is_some_and(|(pack, _)| !pack.trash) {
+                    return Ok(None);
+                }
+                let header = match (read_header(&self.trash_path(c)), packed) {
+                    (Err(_), Some((pack, at))) => pack.read_header(at),
+                    (header, _) => header,
+                };
+                match header {
+                    Ok(header) => return links_in(c, &header).map(Some),
+                    // Stored again between the two looks.
+                    Err(_) if self.is_outside(c).unwrap_or(false) => return Ok(None),
+                    Err(_) if packs.is_some() || same_packs(before.as_ref(), &looked) => break,
+                    Err(_) => before = Some(looked), // It can have moved.
+                }
             }
-            let packs = packs.map_or_else(|| self.packs_with(c), |packs| Ok(packs.clone()));
-            let packs = packs.map_err(|e| {
-                unknown = Some(e);
-                nowhere()
-            })?;
-            let packed = copies_in(&packs, c).into_iter().next();
-            if packed.is_some_and(|(pack, _)| !pack.trash) {
-                return Ok(None);
-            }
-            let header = match (read_header(&self.trash_path(c)), packed) {
-                (Err(_), Some((pack, at))) => pack.read_header(at),
-                (header, _) => header,
-            };
-            match header {
-                Ok(header) => links_in(c, &header).map(Some),
-                // Stored again between the two looks.
-                Err(_) if self.is_outside(c).unwrap_or(false) => Ok(None),
-                Err(_) => Err(nowhere()),
-            }
+            Err(nowhere())
         };
         let trashed = oldest_first(&[id], links, cyclic).ok();
         unknown.map_or(Ok(trashed), Err)
@@ -275,7 +280,10 @@ impl Repository {
                     // On POSIX only its owner may set the time of a file, but everybody who can
                     // write to the directory can put an equal file in its place. A pack never changes,
                     // so an object in one gets a file of its own, which has the new time.
-                    let bytes = self.read_checked(id)?;
+                    let bytes = match self.read_checked(id) {
+                        Err(Error::CommitNotFound(_)) => continue, // Deleted since: look again.
+                        bytes => bytes?,
+                    };
                     let links = links_in(id, &bytes)?;
                     use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
                     let dir = self.make_fan_out(&path)?;
@@ -286,6 +294,11 @@ impl Repository {
                             kind: Some(PermissionDenied | ReadOnlyFilesystem),
                             ..
                         }) => Ok(true),
+                        // What it links to is deleted since.
+                        Err(Unwritten {
+                            error: Error::CommitNotFound(_),
+                            ..
+                        }) => continue,
                         written => written.map(|()| true).map_err(|e| e.error),
                     };
                 }
@@ -296,8 +309,8 @@ impl Repository {
     }
 
     /// Reads object `id` with `read`: from its file, from a pack, or from the trash if it is only there. It
-    /// can be moved in between, so the first places are tried again. If a copy cannot be read, another
-    /// one can be as good.
+    /// can be moved in between, so the first places are tried again, and all of them for as long as others
+    /// replace packs. If a copy cannot be read, another one can be as good.
     fn find_object<T>(
         &self,
         id: CommitId,
@@ -311,7 +324,10 @@ impl Repository {
             })
         };
         let object = self.object_path(id);
-        for with_trash in [true, false] {
+        let mut before = None;
+        for _ in 0..COLLECTED_ATTEMPTS {
+            #[cfg(test)]
+            super::tests::step("find");
             if let Some(found) = found(Stored::File(&object)) {
                 return Ok(found);
             }
@@ -323,7 +339,7 @@ impl Repository {
                     return Ok(found);
                 }
             }
-            if !with_trash {
+            if same_packs(before.as_ref(), &packs) {
                 break;
             }
             if let Some(found) = found(Stored::File(&self.trash_path(id))) {
@@ -334,6 +350,7 @@ impl Repository {
                     return Ok(found);
                 }
             }
+            before = Some(packs);
         }
         Err(failed.unwrap_or_else(|| self.not_stored(id)))
     }
@@ -990,6 +1007,9 @@ mod tests {
             let restless = handle.clone();
             let mut read = 0;
             let hook = move |at: &str| {
+                if at == "find" {
+                    return;
+                }
                 assert_eq!(at, "load: read");
                 read += 1;
                 assert!(read <= 1 + 4 * 3, "an object is read twice");

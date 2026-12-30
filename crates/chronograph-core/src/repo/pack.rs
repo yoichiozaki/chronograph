@@ -469,6 +469,13 @@ impl Drop for Unfinished {
     }
 }
 
+/// Whether no pack has come, moved or gone between two looks. Only then what was in none of them, and nowhere
+/// else in between, is not stored.
+pub(super) fn same_packs(before: Option<&Arc<Vec<Pack>>>, now: &[Pack]) -> bool {
+    let key = |pack: &Pack| (pack.name.clone(), pack.trash);
+    before.is_some_and(|before| before.iter().map(key).eq(now.iter().map(key)))
+}
+
 /// A pack that is being written.
 pub(super) struct PackWriter<'a> {
     path: &'a Path,
