@@ -608,10 +608,9 @@ fn over_the_limit(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> 
 /// `LIMIT` a query runs all of them as well, and what they match is not kept.
 fn bound(query: &Compiled, program: &Program<'_>, snapshot: &Snapshot) -> (u64, u64) {
     let edges = snapshot.edge_count() as u64;
-    let bound = query.budgets.map_or_else(
-        || edges.saturating_mul(64).max(MIN_BOUND),
-        |[_, full]| full,
-    );
+    let bound = query
+        .budgets
+        .map_or_else(|| edges.saturating_mul(64).max(MIN_BOUND), |[_, full]| full);
     let subqueries = if program.has_limit() { bound } else { u64::MAX };
     (bound, subqueries)
 }
