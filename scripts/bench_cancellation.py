@@ -3,12 +3,14 @@
 engines, on graphs that take them longer than the timeout.
 
 Each call runs under ``chronograph.cancellation(timeout=...)`` on several kinds of graphs, from the
-largest size down until it is done in time. What counts is how late the exception comes after the
-time is up. That time contains the release of what was computed so far, and on a busy machine the
-waits for a processor. (With Ctrl+C, a call in the main thread looks for signals every 50 ms, which
-comes on top.) ``results.json`` and ``summary.md`` are written under ``build/bench/<run-id>/``.
+largest size down until it is done in time. A call that takes at most ``--alone`` seconds then runs
+again with a limit at several parts of its own time, so that each part of its work is met. What
+counts is how late the exception comes after the time is up. That time contains the release of what
+was computed so far, and on a busy machine the waits for a processor. (With Ctrl+C, a call in the
+main thread looks for signals every 50 ms, which comes on top.) ``results.json`` and ``summary.md``
+are written under ``build/bench/<run-id>/``.
 
-    python scripts/bench_cancellation.py                          # all functions, some minutes
+    python scripts/bench_cancellation.py                          # all functions
     python scripts/bench_cancellation.py --match flow --kinds directed
 """
 
@@ -50,6 +52,9 @@ QUADRATIC = frozenset(
 )
 """Functions whose memory grows with the square of the nodes, or faster: only for smaller graphs."""
 
+SHORT = 0.01
+"""Seconds. A call that takes less cannot be late by more, so it is not measured at parts of its time."""
+
 NO_GRAPH = frozenset({"linear_program", "linear_sum_assignment", "multicommodity_flow"})
 
 
@@ -62,6 +67,7 @@ class Measurement:
     nodes: int
     outcome: str
     seconds: float
+    timeout: float
 
 
 def make_graph(kind: str, nodes: int) -> Any:
@@ -212,7 +218,14 @@ def measure(call: Callable[[], Any], timeout: float) -> tuple[str, float]:
     return "done", seconds
 
 
-def run(kinds: Sequence[str], sizes: Sequence[int], timeouts: Sequence[float], match: str) -> list[Measurement]:
+def run(
+    kinds: Sequence[str],
+    sizes: Sequence[int],
+    timeouts: Sequence[float],
+    match: str,
+    parts: Sequence[float] = (),
+    alone: float = 0.0,
+) -> list[Measurement]:
     out = []
     in_time: set[str] = set()
     for kind in (*kinds, "other"):
@@ -222,13 +235,16 @@ def run(kinds: Sequence[str], sizes: Sequence[int], timeouts: Sequence[float], m
             for name, call in calls:
                 if match not in name or f"{kind} {name}" in in_time or (name in QUADRATIC and nodes > 5_000):
                     continue
-                for timeout in timeouts:
+                for timeout in (*timeouts, alone) if parts and alone > max(timeouts) else timeouts:
                     outcome, seconds = measure(call, timeout)
-                    out.append(Measurement(name, kind, nodes, outcome, seconds))
+                    out.append(Measurement(name, kind, nodes, outcome, seconds, timeout))
                     if outcome != "stopped":
                         # Smaller graphs take it less time, or fail in the same way.
                         in_time.add(f"{kind} {name}")
                         break
+                if outcome == "done" and seconds >= SHORT:
+                    for limit in (part * seconds for part in parts):
+                        out.append(Measurement(name, kind, nodes, *measure(call, limit), limit))
             del snapshot
             gc.collect()
             print(f"{kind}, {nodes:,} nodes: {len(out):,} calls so far", file=sys.stderr, flush=True)
@@ -275,11 +291,21 @@ def seconds(text: str) -> float:
     return timeout
 
 
+def part(text: str) -> float:
+    """A part of the time that a call takes."""
+    value = float(text)
+    if not 0 < value < 1:
+        raise argparse.ArgumentTypeError(f"must be between 0 and 1, not {text}")
+    return value
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="How soon native calls stop when their time is up.")
     parser.add_argument("--kinds", nargs="*", choices=KINDS, default=KINDS, help="graphs for the algorithm library")
     parser.add_argument("--nodes", nargs="+", type=size, default=[100_000, 10_000, 1_000], metavar="N")
     parser.add_argument("--timeouts", nargs="+", type=seconds, default=[0.05, 0.2], metavar="SECONDS")
+    parser.add_argument("--parts", nargs="*", type=part, default=[0.05, 0.1, 0.2, 0.4, 0.8], metavar="PART")
+    parser.add_argument("--alone", type=seconds, default=2.0, metavar="SECONDS", help="longest call for --parts")
     parser.add_argument("--match", default="", metavar="TEXT", help="only calls whose name contains TEXT")
     parser.add_argument("--run-id", help="name of the directory (default: a new one with the time)")
     args = parser.parse_args(argv)
@@ -293,8 +319,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "platform": platform.platform(),
         "nodes": args.nodes,
         "timeouts": args.timeouts,
+        "parts": args.parts,
+        "alone": args.alone,
     }
-    results = run(args.kinds, args.nodes, args.timeouts, args.match)
+    results = run(args.kinds, args.nodes, args.timeouts, args.match, args.parts, args.alone)
     if not results:
         parser.error(f"no call has a name with {args.match!r}")
     runs = ROOT / "build" / "bench"

@@ -15,6 +15,7 @@ import unittest
 from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -87,11 +88,30 @@ class Arguments(unittest.TestCase):
             (["--timeouts", "0.1", "nan"], "--timeouts: must be finite and not negative, not nan"),
             (["--timeouts", "inf"], "--timeouts: must be finite and not negative, not inf"),
             (["--timeouts"], "--timeouts: expected at least one argument"),
+            (["--parts", "0.5", "1"], "--parts: must be between 0 and 1, not 1"),
+            (["--parts", "0"], "--parts: must be between 0 and 1, not 0"),
             (["--nodes", "0"], "--nodes: must be at least 9, not 0"),
             (["--nodes", "1000", "8"], "--nodes: must be at least 9, not 8"),
             (["--kinds", "cube"], "--kinds: invalid choice: 'cube'"),
         ):
             self.assertRejected(bench_cancellation.main, argv, fragment)
+
+    def test_calls_are_stopped_at_parts_of_their_own_time(self) -> None:
+        def measure(call: Any, timeout: float) -> tuple[str, float]:
+            took = call()
+            return ("stopped", 0.0) if timeout < took else ("done", took)
+
+        calls = [("long", lambda: 1.0), ("short", lambda: 0.001), ("endless", lambda: float("inf"))]
+        with (
+            mock.patch.object(bench_cancellation, "make_graph"),
+            mock.patch.object(bench_cancellation, "algorithm_calls", lambda _: calls),
+            mock.patch.object(bench_cancellation, "other_calls", lambda _: []),
+            mock.patch.object(bench_cancellation, "measure", measure),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            found = bench_cancellation.run(["path"], [9], [0.05, 0.2], "", [0.1, 0.8], 2.0)
+        limits = {name: [m.timeout for m in found if m.name == name] for name, _ in calls}
+        self.assertEqual(limits, {"long": [0.05, 0.2, 2.0, 0.1, 0.8], "short": [0.05], "endless": [0.05, 0.2, 2.0]})
 
     def test_a_conversion_with_another_result_ends_the_run(self) -> None:
         ways = {"one": lambda: [1, 2], "another": lambda: [2, 2]}

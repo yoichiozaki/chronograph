@@ -1758,7 +1758,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Approximate PageRank that needs more than 2³² pushes | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Merge of branches that merged each other about 100 times and both changed one element each time, without a conflict | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
-| Library function with a dense matrix that there is no memory for | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
+| Library function with a dense matrix, a list of answers or a new graph that there is no memory for | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
 | Commit whose timestamp is earlier than the time of its parent, also after a replay | `TimeOrder { version, timestamp, parent }` | `TimeOrderError` (`InvalidValueError`; `.version_id`, `.timestamp`, `.parent_time`) |
@@ -1773,6 +1773,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
 | Iteration without convergence, or an exact optimization that needs more than its `max_pivots` | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
 | Integer program that needs more than its `max_nodes` or `max_pivots` | `IntegerProgramUnfinished(so_far)` | `ConvergenceError` (`RuntimeError`; `.iterations`, `.best_objective`, `.best_x`, `.bound`) |
+| Community search that needs more than its `max_moves` | `NoConvergence(max_moves)` | `ConvergenceError` (`RuntimeError`; `.iterations`, `.best_communities`) |
 | Distance or size overflow | `Overflow` | `LimitExceededError` (`OverflowError`) |
 | More than 2³² − 1 distinct IDs in a lineage, or more than 2³² − 2 nodes in one version (the most a snapshot stores) | `CapacityExceeded` | `LimitExceededError` (`OverflowError`) |
 | Error from a user algorithm | `Algorithm` | (Rust only) |

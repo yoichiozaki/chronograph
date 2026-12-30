@@ -198,7 +198,8 @@ starts, for a program that has changed. `max_pivots`, here and for `multicommodi
 `ConvergenceError`. `integers` lists the variables that have to be
 [integers](linear-programming.md#integer-programs), by index or name (in `lp_update`:
 `{index: true or false}`); `max_nodes` limits the search, and the `ConvergenceError` of an integer
-program has `best_objective`, `best_x` and `bound`. The answer has the `tree` that proves it (`null`
+program has `best_objective`, `best_x` and `bound`. (That of `louvain_communities` and
+`leiden_communities` beyond their `max_moves` has `best_communities`.) The answer has the `tree` that proves it (`null`
 without integers), a list of `{kind: "branch", variable, at, children}`, `{kind: "bound", bound, duals}`
 and `{kind: "infeasible", duals}` with `duals` as `{index: "p/q"}`. A `multicommodity_flow` result is `{objective, status, value, routed, flows,
 lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per commodity and
