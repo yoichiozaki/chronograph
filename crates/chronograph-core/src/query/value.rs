@@ -423,7 +423,54 @@ pub(crate) fn deviation(values: &[V], freedom: usize) -> f64 {
     } else {
         ratio_to_f64(&above, &below.shl(shift))
     };
-    times_pow2(quotient.sqrt(), half + least)
+    let estimate = times_pow2(quotient.sqrt(), half + least);
+    // At the boundary above a finite nonnegative float m * 2^e, the midpoint is
+    // (2m + 1) * 2^(e - 1), including subnormals and the boundary to overflow.
+    let rounds_up = |bits: u64| {
+        let exponent = (bits >> 52) as i64;
+        let m = (bits & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
+        let square = &below * &BigInt::from(u128::from(2 * m + 1).pow(2));
+        let shift = 2 * (exponent.max(1) - 1076 - least);
+        let order = if shift < 0 {
+            above.shl(shift.unsigned_abs()).cmp(&square)
+        } else {
+            above.cmp(&square.shl(shift as u64))
+        };
+        order.is_gt() || (order.is_eq() && bits & 1 != 0)
+    };
+    let mut bits = estimate.to_bits();
+    while bits > 0 && !rounds_up(bits - 1) {
+        bits -= 1;
+    }
+    while bits < f64::INFINITY.to_bits() && rounds_up(bits) {
+        bits += 1;
+    }
+    f64::from_bits(bits)
+}
+
+/// Integer and fractional parts of p * count. The product needs at most 53 + 64 bits.
+pub(super) fn position(p: f64, count: usize) -> Result<(usize, Rational)> {
+    let (m, e) = scaled(p);
+    let product = m as u128 * count as u128;
+    let shift = e.unsigned_abs();
+    let whole = product.checked_shr(shift as u32).unwrap_or(0);
+    let rest = product - whole.checked_shl(shift as u32).unwrap_or(0);
+    Ok((
+        whole as usize,
+        Rational::new(rest, BigInt::one().shl(shift))?,
+    ))
+}
+
+pub(super) fn interpolate(low: &V, high: &V, part: Rational) -> f64 {
+    let exact = |x: &V| match x {
+        V::Int(i) => Some(Rational::from(*i)),
+        V::Float(f) => Rational::from_f64(*f),
+        _ => unreachable!("numbers only"),
+    };
+    match (exact(low), exact(high)) {
+        (Some(a), Some(b)) => (&a + &((&b - &a) * part)).to_f64(),
+        _ => low.number().unwrap_or(f64::NAN) + high.number().unwrap_or(f64::NAN),
+    }
 }
 
 /// A finite float as `m * 2^e`, with an odd `m` or 0.

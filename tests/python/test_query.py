@@ -13,8 +13,9 @@ import statistics
 import struct
 import sys
 import unittest
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from fractions import Fraction
+from itertools import permutations
 from typing import Any
 
 import chronograph as cg
@@ -169,6 +170,36 @@ class Basics(unittest.TestCase):
 
 
 class Plans(unittest.TestCase):
+    def test_lookup_operands_must_be_bound_before_the_step(self) -> None:
+        s = cg.from_edges([("a", "b", 1)])
+        for run in (False, True):
+            for condition in ("id(n) = id(n)", "n.x = n.y", "n.x = size([(n)-->(m) | m])"):
+                text = f"MATCH (n) WHERE {condition} RETURN n"
+                start = cg.explain(s, text, run=run).steps[0].steps[0]
+                self.assertEqual((start.access, start.lookup), ("all nodes", "all nodes"))
+                self.assertEqual(start.tried, 2 if run else None)
+            text = "UNWIND ['a'] AS k MATCH (n) WHERE id(n) = k RETURN n"
+            start = cg.explain(s, text, run=run).steps[1].steps[0]
+            self.assertEqual((start.access, start.lookup), ("id", "id = k"))
+            self.assertEqual(start.tried, 1 if run else None)
+
+    def test_lookup_names_beyond_64_checks(self) -> None:
+        g = cg.Graph()
+        for n in "ab":
+            g.add_node(n, {"x": 1, "y": int(n == "a")})
+        s = g.commit()
+        for count in (63, 64, 65):
+            prefix = "MATCH (n) WHERE " + "n.x = 1 AND " * count
+            for condition, kind, lookup in (
+                ("id(n) = 'a'", "id", 'id = "a"'),
+                ("n.y = 1", "attribute", "attribute y = 1"),
+            ):
+                start = cg.explain(s, prefix + condition + " RETURN n", run=True).steps[0].steps[0]
+                self.assertEqual((start.access, start.lookup, start.estimate, start.tried), (kind, lookup, 1, 1))
+            text = prefix + "n.y >= 1 AND n.y < 2 RETURN n"
+            start = cg.explain(s, text, run=True).steps[0].steps[0]
+            self.assertIn("attribute y >= 1 and attribute y < 2", start.lookup or "")
+
     def test_a_plan_is_a_frozen_value(self) -> None:
         g = cg.Graph()
         g.add_node("a", {"label": "City"})
@@ -206,6 +237,35 @@ class Plans(unittest.TestCase):
 
 
 class Semantics(unittest.TestCase):
+    def test_relationship_guard_precedes_division(self) -> None:
+        g = cg.Graph()
+        g.add_node("a", {"price": 0})
+        g.add_node("b")
+        g.add_edge("a", "b", 1, {"type": "Free"})
+        free = g.commit()
+        g.set_edge_attr("a", "b", "type", "Paid")
+        paid = g.commit()
+        guard = "r:Paid AND 1/a.price > 0"
+        for condition in (guard, f"({guard}) OR false"):
+            text = f"MATCH (a)-[r]->() WHERE {condition} RETURN a"
+            self.assertEqual(cg.query(free, text).rows, ())
+            standing = cg.standing_query(free, text)
+            self.assertEqual(standing.result.rows, ())
+            self.assertFalse(cg.query_history(free, text).spans)
+            for run in (cg.query, cg.standing_query, cg.query_history):
+                with self.assertRaisesRegex(cg.InvalidValueError, "division by zero"):
+                    run(paid, text)
+            with self.assertRaisesRegex(cg.InvalidValueError, "division by zero"):
+                standing.at(paid)
+
+    def test_signed_literals_checked_before_short_circuit(self) -> None:
+        s = cg.Graph().commit()
+        for left in ("false AND", "true OR"):
+            for sign in ("+", "-"):
+                for number in ("0x1", "0o7", "1", "1.5"):
+                    with self.assertRaisesRegex(cg.InvalidValueError, "needs a boolean"):
+                        cg.query(s, f"RETURN {left} {sign}{number}")
+
     """Regression tests of expression and result semantics."""
 
     def setUp(self) -> None:
@@ -457,6 +517,44 @@ class Semantics(unittest.TestCase):
             for x, y in zip(row, exact, strict=True):
                 assert isinstance(x, float)
                 self.assertLessEqual(abs(x - y), 2 * math.ulp(y))
+
+    def test_discrete_percentile_rank(self) -> None:
+        s = cg.Graph().commit()
+        for p in (1 / 3, math.nextafter(1 / 3, 1.0)):
+            rank = cg.query(s, "UNWIND [1,2,3] AS x RETURN percentileDisc(x,$p)", {"p": p}).value()
+            assert isinstance(rank, int)
+            self.assertLess(Fraction(rank - 1, 3), Fraction(p))
+            self.assertLessEqual(Fraction(p), Fraction(rank, 3))
+
+    def test_continuous_percentile_interpolates_before_rounding(self) -> None:
+        s = cg.Graph().commit()
+        for a, b in ((3.0, math.nextafter(3.0, 4.0)), (-(2**62), 2**62 + 1)):
+            previous = float(a)
+            for p in (0.0, 0.01, 0.5, math.nextafter(0.5, 1.0), 1.0):
+                x = cg.query(s, "UNWIND [$a,$b] AS x RETURN percentileCont(x,$p)", {"a": a, "b": b, "p": p}).value()
+                assert isinstance(x, float)
+                self.assertTrue(previous <= x <= float(b))
+                self.assertEqual(x, float(Fraction(a) + (Fraction(b) - Fraction(a)) * Fraction(p)))
+                previous = x
+
+    def test_deviations_round_only_the_root(self) -> None:
+        for name, values, variance in (
+            ("stDev", (0, 0, 5), Fraction(25, 3)),
+            ("stDevP", (0, 0, 0, 5, 7), Fraction(226, 25)),
+        ):
+            with localcontext() as ctx:
+                ctx.prec = 150
+                expected = float((Decimal(variance.numerator) / variance.denominator).sqrt())
+            text = f"MATCH (n) RETURN {name}(n.x)"
+            for xs in sorted(set(permutations(values))):
+                g = cg.Graph()
+                for i, x in enumerate(xs[:-1]):
+                    g.add_node(str(i), {"x": x})
+                standing = cg.standing_query(g.commit(), text)
+                g.add_node("last", {"x": xs[-1]})
+                s = g.commit()
+                self.assertEqual(cg.query(s, text).value(), expected)
+                self.assertEqual(standing.at(s).result.value(), expected)
 
     def test_averages_are_exact(self) -> None:
         for xs in ([2**62 + 1, -(2**62)], [1e308, 1e308], [2**53, 1, -(2**53)], [2**53, -(2**53), 1]):
