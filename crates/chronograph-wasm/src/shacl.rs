@@ -11,7 +11,7 @@ use chronograph_core::shacl::{
 use chronograph_core::{Snapshot, UpdatePolicy};
 
 use crate::args::Args;
-use crate::convert::{ApiError, uint};
+use crate::convert::{ApiError, dict, uint};
 use crate::json::{Json, obj};
 use crate::rdf::graphs_json;
 use crate::standing::{history_json, since};
@@ -44,7 +44,8 @@ fn policy(a: &Args<'_>) -> Result<UpdatePolicy, ApiError> {
 /// `shapes_format` (default `"turtle"`) with an optional `shapes_base` and, for JSON-LD, `shapes_contexts`,
 /// `shapes_expand_context` and `shapes_rdf_direction`. The shapes graph is the default graph or what
 /// `shapes_graph` selects. `shapes_imports` has the graphs that it can import, by IRI: each the handle of a
-/// snapshot, whose default graph it is, or a document in Turtle, whose base is the IRI.
+/// snapshot, whose default graph it is, or a document, whose base is the IRI: a text in Turtle, or an object
+/// with the text as `data`, its `format` and, for JSON-LD, `contexts`, `expand_context` and `rdf_direction`.
 fn shapes(a: &Args<'_>, snapshot: ResolveSnapshot<'_>) -> Result<Shapes, ApiError> {
     let graph = shapes_graph(a, snapshot)?;
     let mut imports = Vec::new();
@@ -54,12 +55,42 @@ fn shapes(a: &Args<'_>, snapshot: ResolveSnapshot<'_>) -> Result<Shapes, ApiErro
             let import = match given.req(iri)? {
                 Json::Str(text) => ShapesGraph::parse(text, Format::Turtle, Some(iri))
                     .map_err(|e| crate::rdf::rdf_error(text, e))?,
+                document if dict(document).is_some() => {
+                    let document = Args::new(document, given.field(iri))?;
+                    let graph = document_graph(
+                        &document,
+                        "",
+                        document.str("data")?,
+                        Some(iri),
+                        &rdf::Graphs::default(),
+                    )?;
+                    document.finish()?;
+                    graph
+                }
                 _ => ShapesGraph::from_snapshot(&snapshot(&given, iri)?, &rdf::Graphs::default())?,
             };
             imports.push((iri.to_string(), import));
         }
     }
     Ok(Shapes::compile(&graph.with_imports(imports)?)?)
+}
+
+/// What `graphs` selects of a document in the format that the field `format` names (default `"turtle"`), with
+/// the options for JSON-LD; the names of these fields begin with `prefix`.
+fn document_graph(
+    a: &Args<'_>,
+    prefix: &str,
+    text: &str,
+    base: Option<&str>,
+    graphs: &rdf::Graphs,
+) -> Result<ShapesGraph, ApiError> {
+    let dataset = match crate::rdf::format(a, &format!("{prefix}format"), Some("turtle"))? {
+        Format::JsonLd => crate::rdf::jsonld(a, prefix)?.parse_dataset(text, base),
+        format => rdf::parse_dataset(text, format, base),
+    };
+    dataset
+        .map(|dataset| ShapesGraph::from_document(&dataset, graphs, base))
+        .map_err(|e| crate::rdf::rdf_error(text, e))
 }
 
 /// The shapes graph of [`shapes`] without its imports.
@@ -72,15 +103,7 @@ fn shapes_graph(a: &Args<'_>, snapshot: ResolveSnapshot<'_>) -> Result<ShapesGra
         )?),
         (false, true) => {
             let text = a.str("shapes_data")?;
-            let format = crate::rdf::format(a, "shapes_format", Some("turtle"))?;
-            let base = a.opt_str("shapes_base")?;
-            let dataset = match format {
-                Format::JsonLd => crate::rdf::jsonld(a, "shapes_")?.parse_dataset(text, base),
-                _ => rdf::parse_dataset(text, format, base),
-            };
-            dataset
-                .map(|dataset| ShapesGraph::from_document(&dataset, &graphs, base))
-                .map_err(|e| crate::rdf::rdf_error(text, e))
+            document_graph(a, "shapes_", text, a.opt_str("shapes_base")?, &graphs)
         }
         (true, true) => Err(ApiError::request(format!(
             "{} and {} are exclusive",
@@ -179,11 +202,16 @@ pub(crate) fn build(a: &Args<'_>, handles: &Handles<'_>) -> Result<Validator, Ap
     validator(a, "snapshot", policy(a)?, handles)
 }
 
+/// The graphs that the shapes import and that nobody has given, by IRI.
+fn missing_json(shapes: &Shapes) -> Json {
+    let missing = shapes.missing_imports().iter();
+    Json::Arr(missing.map(|iri| Json::Str(iri.to_string())).collect())
+}
+
 /// The index summary of a SHACL validator.
 pub(crate) fn summary(handle: u64, v: &Validator) -> Json {
     let st = v.stats();
     let n = |x: u64| uint(u128::from(x));
-    let missing = v.shapes().missing_imports().iter();
     let severities = v.severity_counts().iter();
     obj([
         ("index", n(handle)),
@@ -207,10 +235,7 @@ pub(crate) fn summary(handle: u64, v: &Validator) -> Json {
                     .collect(),
             ),
         ),
-        (
-            "missing_imports",
-            Json::Arr(missing.map(|iri| Json::Str(iri.to_string())).collect()),
-        ),
+        ("missing_imports", missing_json(v.shapes())),
         ("graph", graphs_json(v.graphs())),
         (
             "profile",
@@ -250,24 +275,28 @@ pub(crate) fn read(v: &Validator, a: &Args<'_>) -> Result<Json, ApiError> {
 
 /// `shacl_history`: `snapshot` and `graph`, or `reasoner`, through whose version it goes; the shapes.
 pub(crate) fn history(a: &Args<'_>, handles: &Handles<'_>) -> Result<Json, ApiError> {
-    let found = match reasoner(a, "snapshot", handles)? {
-        Some(reasoner) => shacl::history_of_reasoner(
-            &reasoner,
-            &shapes(a, handles.snapshot)?,
-            policy(a)?,
-            crate::sparql::max_solutions(a)?,
-            since(a)?,
-        )?,
-        None => shacl::history(
-            &(handles.snapshot)(a, "snapshot")?,
-            &a.graphs("graph")?,
-            &shapes(a, handles.snapshot)?,
-            policy(a)?,
-            crate::sparql::max_solutions(a)?,
-            since(a)?,
-        )?,
+    let reasoner = reasoner(a, "snapshot", handles)?;
+    let shapes = shapes(a, handles.snapshot)?;
+    let (policy, limit, since) = (policy(a)?, crate::sparql::max_solutions(a)?, since(a)?);
+    let found = match reasoner {
+        Some(reasoner) => shacl::history_of_reasoner(&reasoner, &shapes, policy, limit, since)?,
+        None => {
+            let snapshot = (handles.snapshot)(a, "snapshot")?;
+            shacl::history(
+                &snapshot,
+                &a.graphs("graph")?,
+                &shapes,
+                policy,
+                limit,
+                since,
+            )?
+        }
     };
-    Ok(history_json(&found, result_json))
+    let mut answer = history_json(&found, result_json);
+    if let Json::Obj(entries) = &mut answer {
+        entries.push(("missing_imports".into(), missing_json(&shapes)));
+    }
+    Ok(answer)
 }
 
 /// One feed of `shacl_changes` or `shacl_timeline`.
@@ -280,12 +309,13 @@ pub(crate) fn changes(c: &ValidationChanges) -> Json {
 }
 
 /// The one-shot `shacl_validate`: `data` (a snapshot) and `graph`, or `reasoner`; the shapes →
-/// `{conforms, results}`.
+/// `{conforms, results, missing_imports}`.
 pub(crate) fn validate(a: &Args<'_>, handles: &Handles<'_>) -> Result<Json, ApiError> {
     let v = validator(a, "data", UpdatePolicy::Conservative, handles)?;
     Ok(obj([
         ("conforms", Json::Bool(v.conforms())),
         ("results", results_json(&v.results())),
+        ("missing_imports", missing_json(v.shapes())),
     ]))
 }
 
@@ -298,9 +328,11 @@ pub(crate) fn check(v: &Validator, a: &Args<'_>) -> Result<Json, ApiError> {
 /// operations return them.
 pub(crate) fn explain(v: &Validator, a: &Args<'_>) -> Result<Json, ApiError> {
     let r = Args::new(a.req("result")?, a.field("result"))?;
-    for unused in ["path", "severity", "messages", "source_constraint"] {
-        r.read(unused);
+    // They describe the result, and nothing is looked up by them.
+    for descriptive in ["path", "severity", "source_constraint"] {
+        r.opt_str(descriptive)?;
     }
+    r.opt_strings("messages")?;
     let why = v.explain_failure(
         r.str("focus_node")?,
         r.str("source_shape")?,
@@ -424,7 +456,10 @@ mod tests {
         let once = ok(&mut s, r#"{"op":"shacl_validate","data":1,"shapes":6}"#);
         assert_eq!(once.at("conforms"), &Json::Bool(false));
         let once = ok(&mut s, r#"{"op":"shacl_validate","data":3,"shapes":6}"#);
-        assert_eq!(once.to_text(), r#"{"conforms":true,"results":[]}"#);
+        assert_eq!(
+            once.to_text(),
+            r#"{"conforms":true,"results":[],"missing_imports":[]}"#
+        );
         // Validations of other data or against other shapes have no changes, nor have snapshots.
         ok(
             &mut s,
@@ -562,6 +597,154 @@ mod tests {
     }
 
     #[test]
+    fn imports_have_a_format_and_every_answer_names_the_missing_ones() {
+        let mut s = Session::new();
+        let prefixes = "PREFIX sh: <http://www.w3.org/ns/shacl#> PREFIX : <http://ex/> PREFIX owl: <http://www.w3.org/2002/07/owl#>";
+        ok(
+            &mut s,
+            r#"{"op":"rdf_parse","format":"turtle","data":"<http://ex/a> a <http://ex/P> ."}"#,
+        );
+        // The import says that a P has a name, and names a graph by an IRI relative to its own.
+        let turtle = format!(
+            "{prefixes} :S sh:targetClass :P ; sh:property :N . :N sh:path :name ; sh:minCount 1 . <> owl:imports <more> ."
+        );
+        let import = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"rdf_parse","format":"turtle","base":"http://ex/lib","data":"{turtle}"}}"#
+            ),
+        );
+        let written = |s: &mut Session, format: &str| {
+            let handle = import.at("snapshot").to_text();
+            let request =
+                format!(r#"{{"op":"rdf_serialize","snapshot":{handle},"format":"{format}"}}"#);
+            ok(s, &request).at("data").to_text()
+        };
+        let mut given = vec![
+            format!("\"{turtle}\""),
+            format!(r#"{{"data":"{turtle}"}}"#),
+            import.at("snapshot").to_text(),
+        ];
+        for format in ["nquads", "trig", "rdfxml", "jsonld"] {
+            given.push(format!(
+                r#"{{"data":{},"format":"{format}"}}"#,
+                written(&mut s, format)
+            ));
+        }
+        let context =
+            r#"{"imports":{"@id":"http://www.w3.org/2002/07/owl#imports","@type":"@id"}}"#;
+        let with_context = r#"{\"@context\":\"urn:c\",\"@id\":\"\",\"imports\":\"more\"}"#;
+        let shapes = format!("{prefixes} <urn:x> owl:imports <http://ex/lib> .");
+        let request = |op: &str, imports: &str| {
+            format!(r#"{{{op},"shapes_data":"{shapes}","shapes_imports":{imports}}}"#)
+        };
+        let ops = [
+            r#""op":"index","kind":"shacl","snapshot":1"#,
+            r#""op":"shacl_validate","data":1"#,
+            r#""op":"shacl_history","snapshot":1"#,
+        ];
+        for op in ops {
+            let none = ok(&mut s, &request(op, "{}"));
+            assert_eq!(none.at("missing_imports").to_text(), r#"["http://ex/lib"]"#);
+            for document in &given {
+                let found = ok(
+                    &mut s,
+                    &request(op, &format!(r#"{{"http://ex/lib":{document}}}"#)),
+                );
+                assert_eq!(
+                    found.at("missing_imports").to_text(),
+                    r#"["http://ex/more"]"#,
+                    "{op} {document}"
+                );
+                let count = match (found.get("results"), found.get("spans")) {
+                    (Some(Json::Arr(list)), _) | (_, Some(Json::Arr(list))) => list.len() as i128,
+                    (Some(Json::Int(n)), _) => *n,
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(count, 1, "{op} {document}");
+            }
+            let contexts = format!(
+                r#"{{"http://ex/lib":{{"data":"{with_context}","format":"jsonld","contexts":{{"urn:c":{{"@context":{context}}}}}}}}}"#
+            );
+            let found = ok(&mut s, &request(op, &contexts));
+            assert_eq!(
+                found.at("missing_imports").to_text(),
+                r#"["http://ex/more"]"#
+            );
+            for (bad, why) in [
+                (
+                    r#"{"format":"turtle"}"#,
+                    "request.shapes_imports.http://ex/lib.data",
+                ),
+                (
+                    r#"{"data":"","format":"n3"}"#,
+                    "request.shapes_imports.http://ex/lib.format",
+                ),
+                (
+                    r#"{"data":"","base":"urn:b"}"#,
+                    "request.shapes_imports.http://ex/lib.base",
+                ),
+                (
+                    r#"{"data":"","contexts":{}}"#,
+                    "request.shapes_imports.http://ex/lib.contexts",
+                ),
+            ] {
+                let e = err(
+                    &mut s,
+                    &request(op, &format!(r#"{{"http://ex/lib":{bad}}}"#)),
+                );
+                assert_eq!(e.at("name"), &Json::Str("RequestError".into()), "{e:?}");
+                assert!(e.at("message").to_text().contains(why), "{e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_explained_result_is_checked_as_a_whole() {
+        let mut s = Session::new();
+        let data = "<http://ex/a> a <http://ex/P> .";
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"rdf_parse","format":"turtle","data":"{data}"}}"#),
+        );
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"index","kind":"shacl","snapshot":1,"shapes_data":"{SHAPES}"}}"#),
+        );
+        let mut explain = |rest: &str| {
+            let request = format!(
+                r#"{{"op":"shacl_explain","index":2,"result":{{"focus_node":"http://ex/a","source_shape":"http://ex/S","constraint_component":"http://www.w3.org/ns/shacl#NodeConstraintComponent"{rest}}}}}"#
+            );
+            crate::testing::call(&mut s, &request)
+        };
+        let right = r#","path":null,"severity":"urn:s","messages":["m"],"source_constraint":null"#;
+        assert_ne!(name_of(&explain(right)), "RequestError");
+        for (field, wrong) in [
+            ("path", "123"),
+            ("severity", "false"),
+            ("messages", "999"),
+            ("messages", "[1]"),
+            ("source_constraint", "{}"),
+        ] {
+            let e = explain(&format!(r#","{field}":{wrong}"#));
+            assert_eq!(name_of(&e), "RequestError", "{field} {wrong}");
+            let message = e.at("error").at("message").to_text();
+            assert!(
+                message.contains(&format!("request.result.{field}")),
+                "{message}"
+            );
+        }
+    }
+
+    /// The name of the error in a response, or `""` for a result.
+    fn name_of(response: &Json) -> String {
+        match response.get("error") {
+            Some(e) => crate::testing::text(e.at("name")).to_string(),
+            None => String::new(),
+        }
+    }
+
+    #[test]
     fn entailments_are_validated_and_followed() {
         let mut s = Session::new();
         // Nothing says that a is a P, but its Q does.
@@ -586,7 +769,7 @@ mod tests {
         };
         assert_eq!(
             validate(&mut s, r#""data":1"#).to_text(),
-            r#"{"conforms":true,"results":[]}"#
+            r#"{"conforms":true,"results":[],"missing_imports":[]}"#
         );
         let once = validate(&mut s, r#""reasoner":3"#);
         assert!(once.at("results").to_text().contains("http://ex/a"));
@@ -595,7 +778,9 @@ mod tests {
             &format!(r#"{{"op":"index","kind":"shacl","reasoner":3,"policy":"dynamic",{shapes}}}"#),
         );
         assert_eq!(index.at("profile"), &Json::Str("owl-rl".into()));
-        assert_eq!(ok(&mut s, r#"{"op":"index_read","index":4}"#), once);
+        let report = |j: &Json| (j.at("conforms").clone(), j.at("results").clone());
+        let read = ok(&mut s, r#"{"op":"index_read","index":4}"#);
+        assert_eq!(report(&read), report(&once));
         // Moved by the snapshot, and by the reasoner that is there already.
         let by_snapshot = ok(&mut s, r#"{"op":"index_at","index":4,"snapshot":2}"#);
         ok(&mut s, r#"{"op":"index_at","index":3,"snapshot":2}"#);
@@ -604,7 +789,8 @@ mod tests {
         assert_eq!(by_snapshot.at("stats"), by_reasoner.at("stats"));
         let read = ok(&mut s, r#"{"op":"index_read","index":5}"#);
         assert_eq!(ok(&mut s, r#"{"op":"index_read","index":7}"#), read);
-        assert_eq!(validate(&mut s, r#""reasoner":6"#), read);
+        let moved = validate(&mut s, r#""reasoner":6"#);
+        assert_eq!(report(&moved), report(&read));
         assert!(read.at("results").to_text().contains("http://ex/b"));
         assert!(!read.at("results").to_text().contains("http://ex/a"));
         // The history that a reasoner looks back on: a until it has a name, then b.
@@ -740,7 +926,10 @@ mod tests {
                 r#"{{"op":"index_read","index":{}}}"#,
                 index.at("index").to_text()
             );
-            assert_eq!(ok(&mut s, &read), once);
+            let read = ok(&mut s, &read);
+            for field in ["conforms", "results"] {
+                assert_eq!(read.at(field), once.at(field));
+            }
             (focus(&once), index.at("graph").to_text())
         };
         for shapes in [

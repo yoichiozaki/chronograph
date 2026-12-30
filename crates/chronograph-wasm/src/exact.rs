@@ -85,29 +85,69 @@ fn array<'a>(j: &'a Json, what: &str) -> Result<&'a [Json], ApiError> {
     }
 }
 
+fn read_edges(j: &Json, field: &str) -> Result<Vec<RationalEdge>, ApiError> {
+    let edge = |(i, item): (usize, &Json)| {
+        let what = format!("{field}[{i}]");
+        match array(item, &what)? {
+            [Json::Str(u), Json::Str(v), x] => {
+                let x = read_rational(x, &format!("{what}[2]"))?;
+                Ok((u.as_str().into(), v.as_str().into(), x))
+            }
+            _ => Err(ApiError::request(format!(
+                "{what} must be [source, target, number]"
+            ))),
+        }
+    };
+    array(j, field)?.iter().enumerate().map(edge).collect()
+}
+
+/// The names of the counters in the `stats` of a [`multicommodity_flow`].
+const FLOW_STATS: [&str; 9] = [
+    "rounds",
+    "exact_rounds",
+    "columns",
+    "start_columns",
+    "rows",
+    "float_pivots",
+    "exact_pivots",
+    "refinements",
+    "exact_solves",
+];
+
 /// The earlier flow that a request has as `start`: an answer of [`multicommodity_flow`], of which only
-/// the `flows` count.
+/// the `flows` count. The other fields can be missing, but not be something else.
 fn read_start(j: &Json, field: String) -> Result<MulticommodityFlow, ApiError> {
     let start = Args::new(j, field)?;
     let field = start.field("flows");
-    let mut flows = Vec::new();
-    for (k, flow) in array(start.req("flows")?, &field)?.iter().enumerate() {
-        let field = format!("{field}[{k}]");
-        let edge = |(i, item): (usize, &Json)| -> Result<RationalEdge, ApiError> {
-            let what = format!("{field}[{i}]");
-            match array(item, &what)? {
-                [Json::Str(u), Json::Str(v), x] => {
-                    let x = read_rational(x, &format!("{what}[2]"))?;
-                    Ok((u.as_str().into(), v.as_str().into(), x))
-                }
-                _ => Err(ApiError::request(format!(
-                    "{what} must be [source, target, flow]"
-                ))),
-            }
-        };
-        let edges = array(flow, &field)?.iter().enumerate().map(edge);
-        flows.push(edges.collect::<Result<_, _>>()?);
+    let flows = array(start.req("flows")?, &field)?.iter().enumerate();
+    let flows = flows.map(|(k, flow)| read_edges(flow, &format!("{field}[{k}]")));
+    let flows = flows.collect::<Result<_, _>>()?;
+    start.opt_str("objective")?;
+    start.opt_str("status")?;
+    for key in ["value", "bound"] {
+        if let Some(x) = start.opt(key) {
+            read_rational(x, &start.field(key))?;
+        }
     }
+    for key in ["routed", "potentials"] {
+        if let Some(list) = start.opt(key) {
+            let field = start.field(key);
+            for (i, x) in array(list, &field)?.iter().enumerate() {
+                read_rational(x, &format!("{field}[{i}]"))?;
+            }
+        }
+    }
+    if let Some(lengths) = start.opt("lengths") {
+        read_edges(lengths, &start.field("lengths"))?;
+    }
+    if let Some(stats) = start.opt("stats") {
+        let stats = Args::new(stats, start.field("stats"))?;
+        for key in FLOW_STATS {
+            stats.opt_u64(key)?;
+        }
+        stats.finish()?;
+    }
+    start.finish()?;
     Ok(MulticommodityFlow::from_parts(FlowParts {
         objective: FlowObjective::MaxTotal,
         status: LpStatus::Optimal,

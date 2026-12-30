@@ -228,6 +228,9 @@ export class Chronograph {
   /** Sends a request as JSON text and returns the response as JSON text, an error too. A worker passes both
    * on as they are: a message between threads would take the class from a Float64 or a ChronographError. */
   exchange(text) {
+    if (typeof text !== "string") throw new TypeError(`the request must be a string, not ${text === null ? "null" : typeof text}`);
+    // UTF-8 has no lone surrogates, and the encoder would write U+FFFD for them without a word.
+    if (!text.isWellFormed()) return JSON.stringify({ error: { name: "RequestError", kind: "InvalidValue", message: "the text of the request has an unpaired surrogate" } });
     const bytes = this.#encoder.encode(text);
     const wasm = this.#exports;
     const input = wasm.cg_input(bytes.length) >>> 0;
@@ -320,6 +323,12 @@ export class Chronograph {
   }
   shaclValidate(data, options = {}) {
     return this.#request({ op: "shacl_validate", data }, options);
+  }
+  shaclHistory(snapshot, options = {}) {
+    return this.#request({ op: "shacl_history", snapshot }, options);
+  }
+  shaclReport(index, options = {}) {
+    return this.#request({ op: "shacl_report", index }, options);
   }
   datalog(snapshot, program, options = {}) {
     return this.#request({ op: "datalog", snapshot, program }, options);

@@ -520,9 +520,9 @@ fn plan_json(plan: &QueryPlan) -> Json {
     ])
 }
 
-fn steps_json(steps: &[PlanStep]) -> Json {
+pub(crate) fn steps_json(steps: &[PlanStep]) -> Json {
     let text = |s: &str| Json::Str(s.into());
-    let count = |n: Option<u64>| n.map_or(Json::Null, |n| Json::Int(n.into()));
+    let count = |n: Option<u64>| n.map_or(Json::Null, |n| uint(n.into()));
     let step = |step: &PlanStep| {
         json::obj([
             ("kind", text(step.kind)),

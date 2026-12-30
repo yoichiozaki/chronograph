@@ -922,8 +922,8 @@ The [WebAssembly protocol](wasm.md) has these operations:
 | `index_read` | `index`, `node` (optional) | `{conforms, results: [{focus_node, path, value, source_shape, constraint_component, severity, messages, source_constraint}]}`, sorted; the results of the focus node `node` only if given |
 | `shacl_changes` | `index`, `other`: two versions of one validation | `{version, added: [results], removed: [results]}` |
 | `shacl_timeline` | `index`, `snapshots` | an array of `shacl_changes` feeds |
-| `shacl_history` | `snapshot` and `graph`, or `reasoner`; `since`, `policy`, `max_solutions` and the shapes as for `index` | `{columns, spans, stats}` for the results |
-| `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner`; `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_contexts`, `shapes_expand_context`, `shapes_rdf_direction`, `shapes_graph`, `shapes_imports` | `{conforms, results}`: a one-shot validation |
+| `shacl_history` | `snapshot` and `graph`, or `reasoner`; `since`, `policy`, `max_solutions` and the shapes as for `index` | `{columns, spans, stats, missing_imports}` for the results |
+| `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner`; `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_contexts`, `shapes_expand_context`, `shapes_rdf_direction`, `shapes_graph`, `shapes_imports` | `{conforms, results, missing_imports}`: a one-shot validation |
 | `shacl_check` | `index`, `node`, `shape` | an array of the results of [one node](#one-node) for one shape |
 | `shacl_explain` | `index`, `result` (an object from `results`) | an array of the results that [explain](#why-a-value-does-not-conform-to-a-nested-shape) it |
 | `shacl_report` | `index`, `details` (false) | the report graph as a new snapshot (serialize it with `rdf_serialize`), with `sh:detail` if `details` |
@@ -931,8 +931,10 @@ The [WebAssembly protocol](wasm.md) has these operations:
 `index` with `kind: "shacl"`, `shacl_history` and `shacl_validate` take `max_solutions` (default `null`).
 `graph` selects the data graph and `shapes_graph` the shapes graph: the node ID of a named graph,
 `null` (the default) for the default graph, or an array of them for a union. `shapes_imports` is an
-object with the [graphs that the shapes import](#shapes-graphs-that-import-others) by IRI, each a document in
-Turtle or the handle of a snapshot (parse other formats with `rdf_parse`). Errors in
+object with the [graphs that the shapes import](#shapes-graphs-that-import-others) by IRI, each the handle of
+a snapshot, a document in Turtle, or an object with a document in any format: `data`, `format` ("turtle") and, for JSON-LD,
+`contexts`, `expand_context` and `rdf_direction`. The base of a document is its IRI. `missing_imports` in the
+answers lists the IRIs that the shapes import and that nobody has given, sorted. Errors in
 `shapes_data` and in these documents are `RdfSyntaxError`s with UTF-16 positions; an ill-formed shapes graph is an
 `InvalidValueError`.
 

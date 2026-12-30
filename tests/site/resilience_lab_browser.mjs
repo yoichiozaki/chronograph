@@ -354,6 +354,15 @@ await browserChecks(page, async (t) => {
   await key("ArrowRight");
   const quarter = report.quarters[2];
   check("the history steps through the quarters", (await text("#clock")) === quarter.label && (await text("#panel")).includes(quarter.note) && (await evaluate("location.hash")) === "#history/2");
+  // An address without a number, or with something else in its place, is no address of the first quarter or event.
+  const kept = [];
+  for (const [address, selector] of [["history/", "#clock"], ["history/ ", "#clock"], ["events/42", "#event-detail .muted"], ["events/", "#event-detail .muted"], ["events/0x1", "#event-detail .muted"]]) {
+    await evaluate(`location.hash = ${JSON.stringify(address)}`);
+    await t.sleep(100);
+    kept.push(await text(selector));
+  }
+  check("an address without a number keeps the quarter and the event", kept[0] === quarter.label && kept[1] === quarter.label && /#42\b/.test(kept[2]) && kept[3] === kept[2] && kept[4] === kept[2], JSON.stringify(kept));
+  await load("history/2");
   // The map has the network of the quarter, not today's: the ferry carries goods until it goes, the depots open and
   // close, and the tooltips have the figures of the time.
   const stray = await quarterMaps(report);

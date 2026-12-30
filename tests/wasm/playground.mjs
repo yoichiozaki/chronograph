@@ -1004,6 +1004,285 @@ await (async () => {
     assert.equal(next.version, `${root.version.split(":")[0]}:${Number(reverted.version.split(":")[1]) + 1}`);
   });
 })();
+/** Ends a call of the engine on purpose, and so its worker. */
+const interrupt = async (engine) => {
+  const call = engine.create();
+  engine.stop();
+  await assert.rejects(call, { name: "StoppedError", message: "Stopped." });
+};
+const module = await WebAssembly.compile(await readFile(path));
+const SHACL = `PREFIX : <http://e/> PREFIX sh: <http://www.w3.org/ns/shacl#> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+  PREFIX owl: <http://www.w3.org/2002/07/owl#>`;
+const SHAPES = `${SHACL} :S sh:targetClass :P ; sh:property [ sh:path :name ; sh:minCount 1 ] .`;
+
+await (async () => {
+  const node = (id) => ({ op: "add_node", id });
+  const edge = (u, v) => ({ op: "add_edge", u, v, weight: 1 });
+  /** What `read` gives before the engine is stopped and after it, and that the handles are those that there were. */
+  const same = async (label, engine, read) => {
+    const state = async () => encode([await read(), await engine.call("handles")]);
+    const before = await state();
+    await interrupt(engine);
+    const after = await state();
+    // Also from the history that the first restart has left.
+    await interrupt(engine);
+    const again = await state();
+    check(`${label} is there again after a stop`, () => {
+      assert.deepEqual(after, before);
+      assert.deepEqual(again, before);
+    });
+  };
+  const ring = { edits: [..."abc"].map(node).concat(edge("a", "b"), edge("b", "c")) };
+
+  let engine = await Engine.load(module, spawn);
+  let first = await engine.create(ring);
+  const cold = await engine.call("index", { snapshot: first.snapshot, kind: "pagerank", tolerance: 1e-3 });
+  const next = await engine.commit(first.snapshot, [edge("c", "a")]);
+  const warm = await engine.call("index_at", { index: cold.index, snapshot: next.snapshot });
+  await engine.release([first.snapshot], [cold.index]);
+  await same("a PageRank that was moved, with its scores and their error bound,", engine, () => engine.call("index_read", { index: warm.index }));
+
+  engine = await Engine.load(module, spawn);
+  first = await engine.create({ directed: false, edits: [node("a")] });
+  const components = await engine.call("index", { snapshot: first.snapshot, kind: "components" });
+  const advanced = await engine.call("advance", { parent: first.snapshot, commits: [{ edits: [node("b")] }, { edits: [node("c")] }], indexes: [components.index] });
+  const after = await engine.commit(advanced.snapshot, [node("d")]);
+  await engine.release([advanced.snapshot], [components.index]);
+  await same("an index that a stream of commits has moved", engine, async () => [await engine.call("index_read", { index: advanced.indexes[0].index }), await engine.call("content", { snapshot: after.snapshot })]);
+
+  // The program has the first handle of all, and one that is gone stands between two graphs.
+  engine = await Engine.load(module, spawn);
+  const program = await engine.call("lp_create", { objective: [1, 1], maximize: true, constraints: [[[1, 2], "<=", 4], [[3, 1], "<=", 6]] });
+  const gone = await engine.create({ edits: [node("gone")] });
+  await engine.release([gone.snapshot]);
+  await engine.call("lp_update", { program: program.program, rhs: { 0: 8 } });
+  const passing = await engine.call("lp_create", { objective: [1] });
+  await engine.call("release", { programs: [passing.program] });
+  first = await engine.create(ring);
+  await engine.call("lp_update", { program: program.program, costs: { 1: 5 } });
+  await same("a linear program with all its changes", engine, async () => [await engine.call("lp_solve", { program: program.program }), await engine.history(first.snapshot)]);
+
+  engine = await Engine.load(module, spawn);
+  const data = await engine.call("rdf_parse", { format: "turtle", data: `${SHACL} :Q rdfs:subClassOf :P . :a a :Q .` });
+  const more = await engine.call("rdf_append", { parent: data.snapshot, format: "turtle", data: `${SHACL} :b a :Q . :a :name "A" .` });
+  const reasoner = await engine.call("index", { snapshot: data.snapshot, kind: "reasoner" });
+  const validator = await engine.call("index", { kind: "shacl", reasoner: reasoner.index, shapes_data: SHAPES });
+  const moved = await engine.call("index_at", { index: reasoner.index, snapshot: more.snapshot });
+  const follows = await engine.call("index_at", { index: validator.index, reasoner: moved.index });
+  await engine.release([data.snapshot], [reasoner.index, validator.index, moved.index]);
+  await same("a validator that has followed a reasoner", engine, () => engine.call("index_read", { index: follows.index }));
+
+  const report = await engine.call("shacl_report", { index: follows.index });
+  const constructed = await engine.call("sparql_query", { snapshot: more.snapshot, query: "CONSTRUCT { ?s a ?o } WHERE { ?s a ?o }", graph: "snapshot" });
+  const short = await engine.call("without_history", { snapshot: more.snapshot });
+  await engine.release([more.snapshot], [follows.index]);
+  const results = [report, constructed, short];
+  await same("a graph that outlives what it was made of", engine, () => Promise.all(results.flatMap(({ snapshot }) => [engine.call("content", { snapshot, typed: true }), engine.history(snapshot)])));
+})();
+
+/** The operations that make or release handles, each with fields for one request, or null if there is nothing yet to
+ * make it of. `one` picks from a list, `version` a version from the history of a snapshot. */
+const makers = {
+  create: ({ one }) => ({ directed: one([true, false]), edits: [..."abcd"].map((id) => ({ op: "add_node", id })), message: "new" }),
+  commit: ({ graph, edits, documents }) => {
+    const parent = graph();
+    return parent && !documents.has(parent) ? { parent, edits: edits(), message: "commit" } : null;
+  },
+  advance: ({ graph, edits, snapshots, indexes, one, documents }) => {
+    const index = one([...indexes].filter(([, { snapshot }]) => snapshots.has(snapshot) && !documents.has(snapshot)));
+    const parent = index ? index[1].snapshot : graph();
+    return parent && !documents.has(parent) ? { parent, commits: [{ edits: edits() }, { edits: edits() }], indexes: index ? [index[0]] : [] } : null;
+  },
+  without_history: ({ graph }) => ({ snapshot: graph() }),
+  apply_diff: ({ graph, related, twin }) => {
+    const snapshot = graph();
+    return { snapshot, diff: twin("diff", { old: related(snapshot), new: snapshot }) };
+  },
+  merge: ({ graph, related }) => {
+    const ours = graph();
+    return { ours, theirs: related(ours), resolve: "ours", implied_nodes: true };
+  },
+  rebase: ({ graph, related }) => {
+    const snapshot = graph();
+    return { snapshot, onto: related(snapshot), resolve: "ours", implied_nodes: true };
+  },
+  amend: ({ graph, version, twin }) => {
+    const snapshot = graph();
+    return { snapshot, version: version(snapshot), diff: twin("diff", { old: snapshot, new: snapshot }) };
+  },
+  revert: ({ graph, version }) => {
+    const snapshot = graph();
+    return { snapshot, version: version(snapshot), resolve: "ours", implied_nodes: true };
+  },
+  ancestor: ({ graph, version }) => {
+    const snapshot = graph();
+    return { snapshot, version: version(snapshot) };
+  },
+  parent: ({ graph }) => ({ snapshot: graph() }),
+  as_of: ({ graph }) => ({ snapshot: graph(), time: 2 ** 50 }),
+  execute: ({ graph, one }) => ({ parent: graph(), query: `CREATE (n {id: 'made ${one([1, 2, 3])}'}) RETURN n` }),
+  run: ({ graph, one }) => ({ snapshot: graph(), algorithm: one(["line_graph", "complement", "transitive_closure"]) }),
+  generate: ({ one }) => ({ generator: one(["karate_club_graph", "petersen_graph"]) }),
+  from_bytes: ({ graph, twin }) => twin("to_bytes", { snapshot: graph() }),
+  rdf_parse: ({ triples }) => ({ format: "turtle", data: `${SHACL} :Q rdfs:subClassOf :P . ${triples()}` }),
+  rdf_commit: ({ document, triples }) => ({ parent: document(), format: "turtle", data: `${SHACL} :Q rdfs:subClassOf :P . ${triples()}` }),
+  rdf_append: ({ document, triples }) => ({ parent: document(), format: "turtle", data: `${SHACL} ${triples()}` }),
+  sparql_update: ({ document, triples }) => ({ parent: document(), update: `PREFIX : <http://e/> INSERT DATA { ${triples()} } ; DELETE DATA { :a a :Q }` }),
+  sparql_query: ({ document }) => ({ snapshot: document(), query: "CONSTRUCT { ?s a ?o } WHERE { ?s a ?o }", graph: "snapshot" }),
+  index: ({ plain, document, kindOf, one, rarely }) => {
+    const [kind, options] = one(kindOf("reasoner") && one([true, false]) ? KINDS.filter(([kind]) => kind === "shacl") : rarely(KINDS, ([kind]) => kind));
+    const about = { shacl: { reasoner: kindOf("reasoner") }, shaclGiven: { snapshot: document(), shapes: document(), shapes_imports: { "urn:i": document() } } };
+    return { kind: kind === "shaclGiven" ? "shacl" : kind, ...about[kind] ?? { snapshot: ["reasoner", "standing_sparql"].includes(kind) ? document() : plain() }, ...options };
+  },
+  index_at: ({ indexes, one, within, kindOf, rarely }) => {
+    const [index, { lineage, reasoner }] = one(rarely([...indexes], ([, { kind }]) => kind)) ?? [undefined, {}];
+    return reasoner && one([true, false]) ? { index, reasoner: kindOf("reasoner") } : { index, snapshot: within(lineage) };
+  },
+  shacl_report: ({ kindOf }) => ({ index: kindOf("shacl") }),
+  ontology_materialize: ({ kindOf }) => ({ index: kindOf("reasoner") }),
+  ontology_integrate: ({ document }) => ({ a: document(), b: document(), alignment: [] }),
+  lp_create: ({ one }) => ({ objective: [one([1, 2]), 3], maximize: true, constraints: [[[1, 2], "<=", 4], [[3, 1], "<=", 6]] }),
+  lp_update: ({ programs, one }) => ({ program: one([...programs]), rhs: { 0: one([3, 5, 8]) } }),
+  release: ({ snapshots, indexes, programs, one }) => {
+    const some = (list) => [...list].filter(() => one([true, false, false]));
+    return { snapshots: some(snapshots.keys()), indexes: some(indexes.keys()), programs: some(programs) };
+  },
+};
+const KINDS = [
+  ["pagerank", { tolerance: 1e-3 }], ["components", { weak: true, policy: "dynamic" }], ["shortest_paths", { source: "a" }], ["strong_components", {}],
+  ["max_flow", { source: "a", sink: "c" }], ["dominators", { root: "a" }], ["core_numbers", {}], ["triangles", {}], ["spanning_forest", {}],
+  ["datalog", { program: "reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z)." }], ["standing_query", { query: "MATCH (n) RETURN n" }],
+  ["standing_sparql", { query: "SELECT ?s ?o { ?s a ?o }" }], ["reasoner", { policy: "dynamic" }], ["reasoner", {}],
+  ["shacl", { shapes_data: SHAPES }], ["shacl", { shapes_data: SHAPES }], ["shaclGiven", {}],
+];
+/** Those that leave no handle. */
+const readers = new Set(`version info content history node_history edge_history node_attr_history edge_attr_history parallel_edge_history diff
+  diff_by_content merge_changes merge_bases common_ancestor is_ancestor query query_explain query_history sparql_query_history datalog_history
+  ontology_history shacl_history linear_program lp_solve to_bytes rdf_parse_dataset rdf_serialize rdf_canonicalize sparql_explain
+  sparql_read_results index_read paths_changes components_changes datalog_changes explain datalog standing_changes standing_timeline
+  datalog_timeline shacl_timeline ontology_timeline shacl_validate shacl_changes shacl_check shacl_explain ontology_changes ontology_rules
+  ontology_align ontology_evaluate ontology_repair ontology_generate handles`.split(/\s+/));
+
+const page = await readFile(new URL("../../docs/wasm.md", import.meta.url), "utf8");
+const operations = new Set(page.split("\n| `op` | Fields | Result |\n")[1].split("\n\n")[0].split("\n")
+  .flatMap((row) => [...row.split("|")[1].matchAll(/`(\w+)`/g)].map(([, name]) => name)).filter((name) => name !== "kind"));
+check("the test of stopped engines makes everything that the engine can hold", () => {
+  assert.ok(operations.size > 80);
+  // A new operation belongs into `makers` if it leaves a handle, and `Holdings` in engine.js has to know what it uses.
+  assert.deepEqual([...operations].filter((name) => !Object.hasOwn(makers, name) && !readers.has(name)), []);
+  assert.deepEqual([...Object.keys(makers), ...readers].filter((name) => !operations.has(name)), []);
+});
+
+await (async () => {
+  const worked = new Set();
+  const moved = new Set();
+  for (let seed = 1; seed <= 20; seed++) {
+    const below = random(seed * 7919);
+    const one = (list) => list[below(list.length)];
+    // The twin is never stopped. It is asked first, so that it says what the next requests can be about.
+    const twin = await load(module);
+    const engine = await Engine.load(module, spawn);
+    const snapshots = new Map(); // handle -> its lineage
+    const indexes = new Map(); // handle -> { kind, snapshot, lineage, reasoner }
+    const programs = new Set();
+    const documents = new Set();
+    const ask = (op, fields) => twin.call(op, fields);
+    const context = {
+      one, snapshots, indexes, programs, documents,
+      twin: ask,
+      graph: () => one([...snapshots.keys()]),
+      document: () => one([...documents]),
+      plain: () => one([...snapshots.keys()].filter((handle) => !documents.has(handle))),
+      related: (snapshot) => context.within(snapshots.get(snapshot)),
+      within: (lineage) => one([...snapshots.keys()].filter((handle) => snapshots.get(handle) === lineage)),
+      // Half of the time only those of a list whose kind of index has not been moved yet.
+      rarely: (list, kindOf) => {
+        const left = list.filter((item) => !moved.has(kindOf(item)));
+        return left.length && one([true, false]) ? left : list;
+      },
+      kindOf: (kind) => one([...indexes].filter(([, index]) => index.kind === kind).map(([handle]) => handle)),
+      version: (snapshot) => one(ask("history", { snapshot })).version,
+      edits: () => {
+        const [u, v] = [one([..."abc"]), one([..."bcd"])];
+        return one([[{ op: "add_edge", u, v, weight: 1 + below(3) }], [{ op: "set_node_attr", id: u, key: "k", value: below(9) }], []]);
+      },
+      triples: () => one([":a a :Q .", ":b a :Q .", ":c a :P .", ":a :name 'A' .", ":b :name 'B' ."]),
+    };
+    const settled = async (call) => {
+      try {
+        return encode({ ok: await call() });
+      } catch (e) {
+        assert.equal(e.name === "StoppedError" || !e.kind, false, `${e}`);
+        return encode({ error: { ...e, name: e.name, message: e.message } });
+      }
+    };
+    /** Everything that can be read of what is held, by `send`. */
+    const everything = async (send) => {
+      const read = (op, fields) => settled(() => send(op, fields));
+      const all = [await read("handles", {})];
+      for (const snapshot of snapshots.keys()) {
+        for (const [op, fields] of [["info"], ["to_bytes"], ["history"], ["content", { typed: true }]]) all.push([op, snapshot, await read(op, { snapshot, ...fields })]);
+        for (const id of ["a", "http://e/a"]) all.push(["node_history", snapshot, await read("node_history", { snapshot, id })]);
+      }
+      for (const [index, { kind }] of indexes) all.push([kind, index, await read("index_read", { index })]);
+      for (const program of programs) all.push(["program", program, await read("lp_solve", { program })]);
+      return all;
+    };
+    const compare = async (when) => {
+      const [expected, actual] = [await everything(async (op, fields) => ask(op, fields)), await everything((op, fields) => engine.call(op, fields))];
+      for (const [i, item] of expected.entries()) assert.deepEqual(actual[i], item, `seed ${seed}, ${when}`);
+    };
+    const log = [];
+    for (let step = 1; step <= 90; step++) {
+      const op = step === 1 ? "create" : step === 2 ? "rdf_parse" : one([...Object.keys(makers), "release", "release", "index", "index", "index_at", "index_at", "shacl_report"]);
+      let fields;
+      try {
+        fields = makers[op](context);
+      } catch (e) {
+        if (!(e instanceof Error) || !e.kind) throw e;
+      }
+      if (!fields || Object.values(fields).includes(undefined)) continue;
+      log.push(`${op} ${JSON.stringify(encode(fields)).slice(0, 200)}`);
+      const expected = await settled(async () => ask(op, fields));
+      const actual = await settled(() => engine.call(op, fields));
+      assert.deepEqual(actual, expected, `seed ${seed}: ${log.join("\n")}`);
+      const result = expected.ok;
+      if (!result) continue;
+      worked.add(op);
+      const of = fields.snapshot ?? indexes.get(fields.reasoner ?? fields.index)?.snapshot;
+      const held = (made, kind) => {
+        const at = op === "advance" ? result.snapshot : of;
+        const lineage = made.version?.split(":")[0] ?? snapshots.get(at);
+        indexes.set(made.index, { kind, snapshot: at, lineage, reasoner: fields.reasoner ?? indexes.get(fields.index)?.reasoner });
+        worked.add(kind);
+        if (op !== "index") moved.add(kind);
+      };
+      if (op === "release") {
+        for (const snapshot of fields.snapshots) snapshots.delete(snapshot), documents.delete(snapshot);
+        for (const index of fields.indexes) indexes.delete(index);
+        for (const program of fields.programs) programs.delete(program);
+      } else if (op === "index" || op === "index_at") held(result, fields.kind ?? indexes.get(fields.index).kind);
+      else if (Number.isInteger(result.program)) programs.add(result.program);
+      else if (Number.isInteger(result.snapshot)) {
+        snapshots.set(result.snapshot, result.version.split(":")[0]);
+        const source = fields.parent ?? fields.snapshot ?? fields.ours;
+        if (op.startsWith("rdf_") || op.startsWith("sparql_") || op.startsWith("shacl_") || op.startsWith("ontology_") || documents.has(source)) documents.add(result.snapshot);
+        for (const [i, made] of (result.indexes ?? []).entries()) held(made, indexes.get(fields.indexes[i]).kind);
+      }
+      if (step % 15 === 0) {
+        await interrupt(engine);
+        await compare(`stopped after\n${log.join("\n")}`);
+      }
+    }
+    await interrupt(engine);
+    await compare(`stopped after\n${log.join("\n")}`);
+    await threads.at(-1).terminate();
+  }
+  check("an engine that is stopped again and again holds what one holds that never was", () => {
+    assert.deepEqual(Object.keys(makers).filter((op) => !worked.has(op)), []);
+    assert.deepEqual(KINDS.map(([kind]) => kind).filter((kind) => kind !== "shaclGiven" && !(worked.has(kind) && moved.has(kind))), []);
+  });
+})();
 for (const thread of threads) await thread.terminate(); // the last one waits for calls, and Node.js for it
 console.log(`${checks} playground checks passed`);
 
