@@ -57,17 +57,16 @@ fn raw_arg(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<RawText> {
 impl RawText {
     /// The text, from bytes in UTF-8 (or, for XML, in UTF-16 with a byte order mark), and whether it was
     /// UTF-16.
-    fn decoded(self, xml: bool) -> PyResult<(String, bool)> {
+    fn decoded(self, xml: bool) -> core::Result<(String, bool)> {
         Ok(match self {
             RawText::Str(s) => (s, false),
-            RawText::Bytes(bytes) if xml => match rdf::decode_xml(&bytes).map_err(to_py_err)? {
+            RawText::Bytes(bytes) if xml => match rdf::decode_xml(&bytes)? {
                 Cow::Borrowed(s) => (s.to_owned(), false),
                 Cow::Owned(s) => (s, true),
             },
             RawText::Bytes(bytes) => (
-                String::from_utf8(bytes).map_err(|e| {
-                    to_py_err(rdf::decode(e.as_bytes()).expect_err("invalid UTF-8"))
-                })?,
+                String::from_utf8(bytes)
+                    .map_err(|e| rdf::decode(e.as_bytes()).expect_err("invalid UTF-8"))?,
                 false,
             ),
         })
@@ -82,7 +81,9 @@ pub(crate) fn read_results(
 ) -> PyResult<core::sparql::QueryResult> {
     let raw = raw_arg(py, data)?;
     let format = ResultsFormat::from_name(format).map_err(to_py_err)?;
-    let (text, utf16) = raw.decoded(format == ResultsFormat::Xml)?;
+    let (text, utf16) = raw
+        .decoded(format == ResultsFormat::Xml)
+        .map_err(to_py_err)?;
     py.compute(move || {
         core::sparql::read_results(&text, format).map_err(|e| match utf16 {
             true => rdf::utf16_error(e, &text),
@@ -99,18 +100,36 @@ pub(crate) struct Document {
     utf16: bool,
 }
 
-impl Document {
-    /// A `str`, or bytes-like data decoded as UTF-8 (or UTF-16 with BOM for RDF/XML).
+/// The data of a document, of which nothing but the types has been checked.
+pub(crate) struct RawDocument {
+    data: RawText,
+    format: Format,
+}
+
+impl RawDocument {
     pub(crate) fn new(py: Python<'_>, data: &Bound<'_, PyAny>, format: &str) -> PyResult<Self> {
         // (What is wrong with the data comes before a wrong format.)
-        let raw = raw_arg(py, data)?;
+        let data = raw_arg(py, data)?;
         let format = format_arg(format)?;
-        let (text, utf16) = raw.decoded(format == Format::RdfXml)?;
+        Ok(RawDocument { data, format })
+    }
+
+    pub(crate) fn decoded(self) -> core::Result<Document> {
+        let RawDocument { data, format } = self;
+        let (text, utf16) = data.decoded(format == Format::RdfXml)?;
         Ok(Document {
             text,
             format,
             utf16,
         })
+    }
+}
+
+impl Document {
+    /// A `str`, or bytes-like data decoded as UTF-8 (or UTF-16 with BOM for RDF/XML).
+    pub(crate) fn new(py: Python<'_>, data: &Bound<'_, PyAny>, format: &str) -> PyResult<Self> {
+        let raw = RawDocument::new(py, data, format)?;
+        raw.decoded().map_err(to_py_err)
     }
 
     /// The result of `read` for the text and the format. A syntax error has its offset in the bytes of the input.

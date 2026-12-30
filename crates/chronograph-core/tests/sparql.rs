@@ -7417,6 +7417,40 @@ fn results_of_other_programs_are_read() {
 }
 
 #[test]
+fn an_answer_of_ask_may_have_links() {
+    let json = r#"{"head": {"link": ["http://ex/meta"], "vars": []}, "boolean": true}"#;
+    let xml = r#"<sparql xmlns="http://www.w3.org/2005/sparql-results#"><head>
+        <link href="http://ex/meta"/></head><boolean> true
+        </boolean></sparql>"#;
+    for (text, format) in [(json, ResultsFormat::Json), (xml, ResultsFormat::Xml)] {
+        assert_eq!(read(text, format).unwrap(), QueryResult::Boolean(true));
+    }
+}
+
+/// A no-break space is a character of an IRI, and none of the white space of XML.
+#[test]
+fn only_the_white_space_of_xml_is_no_part_of_a_term() {
+    let rows = ["urn:x\u{a0}", "urn:x"].map(|iri| vec![Some(Term::iri(iri).unwrap())]);
+    let result =
+        QueryResult::Solutions(sparql::Solutions::new(vec!["x".into()], rows.into()).unwrap());
+    let xml = result.to_xml().unwrap();
+    assert_eq!(read(&xml, ResultsFormat::Xml).unwrap(), result);
+    let padded = xml
+        .replace("<uri>", "<uri>\n\t ")
+        .replace("</uri>", " \r\n</uri>");
+    assert_eq!(read(&padded, ResultsFormat::Xml).unwrap(), result);
+    let blanks = padded
+        .replace("urn:x", "b0")
+        .replace("<uri>", "<bnode>")
+        .replace("</uri>", "</bnode>");
+    let tsv = read(&blanks, ResultsFormat::Xml).unwrap().to_tsv().unwrap();
+    let rows: Vec<&str> = tsv.lines().skip(1).collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1], "_:b0");
+    assert_ne!(rows[0], rows[1]);
+}
+
+#[test]
 fn malformed_results_are_errors_with_a_position() {
     use ResultsFormat::{Json, Tsv, Xml};
     let ns = "xmlns=\"http://www.w3.org/2005/sparql-results#\"";
@@ -7438,6 +7472,11 @@ fn malformed_results_are_errors_with_a_position() {
         (Json, "{\"head\":{\"vars\":[\"x\",\"x\"]},\"results\":{\"bindings\":[]}}".into(), "\"x\"]", "twice"),
         (Json, "{\"head\":{\"vars\":[\"?x\"]},\"results\":{\"bindings\":[]}}".into(), "\"?x\"]", "?x"),
         (Json, "{\"head\":{\"vars\":[]},\"results\":{\"bindings\":[{\"y\":{\"type\":\"bnode\",\"value\":\"b\"}}]}}".into(), "{\"type\"", "not in the head"),
+        (Json, "{\"head\":{\"link\":0},\"boolean\":true}".into(), "0}", "expected an array"),
+        (Json, "{\"head\":{\"link\":[0]},\"boolean\":true}".into(), "0]", "expected a string"),
+        (Json, "{\"head\":{\"link\":0,\"vars\":[]},\"results\":{\"bindings\":[]}}".into(), "0,", "expected an array"),
+        (Json, "{\"head\":{\"vars\":42},\"boolean\":true}".into(), "42}", "expected an array"),
+        (Json, "{\"head\":{\"vars\":[\"x\"]},\"boolean\":true}".into(), "\"x\"]", "no variables"),
         (Json, json("{\"type\":\"uri\",\"value\":\"a b\"}"), "\"a b\"", ""),
         (Json, json("{\"type\":\"thing\",\"value\":\"a\"}"), "\"thing\"", "unknown type"),
         (Json, json("{\"type\":\"literal\",\"value\":\"a\",\"its:dir\":\"ltr\"}"), "{\"type\"", "language"),
@@ -7446,6 +7485,9 @@ fn malformed_results_are_errors_with_a_position() {
         (Xml, "<sparql/>".into(), "<sparql", "namespace"),
         (Xml, format!("{head}</sparql>"), "<sparql", "<results> or <boolean>"),
         (Xml, format!("<sparql {ns}><head/><boolean>maybe</boolean></sparql>"), "<boolean>", "maybe"),
+        (Xml, format!("<sparql {ns}><head><link/></head><boolean>true</boolean></sparql>"), "<link/>", "\"href\""),
+        (Xml, format!("<sparql {ns}><head><link/></head><results/></sparql>"), "<link/>", "\"href\""),
+        (Xml, format!("{head}<boolean>true</boolean></sparql>"), "<variable", "no variables"),
         (Xml, bound("<uri>a b</uri>"), "<uri>", ""),
         (Xml, bound("text"), "text", "text between elements"),
         (Xml, bound("<uri>http://ex/a</uri><bnode>b</bnode>"), "<bnode>", "unexpected element"),
@@ -7768,6 +7810,50 @@ fn a_service_gets_a_query_with_the_values_that_are_bound() {
     ];
     assert_eq!(values, expected.into_iter().collect());
     assert_eq!(asked.len(), 2);
+}
+
+/// The text of the pattern goes to the service, but a mistake in it is one of the query.
+#[test]
+fn the_pattern_of_a_service_is_checked_like_a_group() {
+    let s = parse("", Format::NTriples);
+    let never = Service::new(|_, text| panic!("asked for {text}"));
+    let with = QueryOptions {
+        service: Some(never),
+        ..QueryOptions::default()
+    };
+    let none = QueryOptions::default();
+    let twice = "VALUES ?x {1} BIND(2 AS ?x)";
+    for (pattern, options) in [
+        (format!("SERVICE <urn:f> {{ {twice} }}"), &with),
+        (format!("SERVICE SILENT <urn:f> {{ {twice} }}"), &with),
+        (format!("SERVICE SILENT <urn:f> {{ {twice} }}"), &none),
+        (format!("SERVICE <urn:f> {{ {twice} }}"), &none),
+        (
+            format!("SERVICE <urn:f> {{ SERVICE <urn:g> {{ {twice} }} }}"),
+            &with,
+        ),
+        (
+            format!("OPTIONAL {{ SERVICE <urn:f> {{ {{ {twice} }} }} }}"),
+            &with,
+        ),
+        (
+            format!("FILTER EXISTS {{ SERVICE <urn:f> {{ {twice} }} }}"),
+            &with,
+        ),
+    ] {
+        let text = format!("SELECT * {{ {pattern} }} LIMIT 0");
+        match sparql::query(&s, &text, options) {
+            Err(Error::QuerySyntax { message, position }) => {
+                assert_eq!(position, text.rfind("?x").unwrap(), "{text}: {message}");
+                assert!(message.contains("already in scope"), "{text}: {message}");
+            }
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    // Its scope is its own.
+    let text = "SELECT * { VALUES ?x {1} SERVICE <urn:f> { BIND(2 AS ?x) } } LIMIT 0";
+    let (options, _) = remote(&s);
+    assert!(sparql::query(&s, text, &options).is_ok());
 }
 
 #[test]

@@ -739,6 +739,32 @@ class Queries(unittest.TestCase):
         with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
             sparql.query(near, silent, service=cancelling)
 
+    def test_silent_does_not_hide_a_computation_that_the_function_stopped(self) -> None:
+        s = rdf.parse("", "nt")
+
+        def cancelled(*_: object) -> Any:
+            token = cg.CancellationToken()
+            token.cancel()
+            with cg.cancellation(token):
+                return sparql.select(s, "SELECT * {}")
+
+        with self.assertRaises(cg.ComputationCancelledError):
+            sparql.select(s, "SELECT * { SERVICE SILENT <urn:f> {} }", service=cancelled)
+        g = s.branch()
+        with self.assertRaises(cg.ComputationCancelledError):
+            sparql.update(g, "INSERT DATA { <urn:x> <urn:p> 1 } ; LOAD SILENT <urn:d>", load=cancelled)
+        self.assertEqual(g.edge_count, 0)
+
+        enclosing = cg.CancellationToken()
+
+        def cancelling(*_: object) -> Any:
+            enclosing.cancel()
+            return sparql.select(s, "SELECT * {}")
+
+        with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(enclosing):
+            sparql.update(g, "LOAD SILENT <urn:d>", load=cancelling)
+        self.assertEqual(g.edge_count, 0)
+
     def test_errors(self) -> None:
         s = _snapshot()
         text = f"SELECT ?x {{ ?x <{EX}名前> ?y ) }}"
@@ -984,6 +1010,26 @@ class Updates(unittest.TestCase):
         self.assertEqual(sparql.update(g, silent, load=documents.__getitem__), sparql.UpdateResult(2, 0, 0))
         with self.assertRaisesRegex(RuntimeError, "in use"):
             sparql.update(g, f"LOAD <{EX}a>", load=lambda _: g.commit())
+
+    def test_bytes_that_are_no_text_are_a_malformed_document(self) -> None:
+        text = f"LOAD <{EX}d> ; INSERT DATA {{ <{EX}x> <{EX}p> 1 }}"
+        silent = text.replace("LOAD", "LOAD SILENT")
+        g = rdf.parse("", "nt").branch()
+        for data, offset in [((b"\xff", "nt"), 0), ((b"\xff\xfe\x00", "rdfxml"), 2)]:
+            with self.subTest(data), self.assertRaises(cg.RdfSyntaxError) as caught:
+                sparql.update(g, text, load=lambda _, data=data: data)
+            self.assertEqual(caught.exception.offset, offset)
+            self.assertEqual(g.edge_count, 0)
+            result = sparql.update(g.commit().branch(), silent, load=lambda _, data=data: data)
+            self.assertEqual((result.operations, result.deleted, result.inserted), (2, 0, 1))
+        for wrong, error in [
+            ((1, "nt"), TypeError),
+            ((b"", 1), TypeError),
+            ((b"\xff", "yaml"), cg.InvalidValueError),
+        ]:
+            with self.subTest(wrong), self.assertRaises(error):
+                sparql.update(g, silent, load=lambda _, wrong=wrong: wrong)
+            self.assertEqual(g.edge_count, 0)
 
     def test_the_caller_answers_service_in_updates(self) -> None:
         far = rdf.parse(f"<{EX}b> <{EX}q> 1 . <{EX}c> <{EX}q> 2 .", "turtle")

@@ -552,7 +552,7 @@ impl<'s> Translator<'s> {
                 group,
                 prologue,
                 text,
-            } => self.service(*silent, name, group, [prologue, text], g),
+            } => self.service(*silent, name, group, [prologue, text], g)?,
             Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g)?,
             Elem::Values(values) => {
                 g.scope.extend(&values.vars);
@@ -584,9 +584,14 @@ impl<'s> Translator<'s> {
         group: &Group,
         [prologue, text]: [&str; 2],
         g: &mut Partial,
-    ) {
+    ) -> Result<()> {
+        // The service gets the text of the group. What is wrong with it does not depend on the answer.
+        let mut own = Translator::new(self.store);
+        own.services = true;
+        own.group(group)?;
         if !self.services && !silent {
-            return self.refuse(name);
+            self.refuse(name);
+            return Ok(());
         }
         let mut vars = scope_vars_group(group);
         g.scope.extend(name.var());
@@ -600,6 +605,7 @@ impl<'s> Translator<'s> {
         } else {
             self.unasked.push(name.clone());
         }
+        Ok(())
     }
 
     /// Records that the query calls a service that nobody answers.

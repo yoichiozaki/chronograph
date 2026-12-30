@@ -90,6 +90,7 @@ pub fn read_results(text: &str, format: ResultsFormat) -> Result<QueryResult> {
 /// The objects around a term in JSON, and the two that each triple term adds.
 const JSON_DEPTH: usize = 2 * MAX_NESTING + 8;
 
+const NO_VARIABLES: &str = "the answer of an ASK has no variables";
 const RESULTS_NS: &str = "http://www.w3.org/2005/sparql-results#";
 const ITS_NS: &str = "http://www.w3.org/2005/11/its";
 
@@ -253,10 +254,21 @@ impl Table<'_> {
         if head.object().is_none() {
             return Err(self.error(head.at, "\"head\" must be an object"));
         }
+        let optional = |name: &str| {
+            let member = head.object().and_then(|o| o.get(name));
+            member.map(|member| self.array(member)).transpose()
+        };
+        for link in optional("link")?.into_iter().flatten() {
+            self.string(link)?;
+        }
+        let variables = optional("vars")?;
         let boolean = document.object().and_then(|o| o.get("boolean"));
         let results = document.object().and_then(|o| o.get("results"));
         let results = match (boolean, results) {
             (Some(value), None) => {
+                if let Some(name) = variables.and_then(<[Json]>::first) {
+                    return Err(self.error(name.at, NO_VARIABLES));
+                }
                 return match value.boolean() {
                     Some(b) => Ok(QueryResult::Boolean(b)),
                     None => Err(self.error(value.at, "\"boolean\" must be true or false")),
@@ -357,15 +369,22 @@ impl Table<'_> {
         self.named(&root, &["sparql"])?;
         let head = xml.child(root.offset, "<head>")?;
         self.named(&head, &["head"])?;
+        let mut variable = None;
         while let Some(item) = xml.next()? {
             if self.named(&item, &["variable", "link"])? == "variable" {
-                self.declare(self.name_of(&item)?, item.offset)?;
+                self.declare(self.needed(&item, "name")?, item.offset)?;
+                variable.get_or_insert(item.offset);
+            } else {
+                self.needed(&item, "href")?;
             }
             xml.close()?;
         }
         let body = xml.child(root.offset, "<results> or <boolean>")?;
         let result = if self.named(&body, &["results", "boolean"])? == "boolean" {
-            match xml.text()?.trim() {
+            if let Some(at) = variable {
+                return Err(self.error(at, NO_VARIABLES));
+            }
+            match trim(&xml.text()?) {
                 "true" | "1" => QueryResult::Boolean(true),
                 "false" | "0" => QueryResult::Boolean(false),
                 other => {
@@ -381,7 +400,7 @@ impl Table<'_> {
                     self.named(&binding, &["binding"])?;
                     let value = xml.child(binding.offset, "a term")?;
                     let term = self.xml_term(&mut xml, &value)?;
-                    self.bind(self.name_of(&binding)?, term, binding.offset)?;
+                    self.bind(self.needed(&binding, "name")?, term, binding.offset)?;
                     xml.close()?;
                 }
             }
@@ -408,9 +427,9 @@ impl Table<'_> {
         Err(self.error(element.offset, message))
     }
 
-    fn name_of<'x>(&self, element: &'x XmlStart) -> Result<&'x str> {
-        attribute(element, "", "name").ok_or_else(|| {
-            let message = format!("<{}> needs the attribute \"name\"", element.local);
+    fn needed<'x>(&self, element: &'x XmlStart, name: &str) -> Result<&'x str> {
+        attribute(element, "", name).ok_or_else(|| {
+            let message = format!("<{}> needs the attribute {name:?}", element.local);
             self.error(element.offset, message)
         })
     }
@@ -419,10 +438,10 @@ impl Table<'_> {
     fn xml_term(&mut self, xml: &mut Xml<'_>, element: &XmlStart) -> Result<Term> {
         let at = element.offset;
         match self.named(element, &["uri", "bnode", "literal", "triple"])? {
-            "uri" => self.iri(xml.text()?.trim(), at),
+            "uri" => self.iri(trim(&xml.text()?), at),
             "bnode" => {
                 let label = xml.text()?;
-                Ok(self.blank(label.trim()))
+                Ok(self.blank(trim(&label)))
             }
             "literal" => self.literal(
                 &xml.text()?,
@@ -534,6 +553,11 @@ fn attribute<'x>(element: &'x XmlStart, namespace: &str, local: &str) -> Option<
     found.map(|a| a.value.as_str())
 }
 
+/// `text` without the white space of XML around it. Other spaces of Unicode can be part of an IRI.
+fn trim(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\r', '\n'])
+}
+
 /// The elements of a document, without the white space between them.
 struct Xml<'a>(XmlParser<'a>);
 
@@ -545,7 +569,7 @@ impl Xml<'_> {
                 XmlEvent::Start(element) => return Ok(Some(element)),
                 XmlEvent::End { .. } | XmlEvent::Eof => return Ok(None),
                 XmlEvent::Text { text, offset } => {
-                    if !text.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
+                    if !trim(&text).is_empty() {
                         return self.0.err(offset, "unexpected text between elements");
                     }
                 }
