@@ -21,6 +21,7 @@ use super::numeric::{Dec, Num, Op as NumOp, f64_to_dec, is_numeric_type};
 use super::pipeline::Cursor;
 use super::store::{Store, Tid, checked_triple_id, triple_parts};
 use crate::error::Error;
+use crate::rdf::term::unescape_canonical;
 use crate::rdf::{
     BaseDirection, Literal, MAX_NESTING, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term,
     is_language_tag, xsd,
@@ -94,41 +95,6 @@ pub(crate) enum View<'a> {
     Triple(Cow<'a, str>),
 }
 
-fn unescape(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('b') => out.push('\u{8}'),
-            Some('t') => out.push('\t'),
-            Some('n') => out.push('\n'),
-            Some('f') => out.push('\u{C}'),
-            Some('r') => out.push('\r'),
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
-            Some('u') => {
-                let hex: String = chars.by_ref().take(4).collect();
-                if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    out.push(c);
-                }
-            }
-            Some('U') => {
-                let hex: String = chars.by_ref().take(8).collect();
-                if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    out.push(c);
-                }
-            }
-            Some(other) => out.push(other),
-            None => {}
-        }
-    }
-    out
-}
-
 /// Decodes a node ID (known to be canonical) without validating it.
 pub(crate) fn decode(id: &str) -> View<'_> {
     if let Some(label) = id.strip_prefix("_:") {
@@ -152,7 +118,7 @@ pub(crate) fn decode(id: &str) -> View<'_> {
     }
     let body = &id[1..i.min(id.len())];
     let lex = if escaped {
-        Cow::Owned(unescape(body))
+        Cow::Owned(unescape_canonical(body))
     } else {
         Cow::Borrowed(body)
     };
@@ -444,33 +410,10 @@ pub(crate) fn compare_keys(a: Option<&SortKey>, b: Option<&SortKey>) -> Ordering
     }
 }
 
-fn days_from_civil(year: i64, month: u8, day: u8) -> i128 {
-    let y = i128::from(year) - i128::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i128::from(month);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i128::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 /// Seconds since 1970 in UTC (a value without time zone as if UTC) and the padded fraction.
 pub(super) fn instant(v: &xsd::Value) -> (i128, String) {
-    let (date, h, m, s, frac) = match v {
-        xsd::Value::DateTime(t) => (&t.date, t.hour, t.minute, t.second, t.fraction.to_string()),
-        xsd::Value::Date(d) => (d, 0, 0, 0, String::new()),
-        _ => unreachable!("a date or a date-time"),
-    };
-    let secs = days_from_civil(date.year, date.month, date.day) * 86_400
-        + i128::from(h) * 3600
-        + i128::from(m) * 60
-        + i128::from(s)
-        - i128::from(date.tz.unwrap_or(0)) * 60;
-    let mut frac = frac;
-    while frac.len() < 24 {
-        frac.push('0');
-    }
-    (secs, frac)
+    let (secs, fraction) = xsd::instant_as_utc(v).expect("a date or a date-time");
+    (secs, format!("{fraction:0<24}"))
 }
 
 /// The key of a view.

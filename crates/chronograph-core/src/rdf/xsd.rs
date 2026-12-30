@@ -700,9 +700,12 @@ fn days_from_civil(year: i64, month: u8, day: u8) -> i128 {
 }
 
 /// Seconds of the local time (as if UTC) and the fraction digits.
+/// The seconds from 1970 to the start of a day, both in the time zone of the date.
+fn start_of_day(d: &Date) -> i128 {
+    days_from_civil(d.year, d.month, d.day) * 86_400
+}
 fn local_instant(t: &DateTime) -> (i128, &str) {
-    let days = days_from_civil(t.date.year, t.date.month, t.date.day);
-    let secs = days * 86_400
+    let secs = start_of_day(&t.date)
         + i128::from(t.hour) * 3600
         + i128::from(t.minute) * 60
         + i128::from(t.second);
@@ -731,6 +734,17 @@ fn to_utc(l: (i128, &str), tz: i16) -> (i128, &str) {
     (l.0 - i128::from(tz) * 60, l.1)
 }
 
+/// The instant of a date or a date-time, one without a time zone as if in UTC: the seconds since
+/// 1970 and the digits of the fraction. This is a total order for sorting; `compare` leaves values
+/// open whose time zone matters.
+pub(crate) fn instant_as_utc(v: &Value) -> Option<(i128, &str)> {
+    let (local, tz) = match v {
+        Value::DateTime(t) => (local_instant(t), t.date.tz),
+        Value::Date(d) => ((start_of_day(d), ""), d.tz),
+        _ => return None,
+    };
+    Some(to_utc(local, tz.unwrap_or(0)))
+}
 fn compare_date_times(a: &DateTime, b: &DateTime) -> Option<Ordering> {
     let (la, lb) = (local_instant(a), local_instant(b));
     let utc = to_utc;

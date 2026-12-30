@@ -30,6 +30,7 @@ use crate::rdf::check::{Ends, Kind, NO_PREDICATE, check_edge, why_no_triple};
 use crate::rdf::mapping::{
     attribute_triples, key_of, mark_blanks, reifier, split_key, with_predicate,
 };
+use crate::rdf::term::triple_id;
 use crate::rdf::{Graphs, Iri, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple};
 use crate::symbols::{Handle, NamesView};
 use crate::version::Lineage;
@@ -68,27 +69,6 @@ impl Tid {
     fn extra_index(self) -> usize {
         (self.0 - EXTRA) as usize
     }
-}
-
-/// The node ID of the triple term whose parts have these node IDs, `None` if RDF has no such term:
-/// the subject is an IRI or a blank node, and the predicate an IRI.
-pub(crate) fn triple_id([s, p, o]: [&str; 3]) -> Option<String> {
-    let is_iri = |id: &str| !id.starts_with(['_', '"', '<']);
-    if !(is_iri(s) || s.starts_with('_')) || !is_iri(p) {
-        return None;
-    }
-    let mut id = String::with_capacity(s.len() + p.len() + o.len() + 14);
-    id.push_str("<<(");
-    for part in [s, p, o] {
-        id.push(' ');
-        if is_iri(part) {
-            id.extend(["<", part, ">"]);
-        } else {
-            id.push_str(part);
-        }
-    }
-    id.push_str(" )>>");
-    Some(id)
 }
 
 /// [`triple_id`], but `LimitExceeded` for a term that would nest deeper than any can.
@@ -409,7 +389,7 @@ impl Index {
                             } else if id.starts_with("<<(")
                                 && let Ok(t) = Term::from_node_id(id)
                             {
-                                each_blank(&t, &mut add);
+                                t.for_each_blank(&mut |label| add(&format!("_:{label}")));
                             }
                         }
                     }
@@ -418,18 +398,6 @@ impl Index {
             graphs_of.retain(|_, list| list.len() > 1);
             graphs_of
         })
-    }
-}
-
-/// Calls `f` with the node ID of every blank node in `t`.
-pub(super) fn each_blank(t: &Term, f: &mut dyn FnMut(&str)) {
-    match t {
-        Term::BlankNode(_) => f(&t.to_node_id()),
-        Term::Triple(t) => {
-            each_blank(t.subject(), f);
-            each_blank(t.object(), f);
-        }
-        _ => {}
     }
 }
 
@@ -1105,34 +1073,27 @@ impl Store {
     /// `t` with the shared blank nodes of the graph at position `i` renamed: `_:b` to `_:b-2`
     /// for the second graph, and `x` appended while something else has that label.
     fn rename_blanks(&mut self, t: &Term, i: usize) -> Term {
-        match t {
-            Term::BlankNode(_) => {
-                let key = (i, t.to_node_id());
-                let merge = self.merge.as_ref().expect("a merge");
-                if !merge.named[i] && !merge.shared.contains(&*key.1) {
-                    return t.clone();
-                }
-                if let Some(new) = merge.renamed.get(&key) {
-                    return new.clone();
-                }
-                let mut id = format!("{}-{}", key.1, i + 1);
-                while self.uses_label(&id[2..]) {
-                    id.push('x');
-                }
-                let ids = (self.intern_id(&id), self.intern(t));
-                let new = Term::blank_unchecked(id[2..].into());
-                let merge = self.merge.as_mut().expect("a merge");
-                merge.renamed.insert(key, new.clone());
-                merge.sources.insert(ids.0, (i, ids.1));
-                new
+        let mut rename = |label: &Arc<str>| {
+            let key = (i, format!("_:{label}"));
+            let merge = self.merge.as_ref().expect("a merge");
+            if !merge.named[i] && !merge.shared.contains(&*key.1) {
+                return None;
             }
-            Term::Triple(t) => Term::from(Triple::unchecked(
-                self.rename_blanks(t.subject(), i),
-                t.predicate().clone(),
-                self.rename_blanks(t.object(), i),
-            )),
-            _ => t.clone(),
-        }
+            if let Some(new) = merge.renamed.get(&key) {
+                return Some(new.clone());
+            }
+            let mut id = format!("{}-{}", key.1, i + 1);
+            while self.uses_label(&id[2..]) {
+                id.push('x');
+            }
+            let ids = (self.intern_id(&id), self.intern_id(&key.1));
+            let new = Term::blank_unchecked(id[2..].into());
+            let merge = self.merge.as_mut().expect("a merge");
+            merge.renamed.insert(key, new.clone());
+            merge.sources.insert(ids.0, (i, ids.1));
+            Some(new)
+        };
+        t.map_blanks(&mut rename).into_owned()
     }
 
     /// The first part of a scan: the edges that can match.

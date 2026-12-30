@@ -84,15 +84,15 @@ pub(crate) mod dataset;
 pub(crate) mod graphs;
 pub mod iri;
 pub mod jsonld;
+mod layout;
 pub(crate) mod lex;
 pub(crate) mod mapping;
 mod ntriples;
 mod rdfxml;
-mod sha384;
-mod term;
+pub(crate) mod term;
 mod turtle;
 mod view;
-mod writer;
+pub(crate) mod writer;
 pub(crate) mod xml;
 pub mod xsd;
 

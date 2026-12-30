@@ -7,6 +7,7 @@ use super::parser::check_variable_name;
 use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+use crate::rdf::jsonld::json::quote_with;
 use crate::rdf::{self, Dataset, Iri, Literal, Quad, Term, Triple};
 
 /// The solutions of a `SELECT` query: the projected variables (without `?`) and one row per
@@ -212,22 +213,10 @@ pub(super) fn not_a_result_set() -> Error {
     )
 }
 
-pub(crate) fn json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+/// Appends the string `s`, also for readers that take JSON for JavaScript.
+fn json_string(out: &mut String, s: &str) {
+    let escapes = [('\u{2028}', "\\u2028"), ('\u{2029}', "\\u2029")];
+    quote_with(s, &escapes, out);
 }
 
 fn json_literal(out: &mut String, l: &Literal) {

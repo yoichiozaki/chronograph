@@ -164,25 +164,12 @@ fn triple_term(q: &Quad) -> String {
 
 /// `q` with every blank node, also inside triple terms, replaced by what `f` makes of its label.
 pub(super) fn replace_blanks(q: &Quad, f: &mut dyn FnMut(&Arc<str>) -> Term) -> Quad {
-    let mut term = |t| map_blanks(t, f);
+    let mut term = |t: &Term| t.map_blanks(&mut |label| Some(f(label))).into_owned();
     Quad {
         subject: term(&q.subject),
         predicate: q.predicate.clone(),
         object: term(&q.object),
         graph: q.graph.as_ref().map(term),
-    }
-}
-
-/// `t` with every blank node, also inside a triple term, replaced by what `f` makes of its label.
-pub(super) fn map_blanks(t: &Term, f: &mut dyn FnMut(&Arc<str>) -> Term) -> Term {
-    match t {
-        Term::BlankNode(b) => f(b.label_arc()),
-        Term::Triple(t) => Term::from(Triple::unchecked(
-            map_blanks(t.subject(), f),
-            t.predicate().clone(),
-            map_blanks(t.object(), f),
-        )),
-        _ => t.clone(),
     }
 }
 

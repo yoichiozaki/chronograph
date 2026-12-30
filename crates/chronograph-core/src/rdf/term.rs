@@ -487,6 +487,49 @@ impl Term {
         levels
     }
 
+    /// Calls `f` with the label of every blank node of this term, also of those inside triple terms,
+    /// the subject before the object.
+    pub(crate) fn for_each_blank<'t>(&'t self, f: &mut dyn FnMut(&'t Arc<str>)) {
+        match self {
+            Term::BlankNode(b) => f(b.label_arc()),
+            Term::Triple(t) => {
+                t.subject().for_each_blank(f);
+                t.object().for_each_blank(f);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether this term is or contains a blank node.
+    pub(crate) fn has_blank(&self) -> bool {
+        match self {
+            Term::BlankNode(_) => true,
+            Term::Triple(t) => t.subject().has_blank() || t.object().has_blank(),
+            _ => false,
+        }
+    }
+
+    /// This term with every blank node, also inside triple terms, replaced by what `f` makes of its
+    /// label (`None`: it stays), in the order of [`Term::for_each_blank`]. Borrowed if all stay.
+    pub(crate) fn map_blanks(&self, f: &mut dyn FnMut(&Arc<str>) -> Option<Term>) -> Cow<'_, Term> {
+        let new = match self {
+            Term::BlankNode(b) => f(b.label_arc()),
+            Term::Triple(t) => match (t.subject().map_blanks(f), t.object().map_blanks(f)) {
+                (Cow::Borrowed(_), Cow::Borrowed(_)) => None,
+                (s, o) => {
+                    let p = t.predicate().clone();
+                    Some(Term::from(Triple::unchecked(
+                        s.into_owned(),
+                        p,
+                        o.into_owned(),
+                    )))
+                }
+            },
+            _ => None,
+        };
+        new.map_or(Cow::Borrowed(self), Cow::Owned)
+    }
+
     /// The node ID of this term (see the [module documentation](crate::rdf)).
     pub fn to_node_id(&self) -> String {
         let mut out = String::new();
@@ -737,6 +780,27 @@ pub(crate) fn write_node_id(out: &mut String, t: &Term) {
     }
 }
 
+/// The node ID of the triple term whose parts have these node IDs, `None` if RDF has no such term:
+/// the subject is an IRI or a blank node, and the predicate an IRI.
+pub(crate) fn triple_id([s, p, o]: [&str; 3]) -> Option<String> {
+    let is_iri = |id: &str| !id.starts_with(['_', '"', '<']);
+    if !(is_iri(s) || s.starts_with('_')) || !is_iri(p) {
+        return None;
+    }
+    let mut id = String::with_capacity(s.len() + p.len() + o.len() + 14);
+    id.push_str("<<(");
+    for part in [s, p, o] {
+        id.push(' ');
+        if is_iri(part) {
+            write_iri(&mut id, part);
+        } else {
+            id.push_str(part);
+        }
+    }
+    id.push_str(" )>>");
+    Some(id)
+}
+
 /// Appends the canonical N-Quads line of a quad (with its line feed).
 pub(crate) fn write_quad(out: &mut String, q: &Quad) {
     write_term(out, &q.subject);
@@ -851,7 +915,7 @@ fn literal_ref(id: &str) -> LiteralRef<'_> {
 }
 
 /// Decodes the escapes of a canonical lexical form.
-fn unescape_canonical(body: &str) -> String {
+pub(crate) fn unescape_canonical(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars();
     while let Some(c) = chars.next() {

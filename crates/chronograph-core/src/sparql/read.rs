@@ -1,6 +1,7 @@
 //! Reading query results that another program has written: the SPARQL 1.1 Query Results JSON, XML and
 //! TSV formats, with the triple terms and base directions that `results` and `formats` write.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::rdf::jsonld::json::{self, Json, Value};
 use crate::rdf::lex::{Interner, Lexer, syntax_error};
+use crate::rdf::writer::turtle_number;
 use crate::rdf::xml::{XML_NS, XmlEvent, XmlParser, XmlStart};
 use crate::rdf::{
     BaseDirection, Iri, Literal, MAX_NESTING, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term, Triple,
@@ -229,7 +231,9 @@ impl Table<'_> {
             for row in self.rows.iter_mut() {
                 cancel::poll();
                 for term in row.iter_mut().flatten() {
-                    if let Some(new) = renamed(term, &names) {
+                    let mut new =
+                        |label: &Arc<str>| names.get(label).cloned().map(Term::blank_unchecked);
+                    if let Cow::Owned(new) = term.map_blanks(&mut new) {
                         *term = new;
                     }
                 }
@@ -524,25 +528,6 @@ impl Table<'_> {
     }
 }
 
-/// The term with other labels, if it has one of `names`.
-fn renamed(term: &Term, names: &HashMap<Arc<str>, Arc<str>>) -> Option<Term> {
-    match term {
-        Term::BlankNode(b) => names.get(b.label()).cloned().map(Term::blank_unchecked),
-        Term::Triple(t) => {
-            let (subject, object) = (renamed(t.subject(), names), renamed(t.object(), names));
-            if subject.is_none() && object.is_none() {
-                return None;
-            }
-            Some(Term::from(Triple::unchecked(
-                subject.unwrap_or_else(|| t.subject().clone()),
-                t.predicate().clone(),
-                object.unwrap_or_else(|| t.object().clone()),
-            )))
-        }
-        _ => None,
-    }
-}
-
 fn attribute<'x>(element: &'x XmlStart, namespace: &str, local: &str) -> Option<&'x str> {
     let mut attributes = element.attrs.iter();
     let found = attributes.find(|a| a.namespace == namespace && a.local == local);
@@ -662,7 +647,7 @@ fn tsv_term(lx: &mut Lexer<'_>, depth: usize, iris: &mut Interner) -> Result<Ter
             let word = rest.split([' ', ')']).next().unwrap_or(rest);
             let datatype = match word {
                 "true" | "false" => xsd::BOOLEAN,
-                _ => super::formats::turtle_number(word)
+                _ => turtle_number(word)
                     .ok_or_else(|| lx.error(start, format!("{word:?} is no RDF term")))?,
             };
             lx.pos += word.len();
