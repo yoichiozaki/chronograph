@@ -9,14 +9,24 @@
 //! writes a commit before those that it links to, which nothing else does. That makes nothing worse: a
 //! ref reaches the commit, so its history was incomplete before, and the next repair begins with a check of
 //! everything, too, whatever has stopped this one. No garbage collection runs meanwhile (they share a lock).
+//!
+//! There can be several copies of an object, in packs and in a file of its own, and a pack can be damaged where
+//! no object is. A commit is intact if one of its copies is. The files with the other damages are reported
+//! by their names. A repair writes a pack anew after it has mended the commits, and then deletes the old one.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
-use super::files::{LockFile, io_error, is_lost, no_directory, try_create_dirs, try_write_atomic};
-use super::object::{check_object, encode_object, known_id};
-use super::objects::{cyclic, oldest_first};
+use super::files::{
+    LockFile, deleting, io_error, is_lost, no_directory, sync_dir, try_create_dirs,
+    try_write_atomic,
+};
+use super::gc::step;
+use super::object::{check_object, encode_object, known_id, sha256};
+use super::objects::{Stored, cyclic, oldest_first, unless_gone};
+use super::pack::{Pack, copies_in, is_damage};
 use super::{COLLECTED_ATTEMPTS, CommitId, Links, MAX_BATCH, Remote, Repository};
 use crate::cancel;
 use crate::codec::invalid;
@@ -36,12 +46,16 @@ pub struct VerifyReport {
     pub damaged: Vec<(CommitId, String)>,
     /// The refs whose histories lead to missing or damaged commits, sorted by name, and to which ones.
     pub refs: Vec<(String, Vec<CommitId>)>,
+    /// The damaged files from which no commit is lost, sorted, and what is wrong with each: packs whose index
+    /// is damaged, for example, and second copies of commits that are intact elsewhere. A name begins at the
+    /// directory of the repository and has `/` between its parts.
+    pub files: Vec<(String, String)>,
 }
 
 impl VerifyReport {
     /// Whether nothing is missing or damaged.
     pub fn is_ok(&self) -> bool {
-        self.missing.is_empty() && self.damaged.is_empty()
+        self.missing.is_empty() && self.damaged.is_empty() && self.files.is_empty()
     }
 }
 
@@ -51,6 +65,9 @@ impl VerifyReport {
 pub struct RepairReport {
     /// The commits whose objects were put back or replaced, sorted.
     pub mended: Vec<CommitId>,
+    /// The files among [`VerifyReport::files`] that were replaced, sorted. A pack is replaced by one with
+    /// another name.
+    pub files: Vec<String>,
     /// What [`Repository::verify`] finds now: the commits that the source does not have intact, either.
     pub left: VerifyReport,
 }
@@ -68,9 +85,27 @@ struct Found {
     intact: HashMap<CommitId, Links>,
     /// `None` if it is missing, otherwise what is wrong with it.
     broken: BTreeMap<CommitId, Option<String>>,
+    /// The damaged files from which nothing is lost: of which commit, or a pack; and what is wrong.
+    files: BTreeMap<String, (Option<CommitId>, String)>,
 }
 
 impl Found {
+    /// Looks at all packs, apart from the objects in them.
+    fn look_at_packs(&mut self, repo: &Repository) -> Result<()> {
+        for pack in repo.current_packs()?.iter().filter(|pack| !pack.trash) {
+            match pack.check() {
+                Ok(None) => {}
+                Ok(Some(why)) => {
+                    self.files.insert(repo.name_of(&pack.path), (None, why));
+                }
+                // Joined with others meanwhile.
+                Err(_) if !pack.path.exists() => {}
+                Err(e) => return Err(io_error(&pack.path, e)),
+            }
+        }
+        Ok(())
+    }
+
     /// Looks at `starts` and all that they lead to, as far as that is not known yet. `each` is called
     /// after every commit.
     fn walk<E: From<Error>>(
@@ -85,7 +120,7 @@ impl Found {
                 continue;
             }
             cancel::check();
-            match repo.look_at(id)? {
+            match repo.look_at(id, &mut self.files)? {
                 State::Intact(links) => {
                     self.intact.insert(id, links);
                     open.extend(links.iter());
@@ -143,6 +178,9 @@ impl Found {
         let mut report = VerifyReport {
             intact: self.intact.len(),
             refs,
+            files: (self.files.iter())
+                .map(|(name, (_, why))| (name.clone(), why.clone()))
+                .collect(),
             ..VerifyReport::default()
         };
         for (id, why) in broken {
@@ -232,7 +270,9 @@ impl Repository {
     /// the transfers between repositories stop at the first commit that is stored, and
     /// [`Repository::load`] at the first one that the handle remembers. Nothing tells what a damaged object
     /// has linked to, so what only that leads to is not looked at: [`Repository::repair`] finds it as
-    /// soon as the object is mended. An object can be intact and still not follow its parent, if a
+    /// soon as the object is mended. Without a `commit` the packs are checked as well (see
+    /// [`Repository::pack`]), and [`VerifyReport::files`] says which files are damaged although every commit is
+    /// still there. An object can be intact and still not follow its parent, if a
     /// program has forged it: only [`Repository::load`] tries that.
     ///
     /// Others can read and write meanwhile. `Io` if an object cannot be read for a reason that says
@@ -274,8 +314,10 @@ impl Repository {
             looked += 1;
             progress(looked)
         };
+        self.forget_packs();
         let mut found = Found::default();
         let Some(commit) = commit else {
+            found.look_at_packs(self)?;
             let refs = self.refs()?;
             found.walk(self, refs.iter().map(|r| r.1), &mut each)?;
             return found.of_refs(self, refs, &mut each);
@@ -297,7 +339,8 @@ impl Repository {
     /// far as `source` has it, another repository or a [`crate::RemoteRepository`]. (For a version in
     /// memory see [`Repository::repair_from`].) Every object is checked before it is
     /// written, and what it links to is checked and mended then, too. The file of a damaged object is replaced in
-    /// one step, so it is there until the good one is. `source` may be damaged itself, in other places.
+    /// one step, so it is there until the good one is. A damaged pack is written anew without the damage, as
+    /// soon as nothing is missing any more that it may hold. `source` may be damaged itself, in other places.
     /// It does not need to have the same refs, and no ref moves.
     ///
     /// Readers and writers can go on meanwhile. A repair keeps garbage collections and other repairs
@@ -333,8 +376,10 @@ impl Repository {
         let lock = LockFile::acquire(self.root.join("gc.lock"), self.lock_timeout)?;
         let lock = lock.ok_or_else(|| no_directory(&self.root))?;
         let mut each = || Ok::<_, Error>(());
+        self.forget_packs();
         let refs = self.refs()?;
         let mut found = Found::default();
+        found.look_at_packs(self)?;
         found.walk(self, refs.iter().map(|r| r.1), &mut each)?;
         let mut mended = BTreeSet::new();
         let mut asked = BTreeSet::new();
@@ -357,14 +402,73 @@ impl Repository {
             })?;
             asked.extend(wanted);
         }
+        let mut files = Vec::new();
+        for (name, (id, _)) in found.files.clone() {
+            cancel::check();
+            let replaced = match id {
+                Some(id) => {
+                    self.replace_object(id, &self.read_checked(id)?, &lock)?;
+                    true
+                }
+                None => self.replace_pack(&name, found.broken.is_empty(), &lock)?,
+            };
+            if replaced {
+                found.files.remove(&name);
+                files.push(name);
+            }
+        }
         Ok(RepairReport {
             mended: mended.into_iter().collect(),
+            files,
             left: found.of_refs(self, refs, &mut each)?,
         })
     }
 
-    fn look_at(&self, id: CommitId) -> Result<State> {
-        Ok(match self.read_unchecked(id) {
+    /// What the file at `path` in this repository is called in a report.
+    fn name_of(&self, path: &Path) -> String {
+        let parts = path.strip_prefix(&self.root).unwrap_or(path).iter();
+        let parts: Vec<_> = parts.map(|part| part.to_string_lossy()).collect();
+        parts.join("/")
+    }
+
+    /// Looks at all copies of object `id`, and adds those that are damaged to `files` if another one is not.
+    fn look_at(
+        &self,
+        id: CommitId,
+        files: &mut BTreeMap<String, (Option<CommitId>, String)>,
+    ) -> Result<State> {
+        let object = self.object_path(id);
+        let packs = self.packs_with(id)?;
+        let packed = copies_in(&packs, id).into_iter().filter(|c| !c.0.trash);
+        let packed = packed.map(|(pack, at)| (None, Stored::Packed(pack, at)));
+        let (mut intact, mut damaged) = (None, Vec::new());
+        for (of, copy) in std::iter::once((Some(id), Stored::File(&object))).chain(packed) {
+            let bytes = unless_gone(copy.path(), copy.read());
+            match self.state(
+                id,
+                bytes.and_then(|bytes| bytes.ok_or_else(|| Error::CommitNotFound(id.to_string()))),
+            )? {
+                State::Intact(links) => intact = Some(links),
+                State::Damaged(why) => damaged.push((self.name_of(copy.path()), (of, why))),
+                State::Missing => {}
+            }
+        }
+        if let Some(links) = intact {
+            for (name, what) in damaged {
+                files.entry(name).or_insert(what);
+            }
+            return Ok(State::Intact(links));
+        }
+        match damaged.into_iter().next() {
+            Some((_, (_, why))) => Ok(State::Damaged(why)),
+            // It can be in the trash, or have moved.
+            None => self.state(id, self.read_unchecked(id)),
+        }
+    }
+
+    /// What `read`, the content of object `id`, says about it.
+    fn state(&self, id: CommitId, read: Result<Vec<u8>>) -> Result<State> {
+        Ok(match read {
             Ok(bytes) => match check_object(id, &bytes) {
                 Ok(links) => State::Intact(links),
                 Err(Error::InvalidFormat(why)) => State::Damaged(why),
@@ -383,6 +487,49 @@ impl Repository {
             }
             Err(e) => return Err(e),
         })
+    }
+
+    /// Replaces the pack called `name` by a new one without its damages; `false` if that would lose something:
+    /// a part in which nothing was found may hold what is missing, unless everything is `whole`.
+    /// Damaged objects move on as they are, unless there is an intact copy elsewhere.
+    fn replace_pack(&self, name: &str, whole: bool, lock: &LockFile) -> Result<bool> {
+        let packs = self.current_packs()?;
+        let is_it = |pack: &&Pack| self.name_of(&pack.path) == name;
+        let Some(pack) = packs.iter().find(is_it) else {
+            return Ok(true);
+        };
+        if pack.has_gaps() && !whole {
+            return Ok(false);
+        }
+        let mut lost = false;
+        self.write_pack(
+            || Ok(()),
+            |new| {
+                for entry in pack.oldest_first() {
+                    let bytes = match pack.read(entry) {
+                        Ok(bytes) if sha256(&bytes) == entry.id.0 => bytes,
+                        _ if self.read_checked(entry.id).is_ok() => continue,
+                        Ok(bytes) => bytes,
+                        Err(e) if is_damage(&e) => {
+                            lost = true;
+                            continue;
+                        }
+                        Err(e) => return Err(io_error(&pack.path, e)),
+                    };
+                    new.put(entry.id, Some(entry.time()), &bytes)?;
+                }
+                Ok(())
+            },
+        )?;
+        if lost {
+            return Ok(false);
+        }
+        step("repair: written");
+        lock.check()?;
+        let deleted = deleting(&pack.path, || fs::remove_file(&pack.path));
+        deleted.map_err(|e| io_error(&pack.path, e))?;
+        sync_dir(&self.packs_dir())?;
+        Ok(true)
     }
 
     /// Writes object `id`, whatever is in its place, and returns once it is durable. What was there goes

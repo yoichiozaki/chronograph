@@ -694,11 +694,12 @@ impl Repository {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::VecDeque;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+    use super::super::PackOptions;
     use super::super::object::encode_object;
     use super::super::tests::{Event, TempDir, interleaved, traced};
     use super::*;
@@ -828,17 +829,19 @@ mod tests {
     /// root, stored two hours ago, that no ref reaches (the older of the two has the smaller ID,
     /// so it is deleted first); and another repository whose `trial` holds one more commit on
     /// those two, and whose `joined` holds a merge of the two into `main`.
-    struct Scene {
+    pub(in crate::repo) struct Scene {
         tmp: TempDir,
-        old: Snapshot,
-        next: Snapshot,
+        pub(in crate::repo) old: Snapshot,
+        pub(in crate::repo) next: Snapshot,
         joined: Snapshot,
         other: Repository,
         runs: usize,
+        /// Whether the commits are in a pack.
+        pub(in crate::repo) packed: bool,
     }
 
     impl Scene {
-        fn new(tag: &str) -> Scene {
+        pub(in crate::repo) fn new(tag: &str) -> Scene {
             let tmp = TempDir::new(tag);
             let add = |to: &Snapshot, message: &str| {
                 let mut g = to.branch();
@@ -868,11 +871,12 @@ mod tests {
                 joined,
                 other,
                 runs: 0,
+                packed: false,
             }
         }
 
         /// A fresh copy of the repository.
-        fn repository(&mut self) -> Repository {
+        pub(in crate::repo) fn repository(&mut self) -> Repository {
             fn copy(from: &Path, to: &Path) {
                 fs::create_dir(to).unwrap();
                 for entry in fs::read_dir(from).unwrap() {
@@ -889,30 +893,45 @@ mod tests {
             self.runs += 1;
             let path = self.tmp.0.join(format!("run {}", self.runs));
             copy(&self.tmp.0.join("template"), &path);
-            Repository::open(path).unwrap()
+            let repo = Repository::open(path).unwrap();
+            if self.packed {
+                assert_eq!(repo.pack(&PackOptions::new()).unwrap().packed, 4);
+            }
+            repo
         }
     }
 
-    fn set_age(path: &Path, age: Duration) {
+    /// The commits stored outside of the trash.
+    pub(in crate::repo) fn outside(repo: &Repository) -> HashSet<CommitId> {
+        let files = repo.stored(Repository::object_path).unwrap();
+        let packs = repo.current_packs().unwrap();
+        let packs = packs.iter().filter(|pack| !pack.trash);
+        let packed = packs.flat_map(|pack| pack.entries().map(|entry| entry.id));
+        files.into_keys().chain(packed).collect()
+    }
+
+    pub(in crate::repo) fn set_age(path: &Path, age: Duration) {
         let file = fs::OpenOptions::new().write(true).open(path).unwrap();
         file.set_modified(SystemTime::now() - age).unwrap();
     }
 
-    fn open(repo: &Repository) -> Repository {
+    pub(in crate::repo) fn open(repo: &Repository) -> Repository {
         Repository::open(repo.path()).unwrap()
     }
 
-    fn collect(repo: &Repository, min_age: Duration) -> GcReport {
+    pub(in crate::repo) fn collect(repo: &Repository, min_age: Duration) -> GcReport {
         repo.gc(&GcOptions::new().with_min_age(min_age)).unwrap()
     }
 
     /// Checks that everything stored has its whole history, that nothing temporary is left, and
     /// that a last collection leaves the histories of the refs and nothing else.
-    fn check(repo: &Repository, context: &str) {
+    pub(in crate::repo) fn check(repo: &Repository, context: &str) {
         let repo = open(repo);
         let trash = repo.stored(Repository::trash_path).unwrap();
         assert!(trash.is_empty(), "{context}: {trash:?}");
-        for id in repo.stored(Repository::object_path).unwrap().into_keys() {
+        let packs = repo.current_packs().unwrap();
+        assert!(!packs.iter().any(|pack| pack.trash), "{context}");
+        for id in outside(&repo) {
             repo.log(id).unwrap_or_else(|e| panic!("{context}: {e}"));
         }
         let files = repo.temporary_files().unwrap();
@@ -924,17 +943,32 @@ mod tests {
             let log = load.unwrap_or_else(|e| panic!("{context}: {name}: {e}"));
             reached.extend(log.into_iter().map(|c| c.id));
         }
-        let stored = repo.stored(Repository::object_path).unwrap();
-        let stored: HashSet<_> = stored.into_keys().collect();
-        assert_eq!(stored, reached, "{context}");
+        assert_eq!(outside(&repo), reached, "{context}");
         fs::remove_dir_all(repo.path()).unwrap();
     }
 
     /// Runs a collection against `writer` in every order in which the turn passes at most twice,
-    /// each time on a repository prepared by `prepare`; `outcome` then judges the result.
+    /// each time on a repository prepared by `prepare`, without and with a pack; `outcome` then judges the
+    /// result.
     fn in_every_order(
         scene: &mut Scene,
         min_age: Duration,
+        prepare: fn(&Repository, &Scene),
+        writer: fn(&Repository, &Scene) -> Result<()>,
+        outcome: fn(&Repository, &Scene, Result<()>, &str),
+    ) {
+        for packed in [false, true] {
+            scene.packed = packed;
+            let gc = |repo: &Repository| repo.gc(&GcOptions::new().with_min_age(min_age)).map(drop);
+            in_every_order_with(scene, &gc, prepare, writer, outcome);
+        }
+        scene.packed = false;
+    }
+
+    /// The same with another `operation` in the place of the collection, and on the `scene` as it is.
+    pub(in crate::repo) fn in_every_order_with(
+        scene: &mut Scene,
+        operation: &(dyn Fn(&Repository) -> Result<()> + Sync),
         prepare: fn(&Repository, &Scene),
         writer: fn(&Repository, &Scene) -> Result<()>,
         outcome: fn(&Repository, &Scene, Result<()>, &str),
@@ -950,11 +984,13 @@ mod tests {
                     let (report, written, done) = take_turns(
                         first,
                         &[i, j],
-                        || open(&repo).gc(&GcOptions::new().with_min_age(min_age)),
+                        || operation(&open(&repo)),
                         || writer(&open(&repo), scene),
                     );
                     planned = done;
-                    let context = format!("{first} first, {i} steps, then {j}: {written:?}");
+                    let packed = if scene.packed { "packed, " } else { "" };
+                    let context =
+                        format!("{packed}{first} first, {i} steps, then {j}: {written:?}");
                     report.unwrap_or_else(|e| panic!("{context}: {e}"));
                     outcome(&repo, scene, written, &context);
                     check(&repo, &context);
@@ -971,7 +1007,7 @@ mod tests {
         assert!(orders > 25, "{orders}");
     }
 
-    fn holds(repo: &Repository, name: &str, id: CommitId, context: &str) {
+    pub(in crate::repo) fn holds(repo: &Repository, name: &str, id: CommitId, context: &str) {
         assert_eq!(open(repo).get_ref(name).unwrap(), Some(id), "{context}");
     }
 
@@ -1437,6 +1473,9 @@ mod tests {
                 })
                 .unwrap();
                 let report = collect(repo, HOUR);
+                if !report.removed.is_empty() || report.left_in_packs > 0 || scene.packed {
+                    return; // What is in packs has its own age.
+                }
                 assert!(if there {
                     report.recent == 2
                 } else {
@@ -1445,7 +1484,9 @@ mod tests {
                 assert_eq!(repo.contains(scene.old.commit_id()), there);
             },
         ];
-        for then in after {
+        let twice = after.iter().flat_map(|then| [(then, false), (then, true)]);
+        for (then, packed) in twice {
+            scene.packed = packed;
             for at in 0.. {
                 let repo = scene.repository();
                 let gc = open(&repo);
@@ -1456,7 +1497,7 @@ mod tests {
                 let main = repo.get_ref("main").unwrap().unwrap();
                 assert_eq!(open(&repo).log(main).unwrap().len(), 2, "step {at}");
                 then(&repo, &scene);
-                check(&repo, &format!("step {at}"));
+                check(&repo, &format!("step {at}, packed: {packed}"));
             }
         }
     }

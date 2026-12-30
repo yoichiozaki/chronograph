@@ -72,20 +72,20 @@ impl<K: Copy + Eq + Hash> Bases<K> {
 pub(super) const PACKED_AT_ONCE: usize = 64;
 
 /// A copy of an object.
-enum Stored<'a> {
+pub(super) enum Stored<'a> {
     File(&'a Path),
     Packed(&'a Pack, Place),
 }
 
 impl Stored<'_> {
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         match self {
             Stored::File(path) => path,
             Stored::Packed(pack, _) => &pack.path,
         }
     }
 
-    fn read(&self) -> io::Result<Vec<u8>> {
+    pub(super) fn read(&self) -> io::Result<Vec<u8>> {
         match self {
             Stored::File(path) => read_retrying(path),
             Stored::Packed(pack, at) => pack.read(*at),
@@ -510,6 +510,12 @@ impl Repository {
 
     /// One attempt of [`Repository::store`]; `false` if a commit was removed meanwhile.
     fn store_missing(&self, snapshot: &Snapshot, id: CommitId) -> Result<bool> {
+        let stored = self.store_what_is_missing(snapshot, id);
+        self.pack_for_a_test();
+        stored
+    }
+
+    fn store_what_is_missing(&self, snapshot: &Snapshot, id: CommitId) -> Result<bool> {
         // Every version comes before those it links to.
         // (A pack that others make or delete meanwhile does no harm: a commit is stored twice then, or what
         // links to it is not stored without it.)
@@ -764,6 +770,12 @@ impl Repository {
     /// [`Repository::receive_object`] for each of `objects`; what one links to is stored or earlier in
     /// the list. If they are many, they are stored together or not at all.
     pub(crate) fn receive_objects(&self, objects: &[(CommitId, &[u8])]) -> Result<()> {
+        let received = self.write_received(objects);
+        self.pack_for_a_test();
+        received
+    }
+
+    fn write_received(&self, objects: &[(CommitId, &[u8])]) -> Result<()> {
         if objects.len() < PACKED_AT_ONCE {
             return (objects.iter()).try_for_each(|(id, bytes)| self.receive_object(*id, bytes));
         }
@@ -792,7 +804,7 @@ impl Repository {
 }
 
 /// What was read of the file at `path`, or `None` if it is not there (any more).
-fn unless_gone<T>(path: &Path, read: io::Result<T>) -> Result<Option<T>> {
+pub(super) fn unless_gone<T>(path: &Path, read: io::Result<T>) -> Result<Option<T>> {
     match read {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         read => read.map(Some).map_err(|e| io_error(path, e)),

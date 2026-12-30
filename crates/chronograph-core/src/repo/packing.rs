@@ -166,6 +166,20 @@ impl Repository {
         }
     }
 
+    /// A debug build with `CHRONOGRAPH_TEST_PACKS` in its environment packs after every write, so that the
+    /// tests of everything else run with packs, too.
+    pub(super) fn pack_for_a_test(&self) {
+        if cfg!(all(debug_assertions, not(test)))
+            && std::env::var_os("CHRONOGRAPH_TEST_PACKS").is_some()
+            && let Ok(Some(lock)) = LockFile::acquire(self.root.join("gc.lock"), Duration::ZERO)
+            && let Ok(files) = self.stored(Repository::object_path)
+        {
+            let files = files.into_iter().map(|(id, (time, _))| (id, time));
+            let packed = self.pack_files(files.collect(), &mut Held::new(&lock));
+            packed.expect("nothing keeps a test from packing");
+        }
+    }
+
     /// Writes `files`, objects with the times of their files, and what is in the packs to be joined into a
     /// new pack, and then deletes them.
     fn pack_files(
