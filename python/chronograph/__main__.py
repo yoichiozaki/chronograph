@@ -9,8 +9,9 @@ import os
 import signal
 import stat
 import sys
+import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, NoReturn
@@ -35,10 +36,25 @@ _STATUSES: tuple[tuple[tuple[type[BaseException], ...], int], ...] = (
 
 #: What the commands print of a report as JSON.
 _FIELDS: dict[type, tuple[str, ...]] = {
-    cg.GcReport: ("reachable", "recent", "left_in_packs", "removed", "freed_bytes", "temporary_files", "dry_run"),
-    cg.PackReport: ("packed", "joined", "packs"),
-    cg.VerifyReport: ("ok", "intact", "missing", "damaged", "refs", "files"),
+    cg.GcReport: (
+        "reachable",
+        "recent",
+        "left_in_packs",
+        "removed",
+        "freed_bytes",
+        "loose",
+        "temporary_files",
+        "dry_run",
+    ),
+    cg.PackReport: ("packed", "joined", "packs", "left"),
+    cg.VerifyReport: ("ok", "intact", "missing", "damaged", "refs", "damaged_refs", "files"),
 }
+
+#: With so many commits in files of their own, ``gc`` says that ``pack`` would help.
+_MANY_FILES = 10_000
+
+#: The seconds between two lines that say how far a command is.
+_PROGRESS_SECONDS = 5.0
 
 
 class _Parser(argparse.ArgumentParser):
@@ -225,6 +241,12 @@ def _parser() -> argparse.ArgumentParser:
     verify.add_argument(
         "--commit", metavar="REF-or-COMMIT", help="check this commit and its history, not those of the refs"
     )
+    verify.add_argument(
+        "--unreachable",
+        action="store_true",
+        help="check every commit that is stored, also those that no ref reaches: one that is damaged can keep gc "
+        "from its work",
+    )
     repair.add_argument(
         "remote", metavar="SOURCE", help="the path or the http:// or https:// URL of the other repository"
     )
@@ -353,12 +375,29 @@ def _fields(report: object) -> dict[str, object]:
     return {field: getattr(report, field) for field in _FIELDS[type(report)]}
 
 
+def _progress(what: str) -> Callable[[int], None] | None:
+    """Writes how far a command is, every few seconds and only for somebody who looks at it."""
+    if sys.stderr is None or not sys.stderr.isatty():
+        return None
+    last = time.monotonic()
+
+    def tell(commits: int) -> None:
+        nonlocal last
+        now = time.monotonic()
+        if now - last >= _PROGRESS_SECONDS:
+            last = now
+            print(f"{what} {_count(commits, 'commit')} so far", file=sys.stderr, flush=True)
+
+    return tell
+
+
 def _gc(args: argparse.Namespace) -> int:
     repo = cg.Repository(args.path)
     report = repo.gc(
         keep_commits=[_resolve(repo, revision) for revision in args.keep],
         min_age_seconds=args.min_age,
         dry_run=args.dry_run,
+        progress=_progress("read"),
     )
     if args.json:
         print(json.dumps(_fields(report)))
@@ -370,28 +409,32 @@ def _gc(args: argparse.Namespace) -> int:
         f"{_count(report.temporary_files, 'temporary file')}; {kept} "
         f"{_count(report.reachable, 'reachable commit')} and {_count(report.recent, 'recent one')}{left}"
     )
+    if report.loose >= _MANY_FILES:
+        print(f"{_count(report.loose, 'commit')} in files of their own: run `pack` to make everything faster")
     return 0
 
 
 def _pack(args: argparse.Namespace) -> int:
-    report = cg.Repository(args.path).pack(min_age_seconds=args.min_age)
+    report = cg.Repository(args.path).pack(min_age_seconds=args.min_age, progress=_progress("packed"))
     if args.json:
         print(json.dumps(_fields(report)))
         return 0
+    left = f"; {_count(report.left, 'file')} could not be deleted, the next run tries again" if report.left else ""
     print(
         f"packed {_count(report.packed, 'commit')} and joined {_count(report.joined, 'pack')}; "
-        f"{_count(report.packs, 'pack')} now"
+        f"{_count(report.packs, 'pack')} now{left}"
     )
     return 0
 
 
 def _verify(args: argparse.Namespace) -> int:
     repo = cg.Repository(args.path)
-    return _verified(args, repo.verify(commit_id=None if args.commit is None else _resolve(repo, args.commit)))
+    commit = None if args.commit is None else _resolve(repo, args.commit)
+    return _verified(args, repo.verify(commit_id=commit, unreachable=args.unreachable, progress=_progress("looked at")))
 
 
 def _repair(args: argparse.Namespace) -> int:
-    done = cg.Repository(args.path).repair(_remote(args))
+    done = cg.Repository(args.path).repair(_remote(args), progress=_progress("looked at"))
     return _verified(args, done.left, done)
 
 
@@ -404,9 +447,11 @@ def _verified(args: argparse.Namespace, report: cg.VerifyReport, repaired: cg.Re
     fields |= _fields(report)
     lines += [f"missing {commit}" for commit in report.missing]
     lines += [f"damaged {commit} {why}" for commit, why in report.damaged.items()]
+    lines += [f"damaged ref {name} {why}" for name, why in report.damaged_refs.items()]
     lines += [f"damaged {name} {why}" for name, why in report.files.items()]
     lines += [f"ref {name} {' '.join(commits)}" for name, commits in report.refs.items()]
-    files = f", {_count(len(report.files), 'damaged file')} besides" if report.files else ""
+    files = f", {_count(len(report.damaged_refs), 'damaged ref')}" if report.damaged_refs else ""
+    files += f", {_count(len(report.files), 'damaged file')} besides" if report.files else ""
     lines.append(
         f"{_count(report.intact, 'intact commit')}, {len(report.missing)} missing, {len(report.damaged)} damaged{files}"
     )

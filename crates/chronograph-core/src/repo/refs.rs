@@ -9,14 +9,18 @@ use std::time::SystemTime;
 
 use super::copies::Turns;
 use super::files::{
-    Held, LockFile, Patience, clear_dirs, deleting, entries_in, io_error, name_below, no_directory,
-    read_entries, remove_empty_dir, retrying, sync_dir, try_create_dirs, write_atomic,
+    Held, LockFile, Patience, clear_dirs, deleting, entries_in, io_error, is_lost, name_below,
+    no_directory, read_entries, remove_empty_dir, retrying, sync_dir, try_create_dirs,
+    write_atomic,
 };
 use super::{CommitId, Repository, publish::PUBLISH_ATTEMPTS};
 use crate::cancel::{self, Aside};
 use crate::codec::invalid;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+
+/// The refs that can be read, and the names of the others with what is wrong with them.
+type SoundRefs = (Vec<(String, CommitId)>, Vec<(String, String)>);
 
 /// How many refs [`Repository::refs`] looks at together. On POSIX, their files are open meanwhile.
 const REFS_AT_ONCE: usize = if cfg!(unix) { 16 } else { 256 };
@@ -389,6 +393,33 @@ impl Repository {
 
     /// Every ref and the commit it points to, sorted by name.
     pub fn refs(&self) -> Result<Vec<(String, CommitId)>> {
+        self.refs_with(|_, e| Err(e))
+    }
+
+    /// [`Repository::refs`] as far as they are intact, and what is wrong with the others.
+    pub(super) fn sound_refs(&self) -> Result<SoundRefs> {
+        let mut damaged = Vec::new();
+        let sound = self.refs_with(|name, e| {
+            let why = match e {
+                Error::InvalidFormat(why) => why,
+                Error::Io {
+                    message,
+                    raw_os_error,
+                    ..
+                } if is_lost(raw_os_error) => message,
+                e => return Err(e),
+            };
+            damaged.push((name.to_string(), why));
+            Ok(())
+        })?;
+        Ok((sound, damaged))
+    }
+
+    /// [`Repository::refs`], which goes on without a ref that cannot be read if `failed` allows that.
+    fn refs_with(
+        &self,
+        mut failed: impl FnMut(&str, Error) -> Result<()>,
+    ) -> Result<Vec<(String, CommitId)>> {
         let mut names = Vec::new();
         // The directories still to be read, and what the names of the refs in them begin with.
         let mut dirs = vec![(self.root.join("refs"), String::new())];
@@ -437,8 +468,20 @@ impl Repository {
         for names in names.chunks(REFS_AT_ONCE) {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             // A ref with another spelling may have taken the place of one that was listed.
-            for (name, id) in names.iter().zip(self.look_up(&names)?) {
+            let mut take = |name: &str, id: Option<CommitId>| {
                 out.extend(id.map(|id| (name.to_string(), id)));
+            };
+            match self.look_up(&names) {
+                Ok(ids) => names.iter().zip(ids).for_each(|(name, id)| take(name, id)),
+                // Which one is it?
+                Err(_) => {
+                    for name in names {
+                        match self.look_up(&[name]) {
+                            Ok(ids) => ids.into_iter().for_each(|id| take(name, id)),
+                            Err(e) => failed(name, e)?,
+                        }
+                    }
+                }
             }
         }
         Ok(out)

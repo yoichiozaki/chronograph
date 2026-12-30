@@ -948,19 +948,40 @@ MUTATIONS = [
     Mutation(
         "a garbage collection does not wait for writers that have begun (an object loses its history)",
         GC,
-        "        report.temporary_files = self.settle(now, true)?;",
-        "        report.temporary_files = 0;",
+        "            self.report.temporary_files += self.repo.settle(self.now, true)?;",
+        "            self.report.temporary_files = 0;",
         "repo::gc::tests::an_object_is_never_stored_without_its_history_during_a_collection",
+        target="lib",
+    ),
+    Mutation(
+        "a garbage collection looks for packs again when it chooses, and deletes one that has come since it began",
+        GC,
+        "        let mut packs: Vec<Pack> = self.packs.outside().cloned().collect();\n",
+        "        let mut packs: Vec<Pack> = self.repo.current_packs()?.outside().cloned().collect();\n",
+        "repo::gc::tests::a_pack_that_comes_during_a_collection_stays_with_its_history",
+        target="lib",
+    ),
+    Mutation(
+        "a look for many commits compares the lists of packs by their place in memory (a list for each that is missing)",
+        OBJECTS,
+        "            if now.is_as(&packs) || !there.contains(&false) {\n",
+        "            if Arc::ptr_eq(&now, &packs) || !there.contains(&false) {\n",
+        "repo::objects::tests::commits_that_are_missing_cost_no_lists_of_the_packs",
+        target="lib",
+    ),
+    Mutation(
+        "a garbage collection writes all packs anew before it deletes the first",
+        GC,
+        "        let first = packs.partition_point(|(size, _)| *size > 0);\n",
+        "        let first = 0;\n",
+        "repo::gc::tests::space_is_freed_before_it_is_needed",
         target="lib",
     ),
     Mutation(
         "a garbage collection does not look at the refs again (a ref loses its commit)",
         GC,
-        '        step("gc: settled");\n'
-        "        for (_, id) in self.refs()? {\n"
-        "            report.reachable += kept.add(id)?;\n"
-        "        }\n",
-        '        step("gc: settled");\n',
+        "        for (_, id) in repo.refs()? {\n            self.report.reachable += self.kept.add(id)?;\n        }\n",
+        "",
         "repo::gc::tests::a_ref_can_be_pointed_at_an_unreachable_commit_during_a_collection",
         target="lib",
     ),
@@ -2761,7 +2782,7 @@ MUTATIONS = [
     Mutation(
         "a handle loads what its garbage collection had deleted when it was stopped",
         GC,
-        "                        self.loaded().remove(&id);\n",
+        "                        repo.loaded().remove(&id);\n",
         "",
         "repo::gc::tests::a_cancelled_collection_forgets_what_it_has_deleted",
         target="lib",

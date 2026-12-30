@@ -21,6 +21,8 @@ thread_local! {
     static ON_STEP: RefCell<Option<Hook>> = const { RefCell::new(None) };
     /// How often the packs were listed.
     pub(super) static LISTS: Cell<usize> = const { Cell::new(0) };
+    /// Whether a panic stands for the end of the process, which leaves everything as it is.
+    pub(super) static KILLED: Cell<bool> = const { Cell::new(false) };
     pub(super) static LOOKS: Cell<bool> = const { Cell::new(false) };
 }
 

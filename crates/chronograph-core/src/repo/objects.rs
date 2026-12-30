@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
@@ -13,7 +14,7 @@ use super::object::{
     Object, decode_object, encode_object, known_id, known_links, links_in, remake, sha256,
     verify_object,
 };
-use super::pack::{Pack, PackWriter, copies_in, same_packs};
+use super::pack::{Pack, PackList, PackWriter};
 use super::{COLLECTED_ATTEMPTS, CommitId, Links, Repository, publish::again, transfer::walk_page};
 use crate::cancel::{self, Aside, poll};
 use crate::codec::invalid;
@@ -129,7 +130,7 @@ impl Repository {
             }
             // An object can have moved into another pack meanwhile.
             let now = self.current_packs()?;
-            if same_packs(Some(&packs), &now) || !there.contains(&false) {
+            if now.is_as(&packs) || !there.contains(&false) {
                 return Ok(there);
             }
             packs = now;
@@ -149,7 +150,7 @@ impl Repository {
     fn trashed(
         &self,
         id: CommitId,
-        packs: Option<&Arc<Vec<Pack>>>,
+        packs: Option<&Arc<PackList>>,
     ) -> Result<Option<Vec<CommitId>>> {
         let mut unknown = None;
         let links = |c: CommitId| {
@@ -254,15 +255,11 @@ impl Repository {
                         bytes => bytes?,
                     };
                     let links = links_in(id, &bytes)?;
-                    use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
                     let dir = self.make_fan_out(&path)?;
                     let written =
                         dir.and_then(|()| self.try_write_new(&path, links, &bytes, false, None));
                     return match written {
-                        Err(Unwritten {
-                            kind: Some(PermissionDenied | ReadOnlyFilesystem),
-                            ..
-                        }) => Ok(true),
+                        Err(e) if e.is_denied() => Ok(true),
                         // What it links to is deleted since, unless the disk has lost it.
                         Err(Unwritten {
                             error: Error::CommitNotFound(_),
@@ -292,8 +289,8 @@ impl Repository {
     pub(super) fn is_packed_since(&self, id: CommitId, begun: SystemTime) -> Result<bool> {
         let packs = self.packs_with(id)?;
         let since = begun..=SystemTime::now();
-        let mut copies = copies_in(&packs, id).into_iter();
-        Ok(copies.any(|(pack, at)| !pack.trash && since.contains(&at.time())))
+        let mut copies = packs.copies_outside(id);
+        Ok(copies.any(|(_, at)| since.contains(&at.time())))
     }
 
     /// Whether something that commit `id` links to is nowhere although the commit is there. A garbage
@@ -312,8 +309,7 @@ impl Repository {
     pub(super) fn keep_time(&self, id: CommitId, time: SystemTime) -> Result<()> {
         let path = self.object_path(id);
         let packs = self.packs_with(id)?;
-        let packed = copies_in(&packs, id).into_iter().filter(|c| !c.0.trash);
-        let latest = packed.map(|(_, entry)| entry.time()).max();
+        let latest = packs.copies_outside(id).map(|(_, at)| at.time()).max();
         if latest.is_none_or(|latest| latest >= time) || path.is_file() {
             return Ok(());
         }
@@ -356,11 +352,6 @@ impl Repository {
         found.ok_or_else(|| failed.unwrap_or_else(|| self.not_stored(id)))
     }
 
-    /// The bytes of object `id`, not checked.
-    pub(super) fn read_unchecked(&self, id: CommitId) -> Result<Vec<u8>> {
-        self.find_object(id, |copy| unless_gone(copy.path(), copy.read()))
-    }
-
     /// The bytes of object `id`, checked against the ID.
     pub(super) fn read_checked(&self, id: CommitId) -> Result<Vec<u8>> {
         self.find_object(id, |copy| {
@@ -400,7 +391,7 @@ impl Repository {
             let other = header.and_then(|header| links_in(id, &header).ok());
             other.is_none_or(|other| other == links)
         };
-        if copies_in(&packs, id).into_iter().all(agrees) {
+        if packs.copies(id).all(agrees) {
             return Ok(links);
         }
         links_in(id, &self.read_checked(id)?)
@@ -433,24 +424,59 @@ impl Repository {
         Ok(Ok(()))
     }
 
-    /// Stores `objects`, each given by its ID and links and after those among them that it links to, in a
-    /// new pack, and returns once that is durable. `write` puts them into it.
+    /// Stores `objects`, of each of which `of` gives the ID and links and `bytes` the content, and returns once
+    /// they are durable. Each comes after those among them that it links to.
     /// `CommitNotFound` if a commit that one links to is neither stored nor before it.
-    fn store_packed(
+    fn store_in_order<T>(
         &self,
-        objects: impl Iterator<Item = (CommitId, Links)>,
-        write: impl FnMut(&mut PackWriter<'_>) -> Result<()>,
+        objects: &[T],
+        of: impl Fn(&T) -> (CommitId, Links),
+        bytes: impl Fn(&T) -> Cow<'_, [u8]>,
     ) -> Result<()> {
-        let (mut before, mut outside) = (HashSet::new(), HashSet::new());
-        for (id, links) in objects {
-            outside.extend(links.iter().filter(|link| !before.contains(link)));
-            before.insert(id);
-        }
-        let ready = || outside.iter().try_for_each(|&link| self.require(link));
-        if self.write_pack(ready, write)? {
+        let ready = || {
+            let (mut before, mut outside) = (HashSet::new(), HashSet::new());
+            for (id, links) in objects.iter().map(&of) {
+                outside.extend(links.iter().filter(|link| !before.contains(link)));
+                before.insert(id);
+            }
+            outside.into_iter().try_for_each(|link| self.require(link))
+        };
+        let alone = |object: &T, bytes: &[u8]| {
+            let (id, links) = of(object);
+            self.write_object(id, links, bytes)
+        };
+        if self.store_together(objects, |object| of(object).0, bytes, ready, alone)? {
             self.join_packs();
         }
         Ok(())
+    }
+
+    /// Stores `objects`: many of them in a new pack (`true`), once `ready` allows it, and few of them each by
+    /// itself, with `alone`. Many are stored like few if this user may not write packs: here they only save
+    /// time.
+    pub(super) fn store_together<T>(
+        &self,
+        objects: &[T],
+        id: impl Fn(&T) -> CommitId,
+        bytes: impl Fn(&T) -> Cow<'_, [u8]>,
+        ready: impl Fn() -> Result<()>,
+        alone: impl Fn(&T, &[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        if objects.len() >= PACKED_AT_ONCE {
+            let write = |pack: &mut PackWriter<'_>| {
+                let mut objects = objects.iter();
+                objects.try_for_each(|object| pack.put(id(object), None, &bytes(object)))
+            };
+            match self.write_pack(ready, write) {
+                Err(e) if e.is_denied() => {}
+                written => return written.map_err(|e| e.error),
+            }
+        }
+        for object in objects {
+            cancel::check();
+            alone(object, &bytes(object))?;
+        }
+        Ok(false)
     }
 
     fn try_write_new(
@@ -525,9 +551,10 @@ impl Repository {
 
     /// Forgets the remembered versions (see the type documentation), releasing their memory. What is
     /// loaded afterwards need not belong together with what was loaded before, or with what a load
-    /// returns that was running meanwhile.
+    /// returns that was running meanwhile. What it knows of packs goes, too: it is read again when it is needed.
     pub fn forget(&self) {
         self.loaded().clear();
+        self.forget_packs();
     }
 
     /// Stores the commits of `snapshot`'s history that are not stored yet, those of the versions
@@ -568,28 +595,16 @@ impl Repository {
         if missing.is_empty() {
             return self.touch(id);
         }
-        if missing.len() >= PACKED_AT_ONCE {
-            let new = || missing.iter().rev();
-            let write = |pack: &mut PackWriter<'_>| {
-                new().try_for_each(|meta| {
-                    pack.put(known_id(meta), None, &encode_object(snapshot, meta))
-                })
-            };
-            let objects = new().map(|meta| (known_id(meta), known_links(meta)));
-            return match self.store_packed(objects, write) {
-                Err(Error::CommitNotFound(_)) => Ok(false),
-                stored => stored.map(|()| true),
-            };
+        let missing: Vec<_> = missing.into_iter().rev().collect();
+        let stored = self.store_in_order(
+            &missing,
+            |meta| (known_id(meta), known_links(meta)),
+            |meta| Cow::Owned(encode_object(snapshot, meta)),
+        );
+        match stored {
+            Err(Error::CommitNotFound(_)) => Ok(false),
+            stored => stored.map(|()| true),
         }
-        for meta in missing.into_iter().rev() {
-            cancel::check();
-            let object = encode_object(snapshot, meta);
-            match self.write_object(known_id(meta), known_links(meta), &object) {
-                Err(Error::CommitNotFound(_)) => return Ok(false),
-                other => other?,
-            }
-        }
-        Ok(true)
     }
 
     /// The version `id` as a snapshot. A handle keeps one lineage per history: a version
@@ -841,17 +856,17 @@ impl Repository {
 
     /// [`Repository::receive_object`] for each of `objects`; what one links to is stored or earlier in
     /// the list. If they are many, they are stored together or not at all.
-    pub(crate) fn receive_objects(&self, objects: &[(CommitId, &[u8])]) -> Result<()> {
+    pub(crate) fn receive_objects<B: AsRef<[u8]>>(&self, objects: &[(CommitId, B)]) -> Result<()> {
         let received = self.write_received(objects);
         self.pack_for_a_test();
         received
     }
 
-    fn write_received(&self, objects: &[(CommitId, &[u8])]) -> Result<()> {
-        if let &[(id, bytes)] = objects {
-            return self.receive_object(id, bytes);
+    fn write_received<B: AsRef<[u8]>>(&self, objects: &[(CommitId, B)]) -> Result<()> {
+        if let [(id, bytes)] = objects {
+            return self.receive_object(*id, bytes.as_ref());
         }
-        let ids: Vec<CommitId> = objects.iter().map(|&(id, _)| id).collect();
+        let ids: Vec<CommitId> = objects.iter().map(|(id, _)| *id).collect();
         let mut there = self.contains_all(&ids)?;
         let mut turns = Turns::new();
         loop {
@@ -869,9 +884,14 @@ impl Repository {
     }
 
     /// Stores those of `objects` that are not `there`, and makes sure that the others stay.
-    fn write_received_beside(&self, objects: &[(CommitId, &[u8])], there: &[bool]) -> Result<()> {
-        let mut checked = Vec::with_capacity(objects.len());
-        for (&(id, bytes), &there) in objects.iter().zip(there) {
+    fn write_received_beside<B: AsRef<[u8]>>(
+        &self,
+        objects: &[(CommitId, B)],
+        there: &[bool],
+    ) -> Result<()> {
+        let objects = || objects.iter().map(|(id, bytes)| (*id, bytes.as_ref()));
+        let mut checked = Vec::with_capacity(there.len());
+        for ((id, bytes), &there) in objects().zip(there) {
             poll();
             // (Nobody has to send again, and intact, what is there.)
             checked.push(match verify_object(id, bytes) {
@@ -883,7 +903,7 @@ impl Repository {
         // each of those in a pack, that takes a file.
         let linked: HashSet<CommitId> = checked.iter().flatten().flat_map(|l| l.iter()).collect();
         let mut new = Vec::new();
-        for ((&(id, bytes), &there), links) in objects.iter().zip(there).zip(checked) {
+        for (((id, bytes), &there), links) in objects().zip(there).zip(checked) {
             poll();
             let stays = there
                 && match linked.contains(&id) {
@@ -897,14 +917,11 @@ impl Repository {
         }
         #[cfg(test)]
         super::tests::step("receive: looked");
-        if new.len() < PACKED_AT_ONCE {
-            return (new.iter()).try_for_each(|&(id, links, b)| self.write_object(id, links, b));
-        }
-        let write = |pack: &mut PackWriter<'_>| {
-            new.iter()
-                .try_for_each(|&(id, _, bytes)| pack.put(id, None, bytes))
-        };
-        self.store_packed(new.iter().map(|&(id, links, _)| (id, links)), write)
+        self.store_in_order(
+            &new,
+            |&(id, links, _)| (id, links),
+            |&(_, _, bytes)| Cow::Borrowed(bytes),
+        )
     }
 
     /// The stored bytes of commit object `id`, checked against the ID.
@@ -1081,6 +1098,27 @@ mod tests {
             assert_eq!(there.iter().position(|there| *there), Some(100));
             assert!(lists <= 3, "{lists} lists, packed: {packed}");
         }
+    }
+
+    #[test]
+    fn a_handle_that_forgets_frees_what_it_knows_of_packs() {
+        use super::super::PackOptions;
+        let tmp = TempDir::new("forgets-packs");
+        let repo = Repository::init(&tmp.0).unwrap();
+        let (_, child) = two_commits();
+        repo.publish("main", &child, None).unwrap();
+        repo.pack(&PackOptions::new().with_min_age(Duration::ZERO))
+            .unwrap();
+        repo.forget();
+        repo.load(child.commit_id()).unwrap();
+        let known = Arc::downgrade(&repo.packs_at_hand().unwrap());
+        assert!(known.upgrade().is_some());
+        repo.forget();
+        assert!(known.upgrade().is_none());
+        assert_eq!(
+            repo.load(child.commit_id()).unwrap().commit_id(),
+            child.commit_id()
+        );
     }
 
     /// Merges of merges of merges: the order is found without recursion.

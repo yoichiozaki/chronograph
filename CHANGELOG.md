@@ -436,7 +436,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 343 new mutation controls (395 in all), each caught by a named test, and
+- **Verification in 0.5**: 346 new mutation controls (398 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -1404,6 +1404,15 @@ Versioned knowledge graphs, live queries and exact optimization
   garbage (`GcReport.left_in_packs` says what stays for now), `verify` names damaged packs and `repair` replaces them
   (`VerifyReport.files`, `RepairReport.files`; [guide](docs/semantics.md#packs-for-long-histories), #896). A look for a commit is an error if
   a pack that may hold it cannot be read (Rust: `Repository::try_contains`, #965).
+- **Repositories after a loss, on a full disk and under several accounts**: `repair` lists what is lost in pages and stores 64 commits
+  or more as a pack, and no longer asks for one commit after the other. `gc` first deletes what needs no space and then writes packs anew
+  one by one, so on a full disk it frees what it can before it fails. Who may store commits but not write into `packs` stores many of them as
+  files, and gets no error. `verify` goes on past refs that are damaged themselves (`VerifyReport.damaged_refs`), and
+  `verify(unreachable=True)` also reads the commits that no ref reaches, of which `gc` needs the young ones. `pack` goes on past files
+  that it cannot delete (`PackReport.left`), and `GcReport.loose` says how many commits have a file of their own. `gc`, `repair` and `pack`
+  take `progress=`, and the commands say in a terminal how far they are. A commit that was stored while a clock was ahead stays young only
+  until it comes into a pack. `forget` drops what the handle knows of packs, too
+  ([guide](docs/semantics.md#check-and-repair), #966).
 - **Algorithms, fourth check**: when memory runs out, `simple_cycles`, `all_topological_sorts`, matrices, products, line graphs,
   complements and generators raise `LimitExceededError` instead of ending the process; in Rust, `simple_cycles` returns a `Result`.
   `weisfeiler_lehman_subgraph_hashes`, `biconnected_components` and the first question about a whole version, which puts its nodes in

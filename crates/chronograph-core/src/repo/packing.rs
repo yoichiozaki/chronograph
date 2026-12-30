@@ -15,14 +15,17 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use super::files::{LockFile, deleting, io_error, no_directory, read_retrying, retrying, sync_dir};
-use super::gc::{Held, is_young, observe, step, time_and_size};
+use super::copies::Copies;
+use super::files::{
+    LockFile, deleting, io_error, is_damage, no_directory, read_retrying, retrying, sync_dir,
+};
+use super::gc::{Held, Progress, is_young, observe, step, telling, time_and_size};
 use super::object::{links_in, read_header, sha256};
 use super::objects::{cyclic, oldest_first};
-use super::pack::{Entry, Pack, copies_in, is_damage};
+use super::pack::{Entry, Pack, PackList};
 use super::{CommitId, Repository};
 use crate::cancel::{self, Aside};
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// What [`Repository::pack`] leaves as it is.
 ///
@@ -72,12 +75,15 @@ pub struct PackReport {
     pub joined: usize,
     /// The number of packs that there are now.
     pub packs: usize,
+    /// The number of files that could not be deleted although all that they hold is in packs, because somebody
+    /// has them open, for example. The next run tries that again.
+    pub left: usize,
 }
 
 /// The packs that can be joined. One that is damaged is left to a repair.
-fn smallest_first(packs: &[Pack]) -> Vec<&Pack> {
-    let mut packs: Vec<&Pack> = (packs.iter())
-        .filter(|pack| !pack.trash && pack.damage().is_none())
+fn smallest_first(packs: &PackList) -> Vec<&Pack> {
+    let mut packs: Vec<&Pack> = (packs.outside())
+        .filter(|pack| pack.damage().is_none())
         .collect();
     packs.sort_by_key(|pack| pack.len());
     packs
@@ -85,7 +91,7 @@ fn smallest_first(packs: &[Pack]) -> Vec<&Pack> {
 
 /// The packs that are still there although another one says that it has all their objects with no earlier times,
 /// and that one: somebody has written them anew and could not delete them.
-fn left_over(packs: &[Pack]) -> Vec<(&Pack, &Pack)> {
+fn left_over(packs: &PackList) -> Vec<(&Pack, &Pack)> {
     let packs = smallest_first(packs);
     let left = packs.iter().enumerate().filter_map(|(i, &pack)| {
         // (Of two that are equal, one stays.)
@@ -103,7 +109,7 @@ fn left_over(packs: &[Pack]) -> Vec<(&Pack, &Pack)> {
 /// than all smaller ones together. Then every pack is more than twice as large as the next but one, and an
 /// object is copied only when its pack becomes at least twice as large. `left_over` do not count. A pack whose
 /// objects are all in another one although it is not among them is joined with that one.
-fn to_join<'a>(packs: &'a [Pack], files: usize, left_over: &[&Pack]) -> Vec<&'a Pack> {
+fn to_join<'a>(packs: &'a PackList, files: usize, left_over: &[&Pack]) -> Vec<&'a Pack> {
     let mut packs = smallest_first(packs);
     packs.retain(|pack| !left_over.iter().any(|left| std::ptr::eq(*left, *pack)));
     let (mut smaller, mut join) = (files, 0);
@@ -128,10 +134,19 @@ struct Source {
     packed: Vec<(usize, Entry)>,
 }
 
-fn delete(pack: &Path) -> io::Result<()> {
+fn delete(path: &Path) -> io::Result<()> {
     #[cfg(test)]
-    super::tests::may_delete(pack)?;
-    fs::remove_file(pack)
+    super::tests::may_delete(path)?;
+    fs::remove_file(path)
+}
+
+/// Deletes the file at `path`. If somebody has it open, it waits for that `patiently` or gives up at once: where
+/// one file cannot be deleted, thousands may be the same, and the wait is long.
+fn delete_in_time(path: &Path, patiently: bool) -> io::Result<()> {
+    match patiently {
+        true => deleting(path, || delete(path)),
+        false => delete(path),
+    }
 }
 
 impl Repository {
@@ -147,7 +162,8 @@ impl Repository {
     /// it, too, for [`Repository::repair`] to mend.
     ///
     /// Readers and writers can go on meanwhile, in this and in other processes. If this fails or is
-    /// interrupted, everything is still there. It shares its lock with garbage collections and repairs:
+    /// interrupted, everything is still there. A file that cannot be deleted is counted
+    /// ([`PackReport::left`]) and is no error. It shares its lock with garbage collections and repairs:
     /// `Locked` after the lock timeout. From the first pack on, versions of this library before 0.5
     /// refuse the repository.
     ///
@@ -168,6 +184,20 @@ impl Repository {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn pack(&self, options: &PackOptions) -> Result<PackReport> {
+        self.pack_with(options, |_| Ok::<_, Error>(()))
+    }
+
+    /// [`Repository::pack`], which calls `progress` with the number of commits that it has written into a new
+    /// pack, after each of them. Its error ends the call.
+    pub fn pack_with<E: From<Error>>(
+        &self,
+        options: &PackOptions,
+        progress: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<PackReport, E> {
+        telling(progress, |each| self.pack_in(options, each))
+    }
+
+    fn pack_in(&self, options: &PackOptions, each: &mut Progress<'_>) -> Result<PackReport> {
         let lock = LockFile::acquire(self.root.join("gc.lock"), self.lock_timeout)?;
         let lock = lock.ok_or_else(|| no_directory(&self.root))?;
         self.check()?;
@@ -184,20 +214,38 @@ impl Repository {
         // What another one has moved and could not delete.
         let trash = self.stored(Repository::trash_path)?;
         let packs = self.current_packs()?;
-        if !trash.is_empty() && !packs.is_empty() {
+        if !packs.is_empty() {
             sync_dir(&self.packs_dir())?;
         }
+        let (mut left, mut packed) = (0, 0);
         for id in trash.into_keys() {
-            let packed = copies_in(&packs, id).into_iter().find(|copy| !copy.0.trash);
-            if let Some((pack, entry)) = packed
-                && pack.read_intact(entry).is_some()
+            if let Some(time) = packs.intact_since(id) {
+                step("pack: delete");
+                held.check()?;
+                left += usize::from(!self.delete_trash(id, time, left == 0)?);
+            }
+        }
+        // Files that such a run has left, and damaged ones, are in a pack already.
+        for (id, time) in files.clone() {
+            if let Some(since) = packs.intact_since(id)
+                && (since >= time || Copies::new(self, id).is_file_damaged())
             {
                 step("pack: delete");
                 held.check()?;
-                self.delete_trash(id, entry.time())?;
+                match self.delete_file(id, since, left == 0)? {
+                    true => packed += 1,
+                    false => left += 1,
+                }
+                // (With a later time, the commit gets an intact file.)
+                if since >= time || !self.object_path(id).is_file() {
+                    files.remove(&id);
+                }
             }
         }
-        self.pack_files(files, &mut held)
+        let mut report = self.pack_files(files, &mut held, each)?;
+        report.packed += packed;
+        report.left += left;
+        Ok(report)
     }
 
     /// Joins packs if there are too many and nobody holds the lock. If that fails, all is as well as before.
@@ -211,7 +259,7 @@ impl Repository {
         if too_many()
             && let Ok(Some(lock)) = LockFile::acquire(self.root.join("gc.lock"), Duration::ZERO)
         {
-            let _ = self.pack_files(HashMap::new(), &mut Held::new(&lock));
+            let _ = self.pack_files(HashMap::new(), &mut Held::new(&lock), &mut || Ok(()));
         }
     }
 
@@ -224,7 +272,7 @@ impl Repository {
             && let Ok(files) = self.stored(Repository::object_path)
         {
             let files = files.into_iter().map(|(id, (time, _))| (id, time));
-            let packed = self.pack_files(files.collect(), &mut Held::new(&lock));
+            let packed = self.pack_files(files.collect(), &mut Held::new(&lock), &mut || Ok(()));
             packed.expect("nothing keeps a test from packing");
         }
     }
@@ -233,8 +281,9 @@ impl Repository {
     /// waits for nobody. Another pack holds all their objects intact.
     fn delete_left_over<'a>(
         &self,
-        packs: &'a [Pack],
+        packs: &'a PackList,
         held: &mut Held<'_>,
+        failed: &mut usize,
     ) -> Result<Vec<&'a Pack>> {
         let mut left = Vec::new();
         for (pack, new) in left_over(packs) {
@@ -250,8 +299,9 @@ impl Repository {
             sync_dir(&self.packs_dir())?;
             step("pack: delete");
             held.check()?;
-            if delete(&pack.path).is_ok() {
-                observe(false, &pack.path);
+            match delete(&pack.path) {
+                Ok(()) => observe(false, &pack.path),
+                Err(_) => *failed += 1,
             }
             left.push(pack);
         }
@@ -260,15 +310,16 @@ impl Repository {
 
     /// Writes `files`, objects with the times of their files, and what is in the packs to be joined into a
     /// new pack, and then deletes them.
-    fn pack_files(
+    pub(super) fn pack_files(
         &self,
         files: HashMap<CommitId, SystemTime>,
         held: &mut Held<'_>,
+        each: &mut Progress<'_>,
     ) -> Result<PackReport> {
         let packs = self.current_packs()?;
-        let left_over = self.delete_left_over(&packs, held)?;
-        let joined = to_join(&packs, files.len(), &left_over);
         let mut report = PackReport::default();
+        let left_over = self.delete_left_over(&packs, held, &mut report.left)?;
+        let joined = to_join(&packs, files.len(), &left_over);
         if !files.is_empty() || !joined.is_empty() {
             let (order, sources) = self.in_order(&files, &joined);
             // The files that are in the new pack.
@@ -281,32 +332,35 @@ impl Repository {
                         let source = &sources[id];
                         if let Some(bytes) = self.read_source(*id, source, &joined)? {
                             pack.put(*id, source.time, &bytes)?;
+                            each()?;
                             done.extend(source.file.map(|time| (*id, time)));
                         }
                     }
                     Ok(())
                 },
-            )?;
+            );
+            let written = written.map_err(|e| e.error)?;
             step("pack: written");
             if written {
                 for &(id, time) in &done {
                     step("pack: delete");
                     held.check()?;
-                    self.delete_file(id, time)?;
+                    if !self.delete_file(id, time, report.left == 0)? {
+                        report.left += 1;
+                    }
                 }
                 for pack in &joined {
                     step("pack: delete");
                     held.check()?;
-                    // One that Windows does not delete now is left over for the next time.
-                    if deleting(&pack.path, || delete(&pack.path)).is_ok() {
-                        observe(false, &pack.path);
+                    match delete_in_time(&pack.path, report.left == 0) {
+                        Ok(()) => observe(false, &pack.path),
+                        Err(_) => report.left += 1,
                     }
                 }
                 (report.packed, report.joined) = (done.len(), joined.len());
             }
         }
-        let packs = self.current_packs()?;
-        report.packs = packs.iter().filter(|pack| !pack.trash).count();
+        report.packs = self.current_packs()?.outside().count();
         Ok(report)
     }
 
@@ -386,21 +440,28 @@ impl Repository {
     }
 
     /// Deletes the file of object `id`, which is in a pack by now with `time`. If somebody has renewed
-    /// that since, the object gets a new file.
-    fn delete_file(&self, id: CommitId, time: SystemTime) -> Result<()> {
+    /// that since, the object gets a new file. `false` if the file cannot be deleted; `patiently` waits for
+    /// others that have it open.
+    fn delete_file(&self, id: CommitId, time: SystemTime, patiently: bool) -> Result<bool> {
         let _finish = Aside::new();
         let (from, to) = (self.object_path(id), self.trash_path(id));
-        match retrying(&from, || fs::rename(&from, &to)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            moved => moved.map_err(|e| io_error(&from, e))?,
+        let moved = match patiently {
+            true => retrying(&from, || fs::rename(&from, &to)),
+            false => fs::rename(&from, &to),
+        };
+        match moved {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(_) => return Ok(false),
+            Ok(()) => {}
         }
         observe(true, &to);
         step("pack: moved");
-        self.delete_trash(id, time)
+        self.delete_trash(id, time, patiently)
     }
 
-    /// Deletes the file of object `id` in the trash, which is in a pack by now with `time`.
-    fn delete_trash(&self, id: CommitId, time: SystemTime) -> Result<()> {
+    /// Deletes the file of object `id` in the trash, which is in a pack by now with `time`. The
+    /// rest is as for [`Repository::delete_file`].
+    fn delete_trash(&self, id: CommitId, time: SystemTime, patiently: bool) -> Result<bool> {
         let _finish = Aside::new();
         let to = self.trash_path(id);
         if let Some((now, _)) = time_and_size(&to)?
@@ -409,12 +470,12 @@ impl Repository {
             self.keep_time(id, now)?;
         }
         step("pack: compared");
-        match deleting(&to, || fs::remove_file(&to)) {
+        match delete_in_time(&to, patiently) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            deleted => deleted.map_err(|e| io_error(&to, e))?,
+            Err(_) => return Ok(false),
+            Ok(()) => observe(false, &to),
         }
-        observe(false, &to);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -529,6 +590,28 @@ mod tests {
         packs[0].path.clone()
     }
 
+    /// One file that cannot be deleted does not stop the others, and is not packed again. A damaged file goes, too,
+    /// if a pack has its commit.
+    #[test]
+    fn packing_goes_on_when_a_file_cannot_be_deleted() {
+        let mut scene = Scene::new("pack-goes-on");
+        scene.packed = false;
+        let repo = scene.repository();
+        let trash = repo.trash_path(scene.old.commit_id());
+        let report = undeletable(&trash, || pack(&repo).unwrap());
+        assert_eq!((report.left, report.packs), (1, 1));
+        assert!(repo.stored(Repository::object_path).unwrap().is_empty());
+        let packed = only_pack(&repo);
+        let object = repo.object_path(scene.old.commit_id());
+        fs::write(&object, "damaged").unwrap();
+        set_age(&object, HOUR * 24 * 365);
+        let report = pack(&repo).unwrap();
+        assert_eq!((report.left, report.packs), (0, 1));
+        assert_eq!(only_pack(&repo), packed);
+        assert!(!object.exists() && !trash.exists());
+        assert!(repo.verify_all().unwrap().is_ok());
+    }
+
     /// What is there after a file could not be deleted, because on Windows somebody has it open.
     #[test]
     fn what_could_not_be_deleted_is_deleted_by_the_next_run() {
@@ -632,7 +715,8 @@ mod tests {
         fs::write(&old, kept).unwrap();
         let packs = open(&repo).current_packs().unwrap();
         let root = line[0].commit_id();
-        let (pack_of_root, at) = copies_in(&packs, root)
+        let (pack_of_root, at) = packs
+            .copies(root)
             .into_iter()
             .find(|copy| copy.0.path != old)
             .unwrap();

@@ -49,10 +49,55 @@ fn temp_path(path: &Path) -> PathBuf {
     path.with_file_name(unique)
 }
 
+/// A temporary file that this process has created. It is deleted unless it gets another name.
+pub(super) struct Unfinished(Option<PathBuf>);
+
+impl Unfinished {
+    pub(super) fn create(path: &Path) -> io::Result<(Unfinished, fs::File)> {
+        let (tmp, file) = create_temp(path)?;
+        Ok((Unfinished(Some(tmp)), file))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        self.0.as_deref().expect("it has not been renamed")
+    }
+
+    /// Calls `rename` with its path, as often as [`retrying`] does. `None` if a garbage collection has deleted
+    /// it meanwhile: then its writer begins again.
+    pub(super) fn rename<T>(
+        &self,
+        turns: &mut Turns,
+        mut rename: impl FnMut(&Path) -> io::Result<T>,
+    ) -> Option<io::Result<T>> {
+        let tmp = self.path();
+        match retrying(tmp, || rename(tmp)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !tmp.exists() && turns.again() => None,
+            renamed => Some(renamed),
+        }
+    }
+
+    /// It has its other name.
+    pub(super) fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if super::tests::KILLED.get() {
+            return;
+        }
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Creates a new temporary file next to `path`, trying other names while one is taken (by
 /// another writer, or a stale file); returns its path and the open file. A name that is taken is
 /// never touched.
-pub(super) fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
+fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
     let mut turns = Turns::new();
     loop {
         #[cfg(test)]
@@ -89,6 +134,11 @@ pub(super) fn is_lost(raw_os_error: Option<i32>) -> bool {
         &[5] // EIO
     };
     raw_os_error.is_some_and(|code| codes.contains(&code))
+}
+
+/// Whether the error says something about what is in a file, and not about the access to it.
+pub(super) fn is_damage(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::UnexpectedEof || is_lost(e.raw_os_error())
 }
 
 /// How long the deletion of a file can take.
@@ -251,6 +301,12 @@ impl Unwritten {
             error: io_error(path, e),
         }
     }
+
+    /// Whether this user may not write there.
+    pub(super) fn is_denied(&self) -> bool {
+        use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+        matches!(self.kind, Some(PermissionDenied | ReadOnlyFilesystem))
+    }
 }
 
 impl From<Error> for Unwritten {
@@ -272,38 +328,32 @@ pub(super) fn try_write_atomic(
     let dir = parent_dir(path);
     let mut turns = Turns::new();
     loop {
-        // Only a temporary file this call created is ever removed.
-        let (tmp, mut file) = create_temp(path).map_err(|e| Unwritten::new(dir, e))?;
+        let (tmp, mut file) = Unfinished::create(path).map_err(|e| Unwritten::new(dir, e))?;
         #[cfg(test)]
         super::tests::step("write: begun");
-        let written = ready().map_err(Unwritten::from).and_then(|()| {
-            #[cfg(test)]
-            super::tests::step("write: ready");
-            let written = file.write_all(data).and_then(|()| {
-                if let Some(time) = time {
-                    file.set_modified(time)?;
-                } else if cfg!(not(unix)) && !keep_existing {
-                    // Readers tell it from the file it replaces by this time (see [`RefFile`]). The
-                    // file system takes it from a clock that stands still for milliseconds.
-                    let _ = file.set_modified(SystemTime::now());
-                }
-                flush(&file)
-            });
-            written.map_err(|e| Unwritten::new(&tmp, e))
+        ready()?;
+        #[cfg(test)]
+        super::tests::step("write: ready");
+        let written = file.write_all(data).and_then(|()| {
+            if let Some(time) = time {
+                file.set_modified(time)?;
+            } else if cfg!(not(unix)) && !keep_existing {
+                // Readers tell it from the file it replaces by this time (see [`RefFile`]). The
+                // file system takes it from a clock that stands still for milliseconds.
+                let _ = file.set_modified(SystemTime::now());
+            }
+            flush(&file)
         });
+        written.map_err(|e| Unwritten::new(tmp.path(), e))?;
         drop(file);
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        let renamed = retrying(&tmp, || {
+        let renamed = tmp.rename(&mut turns, |tmp| {
             if keep_existing && path.exists() {
                 return Ok(Ok(false));
             }
             if let Err(e) = last() {
                 return Ok(Err(Unwritten::from(e)));
             }
-            match fs::rename(&tmp, path) {
+            match fs::rename(tmp, path) {
                 // Windows only says that the access is denied, as it does for other reasons.
                 Err(_) if path.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
                 // It denies for good to replace a file that is read-only.
@@ -312,27 +362,17 @@ pub(super) fn try_write_atomic(
             }
         });
         match renamed {
-            Ok(Ok(true)) => {
+            None => {}
+            Some(Ok(Ok(true))) => {
+                tmp.done();
                 #[cfg(test)]
                 super::tests::observe(super::tests::Event::Renamed(path.to_path_buf()));
                 break;
             }
-            Ok(Ok(false)) => {
-                let _ = fs::remove_file(&tmp);
-                break;
-            }
-            Ok(Err(e)) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !tmp.exists() && turns.again() => {}
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                return match e.kind() {
-                    io::ErrorKind::IsADirectory => Ok(false),
-                    _ => Err(Unwritten::new(path, e)),
-                };
-            }
+            Some(Ok(Ok(false))) => break,
+            Some(Ok(Err(e))) => return Err(e),
+            Some(Err(e)) if e.kind() == io::ErrorKind::IsADirectory => return Ok(false),
+            Some(Err(e)) => return Err(Unwritten::new(path, e)),
         }
     }
     #[cfg(test)]

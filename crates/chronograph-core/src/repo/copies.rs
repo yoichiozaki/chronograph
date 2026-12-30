@@ -9,9 +9,9 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::files::{io_error, read_retrying};
+use super::files::{io_error, is_damage, read_retrying};
 use super::object::{read_header, sha256};
-use super::pack::{Entry, Pack, copies_in, is_damage, same_packs};
+use super::pack::{Entry, Pack, PackList};
 use super::{COLLECTED_ATTEMPTS, CommitId, Repository};
 use crate::error::{Error, Result};
 
@@ -56,7 +56,7 @@ impl Stored<'_> {
 pub(super) struct Copies<'a> {
     repo: &'a Repository,
     id: CommitId,
-    packs: Option<&'a Arc<Vec<Pack>>>,
+    packs: Option<&'a Arc<PackList>>,
 }
 
 impl<'a> Copies<'a> {
@@ -69,7 +69,7 @@ impl<'a> Copies<'a> {
     }
 
     /// Looks in no other packs than these, if the caller knows them.
-    pub(super) fn with_packs(self, packs: Option<&'a Arc<Vec<Pack>>>) -> Self {
+    pub(super) fn with_packs(self, packs: Option<&'a Arc<PackList>>) -> Self {
         Copies { packs, ..self }
     }
 
@@ -81,7 +81,7 @@ impl<'a> Copies<'a> {
         mut look: impl FnMut(Stored<'_>, bool) -> Option<T>,
     ) -> Result<Option<T>> {
         let object = self.repo.object_path(self.id);
-        let mut before = None;
+        let mut before: Option<Arc<PackList>> = None;
         for _ in 0..COLLECTED_ATTEMPTS {
             if let Some(found) = look(Stored::File(&object), false) {
                 return Ok(Some(found));
@@ -90,20 +90,18 @@ impl<'a> Copies<'a> {
                 Some(packs) => packs.clone(),
                 None => self.repo.packs_with(self.id)?,
             };
-            let copies = copies_in(&packs, self.id);
-            let packed = |trash| copies.iter().filter(move |copy| copy.0.trash == trash);
-            for &(pack, at) in packed(false) {
+            for (pack, at) in packs.copies_outside(self.id) {
                 if let Some(found) = look(Stored::Packed(pack, at), false) {
                     return Ok(Some(found));
                 }
             }
-            if same_packs(before.as_ref(), &packs) {
+            if before.is_some_and(|before| packs.is_as(&before)) {
                 break;
             }
             if let Some(found) = look(Stored::File(&self.repo.trash_path(self.id)), true) {
                 return Ok(Some(found));
             }
-            for &(pack, at) in packed(true) {
+            for (pack, at) in packs.copies(self.id).filter(|copy| copy.0.trash) {
                 if let Some(found) = look(Stored::Packed(pack, at), true) {
                     return Ok(Some(found));
                 }
@@ -111,6 +109,15 @@ impl<'a> Copies<'a> {
             before = Some(packs);
         }
         Ok(None)
+    }
+
+    /// Whether what is in the file of its own is not the object.
+    pub(super) fn is_file_damaged(&self) -> bool {
+        let path = self.repo.object_path(self.id);
+        match read_retrying(&path) {
+            Ok(bytes) => sha256(&bytes) != self.id.0,
+            Err(e) => is_damage(&e),
+        }
     }
 
     /// Whether there are copies outside of the trash, but none of them is intact. Reads them in full. One that

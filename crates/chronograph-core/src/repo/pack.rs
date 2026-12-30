@@ -29,14 +29,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::copies::Turns;
 use super::files::{
-    create_temp, entries_in, flush, io_error, is_lost, no_directory, reading, retrying, sync_dir,
-    try_create_dirs, write_atomic,
+    Unfinished, Unwritten, entries_in, flush, io_error, is_damage, no_directory, reading, retrying,
+    sync_dir, try_create_dirs, try_write_atomic,
 };
 use super::object::{LONGEST_HEADER, OBJECT_MAGIC, decode_object, sha256};
 use super::{CommitId, MARKER, MARKER_TEXT, PACKS_TEXT, Repository};
@@ -171,11 +172,6 @@ fn read_part(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
         file.read_exact(&mut data)?;
         Ok(data)
     })
-}
-
-/// Whether the error says something about what is in a file, and not about the access to it.
-pub(super) fn is_damage(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::UnexpectedEof || is_lost(e.raw_os_error())
 }
 
 /// What is known about the file of a pack.
@@ -519,51 +515,93 @@ impl Pack {
 
     /// What its file is called after a move into the trash.
     pub(super) fn trash_path(&self) -> PathBuf {
-        self.path.with_extension(format!("{EXTENSION}.trash"))
+        self.path.with_file_name(file_name(&self.name, true))
     }
 }
 
 /// The packs that a handle knows, if it has looked.
 #[derive(Default)]
-pub(super) struct Packs(Mutex<Option<Arc<Vec<Pack>>>>);
+pub(super) struct Packs(Mutex<Option<Arc<PackList>>>);
 
-/// The copies of object `id` in `packs`, those outside of the trash first.
-pub(super) fn copies_in(packs: &[Pack], id: CommitId) -> Vec<(&Pack, Entry)> {
-    let copies = packs.iter().filter_map(|pack| Some((pack, pack.find(id)?)));
-    let mut copies: Vec<_> = copies.collect();
-    copies.sort_by_key(|(pack, _)| pack.trash);
-    copies
-}
+/// The packs of a repository at one moment, sorted by name.
+#[derive(Default)]
+pub(super) struct PackList(Vec<Pack>);
 
-/// Whether one of `packs` outside of the trash, other than `pack`, holds the object that `pack` has at
-/// `entry`, intact and with no earlier time. So it is after somebody has written `pack` anew and could not
-/// delete it.
-pub(super) fn is_in_another(packs: &[Pack], pack: &Pack, entry: Entry) -> bool {
-    copies_in(packs, entry.id).into_iter().any(|(other, copy)| {
-        !other.trash
-            && other.name != pack.name
-            && other.damage().is_none()
-            && copy.time >= entry.time
-            && other.read_intact(copy).is_some()
-    })
-}
+impl Deref for PackList {
+    type Target = [Pack];
 
-/// The temporary file of a pack, deleted if its writer is stopped.
-struct Unfinished(Option<PathBuf>);
-
-impl Drop for Unfinished {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_file(path);
-        }
+    fn deref(&self) -> &[Pack] {
+        &self.0
     }
 }
 
-/// Whether no pack has come, moved or gone between two looks. Only then what was in none of them, and nowhere
-/// else in between, is not stored.
-pub(super) fn same_packs(before: Option<&Arc<Vec<Pack>>>, now: &[Pack]) -> bool {
-    let key = |pack: &Pack| (pack.name.clone(), pack.trash);
-    before.is_some_and(|before| before.iter().map(key).eq(now.iter().map(key)))
+impl PackList {
+    /// The packs outside of the trash.
+    pub(super) fn outside(&self) -> impl Iterator<Item = &Pack> {
+        self.iter().filter(|pack| !pack.trash)
+    }
+
+    /// The packs in the trash.
+    pub(super) fn trash(&self) -> impl Iterator<Item = &Pack> {
+        self.iter().filter(|pack| pack.trash)
+    }
+
+    /// The latest time of object `id` in a pack outside of the trash that holds it intact.
+    pub(super) fn intact_since(&self, id: CommitId) -> Option<SystemTime> {
+        let intact = |(pack, at): &(&Pack, Entry)| pack.read_intact(*at).is_some();
+        let times = self.copies_outside(id).filter(intact);
+        times.map(|(_, at)| at.time()).max()
+    }
+
+    /// The copies of object `id`, those outside of the trash first.
+    pub(super) fn copies(&self, id: CommitId) -> impl Iterator<Item = (&Pack, Entry)> {
+        let trash = self.trash().filter_map(move |p| Some((p, p.find(id)?)));
+        self.copies_outside(id).chain(trash)
+    }
+
+    /// The copies of object `id` outside of the trash.
+    pub(super) fn copies_outside(&self, id: CommitId) -> impl Iterator<Item = (&Pack, Entry)> {
+        self.outside().filter_map(move |p| Some((p, p.find(id)?)))
+    }
+
+    /// Whether a pack outside of the trash holds object `id`.
+    pub(super) fn has(&self, id: CommitId) -> bool {
+        self.copies_outside(id).next().is_some()
+    }
+
+    /// Whether a pack outside of the trash, other than `pack`, holds the object that `pack` has at
+    /// `entry`, intact and with no earlier time. So it is after somebody has written `pack` anew and could not
+    /// delete it.
+    pub(super) fn has_in_another(&self, pack: &Pack, entry: Entry) -> bool {
+        self.copies_outside(entry.id).any(|(other, copy)| {
+            other.name != pack.name
+                && other.damage().is_none()
+                && copy.time >= entry.time
+                && other.read_intact(copy).is_some()
+        })
+    }
+
+    /// Whether no pack has come, moved or gone since `before`. Only then what was in none of them, and nowhere
+    /// else in between, is not stored.
+    pub(super) fn is_as(&self, before: &PackList) -> bool {
+        let key = |pack: &Pack| (pack.name.clone(), pack.trash);
+        before.iter().map(key).eq(self.iter().map(key))
+    }
+}
+
+/// What the file of the pack called `name` is called, in the trash or outside.
+fn file_name(name: &str, trash: bool) -> String {
+    let end = if trash { ".trash" } else { "" };
+    format!("{name}.{EXTENSION}{end}")
+}
+
+/// The name of the pack whose file is called `file`, and whether it is in the trash; `None` if that is no pack.
+fn pack_name(file: &str) -> Option<(String, bool)> {
+    let (name, _) = file.split_once('.').filter(|(name, _)| name.len() == 32)?;
+    let trash = [false, true]
+        .into_iter()
+        .find(|&t| file_name(name, t) == file)?;
+    Some((name.to_owned(), trash))
 }
 
 /// A pack that is being written.
@@ -585,7 +623,8 @@ impl PackWriter<'_> {
         Ok(())
     }
 
-    /// Adds object `id`, stored at `time` or else now, unless the pack has it.
+    /// Adds object `id`, stored at `time` or else now, unless the pack has it. A clock that was ahead may have
+    /// given it a time in the future, with which it would be young for as long as that is: that becomes now.
     pub(super) fn put(
         &mut self,
         id: CommitId,
@@ -596,11 +635,12 @@ impl PackWriter<'_> {
         if !self.known.insert(id) {
             return Ok(());
         }
+        let now = self.begun.0 + self.begun.1.elapsed();
         let entry = Entry {
             id,
             at: self.at + RECORD,
             len: bytes.len() as u64,
-            time: nanoseconds(time.unwrap_or_else(|| self.begun.0 + self.begun.1.elapsed())),
+            time: nanoseconds(time.map_or(now, |time| time.min(now))),
         };
         self.write(&entry.record())?;
         self.write(bytes)?;
@@ -630,13 +670,13 @@ impl Repository {
         self.root.join("packs")
     }
 
-    fn known_packs(&self) -> Option<Arc<Vec<Pack>>> {
+    fn known_packs(&self) -> Option<Arc<PackList>> {
         let known = self.packs.0.lock();
         known.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The packs that this handle has seen last, without a look for new ones.
-    pub(super) fn packs_at_hand(&self) -> Result<Arc<Vec<Pack>>> {
+    pub(super) fn packs_at_hand(&self) -> Result<Arc<PackList>> {
         self.known_packs().map_or_else(|| self.current_packs(), Ok)
     }
 
@@ -658,14 +698,12 @@ impl Repository {
             let mut names = Vec::new();
             for (name, is_dir) in entries_in(&dir).map_err(|e| io_error(&dir, e))? {
                 let name = name.to_string_lossy();
-                if let Some((stem, end)) = name.split_once('.')
+                if let Some(pack) = pack_name(&name)
                     && !is_dir
-                    && stem.len() == 32
-                    && let Some(trash) = [EXTENSION, "pack.trash"].iter().position(|e| *e == end)
                     // One that is deleted can still be in the list there.
                     && (cfg!(not(windows)) || dir.join(&*name).exists())
                 {
-                    names.push((stem.to_owned(), trash == 1));
+                    names.push(pack);
                 }
             }
             names.sort_unstable();
@@ -678,7 +716,7 @@ impl Repository {
     }
 
     /// The packs that there are now.
-    pub(super) fn current_packs(&self) -> Result<Arc<Vec<Pack>>> {
+    pub(super) fn current_packs(&self) -> Result<Arc<PackList>> {
         let mut turns = Turns::new();
         // What could not be opened, although it was in this list.
         let mut failed: Option<(Vec<(String, bool)>, Error)> = None;
@@ -702,35 +740,27 @@ impl Repository {
             }
             let mut packs = Vec::with_capacity(names.len());
             for (name, trash) in names.iter().cloned() {
-                let path = self.packs_dir().join(&name).with_extension(EXTENSION);
+                let path = self.packs_dir().join(file_name(&name, trash));
                 let known = known.iter().find(|pack| pack.name == name);
-                let mut pack = Pack {
+                packs.push(Pack {
                     content: match known {
                         Some(pack) => pack.content.clone(),
-                        None => {
-                            let end = if trash { "pack.trash" } else { EXTENSION };
-                            let path = path.with_extension(end);
-                            match Content::open(&path) {
-                                Ok(content) => Arc::new(content),
-                                // Replaced or moved meanwhile.
-                                Err(e @ Error::Io { .. }) if !path.exists() => {
-                                    failed = Some((names, e));
-                                    continue 'again;
-                                }
-                                Err(e) => return Err(e),
+                        None => match Content::open(&path) {
+                            Ok(content) => Arc::new(content),
+                            // Replaced or moved meanwhile.
+                            Err(e @ Error::Io { .. }) if !path.exists() => {
+                                failed = Some((names, e));
+                                continue 'again;
                             }
-                        }
+                            Err(e) => return Err(e),
+                        },
                     },
                     name,
                     path,
                     trash,
-                };
-                if trash {
-                    pack.path = pack.trash_path();
-                }
-                packs.push(pack);
+                });
             }
-            let packs = Arc::new(packs);
+            let packs = Arc::new(PackList(packs));
             let known = self.packs.0.lock();
             *known.unwrap_or_else(PoisonError::into_inner) = Some(packs.clone());
             return Ok(packs);
@@ -739,11 +769,9 @@ impl Repository {
 
     /// Packs among which the copies of object `id` are: those that this handle knows if one of them holds it
     /// outside of the trash and is still there, otherwise all that there are.
-    pub(super) fn packs_with(&self, id: CommitId) -> Result<Arc<Vec<Pack>>> {
+    pub(super) fn packs_with(&self, id: CommitId) -> Result<Arc<PackList>> {
         let known = self.known_packs().unwrap_or_default();
-        let copies = copies_in(&known, id);
-        if copies.first().is_some_and(|(p, _)| !p.trash) && copies.iter().all(|c| c.0.path.exists())
-        {
+        if known.has(id) && known.copies(id).all(|(pack, _)| pack.path.exists()) {
             return Ok(known);
         }
         self.current_packs()
@@ -751,17 +779,17 @@ impl Repository {
 
     /// Whether a pack outside of the trash holds object `id`.
     pub(super) fn is_packed(&self, id: CommitId) -> Result<bool> {
-        let packs = self.packs_with(id)?;
-        Ok(copies_in(&packs, id).first().is_some_and(|(p, _)| !p.trash))
+        Ok(self.packs_with(id)?.has(id))
     }
 
     /// Tells versions of the library that do not know packs to keep their hands off.
-    fn allow_packs(&self) -> Result<()> {
+    fn allow_packs(&self) -> std::result::Result<(), Unwritten> {
         self.check()?;
         let marker = self.root.join(MARKER);
         let text = retrying(&marker, || fs::read_to_string(&marker));
         if text.map_err(|e| io_error(&marker, e))? == MARKER_TEXT {
-            write_atomic(&marker, PACKS_TEXT.as_bytes(), false, || Ok(()), || Ok(()))?;
+            let text = PACKS_TEXT.as_bytes();
+            try_write_atomic(&marker, text, false, None, || Ok(()), || Ok(()))?;
         }
         Ok(())
     }
@@ -774,19 +802,19 @@ impl Repository {
         &self,
         ready: impl Fn() -> Result<()>,
         mut fill: impl FnMut(&mut PackWriter<'_>) -> Result<()>,
-    ) -> Result<bool> {
+    ) -> std::result::Result<bool, Unwritten> {
         self.allow_packs()?;
         let objects = self.root.join("objects");
         if !objects.is_dir() {
-            return Err(no_directory(&objects));
+            return Err(no_directory(&objects).into());
         }
         let dir = self.packs_dir();
-        try_create_dirs(&dir, &self.root).map_err(|(at, e)| io_error(at, e))?;
+        try_create_dirs(&dir, &self.root).map_err(|(at, e)| Unwritten::new(at, e))?;
         let mut turns = Turns::new();
         loop {
             let aside = Aside::new(); // Nothing stops this before it is known what to delete.
-            let (tmp, file) = create_temp(&dir.join(EXTENSION)).map_err(|e| io_error(&dir, e))?;
-            let mut unfinished = Unfinished(Some(tmp.clone()));
+            let created = Unfinished::create(&dir.join(EXTENSION));
+            let (tmp, file) = created.map_err(|e| Unwritten::new(&dir, e))?;
             drop(aside);
             #[cfg(test)]
             super::tests::step("write: begun");
@@ -796,7 +824,7 @@ impl Repository {
             let begun = file.metadata().and_then(|m| m.modified());
             let begun = begun.unwrap_or_else(|_| SystemTime::now());
             let mut pack = PackWriter {
-                path: &tmp,
+                path: tmp.path(),
                 out: BufWriter::with_capacity(LONGEST, &file),
                 at: 0,
                 entries: Vec::new(),
@@ -812,16 +840,14 @@ impl Repository {
             let _finish = Aside::new();
             pack.finish()?;
             drop(file);
-            let name = format!("{}{:?}", tmp.display(), SystemTime::now());
+            let name = format!("{}{:?}", tmp.path().display(), SystemTime::now());
             let name = &hex(&sha256(name.as_bytes()))[..32];
-            let path = dir.join(name).with_extension(EXTENSION);
-            match retrying(&tmp, || fs::rename(&tmp, &path)) {
-                Ok(()) => unfinished.0 = None,
-                Err(e) if e.kind() == io::ErrorKind::NotFound && !tmp.exists() && turns.again() => {
-                    continue;
-                }
-                Err(e) => return Err(io_error(&path, e)),
+            let path = dir.join(file_name(name, false));
+            match tmp.rename(&mut turns, |tmp| fs::rename(tmp, &path)) {
+                None => continue,
+                Some(renamed) => renamed.map_err(|e| Unwritten::new(&path, e))?,
             }
+            tmp.done();
             #[cfg(test)]
             super::tests::observe(super::tests::Event::Renamed(path));
             #[cfg(test)]

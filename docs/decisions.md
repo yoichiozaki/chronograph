@@ -4088,6 +4088,16 @@ order.
        from one that had missed one of them. If the copies differ, the intact one counts, wherever it is.
      - **What begins again because others move files has an end.** After a hundred turns there is an error with the name of the file: a state that
        nobody has thought of must not become an endless loop with a lock in its hands.
+     - **`gc` works in rounds** (#966). The first one deletes files, packs that are garbage as a whole, and what is in the trash. Each later one
+       writes one pack anew, the one with the least to keep first, and deletes the old one before the next begins. What garbage in a pack that
+       still waits builds on waits with it, so every commit outside of the trash has its history, wherever a collection stops. Before,
+       all packs were written first, and a full disk stayed full.
+     - **A collection deletes nothing that it has not listed when it began.** It takes the packs from one list. A second look between two
+       steps found a pack that somebody had written meanwhile, knew nothing of its commits, and would have deleted it.
+     - **Who may not write into `packs` writes files.** The directory belongs to whoever writes the first pack, perhaps an administrator. A
+       `publish` of 64 commits must not fail for that, and only takes longer.
+     - **`repair` mends what refs reach, and no refs.** What no ref reaches may be garbage, and `verify(unreachable=True)` names it.
+       Where a damaged ref has stood nobody knows for sure, so its owner sets it again.
      - Rejected: packing by itself after every so many commits (a `publish` would sometimes take seconds, in a process that did not ask for
        it), a file per ref (commits belong to many), a database file (a lock for every reader, or a dependency).
 136. **Clients speak TLS with a library that is there already, and servers can refuse a push (0.5, #957).**

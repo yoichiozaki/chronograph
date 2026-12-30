@@ -240,6 +240,9 @@ impl Case {
 
     fn report(&self, report: VerifyReport) -> String {
         let mut text = format!("{} intact", report.intact);
+        for (name, _) in report.damaged_refs {
+            text += &format!(", damaged ref {name}");
+        }
         let mut tell = |what: &str, ids: Vec<CommitId>| {
             if !ids.is_empty() {
                 text += &format!(", {what} {}", self.commits.names(ids));
@@ -302,8 +305,11 @@ const MENDS: &[&str] = &[
     "repair",
     "repair, from nothing",
     "repair_from",
+    "repair_with",
+    "repair_from_with",
     "gc",
     "gc without a minimum age",
+    "gc_with",
 ];
 
 /// The rows that follow the link of a commit without reading all of it.
@@ -687,6 +693,23 @@ const ROWS: &[Row] = &[
         "2 intact, missing b, main lacks b, told: true",
     ),
     row(
+        "verify_all",
+        |c| c.repo.verify_all().map(|r| c.report(r)),
+        "3 intact, missing b, main lacks b",
+    ),
+    row(
+        "verify_all_with",
+        |c| {
+            let mut told = 0;
+            let report = c.repo.verify_all_with(|_| {
+                told += 1;
+                Ok::<_, Error>(())
+            });
+            report.map(|r| format!("{}, told: {}", c.report(r), told > 0))
+        },
+        "3 intact, missing b, main lacks b, told: true",
+    ),
+    row(
         "repair",
         |c| {
             let report = c.repo.repair(&c.other)?;
@@ -709,6 +732,30 @@ const ROWS: &[Row] = &[
             Ok(c.report(report.left))
         },
         "3 intact -> abcg; main=c side=a; 3 intact",
+    ),
+    row(
+        "repair_with",
+        |c| {
+            let mut told = 0;
+            let report = c.repo.repair_with(&c.other, |_| {
+                told += 1;
+                Ok::<_, Error>(())
+            })?;
+            Ok(format!("{}, told: {}", c.report(report.left), told > 0))
+        },
+        "3 intact, told: true -> abcg; main=c side=a; 3 intact",
+    ),
+    row(
+        "repair_from_with",
+        |c| {
+            let mut told = 0;
+            let report = c.repo.repair_from_with(c.commits.get("c"), |_| {
+                told += 1;
+                Ok::<_, Error>(())
+            })?;
+            Ok(format!("{}, told: {}", c.report(report.left), told > 0))
+        },
+        "3 intact, told: true -> abcg; main=c side=a; 3 intact",
     ),
     row(
         "gc",
@@ -747,8 +794,30 @@ const ROWS: &[Row] = &[
         "CommitNotFound(b)",
     ),
     row(
+        "gc_with",
+        |c| {
+            let report = c.repo.gc_with(&GcOptions::new(), |_| Ok::<_, Error>(()))?;
+            let removed = c.commits.names(report.removed);
+            Ok(format!(
+                "{} reachable, {} recent, {removed} removed",
+                report.reachable, report.recent
+            ))
+        },
+        "CommitNotFound(b)",
+    ),
+    row(
         "pack",
         |c| c.repo.pack(&PackOptions::new()).map(|_| "".into()),
+        "",
+    ),
+    row(
+        "pack_with",
+        |c| {
+            let done = c
+                .repo
+                .pack_with(&PackOptions::new(), |_| Ok::<_, Error>(()));
+            done.map(|_| "".into())
+        },
         "",
     ),
 ];
