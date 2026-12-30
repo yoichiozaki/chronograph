@@ -2,7 +2,7 @@
 
 use chronograph_core as core;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyDict, PyList, PyString};
 
 use crate::{cancel, cannot_pickle};
 
@@ -100,8 +100,8 @@ record! {
 
         /// The IDs of the commits deleted, sorted.
         #[getter]
-        fn removed(&self) -> Vec<String> {
-            self.inner.removed.iter().map(ToString::to_string).collect()
+        fn removed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+            cancel::list(py, self.inner.removed.iter().map(ToString::to_string))
         }
 
         /// The size of the deleted commits on disk.
@@ -214,8 +214,8 @@ record! {
 
         /// The IDs of the commits that are not stored although a commit or a ref leads to them, sorted.
         #[getter]
-        fn missing(&self) -> Vec<String> {
-            self.inner.missing.iter().map(ToString::to_string).collect()
+        fn missing<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+            cancel::list(py, self.inner.missing.iter().map(ToString::to_string))
         }
 
         /// The IDs of the commits whose files are damaged, sorted, each with what is wrong with it.
@@ -278,15 +278,15 @@ record! {
     impl PyRepairReport {
         /// The IDs of the commits whose files were put back or replaced, sorted.
         #[getter]
-        fn mended(&self) -> Vec<String> {
-            self.inner.mended.iter().map(ToString::to_string).collect()
+        fn mended<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+            cancel::list(py, self.inner.mended.iter().map(ToString::to_string))
         }
 
         /// The names of the files among ``VerifyReport.files`` that were replaced, sorted. A pack is replaced by
         /// one with another name.
         #[getter]
-        fn files(&self) -> Vec<&str> {
-            self.inner.files.iter().map(String::as_str).collect()
+        fn files<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+            cancel::list(py, self.inner.files.iter().map(String::as_str))
         }
 
         /// What ``Repository.verify`` finds now: the commits that the source does not have intact, either.

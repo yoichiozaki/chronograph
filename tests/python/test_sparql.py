@@ -752,6 +752,42 @@ class Queries(unittest.TestCase):
         with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
             sparql.query(near, silent, service=cancelling)
 
+    def test_silent_does_not_hide_a_signal_while_an_error_is_told(self) -> None:
+        """A signal can arrive in any call of ``__str__``, which may fail by itself as well."""
+
+        class OwnError(Exception):
+            def __init__(self, *outcomes: BaseException | None) -> None:
+                self.outcomes = list(outcomes)
+
+            def __str__(self) -> str:
+                outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
+                if outcome is not None:
+                    raise outcome
+                return "no route"
+
+        s, silent = rdf.parse("", "nt"), "SELECT * { SERVICE SILENT <urn:f> {} }"
+        fails = LookupError("no text")
+        cases: dict[str, tuple[tuple[BaseException | None, ...], BaseException | None]] = {
+            "none": ((None,), None),
+            "none, and no text": ((fails,), None),
+        }
+        for signal in (KeyboardInterrupt("signal"), TimeoutError("signal")):
+            for text in (None, fails):
+                cases[f"{signal!r} at first, then {text!r}"] = (signal, text), signal
+            cases[f"{signal!r} at the second attempt"] = (fails, signal, fails), signal
+        for name, (outcomes, expected) in cases.items():
+
+            def function(*_: object, outcomes: tuple[BaseException | None, ...] = outcomes) -> Any:
+                raise OwnError(*outcomes)
+
+            with self.subTest(name):
+                if expected is None:
+                    self.assertEqual(len(_solutions(sparql.query(s, silent, service=function))), 1)
+                else:
+                    with self.assertRaises(type(expected)) as caught:
+                        sparql.query(s, silent, service=function)
+                    self.assertIs(caught.exception, expected)
+
     def test_silent_does_not_hide_a_computation_that_the_function_stopped(self) -> None:
         s = rdf.parse("", "nt")
 

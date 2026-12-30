@@ -20,6 +20,12 @@ pub trait Connector: Send + Sync {
     /// are worth another attempt; all others end the request. A certificate that is refused must be
     /// one of the others.
     fn connect(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn Connection>>;
+
+    /// Told of the error of an attempt on the thread that waits for the connection, which is not always
+    /// the one that made it. What it returns counts: by default, the same error.
+    fn failed(&self, error: io::Error) -> io::Error {
+        error
+    }
 }
 
 /// A connection that a [`Connector`] has opened.

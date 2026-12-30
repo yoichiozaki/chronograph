@@ -351,10 +351,12 @@ impl RemoteRepository {
         } else {
             attempt()
         };
-        stream.map_err(|e| match Failure::io(&self.url(), e) {
-            Failure::Broken(e) => Failure::Unsent(e),
-            other => other,
-        })
+        stream.map_err(
+            |e| match Failure::io(&self.url(), self.connector.failed(e)) {
+                Failure::Broken(e) => Failure::Unsent(e),
+                other => other,
+            },
+        )
     }
 
     /// The connection used last of those that are kept, unless it is too old or has ended, or something has

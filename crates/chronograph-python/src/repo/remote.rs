@@ -25,7 +25,7 @@ use crate::{IntoPyResult, arg};
 /// reports (NotFastForwardError, CommitNotFoundError, ...) are raised as such. A certificate
 /// that is refused is a RepositoryError, too, with the reason. Creating one
 /// does not connect. The connection of a request stays open for the next one within 10 seconds, until the
-/// object goes. Pickles with its URL, token and timeout; the token is in the pickle in plain
+/// object goes; at most four wait at a time. A copy has the same ``context`` and connections of its own. Pickles with its URL, token and timeout; the token is in the pickle in plain
 /// text, so keep it as secret as the token itself. With a ``context``, it cannot be pickled.
 #[pyclass(name = "RemoteRepository", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyRemoteRepository {
@@ -121,6 +121,26 @@ impl PyRemoteRepository {
             Some(context) => (url, token, self.timeout, context).into_pyobject(py)?,
         };
         Ok((reopen, arguments))
+    }
+
+    /// Another one with the same settings and connections of its own.
+    fn __copy__(&self, py: Python<'_>) -> PyResult<Self> {
+        let context = self
+            .context
+            .as_ref()
+            .map(|context| context.bind(py).clone());
+        Self::new(
+            py,
+            &self.inner.url(),
+            self.token.clone(),
+            self.timeout,
+            context,
+        )
+    }
+
+    /// The same as a copy: the ``context`` can be shared.
+    fn __deepcopy__(&self, py: Python<'_>, _memo: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.__copy__(py)
     }
 
     fn __repr__(&self) -> String {

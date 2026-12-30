@@ -241,6 +241,11 @@ pub(crate) fn raise_in_the_end(py: Python<'_>, e: PyErr) -> bool {
     handles_signals(py).unwrap_or(false)
 }
 
+/// Takes what [`raise_in_the_end`] has kept on a thread that no computation waits on.
+pub(crate) fn raised() -> Option<PyErr> {
+    RAISED.take()
+}
+
 /// What stopped a computation: an exception of a signal handler, or else a token.
 fn reason(e: core::Error) -> PyErr {
     RAISED.take().unwrap_or_else(|| to_py_err(e))

@@ -1921,6 +1921,8 @@ class Https(RepoTest):
                 for each in (again, remote, again):
                     self.assertEqual(each.refs(), self.origin.refs())
                 self.assertEqual(proxy.connections, 2)
+                self.assertEqual(copy.deepcopy(remote).refs(), self.origin.refs())
+                self.assertEqual(proxy.connections, 3)
 
     def test_a_proxy_that_closes_after_every_answer(self) -> None:
         for tls, says in itertools.product((False, True), (b"close", b"keep-alive")):
@@ -2133,6 +2135,27 @@ class Https(RepoTest):
             cg.RemoteRepository(proxy.url).refs()
         self.assertIsNone(failed.exception.errno)  # a certificate, of which only OpenSSL has an opinion
 
+    def test_exceptions_of_a_context_come_out_in_every_thread(self) -> None:
+        raised = [RuntimeError("own"), KeyboardInterrupt("own")]
+
+        class Context(ssl.SSLContext):
+            def wrap_socket(self, *_: Any, **__: Any) -> ssl.SSLSocket:
+                raise error
+
+        def cancellable() -> None:
+            with cg.cancellation(timeout=600):
+                remote.refs()
+
+        remote = self.remote(self.proxy(), context=Context(ssl.PROTOCOL_TLS_CLIENT))
+        for error in raised:
+            for call in (remote.refs, cancellable):
+                with self.subTest(error=error, call=call.__name__):
+                    with self.assertRaises(type(error)) as caught:
+                        call()
+                    self.assertIs(caught.exception, error)
+                    with ThreadPoolExecutor(1) as pool:
+                        self.assertIs(pool.submit(call).exception(60), error)
+
     def test_an_exception_that_another_thread_sends_comes_out(self) -> None:
         class Stop(BaseException):
             pass
@@ -2167,6 +2190,7 @@ class Https(RepoTest):
         self.assertEqual((again.url, again.timeout), ("https://localhost/team", 5))
         remote = cg.RemoteRepository("https://localhost/team", context=context)
         self.assertEqual(copy.copy(remote).url, remote.url)
+        self.assertEqual(copy.deepcopy({"origin": remote})["origin"].url, remote.url)
         with self.assertRaisesRegex(TypeError, "SSLContext"):
             pickle.dumps(remote)
 
