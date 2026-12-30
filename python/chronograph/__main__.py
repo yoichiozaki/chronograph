@@ -394,8 +394,7 @@ def _verify(args: argparse.Namespace) -> int:
     lines += [f"ref {name} {' '.join(commits)}" for name, commits in report.refs.items()]
     files = f", {_count(len(report.files), 'damaged file')} besides" if report.files else ""
     lines.append(
-        f"{_count(report.intact, 'intact commit')}, {len(report.missing)} missing, "
-        f"{len(report.damaged)} damaged{files}"
+        f"{_count(report.intact, 'intact commit')}, {len(report.missing)} missing, {len(report.damaged)} damaged{files}"
     )
     _print(_lines([json.dumps(fields)] if args.json else lines))
     return 0 if report.ok else 1
