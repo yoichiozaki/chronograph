@@ -128,7 +128,10 @@ pub(crate) fn plan<'py>(py: Python<'py>, plan: &core::QueryPlan) -> PyResult<Pla
     ))
 }
 
-fn steps<'py>(py: Python<'py>, from: &[core::PlanStep]) -> PyResult<Bound<'py, PyTuple>> {
+pub(crate) fn steps<'py>(
+    py: Python<'py>,
+    from: &[core::PlanStep],
+) -> PyResult<Bound<'py, PyTuple>> {
     let step = |step: &core::PlanStep| {
         (
             step.kind,

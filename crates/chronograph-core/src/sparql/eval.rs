@@ -353,6 +353,31 @@ impl<'a> Eval<'a> {
         fewest.1
     }
 
+    /// Whether the atom at position `at` of `left` is no worse a choice than that of
+    /// [`next_atom`](Self::next_atom), or expects at most twice as many matches in the same class.
+    pub(super) fn nearly_next(
+        &mut self,
+        atoms: &[Atom],
+        left: &[usize],
+        at: usize,
+        bound: &[Bound],
+        row: &Row,
+    ) -> bool {
+        let best = self.next_atom(atoms, left, bound, row);
+        if at == best {
+            return true;
+        }
+        let size = |i: usize| match (&atoms[left[i]], self.score(&atoms[left[i]], bound, row)) {
+            (Atom::Triple(t), SCAN) => match t.p {
+                PTerm::Const(p) => (SCAN >> 48, self.store.predicate_count(p, &self.graph)),
+                PTerm::Var(_) => unreachable!("the scan of a constant predicate"),
+            },
+            (_, score) => (score >> 48, (score & ((1 << 48) - 1)) >> 4),
+        };
+        let ((class, expected), (least_class, least)) = (size(at), size(best));
+        class == least_class && expected <= 2 * least.max(1)
+    }
+
     /// The expected matches of `t` at one end of a triple pattern: the number of neighbors of
     /// a constant or of a value from before the pattern, and 1 for a variable that an atom binds:
     /// the order holds for all of its values.

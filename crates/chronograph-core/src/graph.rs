@@ -2564,7 +2564,7 @@ pub(crate) struct SnapshotInner {
     /// How many adjacency lists queries have read without it.
     lists_read: AtomicU64,
     /// The SPARQL index of edge keys and annotations, built on first use.
-    pub(crate) sparql: Once<Arc<crate::sparql::store::Index>>,
+    pub(crate) sparql: Once<Arc<crate::sparql::index::Index>>,
 }
 
 /// An immutable, committed version of a graph.

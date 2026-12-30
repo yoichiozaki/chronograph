@@ -20,7 +20,8 @@ use super::compile::{
     StratumKind,
 };
 use super::edb::{self, Cell, TermFact};
-use super::forecast::{Allowance, Deletions, Forecast, Losses, Sizes};
+use super::forecast::{self, Allowance, Deletions, Forecast, Losses};
+use super::plan::{Sizes, plan_stratum};
 use super::syntax::{AggFn, BinOp, CmpOp, Func, TestFn};
 use super::term::{Dict, Full, Id, Term, UNDEFINED};
 use super::tree::Tree;
@@ -52,22 +53,29 @@ impl Rel {
 
     /// Builds a relation from `metas.len()` sorted, distinct tuples (flat) and their payloads.
     fn from_sorted(info: &RelInfo, tuples: &[Id], metas: Vec<u64>) -> Self {
-        let ar = info.arity;
-        let n = metas.len();
-        let facts = Tree::from_sorted(ar, tuples, metas);
-        let mut alt = Vec::with_capacity(info.indexes.len().saturating_sub(1));
+        let mut rel = Rel {
+            facts: Tree::from_sorted(info.arity, tuples, metas),
+            alt: Vec::with_capacity(info.indexes.len() - 1),
+        };
+        rel.add_indexes(info);
+        rel
+    }
+
+    /// Builds the indexes of `info` that are not there yet.
+    fn add_indexes(&mut self, info: &RelInfo) {
+        let (n, ar) = (self.len(), info.arity);
         let mut key = Vec::with_capacity(ar);
-        for order in &info.indexes[1..] {
+        for order in &info.indexes[1 + self.alt.len()..] {
             cancel::poll_by(n);
             let mut flat = Vec::with_capacity(n * ar);
-            for i in 0..n {
-                permute(order, &tuples[i * ar..(i + 1) * ar], &mut key);
+            self.facts.scan(&[], &mut |t, _| {
+                permute(order, t, &mut key);
                 flat.extend_from_slice(&key);
-            }
+                true
+            });
             let flat = sort_tuples(ar, flat);
-            alt.push(Tree::from_sorted(ar, &flat, vec![(); n]));
+            self.alt.push(Tree::from_sorted(ar, &flat, vec![(); n]));
         }
-        Rel { facts, alt }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -165,7 +173,7 @@ impl Store {
             .sum()
     }
 
-    pub(crate) fn sizes(&self, prog: &Program) -> Sizes {
+    pub(crate) fn sizes(&self, prog: &Program) -> forecast::Sizes {
         let (mut recursive, mut others) = (0, 0);
         for s in &prog.strata {
             match s.kind {
@@ -173,7 +181,7 @@ impl Store {
                 _ => others += stratum_size(self, s),
             }
         }
-        Sizes {
+        forecast::Sizes {
             facts: self.rels.iter().map(|r| r.len() as u64).sum(),
             recursive,
             others,
@@ -289,6 +297,78 @@ fn internal(what: &str) -> Stop {
     Stop::Fail(Error::Algorithm(format!("Datalog internal error: {what}")))
 }
 
+/// A body that a full evaluation runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Body {
+    /// All of a rule.
+    Rule(usize),
+    /// The other literals of a rule, from the new facts of a recursive one.
+    Delta(usize, usize),
+    Aggregate(usize),
+}
+
+/// What the plan of a body did.
+#[derive(Default)]
+pub(crate) struct Run {
+    /// How often each step was reached, and at the end how often all of them held.
+    pub(crate) reached: Vec<u64>,
+    /// The facts that each step read.
+    pub(crate) read: Vec<u64>,
+    /// The new facts that it was started with.
+    pub(crate) started: u64,
+    pub(crate) work: u64,
+}
+
+/// What a full evaluation notes for [`super::datalog_explain`].
+#[derive(Default)]
+pub(crate) struct Trace {
+    runs: Vec<(Body, Run)>,
+    /// The one of `runs` that runs now.
+    now: usize,
+    /// The work that was done when it began.
+    since: u64,
+    /// The rounds of each recursive stratum.
+    rounds: BTreeMap<usize, u64>,
+}
+
+impl Trace {
+    fn begin(&mut self, body: Body, steps: &[Step], work: u64) {
+        self.since = work;
+        self.now = match self.runs.iter().position(|(b, _)| *b == body) {
+            Some(i) => i,
+            None => {
+                let run = Run {
+                    reached: vec![0; steps.len() + 1],
+                    read: vec![0; steps.len()],
+                    ..Run::default()
+                };
+                self.runs.push((body, run));
+                self.runs.len() - 1
+            }
+        };
+    }
+
+    fn run(&mut self) -> &mut Run {
+        &mut self.runs[self.now].1
+    }
+
+    pub(crate) fn of(&self, body: Body) -> Option<&Run> {
+        self.runs.iter().find(|(b, _)| *b == body).map(|(_, r)| r)
+    }
+
+    pub(crate) fn rounds(&self, stratum: usize) -> u64 {
+        self.rounds.get(&stratum).copied().unwrap_or(0)
+    }
+}
+
+/// What the caller of [`evaluate`] wants to know besides the facts.
+pub(crate) enum Watch<'a> {
+    Nothing,
+    /// The plans alone: no rule is evaluated.
+    Plans,
+    Run(&'a mut Trace),
+}
+
 /// Which version of the relations each literal reads.
 #[derive(Clone, Copy)]
 enum Split {
@@ -310,6 +390,7 @@ struct Ctx<'a> {
     ranks: Option<(&'a [bool], u64)>,
     /// Counts the scans, which are no work if they find nothing.
     ticker: Ticker,
+    trace: Option<&'a mut Trace>,
 }
 
 fn arg_value(a: &Arg, b: &[Id]) -> Id {
@@ -485,6 +566,20 @@ impl<'a> Ctx<'a> {
         charge(self.c, self.limits, n)
     }
 
+    /// What follows, up to [`Ctx::end`], belongs to `body` in the trace, if there is one.
+    fn begin(&mut self, body: Body, steps: &[Step]) {
+        if let Some(trace) = &mut self.trace {
+            trace.begin(body, steps, self.c.work);
+        }
+    }
+
+    fn end(&mut self) {
+        if let Some(trace) = &mut self.trace {
+            let since = trace.since;
+            trace.run().work += self.c.work - since;
+        }
+    }
+
     fn rel(&self, lit: usize, rel: RelId) -> &'a Rel {
         let old = match self.split {
             Split::New => false,
@@ -500,12 +595,16 @@ impl<'a> Ctx<'a> {
     fn run(&mut self, steps: &[Step], mut k: usize, b: &mut [Id], emit: &mut Emit<'_>) -> R<bool> {
         let prog: &'a Program = self.prog;
         while let Some(step) = steps.get(k) {
+            if let Some(trace) = &mut self.trace {
+                trace.run().reached[k] += 1;
+            }
             let Step::Scan {
                 lit,
                 rel,
                 index,
                 prefix,
                 rest,
+                ..
             } = step
             else {
                 if !self.holds(step, b)? {
@@ -528,6 +627,9 @@ impl<'a> Ctx<'a> {
                 if let Err(e) = self.tick(1) {
                     out = Err(e);
                     return false;
+                }
+                if let Some(trace) = &mut self.trace {
+                    trace.run().read[k] += 1;
                 }
                 if let Some(max) = limit {
                     let m = meta.unwrap_or_else(|| {
@@ -562,6 +664,9 @@ impl<'a> Ctx<'a> {
                 }
             });
             return out;
+        }
+        if let Some(trace) = &mut self.trace {
+            trace.run().reached[k] += 1;
         }
         self.c.derivations += 1;
         emit(self.dict, b)
@@ -781,9 +886,19 @@ pub(crate) struct Env<'a> {
     pub(crate) prog: &'a Program,
     pub(crate) limits: Limits,
     pub(crate) c: &'a mut Counters,
+    trace: Option<&'a mut Trace>,
 }
 
-impl Env<'_> {
+impl<'a> Env<'a> {
+    pub(crate) fn new(prog: &'a Program, limits: Limits, c: &'a mut Counters) -> Self {
+        Env {
+            prog,
+            limits,
+            c,
+            trace: None,
+        }
+    }
+
     fn ctx<'b>(&'b mut self, old: &'b [Rel], new: &'b [Rel], dict: &'b mut Dict) -> Ctx<'b> {
         Ctx {
             prog: self.prog,
@@ -795,6 +910,7 @@ impl Env<'_> {
             split: Split::New,
             ranks: None,
             ticker: Ticker::new(),
+            trace: self.trace.as_deref_mut(),
         }
     }
 }
@@ -807,17 +923,48 @@ fn stratum_size(store: &Store, stratum: &Stratum) -> u64 {
         .sum()
 }
 
-/// Evaluates the program on `s` from scratch.
-pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
-    let prog = env.prog;
+/// Evaluates the program on `s` from scratch. The program comes back with the plans that this has
+/// used, for the updates. With [`Watch::Plans`], only the relations that the program lists are there:
+/// the plans then know the sizes of these and of the snapshot's.
+pub(crate) fn evaluate<'p>(
+    prog: &'p Program,
+    limits: Limits,
+    c: &mut Counters,
+    s: &Snapshot,
+    mut watch: Watch<'_>,
+) -> R<(Cow<'p, Program>, Store)> {
+    let (mut prog, mut sizes) = if prog.fixed {
+        (Cow::Borrowed(prog), None)
+    } else {
+        let sizes = Sizes::new(prog, !matches!(watch, Watch::Nothing));
+        (Cow::Owned(prog.unplanned()), Some(sizes))
+    };
     let mut store = Store {
         dict: Dict::new(&prog.consts)?,
         rels: prog.rels.iter().map(Rel::new).collect(),
         next_rank: 0,
     };
-    load(env, s, &mut store)?;
+    load(&mut Env::new(&prog, limits, c), s, &mut store)?;
+    if let Some(sizes) = &mut sizes {
+        for (_, r) in &prog.builtins {
+            sizes.measure(*r, &store.rels[*r].facts);
+        }
+    }
     let mut done = 0u64;
-    for stratum in &prog.strata {
+    for i in 0..prog.strata.len() {
+        if let (Some(sizes), Cow::Owned(prog)) = (&mut sizes, &mut prog) {
+            plan_stratum(prog, i, sizes);
+        }
+        let env = &mut Env::new(&prog, limits, c);
+        let stratum = &prog.strata[i];
+        match &mut watch {
+            Watch::Nothing => {}
+            Watch::Plans if stratum.kind == StratumKind::Static => {}
+            Watch::Plans => continue,
+            Watch::Run(trace) => env.trace = Some(trace),
+        }
+        let rounds = env.c.iterations;
+        add_indexes(env, &mut store, stratum)?;
         match stratum.kind {
             StratumKind::Static => {
                 let r = stratum.rels[0];
@@ -837,10 +984,18 @@ pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
             StratumKind::Recursive => fresh_recursive(env, &mut store, stratum, done)?,
             StratumKind::Aggregate(a) => fresh_aggregate(env, &mut store, a, done)?,
         }
+        if let Some(trace) = &mut env.trace {
+            trace.rounds.insert(i, env.c.iterations - rounds);
+        }
         done += stratum_size(&store, stratum);
-        limit_facts(env.limits, done)?;
+        limit_facts(limits, done)?;
+        if let Some(sizes) = &mut sizes {
+            for r in &stratum.rels {
+                sizes.measure(*r, &store.rels[*r].facts);
+            }
+        }
     }
-    env.c.inserted = done;
+    c.inserted = done;
     let mut uses = vec![0u64; store.dict.bound()];
     for r in &store.rels {
         r.facts.scan(&[], &mut |t, _| {
@@ -851,7 +1006,23 @@ pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
         });
     }
     store.dict.settle_all(&uses);
-    Ok(store)
+    Ok((prog, store))
+}
+
+/// Builds the indexes that the plans of a stratum read. They cost what they do for a relation that has
+/// them from the start.
+fn add_indexes(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum) -> R<()> {
+    let prog = env.prog;
+    for &r in stratum.reads.iter().chain(&stratum.rels) {
+        let (info, rel) = (&prog.rels[r], &mut store.rels[r]);
+        let missing = info.indexes.len() - 1 - rel.alt.len();
+        let kind = info.stratum.map(|s| prog.strata[s].kind);
+        if matches!(kind, None | Some(StratumKind::Count)) {
+            charge(env.c, env.limits, (rel.len() * missing) as u64)?;
+        }
+        rel.add_indexes(info);
+    }
+    Ok(())
 }
 
 /// Loads the snapshot relations of `s`.
@@ -980,10 +1151,12 @@ fn fresh_count(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum, done: u6
         for &ri in &stratum.rules {
             let rule = &prog.rules[ri];
             let mut b = vec![0; rule.nvars];
+            ctx.begin(Body::Rule(ri), &rule.full);
             ctx.run(&rule.full, 0, &mut b, &mut |_, b| {
                 *counts.add(head_tuple(&rule.head_args, b), || 0)? += 1;
                 Ok(true)
             })?;
+            ctx.end();
         }
     }
     let info = &prog.rels[rel];
@@ -1035,6 +1208,10 @@ fn round(
                 continue;
             };
             let plan = rule.deltas[i].as_ref().expect("planned");
+            ctx.begin(Body::Delta(ri, i), &plan.steps);
+            if let Some(trace) = &mut ctx.trace {
+                trace.run().started += delta.len() as u64;
+            }
             let mut b = vec![0; rule.nvars];
             for t in delta {
                 ctx.ticker.tick();
@@ -1046,6 +1223,7 @@ fn round(
                     Ok(true)
                 })?;
             }
+            ctx.end();
         }
     }
     Ok(())
@@ -1088,10 +1266,12 @@ fn fresh_recursive(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum, done
                 continue;
             }
             let mut b = vec![0; rule.nvars];
+            ctx.begin(Body::Rule(ri), &rule.full);
             ctx.run(&rule.full, 0, &mut b, &mut |_, b| {
                 fresh.add((rule.head, head_tuple(&rule.head_args, b)), || ())?;
                 Ok(true)
             })?;
+            ctx.end();
         }
     }
     let mut t = 0u64;
@@ -1130,12 +1310,14 @@ fn fresh_aggregate(env: &mut Env<'_>, store: &mut Store, a: usize, done: u64) ->
         let Store { dict, rels, .. } = &mut *store;
         let mut ctx = env.ctx(rels, rels, dict);
         let mut b = vec![0; agg.nvars];
+        ctx.begin(Body::Aggregate(a), &agg.full);
         ctx.run(&agg.full, 0, &mut b, &mut |dict, b| {
             let key: Vec<Id> = agg.key.iter().map(|v| b[*v as usize]).collect();
             let v = agg.expr.as_ref().and_then(|e| eval(dict, e, b));
             groups.add(key, || Acc::new(agg.func))?.add(v);
             Ok(true)
         })?;
+        ctx.end();
     }
     let info = &prog.rels[agg.rel];
     let groups = groups.tuples;
@@ -1830,6 +2012,7 @@ pub(crate) fn explain(
                 split: Split::New,
                 ranks,
                 ticker: Ticker::new(),
+                trace: None,
             };
             let mut best: Option<Vec<Id>> = None;
             let run = ctx.run(&rule.bound.steps, 0, &mut b, &mut |dict, b| {

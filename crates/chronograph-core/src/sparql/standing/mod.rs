@@ -268,6 +268,7 @@ impl Answer {
         }
     }
 
+    /// The rows, in any order.
     fn values<'a>(&'a self, q: &'a Statement) -> Box<dyn Iterator<Item = Values> + 'a> {
         if q.select.is_none() {
             return Box::new((self.len(q) != 0).then(Values::default).into_iter());
@@ -644,7 +645,10 @@ impl StandingQuery {
             Answer::Live(_) if v.query.select.is_none() => {
                 QueryResult::Boolean(self.row_count() != 0)
             }
-            _ => QueryResult::Solutions(v.query.solutions(v.answer.values(&v.query))),
+            Answer::Live(live) => {
+                let rows = live.state.in_order().map(|row| v.query.project(row));
+                QueryResult::Solutions(v.query.solutions(rows))
+            }
         }
     }
 

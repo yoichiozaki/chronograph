@@ -222,6 +222,67 @@ fn standing_sparql_replans_ties_and_order_sensitive_aggregates() {
 }
 
 #[test]
+fn a_plan_does_not_turn_over_with_one_triple() {
+    let data = (0..300).fold(String::new(), |mut data, i| {
+        let (name, city) = (i * 7 % 300, i * 11 % 20);
+        writeln!(
+            data,
+            "<urn:p{i}> <urn:name> \"n{name}\" ; <urn:city> <urn:c{city}> ."
+        )
+        .unwrap();
+        data
+    });
+    let base = graph(&data);
+    let texts = [
+        "SELECT ?p ?n ?c { ?p <urn:name> ?n . ?p <urn:city> ?c }",
+        "SELECT ?c (STR(?n) AS ?s) { ?p <urn:city> ?c . ?p <urn:name> ?n . FILTER(?n != 'n3') } ORDER BY DESC(?c)",
+        "SELECT ?p ?q { ?p <urn:city> ?c . ?q <urn:name> ?n . ?q <urn:city> ?c . FILTER(?n = 'n7') }",
+    ];
+    for text in texts {
+        let mut v = base.clone();
+        let mut q = live(&v, text);
+        for i in 0..6 {
+            // First more names than cities, then as many again, then more cities.
+            let triple = match i % 4 {
+                0 => format!("<urn:x{i}> <urn:name> 'new'"),
+                1 => format!("<urn:x{}> <urn:city> <urn:c1>", i - 1),
+                2 => format!("<urn:y{i}> <urn:city> <urn:c2>"),
+                _ => format!("<urn:y{}> <urn:name> 'other'", i - 1),
+            };
+            let mut g = v.branch();
+            let update = format!("INSERT DATA {{ {triple} }}");
+            sparql::update(&mut g, &update, &Default::default()).unwrap();
+            let child = g.commit("one triple");
+            let next = q.at(&child).unwrap();
+            assert_eq!(next.mode(), UpdateMode::Incremental);
+            assert_eq!(next.stats().replanned, 0, "{text}");
+            assert!(next.stats().work < 1_000, "{}: {text}", next.stats().work);
+            assert_eq!(next.result(), fresh(&child, text), "{text}");
+            check_feed(&q, &next, &fresh(&v, text), &fresh(&child, text));
+            (v, q) = (child, next);
+        }
+    }
+    // Up to twice the matches the order stays, beyond that it is given up.
+    let q = live(&base, texts[0]);
+    for (names, replanned) in [(200, 0), (400, 1)] {
+        let mut g = base.branch();
+        let more = (0..names).fold(String::new(), |all, i| {
+            all + &format!("<urn:z{i}> <urn:name> 'z' . ")
+        });
+        sparql::update(
+            &mut g,
+            &format!("INSERT DATA {{ {more} }}"),
+            &Default::default(),
+        )
+        .unwrap();
+        let child = g.commit("many names");
+        let next = q.at(&child).unwrap();
+        assert_eq!(next.result(), fresh(&child, texts[0]));
+        assert_eq!(next.stats().replanned, replanned, "{names}");
+    }
+}
+
+#[test]
 fn standing_sparql_union_of_from_graphs_counts_a_triple_once() {
     let v = graph("<urn:g> { <urn:a> <urn:p> 1 } <urn:h> { <urn:a> <urn:p> 1 }");
     let text = "SELECT * FROM <urn:g> FROM <urn:h> WHERE { ?s <urn:p> ?v }";

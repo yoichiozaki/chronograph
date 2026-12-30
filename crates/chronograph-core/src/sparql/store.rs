@@ -19,14 +19,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
-use crate::adjacency::{Bucket, Place};
+use super::index::{Annotated, Cursor, Index, Pairs, Place};
+use crate::adjacency::{self, Bucket};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{Ticker, poll_by, sort, sort_by};
 use crate::error::{Error, Result};
 use crate::graph::{EdgeAttrBucket, Graph, GraphState, Snapshot, edge_attrs_to};
-use crate::multi::decode_record;
-use crate::once::Once;
-use crate::rdf::check::{Ends, Kind, NO_PREDICATE, check_edge, why_no_triple};
+use crate::rdf::check::{Ends, NO_PREDICATE, check_edge, why_no_triple};
 use crate::rdf::mapping::{
     attribute_triples, key_of, mark_blanks, reifier, split_key, with_predicate,
 };
@@ -220,233 +219,15 @@ pub(crate) struct Annotation {
     pub(super) quads: Vec<(Arc<str>, Option<Arc<str>>)>,
 }
 
-/// The annotation triples of a snapshot (edge attributes unfolded into blank reifiers, as
-/// [`crate::rdf::serialize`] writes them), indexed by subject, predicate and object.
-#[derive(Default)]
-pub(crate) struct Annotations {
-    pub(crate) items: Vec<Annotation>,
-    by_label: HashMap<Arc<str>, usize>,
-    /// The position in `lists` of the triples with a predicate, and of those with an object.
-    by_pred: HashMap<Arc<str>, u32>,
-    by_obj: HashMap<Arc<str>, u32>,
-    /// Triples, as the positions of an item and of one of its quads.
-    lists: Vec<Vec<(u32, u32)>>,
-}
-
-/// The ends of edges.
-type Pairs = Vec<(Handle, Handle)>;
-
-/// What a pass over all edges provides: edge keys with their `(subject, object)` lists in node
-/// ID order, named graphs, and annotations.
-pub(crate) struct Index {
-    by_key: HashMap<Arc<str>, Arc<Pairs>>,
-    /// Distinct edge keys, sorted.
-    keys: Vec<Arc<str>>,
-    /// The keys of each named graph (`None`: the default graph), sorted.
-    keys_by_graph: HashMap<Option<Arc<str>>, Vec<Arc<str>>>,
-    /// Node IDs of the named graphs, sorted.
-    pub(crate) graphs: Arc<[Arc<str>]>,
-    /// Labels of blank nodes that need not be nodes: inside triple terms, names of graphs, and
-    /// the reifiers of the annotations.
-    hidden: HashSet<Arc<str>>,
-    pub(crate) annotations: Annotations,
-    /// The nodes that have edges to others but can be no subjects, and those that are no terms.
-    /// Mostly there are none.
-    no_subjects: HashSet<Handle>,
-    no_terms: HashSet<Handle>,
-    /// The keys with an edge that is no triple because of its ends.
-    no_triples: HashSet<Arc<str>>,
-    /// See [`Index::shared_blanks`].
-    shared: Once<HashMap<Arc<str>, Vec<usize>>>,
-}
-
-impl std::fmt::Debug for Index {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Index")
-            .field("keys", &self.keys.len())
-            .field("graphs", &self.graphs.len())
-            .finish()
-    }
-}
-
-/// Whether a record is a parallel edge of weight 1 without attributes, and its attributes
-/// otherwise (`None` for records that are not parallel edges at all).
-fn record_attrs(rec: &Value) -> Option<Arc<Attrs>> {
-    decode_record(rec).map(|(_, a)| a)
-}
-
-impl Index {
-    pub(crate) fn build(src: &Source) -> Index {
-        let mut by_key: HashMap<Arc<str>, Pairs> = HashMap::new();
-        let mut annotated: Vec<(Handle, Handle, Arc<str>, Arc<Attrs>)> = Vec::new();
-        let mut hidden: HashSet<Arc<str>> = HashSet::new();
-        let (mut no_subjects, mut no_terms) = (HashSet::new(), HashSet::new());
-        let mut no_triples: HashSet<Arc<str>> = HashSet::new();
-        let state = &src.state;
-        let ticker = Ticker::new();
-        let nodes = src.sorted_nodes();
-        for &h in &nodes {
-            ticker.tick();
-            let id = src.names.get(h);
-            let kind = match id.starts_with("<<(").then(|| Term::from_node_id(id)) {
-                None => Kind::of(id),
-                Some(Ok(t)) => {
-                    mark_blanks(&t, &mut hidden);
-                    Kind::Object
-                }
-                Some(Err(_)) => Kind::None,
-            };
-            if kind == Kind::None {
-                no_terms.insert(h);
-            }
-            if kind != Kind::Resource && !state.out(h).is_empty() {
-                no_subjects.insert(h);
-            }
-        }
-        for h in nodes {
-            for a in state.out(h) {
-                ticker.tick();
-                let Some(records) = state.edge_attr_map((h, a.node)) else {
-                    continue;
-                };
-                let fits = !no_subjects.contains(&h) && !no_terms.contains(&a.node);
-                for (key, rec) in records.iter() {
-                    ticker.tick();
-                    if !fits {
-                        no_triples.insert(key.clone());
-                    }
-                    match by_key.get_mut(&**key) {
-                        Some(list) => list.push((h, a.node)),
-                        None => {
-                            by_key.insert(key.clone(), vec![(h, a.node)]);
-                        }
-                    }
-                    if let Some(attrs) = record_attrs(rec)
-                        && !attrs.is_empty()
-                    {
-                        annotated.push((h, a.node, key.clone(), attrs));
-                    }
-                }
-            }
-        }
-        let mut keys: Vec<Arc<str>> = by_key.keys().cloned().collect();
-        sort(&mut keys);
-        let mut keys_by_graph: HashMap<Option<Arc<str>>, Vec<Arc<str>>> = HashMap::new();
-        for k in &keys {
-            ticker.tick();
-            let g = split_key(k).1.map(Arc::<str>::from);
-            keys_by_graph.entry(g).or_default().push(k.clone());
-        }
-        let mut graphs: Vec<Arc<str>> = keys_by_graph.keys().flatten().cloned().collect();
-        sort(&mut graphs);
-        let blank = graphs.iter().filter_map(|g| g.strip_prefix("_:"));
-        hidden.extend(blank.map(Arc::<str>::from));
-        let annotations = build_annotations(src, annotated, &mut hidden);
-        Index {
-            by_key: by_key.into_iter().map(|(k, v)| (k, v.into())).collect(),
-            keys,
-            keys_by_graph,
-            graphs: graphs.into(),
-            hidden,
-            annotations,
-            no_subjects,
-            no_terms,
-            no_triples,
-            shared: Once::default(),
-        }
-    }
-
-    /// Whether the edges from `s` to `o` are triples if their keys are those of triples.
-    fn fit(&self, s: Handle, o: Handle) -> bool {
-        !self.no_subjects.contains(&s) && !self.no_terms.contains(&o)
-    }
-
-    /// The blank nodes (node IDs) that occur in more than one named graph, also inside triple
-    /// terms, with the positions of these graphs in `graphs`; computed on first use.
-    fn shared_blanks(&self, src: &Source) -> &HashMap<Arc<str>, Vec<usize>> {
-        self.shared.get_or_init(|| {
-            let ticker = Ticker::new();
-            let mut graphs_of: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
-            for (i, g) in self.graphs.iter().enumerate() {
-                let mut add = |blank: &str| match graphs_of.get_mut(blank) {
-                    Some(list) if list.last() == Some(&i) => {}
-                    Some(list) => list.push(i),
-                    None => {
-                        graphs_of.insert(blank.into(), vec![i]);
-                    }
-                };
-                for key in self
-                    .keys_by_graph
-                    .get(&Some(g.clone()))
-                    .into_iter()
-                    .flatten()
-                {
-                    for &(s, o) in &*self.by_key[key] {
-                        ticker.tick();
-                        for id in [src.names.get(s), src.names.get(o)] {
-                            if id.starts_with("_:") {
-                                add(id);
-                            } else if id.starts_with("<<(")
-                                && let Ok(t) = Term::from_node_id(id)
-                            {
-                                t.for_each_blank(&mut |label| add(&format!("_:{label}")));
-                            }
-                        }
-                    }
-                }
-            }
-            graphs_of.retain(|_, list| list.len() > 1);
-            graphs_of
-        })
-    }
-}
-
-/// The reifiers of the annotated edges, with the labels and triples that `rdf::serialize` writes.
-fn build_annotations(
-    src: &Source,
-    annotated: Vec<(Handle, Handle, Arc<str>, Arc<Attrs>)>,
-    hidden: &mut HashSet<Arc<str>>,
-) -> Annotations {
-    let mut out = Annotations::default();
-    let ticker = Ticker::new();
-    for (h, v, key, attrs) in annotated {
-        ticker.tick_by(8);
-        let a = annotation(
-            src,
-            src.names.get(h),
-            src.names.get(v),
-            &key,
-            &attrs,
-            hidden,
-        );
-        let i = out.items.len();
-        if let Ok(label) = &a.label {
-            hidden.insert(label["_:".len()..].into());
-            out.by_label.insert(label.clone(), i);
-        }
-        for (j, (p, o)) in a.quads.iter().enumerate() {
-            for (of, term) in [(&mut out.by_pred, Some(p)), (&mut out.by_obj, o.as_ref())] {
-                let Some(term) = term else { continue };
-                let list = *of.entry(term.clone()).or_insert(out.lists.len() as u32);
-                if list as usize == out.lists.len() {
-                    out.lists.push(Vec::new());
-                }
-                out.lists[list as usize].push((i as u32, j as u32));
-            }
-        }
-        out.items.push(a);
-    }
-    out
-}
-
-/// What the attributes of the edge from `s` to `o` with this key are as an annotation.
+/// What the attributes of the edge from `s` to `o` with this key are as an annotation. The blank nodes for
+/// which `hidden` holds are in the data without being nodes.
 pub(super) fn annotation(
     src: &Source,
     s: &str,
     o: &str,
     key: &str,
     attrs: &Attrs,
-    hidden: &HashSet<Arc<str>>,
+    hidden: &dyn Fn(&str) -> bool,
 ) -> Annotation {
     let (predicate, graph) = split_key(key);
     let term = |id: &str| Term::from_node_id(id).expect("a term of a triple");
@@ -459,7 +240,7 @@ pub(super) fn annotation(
         }),
         Some(why) => Err(why),
     };
-    let taken = |label: &str| hidden.contains(label) || src.find(&format!("_:{label}")).is_some();
+    let taken = |label: &str| hidden(label) || src.find(&format!("_:{label}")).is_some();
     let triples = quad.as_ref().map_err(String::clone);
     let triples = triples.and_then(|quad| reifier(quad, attrs, taken));
     let graph = graph.map(Arc::from);
@@ -695,7 +476,7 @@ impl Store {
             Some(s) => s
                 .inner
                 .sparql
-                .get_or_init(|| Arc::new(Index::build(&self.src)))
+                .get_or_init(|| Index::of_version(&self.src, &s.inner.meta))
                 .clone(),
             None => self
                 .local
@@ -818,7 +599,7 @@ impl Store {
         // It may be that of an annotation. In a merge its blank nodes can have other labels than in
         // the data, so only a search for its triples tells.
         let index = self.index();
-        let known = self.merge.is_some() || index.annotations.by_obj.contains_key(&*id);
+        let known = self.merge.is_some() || index.with_object(&id).len() > 0;
         Ok(known.then(|| self.intern_id(&id)))
     }
 
@@ -887,13 +668,10 @@ impl Store {
             return Ok(&graph.name == name);
         }
         let index = self.index();
-        let Some(keys) = index.keys_by_graph.get(&Some(name.clone())) else {
-            return Ok(false);
-        };
-        for key in keys {
+        for (key, pairs) in index.keys_of(Some(name)) {
             self.tick();
             if crate::rdf::iri::is_absolute(split_key(key).0) {
-                for &(s, o) in index.by_key[key].iter() {
+                for (&(s, o), ()) in pairs.iter() {
                     self.tick();
                     if index.fit(s, o) {
                         return Ok(true);
@@ -901,8 +679,11 @@ impl Store {
                 }
             }
         }
-        let (s, o) = index.by_key[&keys[0]][0];
-        check_edge(self.src.names.get(s), self.src.names.get(o), &keys[0])?;
+        let Some((key, pairs)) = index.keys_of(Some(name)).next() else {
+            return Ok(false);
+        };
+        let (&(s, o), ()) = pairs.first().expect("a key has an edge");
+        check_edge(self.src.names.get(s), self.src.names.get(o), key)?;
         Ok(true)
     }
 
@@ -912,7 +693,7 @@ impl Store {
         }
         match &self.standing {
             Some(access) => access.graphs(),
-            None => self.index().graphs.clone(),
+            None => self.index().graphs(),
         }
     }
 
@@ -939,14 +720,9 @@ impl Store {
         }
         let index = self.index();
         let pred = self.id(p);
-        let count = |key: &Arc<str>| index.by_key.get(key).map_or(0, |pairs| pairs.len());
+        let count = |key: &Arc<str>| index.pairs(key).map_or(0, |pairs| pairs.len());
         let edges: usize = sel.keys(pred).iter().map(count).sum();
-        let a = &index.annotations;
-        let annotations = a
-            .by_pred
-            .get(pred)
-            .map(|&list| a.lists[list as usize].len());
-        (edges + annotations.unwrap_or(0)) as u64
+        (edges + index.with_predicate(pred).len()) as u64
     }
 
     /// The quads of the graphs `sel` that match the bound positions `[subject, predicate, object]`:
@@ -986,13 +762,12 @@ impl Store {
             return;
         }
         let index = self.index();
+        let positions = index.graphs();
         let names = named.iter().map(|g| &**g);
         let dataset: HashSet<&str> = graphs.iter().flatten().chain(names).collect();
         let shared = index.shared_blanks(&self.src).iter().filter(|(_, list)| {
             self.tick();
-            let of_dataset = list
-                .iter()
-                .filter(|&&g| dataset.contains(&*index.graphs[g]));
+            let of_dataset = list.iter().filter(|&&g| dataset.contains(&*positions[g]));
             of_dataset.count() > 1
         });
         let shared: HashSet<Arc<str>> = shared.map(|(blank, _)| blank.clone()).collect();
@@ -1105,7 +880,7 @@ impl Store {
                 node,
                 records: out.then(|| self.src.state.edge_attr_bucket(node).cloned()),
                 bucket: if out { &entry.out } else { &entry.inc }.clone(),
-                place: Place::default(),
+                place: adjacency::Place::default(),
             }))
         };
         let part = match (s, o) {
@@ -1133,36 +908,25 @@ impl Store {
             }
         }
         let index = self.index();
-        let ann = &index.annotations;
-        let list = |of: &HashMap<Arc<str>, u32>, t: Tid| {
-            let list = of.get(self.id(t));
-            list.map(|&list| Candidates::Listed { list, at: 0 })
-        };
         let candidates = if let Some(s) = s {
-            let i = ann.by_label.get(self.id(s));
-            i.map(|&i| Candidates::Items {
-                items: i..i + 1,
-                quad: 0,
-            })
+            let Some(a) = index.annotation(self.id(s)) else {
+                return Part::End;
+            };
+            Candidates::One(a.clone(), 0)
         } else if let Some(o) = o {
-            list(&ann.by_obj, o)
+            Candidates::Listed(index.with_object(self.id(o)))
         } else if let Some(p) = p {
-            list(&ann.by_pred, p)
+            Candidates::Listed(index.with_predicate(self.id(p)))
         } else {
-            Some(Candidates::Items {
-                items: 0..ann.items.len(),
-                quad: 0,
-            })
+            Candidates::All(index.annotations(), None)
         };
-        match candidates {
-            Some(candidates) => Part::Annotations(index, candidates),
-            None => Part::End,
-        }
+        Part::Annotations(Box::new(candidates))
     }
 
     /// The pairs of several lists, once each, in node ID order.
-    fn merged_pairs(&self, lists: &[&Arc<Pairs>]) -> Pairs {
-        let mut pairs: Pairs = lists.iter().flat_map(|list| list.iter().copied()).collect();
+    fn merged_pairs(&self, lists: &[&Pairs]) -> Vec<(Handle, Handle)> {
+        let all = lists.iter().flat_map(|list| list.iter());
+        let mut pairs: Vec<(Handle, Handle)> = all.map(|(&ends, ())| ends).collect();
         poll_by(pairs.len());
         match self.src.state.ranks(&self.src.lineage.symbols, true) {
             Some(r) => {
@@ -1209,9 +973,8 @@ impl Store {
     /// The annotation whose reifier has this label in queries. Only a pattern can have found it, so
     /// there is none if no index was built.
     fn annotation(&self, label: &str) -> Option<&Annotation> {
-        let annotations = &self.built()?.annotations;
-        let i = annotations.by_label.get(&*format!("_:{label}"))?;
-        Some(&annotations.items[*i])
+        let found = self.built()?.annotation(&format!("_:{label}"))?;
+        Some(&found.of)
     }
 
     /// The triple that a reifier annotates which attributes stand for, by its label in queries.
@@ -1254,7 +1017,7 @@ impl Store {
     pub(crate) fn uses_label(&self, label: &str) -> bool {
         self.reserved.contains(label)
             || self.find_term(&format!("_:{label}")).is_some()
-            || self.index().hidden.contains(label)
+            || self.index().hides(label)
     }
 }
 
@@ -1301,7 +1064,7 @@ enum Part {
     /// After the edges.
     Edgeless,
     /// With the other annotation triples.
-    Annotations(Arc<Index>, Candidates),
+    Annotations(Box<Candidates>),
     /// With the other triples of a merge.
     Merge(Box<Merged>),
     Standing(Box<super::standing::Scan>),
@@ -1314,7 +1077,7 @@ struct Edges {
     /// The records of the edges that leave it, `None` for those that arrive.
     records: Option<Option<EdgeAttrBucket>>,
     bucket: Bucket,
-    place: Place,
+    place: adjacency::Place,
 }
 
 /// The edges of some keys, from the index.
@@ -1326,7 +1089,9 @@ struct Keys {
     /// The predicate, if the pattern has one.
     only: Option<Tid>,
     /// The edges that are being read, and their predicate. The first `triples` of them are triples.
-    pairs: Arc<Pairs>,
+    pairs: Vec<(Handle, Handle)>,
+    /// Those that come after them.
+    rest: Option<Cursor<(Handle, Handle)>>,
     triples: usize,
     pair: usize,
     predicate: Tid,
@@ -1334,13 +1099,11 @@ struct Keys {
 
 /// Annotation triples that can match.
 enum Candidates {
-    /// All quads of these annotations, from a quad of the first one on.
-    Items {
-        items: std::ops::Range<usize>,
-        quad: usize,
-    },
-    /// Those of a list of the index, from a position on.
-    Listed { list: u32, at: usize },
+    /// Those of an annotation, from a position on.
+    One(Arc<Annotated>, usize),
+    /// Those of an annotation, and then those of others.
+    All(Cursor<Arc<Annotated>>, Option<(Arc<Annotated>, usize)>),
+    Listed(Cursor<Place>),
 }
 
 /// A merge that renames blank nodes: graph by graph, each triple once.
@@ -1429,8 +1192,8 @@ impl Scan {
                     let records = store.src.state.edge_attr_map(ends.into()).cloned();
                     parallel.first(ends, records.as_ref(), p, sel, store)?
                 }
-                Part::Annotations(index, candidates) => {
-                    let found = candidates.next(store, index, self.pattern, sel)?;
+                Part::Annotations(candidates) => {
+                    let found = candidates.next(store, self.pattern, sel)?;
                     if found.is_none() {
                         self.part = Part::End;
                     }
@@ -1559,26 +1322,25 @@ impl Parallel {
 impl Keys {
     fn new(store: &Store, p: Option<Tid>, sel: &GraphSel) -> Keys {
         let index = store.index();
-        let of_graph =
-            |g: Option<Arc<str>>| index.keys_by_graph.get(&g).into_iter().flatten().cloned();
+        let of_graph = |g| index.keys_of(g).map(|(key, _)| key.clone());
         let keys: Vec<Arc<str>> = match (p, sel) {
             (Some(p), _) => sel.keys(store.id(p)),
             (None, GraphSel::Default) => of_graph(None).collect(),
-            (None, GraphSel::Named(g)) => of_graph(Some(g.clone())).collect(),
+            (None, GraphSel::Named(g)) => of_graph(Some(g)).collect(),
             (None, GraphSel::Union(gs)) => {
-                let mut keys: Vec<Arc<str>> =
-                    gs.iter().flat_map(|g| of_graph(g.map(Arc::from))).collect();
+                let mut keys: Vec<Arc<str>> = gs.iter().flat_map(of_graph).collect();
                 keys.sort_unstable();
                 keys.dedup();
                 keys
             }
         };
         Keys {
-            index,
             keys,
+            index,
             key: 0,
             only: p,
-            pairs: Arc::default(),
+            pairs: Vec::new(),
+            rest: None,
             triples: 0,
             pair: 0,
             predicate: UNBOUND,
@@ -1607,6 +1369,14 @@ impl Keys {
                 let key = read.find(|k| records.is_some_and(|r| r.contains_key(*k)));
                 store.check([s, o], key.expect("an edge has its key"))?;
             }
+            if let Some(rest) = &mut self.rest {
+                let piece = rest.piece();
+                self.read(piece);
+                if self.pairs.is_empty() {
+                    self.rest = None;
+                }
+                continue;
+            }
             let Some(key) = self.keys.get(self.key) else {
                 return Ok(None);
             };
@@ -1617,30 +1387,33 @@ impl Keys {
                 .iter()
                 .take_while(|k| sel.is_union() && split_key(k).0 == predicate);
             let keys = &rest[..same.count().max(1)];
-            let lists = keys.iter().filter_map(|k| self.index.by_key.get(&**k));
-            let mut lists: Vec<&Arc<Pairs>> = lists.collect();
-            self.pairs = match lists.pop() {
-                Some(only) if lists.is_empty() => only.clone(),
-                Some(last) => {
-                    lists.push(last);
-                    Arc::new(store.merged_pairs(&lists))
-                }
-                None => Arc::default(),
-            };
+            let count = keys.len();
+            let lists = keys.iter().filter_map(|k| self.index.pairs(k));
+            let lists: Vec<&Pairs> = lists.collect();
+            let mut pairs = Vec::new();
+            match lists[..] {
+                [] => {}
+                [only] => self.rest = Some(Cursor::new(only, 0, only.len())),
+                _ => pairs = store.merged_pairs(&lists),
+            }
             self.predicate = match self.only {
                 Some(predicate) => predicate,
                 None => store.key_info(key).predicate(key)?,
             };
-            let index = &self.index;
-            self.triples = self.pairs.len();
-            if keys.iter().any(|k| index.no_triples.contains(k)) {
-                let mut pairs = self.pairs.iter();
-                let first = pairs.position(|&(s, o)| !index.fit(s, o));
-                self.triples = first.expect("an edge that is no triple");
-            }
-            self.pair = 0;
-            self.key += keys.len();
+            self.read(pairs);
+            self.key += count;
         }
+    }
+
+    /// Goes on with these edges.
+    fn read(&mut self, pairs: Vec<(Handle, Handle)>) {
+        self.triples = pairs.len();
+        if !self.index.all_fit() {
+            let first = pairs.iter().position(|&(s, o)| !self.index.fit(s, o));
+            self.triples = first.unwrap_or(pairs.len());
+        }
+        self.pairs = pairs;
+        self.pair = 0;
     }
 }
 
@@ -1648,36 +1421,40 @@ impl Candidates {
     fn next(
         &mut self,
         store: &mut Store,
-        index: &Index,
         [s, p, o]: [Option<Tid>; 3],
         sel: &GraphSel,
     ) -> Result<Option<[Tid; 3]>> {
-        let ann = &index.annotations;
         loop {
             store.tick();
-            let (i, j) = match self {
-                Candidates::Items { items, quad } => {
-                    let i = items.start;
-                    if i == items.end {
-                        return Ok(None);
-                    }
-                    if *quad == ann.items[i].quads.len() {
-                        items.start += 1;
-                        *quad = 0;
-                        continue;
-                    }
-                    *quad += 1;
-                    (i, *quad - 1)
-                }
-                Candidates::Listed { list, at } => {
-                    let Some(&(i, j)) = ann.lists[*list as usize].get(*at) else {
+            let (a, j) = match self {
+                Candidates::Listed(places) => {
+                    let Some((a, j)) = places.next() else {
                         return Ok(None);
                     };
-                    *at += 1;
-                    (i as usize, j as usize)
+                    (a, j as usize)
                 }
+                Candidates::One(a, at) => {
+                    if *at == a.of.quads.len() {
+                        return Ok(None);
+                    }
+                    *at += 1;
+                    (a.clone(), *at - 1)
+                }
+                Candidates::All(rest, current) => match current {
+                    Some((a, at)) if *at < a.of.quads.len() => {
+                        *at += 1;
+                        (a.clone(), *at - 1)
+                    }
+                    _ => {
+                        *current = rest.next().map(|a| (a, 0));
+                        if current.is_none() {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                },
             };
-            let a = &ann.items[i];
+            let a = &a.of;
             let (pred, obj) = &a.quads[j];
             let differs = |t: Option<Tid>, id: Option<&str>| {
                 t.is_some_and(|t| id.is_none_or(|id| store.id(t) != id))

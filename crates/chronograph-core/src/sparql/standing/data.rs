@@ -4,7 +4,7 @@
 //! the same triple in two FROM graphs counts once.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::reads::{self, Reads};
@@ -441,7 +441,7 @@ impl Load<'_> {
             self.reads.estimate(&p) || destinations.iter().any(|g| self.reads.masks(g, &p) != 0)
         }) && let Some(attrs) = attrs
         {
-            let a = annotation(self.src, s, o, key, &attrs, &HashSet::new());
+            let a = annotation(self.src, s, o, key, &attrs, &|_| false);
             let label = a.label.map_err(Stop::failed)?;
             let copies = &mut w.stats.copied_blocks;
             if insert {

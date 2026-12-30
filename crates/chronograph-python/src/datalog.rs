@@ -399,6 +399,45 @@ pub(crate) fn datalog(
         .map_err(|(text, e)| program_err(&text, e))
 }
 
+/// ``(rules, facts, work, rounds, text)`` of the plan of a program (see
+/// ``chronograph.datalog_explain``), each rule as the arguments of ``chronograph.RulePlan``.
+#[pyfunction]
+#[pyo3(signature = (snapshot, program, run, max_facts, max_work))]
+fn _datalog_explain<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    program: &str,
+    run: bool,
+    #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
+    #[pyo3(from_py_with = arg::max_work)] max_work: u64,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let options = DatalogOptions::new()
+        .with_max_facts(max_facts)
+        .with_max_work(max_work);
+    let (snap, text) = (snapshot.inner.clone(), program.to_owned());
+    let plan = py
+        .compute(move || core::datalog_explain(&snap, &text, options, run))?
+        .map_err(|e| program_err(program, e))?;
+    let rule = |rule: &core::RulePlan| {
+        (
+            &rule.relation,
+            rule.clause,
+            &rule.text,
+            rule.recursive,
+            crate::query::steps(py, &rule.steps)?,
+            rule.matches,
+            rule.facts,
+            rule.work,
+            rule.rounds,
+            rule.to_string(),
+        )
+            .into_pyobject(py)
+    };
+    let rules = plan.rules.iter().map(rule).collect::<PyResult<Vec<_>>>()?;
+    let rules = PyTuple::new(py, rules)?;
+    (rules, plan.facts, plan.work, plan.rounds, plan.to_string()).into_pyobject(py)
+}
+
 /// The versions in which each fact of ``relation`` held.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -430,6 +469,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDatalog>()?;
     m.add_class::<PyDatalogChanges>()?;
     m.add_function(wrap_pyfunction!(datalog, m)?)?;
+    m.add_function(wrap_pyfunction!(_datalog_explain, m)?)?;
     m.add_function(wrap_pyfunction!(_datalog_history, m)?)?;
     Ok(())
 }

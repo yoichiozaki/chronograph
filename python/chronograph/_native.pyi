@@ -106,6 +106,7 @@ __all__ = [
     "_arrow_tables",
     "_csr_arrays",
     "_csr_rows",
+    "_datalog_explain",
     "_datalog_history",
     "_draft",
     "_exact_arithmetic",
@@ -1486,6 +1487,9 @@ def datalog(
     max_facts: SupportsIndex = 10_000_000,
     max_work: SupportsIndex = 1_000_000_000,
 ) -> Datalog: ...
+def _datalog_explain(
+    snapshot: Snapshot, program: str, run: bool, max_facts: SupportsIndex, max_work: SupportsIndex
+) -> tuple[tuple[tuple[Any, ...], ...], int | None, int | None, int | None, str]: ...
 def _datalog_history(
     snapshot: Snapshot,
     program: str,
