@@ -25,6 +25,10 @@ use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
 
 use common::small_stack;
 
+#[path = "common/failing.rs"]
+mod failing;
+use failing::{CAN_FAIL, named};
+
 // ---------------------------------------------------------------------------------------------
 // Random queries.
 
@@ -70,6 +74,10 @@ struct QueryGen {
     /// How many subqueries this is within.
     within: u32,
 }
+
+/// Marks around a condition that can fail. Its twin (see `fresh` in [`run_history`]) counts as one that can, whatever
+/// it consists of, because arithmetic can fail. (To a filter null is false.)
+const CHECK: [&str; 2] = ["/*(*/", "/*)*/"];
 
 /// A name that only quotes allow, of a form that a planner might make up for itself.
 fn odd_name(i: usize) -> String {
@@ -404,6 +412,46 @@ impl QueryGen {
             2 => format!("NOT ({a})"),
             _ => a,
         }
+    }
+
+    /// The filter of a `MATCH`.
+    fn filter(&mut self) -> String {
+        if self.rng.chance(25)
+            && let Some(guarded) = self.guarded()
+        {
+            return guarded;
+        }
+        self.condition()
+    }
+
+    /// A condition that holds for few nodes or none, and one after it that can fail.
+    fn guarded(&mut self) -> Option<String> {
+        let last = self.nodes.last()?.clone();
+        let a = self.any(|g| &g.nodes).filter(|a| *a != last);
+        let r = self.rel_var();
+        let u = match self.rng.below(3) {
+            0 => self.any(|g| &g.values),
+            1 => self.any(|g| &g.trails),
+            _ => self.any(|g| &g.paths),
+        };
+        let names = [
+            ("a", a.as_deref()),
+            ("r", r.as_deref()),
+            ("u", u.as_deref()),
+            ("p", u.as_deref()),
+            ("x", Some("k")),
+            ("w", Some("type")),
+        ];
+        // (Not every form fits: some need a relationship or a value.)
+        let mut forms = (0..8).map(|_| named(self.rng.pick(&CAN_FAIL), &names));
+        let form = forms.find_map(|form| form)?;
+        let guard = self.rng.pick(&["?.k = 'none'", "?:None", "?:B", "?.k = 1"]);
+        let around = self
+            .rng
+            .pick(&["?", "?", "NOT (?)", "(?) IS NULL", "coalesce(?, true)"]);
+        let form = around.replace('?', &form);
+        let guard = guard.replace('?', &last);
+        Some(format!("{guard} AND {}{form}{}", CHECK[0], CHECK[1]))
     }
 
     fn plain_item(&mut self) -> String {
@@ -775,7 +823,7 @@ impl QueryGen {
                     let ps: Vec<String> = (0..patterns).map(|_| self.pattern()).collect();
                     write!(text, "{optional}MATCH {}", ps.join(", ")).unwrap();
                     if self.rng.chance(45) {
-                        write!(text, " WHERE {}", self.condition()).unwrap();
+                        write!(text, " WHERE {}", self.filter()).unwrap();
                     }
                     text.push(' ');
                 }
@@ -1294,6 +1342,7 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
                 vec![Value::Int(0)].into(),
             ]),
         ),
+        ("text".to_string(), "s".into()),
         (
             "ids".to_string(),
             Value::from(vec!["n1".into(), "n3".into(), "none".into()]),
@@ -1321,7 +1370,18 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
     if rng.chance(20) {
         root = root.without_history();
     }
-    let fresh = |s: &Snapshot| query(s, &text, &params);
+    let twin = text.replace(CHECK[0], "coalesce(");
+    let twin = twin.replace(CHECK[1], ", 1 + 1 = 3)");
+    let fresh = |s: &Snapshot| {
+        let found = query(s, &text, &params);
+        // A condition that can fail must wait for the one before it. What waits in the twin did not fail there.
+        if twin != text
+            && let Ok(twin) = query(s, &twin, &params)
+        {
+            assert_eq!(found.as_ref().ok(), Some(&twin), "{found:?}: {text}");
+        }
+        found
+    };
     let build = |s: &Snapshot, policy| -> Indexed {
         StandingQuery::build_with(
             s,

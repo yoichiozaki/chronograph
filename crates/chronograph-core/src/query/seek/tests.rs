@@ -17,6 +17,10 @@ use crate::graph::{Graph, Snapshot};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::tests::ONE_IN;
 
+#[path = "../../../tests/common/failing.rs"]
+mod failing;
+use failing::{CAN_FAIL, named};
+
 type Params = BTreeMap<String, Value>;
 
 struct Rng(u64);
@@ -102,6 +106,16 @@ impl Way {
         EAGER.set(false);
         out
     }
+}
+
+/// Marks around a condition that a [`twin`] evaluates in another way.
+const CHECK: [&str; 2] = ["/*(*/", "/*)*/"];
+
+/// The same statement, but none of its conditions counts as safe, so each waits for those before it. (Arithmetic can
+/// fail, and to a filter null is false.) Whatever the statement evaluates, the twin does, too.
+fn twin(text: &str) -> String {
+    let text = text.replace(CHECK[0], "coalesce(");
+    text.replace(CHECK[1], ", 1 + 1 = 3)")
 }
 
 /// Writes statements. Many raise an error on some nodes, so that it shows whether a lookup keeps
@@ -631,10 +645,53 @@ impl Writer {
             let at = self.rng.below(all.len() + 1);
             all.insert(at, self.rel_condition(&r));
         }
+        if self.chance(3) {
+            all.extend(self.guarded());
+        }
         if all.is_empty() {
             return String::new();
         }
-        format!(" WHERE {}", all.join(" AND "))
+        let all = all.iter().map(|c| format!("{}{c}{}", CHECK[0], CHECK[1]));
+        format!(" WHERE {}", all.collect::<Vec<_>>().join(" AND "))
+    }
+
+    /// A condition that holds for few nodes or none, and one after it that can fail.
+    fn guarded(&mut self) -> Vec<String> {
+        let [.., last] = &self.nodes[..] else {
+            return Vec::new();
+        };
+        let guard = self
+            .rng
+            .pick(&["?.x = 'none'", "?.x = 'none'", "?:None", "id(?) = 'n3'"])
+            .replace('?', last);
+        let others = self.nodes.iter().filter(|a| *a != last);
+        let others: Vec<&String> = others.collect();
+        let trails = self.rels.iter().filter(|r| !self.single.contains(r));
+        let values: Vec<&String> = self.values.iter().chain(trails).collect();
+        let mut one = |from: &[&String]| {
+            let n = from.len();
+            (n > 0).then(|| from[self.rng.below(n)].clone())
+        };
+        let (a, u) = (one(&others), one(&values));
+        let r = one(&self.single.iter().collect::<Vec<_>>());
+        let names = [("a", &a), ("r", &r), ("u", &u), ("p", &u)];
+        let names = names.map(|(name, other)| (name, other.as_deref()));
+        // (Not every form fits: some need a relationship or a value.)
+        let mut forms = (0..8).map(|_| named(self.rng.pick(&CAN_FAIL), &names));
+        let Some(form) = forms.find_map(|form| form) else {
+            return vec![guard];
+        };
+        let around = self.rng.pick(&[
+            "?",
+            "?",
+            "NOT (?)",
+            "(?) IS NULL",
+            "(true OR (?))",
+            "coalesce(?, true)",
+            "any(o IN [1] WHERE ?)",
+            "CASE WHEN ? THEN true ELSE false END",
+        ]);
+        vec![guard, around.replace('?', &form)]
     }
 
     fn reading(&mut self) -> String {
@@ -681,7 +738,10 @@ impl Writer {
                 self.nodes.push(var.clone());
                 format!("CREATE ({var}{checks}) ")
             }
-            (2, Some(a)) => format!("MERGE ({a})-[:T]->({checks}) "),
+            (2, Some(a)) => {
+                let props = ["", "", " {w: 1}", " {weight: 1}", " {weight: 'x'}"];
+                format!("MERGE ({a})-[:T{}]->({checks}) ", self.rng.pick(&props))
+            }
             (3, Some(a)) => format!("SET {a}.{key} = {x} "),
             (4, Some(a)) => format!("SET {a}:{label} "),
             (5, Some(a)) => format!("REMOVE {a}:{label} "),
@@ -861,7 +921,7 @@ fn cases(default: u64) -> u64 {
 #[test]
 fn queries_with_lookups_answer_like_scans() {
     let params = params();
-    let (mut rows, mut errors) = (0, 0);
+    let (mut rows, mut errors, mut twins) = (0, 0, 0);
     FOUND.set(0);
     for seed in 1..=cases(480) {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -895,6 +955,16 @@ fn queries_with_lookups_answer_like_scans() {
             for (way, answer) in WAYS[1..].iter().zip(answers) {
                 assert_eq!(answer, expected, "seed {seed}, {way:?}, {limit:?}: {text}");
             }
+            // All ways take the conditions in the same order. The twin shows whether one that can fail came too early.
+            let twin = twin(&text);
+            if twin != text {
+                let found = WAYS[0].run(|| answer(&versions[0], &twin, &params, limit));
+                assert!(!found.contains("Syntax"), "{twin}: {found}");
+                if found.starts_with('[') {
+                    assert_eq!(expected, found, "seed {seed}, {limit:?}: {text}\n{twin}");
+                    twins += 1;
+                }
+            }
             // A standing query has the same lookups, and reads the graph in another way.
             let standing = WAYS[2].run(|| standing_answer(&versions[2], &text, &params, limit));
             assert_eq!(
@@ -915,6 +985,7 @@ fn queries_with_lookups_answer_like_scans() {
         rows > 2500 / ONE_IN && errors > 700 / ONE_IN && found > 10_000 / ONE_IN,
         "{rows} with rows, {errors} errors, {found} lookups"
     );
+    assert!(twins > 3000 / ONE_IN, "{twins} twins without an error");
 }
 
 #[test]
@@ -2273,6 +2344,109 @@ fn a_lookup_does_not_hide_the_errors_of_other_nodes() {
     let text = "WITH 5 AS a OPTIONAL MATCH (:None)-->(a) \
                 MATCH (b) WHERE b.y <> a.x AND b.y = 9 RETURN b";
     assert!(ask(text).is_err());
+}
+
+/// Only a condition that cannot fail may be checked before one that is written first. Else the error comes although
+/// nothing gets there.
+#[test]
+fn a_condition_that_can_fail_waits_for_those_before_it() {
+    let mut g = Graph::directed();
+    for (id, label, x) in [("a", "L", Value::Int(0)), ("b", "M", "text".into())] {
+        g.add_node_with_attrs(id, [("label", label.into()), ("x", x)])
+            .unwrap();
+    }
+    for (u, v, w) in [("a", "b", 1), ("b", "a", 2), ("a", "a", 1)] {
+        let attrs = [("type", "T".into()), ("w", Value::Int(w))];
+        g.add_edge_with_attrs(u, v, w as u64, attrs).unwrap();
+    }
+    let s = g.commit("graph");
+    let params = params();
+    let all = |condition: &str| {
+        format!("UNWIND [1] AS u MATCH p = (a)-[r]->(b), (z) WHERE {condition} RETURN count(*)")
+    };
+    let nothing = r#"["count(*)"] [[0]]"#;
+    for condition in CAN_FAIL {
+        let found = answer(&s, &all(condition), &params, None);
+        assert!(found.contains("InvalidArgument"), "{condition}: {found}");
+        for before in ["z.x = 9 AND ", "z.x = 9 AND EXISTS { (z) } AND "] {
+            let text = all(&format!("{before}{condition}"));
+            for way in WAYS {
+                let found = way.run(|| answer(&s, &text, &params, None));
+                assert_eq!(found, nothing, "{way:?}: {text}");
+            }
+            let found = standing_answer(&s, &text, &params, None);
+            assert_eq!(found, nothing, "standing: {text}");
+        }
+    }
+    // With a limit of rows every subquery can fail: what it counts is counted only if something gets there.
+    let least = |condition: &str| {
+        let fits = |limit: &u64| answer(&s, &all(condition), &params, Some(*limit)) == nothing;
+        (0..100).find(fits).expect("a limit that is enough")
+    };
+    let limit = least("z.x = 9");
+    for subquery in [
+        "EXISTS { (a)-->(q) WHERE q.x = 7 }",
+        "COUNT { (a)-->(q) } > 1",
+        "size([(a)-->(q) | q.x]) > 1",
+    ] {
+        assert_eq!(
+            least(&format!("z.x = 9 AND {subquery}")),
+            limit,
+            "{subquery}"
+        );
+    }
+}
+
+/// `MERGE` compares `weight` with the weight of a relationship, which is no attribute that a lookup could find.
+#[test]
+fn a_weight_to_merge_is_not_looked_up() {
+    let mut g = Graph::directed();
+    for i in 0..40 {
+        let label = if i % 2 == 0 { "L" } else { "M" };
+        g.add_node_with_attrs(&format!("n{i:02}"), [("label", label.into())])
+            .unwrap();
+    }
+    g.add_edge_with_attrs("n00", "n01", 5, [("type", "T".into())])
+        .unwrap();
+    for (text, created) in [
+        ("MERGE (a:L)-[:T {weight: 5}]->(b:M)", 0),
+        ("MERGE (a:L)-[r:T {weight: 5}]->(b:M) SET r.w = 1", 0),
+        ("MERGE (b:M)<-[:T {weight: 5}]-(a:L)", 0),
+        ("MERGE (a:L)-[:T {weight: 6}]->(b:M)", 1),
+    ] {
+        for way in WAYS {
+            let run = |g: &mut Graph| execute(g, text, &Params::new()).unwrap().counters;
+            let counters = way.run(|| run(&mut g.commit("weights").branch()));
+            assert_eq!(counters.edges_created, created, "{way:?}: {text}");
+        }
+    }
+    // One that is no weight is an error as soon as a relationship is compared with it, whatever cannot be created then.
+    let s = g.commit("weights");
+    for (text, error) in [
+        (
+            "MERGE (a:L)-[:T {weight: 'x'}]->(b:M)",
+            "nonnegative integer",
+        ),
+        (
+            "MERGE (a:L)-[:T {weight: 'x'}]->(b {x: null})",
+            "nonnegative integer",
+        ),
+        (
+            "MERGE (a:L)-[:T {weight: 'x'}]->(b {x: 0.0 / 0.0})",
+            "nonnegative integer",
+        ),
+        (
+            "MERGE (a:L)-[:T {weight: 'x'}]->(b {x: $nan})",
+            "nonnegative integer",
+        ),
+        ("MERGE (a:L)-[:T {weight: 5}]->(b {x: null})", "`x` is null"),
+    ] {
+        for way in WAYS {
+            let e = way.run(|| execute(&mut s.branch(), text, &params()));
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains(error), "{way:?}: {text}: {e}");
+        }
+    }
 }
 
 #[test]
