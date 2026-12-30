@@ -8,7 +8,7 @@ use super::super::exec::Segment;
 use super::super::matcher::{Condition, EndFirst, NamedPath, Step};
 use super::super::syntax::{BinOp, Expr, NodePat, RelPat};
 use super::super::update::WEIGHT;
-use super::super::value::Slots;
+use super::super::value::{Bound, Slots};
 use super::{Access, Hop, Lookup, Operand, Subject, Target, Via};
 use crate::attrs::Value;
 use crate::lookup::Kind;
@@ -434,10 +434,10 @@ impl Planner<'_> {
                 let sure = items.all(|x| self.sure(x).is_some());
                 sure.then_some(Sure::Any)
             }
-            Expr::Prop(x, _) => matches!(kind(x)?, "node" | "relationship").then_some(Sure::Any),
+            Expr::Prop(x, _) => kind(x)?.has_attrs().then_some(Sure::Any),
             Expr::Not(x) => truth(self.sure(x)? == Sure::Truth),
             Expr::IsNull(x, _) => truth(self.sure(x).is_some()),
-            Expr::HasLabels(x, _) => truth(matches!(kind(x)?, "node" | "relationship")),
+            Expr::HasLabels(x, _) => truth(kind(x)?.has_attrs()),
             Expr::Compare(first, rest) => {
                 let mut operands = std::iter::once(&**first).chain(rest.iter().map(|(_, x)| x));
                 truth(operands.all(|x| self.sure(x).is_some()))
@@ -459,12 +459,12 @@ impl Planner<'_> {
                 Some(value)
             }
             Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
-                ("id", [x]) => matches!(kind(x)?, "node" | "relationship").then_some(Sure::Any),
+                ("id", [x]) => kind(x)?.has_attrs().then_some(Sure::Any),
                 (name, [x]) if name == "labels" || DEGREES.contains(&name) => {
-                    (kind(x)? == "node").then_some(Sure::Any)
+                    (kind(x)? == Bound::Node).then_some(Sure::Any)
                 }
                 ("type" | "startnode" | "endnode", [x]) => {
-                    (kind(x)? == "relationship").then_some(Sure::Any)
+                    (kind(x)? == Bound::Relationship).then_some(Sure::Any)
                 }
                 _ => None,
             },

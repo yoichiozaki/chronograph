@@ -2,13 +2,14 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Deref;
 use std::sync::Arc;
 
 use super::links::Trail;
 use super::lists::{List, contains};
-use super::syntax::{BinOp, MAX_DEPTH};
+use super::syntax::{BinOp, MAX_DEPTH, RelPat};
 use crate::algorithms::portable::{pow, times_pow2};
 use crate::attrs::{Attrs, Value, node_labels};
 use crate::bigint::{BigInt, ratio_to_f64};
@@ -32,6 +33,46 @@ pub(crate) enum V {
     Node(u32),
     Edge(u32, u32),
     Path(Trail),
+}
+
+/// What a variable holds, or null, where a pattern or an expression says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bound {
+    Node,
+    Relationship,
+    /// The list of the relationships that a variable length takes. (Messages call it a path, too.)
+    Trail,
+    /// The path of a whole pattern.
+    Path,
+    /// Another value, which has no attributes in the graph.
+    Value,
+}
+
+impl Bound {
+    /// What the variable of `rel` holds.
+    pub(crate) fn of(rel: &RelPat) -> Bound {
+        match rel.hops {
+            None => Bound::Relationship,
+            Some(_) => Bound::Trail,
+        }
+    }
+
+    /// Whether it is a node or a relationship.
+    pub(crate) fn has_attrs(self) -> bool {
+        matches!(self, Bound::Node | Bound::Relationship)
+    }
+}
+
+impl fmt::Display for Bound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Bound::Node => "node",
+            Bound::Relationship => "relationship",
+            Bound::Trail => "path",
+            Bound::Path => "named path",
+            Bound::Value => "value",
+        })
+    }
 }
 
 /// A list or a map, which a copy of the value does not copy: every row that a clause makes of one

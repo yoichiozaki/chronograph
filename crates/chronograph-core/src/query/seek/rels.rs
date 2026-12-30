@@ -1,11 +1,9 @@
 //! The relationships of a node that have certain types, from the index, and the way back along them.
 
-use std::collections::HashSet;
-
 use super::super::eval::{Cx, Scope};
 use super::super::matcher::type_fits;
 use super::super::syntax::{Dir, RelPat};
-use super::super::view::{GraphView, Neighbor};
+use super::super::view::{GraphView, Neighbor, reached};
 #[cfg(test)]
 use super::probes;
 use super::{Hop, Lookup, Narrowed, SORTED, Seek, cost, eager, listed, types_of};
@@ -220,40 +218,24 @@ pub(super) fn sources<G: GraphView>(
     let (view, rel) = (seek.cx.view, hop.rel);
     let dir = rel.dir.reverse();
     let scope = Scope::new(seek.row, seek.slots);
-    // With a variable length, the walks of up to `max` relationships. (Those that use one twice are
-    // no matches, but may show nodes that are none either.)
-    let (min, max) = rel.hops.unwrap_or((1, Some(1)));
-    let mut out: Vec<u32> = Vec::new();
-    let mut seen: HashSet<u32> = HashSet::new();
-    if min == 0 {
-        out.extend(ends.iter().filter(|&&v| seen.insert(v)));
-    }
-    let mut level = ends;
-    let mut hops = 0;
-    while !level.is_empty() && max.is_none_or(|max| hops < max) {
-        hops += 1;
-        let mut next = Vec::new();
-        for v in level {
-            ticker.tick();
-            let few = Few::of(seek.cx, v, dir, rel, (&hop.types, &scope));
-            let count = few
-                .as_ref()
-                .map_or_else(|| view.degree_along(v, dir), |few| few.count);
-            let more = looked.saturating_add(count);
-            if too_many(more) {
-                return None;
-            }
-            *looked = more;
-            let mut reach = |(u, (tail, head)): Neighbor| {
-                if type_fits(rel, view.edge_attrs(tail, head)) && seen.insert(u) {
-                    next.push(u);
-                }
-            };
-            let reached = few.map_or_else(|| view.neighbors(v, dir), |few| few.neighbors(view));
-            reached.into_iter().for_each(&mut reach);
+    let sources = reached(ends, rel.hops.unwrap_or((1, Some(1))), |v, reach| {
+        ticker.tick();
+        let few = Few::of(seek.cx, v, dir, rel, (&hop.types, &scope));
+        let count = few
+            .as_ref()
+            .map_or_else(|| view.degree_along(v, dir), |few| few.count);
+        let more = looked.saturating_add(count);
+        if too_many(more) {
+            return Err(());
         }
-        out.extend(&next);
-        level = next;
-    }
-    Some(out)
+        *looked = more;
+        let near = few.map_or_else(|| view.neighbors(v, dir), |few| few.neighbors(view));
+        for (u, (tail, head)) in near {
+            if type_fits(rel, view.edge_attrs(tail, head)) {
+                reach(u);
+            }
+        }
+        Ok(())
+    });
+    sources.ok()
 }

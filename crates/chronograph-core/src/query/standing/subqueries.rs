@@ -29,8 +29,8 @@ use super::super::eval::{Cx, Scope};
 use super::super::exec::{self, Given, MatchOp, Op, Plan, Program, SubPlan};
 use super::super::matcher::{Step, type_fits};
 use super::super::syntax::{Dir, Expr, RelPat, Span, Statement, SubqueryKind};
-use super::super::value::{Slots, V, has_label};
-use super::super::view::GraphView;
+use super::super::value::{Bound, Slots, V, has_label};
+use super::super::view::{GraphView, reached};
 use super::search::{Changed, Res, Stop, Work};
 use super::shape::{Reads, asked_in};
 use super::state::rows;
@@ -130,7 +130,7 @@ impl<'p, 'q> Asked<'p, 'q> {
     ) -> Self {
         let layout = &plan.layouts[0];
         // Whether using the variable as `wanted` can fail, since something else may be in it.
-        let unsure = |slot: Option<usize>, wanted: &str| {
+        let unsure = |slot: Option<usize>, wanted: Bound| {
             let import = slot.and_then(|s| sub.imports.get(s));
             import.is_some_and(|(_, kind)| *kind != Some(wanted))
         };
@@ -156,7 +156,7 @@ impl<'p, 'q> Asked<'p, 'q> {
                         labels: &pat.labels,
                         link: None,
                         enter,
-                        early: !sure || unsure(*slot, "node"),
+                        early: !sure || unsure(*slot, Bound::Node),
                         late,
                         node_fails: !sure,
                     },
@@ -180,7 +180,7 @@ impl<'p, 'q> Asked<'p, 'q> {
                             enter,
                             early: !rel_sure
                                 || !node_sure
-                                || unsure(*rel_slot, "relationship")
+                                || unsure(*rel_slot, Bound::Relationship)
                                 || limited && rel.hops.is_some(),
                             late,
                             node_fails: !node_sure,
@@ -364,32 +364,19 @@ impl Walk<'_, '_> {
         hops: Option<(u64, Option<u64>)>,
     ) -> Res<Reached> {
         let view = self.cx.view;
-        let (min, max) = hops.or(rel.hops).unwrap_or((1, Some(1)));
-        let (mut nodes, mut edges) = (Vec::new(), Vec::new());
-        let mut seen = HashSet::new();
-        if min == 0 {
-            nodes.extend(starts.iter().filter(|v| seen.insert(**v)));
-        }
-        let mut level = starts.to_vec();
-        let mut n = 0;
-        while !level.is_empty() && max.is_none_or(|max| n < max) {
-            n += 1;
-            let mut next = Vec::new();
-            for v in level {
-                for (u, edge) in view.typed_arcs(v, rel, dir) {
-                    self.count(1)?;
-                    if type_fits(rel, view.edge_attrs(edge.0, edge.1)) {
-                        edges.push(edge);
-                        if seen.insert(u) {
-                            next.push(u);
-                        }
-                    }
+        let hops = hops.or(rel.hops).unwrap_or((1, Some(1)));
+        let mut edges = Vec::new();
+        let nodes: Res<_> = reached(starts.to_vec(), hops, |v, reach| {
+            for (u, edge) in view.typed_arcs(v, rel, dir) {
+                self.count(1)?;
+                if type_fits(rel, view.edge_attrs(edge.0, edge.1)) {
+                    edges.push(edge);
+                    reach(u);
                 }
             }
-            nodes.extend(&next);
-            level = next;
-        }
-        Ok((nodes, edges))
+            Ok(())
+        });
+        Ok((nodes?, edges))
     }
 
     fn count(&mut self, units: u64) -> Res<()> {

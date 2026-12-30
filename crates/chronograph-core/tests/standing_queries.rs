@@ -568,6 +568,15 @@ impl QueryGen {
     }
 
     fn aggregates(&self, item: &str) -> bool {
+        // (Those of a subquery are its own.)
+        let mut depth = 0;
+        let own: String = item
+            .chars()
+            .filter(|c| {
+                depth += i32::from(*c == '{') - i32::from(*c == '}');
+                depth == 0
+            })
+            .collect();
         [
             "count(",
             "sum(",
@@ -579,7 +588,7 @@ impl QueryGen {
             "percentile",
         ]
         .iter()
-        .any(|f| item.contains(f))
+        .any(|f| own.contains(f))
     }
 
     /// A `WITH` that keeps some of the variables, some under another name (at times that of

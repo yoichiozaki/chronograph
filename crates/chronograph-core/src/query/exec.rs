@@ -27,7 +27,7 @@ use super::syntax::{
     Statement, SubqueryKind,
 };
 use super::update::WriteOp;
-use super::value::{Key, Slots, V, err, truth};
+use super::value::{Bound, Key, Slots, V, err, truth};
 use super::view::{GraphView, Lack, StateView, Walk};
 use super::{ColumnKind, QueryOptions, QueryResult};
 use crate::attrs::{Attrs, Value};
@@ -142,7 +142,7 @@ impl<'n> Names<'n> {
     }
 
     /// What the variable or the column `name` is (see [`Segment::kind`]) inside comprehensions that bind `locals`.
-    fn kind(&self, name: &str, locals: &[&str]) -> Option<&'static str> {
+    fn kind(&self, name: &str, locals: &[&str]) -> Option<Bound> {
         let seg = self.seg.filter(|_| !locals.contains(&name))?;
         let mut columns = self.columns.iter().filter(|_| !self.aggregated);
         match columns.find(|(_, column)| column == name) {
@@ -236,7 +236,7 @@ impl Program<'_> {
 }
 
 /// A variable that a query starts with, and what it is (see [`Segment::kind`]).
-pub(crate) type Given = (String, Option<&'static str>);
+pub(crate) type Given = (String, Option<Bound>);
 
 /// A planned subquery.
 pub(crate) struct SubPlan<'q> {
@@ -424,12 +424,12 @@ pub(crate) struct ProjectOp {
 #[derive(Default)]
 pub(crate) struct Segment {
     pub(crate) layout: usize,
-    pub(crate) kinds: HashMap<String, Option<&'static str>>,
+    pub(crate) kinds: HashMap<String, Option<Bound>>,
     /// The variables that some other clause than a pattern gave a value, which may be of any type,
     /// also if a pattern uses them since.
     pub(crate) given: HashSet<String>,
     /// What those of them are that a subquery has from a pattern outside.
-    outside: HashMap<String, &'static str>,
+    outside: HashMap<String, Bound>,
     /// Those of them that hold nodes or relationships, as the clause says.
     held: HashMap<String, Held>,
 }
@@ -489,13 +489,9 @@ impl Held {
     }
 }
 
-/// The kind of the variable of a whole pattern. (The variable of a variable-length relationship is
-/// called a path, too, and is the list of its relationships.)
-const NAMED_PATH: &str = "named path";
-
 impl Segment {
     /// What the variable `name` is if it is not null, where a pattern says so: a node, for example.
-    pub(crate) fn kind(&self, name: &str) -> Option<&'static str> {
+    pub(crate) fn kind(&self, name: &str) -> Option<Bound> {
         match self.given.contains(name) {
             true => self.outside.get(name).copied(),
             false => self.kinds.get(name).copied().flatten(),
@@ -516,10 +512,9 @@ impl Segment {
             }
             Expr::Var(v) if self.given.contains(v) => self.held.get(v).copied(),
             Expr::Var(v) => Some(match (*self.kinds.get(v)?)? {
-                "node" => Held::Node,
-                NAMED_PATH => return None,
-                // (A path is a list of relationships.)
-                _ => Held::Relationship,
+                Bound::Node => Held::Node,
+                Bound::Relationship | Bound::Trail => Held::Relationship,
+                Bound::Path | Bound::Value => return None,
             }),
             Expr::List(items) => self.all_hold(items, locals).map(Held::listed),
             Expr::Case { whens, default, .. } => self.all_hold(
@@ -1030,7 +1025,7 @@ impl<'q> Planner<'q, '_> {
                                 if let Expr::Var(v) = e
                                     && let Some(kind) = seg.outside.get(v)
                                 {
-                                    renamed.outside.insert(name.clone(), kind);
+                                    renamed.outside.insert(name.clone(), *kind);
                                 }
                             }
                         }
@@ -1057,7 +1052,7 @@ impl<'q> Planner<'q, '_> {
         plan: &mut Plan<'q>,
         seg: &mut Segment,
         var: &Option<String>,
-        kind: &'static str,
+        kind: Bound,
     ) -> Result<Option<usize>> {
         let Some(v) = var else { return Ok(None) };
         if let Some(Some(previous)) = seg.kinds.get(v)
@@ -1085,7 +1080,7 @@ impl<'q> Planner<'q, '_> {
                 "variable `{v}` is already bound, so it cannot name a path"
             )));
         }
-        self.declare(plan, seg, &p.path, NAMED_PATH)
+        self.declare(plan, seg, &p.path, Bound::Path)
     }
 
     /// Checks an expression outside a projection: it reads only the names `visible`, and has no
@@ -1186,17 +1181,12 @@ impl<'q> Planner<'q, '_> {
         let mut paths = Vec::new();
         for p in patterns {
             let first = steps.len();
-            let slot = self.declare(plan, seg, &p.start.var, "node")?;
+            let slot = self.declare(plan, seg, &p.start.var, Bound::Node)?;
             binding_step.resize(plan.layouts[seg.layout].width() - bound, steps.len());
             steps.push(Step::start(&p.start, slot));
             for (rel, node) in &p.steps {
-                let kind = if rel.hops.is_some() {
-                    "path"
-                } else {
-                    "relationship"
-                };
-                let rel_slot = self.declare(plan, seg, &rel.var, kind)?;
-                let node_slot = self.declare(plan, seg, &node.var, "node")?;
+                let rel_slot = self.declare(plan, seg, &rel.var, Bound::of(rel))?;
+                let node_slot = self.declare(plan, seg, &node.var, Bound::Node)?;
                 binding_step.resize(plan.layouts[seg.layout].width() - bound, steps.len());
                 steps.push(Step::expand(rel, node, [rel_slot, node_slot], p.shortest));
             }

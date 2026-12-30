@@ -12,7 +12,7 @@ use super::super::exec::{
 use super::super::matcher::{Condition, Step};
 use super::super::seek::Access;
 use super::super::syntax::{ClauseKind, Dir, Expr, NodePat, RelPat, SingleQuery, Statement};
-use super::super::value::Slots;
+use super::super::value::{Bound, Slots};
 use super::keys::Part;
 use crate::attrs::Value;
 
@@ -161,18 +161,8 @@ pub(crate) struct Reads {
     pub(crate) within: BTreeMap<usize, Reads>,
 }
 
-/// What a value is, as far as the statement says: whose attributes `.key` reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Base {
-    Node,
-    Edge,
-    /// A map, a list or another value without attributes in the graph.
-    Value,
-    Unknown,
-}
-
-/// Variables with their values.
-type Scope<'q> = HashMap<&'q str, Base>;
+/// Variables with what they hold, as far as the statement says: whose attributes `.key` reads.
+type Scope<'q> = HashMap<&'q str, Option<Bound>>;
 
 /// The variables that the parts of an expression can read.
 #[derive(Clone, Copy)]
@@ -195,11 +185,11 @@ impl<'s, 'q> From<&'s Scope<'q>> for Scopes<'s, 'q> {
     }
 }
 
-fn base(e: &Expr, scope: &Scope<'_>) -> Base {
+fn bound(e: &Expr, scope: &Scope<'_>) -> Option<Bound> {
     match e {
-        Expr::Var(v) => scope.get(v.as_str()).copied().unwrap_or(Base::Unknown),
-        Expr::Lit(_) | Expr::Null | Expr::List(_) | Expr::Map(_) => Base::Value,
-        _ => Base::Unknown,
+        Expr::Var(v) => scope.get(v.as_str()).copied().flatten(),
+        Expr::Lit(_) | Expr::Null | Expr::List(_) | Expr::Map(_) => Some(Bound::Value),
+        _ => None,
     }
 }
 
@@ -243,16 +233,11 @@ impl Reads {
                     for p in patterns {
                         let nodes = std::iter::once(&p.start).chain(p.steps.iter().map(|(_, n)| n));
                         for v in nodes.filter_map(|n| n.var.as_deref()) {
-                            scope.entry(v).or_insert(Base::Node);
+                            scope.entry(v).or_insert(Some(Bound::Node));
                         }
                         for (rel, _) in &p.steps {
-                            // The variable of a trail is a list.
-                            let kind = match rel.hops {
-                                None => Base::Edge,
-                                Some(_) => Base::Value,
-                            };
                             if let Some(v) = rel.var.as_deref() {
-                                scope.entry(v).or_insert(kind);
+                                scope.entry(v).or_insert(Some(Bound::of(rel)));
                             }
                         }
                     }
@@ -283,13 +268,13 @@ impl Reads {
                 }
                 ClauseKind::Unwind { expr, var } => {
                     self.expr(expr, (&scope).into());
-                    scope.insert(var.as_str(), Base::Unknown);
+                    scope.insert(var.as_str(), None);
                 }
                 ClauseKind::With(p) | ClauseKind::Return(p) => {
                     let mut columns = if p.star { scope.clone() } else { Scope::new() };
                     for (e, name) in &p.items {
                         self.expr(e, (&scope).into());
-                        columns.insert(name.as_str(), base(e, &scope));
+                        columns.insert(name.as_str(), bound(e, &scope));
                     }
                     // A column hides the variable of its name, except in an aggregate.
                     let mut visible = scope.clone();
@@ -321,11 +306,11 @@ impl Reads {
     }
 
     /// Notes with `add` which attributes of a value of the kind `of` are read.
-    fn attrs(&mut self, of: Base, add: impl Fn(&mut Keys)) {
-        if matches!(of, Base::Node | Base::Unknown) {
+    fn attrs(&mut self, of: Option<Bound>, add: impl Fn(&mut Keys)) {
+        if matches!(of, Some(Bound::Node) | None) {
             add(&mut self.node_keys);
         }
-        if matches!(of, Base::Edge | Base::Unknown) {
+        if matches!(of, Some(Bound::Relationship) | None) {
             add(&mut self.edge_keys);
         }
     }
@@ -335,19 +320,19 @@ impl Reads {
         let all = |keys: &mut Keys| *keys = Keys::All;
         let scope = scopes.own;
         match e {
-            Expr::Prop(x, key) => self.attrs(base(x, scope), |keys| keys.add(key)),
+            Expr::Prop(x, key) => self.attrs(bound(x, scope), |keys| keys.add(key)),
             Expr::Index(x, i) => match &**i {
-                Expr::Lit(Value::Str(key)) => self.attrs(base(x, scope), |keys| keys.add(key)),
+                Expr::Lit(Value::Str(key)) => self.attrs(bound(x, scope), |keys| keys.add(key)),
                 // The position of an item in a list.
                 Expr::Lit(_) => {}
-                _ => self.attrs(base(x, scope), all),
+                _ => self.attrs(bound(x, scope), all),
             },
             Expr::HasLabels(x, _) => {
-                let of = base(x, scope);
-                if matches!(of, Base::Node | Base::Unknown) {
+                let of = bound(x, scope);
+                if matches!(of, Some(Bound::Node) | None) {
                     self.labels();
                 }
-                if matches!(of, Base::Edge | Base::Unknown) {
+                if matches!(of, Some(Bound::Relationship) | None) {
                     self.edge_keys.add("type");
                 }
             }
@@ -355,7 +340,7 @@ impl Reads {
                 "labels" => self.labels(),
                 "type" => self.edge_keys.add("type"),
                 "properties" | "keys" => {
-                    let of = args.first().map_or(Base::Unknown, |x| base(x, scope));
+                    let of = args.first().and_then(|x| bound(x, scope));
                     self.attrs(of, all);
                 }
                 "weight" => self.weights = true,
@@ -380,7 +365,7 @@ impl Reads {
                 Some(var) => {
                     let with = |scope: &Scope<'q>| {
                         let mut scope = scope.clone();
-                        scope.insert(var, Base::Unknown);
+                        scope.insert(var, None);
                         scope
                     };
                     let (own, outer) = (with(scopes.own), with(scopes.outer));
