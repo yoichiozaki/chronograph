@@ -36,8 +36,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::copies::Turns;
 use super::files::{
-    Unfinished, Unwritten, entries_in, flush, io_error, is_lost, no_directory, retrying, sync_dir,
-    try_create_dirs, try_write_atomic,
+    Unfinished, Unwritten, entries_in, flush, io_error, is_damage, no_directory, retrying,
+    sync_dir, try_create_dirs, try_write_atomic,
 };
 use super::object::{LONGEST_HEADER, OBJECT_MAGIC, decode_object, sha256};
 use super::{CommitId, MARKER, MARKER_TEXT, PACKS_TEXT, Repository};
@@ -172,11 +172,6 @@ fn read_part(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
         file.read_exact(&mut data)?;
         Ok(data)
     })
-}
-
-/// Whether the error says something about what is in a file, and not about the access to it.
-pub(super) fn is_damage(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::UnexpectedEof || is_lost(e.raw_os_error())
 }
 
 /// What is known about the file of a pack.
@@ -551,6 +546,13 @@ impl PackList {
         self.iter().filter(|pack| pack.trash)
     }
 
+    /// The latest time of object `id` in a pack outside of the trash that holds it intact.
+    pub(super) fn intact_since(&self, id: CommitId) -> Option<SystemTime> {
+        let intact = |(pack, at): &(&Pack, Entry)| pack.read_intact(*at).is_some();
+        let times = self.copies_outside(id).filter(intact);
+        times.map(|(_, at)| at.time()).max()
+    }
+
     /// The copies of object `id`, those outside of the trash first.
     pub(super) fn copies(&self, id: CommitId) -> impl Iterator<Item = (&Pack, Entry)> {
         let trash = self.trash().filter_map(move |p| Some((p, p.find(id)?)));
@@ -621,7 +623,8 @@ impl PackWriter<'_> {
         Ok(())
     }
 
-    /// Adds object `id`, stored at `time` or else now, unless the pack has it.
+    /// Adds object `id`, stored at `time` or else now, unless the pack has it. A clock that was ahead may have
+    /// given it a time in the future, with which it would be young for as long as that is: that becomes now.
     pub(super) fn put(
         &mut self,
         id: CommitId,
@@ -632,11 +635,12 @@ impl PackWriter<'_> {
         if !self.known.insert(id) {
             return Ok(());
         }
+        let now = self.begun.0 + self.begun.1.elapsed();
         let entry = Entry {
             id,
             at: self.at + RECORD,
             len: bytes.len() as u64,
-            time: nanoseconds(time.unwrap_or_else(|| self.begun.0 + self.begun.1.elapsed())),
+            time: nanoseconds(time.map_or(now, |time| time.min(now))),
         };
         self.write(&entry.record())?;
         self.write(bytes)?;

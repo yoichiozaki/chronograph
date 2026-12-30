@@ -352,11 +352,6 @@ impl Repository {
         found.ok_or_else(|| failed.unwrap_or_else(|| self.not_stored(id)))
     }
 
-    /// The bytes of object `id`, not checked.
-    pub(super) fn read_unchecked(&self, id: CommitId) -> Result<Vec<u8>> {
-        self.find_object(id, |copy| unless_gone(copy.path(), copy.read()))
-    }
-
     /// The bytes of object `id`, checked against the ID.
     pub(super) fn read_checked(&self, id: CommitId) -> Result<Vec<u8>> {
         self.find_object(id, |copy| {
@@ -556,9 +551,10 @@ impl Repository {
 
     /// Forgets the remembered versions (see the type documentation), releasing their memory. What is
     /// loaded afterwards need not belong together with what was loaded before, or with what a load
-    /// returns that was running meanwhile.
+    /// returns that was running meanwhile. What it knows of packs goes, too: it is read again when it is needed.
     pub fn forget(&self) {
         self.loaded().clear();
+        self.forget_packs();
     }
 
     /// Stores the commits of `snapshot`'s history that are not stored yet, those of the versions

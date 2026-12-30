@@ -19,18 +19,19 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::copies::Stored;
+use super::copies::{Copies, Stored};
 use super::files::{
-    LockFile, deleting, io_error, is_lost, no_directory, sync_dir, try_create_dirs,
+    LockFile, deleting, io_error, is_damage, name_below, no_directory, sync_dir, try_create_dirs,
     try_write_atomic,
 };
 use super::gc::{Held, step};
 use super::object::{check_object, encode_object, known_id, known_links, sha256};
-use super::objects::{cyclic, oldest_first, unless_gone};
-use super::pack::{Pack, is_damage};
+use super::objects::{cyclic, oldest_first};
+use super::pack::Pack;
 use super::transfer::{BATCH_BYTES, MAX_TRANSFER, Page, Pages, comes_twice, page_of};
 use super::{COLLECTED_ATTEMPTS, CommitId, Links, MAX_BATCH, Remote, Repository};
 use crate::cancel::{self, poll};
@@ -51,6 +52,9 @@ pub struct VerifyReport {
     pub damaged: Vec<(CommitId, String)>,
     /// The refs whose histories lead to missing or damaged commits, sorted by name, and to which ones.
     pub refs: Vec<(String, Vec<CommitId>)>,
+    /// The refs that are damaged themselves, sorted by name, and what is wrong with each. Which commits they
+    /// have reached is not known.
+    pub damaged_refs: Vec<(String, String)>,
     /// The damaged files from which no commit is lost, sorted, and what is wrong with each: packs whose index
     /// is damaged, for example, and second copies of commits that are intact elsewhere. A name begins at the
     /// directory of the repository and has `/` between its parts.
@@ -60,7 +64,10 @@ pub struct VerifyReport {
 impl VerifyReport {
     /// Whether nothing is missing or damaged.
     pub fn is_ok(&self) -> bool {
-        self.missing.is_empty() && self.damaged.is_empty() && self.files.is_empty()
+        self.missing.is_empty()
+            && self.damaged.is_empty()
+            && self.damaged_refs.is_empty()
+            && self.files.is_empty()
     }
 }
 
@@ -82,6 +89,59 @@ enum State {
     Intact(Links),
     Missing,
     Damaged(String),
+}
+
+/// What `copy` says about object `id`.
+fn state(id: CommitId, copy: &Stored<'_>) -> Result<State> {
+    Ok(match copy.read() {
+        Ok(bytes) => match check_object(id, &bytes) {
+            Ok(links) => State::Intact(links),
+            Err(Error::InvalidFormat(why)) => State::Damaged(why),
+            Err(e) => State::Damaged(e.to_string()),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => State::Missing,
+        Err(_) if copy.path().is_dir() => {
+            State::Damaged(format!("a directory is in the place of commit object {id}"))
+        }
+        Err(e) if is_damage(&e) => {
+            State::Damaged(format!("commit object {id} cannot be read: {e}"))
+        }
+        Err(e) => return Err(io_error(copy.path(), e)),
+    })
+}
+
+/// Where a check of a repository begins.
+#[derive(PartialEq)]
+struct Starts {
+    refs: Vec<(String, CommitId)>,
+    damaged_refs: Vec<(String, String)>,
+    /// Every stored commit, if those that no ref reaches are checked, too.
+    stored: Option<BTreeSet<CommitId>>,
+}
+
+impl Starts {
+    fn new(repo: &Repository, unreachable: bool) -> Result<Starts> {
+        let (refs, damaged_refs) = repo.sound_refs()?;
+        let stored = || -> Result<BTreeSet<CommitId>> {
+            // (What is packed between the two is in the second list.)
+            let mut stored: BTreeSet<CommitId> =
+                repo.stored(Repository::object_path)?.into_keys().collect();
+            for pack in repo.current_packs()?.outside() {
+                stored.extend(pack.entries().map(|entry| entry.id));
+            }
+            Ok(stored)
+        };
+        Ok(Starts {
+            refs,
+            damaged_refs,
+            stored: unreachable.then(stored).transpose()?,
+        })
+    }
+
+    fn ids(&self) -> impl Iterator<Item = CommitId> {
+        let stored = self.stored.iter().flatten().copied();
+        self.refs.iter().map(|r| r.1).chain(stored)
+    }
 }
 
 /// What is known about the commits that were looked at.
@@ -278,10 +338,12 @@ impl Found {
         &self,
         broken: BTreeMap<CommitId, Option<String>>,
         refs: Vec<(String, Vec<CommitId>)>,
+        damaged_refs: Vec<(String, String)>,
     ) -> VerifyReport {
         let mut report = VerifyReport {
             intact: self.intact.len(),
             refs,
+            damaged_refs,
             files: (self.files.iter())
                 .map(|(name, (_, why))| (name.clone(), why.clone()))
                 .collect(),
@@ -296,11 +358,11 @@ impl Found {
         report
     }
 
-    /// The report about all refs, which were `refs` when this was found.
-    fn of_refs<E: From<Error>>(
+    /// The report about all that `starts` lead to, which is what there was when this was found.
+    fn of_all<E: From<Error>>(
         mut self,
         repo: &Repository,
-        mut refs: Vec<(String, CommitId)>,
+        mut starts: Starts,
         each: &mut dyn FnMut() -> Result<(), E>,
     ) -> Result<VerifyReport, E> {
         for _ in 0..COLLECTED_ATTEMPTS {
@@ -308,19 +370,23 @@ impl Found {
                 break;
             }
             // If a ref has let go of a commit, a collection may have deleted it since.
-            let now = repo.refs()?;
-            if now == refs {
+            let now = Starts::new(repo, starts.stored.is_some())?;
+            if now == starts {
                 break;
             }
-            refs = now;
+            starts = now;
             let again = std::mem::take(&mut self.broken).into_keys();
-            self.walk(repo, again.chain(refs.iter().map(|r| r.1)), each)?;
+            self.walk(repo, again.chain(starts.ids()), each)?;
         }
         let mut broken = std::mem::take(&mut self.broken);
-        let concerned = self.concerned(&refs, &broken)?;
-        let needed: BTreeSet<CommitId> = concerned.iter().flat_map(|r| r.1.clone()).collect();
+        let concerned = self.concerned(&starts.refs, &broken)?;
+        let mut needed: HashSet<CommitId> = concerned.iter().flat_map(|r| r.1.clone()).collect();
+        for id in starts.stored.iter().flatten() {
+            needed.insert(*id);
+            needed.extend(self.intact.get(id).iter().flat_map(|links| links.iter()));
+        }
         broken.retain(|id, _| needed.contains(id));
-        Ok(self.report(broken, concerned))
+        Ok(self.report(broken, concerned, starts.damaged_refs))
     }
 }
 
@@ -539,8 +605,7 @@ impl Repository {
     /// program has forged it: only [`Repository::load`] tries that.
     ///
     /// Others can read and write meanwhile. `Io` if an object cannot be read for a reason that says
-    /// nothing about its content (a missing right, for example), and the error of [`Repository::refs`] if a ref
-    /// is damaged. A `commit` that is not stored is one that is missing.
+    /// nothing about its content (a missing right, for example). A `commit` that is not stored is one that is missing.
     ///
     /// ```
     /// use chronograph_core::{Graph, Repository};
@@ -577,25 +642,54 @@ impl Repository {
             looked += 1;
             progress(looked)
         };
+        let Some(commit) = commit else {
+            return self.check_all(false, &mut each);
+        };
         self.forget_packs();
         let mut found = Found::default();
-        let Some(commit) = commit else {
-            found.look_at_packs(self)?;
-            let refs = self.refs()?;
-            found.walk(self, refs.iter().map(|r| r.1), &mut each)?;
-            return found.of_refs(self, refs, &mut each);
-        };
         found.walk(self, [commit], &mut each)?;
         let broken = found.broken.clone();
         if broken.is_empty() {
-            return Ok(found.report(broken, Vec::new()));
+            return Ok(found.report(broken, Vec::new(), Vec::new()));
         }
         // Which refs lead there is only known after a look at their histories.
-        let refs = self.refs()?;
+        let (refs, damaged_refs) = self.sound_refs()?;
         let mut all = found.clone();
         all.walk(self, refs.iter().map(|r| r.1), &mut each)?;
         let refs = all.concerned(&refs, &broken)?;
-        Ok(found.report(broken, refs))
+        Ok(found.report(broken, refs, damaged_refs))
+    }
+
+    /// [`Repository::verify`] of every commit that is stored, whether or not a ref reaches it. A garbage
+    /// collection reads those, too, as long as they are young, and fails if one is damaged. One that lacks a part of
+    /// its history is reported here although it concerns nobody.
+    pub fn verify_all(&self) -> Result<VerifyReport> {
+        self.verify_all_with(|_| Ok::<_, Error>(()))
+    }
+
+    /// [`Repository::verify_all`] with the `progress` of [`Repository::verify_with`].
+    pub fn verify_all_with<E: From<Error>>(
+        &self,
+        mut progress: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<VerifyReport, E> {
+        let mut looked = 0;
+        self.check_all(true, &mut || {
+            looked += 1;
+            progress(looked)
+        })
+    }
+
+    fn check_all<E: From<Error>>(
+        &self,
+        unreachable: bool,
+        each: &mut dyn FnMut() -> Result<(), E>,
+    ) -> Result<VerifyReport, E> {
+        self.forget_packs();
+        let mut found = Found::default();
+        found.look_at_packs(self)?;
+        let starts = Starts::new(self, unreachable)?;
+        found.walk(self, starts.ids(), each)?;
+        found.of_all(self, starts, each)
     }
 
     /// Puts back what [`Repository::verify`] finds missing or damaged on the histories of the refs, as
@@ -652,10 +746,10 @@ impl Repository {
             progress(looked)
         };
         self.forget_packs();
-        let refs = self.refs()?;
+        let starts = Starts::new(self, false)?;
         let mut found = Found::default();
         found.look_at_packs(self)?;
-        found.walk(self, refs.iter().map(|r| r.1), &mut each)?;
+        found.walk(self, starts.ids(), &mut each)?;
         let mut mended = BTreeSet::new();
         let mut asked = HashSet::new();
         let mut mending = Mending {
@@ -707,20 +801,18 @@ impl Repository {
         }
         if mending.packed && found.broken.is_empty() && found.files.is_empty() {
             // If this fails, all is as well as before.
-            let _ = self.pack_files(HashMap::new(), &mut Held::new(&lock));
+            let _ = self.pack_files(HashMap::new(), &mut Held::new(&lock), &mut || Ok(()));
         }
         Ok(RepairReport {
             mended: mended.into_iter().collect(),
             files,
-            left: found.of_refs(self, refs, &mut each)?,
+            left: found.of_all(self, starts, &mut each)?,
         })
     }
 
     /// What the file at `path` in this repository is called in a report.
     fn name_of(&self, path: &Path) -> String {
-        let parts = path.strip_prefix(&self.root).unwrap_or(path).iter();
-        let parts: Vec<_> = parts.map(|part| part.to_string_lossy()).collect();
-        parts.join("/")
+        name_below(&self.root, path).expect("inside of the repository")
     }
 
     /// Looks at all copies of object `id`, and adds those that are damaged to `files` if another one is not.
@@ -738,11 +830,7 @@ impl Repository {
         let packed = packed.map(|(pack, at)| (None, Stored::Packed(pack, at)));
         let (mut intact, mut damaged) = (None, Vec::new());
         for (of, copy) in std::iter::once((Some(id), Stored::File(&object))).chain(packed) {
-            let bytes = unless_gone(copy.path(), copy.read());
-            match self.state(
-                id,
-                bytes.and_then(|bytes| bytes.ok_or_else(|| Error::CommitNotFound(id.to_string()))),
-            )? {
+            match state(id, &copy)? {
                 State::Intact(links) => intact = Some(links),
                 State::Damaged(why) => damaged.push((self.name_of(copy.path()), (of, why))),
                 State::Missing => {}
@@ -757,34 +845,25 @@ impl Repository {
         match damaged.into_iter().next() {
             Some((_, (_, why))) => Ok(State::Damaged(why)),
             // It can be in the trash, or have moved. Of two copies there, too, the intact one counts.
-            None => match self.read_checked(id) {
-                Err(Error::InvalidFormat(_)) => self.state(id, self.read_unchecked(id)),
-                read => self.state(id, read),
-            },
+            None => {
+                let (mut damaged, mut failed) = (None, None);
+                let intact = Copies::new(self, id).search(|copy, _| {
+                    match state(id, &copy) {
+                        Ok(State::Intact(links)) => return Some(links),
+                        Ok(State::Damaged(why)) => drop(damaged.get_or_insert(why)),
+                        Ok(State::Missing) => {}
+                        Err(e) => drop(failed.get_or_insert(e)),
+                    }
+                    None
+                })?;
+                Ok(match (intact, failed, damaged) {
+                    (Some(links), _, _) => State::Intact(links),
+                    (None, Some(e), _) => return Err(e),
+                    (None, None, Some(why)) => State::Damaged(why),
+                    (None, None, None) => State::Missing,
+                })
+            }
         }
-    }
-
-    /// What `read`, the content of object `id`, says about it.
-    fn state(&self, id: CommitId, read: Result<Vec<u8>>) -> Result<State> {
-        Ok(match read {
-            Ok(bytes) => match check_object(id, &bytes) {
-                Ok(links) => State::Intact(links),
-                Err(Error::InvalidFormat(why)) => State::Damaged(why),
-                Err(e) => State::Damaged(e.to_string()),
-            },
-            Err(Error::CommitNotFound(_)) => State::Missing,
-            Err(Error::Io { .. }) if self.object_path(id).is_dir() => {
-                State::Damaged(format!("a directory is in the place of commit object {id}"))
-            }
-            Err(Error::Io {
-                message,
-                raw_os_error,
-                ..
-            }) if is_lost(raw_os_error) => {
-                State::Damaged(format!("commit object {id} cannot be read: {message}"))
-            }
-            Err(e) => return Err(e),
-        })
     }
 
     /// Replaces the pack called `name` by a new one without its damages; `false` if that would lose something:

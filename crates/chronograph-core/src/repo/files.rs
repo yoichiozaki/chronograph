@@ -136,6 +136,11 @@ pub(super) fn is_lost(raw_os_error: Option<i32>) -> bool {
     raw_os_error.is_some_and(|code| codes.contains(&code))
 }
 
+/// Whether the error says something about what is in a file, and not about the access to it.
+pub(super) fn is_damage(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::UnexpectedEof || is_lost(e.raw_os_error())
+}
+
 /// How long the deletion of a file can take.
 ///
 /// Windows deletes in two steps, and nobody can open what is being deleted between them. A writer that

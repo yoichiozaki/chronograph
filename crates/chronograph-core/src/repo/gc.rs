@@ -1859,7 +1859,8 @@ pub(super) mod tests {
             let lock = LockFile::acquire(repo.path().join("gc.lock"), HOUR)
                 .unwrap()
                 .unwrap();
-            repo.pack_files(files, &mut Held::new(&lock)).unwrap();
+            repo.pack_files(files, &mut Held::new(&lock), &mut || Ok(()))
+                .unwrap();
             let packs = repo.current_packs().unwrap();
             let is_new = |pack: &&Pack| before.iter().all(|old| old.path != pack.path);
             packs.iter().find(is_new).unwrap().path.clone()

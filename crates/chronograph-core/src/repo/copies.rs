@@ -9,9 +9,9 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::files::{io_error, read_retrying};
+use super::files::{io_error, is_damage, read_retrying};
 use super::object::{read_header, sha256};
-use super::pack::{Entry, Pack, PackList, is_damage};
+use super::pack::{Entry, Pack, PackList};
 use super::{COLLECTED_ATTEMPTS, CommitId, Repository};
 use crate::error::{Error, Result};
 
@@ -109,6 +109,15 @@ impl<'a> Copies<'a> {
             before = Some(packs);
         }
         Ok(None)
+    }
+
+    /// Whether what is in the file of its own is not the object.
+    pub(super) fn is_file_damaged(&self) -> bool {
+        let path = self.repo.object_path(self.id);
+        match read_retrying(&path) {
+            Ok(bytes) => sha256(&bytes) != self.id.0,
+            Err(e) => is_damage(&e),
+        }
     }
 
     /// Whether there are copies outside of the trash, but none of them is intact. Reads them in full. One that

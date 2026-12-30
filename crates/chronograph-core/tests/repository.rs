@@ -4614,6 +4614,66 @@ fn a_collection_that_cannot_write_a_pack_frees_what_it_can() {
     assert_eq!((report.reachable, report.removed.len()), (3, 1));
 }
 
+/// What no ref reaches can keep a collection from its work, and only a look at all commits names it. One damaged
+/// ref hides neither the others nor what is wrong with their histories.
+#[test]
+fn a_check_names_damaged_refs_and_damage_that_no_ref_reaches() {
+    let tmp = TempDir::new("verify-all");
+    let repo = Repository::init(tmp.path("repo")).unwrap();
+    let line = line(2);
+    repo.publish("main", &line[1], None).unwrap();
+    let lost = repo.store(&grow(&line[0], "lost")).unwrap();
+    std::fs::write(packs::object_file(repo.path(), lost), "damaged").unwrap();
+    assert!(repo.verify(None).unwrap().is_ok());
+    let report = repo.verify_all().unwrap();
+    assert_eq!((report.intact, report.damaged[0].0), (2, lost));
+    assert!(!report.is_ok() && report.refs.is_empty());
+    let failed = repo.gc(&GcOptions::new()).unwrap_err().to_string();
+    assert!(
+        failed.contains(&lost.to_string()) && failed.contains("no ref"),
+        "{failed}"
+    );
+
+    for name in ["a", "z"] {
+        std::fs::write(repo.path().join("refs").join(name), "nothing").unwrap();
+    }
+    let report = repo.verify(None).unwrap();
+    let names: Vec<&str> = report.damaged_refs.iter().map(|r| &*r.0).collect();
+    assert_eq!(
+        (names, report.intact, report.is_ok()),
+        (vec!["a", "z"], 2, false)
+    );
+    assert_eq!(repo.repair_from(&line[1]).unwrap().left, report);
+    assert!(repo.gc(&GcOptions::new()).is_err());
+}
+
+/// A commit that was stored while a clock was ahead is young until then, but not in a pack that is new.
+#[test]
+fn a_time_in_the_future_ends_with_the_next_pack() {
+    let tmp = TempDir::new("pack-future");
+    let repo = Repository::init(tmp.path("repo")).unwrap();
+    let id = repo.publish("main", &line(1)[0], None).unwrap().commit_id();
+    let future = SystemTime::now() + Duration::from_secs(365 * 24 * 3600);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(packs::object_file(repo.path(), id))
+        .unwrap();
+    file.set_modified(future).unwrap();
+    drop(file);
+    pack(&repo);
+    // The marker of format 1 would let versions in that know no packs.
+    std::fs::remove_file(repo.path().join("CHRONOGRAPH-REPOSITORY")).unwrap();
+    Repository::init(repo.path()).unwrap();
+    let marker = std::fs::read_to_string(repo.path().join("CHRONOGRAPH-REPOSITORY")).unwrap();
+    assert!(marker.contains("format 2"), "{marker}");
+    let limit = future
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 3600;
+    assert!(packs::read(&only_pack(&repo).1)[0].time < limit);
+}
+
 /// Packs only save time where many commits are stored at once, so that works without the right to write them.
 #[test]
 fn many_commits_are_stored_without_the_right_to_write_packs() {

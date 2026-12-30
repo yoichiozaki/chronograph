@@ -159,7 +159,13 @@ impl Repository {
         }
         let marker = root.join(MARKER);
         if !marker.exists() {
-            write_atomic(&marker, MARKER_TEXT.as_bytes(), true, || Ok(()), || Ok(()))?;
+            // If only the marker was lost, versions that do not know packs must keep their hands off.
+            let packs = fs::read_dir(root.join("packs"));
+            let text = match packs.is_ok_and(|mut packs| packs.next().is_some()) {
+                true => PACKS_TEXT,
+                false => MARKER_TEXT,
+            };
+            write_atomic(&marker, text.as_bytes(), true, || Ok(()), || Ok(()))?;
         }
         Repository::open(root)
     }
