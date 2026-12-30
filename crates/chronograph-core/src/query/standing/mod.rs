@@ -10,7 +10,7 @@
 //! [`StandingQuery::timeline`] the changes along a sequence of versions.
 //!
 //! * **Maintained**: every clause that reads. `MATCH` and `OPTIONAL MATCH` with patterns of fixed
-//!   and variable length (relationship isomorphism included), `WHERE`, `UNWIND`, `WITH` and
+//!   and variable length (relationship isomorphism included), named or not, `WHERE`, `UNWIND`, `WITH` and
 //!   `RETURN` with `DISTINCT`, aggregates, `ORDER BY`, `SKIP` and `LIMIT`, `UNION` and `UNION ALL`.
 //!   Node, edge, weight, attribute and label changes are followed; `degree` and its variants
 //!   make a node's edges part of what a match reads. `count` and integer `sum` are maintained
@@ -18,7 +18,7 @@
 //!   `DISTINCT` aggregates and `sum` of floats are recomputed for the groups whose matches
 //!   changed. `SKIP` and `LIMIT` are applied when the rows are read.
 //! * **Recomputed**: queries with pattern predicates,
-//!   `EXISTS` subqueries, named paths, `shortestPath`, `allShortestPaths` and pattern
+//!   `EXISTS` subqueries, `shortestPath`, `allShortestPaths` and pattern
 //!   comprehensions, and a part of a query with more than 128 steps in its patterns: the start
 //!   of a pattern and each hop (a relationship with the node after it) count one, and so does an
 //!   `UNWIND` or a `WITH`.

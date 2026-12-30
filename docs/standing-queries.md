@@ -89,7 +89,7 @@ Aggregates are evaluated only where `query` evaluates them (inside a `CASE`, onl
 taken), so an update raises an aggregate's error exactly when `query` does. `SKIP` and `LIMIT`
 are applied when the rows are read, by the caller or by what follows a `WITH`.
 
-**Recomputed.** Pattern predicates, `EXISTS` subqueries, named paths (`p = (a)-->(b)`), `shortestPath`,
+**Recomputed.** Pattern predicates, `EXISTS` subqueries, `shortestPath`,
 `allShortestPaths` and pattern comprehensions make a query that standing queries do
 not maintain: it is evaluated from scratch on every version, `maintained` is `False`, and every
 `at` reports `mode == "rebuild"` with the construct in `stats["reason"]`. So is a query one of whose
@@ -283,7 +283,7 @@ keep a persistent tree of groups, each with its matches by key.
 with the same values. The matches that did change are found with delta queries in the style of
 Delta Generic Join (Kankanamge et al., SIGMOD 2017): for every step of the patterns and every
 changed element that step can bind — a changed node at a pattern's start, a changed edge in each
-orientation the step's direction allows, a changed node reached through an unchanged edge —
+orientation the step's direction allows, a changed node reached through an unchanged edge, if its type and labels fit the step —
 a search finds the *prefixes* that bind the steps before it to unchanged elements only (starting
 from the nodes the seed fixes), and the query's own depth-first search then runs from the
 beginning, forced through that prefix and the seed and free after it. A match is found exactly
@@ -295,22 +295,27 @@ evaluates it on, which is why errors agree too.
 
 - A changed edge can be any of the relationships of a **variable-length** one: the search goes back
   from it along unchanged edges to every start, and the run goes on with every extension. A changed
-  node matters at the end of a trail, and inside one only if a variable holds the trail, because only
-  then can the query read it.
+  node matters at the end of a trail, and inside one only if a variable holds the trail or the path
+  (`p = (a)-[*]->(b)`), because only then can the query read it.
 - An **`OPTIONAL MATCH`** also changes what follows where its matches come and go: a row whose clause
   got its first match loses the row of nulls, and one that lost its last match gets it back. These are
   the rows for which the delta queries found a changed match and for which no unchanged one is left.
-- What a seed is not connected to — an `UNWIND`, a pattern without a common variable — is enumerated
-  again, over unchanged elements only.
+- What connects a seed to the steps before it may come after it in its pattern: with
+  `MATCH (a:A) MATCH (c)-[:T]->(a)`, a new `c` leads to the `a` that it needs. The search for prefixes
+  starts from these nodes too, and at each step from the end with fewer relationships. If the pattern
+  leads to none of them, there is nothing to do.
+- What a seed is not connected to — an `UNWIND`, a pattern without a common variable, or one that only a
+  later pattern or clause connects — is enumerated again, over unchanged elements only.
 - For a **later stage**, the search back from a seed may end at a node in a column of the rows it goes
   on from. An index of these columns finds the rows.
 
 **Cost.** An update costs the work of the delta queries — proportional to the partial matches
 through changed elements, not to the graph — plus `O(log n)` per changed row or group member in
 the persistent result, plus the groups recomputed for `min`, `max`, `avg`, `collect` and
-`DISTINCT` aggregates. Patterns that a seed does not reach (`MATCH (a)-->(b), (c)`), steps
-before the seed that join on nothing and lists that are unwound before it still enumerate what
-`query` enumerates there. A row that a stage loses or gains is taken through the later stages as a
+`DISTINCT` aggregates. Patterns before the seed that its own pattern does not reach
+(`MATCH (a)-->(b), (c)`, or `MATCH (a) MATCH (b) MATCH (a)-->(b)` for a new `b`) and lists that are unwound before it still enumerate what
+`query` enumerates there. So do those that it reaches only through a relationship or node whose
+condition can raise an error, such as `{x: 1 / b.x}`, because `query` would raise it. A row that a stage loses or gains is taken through the later stages as a
 whole: when `count(*)` of a hub changes, so does everything that is matched from the hub. Versions
 share every node of the persistent result an update does not touch (`stats["copied_blocks"]`).
 Each version holds its result's matches and the rows of every stage: for aggregation and `DISTINCT`,
@@ -325,7 +330,7 @@ add up both.
 |---|---|
 | `mode`, `reason`, `version_steps` | As for the other indexes (see [stats](semantics.md#stats)). |
 | `changed_nodes`, `changed_edges` | Nodes and edges whose state, as far as the query reads it, differs between the two versions, also when the query is evaluated from scratch. |
-| `seeds` | Seeds the delta queries started from (a changed element at a step that can bind it), in both versions. |
+| `seeds` | Seeds the delta queries started from (a changed element at a step whose type and labels it fits), in both versions. |
 | `delta_rows` | Matches that the stages lost on the previous version plus those they gained on the target. |
 | `added_rows`, `removed_rows` | Rows of the change feed from the previous version (of the page, for a paged query); a build counts its rows as added. |
 | `affected_groups` | Groups (aggregation or `DISTINCT`) whose row was evaluated again. |

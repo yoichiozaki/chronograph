@@ -259,6 +259,8 @@ pub(crate) struct MatchOp<'q> {
     pub(crate) plan: ClausePlan<'q>,
     /// The slots this clause binds (set to null when an `OPTIONAL MATCH` finds nothing).
     pub(crate) binds: Range<usize>,
+    /// By step: whether the conditions checked after it are sure to raise no error.
+    pub(crate) sure: Vec<bool>,
 }
 
 pub(crate) struct UnwindOp<'q> {
@@ -1026,6 +1028,11 @@ impl<'q> Planner<'q, '_> {
         }
         planner.plan(&mut steps, &after);
         let binds = bound..layout.width();
+        let sure = after.iter().map(|conditions| {
+            let mut conditions = conditions.iter();
+            conditions.all(|c| planner.sure_condition(c))
+        });
+        let sure = sure.collect();
         Ok(MatchOp {
             layout: seg.layout,
             optional: false,
@@ -1038,6 +1045,7 @@ impl<'q> Planner<'q, '_> {
                 wanted: None,
             },
             binds,
+            sure,
         })
     }
 
