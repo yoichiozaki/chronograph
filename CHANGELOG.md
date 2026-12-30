@@ -1290,7 +1290,7 @@ Versioned knowledge graphs, live queries and exact optimization
   with 4,000 variables took 2.6 seconds and take 18 milliseconds (#883).
 - **Tidied up, with the same behaviour:** repositories (`repo/`), the graph and its indexes, the walks through structure, Cypher,
   Datalog, RDF, SPARQL and the Python bindings say things once that they said several times, and long modules are several ones
-  (#880 to #883, #891).
+  (#880 to #883, #885, #891).
 - **More classes that can have no member**: if every member of a class needs a value (`owl:someValuesFrom`, `owl:hasValue`), the reasoner follows
   it along subproperties, equivalent and symmetric properties and inverses, and holds the domains, ranges and disjoint classes
   that it meets against each other. So it finds more unsatisfiable classes and more subclasses, for `repair` too. `triples()` stays the
@@ -1309,6 +1309,22 @@ Versioned knowledge graphs, live queries and exact optimization
   condition of a `MATCH` that can raise an error waits for those before it, so `r:Paid AND 1 / a.price > 0` divides only where a
   relationship is paid. `+0x1` is no operand of `AND`, as `-0x1` was none. `explain` names a lookup only if its operand is known by then,
   and also the 65th (#938).
+- **SPARQL, fourth check**: a `SERVICE` inside `EXISTS` gets its pattern with the outer values in it, as the standard says of `EXISTS`; with
+  `MINUS` or a filter inside, the answer could be the opposite. A blank node of a parameter that the graph does not have is never
+  taken for one that the same request creates. What is wrong with the pattern of a `SERVICE` is a syntax error, also with `SILENT`.
+  `LOAD SILENT` takes badly encoded bytes for an empty document, and `SILENT` no longer hides that a computation was
+  cancelled inside the function. `read_results` keeps a no-break space at the end of an IRI and refuses a malformed head. `explain` says
+  how a join was done, what a condition of an `OPTIONAL` has accepted, and which values were sent (#939).
+- **Rules of your own, checked again**: they see which datatypes a literal has and, if they name `owl:differentFrom`, which literals are
+  different, whatever else is in the ontology. A constant that is no RDF term is an error in every `t` and `triple`; in a body it
+  made a negation succeed without a word. An explanation lists an assertion once. `max_facts` counts facts as they are collected
+  ([guide](docs/ontology.md#rules-of-your-own), #940).
+- **Commands, Git and arguments, fourth check**: a Git merge of `.chrono` files that hold RDF is that of the same triples in Turtle: no conflicts
+  about nodes, and no node without triples. `diff` and `merge` keep their exit status when nobody reads the output any more, a damaged
+  repository is 1 and not 2, and paths that are no valid Unicode work. The setup of `git diff` has `--` before the file name. A comment
+  ends only where the line ends. Ctrl+C in a `push` counts until the request that moves the ref. A set or a mapping is a
+  `TypeError` for versions, paths, degrees and block sizes, whose order counts, and a mapping for the edges of `from_edges`, whose
+  values were dropped. The NetworkX backend knows `method="unweighted"` (#950).
 - **Louvain and Leiden always come to an end**: with some small graphs, two moves that were equally good undid each other for ever, also with
   the default arguments. Louvain now compares gains as NetworkX 3.7 does, and where rounding is left, a level goes on only while its
   quality grows.
