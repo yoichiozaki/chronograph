@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::super::analysis::{DEGREES, children, is_aggregate, parts};
+use super::super::analysis::{DEGREES, children, has_aggregate, is_aggregate, parts};
 use super::super::exec::{Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp};
 use super::super::matcher::{Condition, Step};
 use super::super::seek::Access;
@@ -132,8 +132,29 @@ enum Base {
     Unknown,
 }
 
-/// The variables that an expression can read.
+/// Variables with their values.
 type Scope<'q> = HashMap<&'q str, Base>;
+
+/// The variables that the parts of an expression can read.
+#[derive(Clone, Copy)]
+struct Scopes<'s, 'q> {
+    /// Those of the expression itself.
+    own: &'s Scope<'q>,
+    /// Those that its subqueries take from outside. Any other name is a new variable there.
+    outer: &'s Scope<'q>,
+    /// Those of the arguments of its aggregates.
+    rows: &'s Scope<'q>,
+}
+
+impl<'s, 'q> From<&'s Scope<'q>> for Scopes<'s, 'q> {
+    fn from(scope: &'s Scope<'q>) -> Self {
+        Scopes {
+            own: scope,
+            outer: scope,
+            rows: scope,
+        }
+    }
+}
 
 fn base(e: &Expr, scope: &Scope<'_>) -> Base {
     match e {
@@ -191,7 +212,7 @@ impl Reads {
                             }
                             for (key, e) in &n.props {
                                 self.node_keys.add(key);
-                                self.expr(e, &scope, &scope);
+                                self.expr(e, (&scope).into());
                             }
                         }
                         for (rel, _) in &p.steps {
@@ -200,29 +221,41 @@ impl Reads {
                             }
                             for (key, e) in &rel.props {
                                 self.edge_keys.add(key);
-                                self.expr(e, &scope, &scope);
+                                self.expr(e, (&scope).into());
                             }
                         }
                     }
                     if let Some(f) = filter {
-                        self.expr(f, &scope, &scope);
+                        self.expr(f, (&scope).into());
                     }
                 }
                 ClauseKind::Unwind { expr, var } => {
-                    self.expr(expr, &scope, &scope);
+                    self.expr(expr, (&scope).into());
                     scope.insert(var.as_str(), Base::Unknown);
                 }
                 ClauseKind::With(p) | ClauseKind::Return(p) => {
                     let mut columns = if p.star { scope.clone() } else { Scope::new() };
                     for (e, name) in &p.items {
-                        self.expr(e, &scope, &scope);
+                        self.expr(e, (&scope).into());
                         columns.insert(name.as_str(), base(e, &scope));
                     }
                     // A column hides the variable of its name, except in an aggregate.
                     let mut visible = scope.clone();
                     visible.extend(&columns);
+                    let mut outer = visible.clone();
+                    if p.distinct || p.items.iter().any(|(e, _)| has_aggregate(e)) {
+                        // Only the columns are left, and the variables that are items.
+                        let is = |e: &Expr, v: &str| matches!(e, Expr::Var(x) if x == v);
+                        let is_item = |v: &str| p.items.iter().any(|(e, _)| is(e, v));
+                        outer.retain(|v, _| columns.contains_key(v) || is_item(v));
+                    }
+                    let scopes = Scopes {
+                        own: &visible,
+                        outer: &outer,
+                        rows: &scope,
+                    };
                     for e in p.order.iter().map(|(e, _)| e).chain(&p.filter) {
-                        self.expr(e, &visible, &scope);
+                        self.expr(e, scopes);
                     }
                     scope = columns;
                 }
@@ -246,9 +279,10 @@ impl Reads {
         }
     }
 
-    /// Adds what `e` reads. Its aggregates see the variables in `rows`, all else those in `scope`.
-    fn expr<'q, 's>(&mut self, e: &'q Expr, mut scope: &'s Scope<'q>, rows: &'s Scope<'q>) {
+    /// Adds what `e` reads.
+    fn expr<'q>(&mut self, e: &'q Expr, mut scopes: Scopes<'_, 'q>) {
         let all = |keys: &mut Keys| *keys = Keys::All;
+        let scope = scopes.own;
         match e {
             Expr::Prop(x, key) => self.attrs(base(x, scope), |keys| keys.add(key)),
             Expr::Index(x, i) => match &**i {
@@ -275,22 +309,33 @@ impl Reads {
                 }
                 "weight" => self.weights = true,
                 name if DEGREES.contains(&name) => self.degrees = true,
-                name if is_aggregate(name) => scope = rows,
+                name if is_aggregate(name) => scopes = scopes.rows.into(),
                 _ => {}
             },
             Expr::Exists(_, query) | Expr::Count(_, query) | Expr::Collect(_, query) => {
-                self.query(query, scope.clone());
+                self.query(query, scopes.outer.clone());
             }
             _ => {}
         }
         for (var, x) in parts(e) {
             match var {
-                None => self.expr(x, scope, rows),
+                None => self.expr(x, scopes),
                 Some(var) => {
-                    let (mut scope, mut rows) = (scope.clone(), rows.clone());
-                    scope.insert(var, Base::Unknown);
-                    rows.insert(var, Base::Unknown);
-                    self.expr(x, &scope, &rows);
+                    let with = |scope: &Scope<'q>| {
+                        let mut scope = scope.clone();
+                        scope.insert(var, Base::Unknown);
+                        scope
+                    };
+                    let (own, outer) = (with(scopes.own), with(scopes.outer));
+                    let rows = with(scopes.rows);
+                    self.expr(
+                        x,
+                        Scopes {
+                            own: &own,
+                            outer: &outer,
+                            rows: &rows,
+                        },
+                    );
                 }
             }
         }

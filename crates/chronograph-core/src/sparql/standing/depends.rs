@@ -230,7 +230,7 @@ impl Depends {
                 }
                 if let Some(g) = graph {
                     // Errors depend on what is no RDF.
-                    if check_label(g).is_err()
+                    if relabels(g)
                         || self.asks_for(g) && (graph_name(g).is_err() || !is_triple(s, p, o))
                     {
                         return None;

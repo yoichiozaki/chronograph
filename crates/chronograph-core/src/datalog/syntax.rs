@@ -250,6 +250,20 @@ enum Dialect {
     Own,
 }
 
+/// A part of a program in one line and without comments.
+pub(super) fn one_line(text: &str) -> String {
+    let mut lx = Lexer { src: text, pos: 0 };
+    let (mut out, mut last) = (String::with_capacity(text.len()), 0);
+    while let Ok(Some((_, start))) = lx.next(Dialect::Own) {
+        if start > last && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&text[start..lx.pos]);
+        last = lx.pos;
+    }
+    out
+}
+
 struct Lexer<'a> {
     src: &'a str,
     pos: usize,
@@ -276,78 +290,84 @@ fn is_iri_char(c: char) -> bool {
 }
 
 impl<'a> Lexer<'a> {
-    /// The tokens of `src` from byte `from` on.
+    /// The tokens of `src` from byte `from` on, each with the byte where it starts.
     fn tokens(src: &'a str, from: usize, dialect: Dialect) -> Result<Vec<(Tok, usize)>> {
         let mut lx = Lexer { src, pos: from };
         let mut out = Vec::new();
-        loop {
-            crate::cancel::poll();
-            lx.skip_space()?;
-            let start = lx.pos;
-            let Some(c) = lx.peek() else {
-                out.push((Tok::End, start));
-                return Ok(out);
-            };
-            let tok = if c.is_ascii_digit() {
-                lx.number()?
-            } else if c == '"' || c == '\'' {
-                Tok::Str(lx.string(c)?)
-            } else if c == '<'
-                && let Some(iri) = lx.iri()
-            {
-                Tok::Iri(iri)
-            } else if c == '@' {
-                lx.pos += 1;
-                match (lx.take_while(is_name_char), dialect) {
-                    ("prefix", _) => Tok::Prefix,
-                    ("rule", Dialect::Own) => Tok::Rule,
-                    (_, Dialect::Own) => {
-                        return Err(syntax_error("expected @prefix or @rule", start));
-                    }
-                    _ => return Err(syntax_error("expected @prefix", start)),
-                }
-            } else if c == '_' && !lx.src[lx.pos + 1..].starts_with(is_name_char) {
-                lx.pos += 1;
-                Tok::Wild
-            } else if c == '_' && !lx.src[lx.pos + 1..].starts_with(is_name_start) {
-                return Err(syntax_error(
-                    "a variable that starts with _ needs a letter after it",
-                    start,
-                ));
-            } else if is_name_start(c) || c == '_' {
-                let name = lx.take_while(is_name_char).to_owned();
-                let rest = &lx.src[lx.pos..];
-                if c != '_'
-                    && let Some(local) = rest.strip_prefix(':')
-                    && local.starts_with(is_local_start)
-                {
-                    lx.pos += 1;
-                    let mut local = lx.take_while(is_local_char);
-                    // A local name does not end with a dot (the clause terminator follows).
-                    while let Some(shorter) = local.strip_suffix('.') {
-                        lx.pos -= 1;
-                        local = shorter;
-                    }
-                    Tok::PName(name, local.to_owned())
-                } else if c.is_ascii_lowercase() {
-                    Tok::Lower(name)
-                } else {
-                    Tok::Upper(name)
-                }
-            } else {
-                let rest = &lx.src[lx.pos..];
-                match SYMBOLS.iter().find(|s| rest.starts_with(**s)) {
-                    Some(s) => {
-                        lx.pos += s.len();
-                        Tok::Sym(s)
-                    }
-                    None => {
-                        return Err(syntax_error(format!("unexpected character {c:?}"), start));
-                    }
-                }
-            };
-            out.push((tok, start));
+        while let Some(token) = lx.next(dialect)? {
+            out.push(token);
         }
+        out.push((Tok::End, lx.pos));
+        Ok(out)
+    }
+
+    /// The next token, or `None` at the end.
+    fn next(&mut self, dialect: Dialect) -> Result<Option<(Tok, usize)>> {
+        crate::cancel::poll();
+        self.skip_space()?;
+        let start = self.pos;
+        let Some(c) = self.peek() else {
+            return Ok(None);
+        };
+        let tok = if c.is_ascii_digit() {
+            self.number()?
+        } else if c == '"' || c == '\'' {
+            Tok::Str(self.string(c)?)
+        } else if c == '<'
+            && let Some(iri) = self.iri()
+        {
+            Tok::Iri(iri)
+        } else if c == '@' {
+            self.pos += 1;
+            match (self.take_while(is_name_char), dialect) {
+                ("prefix", _) => Tok::Prefix,
+                ("rule", Dialect::Own) => Tok::Rule,
+                (_, Dialect::Own) => {
+                    return Err(syntax_error("expected @prefix or @rule", start));
+                }
+                _ => return Err(syntax_error("expected @prefix", start)),
+            }
+        } else if c == '_' && !self.src[self.pos + 1..].starts_with(is_name_char) {
+            self.pos += 1;
+            Tok::Wild
+        } else if c == '_' && !self.src[self.pos + 1..].starts_with(is_name_start) {
+            return Err(syntax_error(
+                "a variable that starts with _ needs a letter after it",
+                start,
+            ));
+        } else if is_name_start(c) || c == '_' {
+            let name = self.take_while(is_name_char).to_owned();
+            let rest = &self.src[self.pos..];
+            if c != '_'
+                && let Some(local) = rest.strip_prefix(':')
+                && local.starts_with(is_local_start)
+            {
+                self.pos += 1;
+                let mut local = self.take_while(is_local_char);
+                // A local name does not end with a dot (the clause terminator follows).
+                while let Some(shorter) = local.strip_suffix('.') {
+                    self.pos -= 1;
+                    local = shorter;
+                }
+                Tok::PName(name, local.to_owned())
+            } else if c.is_ascii_lowercase() {
+                Tok::Lower(name)
+            } else {
+                Tok::Upper(name)
+            }
+        } else {
+            let rest = &self.src[self.pos..];
+            match SYMBOLS.iter().find(|s| rest.starts_with(**s)) {
+                Some(s) => {
+                    self.pos += s.len();
+                    Tok::Sym(s)
+                }
+                None => {
+                    return Err(syntax_error(format!("unexpected character {c:?}"), start));
+                }
+            }
+        };
+        Ok(Some((tok, start)))
     }
 
     fn peek(&self) -> Option<char> {

@@ -710,15 +710,19 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         let step = self.stage.step(s);
         if let (Some(cur), Some(rel)) = (cur, &step.rel) {
             // The nodes the seed fixes before step s must be unchanged: otherwise the match's
-            // first changed step comes earlier, and is that step's seed.
-            if self.changed.node(cur) {
+            // first changed step comes earlier, and is that step's seed. Without their labels, no
+            // prefix leads to them.
+            if self.changed.node(cur) || !self.labels_fit(rel.src, cur) {
                 return Ok(());
             }
             fixed.set(rel.src, Some(cur));
             if let Choice::Edge((next, _)) = &seed
                 && step.returns()
             {
-                if self.changed.node(*next) || fixed.node(step.place).is_some_and(|x| x != *next) {
+                if self.changed.node(*next)
+                    || !self.labels_fit(step.place, *next)
+                    || fixed.node(step.place).is_some_and(|x| x != *next)
+                {
                     return Ok(());
                 }
                 fixed.set(step.place, Some(*next));

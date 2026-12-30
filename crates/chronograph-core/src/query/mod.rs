@@ -285,9 +285,9 @@ pub struct ExecuteResult {
     pub counters: UpdateCounters,
 }
 
-/// `params` by their names in a statement, where a name may be given with its sign (`$a`). Refuses
-/// parameters that nest deeper than the lists and maps a statement can build, so that everything that
-/// walks a value has a bounded depth.
+/// `params` by their names in a statement, where a name may be given with its sign (`$a`), but not with two.
+/// Refuses parameters that nest deeper than the lists and maps a statement can build, so that everything
+/// that walks a value has a bounded depth.
 fn named_params(params: &BTreeMap<String, Value>) -> Result<Cow<'_, BTreeMap<String, Value>>> {
     let limit = syntax::MAX_DEPTH;
     let bare = |name: &String| name.strip_prefix('$').unwrap_or(name).to_owned();
@@ -303,6 +303,11 @@ fn named_params(params: &BTreeMap<String, Value>) -> Result<Cow<'_, BTreeMap<Str
     let mut named = BTreeMap::new();
     for (name, value) in params {
         let name = bare(name);
+        if name.starts_with('$') {
+            return Err(value::err(format!(
+                "${name} is not the name of a parameter"
+            )));
+        }
         if named.contains_key(&name) {
             return Err(value::err(format!("parameter ${name} is bound twice")));
         }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::DatalogOptions;
 use super::compile::{Arg, Expr, Lit, Program, RelId, Step, StratumKind, Var, compile};
 use super::eval::{self, Body, Counters, Limits, Run, Stop, Trace, Watch};
-use super::syntax::{AggFn, BinOp, CmpOp};
+use super::syntax::{self, AggFn, BinOp, CmpOp};
 use crate::error::Result;
 use crate::graph::Snapshot;
 use crate::plan::{PlanStep, short};
@@ -76,8 +76,7 @@ impl fmt::Display for DatalogPlan {
 /// The text of the rule and its steps, one in a line.
 impl fmt::Display for RulePlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let words: Vec<&str> = self.text.split_whitespace().collect();
-        write!(f, "{}", words.join(" "))?;
+        f.write_str(&syntax::one_line(&self.text))?;
         if let (Some(matches), Some(facts), Some(work)) = (self.matches, self.facts, self.work) {
             let (name, es) = (&self.relation, if matches == 1 { "" } else { "es" });
             write!(f, "  [{matches} match{es}, {name}: {facts}, work {work}")?;
