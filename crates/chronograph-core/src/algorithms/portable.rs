@@ -211,7 +211,7 @@ pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
         2 => (-s, -c),
         _ => (-c, s),
     };
-    (if x < 0.0 { -sin } else { sin }, cos)
+    (if x.is_sign_negative() { -sin } else { sin }, cos)
 }
 
 /// The tangent.
@@ -601,6 +601,10 @@ mod tests {
         assert_eq!(cbrt(f64::NEG_INFINITY), f64::NEG_INFINITY);
         assert!((cbrt(5e-324) / 1.7031839360032603e-108 - 1.0).abs() < 1e-15);
         assert_eq!(sin_cos(0.0), (0.0, 1.0));
+        // The functions are odd, at a zero too.
+        assert_eq!(sin_cos(-0.0).0.to_bits(), (-sin_cos(0.0).0).to_bits());
+        assert_eq!(tan(-0.0).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!((cot(0.0), cot(-0.0)), (f64::INFINITY, f64::NEG_INFINITY));
         assert!(sin_cos(f64::INFINITY).0.is_nan());
     }
 

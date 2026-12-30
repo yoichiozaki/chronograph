@@ -17,7 +17,7 @@ use chronograph_core::sparql::{
 use chronograph_core::{
     Error, Graph, Nodes, PlanStep, QueryPlan, Snapshot, Value, diff, merge_with,
 };
-use common::{ONE_IN, small_stack};
+use common::{ONE_IN, grows_linearly, small_stack};
 
 const EX: &str = "http://example.org/";
 
@@ -6908,19 +6908,6 @@ fn minus_follows_its_definition() {
         }
     }
     assert!(removed > 500, "{removed}");
-}
-
-/// Whether `run` takes time about linear in the size it is given: eight times the size takes as long
-/// as eight runs, or 8 times as long if every item is compared with all before it. Other processes
-/// can only slow a run down, so the fastest of up to eight attempts counts, and they slow down the
-/// eight runs as much as the one.
-fn grows_linearly(n: usize, run: &dyn Fn(usize) -> Duration) -> bool {
-    let (mut small, mut large) = (Duration::MAX, Duration::MAX);
-    (0..8).any(|_| {
-        small = small.min((0..8).map(|_| run(n)).sum());
-        large = large.min(run(8 * n));
-        large * 2 < small * 5
-    })
 }
 
 #[test]

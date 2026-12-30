@@ -127,6 +127,9 @@ enum Sure {
     Any,
 }
 
+/// Whether a slot is bound at some point of a clause.
+type Known<'k> = &'k dyn Fn(usize) -> bool;
+
 /// Plans the lookups of one clause.
 pub(crate) struct Planner<'p> {
     /// The variables with those of the clause.
@@ -155,8 +158,9 @@ impl Planner<'_> {
 
     fn accesses<'q>(&self, steps: &[Step<'q>], after: &[Vec<Condition<'q>>]) -> Vec<Access<'q>> {
         let mut out: Vec<Access> = steps.iter().map(|_| Access::default()).collect();
-        // The slots that the steps so far bind.
-        let mut bound: HashSet<usize> = (0..self.bound).collect();
+        // The slots that the steps so far bind, without those bound before the clause: a statement
+        // can have thousands of clauses, each with all variables of those before it.
+        let mut own: HashSet<usize> = HashSet::new();
         let mut paths = self.paths.iter().peekable();
         for (i, step) in steps.iter().enumerate() {
             let slot = match step {
@@ -166,21 +170,22 @@ impl Planner<'_> {
                     rel_slot,
                     ..
                 } => {
-                    bound.extend(rel_slot);
+                    own.extend(rel_slot);
                     *node_slot
                 }
             };
+            let bound = |s: usize| s < self.bound || own.contains(&s);
             if let Step::Start { pat, .. } = step
-                && slot.is_none_or(|s| !bound.contains(&s))
+                && slot.is_none_or(|s| !bound(s))
             {
                 out[i] = Access {
                     own: self.lookups(pat, &after[i], &bound),
                     vias: self.vias(i, steps, after, &bound),
                 };
             }
-            bound.extend(slot);
+            own.extend(slot);
             if let Some(path) = paths.next_if(|p| p.last == i) {
-                bound.insert(path.slot);
+                own.insert(path.slot);
             }
         }
         out
@@ -192,7 +197,7 @@ impl Planner<'_> {
         i: usize,
         steps: &[Step<'q>],
         after: &[Vec<Condition<'q>>],
-        bound: &HashSet<usize>,
+        bound: Known<'_>,
     ) -> Vec<Via<'q>> {
         let mut vias = Vec::new();
         let Step::Start { pat, slot, .. } = &steps[i] else {
@@ -214,17 +219,17 @@ impl Planner<'_> {
             else {
                 break;
             };
-            let mut known: HashSet<usize> = bound.union(&own).copied().collect();
-            sure &= self.sure_rel(rel, &known);
+            sure &= self.sure_rel(rel, &|s| bound(s) || own.contains(&s));
             if !sure {
                 break;
             }
-            known.extend(rel_slot);
+            own.extend(rel_slot);
+            let known = |s: usize| bound(s) || own.contains(&s);
             rels.push(*rel);
             let target = match node_slot {
                 Some(s) if own.contains(s) => None,
                 // (The properties of the pattern are checked before whether the node is this one.)
-                Some(s) if bound.contains(s) => {
+                Some(s) if bound(*s) => {
                     let mut props = node.props.iter();
                     let sure = props.all(|(_, e)| self.sure_prop(e, &known));
                     sure.then_some(Target::Bound(*s))
@@ -240,7 +245,6 @@ impl Planner<'_> {
                 target,
             }));
             sure &= self.sure_node(node, &after[j], &known);
-            own.extend(rel_slot);
             own.extend(node_slot);
         }
         vias
@@ -252,7 +256,7 @@ impl Planner<'_> {
         &self,
         pat: &'q NodePat,
         conditions: &[Condition<'q>],
-        bound: &HashSet<usize>,
+        bound: Known<'_>,
     ) -> Vec<Lookup<'q>> {
         let mut out = Vec::new();
         for l in &pat.labels {
@@ -293,31 +297,26 @@ impl Planner<'_> {
     }
 
     /// Whether the checks of a node cannot fail, when they are made with the slots `known` bound.
-    fn sure_node(
-        &self,
-        pat: &NodePat,
-        conditions: &[Condition<'_>],
-        known: &HashSet<usize>,
-    ) -> bool {
+    fn sure_node(&self, pat: &NodePat, conditions: &[Condition<'_>], known: Known<'_>) -> bool {
         pat.props.iter().all(|(_, e)| self.sure_prop(e, known))
             && conditions.iter().all(|c| self.sure_condition(c))
     }
 
-    fn sure_rel(&self, rel: &RelPat, known: &HashSet<usize>) -> bool {
+    fn sure_rel(&self, rel: &RelPat, known: Known<'_>) -> bool {
         let mut props = rel.props.iter();
         props.all(|(key, e)| self.sure_prop(e, known) && !(self.weights && key == WEIGHT))
     }
 
     /// Whether evaluating the value of a property in a pattern cannot fail. (Unlike a condition, it
     /// may read variables that are not bound yet, which is an error.)
-    fn sure_prop(&self, e: &Expr, known: &HashSet<usize>) -> bool {
+    fn sure_prop(&self, e: &Expr, known: Known<'_>) -> bool {
         self.readable(e, known) && self.sure(e).is_some()
     }
 
-    fn readable(&self, e: &Expr, known: &HashSet<usize>) -> bool {
+    fn readable(&self, e: &Expr, known: Known<'_>) -> bool {
         let mut bound = true;
         free_vars(e, self.imports, &mut |v| {
-            bound &= self.slots.get(v).is_some_and(|s| known.contains(s));
+            bound &= self.slots.get(v).is_some_and(|&s| known(s));
         });
         bound
     }

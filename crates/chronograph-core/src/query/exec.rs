@@ -736,6 +736,7 @@ impl<'q> Planner<'q, '_> {
         };
         let mut columns = None;
         for clause in clauses {
+            cancel::poll();
             match &clause.kind {
                 ClauseKind::Match {
                     optional,

@@ -11,7 +11,7 @@ use chronograph_core::query::{
 use chronograph_core::{
     BigInt, Error, Graph, QueryResult, Rational, Snapshot, Value, execute, query,
 };
-use common::{Rng, small_stack};
+use common::{Rng, grows_linearly, small_stack};
 
 #[test]
 fn row_limits_bound_steps_not_the_sum_of_the_pipeline() {
@@ -2857,6 +2857,22 @@ fn chains_of_any_length_run_on_a_small_stack() {
         let mut g = Graph::directed();
         let r = execute(&mut g, &creates, &BTreeMap::new()).unwrap();
         assert_eq!(r.counters.nodes_created, many as u64);
+    });
+}
+
+#[test]
+fn clauses_that_name_their_nodes_are_planned_in_linear_time() {
+    on_a_small_stack(|| {
+        assert!(grows_linearly(2_500, &|n| {
+            let merges: String = (0..n)
+                .map(|i| format!("MERGE (n{i}:N {{k: {i}}}) "))
+                .collect();
+            let start = std::time::Instant::now();
+            let r = execute(&mut Graph::directed(), &merges, &BTreeMap::new()).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(r.counters.nodes_created, n as u64);
+            elapsed
+        }));
     });
 }
 
