@@ -54,8 +54,9 @@ def _parser() -> argparse.ArgumentParser:
             "Serve a repository to RemoteRepository clients until interrupted (Ctrl+C, SIGTERM, "
             "or on Windows Ctrl+Break or console close), then "
             "complete the requests in progress (for at most 30 seconds) and exit. The first line "
-            "of output is the URL. There is no TLS: across untrusted networks, keep the default "
-            "host and reach the server through an SSH tunnel or a TLS-terminating reverse proxy."
+            "of output is the URL. The server itself has no TLS: across untrusted networks, keep the default "
+            "host and put a reverse proxy that terminates TLS in front, which clients reach by its "
+            "https:// URL, or use an SSH tunnel."
         ),
     )
     serve.add_argument("path", help="the repository directory")
@@ -80,6 +81,12 @@ def _parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="environment variable holding a second token, which allows reading only; it must be set. "
         "Without the other token nobody can write",
+    )
+    serve.add_argument(
+        "--shapes",
+        metavar="FILE",
+        help="an RDF document with SHACL shapes: refuse every push of a graph that does not conform to them, to "
+        "whatever ref. The file is read once, at the start",
     )
     gc = commands.add_parser(
         "gc",
@@ -701,7 +708,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return exc.status
     except (cg.ChronographError, OSError, OverflowError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        if isinstance(exc, (cg.RefConflictError, cg.NotFastForwardError, cg.SnapshotFormatError)):
+        if isinstance(exc, (cg.RefConflictError, cg.NotFastForwardError, cg.PushRejectedError, cg.SnapshotFormatError)):
             return 1
         return 2 if isinstance(exc, (ValueError, OverflowError)) else 1
 
@@ -752,6 +759,14 @@ def _serve(args: argparse.Namespace) -> int:
     if not 0 <= args.port <= 65535:
         raise _Failed(f"--port must be between 0 and 65535, not {args.port}")
     token, read_token = _tokens(args)
+    check = None
+    if args.shapes is not None:
+        shapes = shacl.Shapes(Path(args.shapes))
+        if not shapes.targeted_shapes:
+            print(f"{args.shapes}: no shape has a target, so every graph conforms", file=sys.stderr)
+        for iri in shapes.missing_imports:
+            print(f"{args.shapes}: validating without its import {iri}", file=sys.stderr)
+        check = _files.conformity(shapes)
     if token is None and read_token is None:
         note = f"no token (set {TOKEN_VARIABLE} to require one)"
     else:
@@ -762,7 +777,7 @@ def _serve(args: argparse.Namespace) -> int:
         try:
             repo = cg.Repository.init(args.path) if args.init else cg.Repository(args.path)
             stopping = _shutdown_handlers(stack)
-            server = repo.serve(args.host, args.port, token=token, read_token=read_token)
+            server = repo.serve(args.host, args.port, token=token, read_token=read_token, check=check)
         except (cg.ChronographError, OSError) as exc:
             raise _Failed(exc, 1) from exc
         try:

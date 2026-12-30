@@ -28,6 +28,8 @@ Favor = Literal["ours", "theirs", "union"]
 _MAGIC, _SNAPSHOT = b"CHRGRAPH", "snapshot"
 #: The formats of files, by the ends of their names.
 _FORMATS = {**rdf._EXTENSIONS, ".chrono": _SNAPSHOT}
+#: So many results of a validation are named when a server refuses a graph.
+_NAMED_RESULTS = 3
 
 
 class Merged(NamedTuple):
@@ -344,9 +346,7 @@ def _merge_snapshots(
     merged = cg.merge(left, right, kind.message, timestamp=kind.timestamp, implied_nodes=implied, resolve=settle)
     if shapes is not None:
         try:
-            rdf.quads(merged)
-            for node in merged.nodes():
-                rdf.term(node)
+            _expect_rdf(merged)
         except cg.ChronographError as exc:
             raise cg.InvalidValueError(
                 f"--shapes is for RDF, and the merged graph holds something else: {exc}"
@@ -447,9 +447,38 @@ def _violations(
     for key, r in found(merged).items():
         if key in known:
             continue
-        path = r.path if r.path is None or r.path[:1] in "^(<" else show(r.path)
-        why = r.constraint_component.removeprefix(shacl.SH).removesuffix("ConstraintComponent")
-        if r.messages:
-            why = " ".join(rdf.term(r.messages[0]).value.split())
-        out.append(f"{show(r.focus_node)}{f' {path}' if path else ''}: {why} (shape {show(r.source_shape)})")
+        out.append(_result(r, show))
     return out
+
+
+def _result(r: shacl.ValidationResult, show: Callable[[str], str]) -> str:
+    path = r.path if r.path is None or r.path[:1] in "^(<" else show(r.path)
+    why = r.constraint_component.removeprefix(shacl.SH).removesuffix("ConstraintComponent")
+    if r.messages:
+        why = " ".join(rdf.term(r.messages[0]).value.split())
+    return f"{show(r.focus_node)}{f' {path}' if path else ''}: {why} (shape {show(r.source_shape)})"
+
+
+def _expect_rdf(graph: cg.Snapshot) -> None:
+    rdf.quads(graph)
+    for node in graph.nodes():
+        rdf.term(node)
+
+
+def conformity(shapes: shacl.Shapes) -> Callable[[str, cg.Snapshot | None, cg.Snapshot], None]:
+    """A check for ``Repository.serve`` that takes only graphs that conform to ``shapes`` with their default graph."""
+
+    def check(_name: str, _held: cg.Snapshot | None, graph: cg.Snapshot) -> None:
+        try:
+            _expect_rdf(graph)
+        except (cg.GraphKindError, cg.InvalidValueError) as exc:
+            raise ValueError(f"only RDF is taken here, and the graph holds something else: {exc}") from exc
+        report = shacl.validator(graph, shapes)
+        if report.conforms:
+            return
+        count = report.result_count
+        first = [_result(r, lambda node: _shown(node, rdf.PREFIXES)) for r in report.results[:_NAMED_RESULTS]]
+        more = [f"and {count - len(first)} more"] if count > len(first) else []
+        raise ValueError("\n  ".join(["the graph does not conform to the shapes:", *first, *more]))
+
+    return check

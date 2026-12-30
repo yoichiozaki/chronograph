@@ -1790,6 +1790,148 @@ class Https(RepoTest):
             self.assertIn(file.name, err)
 
 
+class CheckedPushes(RepoTest):
+    def served(self, check: Any) -> tuple[cg.Repository, cg.Repository, cg.RepositoryServer]:
+        """A server with a check, and a clone with a commit that it does not have."""
+        origin = self.repo("origin")
+        origin.publish("main", cg.Graph().commit("base"), base=None)
+        server = origin.serve(check=check)
+        self.addCleanup(server.stop)
+        clone = cg.Repository.clone_from(cg.RemoteRepository(server.url), self.root / "clone")
+        with clone.transaction("main", message="next") as g:
+            g.add_node("a")
+        return origin, clone, server
+
+    def test_a_check_accepts_or_rejects(self) -> None:
+        calls: list[tuple[str, list[str] | None, list[str]]] = []
+        answer: Any = None
+
+        def check(name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> Any:
+            calls.append((name, None if held is None else held.nodes(), pushed.nodes()))
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        origin, clone, server = self.served(check)
+        remote = cg.RemoteRepository(server.url)
+        before = origin.get_ref("main")
+        no_reason = "the check of the server gives no reason"
+        rejections: list[tuple[Any, str]] = [
+            (ValueError("a\nb"), "a\nb"),
+            (cg.InvalidValueError("not like this"), "not like this"),
+            (False, no_reason),
+            (ValueError(), no_reason),
+        ]
+        for answer, reason in rejections:
+            with self.subTest(answer=answer), self.assertRaises(cg.PushRejectedError) as caught:
+                clone.push(remote, "main")
+            error = pickle.loads(pickle.dumps(caught.exception))
+            self.assertEqual((error.name, error.reason), ("main", reason))
+            self.assertIn(reason, str(error))
+        # Each was asked once: a rejection is not worth another attempt.
+        self.assertEqual(calls, [("main", [], ["a"])] * len(rejections))
+        # A check that fails has not judged, and its text stays with the server, which goes on.
+        secret = "/home/somebody/secret"
+        for answer in [
+            KeyError(secret),
+            OSError(secret),
+            cg.RepositoryError(secret),
+            cg.LimitExceededError(secret),
+            cg.ComputationCancelledError(secret),
+            SystemExit(secret),
+            secret,
+        ]:
+            with (
+                self.subTest(answer=answer),
+                mock.patch.object(sys, "unraisablehook") as hook,
+                self.assertRaisesRegex(cg.RepositoryError, "the check of the server failed") as failed,
+            ):
+                clone.push(remote, "main")
+            self.assertNotIn(secret, str(failed.exception))
+            hook.assert_called()
+        self.assertEqual(origin.get_ref("main"), before)
+        tip = clone.get_ref("main")
+        assert tip is not None
+        clone.update_ref("team/x", tip, expected=None)
+        for answer, name in [(None, "main"), (True, "team/x")]:
+            clone.push(remote, name)
+            self.assertEqual(origin.get_ref(name), tip)
+        self.assertEqual(calls[-1], ("team/x", None, ["a"]))
+        with self.assertRaisesRegex(TypeError, "check"):
+            origin.serve(check="shapes")  # type: ignore[arg-type]
+
+    def test_a_check_may_take_longer_than_the_client_waits(self) -> None:
+        go = threading.Event()
+        self.addCleanup(go.set)
+
+        def check(name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> None:
+            if name == "main":
+                go.wait(60)
+
+        origin, clone, server = self.served(check)
+        tip = clone.get_ref("main")
+        assert tip is not None
+        with self.assertRaisesRegex(cg.RepositoryError, "timed out|time"):
+            clone.push(cg.RemoteRepository(server.url, timeout=1), "main")
+        self.assertNotEqual(origin.get_ref("main"), tip)
+        # Others can push to other refs meanwhile, and the check goes on without its client.
+        clone.update_ref("other", tip, expected=None)
+        clone.push(cg.RemoteRepository(server.url), "other")
+        self.assertEqual(origin.get_ref("other"), tip)
+        go.set()
+        self.assertTrue(server.drain(60))
+        self.assertEqual(origin.get_ref("main"), tip)
+
+    def test_command_line_server_with_shapes(self) -> None:
+        shapes = self.root / "shapes.ttl"
+        prefix = "PREFIX ex: <http://example.org/> "
+        shapes.write_text(
+            prefix + "PREFIX sh: <http://www.w3.org/ns/shacl#> ex:Product a sh:NodeShape ; sh:targetClass ex:Item ;"
+            ' sh:property [ sh:path ex:price ; sh:minCount 1 ; sh:message "a price is missing" ] .',
+            encoding="utf-8",
+        )
+        command = [*PYTHON, "-m", "chronograph"]
+        path = self.root / "served"
+        proc = subprocess.Popen(
+            [*command, "serve", str(path), "--init", "--shapes", str(shapes)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+        )
+        clone = self.repo("clone")
+
+        def push(graph: cg.Snapshot, name: str) -> tuple[int, str]:
+            clone.publish(name, graph, base=None)
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                return command_line.main(["push", str(clone.path), url, name]), err.getvalue()
+
+        try:
+            assert proc.stdout is not None
+            url = proc.stdout.readline().strip()
+            status, err = push(rdf.parse(prefix + "".join(f"ex:i{i} a ex:Item ." for i in range(5)), "turtle"), "bad")
+            self.assertEqual(status, 1, err)
+            self.assertIn("the graph does not conform to the shapes", err)
+            self.assertEqual(err.count("a price is missing"), 3, err)
+            self.assertIn("and 2 more", err)
+            plain = cg.Graph()
+            plain.add_node("no IRI")
+            status, err = push(plain.commit("x"), "plain")
+            self.assertEqual(status, 1, err)
+            self.assertIn("only RDF is taken here", err)
+            status, err = push(rdf.parse(prefix + "ex:i a ex:Item ; ex:price 1 .", "turtle"), "good")
+            self.assertEqual(status, 0, err)
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=60)
+        self.assertEqual(list(cg.Repository(path).refs()), ["good"])
+        # A file that cannot be read is told before the server listens.
+        with contextlib.redirect_stderr(io.StringIO()) as told:
+            shapes.write_text("no Turtle", encoding="utf-8")
+            self.assertEqual(command_line.main(["serve", str(path), "--shapes", str(shapes)]), 2)
+        self.assertIn("error:", told.getvalue())
+
+
 class RemoteReplication(RepoTest):
     def test_return_from_repository_contexts(self) -> None:
         repo = self.repo()
@@ -2081,7 +2223,9 @@ class RemoteReplication(RepoTest):
                 def __init__(self, path: str) -> None:
                     self.path = path
 
-                def serve(self, host: str, port: int, *, token: str | None, read_token: str | None) -> Server:
+                def serve(
+                    self, host: str, port: int, *, token: str | None, read_token: str | None, check: None
+                ) -> Server:
                     served.append((host, token, read_token))
                     return Server()
 
