@@ -744,8 +744,8 @@ class Generator:
     looked at before an error is up to the engine, so such queries are compared with the engine, not with the model.
     With ``exhaustive``, every clause runs to completion, without subqueries or variable-length paths, so the lengths
     of the intermediate tables give the exact row limit.
-    With ``maintained``, there is nothing that a standing query evaluates from scratch: subqueries and named or
-    shortest paths.
+    With ``maintained``, there is nothing that a standing query can evaluate from scratch: no subqueries (some of
+    them are) and no named or shortest paths.
     """
 
     def __init__(

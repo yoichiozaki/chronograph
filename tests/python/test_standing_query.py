@@ -270,7 +270,7 @@ class StandingQueryTest(unittest.TestCase):
             "MATCH (n) RETURN n, COUNT { MATCH (n)-->(m) } AS out",
             "MATCH (n) RETURN n, [(n)-->(m) | m] AS out",
         ):
-            sq = pickle.loads(pickle.dumps(cg.standing_query(base, text, policy="dynamic")))
+            sq = copy.deepcopy(cg.standing_query(base, text, policy="dynamic"))
             moved = sq.at(target)
             self.assertEqual((sq.maintained, moved.maintained, moved.mode), (True, True, "incremental"), text)
             self.assertEqual(moved.result, cg.query(target, text))

@@ -40,6 +40,12 @@ type View<'v> = Cx<'v, HandleView<'v>>;
 /// A node of the patterns: the slot of its variable, or a number of its own behind the slots.
 type Point = usize;
 
+/// The relationships of a way, by their steps, and whether they are followed from start to end.
+type Links = Vec<(usize, bool)>;
+
+/// The nodes that a relationship leads to, and the edges that it takes there.
+type Reached = (Vec<u32>, Vec<(u32, u32)>);
+
 /// A relationship of a pattern.
 struct Link<'q> {
     from: Point,
@@ -99,8 +105,7 @@ struct Ways {
 struct Route {
     /// Whether it starts at the end of the relationship of the seed, and not where that starts.
     ahead: bool,
-    /// The relationships, by their steps, and whether they are followed from start to end.
-    links: Vec<(usize, bool)>,
+    links: Links,
     /// The number of the import.
     import: usize,
     /// Whether the import is the last relationship, and not the node that it leads to.
@@ -231,7 +236,7 @@ impl<'p, 'q> Asked<'p, 'q> {
         let place = &self.places[s];
         let mut routes = Vec::new();
         // The points found, each with the seed's end where the way starts and the way.
-        let mut found: Vec<(Point, bool, Vec<(usize, bool)>)> = Vec::new();
+        let mut found: Vec<(Point, bool, Links)> = Vec::new();
         match (role, &place.link) {
             (Role::Node, _) => found.push((place.at, true, Vec::new())),
             (_, Some(link)) => {
@@ -310,7 +315,7 @@ impl Walk<'_, '_> {
         rel: &RelPat,
         dir: Dir,
         hops: Option<(u64, Option<u64>)>,
-    ) -> Res<(Vec<u32>, Vec<(u32, u32)>)> {
+    ) -> Res<Reached> {
         let view = self.cx.view;
         let (min, max) = hops.or(rel.hops).unwrap_or((1, Some(1)));
         let (mut nodes, mut edges) = (Vec::new(), Vec::new());

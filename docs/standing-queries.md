@@ -106,7 +106,8 @@ assert roads.at(v2).result.rows == (("Kyoto", 2), ("Osaka", 2), ("Tokyo", 2))
 
 **Recomputed.** `shortestPath`, `allShortestPaths` and some subqueries make a query that standing
 queries do not maintain: those that contain another subquery, `OPTIONAL MATCH`, `WITH` or `UNWIND`, or whose
-`RETURN` has an aggregate, `DISTINCT`, `ORDER BY`, `SKIP` or `LIMIT`. For such a query, every version that has changed in something that it reads is evaluated from scratch,
+`RETURN` has an aggregate, `DISTINCT`, `ORDER BY`, `SKIP` or `LIMIT`. For such a query, every version that
+has changed in something that it reads is evaluated from scratch,
 `maintained` is `False`, and such an `at` reports `mode == "rebuild"` with the construct in
 `stats["reason"]`. If `changed_nodes` and `changed_edges` are both 0, `at` keeps the result
 (`"incremental"`, no `work`). Evaluated like that is also a query one of whose
