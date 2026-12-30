@@ -1,0 +1,715 @@
+//! Packs: files that hold many objects each, so that a long history needs neither a file nor a sync for
+//! every commit. `docs/format.md` ("Packs") specifies them; how they are made and joined is in
+//! [`packing`](super::packing).
+//!
+//! A handle keeps the indexes of the packs that it knows, but no open files, so nothing keeps a pack from
+//! being deleted (on Windows either). The name of a pack never comes back with another content. What the handle
+//! knows is therefore right for as long as the file is there, and to say that an object is in no pack it lists
+//! the directory again.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use super::files::{
+    create_temp, entries_in, flush, io_error, is_lost, no_directory, retrying, sync_dir,
+    try_create_dirs, write_atomic,
+};
+use super::object::{LONGEST_HEADER, OBJECT_MAGIC, sha256};
+use super::{CommitId, MARKER, MARKER_TEXT, PACKS_TEXT, Repository};
+use crate::cancel::{self, Aside, poll};
+use crate::error::{Error, Result};
+use crate::sha256::{Sha256, hex};
+
+/// What the files of packs are called.
+const EXTENSION: &str = "pack";
+const MAGIC: &[u8; 8] = b"CHRPACK\0";
+const VERSION: u16 = 1;
+/// Magic and version.
+const START: u64 = 8 + 2;
+/// What is in front of the bytes of an object: its ID, time and length.
+pub(super) const RECORD: u64 = 32 + 8 + 8;
+/// An object in the index: its ID, where its bytes begin, its length and its time.
+const ENTRY: usize = 32 + 8 + 8 + 8;
+const END_MAGIC: &[u8; 8] = b"CHRPKEND";
+/// Where the index begins, the number of objects, a checksum and a magic.
+const END: u64 = 8 + 8 + 32 + 8;
+
+/// How much is read at once around an object, at first and at most.
+const SHORTEST: usize = 16 << 10;
+const LONGEST: usize = 1 << 20;
+
+fn nanoseconds(time: SystemTime) -> u64 {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    since.map_or(0, |t| u64::try_from(t.as_nanos()).unwrap_or(u64::MAX))
+}
+
+fn number(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes.try_into().expect("eight bytes"))
+}
+
+/// Where a pack holds an object.
+#[derive(Clone, Copy)]
+pub(super) struct Entry {
+    pub(super) id: CommitId,
+    at: u64,
+    pub(super) len: u64,
+    time: u64,
+}
+
+impl Entry {
+    /// When the object was last stored, according to the pack.
+    pub(super) fn time(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_nanos(self.time)
+    }
+
+    fn read(bytes: &[u8]) -> Entry {
+        Entry {
+            id: CommitId(bytes[..32].try_into().expect("an ID")),
+            at: number(&bytes[32..40]),
+            len: number(&bytes[40..48]),
+            time: number(&bytes[48..56]),
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend(self.id.0);
+        for n in [self.at, self.len, self.time] {
+            out.extend(n.to_le_bytes());
+        }
+    }
+
+    /// What is in front of the object.
+    fn record(&self) -> Vec<u8> {
+        let mut out = self.id.0.to_vec();
+        out.extend(self.time.to_le_bytes());
+        out.extend(self.len.to_le_bytes());
+        out
+    }
+}
+
+/// The part of a file that was read last. Whoever goes on next to it, forwards or backwards, gets
+/// longer and longer parts, so that a whole history is read in long stretches.
+struct Window {
+    start: u64,
+    data: Vec<u8>,
+    size: usize,
+}
+
+impl Window {
+    fn new() -> Window {
+        Window {
+            start: 0,
+            data: Vec::new(),
+            size: SHORTEST,
+        }
+    }
+
+    /// The `len` bytes from `at` on of the file at `path`, which has `end` bytes.
+    fn read(&mut self, path: &Path, at: u64, len: usize, end: u64) -> io::Result<Vec<u8>> {
+        let after = at.checked_add(len as u64).filter(|&after| after <= end);
+        let after = after.ok_or(io::ErrorKind::UnexpectedEof)?;
+        let known = self.start + self.data.len() as u64;
+        if at < self.start || after > known {
+            if len >= LONGEST {
+                return read_part(path, at, len);
+            }
+            let near = self.size as u64;
+            let is_near = !self.data.is_empty() && at + near >= self.start && at <= known + near;
+            self.size = match is_near {
+                true => (self.size * 4).min(LONGEST),
+                false => SHORTEST,
+            };
+            let size = self.size.max(len) as u64;
+            let start = match is_near && at < self.start {
+                true => after.saturating_sub(size),
+                false => at.min(end.saturating_sub(size)),
+            };
+            self.data.clear();
+            let part = read_part(path, start, size.min(end - start) as usize)?;
+            (self.start, self.data) = (start, part);
+        }
+        let from = (at - self.start) as usize;
+        Ok(self.data[from..from + len].to_vec())
+    }
+}
+
+/// Reads a part of the file at `path`.
+fn read_part(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
+    retrying(path, || {
+        let mut file = fs::File::open(path)?;
+        file.seek(SeekFrom::Start(at))?;
+        let mut data = vec![0; len];
+        file.read_exact(&mut data)?;
+        Ok(data)
+    })
+}
+
+/// Whether the error says something about what is in a file, and not about the access to it.
+pub(super) fn is_damage(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::UnexpectedEof || is_lost(e.raw_os_error())
+}
+
+/// What is known about the file of a pack.
+struct Content {
+    /// The entries as in the file, sorted by ID.
+    index: Vec<u8>,
+    size: u64,
+    /// What is wrong with the index in the file; then this one was made from the records.
+    damage: Option<String>,
+    /// Whether there are bytes that no object was found in, or some are missing.
+    gaps: bool,
+    window: Mutex<Window>,
+}
+
+/// Why the index of a pack is not used.
+enum Unusable {
+    Damaged(String),
+    Unsupported,
+    Io(io::Error),
+}
+
+impl From<io::Error> for Unusable {
+    fn from(e: io::Error) -> Unusable {
+        match is_damage(&e) {
+            true => Unusable::Damaged(format!("its index cannot be read ({e})")),
+            false => Unusable::Io(e),
+        }
+    }
+}
+
+impl Content {
+    /// Reads the index of the pack at `path`, or makes it again from the records if it is damaged.
+    fn open(path: &Path) -> Result<Content> {
+        let failed = |e| io_error(path, e);
+        let metadata = retrying(path, || fs::metadata(path)).map_err(failed)?;
+        let size = metadata.len();
+        let (index, damage, gaps) = match read_index(path, size) {
+            Ok(index) => (index, None, false),
+            Err(Unusable::Damaged(why)) => {
+                let (index, gaps) = scan(path, size).map_err(failed)?;
+                (index, Some(why), gaps)
+            }
+            Err(Unusable::Unsupported) => {
+                return Err(Error::Io {
+                    path: path.display().to_string(),
+                    message: "unsupported pack format".into(),
+                    raw_os_error: None,
+                });
+            }
+            Err(Unusable::Io(e)) => return Err(failed(e)),
+        };
+        Ok(Content {
+            index,
+            size,
+            damage,
+            gaps,
+            window: Mutex::new(Window::new()),
+        })
+    }
+
+    fn entries(&self) -> impl Iterator<Item = Entry> {
+        self.index.chunks_exact(ENTRY).map(Entry::read)
+    }
+
+    fn find(&self, id: CommitId) -> Option<Entry> {
+        let (mut low, mut high) = (0, self.index.len() / ENTRY);
+        while low < high {
+            let middle = usize::midpoint(low, high);
+            let entry = &self.index[middle * ENTRY..][..ENTRY];
+            match entry[..32].cmp(&id.0[..]) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return Some(Entry::read(entry)),
+            }
+        }
+        None
+    }
+}
+
+fn read_index(path: &Path, size: u64) -> std::result::Result<Vec<u8>, Unusable> {
+    let damaged = |why: &str| Err(Unusable::Damaged(why.into()));
+    if size < START + END {
+        return damaged("it is cut");
+    }
+    let start = read_part(path, 0, START as usize)?;
+    let end = read_part(path, size - END, END as usize)?;
+    if end[48..] != END_MAGIC[..] {
+        return damaged("its end is missing or damaged");
+    }
+    let (at, count) = (number(&end[..8]), number(&end[8..16]));
+    let length = size - END;
+    if at < START || at > length || (length - at) != count.saturating_mul(ENTRY as u64) {
+        return damaged("its end is damaged");
+    }
+    let index = read_part(path, at, (length - at) as usize)?;
+    if checksum(&start, &index, &end[..16]) != end[16..48] {
+        return damaged("its index does not match its checksum");
+    }
+    if start[..8] != MAGIC[..] {
+        return damaged("it does not begin as a pack");
+    }
+    if start[8..] != VERSION.to_le_bytes() {
+        return Err(Unusable::Unsupported);
+    }
+    let mut before = None;
+    for entry in index.chunks_exact(ENTRY).map(Entry::read) {
+        let fits = entry.at >= START + RECORD
+            && (entry.at.checked_add(entry.len)).is_some_and(|after| after <= at);
+        if !fits || before.is_some_and(|before| before >= entry.id) {
+            return damaged("its index is not in order");
+        }
+        before = Some(entry.id);
+    }
+    Ok(index)
+}
+
+fn checksum(start: &[u8], index: &[u8], numbers: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for part in [start, index, numbers] {
+        hash.update(part);
+    }
+    hash.finish()
+}
+
+/// Makes the index of a pack from its records, and tells whether it has gaps (see [`Content`]).
+fn scan(path: &Path, size: u64) -> io::Result<(Vec<u8>, bool)> {
+    let mut found: BTreeMap<CommitId, Entry> = BTreeMap::new();
+    let mut gaps = false;
+    // What the disk does not give back ends the pack.
+    match scan_records(path, size, &mut found, &mut gaps) {
+        Err(e) if is_damage(&e) => gaps = true,
+        other => other?,
+    }
+    let mut index = Vec::with_capacity(found.len() * ENTRY);
+    found.values().for_each(|entry| entry.write(&mut index));
+    Ok((index, gaps))
+}
+
+fn scan_records(
+    path: &Path,
+    size: u64,
+    found: &mut BTreeMap<CommitId, Entry>,
+    gaps: &mut bool,
+) -> io::Result<()> {
+    let mut window = Window::new();
+    let mut read = |at: u64, len: usize| window.read(path, at, len, size);
+    // Where the records end, if the end of the file still tells that.
+    let mut limit = None;
+    if size >= START + END {
+        let end = read(size - END, END as usize)?;
+        let at = number(&end[..8]);
+        limit = (end[48..] == END_MAGIC[..] && (START..=size - END).contains(&at)).then_some(at);
+    }
+    let end = limit.unwrap_or(size);
+    const HEAD: usize = RECORD as usize + 8;
+    // The record at a place, as far as its head tells.
+    let entry_in = |at: u64, head: &[u8]| {
+        let entry = Entry {
+            id: CommitId(head[..32].try_into().expect("an ID")),
+            time: number(&head[32..40]),
+            len: number(&head[40..48]),
+            at: at + RECORD,
+        };
+        let after = entry.at.checked_add(entry.len);
+        let fits = entry.len >= 8 && after.is_some_and(|after| after <= end);
+        (head[48..] == OBJECT_MAGIC[..] && fits).then_some(entry)
+    };
+    let mut at = START;
+    let mut search = false; // Whether the last record did not lead to this one.
+    while at + HEAD as u64 <= end {
+        poll();
+        let head = read(at, HEAD)?;
+        if let Some(entry) = entry_in(at, &head) {
+            let after = entry.at + entry.len;
+            let leads_on = !search
+                && (after == end
+                    || after + HEAD as u64 <= end && read(after + RECORD, 8)? == OBJECT_MAGIC[..]);
+            if leads_on || sha256(&read(entry.at, entry.len as usize)?) == entry.id.0 {
+                found.entry(entry.id).or_insert(entry);
+                *gaps |= search;
+                (at, search) = (after, false);
+                continue;
+            }
+        }
+        let first = found.keys().next();
+        if !search && limit.is_none() && first.is_some_and(|first| head[..32] == first.0[..]) {
+            return Ok(()); // The index begins here.
+        }
+        search = true;
+        // The next place where a record can be.
+        let mut from = at + 1 + RECORD;
+        at = loop {
+            let len = (end.saturating_sub(from)).min(LONGEST as u64 / 2) as usize;
+            if len < 8 {
+                break end;
+            }
+            let part = read(from, len)?;
+            if let Some(n) = part.windows(8).position(|w| w == OBJECT_MAGIC) {
+                break from + n as u64 - RECORD;
+            }
+            from += len as u64 - 7;
+        };
+    }
+    *gaps |= search || limit != Some(at);
+    Ok(())
+}
+
+/// A pack in the repository.
+#[derive(Clone)]
+pub(super) struct Pack {
+    name: String,
+    pub(super) path: PathBuf,
+    /// Whether a garbage collection may delete it (see [`gc`](super::gc)).
+    pub(super) trash: bool,
+    content: Arc<Content>,
+}
+
+impl Pack {
+    pub(super) fn len(&self) -> usize {
+        self.content.index.len() / ENTRY
+    }
+
+    /// All objects in it, sorted by ID.
+    pub(super) fn entries(&self) -> impl Iterator<Item = Entry> {
+        self.content.entries()
+    }
+
+    /// All objects in it, in the order of the file: each after those that it links to.
+    pub(super) fn oldest_first(&self) -> Vec<Entry> {
+        let mut entries: Vec<Entry> = self.entries().collect();
+        entries.sort_unstable_by_key(|entry| entry.at);
+        entries
+    }
+
+    pub(super) fn find(&self, id: CommitId) -> Option<Entry> {
+        self.content.find(id)
+    }
+
+    /// What is wrong with its index, if anything is.
+    pub(super) fn damage(&self) -> Option<&str> {
+        self.content.damage.as_deref()
+    }
+
+    /// Whether it may have held more than was found in it.
+    pub(super) fn has_gaps(&self) -> bool {
+        self.content.gaps
+    }
+
+    fn part(&self, at: u64, len: usize) -> io::Result<Vec<u8>> {
+        let window = self.content.window.lock();
+        let mut window = window.unwrap_or_else(PoisonError::into_inner);
+        window.read(&self.path, at, len, self.content.size)
+    }
+
+    /// The bytes of an object, not checked.
+    pub(super) fn read(&self, entry: Entry) -> io::Result<Vec<u8>> {
+        self.part(entry.at, entry.len as usize)
+    }
+
+    /// The bytes of an object if they match its ID.
+    pub(super) fn read_intact(&self, entry: Entry) -> Option<Vec<u8>> {
+        let bytes = self.read(entry).ok()?;
+        (sha256(&bytes) == entry.id.0).then_some(bytes)
+    }
+
+    /// The first bytes of an object, enough for [`links_in`](super::object::links_in).
+    pub(super) fn read_header(&self, entry: Entry) -> io::Result<Vec<u8>> {
+        self.part(entry.at, (entry.len as usize).min(LONGEST_HEADER))
+    }
+
+    /// What is wrong with the pack, except for its objects.
+    pub(super) fn check(&self) -> io::Result<Option<String>> {
+        if let Some(why) = self.damage() {
+            return Ok(Some(why.into()));
+        }
+        for entry in self.oldest_first() {
+            cancel::check();
+            match self.part(entry.at - RECORD, RECORD as usize) {
+                Ok(record) if record == entry.record() => {}
+                Err(e) if !is_damage(&e) => return Err(e),
+                _ => {
+                    let why = format!("what is in front of commit object {} is damaged", entry.id);
+                    return Ok(Some(why));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// What its file is called after a move into the trash.
+    pub(super) fn trash_path(&self) -> PathBuf {
+        self.path.with_extension(format!("{EXTENSION}.trash"))
+    }
+}
+
+/// The packs that a handle knows.
+#[derive(Default)]
+pub(super) struct Packs(Mutex<Arc<Vec<Pack>>>);
+
+/// The copies of object `id` in `packs`, those outside of the trash first.
+pub(super) fn copies_in(packs: &[Pack], id: CommitId) -> Vec<(&Pack, Entry)> {
+    let copies = packs.iter().filter_map(|pack| Some((pack, pack.find(id)?)));
+    let mut copies: Vec<_> = copies.collect();
+    copies.sort_by_key(|(pack, _)| pack.trash);
+    copies
+}
+
+/// The temporary file of a pack, deleted if its writer is stopped.
+struct Unfinished(Option<PathBuf>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// A pack that is being written.
+pub(super) struct PackWriter<'a> {
+    path: &'a Path,
+    out: BufWriter<&'a fs::File>,
+    at: u64,
+    entries: Vec<Entry>,
+    known: HashSet<CommitId>,
+    /// When this began, by the clock of the file system and by ours.
+    begun: (SystemTime, Instant),
+}
+
+impl PackWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        let written = self.out.write_all(bytes);
+        written.map_err(|e| io_error(self.path, e))?;
+        self.at += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Adds object `id`, stored at `time` or else now, unless the pack has it.
+    pub(super) fn put(
+        &mut self,
+        id: CommitId,
+        time: Option<SystemTime>,
+        bytes: &[u8],
+    ) -> Result<()> {
+        cancel::check();
+        if !self.known.insert(id) {
+            return Ok(());
+        }
+        let entry = Entry {
+            id,
+            at: self.at + RECORD,
+            len: bytes.len() as u64,
+            time: nanoseconds(time.unwrap_or_else(|| self.begun.0 + self.begun.1.elapsed())),
+        };
+        self.write(&entry.record())?;
+        self.write(bytes)?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.entries.sort_unstable_by_key(|entry| entry.id);
+        let mut index = Vec::with_capacity(self.entries.len() * ENTRY);
+        self.entries.iter().for_each(|e| e.write(&mut index));
+        let mut end = self.at.to_le_bytes().to_vec();
+        end.extend((self.entries.len() as u64).to_le_bytes());
+        let mut start = MAGIC.to_vec();
+        start.extend(VERSION.to_le_bytes());
+        end.extend(checksum(&start, &index, &end));
+        end.extend(END_MAGIC);
+        self.write(&index)?;
+        self.write(&end)?;
+        let done = self.out.flush().and_then(|()| flush(self.out.get_ref()));
+        done.map_err(|e| io_error(self.path, e))
+    }
+}
+
+impl Repository {
+    pub(super) fn packs_dir(&self) -> PathBuf {
+        self.root.join("packs")
+    }
+
+    fn known_packs(&self) -> Arc<Vec<Pack>> {
+        let known = self.packs.0.lock();
+        known.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Reads everything about packs from the disk again when it is needed next.
+    pub(super) fn forget_packs(&self) {
+        let known = self.packs.0.lock();
+        *known.unwrap_or_else(PoisonError::into_inner) = Arc::default();
+    }
+
+    /// The names of the packs, and whether each is in the trash.
+    fn list_packs(&self) -> Result<Vec<(String, bool)>> {
+        let dir = self.packs_dir();
+        let mut before = None;
+        loop {
+            let mut names = Vec::new();
+            for (name, is_dir) in entries_in(&dir).map_err(|e| io_error(&dir, e))? {
+                let name = name.to_string_lossy();
+                if let Some((stem, end)) = name.split_once('.')
+                    && !is_dir
+                    && stem.len() == 32
+                    && let Some(trash) = [EXTENSION, "pack.trash"].iter().position(|e| *e == end)
+                {
+                    names.push((stem.to_owned(), trash == 1));
+                }
+            }
+            names.sort_unstable();
+            // A list that is made while others replace a pack can lack both, the old one and the new one.
+            if before.as_ref() == Some(&names) {
+                return Ok(names);
+            }
+            before = Some(names);
+        }
+    }
+
+    /// The packs that there are now.
+    pub(super) fn current_packs(&self) -> Result<Arc<Vec<Pack>>> {
+        'again: loop {
+            let names = self.list_packs()?;
+            let known = self.known_packs();
+            let is_known = |(pack, (name, trash)): (&Pack, &(String, bool))| {
+                pack.name == *name && pack.trash == *trash
+            };
+            if known.len() == names.len() && known.iter().zip(&names).all(is_known) {
+                return Ok(known);
+            }
+            let mut packs = Vec::with_capacity(names.len());
+            for (name, trash) in names {
+                let path = self.packs_dir().join(&name).with_extension(EXTENSION);
+                let known = known.iter().find(|pack| pack.name == name);
+                let mut pack = Pack {
+                    content: match known {
+                        Some(pack) => pack.content.clone(),
+                        None => {
+                            let end = if trash { "pack.trash" } else { EXTENSION };
+                            let path = path.with_extension(end);
+                            match Content::open(&path) {
+                                Ok(content) => Arc::new(content),
+                                // Replaced or moved meanwhile.
+                                Err(Error::Io { .. }) if !path.exists() => continue 'again,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    },
+                    name,
+                    path,
+                    trash,
+                };
+                if trash {
+                    pack.path = pack.trash_path();
+                }
+                packs.push(pack);
+            }
+            let packs = Arc::new(packs);
+            let known = self.packs.0.lock();
+            *known.unwrap_or_else(PoisonError::into_inner) = packs.clone();
+            return Ok(packs);
+        }
+    }
+
+    /// Packs among which the copies of object `id` are: those that this handle knows if one of them holds it
+    /// outside of the trash and is still there, otherwise all that there are.
+    pub(super) fn packs_with(&self, id: CommitId) -> Result<Arc<Vec<Pack>>> {
+        let known = self.known_packs();
+        let copies = copies_in(&known, id);
+        if copies.first().is_some_and(|(p, _)| !p.trash) && copies.iter().all(|c| c.0.path.exists())
+        {
+            return Ok(known);
+        }
+        self.current_packs()
+    }
+
+    /// Whether a pack outside of the trash holds object `id`.
+    pub(super) fn is_packed(&self, id: CommitId) -> Result<bool> {
+        let packs = self.packs_with(id)?;
+        Ok(copies_in(&packs, id).first().is_some_and(|(p, _)| !p.trash))
+    }
+
+    /// Tells versions of the library that do not know packs to keep their hands off.
+    fn allow_packs(&self) -> Result<()> {
+        self.check()?;
+        let marker = self.root.join(MARKER);
+        let text = retrying(&marker, || fs::read_to_string(&marker));
+        if text.map_err(|e| io_error(&marker, e))? == MARKER_TEXT {
+            write_atomic(&marker, PACKS_TEXT.as_bytes(), false, || Ok(()), || Ok(()))?;
+        }
+        Ok(())
+    }
+
+    /// Writes a new pack with what `fill` puts into it, and returns once it is durable; `false`, and
+    /// no pack, if that is nothing. `ready` and what happens when a garbage collection deletes the
+    /// temporary file are as for [`write_atomic`]: then everything begins again. It can be stopped
+    /// until the pack is complete.
+    pub(super) fn write_pack(
+        &self,
+        ready: impl Fn() -> Result<()>,
+        mut fill: impl FnMut(&mut PackWriter<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        self.allow_packs()?;
+        let objects = self.root.join("objects");
+        if !objects.is_dir() {
+            return Err(no_directory(&objects));
+        }
+        let dir = self.packs_dir();
+        try_create_dirs(&dir, &self.root).map_err(|(at, e)| io_error(at, e))?;
+        let mut restarts = 0;
+        loop {
+            let aside = Aside::new(); // Nothing stops this before it is known what to delete.
+            let (tmp, file) = create_temp(&dir.join(EXTENSION)).map_err(|e| io_error(&dir, e))?;
+            let mut unfinished = Unfinished(Some(tmp.clone()));
+            drop(aside);
+            #[cfg(test)]
+            super::tests::step("write: begun");
+            ready()?;
+            #[cfg(test)]
+            super::tests::step("write: ready");
+            let begun = file.metadata().and_then(|m| m.modified());
+            let begun = begun.unwrap_or_else(|_| SystemTime::now());
+            let mut pack = PackWriter {
+                path: &tmp,
+                out: BufWriter::with_capacity(LONGEST, &file),
+                at: 0,
+                entries: Vec::new(),
+                known: HashSet::new(),
+                begun: (begun, Instant::now()),
+            };
+            pack.write(MAGIC)?;
+            pack.write(&VERSION.to_le_bytes())?;
+            fill(&mut pack)?;
+            if pack.entries.is_empty() {
+                return Ok(false);
+            }
+            let _finish = Aside::new();
+            pack.finish()?;
+            drop(file);
+            let name = format!("{}{:?}", tmp.display(), SystemTime::now());
+            let name = &hex(&sha256(name.as_bytes()))[..32];
+            let path = dir.join(name).with_extension(EXTENSION);
+            match retrying(&tmp, || fs::rename(&tmp, &path)) {
+                Ok(()) => unfinished.0 = None,
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound && !tmp.exists() && restarts < 100 =>
+                {
+                    restarts += 1;
+                    continue;
+                }
+                Err(e) => return Err(io_error(&path, e)),
+            }
+            #[cfg(test)]
+            super::tests::observe(super::tests::Event::Renamed(path));
+            #[cfg(test)]
+            super::tests::step("write: done");
+            sync_dir(&dir)?;
+            // Somebody who was creating the repository at the same moment may have written its marker since.
+            self.allow_packs()?;
+            return Ok(true);
+        }
+    }
+}

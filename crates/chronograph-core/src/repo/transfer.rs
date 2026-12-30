@@ -489,7 +489,7 @@ impl Remote for Repository {
     }
 
     fn remote_has(&self, ids: &[CommitId]) -> Result<Vec<bool>> {
-        Ok(ids.iter().map(|&id| self.contains(id)).collect())
+        self.contains_all(ids)
     }
 
     fn remote_read(&self, ids: &[CommitId]) -> Result<Vec<Vec<u8>>> {
@@ -507,10 +507,11 @@ impl Remote for Repository {
     }
 
     fn remote_write(&self, objects: &[(CommitId, Vec<u8>)]) -> Result<()> {
-        for (id, bytes) in objects {
-            self.receive_object(*id, bytes)?;
-        }
-        Ok(())
+        let objects: Vec<_> = objects
+            .iter()
+            .map(|(id, bytes)| (*id, &bytes[..]))
+            .collect();
+        self.receive_objects(&objects)
     }
 
     fn remote_ref(&self, name: &str) -> Result<Option<CommitId>> {

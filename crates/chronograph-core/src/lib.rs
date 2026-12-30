@@ -159,7 +159,8 @@ pub use query::{QueryChanges, StandingOptions, StandingQuery, StandingStats, sta
 pub use rational::Rational;
 pub use remote::{RemoteRepository, RepositoryServer, ServerOptions};
 pub use repo::{
-    CommitId, CommitInfo, GcOptions, GcReport, Remote, RepairReport, Repository, VerifyReport,
+    CommitId, CommitInfo, GcOptions, GcReport, PackOptions, PackReport, Remote, RepairReport,
+    Repository, VerifyReport,
 };
 pub use resolve::{MergeOptions, Resolution, Times};
 pub use rewrite::{amend, amend_with, rebase, rebase_with, revert, revert_with};

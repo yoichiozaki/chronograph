@@ -51,7 +51,7 @@ fn temp_path(path: &Path) -> PathBuf {
 /// Creates a new temporary file next to `path`, trying other names while one is taken (by
 /// another writer, or a stale file); returns its path and the open file. A name that is taken is
 /// never touched.
-fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
+pub(super) fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
     let mut attempts = 0;
     loop {
         #[cfg(test)]
@@ -80,6 +80,16 @@ pub(super) fn transient(e: &io::Error) -> bool {
     } else {
         cfg!(target_vendor = "apple") && e.raw_os_error() == Some(EINVAL)
     }
+}
+
+/// Whether the error of the system says that the disk cannot give back what was written.
+pub(super) fn is_lost(raw_os_error: Option<i32>) -> bool {
+    let codes: &[i32] = if cfg!(windows) {
+        &[23, 1117, 1392] // ERROR_CRC, ERROR_IO_DEVICE, ERROR_FILE_CORRUPT
+    } else {
+        &[5] // EIO
+    };
+    raw_os_error.is_some_and(|code| codes.contains(&code))
 }
 
 /// How long the deletion of a file can take.
@@ -338,7 +348,7 @@ pub(super) fn sync_dir(dir: &Path) -> Result<()> {
 
 /// Waits until a file is on the disk. No test can see that. The unit tests, which commit thousands of
 /// times, go without it; those in `tests/` run the library as it is.
-fn flush(file: &fs::File) -> io::Result<()> {
+pub(super) fn flush(file: &fs::File) -> io::Result<()> {
     if cfg!(test) {
         return Ok(());
     }

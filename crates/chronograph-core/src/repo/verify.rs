@@ -14,9 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::sync::Arc;
 
-use super::files::{
-    LockFile, io_error, no_directory, read_retrying, try_create_dirs, try_write_atomic,
-};
+use super::files::{LockFile, io_error, is_lost, no_directory, try_create_dirs, try_write_atomic};
 use super::object::{check_object, encode_object, known_id};
 use super::objects::{cyclic, oldest_first};
 use super::{COLLECTED_ATTEMPTS, CommitId, Links, MAX_BATCH, Remote, Repository};
@@ -182,16 +180,6 @@ impl Found {
         broken.retain(|id, _| needed.contains(id));
         Ok(self.report(broken, concerned))
     }
-}
-
-/// Whether the error of the system says that the disk cannot give back what was written.
-fn is_lost(raw_os_error: Option<i32>) -> bool {
-    let codes: &[i32] = if cfg!(windows) {
-        &[23, 1117, 1392] // ERROR_CRC, ERROR_IO_DEVICE, ERROR_FILE_CORRUPT
-    } else {
-        &[5] // EIO
-    };
-    raw_os_error.is_some_and(|code| codes.contains(&code))
 }
 
 /// Takes an object that was read from the source of a repair.
@@ -376,7 +364,7 @@ impl Repository {
     }
 
     fn look_at(&self, id: CommitId) -> Result<State> {
-        Ok(match self.find_object(id, read_retrying) {
+        Ok(match self.read_unchecked(id) {
             Ok(bytes) => match check_object(id, &bytes) {
                 Ok(links) => State::Intact(links),
                 Err(Error::InvalidFormat(why)) => State::Damaged(why),

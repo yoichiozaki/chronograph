@@ -32,12 +32,14 @@
 //! # Layout
 //!
 //! ```text
-//! <repository>/CHRONOGRAPH-REPOSITORY   marker with the repository format
+//! <repository>/CHRONOGRAPH-REPOSITORY   marker with the repository format: 2 once there are packs
 //! <repository>/objects/ab/cdef…         commit objects, named by their ID, immutable
+//! <repository>/packs/<random>.pack      many commit objects in one file, immutable
 //! <repository>/refs/<name>              the commit ID a ref points to, in hex
 //! <repository>/refs/<name>.lock         held while the ref is updated
 //! <repository>/objects/ab/cdef….trash   an object that a garbage collection may delete
-//! <repository>/gc.lock                  held by a garbage collection or a repair
+//! <repository>/packs/<random>.pack.trash   a pack that a garbage collection may delete
+//! <repository>/gc.lock                  held by a garbage collection, a repair, or who packs
 //! ```
 //!
 //! Files are written to a temporary file, synced and renamed into place (on POSIX their directory
@@ -46,6 +48,8 @@
 //! its whole history is present. A ref changes only through a compare-and-swap under its lock file,
 //! so concurrent writers in different processes never lose an update: [`Repository::publish`]
 //! replays its commits on the new tip ([`crate::rebase`]) when another writer got there first.
+//! Whoever stores many commits at once writes a pack instead of thousands of files, and
+//! [`Repository::pack`] moves old commits into packs, so that long histories are read and copied quickly.
 //! Reading needs no lock. Only [`Repository::gc`] deletes objects, those that no ref reaches; readers
 //! and writers can go on meanwhile. What a disk has lost or changed is found by [`Repository::verify`]
 //! and put back by [`Repository::repair`].
@@ -66,6 +70,8 @@ mod files;
 mod gc;
 mod object;
 mod objects;
+mod pack;
+mod packing;
 mod publish;
 mod refs;
 #[cfg(test)]
@@ -74,12 +80,14 @@ mod transfer;
 mod verify;
 
 pub(crate) use files::name_below;
-use files::{absolute, create_dirs, write_atomic};
+use files::{absolute, create_dirs, retrying, write_atomic};
 pub use gc::{GcOptions, GcReport};
 pub use object::{CommitId, Links};
 pub(crate) use object::{MERGE_FORMAT, sha256};
 pub use objects::CommitInfo;
 use objects::Remembered;
+use pack::Packs;
+pub use packing::{PackOptions, PackReport};
 pub(crate) use refs::{check_ref_name, refusal};
 pub use transfer::Remote;
 pub(crate) use transfer::{BATCH_BYTES, MAX_BATCH, history_holds};
@@ -87,6 +95,8 @@ pub use verify::{RepairReport, VerifyReport};
 
 const MARKER: &str = "CHRONOGRAPH-REPOSITORY";
 const MARKER_TEXT: &str = "chronograph repository, format 1\n";
+/// What the marker says once there are packs, which versions before 0.6 do not know.
+const PACKS_TEXT: &str = "chronograph repository, format 2\n";
 /// How often other work starts again because a garbage collection got in between.
 const COLLECTED_ATTEMPTS: usize = 100;
 
@@ -124,6 +134,7 @@ pub struct Repository {
     /// Remembered versions, one per commit (see [`Repository::remember`]). With a commit, its
     /// whole history is remembered.
     loaded: Mutex<HashMap<CommitId, Remembered>>,
+    packs: Packs,
 }
 
 impl fmt::Debug for Repository {
@@ -161,6 +172,7 @@ impl Repository {
             root,
             lock_timeout: Duration::from_secs(10),
             loaded: Mutex::new(HashMap::new()),
+            packs: Packs::default(),
         };
         repo.check()?;
         Ok(repo)
@@ -169,8 +181,8 @@ impl Repository {
     /// Checks that the directory is there and holds a repository of a format this version reads.
     pub(crate) fn check(&self) -> Result<()> {
         let marker = self.root.join(MARKER);
-        match fs::read_to_string(&marker) {
-            Ok(text) if text == MARKER_TEXT => Ok(()),
+        match retrying(&marker, || fs::read_to_string(&marker)) {
+            Ok(text) if [MARKER_TEXT, PACKS_TEXT].contains(&&*text) => Ok(()),
             Ok(_) => Err(Error::Io {
                 path: marker.display().to_string(),
                 message: "unsupported repository format".into(),

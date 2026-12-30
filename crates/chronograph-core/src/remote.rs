@@ -2066,9 +2066,10 @@ fn execute(action: Action, body: &[u8], repo: &Repository) -> Result<Reply> {
         }
         Action::WriteObjects => {
             let frames = frames(body, true)?;
-            for (id, bytes) in &frames {
-                repo.receive_object(id.expect("frames with IDs"), bytes)?;
-            }
+            let objects = frames
+                .iter()
+                .map(|(id, bytes)| (id.expect("frames with IDs"), &bytes[..]));
+            repo.receive_objects(&objects.collect::<Vec<_>>())?;
             Ok(Reply::text(201, format!("{}\n", frames.len())))
         }
         Action::HasObject(id) => Ok(if repo.contains(id) {

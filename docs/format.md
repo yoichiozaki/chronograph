@@ -155,11 +155,15 @@ Authenticate data from untrusted sources separately (for example with an HMAC ov
 A `Repository` (see [semantics](semantics.md#repositories)) is a directory:
 
 ```text
-CHRONOGRAPH-REPOSITORY      the text "chronograph repository, format 1" and a newline
+CHRONOGRAPH-REPOSITORY      the text "chronograph repository, format 1" and a newline, or
+                            "chronograph repository, format 2" once there have been packs
 objects/ab/cdef…            one commit object per file, named by its commit ID in hex
                             (the first two digits name the subdirectory)
 objects/ab/cdef….trash      the same object while a garbage collection decides whether to
                             delete it
+packs/<32 hex digits>.pack  many commit objects in one file (see "Packs"); there is no such
+                            directory before the first pack
+packs/….pack.trash          the same pack while a garbage collection decides whether to delete it
 refs/<name>                 a ref: its commit ID in hex and a newline (nested names are
                             subdirectories, for example refs/feature/x; a directory is
                             removed with the last ref nested in it, so a writer may have to
@@ -167,7 +171,8 @@ refs/<name>                 a ref: its commit ID in hex and a newline (nested na
                             writers create no file or directory whose name differs from an
                             existing one only in case, and readers compare names exactly)
 refs/<name>.lock            exists only while a writer updates the ref
-gc.lock                     exists only while a garbage collection runs
+gc.lock                     exists only while a garbage collection runs, a repair, or somebody
+                            who writes or joins packs and deletes what is in them
 <lock file>.lock            exists only while somebody removes the lock file of a dead process
 ```
 
@@ -178,8 +183,8 @@ Every file is written to a temporary file in the same directory (a name starting
 ending with `.tmp`, never a valid object or ref name, made of the process ID, a random number and
 a counter; a writer that finds a name taken tries another and never touches a file it did not
 create), synced and renamed into place; on POSIX the directory is then synced, as is the parent
-of every directory created and the directory of a deleted ref. Object files never change once
-written; a writer that finds an object already present keeps it.
+of every directory created and the directory of a deleted ref. Object files and packs never change
+once written; a writer that finds an object already present keeps it.
 
 A **lock file** is created exclusively, and the lock is held as long as the file exists, whatever is in it.
 Its content only tells the next one whether the holder can still be alive: the process ID in decimal
@@ -227,18 +232,73 @@ gone; those that do not change for the lock timeout it deletes. Then it reads th
 objects again, stores what they need after all under its own name again, and deletes the `.trash`
 files. Everybody else follows these rules:
 
-- An object is stored while a file exists under either name. A reader looks for `cdef…`, then for
-  `cdef….trash`, and then once more for `cdef…`.
-- A writer first creates its temporary file, then makes sure that the commits its object or ref
-  links to exist under their own names (one that is only in a `.trash` file it stores again, after
+- An object is stored while a file exists under either name, or a pack that holds it. A reader looks
+  for `cdef…`, then in the packs, then for `cdef….trash` and in the packs that are `.trash`, and then
+  once more for `cdef…` and in the packs.
+- A writer first creates its temporary file, then makes sure that the commits its object, pack or ref
+  links to exist outside of the trash (one that is only in a `.trash` file it stores again, after
   those that it links to itself), and then renames the temporary file. If that is gone, the writer
   starts again.
-- Only a collection creates or deletes `.trash` files.
+- Only who holds `gc.lock` creates or deletes `.trash` files, and deletes packs.
 
-So at every moment, and after a crash at any point, the whole history of every object that has its
-own name is there, and a collection that was interrupted is finished by the next one. The time a
+So at every moment, and after a crash at any point, the whole history of every object that is outside
+of the trash is there, and a collection that was interrupted is finished by the next one. The time a
 file was last modified tells the age of an object: storing or uploading an object again, or moving a
-ref away from it, sets that time to now.
+ref away from it, sets that time to now. For an object in a pack it is the time that the pack records.
+To set that to now, a writer stores the object once more in a file of its own. The latest time of all
+copies counts.
+
+### Packs
+
+A **pack** holds many objects in one file, so that a long history needs neither a file nor a sync for
+each commit. The objects keep their bytes and their IDs. A repository that never had a pack is what it
+was before there were packs. Before the first one gets its name, the marker is replaced durably by the
+text of format 2, which versions that do not know packs refuse. It does not go back. A reader takes both
+texts; a repository with the marker of format 1 can hold packs all the same if something has put the old
+marker back.
+
+Integers are little-endian and have a fixed width.
+
+| Part | Encoding |
+|---|---|
+| magic | 8 bytes, ASCII `CHRPACK` and a zero byte |
+| version | `u16`: `1` |
+| records | for each object the commit ID (32 bytes), the time it was stored (`u64`, nanoseconds since 1970-01-01 UTC), its length (`u64`), and then its bytes as they would be in a file of its own |
+| index | for each object, sorted by commit ID: the commit ID (32 bytes), where its bytes begin in the file (`u64`), their length (`u64`) and the time it was stored (`u64`) |
+| end | where the index begins (`u64`), the number of objects (`u64`), the SHA-256 (32 bytes) of the magic, the version, the index and these two numbers, and 8 bytes, ASCII `CHRPKEND` |
+
+- Every object is after those of the same pack that it links to, so one pass through the file reads a
+  history in the order in which it is made. What an object links to in no pack or in another one is
+  stored, too.
+- A pack holds an object once. Several packs, or a pack and a file, can hold the same object.
+- The name of a pack is new and random. It says nothing about the content, and no other pack gets it
+  later, so a reader can keep what it knows of a pack for as long as the file has its name.
+- The checksum does not cover the records: the ID of each object does. What is in front of an object
+  repeats the index, so that the objects can be found without it. If the end or the index is missing or
+  damaged, a reader goes through the records instead: one counts if the magic of a commit object follows
+  it and its length leads to the next record, to the index or to the end of the file, or if the object
+  has its ID. After a damaged place it looks for the next record that has its ID. A pack with an intact
+  checksum and another version is not read at all.
+- A pack is never changed in place, not even to mend it. A new one is written, and then the old one is
+  deleted.
+
+**Packing** (`Repository.pack`) holds `gc.lock`. It writes the objects that have files of their own and
+are old enough into a new pack, together with those of the packs that it joins, syncs it and its
+directory, and only then deletes the files: it renames each to `cdef….trash`, looks whether its time is
+still the one in the pack (if not, it stores the object in a file again), and deletes it. Then it deletes
+the packs that it has joined: the largest pack that holds at most as many objects as all smaller ones and
+the files together, and those smaller ones. So every pack that stays holds more than all smaller ones
+together, and their number is logarithmic in the number of commits. A pack without an intact index is left
+alone until it is mended.
+
+A writer that stores many objects at once writes a pack instead of files, without a lock. What the
+objects link to must be earlier in the pack, or stored.
+
+A garbage collection writes a pack anew, without the garbage, if a quarter of its bytes or more is
+garbage, or if there is any and the minimum age is zero. The new pack is durable before the old one becomes
+`….pack.trash`, and it keeps the times of the objects. In other packs the garbage stays, with its history.
+
+### Commit objects
 
 A **commit object** encodes one commit. Varints and zigzag encoding are as in the snapshot format;
 a *string* is a varint byte length followed by UTF-8 bytes. A change commit links to its parent, a
@@ -421,3 +481,7 @@ identifies content but authenticates nothing.
   object, and with it every version that builds on it, as an unsupported format
   (`SnapshotFormatError`), over HTTP as well. So update every program that works on a repository or
   on a copy of it before one of them stores a merge.
+- Versions that do not know [packs](#packs) can share a repository until it gets the first one, by
+  `Repository.pack` or by storing or copying at least 64 commits at once. From then on they refuse it as
+  an unsupported repository format, those that have it open included, instead of reporting missing
+  commits. Over HTTP they can go on: the protocol does not show how a server stores its commits.
