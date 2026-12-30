@@ -573,6 +573,7 @@ def on(name: str, *args: Any, graph: str = "undirected", **options: Any) -> None
             "directed": lambda: network(True),
             "undirected": lambda: network(False),
             "small": lambda: g.gnm_random_graph(300, 1_200, seed=2),
+            "one way": lambda: g.gnm_random_graph(300, 3_000, seed=2, directed=True),
             "communities": lambda: g.planted_partition_graph(8, 40, 0.3, 0.01, seed=5),
             "grid": lambda: g.grid_2d_graph(40, 40),
         }[graph]()
@@ -585,6 +586,15 @@ def on(name: str, *args: Any, graph: str = "undirected", **options: Any) -> None
         return run
 
     algorithm(name, make)
+
+
+def large_flow(algorithms: Any, _: Any) -> Any:
+    import chronograph as cg
+
+    rng = random.Random(4)
+    arcs = {(rng.randrange(20_000), rng.randrange(20_000)): rng.randint(1, 999) for _ in range(120_000)}
+    s = cg.from_edges([(f"n{u}", f"n{v}", w) for (u, v), w in arcs.items() if u != v], directed=True)
+    return lambda: algorithms.maximum_flow_value(s, "n0", "n10000")
 
 
 on("single_source_dijkstra", "n0", graph="directed")
@@ -601,9 +611,12 @@ on("biconnected_components")
 on("greedy_color")
 on("find_cliques", graph="communities")
 on("maximal_matching")
+on("edge_connectivity", graph="one way")
+on("gomory_hu_tree", graph="small")
 on("max_weight_matching", graph="small")
 on("minimum_cut", "n0", "n2500", graph="directed")
 on("minimum_spanning_edges")
+algorithm("maximum_flow_value", large_flow, "maximum_flow_value, 120,000 edges")
 on("spring_layout", graph="small")
 on("weisfeiler_lehman_graph_hash")
 on("check_planarity", graph="grid")
