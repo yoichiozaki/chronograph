@@ -129,10 +129,6 @@ pub struct QueryHistory<R = Vec<Value>> {
 /// A query that moves from version to version.
 pub(crate) trait Follow: Sized {
     type Row;
-    type Key: Eq + Hash;
-
-    /// What two rows have in common exactly if they are equal.
-    fn key(row: &Self::Row) -> Self::Key;
 
     fn columns(&self) -> Vec<String>;
 
@@ -152,9 +148,11 @@ pub(crate) trait Follow: Sized {
 /// The rows that the query that `build` makes has had in the versions from `since` (the beginning of the
 /// history if it is `None`) to `snapshot`, along the line of parents. An error names the version that the
 /// query could not be moved to. On the first one it is as `build` gives it: about the text, for example.
-pub(crate) fn along<Q: Follow>(
+/// Two rows have the same `key` exactly if they are equal: a clone of the row, unless it has no such equality.
+pub(crate) fn along<Q: Follow, K: Eq + Hash>(
     snapshot: &Snapshot,
     since: Option<VersionId>,
+    key: impl Fn(&Q::Row) -> K,
     build: impl FnOnce(&Snapshot) -> Result<Q>,
 ) -> Result<QueryHistory<Q::Row>> {
     let ticker = Ticker::new();
@@ -179,7 +177,8 @@ pub(crate) fn along<Q: Follow>(
         version = version.rewind(versions[versions.len() - 1]);
         ends.push(version.clone());
     }
-    let mut spans = Spans::<Q> {
+    let mut spans = Spans {
+        key,
         all: Vec::new(),
         open: HashMap::new(),
         stats: HistoryStats::default(),
@@ -218,16 +217,23 @@ pub(crate) fn along<Q: Follow>(
 }
 
 /// The spans up to some version.
-struct Spans<Q: Follow> {
-    all: Vec<RowSpan<Q::Row>>,
+struct Spans<R, K, F> {
+    key: F,
+    all: Vec<RowSpan<R>>,
     /// Those that have not ended, by their row: the latest one last.
-    open: HashMap<Q::Key, Vec<usize>>,
+    open: HashMap<K, Vec<usize>>,
     stats: HistoryStats,
 }
 
-impl<Q: Follow> Spans<Q> {
+impl<R, K: Eq + Hash, F: Fn(&R) -> K> Spans<R, K, F> {
     /// The rows that come and go with the next version, on which `query` is.
-    fn go_on(&mut self, query: &Q, added: Vec<Q::Row>, removed: Vec<Q::Row>, version: &Snapshot) {
+    fn go_on(
+        &mut self,
+        query: &impl Follow<Row = R>,
+        added: Vec<R>,
+        removed: Vec<R>,
+        version: &Snapshot,
+    ) {
         let time = version.inner.meta.time();
         let ((mode, reason, work), stats) = (query.effort(), &mut self.stats);
         stats.versions += 1;
@@ -242,14 +248,14 @@ impl<Q: Follow> Spans<Q> {
         let ticker = Ticker::new();
         for row in removed {
             ticker.tick();
-            let open = self.open.get_mut(&Q::key(&row));
+            let open = self.open.get_mut(&(self.key)(&row));
             let span = open.and_then(Vec::pop).expect("a row that goes was there");
             self.all[span].until = Some(version.version_id());
             self.all[span].until_time = time;
         }
         for row in added {
             ticker.tick();
-            let open = self.open.entry(Q::key(&row)).or_default();
+            let open = self.open.entry((self.key)(&row)).or_default();
             open.push(self.all.len());
             self.all.push(RowSpan {
                 row,

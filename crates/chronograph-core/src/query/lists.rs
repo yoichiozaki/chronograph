@@ -8,15 +8,130 @@
 //! * once for the run of a statement if it is the same for every row, as a parameter is ([`Lists`]);
 //! * once for all rows that share it if it comes from an earlier clause ([`Recent`]).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
+use super::links::Part;
 use super::syntax::Nth;
-use super::value::{Shared, V, equal, float_to_int};
+use super::value::{Shared, V, cmp_lists, equal, float_to_int};
 use crate::attrs::Value;
 use crate::cancel::{Ticker, poll_by};
+
+/// A list. A copy of it takes no time.
+#[derive(Clone, Debug)]
+pub(crate) enum List {
+    Items(Shared<Vec<V>>),
+    /// The relationships of a trail, which a match has in common with others. Whoever reads them all
+    /// writes them out for that ([`List::items`]), and does not keep them with the value: the
+    /// matches of a chain would take the square of its length again.
+    Trail(Part),
+}
+
+impl List {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            List::Items(items) => items.len(),
+            List::Trail(part) => part.len() as usize,
+        }
+    }
+
+    /// Item number `i`, without the others.
+    pub(crate) fn get(&self, i: usize) -> Option<V> {
+        match self {
+            List::Items(items) => items.get(i).cloned(),
+            List::Trail(part) => part.get(i).map(|(a, b)| V::Edge(a, b)),
+        }
+    }
+
+    /// The items from number `from` on and before `to`, which is not above the length.
+    pub(crate) fn slice(&self, from: usize, to: usize) -> List {
+        match self {
+            List::Items(items) => items.get(from..to).unwrap_or(&[]).to_vec().into(),
+            List::Trail(part) if from < to => List::Trail(part.slice(from as u32, to as u32)),
+            List::Trail(_) => Vec::new().into(),
+        }
+    }
+
+    pub(crate) fn items(&self) -> Cow<'_, [V]> {
+        match self {
+            List::Items(items) => Cow::Borrowed(items),
+            List::Trail(part) => Cow::Owned(written(part)),
+        }
+    }
+
+    /// The list with its items written out.
+    pub(crate) fn into_items(self) -> Shared<Vec<V>> {
+        match self {
+            List::Items(items) => items,
+            List::Trail(part) => written(&part).into(),
+        }
+    }
+
+    /// The items to change (see [`Shared::make_mut`]).
+    pub(crate) fn make_mut(&mut self) -> &mut Vec<V> {
+        if let List::Trail(part) = self {
+            *self = written(part).into();
+        }
+        match self {
+            List::Items(items) => items.make_mut(),
+            List::Trail(_) => unreachable!("the items are written out"),
+        }
+    }
+
+    /// Whether both are the same one, and not only equal.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (List::Items(x), List::Items(y)) => x.is(y),
+            (List::Trail(x), List::Trail(y)) => x.is(y),
+            _ => false,
+        }
+    }
+
+    /// See [`V::shared_at`].
+    pub(crate) fn shared_at(&self) -> Option<(usize, u32)> {
+        match self {
+            List::Items(items) => items.shared_at().map(|at| (at, 0)),
+            List::Trail(part) => part.shared_at(),
+        }
+    }
+
+    /// The order of the first items that differ in the order `compare`, or else the shorter list first.
+    pub(crate) fn cmp_by(&self, other: &Self, compare: impl Fn(&V, &V) -> Ordering) -> Ordering {
+        match (self, other) {
+            (List::Trail(x), List::Trail(y)) => {
+                x.cmp_by(y, |a, b| compare(&V::Edge(a.0, a.1), &V::Edge(b.0, b.1)))
+            }
+            _ => cmp_lists(&self.items(), &other.items(), compare),
+        }
+    }
+}
+
+fn written(part: &Part) -> Vec<V> {
+    #[cfg(test)]
+    super::matcher::probes::count_materialized(part.len() as usize);
+    let mut items: Vec<V> = part
+        .back()
+        .map(|link| V::Edge(link.edge.0, link.edge.1))
+        .collect();
+    items.reverse();
+    items
+}
+
+impl From<Vec<V>> for List {
+    fn from(items: Vec<V>) -> Self {
+        List::Items(items.into())
+    }
+}
+
+impl FromIterator<V> for List {
+    fn from_iter<I: IntoIterator<Item = V>>(items: I) -> Self {
+        List::Items(items.into_iter().collect())
+    }
+}
 
 /// `x IN items`: whether `x` equals an item, or null (`None`) if none does but a comparison is null.
 pub(crate) fn contains(x: &V, items: &[V]) -> Option<bool> {
@@ -73,7 +188,7 @@ fn hash<H: Hasher>(v: &V, state: &mut H) {
         V::List(items) => {
             state.write_u8(6);
             state.write_usize(items.len());
-            items.iter().for_each(|x| hash(x, state));
+            items.items().iter().for_each(|x| hash(x, state));
         }
         V::Map(map) => {
             state.write_u8(7);
@@ -218,7 +333,7 @@ impl Lists {
 }
 
 /// The list that an `IN` looked into for the last row, and its set if that is made.
-type Last = Option<(Shared<Vec<V>>, Option<ListSet>)>;
+type Last = Option<(List, Option<ListSet>)>;
 
 /// The lists that came with the last rows, by the numbers of the `IN`s that looked into them. All
 /// rows that a clause makes of one row share its list, and come one after the other.
@@ -231,7 +346,7 @@ impl Recent {
     }
 
     /// `x IN items` for the `IN` number `n`. Only a list that comes again is put into a set.
-    pub(crate) fn contains(&self, n: Nth, x: &V, items: &Shared<Vec<V>>) -> Option<bool> {
+    pub(crate) fn contains(&self, n: Nth, x: &V, items: &List) -> Option<bool> {
         let mut recent = self.0.borrow_mut();
         // (A few items are compared faster than they are hashed.)
         let last = recent.get_mut(n.0).filter(|_| items.len() > 8);
@@ -240,13 +355,15 @@ impl Recent {
         if let Some(last) = last {
             match last {
                 Some((list, set)) if list.is(items) => {
-                    return set.get_or_insert_with(|| ListSet::new(items)).contains(x);
+                    return set
+                        .get_or_insert_with(|| ListSet::new(&items.items()))
+                        .contains(x);
                 }
                 _ => *last = Some((items.clone(), None)),
             }
         }
         poll_by(items.len() / 8);
-        contains(x, items)
+        contains(x, &items.items())
     }
 }
 

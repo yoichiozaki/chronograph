@@ -39,18 +39,13 @@ pub fn query_history(
     options: &QueryOptions,
     since: Option<VersionId>,
 ) -> Result<QueryHistory<Row>> {
-    along(snapshot, since, |first| {
+    along(snapshot, since, Row::clone, |first| {
         StandingQuery::build_with(first, text, options, UpdatePolicy::Dynamic)
     })
 }
 
 impl Follow for StandingQuery {
     type Row = Row;
-    type Key = Row;
-
-    fn key(row: &Row) -> Row {
-        row.clone()
-    }
 
     fn columns(&self) -> Vec<String> {
         self.variables()

@@ -935,7 +935,7 @@ pub fn datalog_history_with(
     options: DatalogOptions,
     since: Option<VersionId>,
 ) -> Result<QueryHistory<Vec<Term>>> {
-    along(snapshot, since, |first| {
+    along(snapshot, since, Clone::clone, |first| {
         let index = Datalog::build_with(first, program, options)?;
         let rel = index.defined(relation)?;
         let any = || vec![None; index.inner.program.rels[rel].arity];
@@ -957,11 +957,6 @@ struct Relation {
 
 impl Follow for Relation {
     type Row = Vec<Term>;
-    type Key = Self::Row;
-
-    fn key(row: &Self::Row) -> Self::Key {
-        row.clone()
-    }
 
     fn columns(&self) -> Vec<String> {
         (0..self.index.inner.program.rels[self.rel].arity)

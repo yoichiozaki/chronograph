@@ -26,7 +26,8 @@ use std::sync::Arc;
 use super::super::analysis::has_aggregate;
 use super::super::eval::{Cx, Members, Scope, path_value};
 use super::super::exec::{ProjectOp, Row};
-use super::super::links::{Joined, Link, Links, Trail};
+use super::super::links::{Joined, Link, Links};
+use super::super::lists::List;
 use super::super::syntax::Expr;
 use super::super::value::{Key, Slots, V, cmp_total, err, truth};
 
@@ -325,7 +326,7 @@ pub(crate) fn strict(a: &V, b: &V) -> Ordering {
         (V::Int(x), V::Int(y)) => x.cmp(y),
         (V::Float(x), V::Float(y)) => x.total_cmp(y),
         (V::Str(x), V::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
-        (V::List(x), V::List(y)) => rows(x, y),
+        (V::List(x), V::List(y)) => x.cmp_by(y, strict),
         (V::Map(x), V::Map(y)) => {
             for ((kx, vx), (ky, vy)) in x.iter().zip(y.iter()) {
                 let o = kx
@@ -374,7 +375,10 @@ pub(crate) fn output(v: &V, names: &NamesView) -> Value {
         V::Int(i) => Value::Int(*i),
         V::Float(x) => Value::Float(*x),
         V::Str(s) => Value::Str(s.clone()),
-        V::List(items) => Value::from(items.iter().map(|x| output(x, names)).collect::<Vec<_>>()),
+        V::List(items) => {
+            let items = items.items();
+            Value::from(items.iter().map(|x| output(x, names)).collect::<Vec<_>>())
+        }
         V::Map(map) => Value::Map(Arc::new(
             map.iter()
                 .map(|(k, x)| (k.clone(), output(x, names)))
@@ -399,9 +403,19 @@ trait Place {
     fn value(&self) -> Option<&V>;
     fn value_mut(&mut self) -> Option<&mut V>;
 
-    fn path(&self) -> Option<&Trail> {
-        match self.value() {
-            Some(V::Path(path)) => Some(path),
+    /// The links of a path or of a list of relationships.
+    fn links(&self) -> Option<&Links> {
+        match self.value()? {
+            V::Path(path) => Some(&path.links),
+            V::List(List::Trail(part)) => Some(part.whole()),
+            _ => None,
+        }
+    }
+
+    fn links_mut(&mut self) -> Option<&mut Links> {
+        match self.value_mut()? {
+            V::Path(path) => Some(&mut path.links),
+            V::List(List::Trail(part)) => Some(part.whole_mut()),
             _ => None,
         }
     }
@@ -433,24 +447,35 @@ impl Place for Option<V> {
 #[derive(Default)]
 struct Sharing {
     keys: Joined,
-    /// Those of the paths, by their place in the row.
-    paths: Vec<Joined>,
+    /// Those of the paths and lists, by their place in the row.
+    places: Vec<Joined>,
+    /// Which of these have links of the key, as many as this, and stay on them.
+    of_key: Vec<Option<u32>>,
 }
 
 impl Sharing {
     /// Whether that is worth it.
     fn pays(key: &MatchKey, row: &[impl Place]) -> bool {
-        let mut paths = row.iter().filter_map(Place::path);
-        key.trails.is_long() || paths.any(|path| path.links.is_long())
+        let mut links = row.iter().filter_map(Place::links);
+        key.trails.is_long() || links.any(Links::is_long)
     }
 
     /// Prepares a match before its neighbors are looked for (see [`Joined::follow`]).
     fn follow(&mut self, key: &mut MatchKey, row: &mut [impl Place]) {
+        let of_key = row.iter().map(|value| {
+            let links = value.links()?;
+            let len = links.len();
+            (len <= key.trails.len() && key.trails.first(len).is(links)).then_some(len)
+        });
+        self.of_key.clear();
+        self.of_key.extend(of_key);
         self.keys.follow(&mut key.trails);
-        self.paths.resize_with(row.len(), Joined::default);
-        for (value, joined) in row.iter_mut().zip(&mut self.paths) {
-            if let Some(V::Path(path)) = value.value_mut() {
-                joined.follow(&mut path.make_mut().links);
+        self.places.resize_with(row.len(), Joined::default);
+        for (i, (value, joined)) in row.iter_mut().zip(&mut self.places).enumerate() {
+            if let Some(links) = value.links_mut()
+                && self.of_key[i].is_none()
+            {
+                joined.follow(links);
             }
         }
     }
@@ -458,10 +483,13 @@ impl Sharing {
     fn join<P: Place>(&mut self, key: &mut MatchKey, row: &mut [P], beside: &[(&MatchKey, &[P])]) {
         let trails = beside.iter().map(|(key, _)| &key.trails);
         self.keys.join(&mut key.trails, trails);
-        for (i, (value, joined)) in row.iter_mut().zip(&mut self.paths).enumerate() {
-            if let Some(V::Path(path)) = value.value_mut() {
-                let paths = beside.iter().filter_map(|(_, row)| row[i].path());
-                joined.join(&mut path.make_mut().links, paths.map(|path| &path.links));
+        for (i, (value, joined)) in row.iter_mut().zip(&mut self.places).enumerate() {
+            let Some(links) = value.links_mut() else {
+                continue;
+            };
+            match self.of_key[i] {
+                Some(len) => *links = key.trails.first(len).clone(),
+                None => joined.join(links, beside.iter().filter_map(|(_, row)| row[i].links())),
             }
         }
     }

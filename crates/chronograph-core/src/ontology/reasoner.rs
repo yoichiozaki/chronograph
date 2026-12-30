@@ -982,7 +982,7 @@ pub fn history(
     pattern: (Option<&str>, Option<&str>, Option<&str>),
     since: Option<VersionId>,
 ) -> Result<QueryHistory<(String, String, String)>> {
-    along(snapshot, since, |first| {
+    along(snapshot, since, Clone::clone, |first| {
         Ok(Triples {
             reasoner: Reasoner::build_rules(first, graphs, profile, rules, options)?,
             pattern,
@@ -1010,11 +1010,6 @@ impl Triples<'_> {
 
 impl Follow for Triples<'_> {
     type Row = TripleIds;
-    type Key = TripleIds;
-
-    fn key(row: &Self::Row) -> Self::Key {
-        row.clone()
-    }
 
     fn columns(&self) -> Vec<String> {
         vec!["subject".into(), "predicate".into(), "object".into()]

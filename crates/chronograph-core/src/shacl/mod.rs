@@ -1645,7 +1645,7 @@ pub fn history(
     max_solutions: Option<u64>,
     since: Option<VersionId>,
 ) -> Result<QueryHistory<ValidationResult>> {
-    along(snapshot, since, |first| {
+    along(snapshot, since, Clone::clone, |first| {
         Validator::build_on_with_limit(first, graphs, shapes, policy, max_solutions)
     })
 }
@@ -1661,7 +1661,7 @@ pub fn history_of_reasoner(
     max_solutions: Option<u64>,
     since: Option<VersionId>,
 ) -> Result<QueryHistory<ValidationResult>> {
-    along(reasoner.snapshot(), since, |first| {
+    along(reasoner.snapshot(), since, Clone::clone, |first| {
         let first = reasoner.build_like(first)?;
         Validator::from_reasoner_with_limit(&first, shapes, policy, max_solutions)
     })
@@ -1669,11 +1669,6 @@ pub fn history_of_reasoner(
 
 impl Follow for Validator {
     type Row = ValidationResult;
-    type Key = ValidationResult;
-
-    fn key(row: &Self::Row) -> Self::Key {
-        row.clone()
-    }
 
     fn columns(&self) -> Vec<String> {
         vec!["result".into()]
