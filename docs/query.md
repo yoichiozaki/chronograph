@@ -368,7 +368,9 @@ only the rows of the page reach `RETURN` (or `WITH`) and the search stops once t
 complete: the skipped rows are found (their `WHERE` conditions are checked) but not kept or
 evaluated by `RETURN`, and the rows after the page are not looked for. So
 `MATCH (n) RETURN 1 / n.d LIMIT 1` returns the first node's value even if a later node has
-`d = 0`, and its cost does not grow with the number of matches after the page. `ORDER BY`,
+`d = 0`, and its cost does not grow with the number of matches after the page. (The nodes of a
+graph are put in the order of their IDs once, by the first query that asks for it; later
+versions use that order.) `ORDER BY`,
 `DISTINCT` and aggregates need every row, so with them every row is found and evaluated before
 the page is taken.
 

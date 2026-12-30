@@ -1260,6 +1260,12 @@ pub(crate) mod probes {
         pub(crate) static LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
         /// How often nodes were looked up.
         pub(crate) static FOUND: Cell<usize> = const { Cell::new(0) };
+        /// How many neighbors were read from the lists of a version.
+        pub(crate) static READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn count_read(neighbors: usize) {
+        READ.set(READ.get() + neighbors);
     }
 }
 

@@ -13,7 +13,7 @@ use super::seek::{Access, Found};
 use super::syntax::{BinOp, Expr, NodePat, Pattern, RelPat, Shortest};
 use super::update::{WEIGHT, stored, weight_of};
 use super::value::{Slots, Trail, V, equal, err, has_label};
-use super::view::GraphView;
+use super::view::{GraphView, Neighbor, Walk};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::Ticker;
 use crate::error::Result;
@@ -125,13 +125,12 @@ impl ClausePlan<'_> {
 }
 
 /// A neighbor and the edge that leads to it.
-type Neighbor = (u32, (u32, u32));
 
 /// The trails of a variable-length relationship from one node (no edge twice, none bound
 /// elsewhere in the clause), depth first. The bounds stay 64-bit: a trail uses each edge at most
 /// once, so a minimum above the number of edges matches nothing and a larger maximum changes
 /// nothing.
-struct Trails {
+struct Trails<'a> {
     min: u64,
     max: Option<u64>,
     /// The trail given last. Its edges are in `Matcher::used` too, so that testing an edge
@@ -139,7 +138,7 @@ struct Trails {
     /// one see them without a copy.
     path: Vec<(u32, u32)>,
     /// The neighbors still to try from the nodes on the trail.
-    open: Vec<std::vec::IntoIter<Neighbor>>,
+    open: Vec<Walk<'a>>,
     /// Where the trail given last ends, until the search goes on from it.
     end: Option<u32>,
     /// Whether the search has not begun: the first trail is the empty one.
@@ -233,8 +232,8 @@ enum Candidates<'a, G: GraphView + 'a> {
     /// Nodes that were looked up, all at once or one by one.
     Found(std::vec::IntoIter<u32>),
     Run(Nodes<'a>),
-    Neighbors(std::vec::IntoIter<Neighbor>),
-    Trails(Trails),
+    Neighbors(Walk<'a>),
+    Trails(Trails<'a>),
     Shortest(ShortestPaths),
 }
 
@@ -525,12 +524,12 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         end: u32,
         only: Option<(u32, u32)>,
         rel: &RelPat,
-    ) -> Result<std::vec::IntoIter<Neighbor>> {
+    ) -> Result<Walk<'a>> {
         let edges = self.cx.view.between(v, end, rel.dir).into_iter().flatten();
         let edges = edges.filter(|e| only.is_none_or(|o| o == *e));
         let edges: Vec<Neighbor> = edges.map(|e| (end, e)).collect();
         self.check_exhausted()?;
-        Ok(edges.into_iter())
+        Ok(Box::new(edges.into_iter()))
     }
 
     /// Ends the statement, which starts over on another view, if it has read too much.
@@ -542,11 +541,10 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
     }
 
     /// The neighbors of `v` in the direction of `rel`.
-    fn neighbors(&self, v: u32, rel: &RelPat) -> Result<std::vec::IntoIter<Neighbor>> {
-        let neighbors = self.cx.view.neighbors(v, rel.dir);
+    fn neighbors(&self, v: u32, rel: &RelPat) -> Result<Walk<'a>> {
+        let neighbors = self.cx.view.walk(v, rel.dir);
         self.check_exhausted()?;
-        self.ticker.tick_by(neighbors.len() / 8);
-        Ok(neighbors.into_iter())
+        Ok(neighbors)
     }
 
     /// Unbinds what the current candidate of `frame` bound.
@@ -711,7 +709,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
     fn next_trail(
         &mut self,
         i: usize,
-        t: &mut Trails,
+        t: &mut Trails<'a>,
         rel: &RelPat,
         row: &Row,
     ) -> Result<Option<u32>> {

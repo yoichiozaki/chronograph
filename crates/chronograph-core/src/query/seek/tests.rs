@@ -7,8 +7,9 @@ use std::sync::Arc;
 use super::super::lists::probes::{WALK, WALKED};
 use super::super::matcher::probes::TRIED;
 use super::super::{StandingQuery, execute, query};
-use super::probes::{DENSE, EAGER, FOUND, LIMIT, SCAN};
+use super::probes::{DENSE, EAGER, FOUND, LIMIT, READ, SCAN};
 use crate::attrs::Value;
+use crate::graph::work::{HANDLES_ORDERED, take};
 use crate::graph::{Graph, Snapshot};
 use crate::tests::ONE_IN;
 
@@ -955,6 +956,75 @@ fn a_relationship_between_bound_nodes_is_not_searched_for() {
 }
 
 /// `IN` against what defines it, a comparison with each item: as a row for each, and as a quantifier.
+#[test]
+fn the_first_rows_of_a_new_version_do_not_wait_for_the_others() {
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("hub", [("hub", Value::Bool(true))])
+        .unwrap();
+    for i in 0..1000 {
+        let id = format!("n{i:03}");
+        g.add_node(&id).unwrap();
+        g.add_edge("hub", &id, 1).unwrap();
+    }
+    let first = |s: &Snapshot, text: &str| {
+        (take(&HANDLES_ORDERED), READ.set(0));
+        let rows = query(s, text, &Params::new()).unwrap().rows;
+        let row: Vec<_> = rows[0].iter().map(|x| format!("{x:?}")).collect();
+        (row.join(" "), take(&HANDLES_ORDERED), READ.get())
+    };
+    let s = g.commit("hub");
+    assert_eq!(first(&s, "MATCH (n) RETURN id(n) LIMIT 1").1, 1001);
+    g.add_node("a").unwrap();
+    g.add_edge("hub", "a", 1).unwrap();
+    g.remove_node("n000").unwrap();
+    let s = g.commit("one more, one less");
+    let page = |text: &str| first(&s, text);
+    let id = |id: &str| {
+        format!(
+            "{:?}",
+            query(&s, &format!("RETURN '{id}'"), &Params::new())
+                .unwrap()
+                .rows[0][0]
+        )
+    };
+    assert_eq!(page("MATCH (n) RETURN id(n) LIMIT 1"), (id("a"), 1, 0));
+    assert_eq!(
+        page("MATCH (n) RETURN id(n) SKIP 2 LIMIT 1"),
+        (id("n001"), 1, 0)
+    );
+    let hub = "MATCH (h {hub: true})";
+    assert_eq!(page(&format!("{hub}-->(n) RETURN id(n) LIMIT 1")).2, 1);
+    let exists = format!("{hub} WHERE EXISTS {{ (h)-->() }} RETURN id(h)");
+    assert_eq!(page(&exists).2, 1);
+
+    // A degree is counted without the list, also after changes.
+    READ.set(0);
+    let text = "MATCH (h {hub: true}) MATCH (h)-[r]->(a {x: 1}) DELETE r \
+                CREATE (h)-[:R]->(), (h)-[:R]->(h) CREATE (h)-[:R]->(a) \
+                RETURN [out_degree(h), in_degree(h), degree(h), in_degree(a), degree(a)]";
+    let at = |g: &mut Graph| {
+        let rows = execute(g, text, &Params::new()).unwrap().rows;
+        format!("{:?}", rows[0][0])
+    };
+    g.set_node_attr("n001", "x", Value::Int(1)).unwrap();
+    let mut back = Graph::undirected();
+    back.add_node("h").unwrap();
+    for id in ["a", "b", "c"] {
+        back.add_node(id).unwrap();
+        back.add_edge("h", id, 1).unwrap();
+    }
+    back.set_node_attr("h", "hub", Value::Bool(true)).unwrap();
+    back.set_node_attr("a", "x", Value::Int(1)).unwrap();
+    let numbers = |of: [i64; 5]| {
+        let rows = query(&s, &format!("RETURN {of:?}"), &Params::new())
+            .unwrap()
+            .rows;
+        format!("{:?}", rows[0][0])
+    };
+    assert_eq!(at(&mut g), numbers([1002, 1, 1003, 1, 1]));
+    assert_eq!(at(&mut back), numbers([5, 5, 5, 1, 1]));
+}
+
 #[test]
 fn a_list_finds_what_its_items_find() {
     let values = stored();

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use super::UpdateCounters;
 use super::syntax::Dir;
 use super::value::NameHasher;
-use super::view::{GraphView, StateView, merged};
+use super::view::{GraphView, StateView, Walk, merged};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Ticker, poll_by};
 use crate::error::{Error, Result};
@@ -67,6 +67,9 @@ pub(crate) struct Store {
     extra_out: FastMap<u32, Vec<u32>>,
     /// Incoming neighbors through edges the view lacks (directed graphs).
     extra_in: FastMap<u32, Vec<u32>>,
+    /// How many of the edges that the view has at a node are deleted: outgoing (`false`, incident if
+    /// undirected) and incoming ones (`true`, directed graphs).
+    missing: FastMap<(u32, bool), usize>,
     /// Projected edges of the view whose parallel edges were all deleted (multigraphs).
     cleared: BTreeSet<(u32, u32)>,
     parallel: Vec<ParallelEdge>,
@@ -93,6 +96,7 @@ impl Store {
             edges: FastMap::default(),
             extra_out: FastMap::default(),
             extra_in: FastMap::default(),
+            missing: FastMap::default(),
             cleared: BTreeSet::new(),
             parallel: Vec::new(),
             edge_count: base.state.edge_count,
@@ -216,6 +220,36 @@ impl Store {
             }
         }
         out
+    }
+
+    /// The length of [`Store::adjacency`].
+    fn length(&self, v: u32, incoming: bool) -> usize {
+        let extra = match incoming {
+            true => &self.extra_in,
+            false => &self.extra_out,
+        };
+        let extra = extra.get(&v).map_or(0, Vec::len);
+        if v >= self.base_n {
+            return extra;
+        }
+        let base = match incoming {
+            true => self.base.in_degree(v),
+            false => self.base.out_degree(v),
+        };
+        base - self.missing.get(&(v, incoming)).map_or(0, |&n| n) + extra
+    }
+
+    /// Notes that an edge of the view is deleted, or there again.
+    fn miss(&mut self, (tail, head): (u32, u32), deleted: bool) {
+        let directed = self.base.directed();
+        let ends = [(tail, false), (head, directed)];
+        for end in &ends[..1 + usize::from(directed || tail != head)] {
+            let missing = self.missing.entry(*end).or_default();
+            match deleted {
+                true => *missing += 1,
+                false => *missing -= 1,
+            }
+        }
     }
 
     /// Inserts `n` into the extra adjacency list `list` of some node (ID order).
@@ -346,7 +380,9 @@ impl Store {
             EdgeState { weight, attrs }
         };
         if !alive {
-            if !self.in_base(key) {
+            if self.in_base(key) {
+                self.miss(key, false);
+            } else {
                 self.link_extra(key);
             }
             self.edge_count += 1;
@@ -390,6 +426,7 @@ impl Store {
         };
         if self.in_base(key) {
             self.edges.insert(key, None);
+            self.miss(key, true);
             if self.multigraph() {
                 self.cleared.insert(key);
             }
@@ -546,32 +583,21 @@ fn diff_attrs(old: Option<&Attrs>, new: &Attrs, mut f: impl FnMut(&Arc<str>, Opt
 }
 
 impl GraphView for Store {
-    type Nodes<'a> = std::vec::IntoIter<u32>;
+    type Nodes<'a> = Box<dyn Iterator<Item = u32> + 'a>;
 
-    fn nodes(&self) -> std::vec::IntoIter<u32> {
-        let mut out = Vec::new();
+    fn nodes(&self) -> Self::Nodes<'_> {
         // (The base has no other nodes than those that were alive when the statement started.)
         let deleted = |v: u32| matches!(self.nodes.get(&v), Some(None));
-        let base = self.base.nodes().filter(|&v| !deleted(v));
-        let mut created = self
-            .new_order
-            .values()
-            .copied()
-            .filter(|&v| self.node_alive(v))
-            .peekable();
-        for v in base {
-            while let Some(&c) = created.peek() {
-                if self.node_order(c, v) == Ordering::Less {
-                    out.push(c);
-                    created.next();
-                } else {
-                    break;
-                }
+        let mut base = self.base.nodes().filter(move |&v| !deleted(v)).peekable();
+        let created = self.new_order.values().copied();
+        let mut created = created.filter(|&v| self.node_alive(v)).peekable();
+        Box::new(std::iter::from_fn(move || {
+            match (created.peek(), base.peek()) {
+                (Some(&c), Some(&v)) if self.node_order(c, v) == Ordering::Less => created.next(),
+                (_, Some(_)) => base.next(),
+                _ => created.next(),
             }
-            out.push(v);
-        }
-        out.extend(created);
-        out.into_iter()
+        }))
     }
 
     fn node_count(&self) -> usize {
@@ -607,31 +633,18 @@ impl GraphView for Store {
         self.edge_count
     }
 
-    fn neighbors(&self, v: u32, dir: Dir) -> Vec<(u32, (u32, u32))> {
-        if !self.base.directed() {
-            return self
-                .adjacency(v, false)
-                .into_iter()
-                .map(|n| (n, self.key(v, n)))
-                .collect();
+    fn walk(&self, v: u32, dir: Dir) -> Walk<'_> {
+        if self.edges.is_empty() && v < self.base_n {
+            return self.base.walk(v, dir);
         }
+        let list = |incoming| self.adjacency(v, incoming).into_iter();
         match dir {
-            Dir::Out => self
-                .adjacency(v, false)
-                .into_iter()
-                .map(|n| (n, (v, n)))
-                .collect(),
-            Dir::In => self
-                .adjacency(v, true)
-                .into_iter()
-                .map(|n| (n, (n, v)))
-                .collect(),
-            Dir::Both => merged(
-                v,
-                self.adjacency(v, false).into_iter(),
-                self.adjacency(v, true).into_iter(),
-                |a, b| self.node_order(a, b),
-            ),
+            _ if !self.base.directed() => Box::new(list(false).map(move |n| (n, self.key(v, n)))),
+            Dir::Out => Box::new(list(false).map(move |n| (n, (v, n)))),
+            Dir::In => Box::new(list(true).map(move |n| (n, (n, v)))),
+            Dir::Both => Box::new(merged(v, list(false), list(true), |a, b| {
+                self.node_order(a, b)
+            })),
         }
     }
 
@@ -671,11 +684,11 @@ impl GraphView for Store {
     }
 
     fn out_degree(&self, v: u32) -> usize {
-        self.adjacency(v, false).len()
+        self.length(v, false)
     }
 
     fn in_degree(&self, v: u32) -> usize {
-        self.adjacency(v, self.base.directed()).len()
+        self.length(v, self.base.directed())
     }
 
     fn degree(&self, v: u32) -> usize {

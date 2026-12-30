@@ -28,7 +28,7 @@ use super::syntax::{
 };
 use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
-use super::view::{GraphView, StateView};
+use super::view::{GraphView, StateView, Walk};
 use super::{ColumnKind, QueryOptions, QueryResult};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Large, Ticker};
@@ -474,8 +474,8 @@ impl GraphView for EmptyView {
         0
     }
 
-    fn neighbors(&self, _: u32, _: Dir) -> Vec<(u32, (u32, u32))> {
-        Vec::new()
+    fn walk(&self, _: u32, _: Dir) -> Walk<'_> {
+        Box::new(std::iter::empty())
     }
 
     fn edge_between(&self, _: u32, _: u32) -> Option<(u32, u32)> {
