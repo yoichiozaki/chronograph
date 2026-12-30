@@ -193,8 +193,7 @@ impl Network {
 fn network(g: &Frozen, unit: bool) -> (Network, Vec<(usize, usize, usize)>) {
     let mut net = Network::new(g.n());
     let mut arcs = Vec::new();
-    // The edges of a node stay together in memory. `add` puts an arc before the others of its node, so
-    // an undirected graph has them in order already.
+    // (`add` puts an arc before the others of its node.)
     for (u, v, w) in g.edge_list().into_iter().rev() {
         g.tick();
         if u == v {
@@ -204,10 +203,19 @@ fn network(g: &Frozen, unit: bool) -> (Network, Vec<(usize, usize, usize)>) {
         let id = net.add(u, v, c, if g.directed { 0 } else { c });
         arcs.push((u, v, id));
     }
+    (net, arcs)
+}
+
+/// A maximum flow whose searches go to the smallest node first, so that it does not depend on how the graph was
+/// made: its value, and the network and its edges after it. Only the flow on the edges needs that. The value and the
+/// side of the source are the same for every maximum flow.
+fn ordered_flow(g: &Frozen, s: usize, t: usize) -> (u128, Network, Vec<(usize, usize, usize)>) {
+    let (mut net, arcs) = network(g, false);
+    // (The rows of an undirected graph are in order.)
     if g.directed {
         net.sort_rows();
     }
-    (net, arcs)
+    (net.max_flow(s, t, u128::MAX), net, arcs)
 }
 
 /// Maximum flow from `source` to `sink` with edge weights as capacities: the flow value and the
@@ -220,8 +228,7 @@ pub fn maximum_flow(
     let g = snapshot.frozen();
     let (s, t) = (g.index(source)?, g.index(sink)?);
     distinct(s, t)?;
-    let (mut net, arcs) = network(&g, false);
-    let value = net.max_flow(s, t, u128::MAX);
+    let (value, net, arcs) = ordered_flow(&g, s, t);
     Ok((value, flow_edges(&g, &net, arcs)))
 }
 
@@ -265,8 +272,7 @@ pub fn maximum_flow_minimum_cut(
     let g = snapshot.frozen();
     let (s, t) = (g.index(source)?, g.index(sink)?);
     distinct(s, t)?;
-    let (mut net, arcs) = network(&g, false);
-    let value = net.max_flow(s, t, u128::MAX);
+    let (value, net, arcs) = ordered_flow(&g, s, t);
     let cut = cut_sides(&g, &net, s);
     Ok((value, flow_edges(&g, &net, arcs), cut))
 }
@@ -880,7 +886,6 @@ mod tests {
         None
     }
 
-    /// Which flow is found depends on the order of the arcs, so it is the same for every way to make a graph.
     #[test]
     fn the_arcs_of_a_network_are_in_order() {
         let mut rng = 1u64;
@@ -896,7 +901,10 @@ mod tests {
                 let _ = g.add_edge(&format!("n{u:02}"), &format!("n{v:02}"), 1 + below(5));
             }
             let g = g.commit("test").frozen();
-            let (net, arcs) = network(&g, false);
+            let (mut net, arcs) = network(&g, false);
+            if directed {
+                net.sort_rows();
+            }
             let mut ends = vec![(0, 0); 2 * arcs.len()];
             for &(u, v, e) in &arcs {
                 (ends[e], ends[e + 1]) = ((u, v), (u, v));
