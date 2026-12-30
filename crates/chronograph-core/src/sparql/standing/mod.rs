@@ -3,6 +3,7 @@
 //! computed term today, a graph node tomorrow, and a different computed term on a sibling.
 
 mod data;
+mod depends;
 mod flow;
 mod history;
 mod reads;
@@ -21,6 +22,7 @@ use crate::spans::{difference, timeline};
 use crate::version::VersionMeta;
 use crate::{Error, Result, Snapshot, UpdateMode, UpdatePolicy, VersionId};
 use data::{Data, Edits};
+use depends::{Depends, Sizes};
 use flow::{Delta, State, Values};
 use reads::Reads;
 
@@ -247,9 +249,18 @@ struct Live {
     state: Arc<State>,
 }
 
+/// The answer of the ordinary evaluator.
+#[derive(Clone)]
+struct Fresh {
+    result: Arc<QueryResult>,
+    why: Arc<str>,
+    depends: Arc<Depends>,
+    sizes: Sizes,
+}
+
 enum Answer {
     Live(Box<Live>),
-    Fresh { result: QueryResult, why: String },
+    Fresh(Fresh),
 }
 
 impl Answer {
@@ -257,15 +268,11 @@ impl Answer {
         match self {
             Self::Live(live) if q.select.is_none() => usize::from(live.state.len() != 0),
             Self::Live(live) => live.state.len(),
-            Self::Fresh {
-                result: QueryResult::Solutions(s),
-                ..
-            } => s.len(),
-            Self::Fresh {
-                result: QueryResult::Boolean(b),
-                ..
-            } => usize::from(*b),
-            Self::Fresh { .. } => unreachable!("SELECT or ASK"),
+            Self::Fresh(fresh) => match &*fresh.result {
+                QueryResult::Solutions(s) => s.len(),
+                QueryResult::Boolean(b) => usize::from(*b),
+                _ => unreachable!("SELECT or ASK"),
+            },
         }
     }
 
@@ -275,15 +282,14 @@ impl Answer {
         }
         match self {
             Self::Live(live) => Box::new(live.state.values().map(|v| q.project(v))),
-            Self::Fresh {
-                result: QueryResult::Solutions(s),
-                ..
-            } => Box::new(s.rows().iter().map(|row| {
-                row.iter()
-                    .map(|t| t.as_ref().map(Term::to_node_id).map(Id::from))
-                    .collect()
-            })),
-            _ => unreachable!("SELECT"),
+            Self::Fresh(fresh) => {
+                let solutions = fresh.result.solutions().expect("SELECT");
+                Box::new(solutions.rows().iter().map(|row| {
+                    row.iter()
+                        .map(|t| t.as_ref().map(Term::to_node_id).map(Id::from))
+                        .collect()
+                }))
+            }
         }
     }
 }
@@ -400,7 +406,7 @@ fn full(
     let attempt = try_full(
         store,
         plan,
-        dataset,
+        dataset.clone(),
         query,
         &mut Work::new(stats, limit, query),
     );
@@ -412,8 +418,10 @@ fn full(
                 Stop::Budget => format!("materialization exceeded {bound} units"),
                 Stop::Reason(why) => why,
             };
+            let mut depends = Depends::of(&plan.op, store, dataset);
             // Start with a clean store. An early stop may hide an error of the full scan.
             let mut store = Store::of_snapshot(snapshot);
+            store.degrees = Some(Default::default());
             let result = super::run_query(
                 &mut store,
                 &query.ast,
@@ -423,7 +431,17 @@ fn full(
             stats.scanned_triples += store.matched;
             stats.compared_rows += store.compared;
             stats.work += store.matched + store.compared;
-            Ok(Answer::Fresh { result, why })
+            let asked = store.degrees.take().expect("set above").into_inner();
+            depends.degrees = asked
+                .iter()
+                .map(|&(t, out)| (store.id_arc(t), out))
+                .collect();
+            Ok(Answer::Fresh(Fresh {
+                result: result.into(),
+                why: why.into(),
+                sizes: depends.sizes(&store.src),
+                depends: depends.into(),
+            }))
         }
     }
 }
@@ -476,10 +494,20 @@ impl Version {
         stats: &mut StandingStats,
     ) -> Try<(Answer, Delta)> {
         let previous = match &self.answer {
-            Answer::Fresh { why, .. } => {
-                return Err(Stop::Reason(format!(
-                    "the previous version had no incremental plan: {why}"
-                )));
+            Answer::Fresh(fresh) => {
+                let copies = &mut stats.copied_blocks;
+                let (depends, old) = (&fresh.depends, &self.snapshot);
+                let Some(sizes) = depends.unchanged(&fresh.sizes, old, path, copies) else {
+                    return Err(Stop::Reason(format!(
+                        "the previous version had no incremental plan: {}",
+                        fresh.why
+                    )));
+                };
+                let kept = Fresh {
+                    sizes,
+                    ..fresh.clone()
+                };
+                return Ok((Answer::Fresh(kept), Delta::default()));
             }
             Answer::Live(live) => live,
         };
@@ -567,7 +595,9 @@ impl StandingQuery {
 
     /// Moves to a descendant. Conservative maintains insertions; dynamic also maintains
     /// removals. A change exceeding the last full evaluation's work (at least 4,096 units)
-    /// rebuilds. Errors are those of a fresh evaluation and leave this index untouched.
+    /// rebuilds. A version without a plan for updates keeps its answer (mode `Incremental`, no
+    /// work) if the commits change nothing that the query reads, and is evaluated again otherwise.
+    /// Errors are those of a fresh evaluation and leave this index untouched.
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let old = &self.version;
         let Some(path) = old.snapshot.path_to(target)? else {
@@ -624,7 +654,7 @@ impl StandingQuery {
     pub fn result(&self) -> QueryResult {
         let v = &self.version;
         match &v.answer {
-            Answer::Fresh { result, .. } => result.clone(),
+            Answer::Fresh(fresh) => (*fresh.result).clone(),
             Answer::Live(_) if v.query.select.is_none() => {
                 QueryResult::Boolean(self.row_count() != 0)
             }
@@ -691,7 +721,8 @@ impl StandingQuery {
         &self.version.query.options
     }
 
-    /// Whether the current version has a plan for incremental updates.
+    /// Whether the current version has a plan for incremental updates. Without one, [`Self::at`]
+    /// evaluates the query again as soon as something changes that it reads.
     pub fn is_maintained(&self) -> bool {
         matches!(self.version.answer, Answer::Live(_))
     }

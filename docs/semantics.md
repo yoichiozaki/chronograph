@@ -940,7 +940,8 @@ are not exposed. The flow itself may differ, too, and only `MaxFlow.flow()` show
   and invalidates the reads of correlated `EXISTS` expressions. Conservative maintains insertions;
   dynamic also maintains removals. The same lineage and descendant rules apply. A move that
   exceeds its [budget](#work-budgets) rebuilds. A query without an incremental plan (for example
-  a path with `+` or a call to `RAND`) rebuilds with a reason on every move.
+  a path with `+` or a call to `RAND`) is evaluated again, a rebuild with a reason, when something
+  [that it reads](sparql.md#maintenance-and-rebuilds) has changed, and keeps its result otherwise.
 - **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None, max_solutions=None)`,
   directed multigraphs holding RDF; `GraphKindError` otherwise; see [SHACL](shacl.md)) holds the
   SHACL validation of the data graph (the default graph, a named graph or a union of

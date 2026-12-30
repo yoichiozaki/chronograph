@@ -115,6 +115,11 @@ pub(super) fn name(sel: &GraphSel) -> Name {
     }
 }
 
+/// Whether the default graph is a merge of several graphs.
+pub(super) fn merges(dataset: &Dataset) -> bool {
+    matches!(&dataset.default, GraphSel::Union(gs) if gs.len() > 1)
+}
+
 pub(super) struct Reads {
     pub(super) dataset: Dataset,
     graphs: BTreeMap<Name, Predicates>,
@@ -186,7 +191,7 @@ impl Reads {
     }
 
     pub(super) fn merges(&self) -> bool {
-        matches!(&self.dataset.default, GraphSel::Union(gs) if gs.len() > 1)
+        merges(&self.dataset)
     }
 
     fn scope(&mut self, g: &Scope) -> &mut Predicates {

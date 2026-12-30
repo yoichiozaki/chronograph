@@ -15,6 +15,7 @@
 //! edge that fits the pattern and is no triple, or to attributes that would fit it as an annotation and
 //! are none. It does not care about the others.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
@@ -598,6 +599,8 @@ pub(crate) struct Store {
     pub(super) shapes: Option<Box<crate::shacl::QueriedShapes>>,
     pub(crate) src: Source,
     pub(super) standing: Option<Box<super::standing::Access>>,
+    /// The nodes that [`Store::degree`] was asked for, outgoing or incoming, if someone wants to know.
+    pub(super) degrees: Option<RefCell<HashSet<(Tid, bool)>>>,
     snapshot: Option<Snapshot>,
     local: OnceLock<Arc<Index>>,
     extra: Vec<Arc<str>>,
@@ -659,6 +662,7 @@ impl Store {
             shapes: None,
             src,
             standing: None,
+            degrees: None,
             snapshot,
             local: OnceLock::new(),
             extra: Vec::new(),
@@ -923,7 +927,11 @@ impl Store {
             access.degree(self.id_arc(t), outgoing);
         }
         let source = self.merge.as_ref().and_then(|m| m.sources.get(&t));
-        match source.map_or(t, |&(_, t)| t).handle() {
+        let t = source.map_or(t, |&(_, t)| t);
+        if let Some(asked) = &self.degrees {
+            asked.borrow_mut().insert((t, outgoing));
+        }
+        match t.handle() {
             Some(h) if outgoing => self.src.state.out(h).len() as u64,
             Some(h) => self.src.state.inc(h).len() as u64,
             None => 0,

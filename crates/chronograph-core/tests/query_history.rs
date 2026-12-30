@@ -229,6 +229,28 @@ fn a_sparql_history_has_the_solutions_of_every_version() {
     }
 }
 
+/// A closure has no plan for updates, but the commits that change nothing that it reads cost no evaluation.
+#[test]
+fn a_sparql_history_evaluates_only_the_versions_that_change_what_it_reads() {
+    let mut g = Graph::new_multi(true);
+    let mut tip = None;
+    for i in 0..30 {
+        let p = if i % 10 == 0 { "p" } else { "q" };
+        let update = format!("INSERT DATA {{ <urn:{i}> <urn:{p}> <urn:{}> }}", i + 10);
+        sparql::update(&mut g, &update, &Default::default()).unwrap();
+        tip = Some(g.commit(""));
+    }
+    let tip = tip.unwrap();
+    for (text, evaluated) in [
+        ("SELECT ?o { <urn:0> <urn:p>+ ?o }", 3),
+        ("SELECT ?o { <urn:0> <urn:p>* ?o }", 30),
+    ] {
+        let history = sparql::query_history(&tip, text, &Default::default(), None).unwrap();
+        let stats = &history.stats;
+        assert_eq!((stats.versions, stats.evaluated), (30, evaluated), "{text}");
+    }
+}
+
 /// Compare the feeds with pairs of fresh indexes, and the spans with their complete results.
 fn check_index<I, C: std::fmt::Debug + Eq, R: std::fmt::Debug>(
     line: &[Snapshot],
