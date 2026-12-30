@@ -185,7 +185,7 @@ class RepoTest(unittest.TestCase):
 
 
 class RepositoryCommands(RepoTest):
-    def cli(self, *args: str, status: int = 0) -> str:
+    def cli(self, *args: str, status: int = 0, errors: str = "strict") -> str:
         done = subprocess.run(
             [sys.executable, "-m", "chronograph", *args],
             cwd=self.root,
@@ -195,7 +195,7 @@ class RepositoryCommands(RepoTest):
         )
         self.assertEqual(done.returncode, status, done.stderr)
         self.assertNotIn(b"Traceback", done.stderr)
-        return (done.stderr if status == 2 else done.stdout).decode()
+        return (done.stderr if status == 2 else done.stdout).decode(errors=errors)
 
     def test_guide_session(self) -> None:
         (self.root / "in.nt").write_text('<urn:s> <urn:p> "Kyoto" .\n', encoding="utf-8")
@@ -270,7 +270,39 @@ class RepositoryCommands(RepoTest):
         tip = repo.publish("main", rdf.parse('<urn:s> <urn:p> "value" .', "ntriples"), base=None)
         (self.root / "empty.jsonld").touch()
         self.cli("import", "repo", "main", "empty.jsonld", status=2)
+        (self.root / "bad.chrono").write_bytes(b"bad")
+        self.cli("import", "repo", "main", "bad.chrono", status=2)
         self.assertEqual(repo.get_ref("main"), tip.commit_id)
+
+    def test_damaged_repository_is_not_an_argument_error(self) -> None:
+        repo = self.repo()
+        tip = repo.publish("main", cg.Graph().commit(), base=None)
+        object_file(repo, tip.commit_id).write_bytes(b"CHRC")
+        for args in (
+            ("log", "repo", "main"),
+            ("show", "repo", "main"),
+            ("export", "repo", "main", "out.chrono"),
+            ("compact", "repo", "main", "--yes"),
+            ("clone", "repo", "copy"),
+            ("gc", "repo", "--dry-run"),
+            ("verify", "repo"),
+        ):
+            with self.subTest(args=args):
+                self.cli(*args, status=1)
+        self.cli("diff", "repo", "main", "main", status=2)
+        (repo.path / "refs" / "main").write_bytes(b"bad")
+        self.cli("refs", "repo", status=1)
+
+    def test_non_unicode_output_paths(self) -> None:
+        name = "\ud800" if os.name == "nt" else os.fsdecode(b"\xff")
+        data = '<urn:s> <urn:p> "value" .\n'
+        self.cli("init", name, errors="surrogateescape")
+        repo = cg.Repository(self.root / name)
+        repo.publish("main", rdf.parse(data, "ntriples"), base=None)
+        self.cli("clone", name, name + "-copy", errors="surrogateescape")
+        line = self.cli("export", name + "-copy", "main", name + ".nt", errors="surrogateescape")
+        self.assertIn((r"\ud800" if os.name == "nt" else name) + ".nt", line)
+        self.assertEqual((self.root / (name + ".nt")).read_text("utf-8"), data)
 
     def test_http(self) -> None:
         repo = self.repo()
@@ -327,19 +359,36 @@ class RepositoryCommands(RepoTest):
         self.assertEqual((done["mended"], done["ok"], done["intact"], done["refs"]), ([cut], True, 6, {}))
         self.assertEqual(object_file(repo, cut).read_bytes(), object_file(whole, cut).read_bytes())
 
-    def test_closed_pipe(self) -> None:
-        repo = self.repo()
-        repo.publish("main", cg.Graph().commit(), base=None)
+    def closed_pipe(self, *args: str) -> subprocess.CompletedProcess[bytes]:
         reader, writer = os.pipe()
         os.close(reader)
         with os.fdopen(writer, "wb") as pipe:
-            done = subprocess.run(
-                [sys.executable, "-m", "chronograph", "refs", str(repo.path)],
+            return subprocess.run(
+                [sys.executable, "-m", "chronograph", *args],
+                cwd=self.root,
                 stdout=pipe,
                 stderr=subprocess.PIPE,
                 timeout=60,
             )
+
+    def test_closed_pipe(self) -> None:
+        repo = self.repo()
+        repo.publish("main", cg.Graph().commit(), base=None)
+        done = self.closed_pipe("refs", str(repo.path))
         self.assertEqual((done.returncode, done.stderr), (0, b""))
+
+    def test_closed_pipe_preserves_differences_and_conflicts(self) -> None:
+        for name in ("old", "ours", "theirs"):
+            (self.root / f"{name}.nt").write_text(f'<urn:s> <urn:p> "{name}" .\n', encoding="utf-8")
+        for args in (
+            ("diff", "old.nt", "ours.nt"),
+            ("diff", "--json", "old.nt", "ours.nt"),
+            ("merge", "-p", "ours.nt", "old.nt", "theirs.nt"),
+        ):
+            with self.subTest(args=args):
+                done = self.closed_pipe(*args)
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertNotIn(b"BrokenPipeError", done.stderr)
 
 
 class CommitIds(RepoTest):

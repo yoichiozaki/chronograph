@@ -741,7 +741,8 @@ roads = cg.from_edges([("x", "y", 2, {"surface": "gravel"})])   # (u, v, weight,
 assert roads.edge_attrs("x", "y") == {"surface": "gravel"}
 ```
 
-`from_edges` reads its input once and imports it as it reads, in chunks of at most 1,000,000
+`from_edges` rejects a mapping for `edges` with `TypeError`: iterating it would discard the values.
+It reads its input once and imports it as it reads, in chunks of at most 1,000,000
 items, so a generator can stream a large edge list with only one chunk staged at a time. Each
 `attrs` mapping is copied when its item is read, so a generator may reuse one mapping for every
 item.

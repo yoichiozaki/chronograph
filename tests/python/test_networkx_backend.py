@@ -280,6 +280,33 @@ class SameResults(WithNetworkx):
 
 
 class Weights(WithNetworkx):
+    def test_methods_for_all_shortest_paths(self) -> None:
+        G = nx.DiGraph()
+        G.add_weighted_edges_from([(1, 2, 5), (1, 3, 1), (3, 2, 1)])
+        for function, args in (
+            (nx.all_shortest_paths, (1, 2)),
+            (nx.single_source_all_shortest_paths, (1,)),
+            (nx.all_pairs_all_shortest_paths, ()),
+        ):
+            for method in ("unweighted", "dijkstra", "bellman-ford"):
+                for weight in (None, "weight"):
+                    with self.subTest(function.__name__, method=method, weight=weight):
+                        expected = list(by_networkx(function, G, *args, weight=weight, method=method))
+                        self.assertEqual(list(native(function, G, *args, weight=weight, method=method)), expected)
+            if args:
+                for run in (by_networkx, native):
+                    with self.assertRaisesRegex(nx.NodeNotFound, "^Source 4 not in G$"):
+                        list(run(function, G, 4, *args[1:], weight="weight", method="unweighted"))
+
+    def test_harmonic_centrality_with_only_infinite_or_zero_distances(self) -> None:
+        G = nx.DiGraph()
+        G.add_weighted_edges_from([(1, 2, math.inf), (1, 3, 0)])
+        expected = by_networkx(nx.harmonic_centrality, G, distance="weight")
+        found = native(nx.harmonic_centrality, G, distance="weight")
+        self.assertEqual(found, expected)
+        for node in G:
+            self.assertIs(type(found[node]), type(expected[node]))
+
     def test_whole_numbers_are_exact_whatever_their_size(self) -> None:
         G = nx.DiGraph([("s", "a", {"weight": 2**53}), ("a", "t", {"weight": 1}), ("s", "t", {"weight": 2**53 + 2})])
         self.assertEqual(native(nx.dijkstra_path_length, G, "s", "t"), 2**53 + 1)

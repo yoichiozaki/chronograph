@@ -329,11 +329,8 @@ def _count(n: int, what: str) -> str:
 
 
 def _gc(args: argparse.Namespace) -> int:
-    try:
-        repo = cg.Repository(args.path)
-        report = repo.gc(keep_commits=args.keep, min_age_seconds=args.min_age, dry_run=args.dry_run)
-    except cg.ChronographError as exc:
-        raise _Failed(exc, 2 if isinstance(exc, cg.InvalidValueError) else 1) from exc
+    repo = cg.Repository(args.path)
+    report = repo.gc(keep_commits=args.keep, min_age_seconds=args.min_age, dry_run=args.dry_run)
     if args.json:
         fields = ("reachable", "recent", "removed", "freed_bytes", "temporary_files", "dry_run")
         print(json.dumps({field: getattr(report, field) for field in fields}))
@@ -350,17 +347,14 @@ def _gc(args: argparse.Namespace) -> int:
 def _verify(args: argparse.Namespace) -> int:
     fields: dict[str, object] = {}
     lines = []
-    try:
-        repo = cg.Repository(args.path)
-        if args.command == "verify":
-            report = repo.verify(commit_id=args.commit)
-        else:
-            repaired = repo.repair(_remote(args))
-            report = repaired.left
-            fields["mended"] = repaired.mended
-            lines += [f"mended {commit}" for commit in repaired.mended]
-    except cg.ChronographError as exc:
-        raise _Failed(exc, 2 if isinstance(exc, cg.InvalidValueError) else 1) from exc
+    repo = cg.Repository(args.path)
+    if args.command == "verify":
+        report = repo.verify(commit_id=args.commit)
+    else:
+        repaired = repo.repair(_remote(args))
+        report = repaired.left
+        fields["mended"] = repaired.mended
+        lines += [f"mended {commit}" for commit in repaired.mended]
     fields |= {field: getattr(report, field) for field in ("ok", "intact", "missing", "damaged", "refs")}
     lines += [f"missing {commit}" for commit in report.missing]
     lines += [f"damaged {commit} {why}" for commit, why in report.damaged.items()]
@@ -372,10 +366,16 @@ def _verify(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _discard_stdout() -> None:
+    # Do not flush the broken pipe again at interpreter shutdown.
+    with open(os.devnull, "w") as sink:
+        os.dup2(sink.fileno(), sys.stdout.fileno())
+
+
 def _print(data: bytes) -> None:
     """Text for Git and other programs: UTF-8 with the line ends as they are, also on Windows."""
     if not hasattr(sys.stdout, "buffer"):
-        sys.stdout.write(data.decode())
+        sys.stdout.write(data.decode(errors="surrogateescape"))
         return
     try:
         sys.stdout.flush()
@@ -383,13 +383,15 @@ def _print(data: bytes) -> None:
         sys.stdout.buffer.flush()
     except OSError as exc:
         # The C library of Windows calls a pipe that nobody reads any more an invalid argument.
-        if os.name == "nt" and exc.errno == errno.EINVAL:
-            raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE)) from exc
-        raise
+        if not isinstance(exc, BrokenPipeError) and not (os.name == "nt" and exc.errno == errno.EINVAL):
+            raise
+        # Let the command return its result even if the reader stopped early.
+        _discard_stdout()
 
 
 def _lines(lines: list[str]) -> bytes:
-    return "".join(line + "\n" for line in lines).encode()
+    errors = "surrogateescape" if os.name == "posix" else "backslashreplace"
+    return "".join(line + "\n" for line in lines).encode(errors=errors)
 
 
 def _emit(args: argparse.Namespace, text: str, **fields: object) -> None:
@@ -618,16 +620,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _replicate(args)
         return _repository(args)
     except BrokenPipeError:
-        # Do not flush the broken pipe again at interpreter shutdown.
-        with open(os.devnull, "w") as sink:
-            os.dup2(sink.fileno(), sys.stdout.fileno())
+        _discard_stdout()
         return 0
     except _Failed as exc:
         print(f"error: {exc}", file=sys.stderr)
         return exc.status
     except (cg.ChronographError, OSError, OverflowError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        if isinstance(exc, (cg.RefConflictError, cg.NotFastForwardError)):
+        if isinstance(exc, (cg.RefConflictError, cg.NotFastForwardError, cg.SnapshotFormatError)):
             return 1
         return 2 if isinstance(exc, (ValueError, OverflowError)) else 1
 

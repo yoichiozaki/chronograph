@@ -164,6 +164,21 @@ class Files(unittest.TestCase):
         _, message = run("merge", "--union", *files, status=129)
         self.assertIn("--union is for RDF", message)
 
+    def test_rdf_snapshot_nodes_follow_the_merged_triples(self) -> None:
+        one, two, new = "ex:a ex:p ex:b .\n", "ex:a ex:p ex:c .\n", "ex:b ex:q ex:c .\n"
+        for ours, base, theirs in (("", one, one + new), (one, one + two, two)):
+            with self.subTest(base=base):
+                versions = [HEAD + text for text in (ours, base, theirs)]
+                turtle, conflicts = merged(*versions)
+                self.assertEqual(conflicts, [])
+                files = [
+                    self.write(f"{n}.chrono", rdf.parse(text, "turtle").to_bytes()) for n, text in enumerate(versions)
+                ]
+                run("merge", *files)
+                result = rdf.serialize(cg.load(files[0]), "turtle")
+                expected = set(rdf.triples(rdf.parse(turtle, "turtle")))
+                self.assertEqual(set(rdf.triples(rdf.parse(result, "turtle"))), expected)
+
     def test_a_merged_snapshot_file_keeps_message_and_timestamp(self) -> None:
         def version(message: str, timestamp: int | None, *nodes: str) -> bytes:
             g = cg.Graph()
@@ -214,6 +229,15 @@ class Files(unittest.TestCase):
             expected = text.replace("ex:age 7", "ex:age 8")
             self.assertEqual(merged(text, ZOO, other), (expected, []))
             self.assertEqual(merged(other, ZOO, text), (expected, []))
+
+    def test_only_cr_and_lf_end_a_turtle_comment(self) -> None:
+        base = HEAD + "ex:a ex:p 1 .\nex:b ex:p 1 .\n"
+        ours = HEAD + "# mine\nex:a ex:p 2 .\n# mine too\nex:b ex:p 1 .\n"
+        for char in "\f\v\x1c\x1d\x1e\x85\u2028\u2029":
+            with self.subTest(char=char):
+                comment = f"# See{char}chapter 3\nex:b"
+                theirs = base.replace("ex:b", comment)
+                self.assertEqual(merged(ours, base, theirs), (ours.replace("ex:b", comment), []))
 
     def test_two_statements_added_at_one_place(self) -> None:
         """Where lines are in conflict and nothing is wrong."""
@@ -1048,6 +1072,8 @@ class Git(unittest.TestCase):
 
         ours, theirs = ZOO.replace("ex:age 7", "ex:age 8"), ZOO.replace("# Big cats", "# Cats")
         commit(ZOO)
+        path.write_bytes(ours.encode())
+        self.assertIn('+<http://ex/leo> <http://ex/age> "8"^^xsd:integer .', self.git("diff"))
         self.git("switch", "-q", "-c", "other")
         commit(theirs)
         self.git("switch", "-q", "main")

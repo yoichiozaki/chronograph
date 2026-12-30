@@ -142,10 +142,10 @@ impl Standing {
     fn timeline<'py>(
         &self,
         py: Python<'py>,
-        versions: Vec<PyRef<'_, PySnapshot>>,
+        versions: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<Changes<'py>>> {
         let me = self.inner.clone();
-        let snapshots: Vec<_> = versions.iter().map(|s| s.inner.clone()).collect();
+        let snapshots = crate::standing::snapshots(versions)?;
         let line = py
             .compute(move || me.timeline(&snapshots))?
             .map_err(|e| error(self.inner.text(), e))?;
