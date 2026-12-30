@@ -261,7 +261,7 @@ fn execute(action: Action, body: &[u8], shared: &Shared, user: Option<&str>) -> 
         }),
         Action::MoveRef(name) => {
             let id = parse_id(body, "request")?;
-            if !repo.contains(id) {
+            if !repo.try_contains(id)? {
                 return Err(Error::CommitNotFound(id.to_string()));
             }
             let moved = match move_ref(shared, &name, id, user) {
@@ -347,7 +347,7 @@ fn execute(action: Action, body: &[u8], shared: &Shared, user: Option<&str>) -> 
             repo.receive_objects(&objects.collect::<Vec<_>>())?;
             Ok(Reply::text(201, format!("{}\n", frames.len())))
         }
-        Action::HasObject(id) => Ok(if repo.contains(id) {
+        Action::HasObject(id) => Ok(if repo.try_contains(id)? {
             Reply::text(200, "")
         } else {
             Reply::error(&Error::CommitNotFound(id.to_string()))

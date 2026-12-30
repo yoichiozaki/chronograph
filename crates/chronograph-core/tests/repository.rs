@@ -1161,6 +1161,21 @@ fn a_clone_into_an_existing_repository_moves_all_refs_or_none() {
     }
 }
 
+/// Before anything is created, the refs of the source are read.
+#[test]
+fn a_clone_of_unreadable_refs_leaves_nothing() {
+    let tmp = TempDir::new("clone-refs");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    repo.publish("main", &Graph::directed().commit("root"), None)
+        .unwrap();
+    std::fs::write(repo.path().join("refs").join("bad"), "no commit").unwrap();
+    let to = tmp.path("copy");
+    for copied in [repo.clone_to(&to), Repository::clone_from(&repo, &to)] {
+        assert!(matches!(copied, Err(Error::InvalidFormat(_))), "{copied:?}");
+        assert!(!to.exists());
+    }
+}
+
 #[test]
 fn clones_use_the_lock_timeout_of_the_destination_handle() {
     let tmp = TempDir::new("clone-lock");
@@ -4242,6 +4257,76 @@ fn damaged_histories_are_found_and_mended() {
     }
 }
 
+/// The newest commit is in one pack and has a file of its own. One of the two is damaged.
+#[test]
+fn one_damaged_copy_of_two_changes_nothing() {
+    let tmp = TempDir::new("two-copies");
+    let line = line(5);
+    let good = Repository::init(tmp.path("good")).unwrap();
+    good.publish("main", &line[4], None).unwrap();
+    pack(&good);
+    let tip = line[4].commit_id();
+    let bytes = object(&good, tip);
+    let parent = bytes
+        .windows(32)
+        .position(|w| w == line[3].commit_id().as_bytes())
+        .unwrap();
+    let changed = |at: usize| {
+        let mut bytes = bytes.clone();
+        bytes[at] ^= 1;
+        bytes
+    };
+    let cases = [
+        ("cut", bytes[..5].to_vec()),
+        ("empty", Vec::new()),
+        ("another magic", changed(0)),
+        ("another parent", changed(parent + 3)),
+        ("another end", changed(bytes.len() - 1)),
+    ];
+    let asked = |repo: &Repository| {
+        let page = |after| repo.log_page(tip, 2, after).unwrap();
+        (
+            page(None),
+            page(Some(tip)),
+            repo.is_ancestor(line[0].commit_id(), tip).unwrap(),
+            repo.is_ancestor(tip, line[0].commit_id()).unwrap(),
+        )
+    };
+    let expected = asked(&good);
+    for (case, wrong) in cases {
+        for file in [false, true] {
+            let what = format!("{case}, the file: {file}");
+            let repo = Repository::init(tmp.path(&what)).unwrap();
+            repo.publish("main", &line[4], None).unwrap();
+            pack(&repo);
+            if file {
+                let path = object_file(&repo, tip);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, &wrong).unwrap();
+            } else {
+                packs::set_bytes(repo.path(), tip, &wrong);
+                let path = object_file(&repo, tip);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, &bytes).unwrap();
+            }
+            let repo = fresh(&repo);
+            let report = repo.verify(None).unwrap();
+            let lost = (&report.missing, &report.damaged);
+            assert_eq!(lost, (&vec![], &vec![]), "{what}");
+            assert_eq!((report.intact, report.files.len()), (5, 1), "{what}");
+            assert_eq!(asked(&repo), expected, "{what}");
+            let copy = repo.clone_to(tmp.path("copy")).unwrap();
+            let pushed = Repository::init(tmp.path("pushed")).unwrap();
+            repo.push(&pushed, "main").unwrap();
+            for copy in [copy, pushed] {
+                assert_eq!(asked(&copy), expected, "{what}");
+                assert_eq!(copy.verify(None).unwrap().intact, 5, "{what}");
+                std::fs::remove_dir_all(copy.path()).unwrap();
+            }
+        }
+    }
+}
+
 #[test]
 fn writers_stop_at_the_first_stored_commit_and_repair_goes_on() {
     let tmp = TempDir::new("holes");
@@ -4281,6 +4366,61 @@ fn writers_stop_at_the_first_stored_commit_and_repair_goes_on() {
         tip.commit_id()
     );
     collect(&repo).unwrap();
+
+    // The same if the tip is in a pack, and without what is below it.
+    for name in ["store", "fetch", "update_ref", "push"] {
+        let repo = intact.clone_to(tmp.path(name)).unwrap();
+        pack(&repo);
+        let (tip, below) = (line[7].clone(), line[6].commit_id());
+        packs::remove(repo.path(), below);
+        let next = grow(&tip, "next");
+        intact.publish("next", &next, None).unwrap();
+        let (handle, source) = (fresh(&repo), fresh(&intact));
+        in_time(name, move || match name {
+            "store" => handle.store(&tip).map(drop),
+            "fetch" => handle.fetch(&source, "main").map(drop),
+            "update_ref" => handle.update_ref("main", None, Some(tip.commit_id())),
+            _ => {
+                let server = RepositoryServer::start(handle, "127.0.0.1:0", None).unwrap();
+                let remote = RemoteRepository::new(&server.url()).unwrap();
+                source.update_ref("main", Some(next.commit_id()), Some(tip.commit_id()))?;
+                source.push(&remote, "main").map(drop)
+            }
+        })
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        if name == "push" {
+            intact
+                .update_ref("main", Some(line[7].commit_id()), Some(next_id(&line[7])))
+                .unwrap();
+        }
+        intact
+            .update_ref("next", None, Some(next_id(&line[7])))
+            .unwrap();
+        assert_eq!(
+            repo.verify(Some(line[7].commit_id())).unwrap().missing,
+            [below]
+        );
+        assert_eq!(repo.repair(&intact).unwrap().left.missing, []);
+    }
+}
+
+fn next_id(tip: &Snapshot) -> CommitId {
+    grow(tip, "next").commit_id()
+}
+
+/// What `f` returns, on a thread of its own. Fails if it does not end: the limit is far above what
+/// anything here takes.
+fn in_time<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (send, receive) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || send.send(f()));
+    match receive.recv_timeout(Duration::from_secs(60)) {
+        Ok(out) => out,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{what} does not end"),
+        Err(_) => panic!(
+            "{what}: {:?}",
+            thread.join().unwrap_err().downcast_ref::<String>()
+        ),
+    }
 }
 
 /// Runs this program again with a library that packs after every write, and all of its tests but this one:
@@ -4486,6 +4626,123 @@ fn many_commits_at_once_are_one_pack() {
             repo.publish("main", &next, Some(tip.commit_id())).unwrap();
             assert_eq!(packs::packs(repo.path()), packed);
         }
+
+        // A batch whose answer was lost is sent again: no commit gets a file for that.
+        if n > 63 {
+            let twice = Repository::init(dir("twice")).unwrap();
+            let ids: Vec<CommitId> = line.iter().map(Snapshot::commit_id).collect();
+            let objects: Vec<_> = ids.iter().map(|&id| (id, object(&origin, id))).collect();
+            twice.remote_write(&objects).unwrap();
+            assert_eq!(files(&twice.path().join("objects")).len(), 0);
+            for _ in 0..2 {
+                twice.remote_write(&objects).unwrap();
+                assert!(files(&twice.path().join("objects")).len() <= 1);
+                assert_eq!(packs::packs(twice.path()).len(), 1);
+            }
+            // The one that is as young as the batch keeps the others.
+            for id in &ids[..n - 1] {
+                packs::set_time(twice.path(), *id, SystemTime::UNIX_EPOCH);
+            }
+            assert_eq!(twice.gc(&GcOptions::new()).unwrap().removed, []);
+        }
+    }
+}
+
+/// A clone copies a history once, however many refs point into it, and does not write a file for each of them.
+#[test]
+fn a_clone_writes_no_file_for_each_ref() {
+    if std::env::var_os("CHRONOGRAPH_TEST_PACKS").is_some() {
+        return;
+    }
+    let tmp = TempDir::new("pack-refs");
+    let line = line(200);
+    let origin = Repository::init(tmp.path("origin")).unwrap();
+    // The refs are copied in the order of their names, the newest commit first.
+    for (i, commit) in line.iter().rev().enumerate() {
+        let name = format!("r{i:03}");
+        origin.publish(&name, commit, None).unwrap();
+    }
+    let loose = |repo: &Repository| files(&repo.path().join("objects")).len();
+    let cloned = origin.clone_to(tmp.path("cloned")).unwrap();
+    assert!(loose(&cloned) <= 1, "{} files", loose(&cloned));
+    assert_eq!(packs::packs(cloned.path()).len(), 1);
+    assert_eq!(cloned.refs().unwrap(), origin.refs().unwrap());
+    assert_eq!(cloned.gc(&GcOptions::new()).unwrap().removed, []);
+
+    // What was there before the copy counts as stored now all the same.
+    let kept = Repository::init(tmp.path("kept")).unwrap();
+    let tip = line[199].commit_id();
+    kept.store(&line[199]).unwrap();
+    packs::set_time(kept.path(), tip, SystemTime::UNIX_EPOCH);
+    kept.fetch(&origin, "r000").unwrap();
+    assert_eq!(kept.gc(&GcOptions::new()).unwrap().removed, []);
+    assert_eq!(stored(&kept).len(), 200);
+}
+
+/// A pack that nobody may read, one of a later version, and one that is a link to nothing: every function
+/// that has to look into it says so, and none says that the commit is not there or looks for ever.
+#[test]
+fn packs_that_cannot_be_read_are_errors() {
+    let tmp = TempDir::new("pack-unreadable");
+    let line = line(3);
+    let (id, below) = (line[2].commit_id(), line[1].commit_id());
+    for case in ["later version", "no right", "link to nothing"] {
+        if case != "later version" && !cfg!(unix) {
+            continue;
+        }
+        let repo = Repository::init(tmp.path(case)).unwrap();
+        repo.publish("main", &line[2], None).unwrap();
+        pack(&repo);
+        let (path, mut bytes) = only_pack(&repo);
+        match case {
+            "later version" => {
+                bytes[8] = 2;
+                let end = bytes.len() - 56;
+                let index = u64::from_le_bytes(bytes[end..end + 8].try_into().unwrap()) as usize;
+                let sum = packs::sha256(&[&bytes[..10], &bytes[index..end + 16]].concat());
+                bytes[end + 16..end + 48].copy_from_slice(&sum);
+                std::fs::write(&path, bytes).unwrap();
+            }
+            "no right" => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let none = std::fs::Permissions::from_mode(0o0);
+                    std::fs::set_permissions(&path, none).unwrap();
+                }
+                if std::fs::read(&path).is_ok() {
+                    continue; // A superuser may do everything.
+                }
+            }
+            _ => {
+                std::fs::remove_file(&path).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(tmp.path("not mounted"), &path).unwrap();
+            }
+        }
+        type Ask = fn(&Repository, CommitId, CommitId) -> Result<(), Error>;
+        let asks: [(&str, Ask); 6] = [
+            ("load", |r, id, _| r.load(id).map(drop)),
+            ("try_contains", |r, id, _| r.try_contains(id).map(drop)),
+            ("update_ref", |r, id, below| {
+                r.update_ref("main", Some(below), Some(id))
+            }),
+            ("log", |r, id, _| r.log(id).map(drop)),
+            ("verify", |r, _, _| r.verify(None).map(drop)),
+            ("gc", |r, _, _| r.gc(&GcOptions::new()).map(drop)),
+        ];
+        for (name, ask) in asks {
+            let handle = fresh(&repo);
+            let what = format!("{case}, {name}");
+            match in_time(&what, move || ask(&handle, id, below)) {
+                Err(Error::Io { path: named, .. }) => {
+                    let named = Path::new(&named).file_name();
+                    assert_eq!(named, path.file_name(), "{what}");
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+        assert!(!fresh(&repo).contains(id));
     }
 }
 
@@ -4530,14 +4787,18 @@ fn damaged_and_cut_packs_are_read_as_far_as_they_go_and_mended() {
                 places.push(at);
             }
         }
-        // Without an intact index, the ID and the length in front of an object must be right, too.
-        let indexed = !places.iter().any(|&at| at < 10 || at >= index);
+        // Without an intact index, the end of an object is where its length says or the next one begins, and
+        // that of the last one where the end of the file says.
+        let intact = |part: std::ops::Range<usize>| !places.iter().any(|at| part.contains(at));
+        let indexed = intact(0..10) && intact(index..whole.len());
+        let tail = whole.len() - 64;
         let left = objects.iter().zip(&ends).filter(|(object, begin)| {
             let (from, to) = (**begin, **begin + 48 + object.bytes.len());
-            let time = from + 32..from + 40;
-            !places.iter().any(|at| {
-                (from..to).contains(at) && !time.contains(at) && !(indexed && *at < from + 48)
-            })
+            let next = match to == index {
+                true => intact(tail..tail + 8) && intact(tail + 48..whole.len()),
+                false => intact(to + 48..to + 56),
+            };
+            intact(from + 48..to) && (indexed || intact(from + 40..from + 48) || next)
         });
         let left = left.map(|(object, _)| object.id).collect();
         cases.push((format!("bits at {places:?}"), bytes, left));
@@ -4587,6 +4848,13 @@ fn damaged_and_cut_packs_are_read_as_far_as_they_go_and_mended() {
             pack(&handle);
             let after = fresh(&repo).verify(None).unwrap();
             assert_eq!(after.intact, report.intact, "{what}");
+            // A repair without a good source loses nothing of what is still there.
+            handle.repair(&empty).unwrap();
+            for id in &left {
+                let found = fresh(&repo).verify(Some(*id)).unwrap();
+                let damaged = found.damaged.iter().any(|(d, _)| d == id);
+                assert!(!damaged && !found.missing.contains(id), "{what}: {id}");
+            }
             let report = handle.repair(&source).unwrap();
             assert!(report.left.is_ok(), "{what}: {report:?}");
         }
@@ -4598,7 +4866,7 @@ fn damaged_and_cut_packs_are_read_as_far_as_they_go_and_mended() {
             fresh(&repo).load(tip.commit_id()).unwrap().to_bytes(),
             tip.to_bytes()
         );
-        // An object whose ID was damaged can be left under the wrong one, as garbage.
+        // What is left of a damaged object can have an ID of its own, as garbage.
         let ids: BTreeSet<CommitId> = line.iter().map(Snapshot::commit_id).collect();
         let removed = collect(&handle).unwrap().removed;
         assert!(removed.iter().all(|id| !ids.contains(id)), "{what}");

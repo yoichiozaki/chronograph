@@ -19,13 +19,14 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use super::copies::Stored;
 use super::files::{
     LockFile, deleting, io_error, is_lost, no_directory, sync_dir, try_create_dirs,
     try_write_atomic,
 };
 use super::gc::step;
 use super::object::{check_object, encode_object, known_id, sha256};
-use super::objects::{Stored, cyclic, oldest_first, unless_gone};
+use super::objects::{cyclic, oldest_first, unless_gone};
 use super::pack::{Pack, copies_in, is_damage, is_in_another};
 use super::{COLLECTED_ATTEMPTS, CommitId, Links, MAX_BATCH, Remote, Repository};
 use crate::cancel;
@@ -145,21 +146,40 @@ impl Found {
     ) -> Result<Vec<(String, Vec<CommitId>)>> {
         let ids: Vec<CommitId> = refs.iter().map(|&(_, id)| id).collect();
         let links = |id| Ok(Some(self.intact.get(&id).copied().unwrap_or_default()));
-        // What each commit leads to, if that is anything. Most commits share it with their parents.
+        let order = oldest_first(&ids, links, cyclic)?;
+        // How many commits and refs still have to take what a commit leads to.
+        let mut takers: HashMap<CommitId, usize> = HashMap::new();
+        let taken = order.iter().filter_map(|id| self.intact.get(id));
+        for id in taken.flat_map(|links| links.iter()).chain(ids) {
+            *takers.entry(id).or_default() += 1;
+        }
+        // What each commit leads to, if that is anything. Most commits share it with their parents, and the
+        // last one that takes it goes on with it: only refs and branches have sets of their own.
         let mut leads: HashMap<CommitId, Arc<BTreeSet<CommitId>>> = HashMap::new();
-        for id in oldest_first(&ids, links, cyclic)? {
+        for id in order {
             let mut all = broken
                 .contains_key(&id)
                 .then(|| Arc::new(BTreeSet::from([id])));
             for link in self.intact.get(&id).iter().flat_map(|links| links.iter()) {
-                let Some(more) = leads.get(&link) else {
-                    continue;
+                let left = takers.get_mut(&link).expect("counted");
+                *left -= 1;
+                let more = match left {
+                    0 => leads.remove(&link),
+                    _ => leads.get(&link).cloned(),
                 };
-                all = Some(match all {
-                    Some(all) if Arc::ptr_eq(&all, more) || more.is_subset(&all) => all,
-                    Some(all) if !all.is_subset(more) => Arc::new(&*all | &**more),
-                    _ => more.clone(),
-                });
+                all = match (all, more) {
+                    (Some(all), Some(more)) if !Arc::ptr_eq(&all, &more) => {
+                        let (mut large, small) = match all.len() < more.len() {
+                            true => (more, all),
+                            false => (all, more),
+                        };
+                        if !small.is_subset(&large) {
+                            Arc::make_mut(&mut large).extend(small.iter());
+                        }
+                        Some(large)
+                    }
+                    (all, more) => all.or(more),
+                };
             }
             leads.extend(all.map(|all| (id, all)));
         }
@@ -389,7 +409,17 @@ impl Repository {
             if wanted.is_empty() {
                 break;
             }
-            read(&wanted, &mut |id, bytes| {
+            // An intact copy in the trash does as well. What is missing is not there either.
+            let mut here = Vec::new();
+            for &id in &wanted {
+                if found.broken[&id].is_some()
+                    && let Ok(bytes) = self.read_checked(id)
+                    && check_object(id, &bytes).is_ok()
+                {
+                    here.push((id, bytes));
+                }
+            }
+            let mut put = |id, bytes: Vec<u8>| {
                 cancel::check();
                 // What is damaged there, too, is no help.
                 if check_object(id, &bytes).is_ok() {
@@ -399,7 +429,16 @@ impl Repository {
                     found.walk(self, [id], &mut each)?;
                 }
                 Ok(())
-            })?;
+            };
+            asked.extend(here.iter().map(|(id, _)| *id));
+            here.into_iter()
+                .try_for_each(|(id, bytes)| put(id, bytes))?;
+            let wanted: Vec<_> = (wanted.into_iter())
+                .filter(|id| !asked.contains(id))
+                .collect();
+            if !wanted.is_empty() {
+                read(&wanted, &mut put)?;
+            }
             asked.extend(wanted);
         }
         let mut files = Vec::new();
@@ -410,7 +449,7 @@ impl Repository {
                     self.replace_object(id, &self.read_checked(id)?, &lock)?;
                     true
                 }
-                None => self.replace_pack(&name, found.broken.is_empty(), &lock)?,
+                None => self.replace_pack(&name, &found.broken, &lock)?,
             };
             if replaced {
                 found.files.remove(&name);
@@ -438,7 +477,10 @@ impl Repository {
         files: &mut BTreeMap<String, (Option<CommitId>, String)>,
     ) -> Result<State> {
         let object = self.object_path(id);
-        let packs = self.packs_with(id)?;
+        let mut packs = self.packs_at_hand()?;
+        if !copies_in(&packs, id).iter().all(|c| c.0.path.exists()) {
+            packs = self.current_packs()?;
+        }
         let packed = copies_in(&packs, id).into_iter().filter(|c| !c.0.trash);
         let packed = packed.map(|(pack, at)| (None, Stored::Packed(pack, at)));
         let (mut intact, mut damaged) = (None, Vec::new());
@@ -461,8 +503,11 @@ impl Repository {
         }
         match damaged.into_iter().next() {
             Some((_, (_, why))) => Ok(State::Damaged(why)),
-            // It can be in the trash, or have moved.
-            None => self.state(id, self.read_unchecked(id)),
+            // It can be in the trash, or have moved. Of two copies there, too, the intact one counts.
+            None => match self.read_checked(id) {
+                Err(Error::InvalidFormat(_)) => self.state(id, self.read_unchecked(id)),
+                read => self.state(id, read),
+            },
         }
     }
 
@@ -490,24 +535,42 @@ impl Repository {
     }
 
     /// Replaces the pack called `name` by a new one without its damages; `false` if that would lose something:
-    /// a part in which nothing was found may hold what is missing, unless everything is `whole`.
-    /// Damaged objects move on as they are, unless there is an intact copy elsewhere.
-    fn replace_pack(&self, name: &str, whole: bool, lock: &LockFile) -> Result<bool> {
+    /// a part in which nothing was found may hold what is missing, unless nothing is `broken`.
+    /// Damaged objects move on as they are, unless there is an intact copy elsewhere. If an object has another
+    /// ID than the pack says, one of the two is damaged: the ID, unless a commit that is needed has it.
+    fn replace_pack(
+        &self,
+        name: &str,
+        broken: &BTreeMap<CommitId, Option<String>>,
+        lock: &LockFile,
+    ) -> Result<bool> {
         let packs = self.current_packs()?;
         let is_it = |pack: &&Pack| self.name_of(&pack.path) == name;
         let Some(pack) = packs.iter().find(is_it) else {
             return Ok(true);
         };
-        if pack.has_gaps() && !whole {
+        if pack.has_gaps() && !broken.is_empty() {
             return Ok(false);
         }
         let mut lost = false;
         self.write_pack(
             || Ok(()),
             |new| {
-                for entry in pack.oldest_first() {
+                let entries = pack.oldest_first();
+                for (i, &entry) in entries.iter().enumerate() {
                     if is_in_another(&packs, pack, entry) {
                         continue;
+                    }
+                    let near = [i.wrapping_sub(1), i + 1];
+                    let near = near.into_iter().filter_map(|i| entries.get(i));
+                    if let Some(twin) = near.into_iter().find(|other| other.is_at(entry)) {
+                        let is_found = pack.read_intact(entry).is_some();
+                        let written = if is_found { twin.id } else { entry.id };
+                        let is_real =
+                            broken.contains_key(&written) || self.read_checked(written).is_ok();
+                        if is_found == is_real {
+                            continue;
+                        }
                     }
                     let bytes = match pack.read(entry) {
                         Ok(bytes) if sha256(&bytes) == entry.id.0 => bytes,
@@ -537,7 +600,7 @@ impl Repository {
 
     /// Writes object `id`, whatever is in its place, and returns once it is durable. What was there goes
     /// only when the new file is complete.
-    fn replace_object(&self, id: CommitId, bytes: &[u8], lock: &LockFile) -> Result<()> {
+    pub(super) fn replace_object(&self, id: CommitId, bytes: &[u8], lock: &LockFile) -> Result<()> {
         let path = self.object_path(id);
         let dir = path.parent().expect("objects live in a directory");
         if let Err((at, e)) = try_create_dirs(dir, &self.root.join("objects")) {
@@ -558,9 +621,50 @@ impl Repository {
             }
             Ok(())
         };
-        match try_write_atomic(&path, bytes, false, || Ok(()), last).map_err(|e| e.error)? {
+        match try_write_atomic(&path, bytes, false, None, || Ok(()), last).map_err(|e| e.error)? {
             true => clear(),
             false => Err(io_error(&path, std::io::ErrorKind::IsADirectory.into())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::super::tests::{commit, links};
+    use super::*;
+
+    /// A line of merges, each of which has lost its other side.
+    #[test]
+    fn what_refs_have_lost_takes_little_memory() {
+        let n = 20_000;
+        let (merge, lost) = (|k: u64| commit(2 * k), |k: u64| commit(2 * k + 1));
+        let mut found = Found::default();
+        for k in 0..n {
+            let parent = (k > 0).then(|| merge(k - 1));
+            found.intact.insert(merge(k), links(parent, Some(lost(k))));
+            found.broken.insert(lost(k), None);
+        }
+        let refs = [
+            ("half".to_string(), merge(n / 2)),
+            ("main".to_string(), merge(n - 1)),
+            ("root".to_string(), merge(0)),
+        ];
+        let begun = Instant::now();
+        let concerned = found.concerned(&refs, &found.broken).unwrap();
+        let took = begun.elapsed();
+        for ((name, ids), (expected, n)) in
+            concerned
+                .iter()
+                .zip([("half", n / 2 + 1), ("main", n), ("root", 1)])
+        {
+            let all: BTreeSet<CommitId> = (0..n).map(lost).collect();
+            assert_eq!(name, expected);
+            assert!(ids.iter().eq(&all), "{name}: {}", ids.len());
+        }
+        assert_eq!(concerned.len(), 3);
+        // A set of its own for every version would be 200 million elements, 7 GB.
+        assert!(took < Duration::from_secs(20), "{took:?}");
     }
 }

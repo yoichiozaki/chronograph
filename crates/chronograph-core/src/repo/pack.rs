@@ -19,8 +19,8 @@
 //!   random name, so no name that is still taken is in the way.
 //! - Other programs, such as a virus scanner, may not allow it. [`retrying`] waits for them. If
 //!   that is not enough, the old pack stays beside the new one. Both hold the same objects, so nobody reads
-//!   anything wrong. `pack` goes on, and the next one joins the two; `gc` and `repair` fail, and the next one
-//!   deletes the old pack without writing its objects again (see [`is_in_another`]).
+//!   anything wrong. `pack` goes on, `gc` and `repair` fail, and the next one deletes the old pack without
+//!   writing its objects again.
 //! - A pack that `gc` has moved into the trash and cannot delete is deleted by the next `gc`. Until then it is
 //!   the last place where objects are looked for.
 //! - What is deleted and still has its name can be listed but not opened. [`Repository::list_packs`]
@@ -33,11 +33,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use super::copies::Turns;
 use super::files::{
     create_temp, entries_in, flush, io_error, is_lost, no_directory, retrying, sync_dir,
     try_create_dirs, write_atomic,
 };
-use super::object::{LONGEST_HEADER, OBJECT_MAGIC, sha256};
+use super::object::{LONGEST_HEADER, OBJECT_MAGIC, decode_object, sha256};
 use super::{CommitId, MARKER, MARKER_TEXT, PACKS_TEXT, Repository};
 use crate::cancel::{self, Aside, poll};
 use crate::error::{Error, Result};
@@ -83,6 +84,11 @@ impl Entry {
     /// When the object was last stored, according to the pack.
     pub(super) fn time(&self) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_nanos(self.time)
+    }
+
+    /// Whether both are for the same place in one pack.
+    pub(super) fn is_at(&self, other: Entry) -> bool {
+        self.at == other.at
     }
 
     fn read(bytes: &[u8]) -> Entry {
@@ -179,7 +185,7 @@ struct Content {
     size: u64,
     /// What is wrong with the index in the file; then this one was made from the records.
     damage: Option<String>,
-    /// Whether there are bytes that no object was found in, or some are missing.
+    /// Whether there are bytes that no object was found in, or some are missing or damaged.
     gaps: bool,
     window: Mutex<Window>,
 }
@@ -300,24 +306,51 @@ fn checksum(start: &[u8], index: &[u8], numbers: &[u8]) -> [u8; 32] {
 
 /// Makes the index of a pack from its records, and tells whether it has gaps (see [`Content`]).
 fn scan(path: &Path, size: u64) -> io::Result<(Vec<u8>, bool)> {
-    let mut found: BTreeMap<CommitId, Entry> = BTreeMap::new();
-    let mut gaps = false;
+    let mut found = Scanned::default();
     // What the disk does not give back ends the pack.
-    match scan_records(path, size, &mut found, &mut gaps) {
-        Err(e) if is_damage(&e) => gaps = true,
+    match scan_records(path, size, &mut found) {
+        Err(e) if is_damage(&e) => found.gaps = true,
         other => other?,
     }
-    let mut index = Vec::with_capacity(found.len() * ENTRY);
-    found.values().for_each(|entry| entry.write(&mut index));
+    let Scanned {
+        intact,
+        mut entries,
+        gaps,
+    } = found;
+    entries.extend(intact);
+    let mut index = Vec::with_capacity(entries.len() * ENTRY);
+    entries.values().for_each(|entry| entry.write(&mut index));
     Ok((index, gaps))
 }
 
-fn scan_records(
-    path: &Path,
-    size: u64,
-    found: &mut BTreeMap<CommitId, Entry>,
-    gaps: &mut bool,
-) -> io::Result<()> {
+/// What the records of a pack say.
+#[derive(Default)]
+struct Scanned {
+    /// The objects under the IDs that their bytes have.
+    intact: BTreeMap<CommitId, Entry>,
+    /// Those whose bytes have another ID than the one in front of them, under the latter: one of the two is
+    /// damaged. If the bytes are those of a commit, it is in `intact`, too.
+    entries: BTreeMap<CommitId, Entry>,
+    /// See [`Content`].
+    gaps: bool,
+}
+
+impl Scanned {
+    /// Adds the object with these `bytes` and what is in front of it; `false` if they are not those of a commit.
+    fn add(&mut self, entry: Entry, bytes: &[u8]) -> bool {
+        let id = CommitId(sha256(bytes));
+        if id != entry.id {
+            if decode_object(bytes).is_err() {
+                return false;
+            }
+            self.entries.entry(entry.id).or_insert(entry);
+        }
+        self.intact.entry(id).or_insert(Entry { id, ..entry });
+        true
+    }
+}
+
+fn scan_records(path: &Path, size: u64, found: &mut Scanned) -> io::Result<()> {
     let mut window = Window::new();
     let mut read = |at: u64, len: usize| window.read(path, at, len, size);
     // Where the records end, if the end of the file still tells that.
@@ -329,43 +362,50 @@ fn scan_records(
     }
     let end = limit.unwrap_or(size);
     const HEAD: usize = RECORD as usize + 8;
-    // The record at a place, as far as its head tells.
-    let entry_in = |at: u64, head: &[u8]| {
-        let entry = Entry {
+    let mut at = START;
+    let mut search = false; // Whether the last record did not lead to this one.
+    while at + HEAD as u64 <= end {
+        poll();
+        let head = read(at, HEAD)?;
+        let is_record = head[48..] == OBJECT_MAGIC[..];
+        let mut entry = Entry {
             id: CommitId(head[..32].try_into().expect("an ID")),
             time: number(&head[32..40]),
             len: number(&head[40..48]),
             at: at + RECORD,
         };
         let after = entry.at.checked_add(entry.len);
-        let fits = entry.len >= 8 && after.is_some_and(|after| after <= end);
-        (head[48..] == OBJECT_MAGIC[..] && fits).then_some(entry)
-    };
-    let mut at = START;
-    let mut search = false; // Whether the last record did not lead to this one.
-    while at + HEAD as u64 <= end {
-        poll();
-        let head = read(at, HEAD)?;
-        if let Some(entry) = entry_in(at, &head) {
-            let after = entry.at + entry.len;
+        if is_record
+            && entry.len >= 8
+            && let Some(after) = after.filter(|&after| after <= end)
+        {
+            let whole = found.add(entry, &read(entry.at, entry.len as usize)?);
             let leads_on = !search
                 && (after == end
                     || after + HEAD as u64 <= end && read(after + RECORD, 8)? == OBJECT_MAGIC[..]);
-            if leads_on || sha256(&read(entry.at, entry.len as usize)?) == entry.id.0 {
-                found.entry(entry.id).or_insert(entry);
-                *gaps |= search;
+            if whole {
+                found.gaps |= search;
                 (at, search) = (after, false);
                 continue;
             }
+            if leads_on {
+                // Damaged. (But its length can lead to a wrong place, so the search goes on inside of it.)
+                found.entries.entry(entry.id).or_insert(entry);
+                found.gaps = true;
+            }
         }
-        let first = found.keys().next();
-        if !search && limit.is_none() && first.is_some_and(|first| head[..32] == first.0[..]) {
-            return Ok(()); // The index begins here.
+        // The index begins here.
+        let is_first = |map: &BTreeMap<CommitId, Entry>| {
+            let first = map.keys().next();
+            first.is_some_and(|first| head[..32] == first.0[..])
+        };
+        if !search && limit.is_none() && (is_first(&found.intact) || is_first(&found.entries)) {
+            return Ok(());
         }
         search = true;
         // The next place where a record can be.
         let mut from = at + 1 + RECORD;
-        at = loop {
+        let next = loop {
             let len = (end.saturating_sub(from)).min(LONGEST as u64 / 2) as usize;
             if len < 8 {
                 break end;
@@ -376,8 +416,17 @@ fn scan_records(
             }
             from += len as u64 - 7;
         };
+        // If only the length is wrong, the object ends there.
+        if is_record && next >= entry.at + 8 {
+            entry.len = next - entry.at;
+            if found.add(entry, &read(entry.at, entry.len as usize)?) {
+                found.gaps = true;
+                search = false;
+            }
+        }
+        at = next;
     }
-    *gaps |= search || limit != Some(at);
+    found.gaps |= search || limit != Some(at);
     Ok(())
 }
 
@@ -474,9 +523,9 @@ impl Pack {
     }
 }
 
-/// The packs that a handle knows.
+/// The packs that a handle knows, if it has looked.
 #[derive(Default)]
-pub(super) struct Packs(Mutex<Arc<Vec<Pack>>>);
+pub(super) struct Packs(Mutex<Option<Arc<Vec<Pack>>>>);
 
 /// The copies of object `id` in `packs`, those outside of the trash first.
 pub(super) fn copies_in(packs: &[Pack], id: CommitId) -> Vec<(&Pack, Entry)> {
@@ -581,22 +630,31 @@ impl Repository {
         self.root.join("packs")
     }
 
-    fn known_packs(&self) -> Arc<Vec<Pack>> {
+    fn known_packs(&self) -> Option<Arc<Vec<Pack>>> {
         let known = self.packs.0.lock();
         known.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The packs that this handle has seen last, without a look for new ones.
+    pub(super) fn packs_at_hand(&self) -> Result<Arc<Vec<Pack>>> {
+        self.known_packs().map_or_else(|| self.current_packs(), Ok)
     }
 
     /// Reads everything about packs from the disk again when it is needed next.
     pub(super) fn forget_packs(&self) {
         let known = self.packs.0.lock();
-        *known.unwrap_or_else(PoisonError::into_inner) = Arc::default();
+        *known.unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// The names of the packs, and whether each is in the trash.
     fn list_packs(&self) -> Result<Vec<(String, bool)>> {
         let dir = self.packs_dir();
+        #[cfg(test)]
+        super::tests::LISTS.set(super::tests::LISTS.get() + 1);
         let mut before = None;
+        let mut turns = Turns::new();
         loop {
+            turns.go_on(&dir, "the packs change faster than they can be listed")?;
             let mut names = Vec::new();
             for (name, is_dir) in entries_in(&dir).map_err(|e| io_error(&dir, e))? {
                 let name = name.to_string_lossy();
@@ -621,9 +679,21 @@ impl Repository {
 
     /// The packs that there are now.
     pub(super) fn current_packs(&self) -> Result<Arc<Vec<Pack>>> {
+        let mut turns = Turns::new();
+        // What could not be opened, although it was in this list.
+        let mut failed: Option<(Vec<(String, bool)>, Error)> = None;
         'again: loop {
+            turns.go_on(
+                &self.packs_dir(),
+                "the packs change faster than they can be read",
+            )?;
             let names = self.list_packs()?;
-            let known = self.known_packs();
+            if let Some((before, e)) = failed.take()
+                && before == names
+            {
+                return Err(e);
+            }
+            let known = self.known_packs().unwrap_or_default();
             let is_known = |(pack, (name, trash)): (&Pack, &(String, bool))| {
                 pack.name == *name && pack.trash == *trash
             };
@@ -631,7 +701,7 @@ impl Repository {
                 return Ok(known);
             }
             let mut packs = Vec::with_capacity(names.len());
-            for (name, trash) in names {
+            for (name, trash) in names.iter().cloned() {
                 let path = self.packs_dir().join(&name).with_extension(EXTENSION);
                 let known = known.iter().find(|pack| pack.name == name);
                 let mut pack = Pack {
@@ -643,7 +713,10 @@ impl Repository {
                             match Content::open(&path) {
                                 Ok(content) => Arc::new(content),
                                 // Replaced or moved meanwhile.
-                                Err(Error::Io { .. }) if !path.exists() => continue 'again,
+                                Err(e @ Error::Io { .. }) if !path.exists() => {
+                                    failed = Some((names, e));
+                                    continue 'again;
+                                }
                                 Err(e) => return Err(e),
                             }
                         }
@@ -659,7 +732,7 @@ impl Repository {
             }
             let packs = Arc::new(packs);
             let known = self.packs.0.lock();
-            *known.unwrap_or_else(PoisonError::into_inner) = packs.clone();
+            *known.unwrap_or_else(PoisonError::into_inner) = Some(packs.clone());
             return Ok(packs);
         }
     }
@@ -667,7 +740,7 @@ impl Repository {
     /// Packs among which the copies of object `id` are: those that this handle knows if one of them holds it
     /// outside of the trash and is still there, otherwise all that there are.
     pub(super) fn packs_with(&self, id: CommitId) -> Result<Arc<Vec<Pack>>> {
-        let known = self.known_packs();
+        let known = self.known_packs().unwrap_or_default();
         let copies = copies_in(&known, id);
         if copies.first().is_some_and(|(p, _)| !p.trash) && copies.iter().all(|c| c.0.path.exists())
         {
@@ -709,7 +782,7 @@ impl Repository {
         }
         let dir = self.packs_dir();
         try_create_dirs(&dir, &self.root).map_err(|(at, e)| io_error(at, e))?;
-        let mut restarts = 0;
+        let mut turns = Turns::new();
         loop {
             let aside = Aside::new(); // Nothing stops this before it is known what to delete.
             let (tmp, file) = create_temp(&dir.join(EXTENSION)).map_err(|e| io_error(&dir, e))?;
@@ -744,10 +817,7 @@ impl Repository {
             let path = dir.join(name).with_extension(EXTENSION);
             match retrying(&tmp, || fs::rename(&tmp, &path)) {
                 Ok(()) => unfinished.0 = None,
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound && !tmp.exists() && restarts < 100 =>
-                {
-                    restarts += 1;
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !tmp.exists() && turns.again() => {
                     continue;
                 }
                 Err(e) => return Err(io_error(&path, e)),

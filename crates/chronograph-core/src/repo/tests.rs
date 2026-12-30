@@ -16,8 +16,11 @@ pub(super) enum Event {
 thread_local! {
     static EVENTS: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
     static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static UNDELETABLE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     pub(super) static FORCED_TEMP: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     static ON_STEP: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    /// How often the packs were listed.
+    pub(super) static LISTS: Cell<usize> = const { Cell::new(0) };
     pub(super) static LOOKS: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -68,6 +71,22 @@ pub(super) fn observe_sync(dir: &Path) -> io::Result<()> {
     }
     observe(Event::Synced(dir.to_path_buf()));
     Ok(())
+}
+
+/// Fails if the test wants the pack at `path` to stay.
+pub(super) fn may_delete(path: &Path) -> io::Result<()> {
+    match UNDELETABLE.with(|kept| kept.borrow().as_deref() == Some(path)) {
+        true => Err(io::Error::other("somebody has it open")),
+        false => Ok(()),
+    }
+}
+
+/// Runs `f` while the pack at `path` cannot be deleted, as if somebody had it open on Windows.
+pub(super) fn undeletable<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+    UNDELETABLE.with(|kept| *kept.borrow_mut() = Some(path.to_path_buf()));
+    let out = f();
+    UNDELETABLE.with(|kept| *kept.borrow_mut() = None);
+    out
 }
 
 /// Runs `f` and returns its result with the steps it took.
