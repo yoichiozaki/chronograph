@@ -502,6 +502,8 @@ defaults, but for the two of the first point; the stubs of both versions were co
 - `node_connectivity` and `minimum_node_cut` take at most `2n + δ²/4` flows for a directed graph, where `δ` is the
   least sum of a node's degrees; it was one for every pair of nodes without an edge. Of several smallest cuts,
   `minimum_node_cut` can return another one than before.
+- `node_connectivity`, `edge_connectivity` and `gomory_hu_tree` of a whole graph make the network for their flows once and not
+  for every pair of nodes. On graphs with 300 nodes the last two take 0.71 and 0.84 of the time. `minimum_spanning_forest` takes 0.91.
 - Rust: `StandingQuery::changes` returns the new `Error::IndexMismatch` for another query, formerly
   `Error::InvalidArgument`.
 - **A repository keeps both sides of a merge** ([semantics](docs/semantics.md#repositories);
