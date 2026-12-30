@@ -99,6 +99,7 @@ use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
+use crate::slots::{PerNode, Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NO_HANDLE, NamesView};
 use crate::version::{VersionId, descendant_path};
@@ -471,21 +472,21 @@ trait Marks {
     fn insert(&mut self, h: Handle, mark: Mark);
 }
 
-/// Marks in a dense array (whole-graph scans).
-struct DenseMarks(Vec<Mark>);
+/// Marks in an array (whole-graph scans).
+struct DenseMarks<S>(PerNode<S, Vec<Mark>>);
 
-impl Marks for DenseMarks {
+impl<S: Slots> Marks for DenseMarks<S> {
     #[inline]
     fn get(&self, h: Handle) -> Option<&Mark> {
-        self.0.get(h as usize).filter(|m| m.index != UNVISITED)
+        Some(&self.0[h]).filter(|m| m.index != UNVISITED)
     }
     #[inline]
     fn get_mut(&mut self, h: Handle) -> Option<&mut Mark> {
-        self.0.get_mut(h as usize).filter(|m| m.index != UNVISITED)
+        Some(&mut self.0[h]).filter(|m| m.index != UNVISITED)
     }
     #[inline]
     fn insert(&mut self, h: Handle, mark: Mark) {
-        self.0[h as usize] = mark;
+        self.0[h] = mark;
     }
 }
 
@@ -1376,9 +1377,18 @@ impl StrongComponents {
         ))
     }
 
-    fn full(snapshot: &Snapshot, policy: UpdatePolicy, mut stats: StrongStats) -> Self {
+    fn full(snapshot: &Snapshot, policy: UpdatePolicy, stats: StrongStats) -> Self {
+        with_slots!(snapshot.state(), slots => Self::full_in(slots, snapshot, policy, stats))
+    }
+
+    fn full_in(
+        slots: impl Slots,
+        snapshot: &Snapshot,
+        policy: UpdatePolicy,
+        mut stats: StrongStats,
+    ) -> Self {
         let state = snapshot.state();
-        let mut marks = DenseMarks(vec![Mark::UNVISITED; state.bound]);
+        let mut marks = DenseMarks(slots.array(Mark::UNVISITED));
         let mut self_loops = 0;
         let comps = scan(
             state,
@@ -1389,8 +1399,8 @@ impl StrongComponents {
             &mut self_loops,
         );
         let c = comps.len();
-        let mut dense = vec![Entry::vacant(); state.bound];
-        let mut trees = vec![Tree::vacant(); state.bound];
+        let mut dense = slots.array(Entry::vacant());
+        let mut trees = slots.array(Tree::vacant());
         let (mut exits, mut entries) = (PVec::new(), PVec::new());
         let mut copies = CopyStats::default();
         let mut nontrivial = 0;
@@ -1399,15 +1409,15 @@ impl StrongComponents {
             // The member that the scan entered the component by.
             let root = *comp.last().expect("components are nonempty");
             for &h in comp {
-                dense[h as usize] = Entry::member(root);
+                dense[h] = Entry::member(root);
             }
             let label = (c - 1 - i) as u64 * GAP;
             // `name_sets` replaces the root by the member with the smallest ID.
-            dense[root as usize] = Entry::root(root, comp.len() as u32, label, GAP);
+            dense[root] = Entry::root(root, comp.len() as u32, label, GAP);
             if comp.len() > 1 {
                 nontrivial += 1;
                 for &h in comp {
-                    trees[h as usize] = marks.0[h as usize].tree(h == root);
+                    trees[h] = marks.0[h].tree(h == root);
                 }
                 let (out, inc) = boundary(comp, &marks);
                 exits.set(root as usize, out, &mut copies);
@@ -1419,8 +1429,8 @@ impl StrongComponents {
             inner: Arc::new(StrongInner {
                 snapshot: snapshot.clone(),
                 policy,
-                dsu: PVec::from_dense(&dense),
-                trees: PVec::from_dense(&trees),
+                dsu: dense.into_trie(),
+                trees: trees.into_trie(),
                 exits,
                 entries,
                 count: c,

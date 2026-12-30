@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 use super::{CancelToken, Question};
 use crate::error::{Error, Result};
 
+#[cfg(test)]
+#[path = "watch.rs"]
+mod timing;
+
 /// The first look comes after this many polls, the following ones after more and more of them.
 const FIRST: u32 = 16;
 /// The most polls between two looks. More would hardly be cheaper, and the steps of a computation
@@ -164,6 +168,15 @@ pub(crate) fn check() {
     poll_by(usize::MAX);
 }
 
+/// [`check`], and the program around a computation is asked for certain, not only if its question is
+/// due: for the moment before something that cannot be taken back.
+pub(crate) fn last_look() {
+    if in_use() && !std::thread::panicking() {
+        Aside::new().ask(|_| true);
+        check();
+    }
+}
+
 /// The next poll looks at the tokens, unless a [`Ticker`] counts it.
 pub(super) fn look_next() {
     if in_use() {
@@ -253,6 +266,40 @@ impl Aside {
         });
         Some((scopes, before))
     }
+
+    fn scopes(&mut self) -> impl Iterator<Item = &mut Scope> {
+        self.0.iter_mut().flat_map(|(scopes, _)| &mut scopes.open)
+    }
+
+    /// Asks the questions for which `is_due` holds. Whoever answers may use the library, so the scopes
+    /// are not those of the thread meanwhile.
+    fn ask(&mut self, is_due: impl Fn(Option<Instant>) -> bool) {
+        for scope in self.scopes() {
+            let Some((pause, go_on)) = &scope.question else {
+                continue;
+            };
+            if !is_due(scope.due) {
+                continue;
+            }
+            let begin = Instant::now();
+            if !go_on() {
+                scope.token.cancel();
+            }
+            let end = Instant::now();
+            // The answers may take a twentieth of the time, unless that makes them too rare.
+            let rest = (20 * (end - begin)).min(pause.saturating_mul(4));
+            scope.due = end.checked_add(rest.max(*pause));
+        }
+    }
+
+    /// [`last_look`] where the stack must not be unwound, because something has to be cleaned up: an
+    /// error if a scope has to stop, which it does at the next [`check`] after this is dropped.
+    pub(crate) fn last_look(&mut self) -> Result<()> {
+        self.ask(|_| true);
+        let now = Instant::now();
+        let stopped = self.scopes().find_map(|scope| scope.token.stopped(|| now));
+        stopped.map_or(Ok(()), |timed_out| Err(Error::Cancelled { timed_out }))
+    }
 }
 
 impl Drop for Aside {
@@ -331,7 +378,7 @@ fn look() -> u32 {
     }
     let mut now = Instant::now();
     if stop_or_ask(now) {
-        ask(now);
+        Aside::new().ask(|due| due.is_some_and(|at| at <= now));
         now = Instant::now();
         stop_or_ask(now);
     }
@@ -367,28 +414,6 @@ fn stop_or_ask(now: Instant) -> bool {
         Ok(due)
     });
     stop.unwrap_or_else(|stop| resume_unwind(Box::new(stop)))
-}
-
-/// Asks the questions that are due, without the scopes of this thread, because whoever answers
-/// may use the library.
-fn ask(now: Instant) {
-    let mut aside = Aside::new();
-    for scope in aside.0.iter_mut().flat_map(|(scopes, _)| &mut scopes.open) {
-        let Some((pause, go_on)) = &scope.question else {
-            continue;
-        };
-        if scope.due.is_none_or(|at| at > now) {
-            continue;
-        }
-        let begin = Instant::now();
-        if !go_on() {
-            scope.token.cancel();
-        }
-        let end = Instant::now();
-        // The answers may take a twentieth of the time, unless that makes them too rare.
-        let rest = (20 * (end - begin)).min(pause.saturating_mul(4));
-        scope.due = end.checked_add(rest.max(*pause));
-    }
 }
 
 /// A way to stop a computation at a certain poll, for tests.

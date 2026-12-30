@@ -35,6 +35,18 @@ pub(crate) struct SparqlConstraint {
 }
 
 impl SparqlConstraint {
+    pub(crate) fn reads_shapes(&self) -> bool {
+        self.query.binds("shapesGraph")
+    }
+
+    pub(crate) fn bind_shape(&mut self, shape: &Arc<str>, graph: &Arc<str>) {
+        for (name, term) in [("currentShape", shape), ("shapesGraph", graph)] {
+            if self.query.binds(name) {
+                self.parameters.push((name.into(), term.clone()));
+            }
+        }
+    }
+
     /// The query and where the values of its pre-bound variables come from: `focus` and `value` are
     /// the states of the focus node and of the value nodes.
     pub(crate) fn origins(&self, focus: u32, value: u32) -> (&Prebound, Vec<(Arc<str>, Origin)>) {
@@ -461,6 +473,30 @@ fn unmarked(id: &str) -> Option<Arc<str>> {
     with_labels(id, &mut own).map(Arc::from)
 }
 
+/// A named graph of the query dataset, separate from the data even when their names coincide.
+pub(crate) struct ShapesGraph {
+    pub(crate) name: Arc<str>,
+    triples: Arc<[[Arc<str>; 3]]>,
+    shared: Shared,
+}
+
+impl ShapesGraph {
+    pub(crate) fn range(&self, subject: Option<&str>) -> std::ops::Range<usize> {
+        let Some(id) = subject else {
+            return 0..self.triples.len();
+        };
+        let plain = unmarked(id);
+        let s = plain.as_deref().unwrap_or(id);
+        self.triples.partition_point(|t| &*t[0] < s)..self.triples.partition_point(|t| &*t[0] <= s)
+    }
+
+    pub(crate) fn triple(&self, at: usize) -> [Arc<str>; 3] {
+        self.triples[at]
+            .each_ref()
+            .map(|id| marked(id, &self.shared).unwrap_or_else(|| id.clone()))
+    }
+}
+
 /// A solution, as the rules for results see it: the values by name.
 struct Solution<'a> {
     names: &'a [Arc<str>],
@@ -556,7 +592,12 @@ impl Eval<'_, '_> {
         }
         let results = self.try_query(c, shape, focus, values);
         results.unwrap_or_else(|e| {
-            self.error = Some(e);
+            self.error = Some(match e {
+                Error::LimitExceeded(message) => {
+                    Error::LimitExceeded(format!("at the shape {}: {message}", shape.node))
+                }
+                other => other,
+            });
             Vec::new()
         })
     }
@@ -570,13 +611,24 @@ impl Eval<'_, '_> {
     ) -> Result<Vec<ValidationResult>> {
         let runner = match &mut self.runner {
             Some(r) => r,
-            none => none.insert(self.data.runner()?),
+            none => {
+                let mut runner = self.data.runner()?;
+                runner.set_max_solutions(self.max_solutions);
+                if let Some(graph) = &self.c.graph {
+                    runner.set_shapes(ShapesGraph {
+                        name: graph.name.clone(),
+                        triples: graph.triples.clone(),
+                        shared: self.shared.clone(),
+                    });
+                }
+                none.insert(runner)
+            }
         };
         let before = runner.work();
         let this: Arc<str> = "this".into();
         let mut out = Vec::new();
         let mut given = c.parameters.clone();
-        let mut any_marked = false;
+        let mut any_marked = c.reads_shapes();
         for (_, v) in &mut given {
             if let Some(new) = marked(v, self.shared) {
                 *v = new;

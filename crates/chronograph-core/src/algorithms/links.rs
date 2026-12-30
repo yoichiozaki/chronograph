@@ -11,8 +11,8 @@ use super::frozen::Frozen;
 use super::operators::{complement_edges, missing_pairs};
 use super::portable::ln;
 use super::search::INF;
-use super::{NodeMap, check_memory, check_probability, require_undirected, square, to_ids, to_map};
-use crate::cancel;
+use super::{NodeMap, check_memory, check_probability, require_undirected, to_ids, to_map};
+use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -71,15 +71,16 @@ fn common_list(g: &Frozen, u: usize, v: usize) -> impl Iterator<Item = usize> + 
 fn score_pairs(
     snapshot: &Snapshot,
     pairs: Option<&[(&str, &str)]>,
-    score: impl Fn(&Frozen, usize, usize) -> f64,
+    score: impl Fn(&Frozen, usize, usize) -> Result<f64>,
 ) -> Result<Vec<ScoredPair>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let pairs = pairs_of(&g, pairs, size_of::<ScoredPair>())?;
-    let scored = pairs
-        .into_iter()
-        .map(|(u, v)| (g.id(u), g.id(v), score(&g, u, v)));
-    Ok(cancel::collect(scored))
+    let mut scored = Large::new(Vec::with_capacity(pairs.len()));
+    for (u, v) in pairs {
+        scored.push((g.id(u), g.id(v), score(&g, u, v)?));
+    }
+    Ok(scored.into_inner())
 }
 
 /// Common neighbors of `u` and `v` (excluding `u` and `v`), sorted. Undirected graphs only.
@@ -104,23 +105,33 @@ pub fn jaccard_coefficient(
             union -= 1;
             common += usize::from(w != u && w != v);
         }
-        if union == 0 {
+        Ok(if union == 0 {
             0.0
         } else {
             common as f64 / union as f64
-        }
+        })
     })
 }
 
-/// Adamic–Adar index: the sum of `1 / ln(degree)` over common neighbors.
+/// Adamic–Adar index: the sum of `1 / ln(degree)` over common neighbors. `InvalidArgument` for a pair
+/// `(u, u)` if `u` has a neighbor of degree 1, for which `1 / ln(1)` is undefined.
 pub fn adamic_adar_index(
     snapshot: &Snapshot,
     pairs: Option<&[(&str, &str)]>,
 ) -> Result<Vec<ScoredPair>> {
     score_pairs(snapshot, pairs, |g, u, v| {
-        common_list(g, u, v)
-            .map(|w| 1.0 / ln(g.degree(w) as f64))
-            .sum()
+        let mut sum = 0.0;
+        for w in common_list(g, u, v) {
+            let degree = g.degree(w);
+            if degree < 2 {
+                return Err(Error::InvalidArgument(format!(
+                    "the Adamic-Adar index of {:?} with itself is undefined: its neighbor {:?} has degree 1",
+                    &*g.ids[u], &*g.ids[w]
+                )));
+            }
+            sum += 1.0 / ln(degree as f64);
+        }
+        Ok(sum)
     })
 }
 
@@ -130,7 +141,11 @@ pub fn resource_allocation_index(
     pairs: Option<&[(&str, &str)]>,
 ) -> Result<Vec<ScoredPair>> {
     score_pairs(snapshot, pairs, |g, u, v| {
-        common_list(g, u, v).map(|w| 1.0 / g.degree(w) as f64).sum()
+        // An empty sum is -0.0.
+        Ok(common_list(g, u, v)
+            .map(|w| 1.0 / g.degree(w) as f64)
+            .sum::<f64>()
+            + 0.0)
     })
 }
 
@@ -140,7 +155,7 @@ pub fn preferential_attachment(
     pairs: Option<&[(&str, &str)]>,
 ) -> Result<Vec<ScoredPair>> {
     score_pairs(snapshot, pairs, |g, u, v| {
-        degree_product(g.degree(u), g.degree(v))
+        Ok(degree_product(g.degree(u), g.degree(v)))
     })
 }
 
@@ -236,7 +251,8 @@ pub fn common_neighbor_centrality(
 /// `s(u, v) = C / (|I(u)| |I(v)|) * sum over a in I(u), b in I(v) of s(a, b)`, where `I` are the
 /// in-neighbors (neighbors if undirected) and `C` the importance factor. Jacobi iteration
 /// until every entry changes by at most `tolerance * (1 + |old|)`; with `weighted` each
-/// in-neighbor counts by its edge weight instead of 1. `O(n m)` per iteration, `O(n^2)` memory.
+/// in-neighbor counts by its edge weight instead of 1. `O(k m)` per iteration and `O(k^2)` memory
+/// for the `k` nodes with edges, and `O(n^2)` for the result.
 pub fn simrank_similarity(
     snapshot: &Snapshot,
     importance_factor: f64,
@@ -244,33 +260,106 @@ pub fn simrank_similarity(
     tolerance: f64,
     weighted: bool,
 ) -> Result<NodeMap<NodeMap<f64>>> {
+    simrank_similarity_of(
+        snapshot,
+        None,
+        None,
+        importance_factor,
+        max_iterations,
+        tolerance,
+        weighted,
+    )
+}
+
+/// The row of `source`, the column of `target`, or where both meet, of [`simrank_similarity`]. The
+/// iteration is that of all pairs, but the result holds only what is asked for.
+pub fn simrank_similarity_of(
+    snapshot: &Snapshot,
+    source: Option<&str>,
+    target: Option<&str>,
+    importance_factor: f64,
+    max_iterations: u32,
+    tolerance: f64,
+    weighted: bool,
+) -> Result<NodeMap<NodeMap<f64>>> {
+    let g = snapshot.frozen();
+    let asked = |id: Option<&str>| -> Result<std::ops::Range<usize>> {
+        Ok(match id {
+            Some(id) => {
+                let v = g.index(id)?;
+                v..v + 1
+            }
+            None => 0..g.n(),
+        })
+    };
+    let (rows, columns) = (asked(source)?, asked(target)?);
     check_probability("importance_factor", importance_factor)?;
     super::check_positive("tolerance", tolerance)?;
     let close = |old: f64, new: f64| (new - old).abs() <= tolerance * (1.0 + old.abs());
-    let sim = simrank(snapshot, importance_factor, max_iterations, weighted, close)?;
-    let sim = sim.ok_or(Error::NoConvergence(max_iterations))?;
-    let g = snapshot.frozen();
-    let n = g.n();
-    Ok(to_map(
+    let found = simrank(
         &g,
-        (0..n).map(|u| (u, to_map(&g, (0..n).map(|v| (v, sim[u * n + v]))))),
-    ))
+        (rows.len(), columns.len()),
+        importance_factor,
+        max_iterations,
+        weighted,
+        close,
+    )?;
+    let found = found.ok_or(Error::NoConvergence(max_iterations))?;
+    let mut out = Large::new(NodeMap::new());
+    for u in rows {
+        let row = columns.clone().map(|v| (v, found.between(u, v)));
+        out.insert(g.id(u), to_map(&g, row));
+    }
+    Ok(out.into_inner())
 }
 
-/// The similarities of [`simrank_similarity`] as the rows of a matrix, once `close` holds for every old and new
-/// value. None if that takes more iterations.
+/// What [`simrank`] finds: a matrix for the nodes that have edges.
+pub(super) struct Similarities {
+    /// The row of each node, `usize::MAX` without edges.
+    place: Vec<usize>,
+    rows: usize,
+    values: Vec<f64>,
+}
+
+impl Similarities {
+    /// A node without edges is similar to itself only.
+    pub(super) fn between(&self, u: usize, v: usize) -> f64 {
+        match (self.place[u], self.place[v]) {
+            _ if u == v => 1.0,
+            (usize::MAX, _) | (_, usize::MAX) => 0.0,
+            (a, b) => self.values[a * self.rows + b],
+        }
+    }
+}
+
+/// The similarities of [`simrank_similarity`], once `close` holds for every old and new value. None if
+/// that takes more iterations. There has to be memory for a result with as many rows and columns as
+/// `result` says, too.
 pub(super) fn simrank(
-    snapshot: &Snapshot,
+    g: &Frozen,
+    result: (usize, usize),
     importance_factor: f64,
     max_iterations: u32,
     weighted: bool,
     close: impl Fn(f64, f64) -> bool,
-) -> Result<Option<Vec<f64>>> {
-    let g = snapshot.frozen();
+) -> Result<Option<Similarities>> {
     let n = g.n();
-    // Normalized in-weights per node: a node's in-neighbors and their shares.
-    let shares: Vec<Vec<(usize, f64)>> = (0..n)
-        .map(|v| {
+    let active: Vec<usize> = (0..n).filter(|&v| g.degree(v) > 0).collect();
+    let k = active.len();
+    let mut place = vec![usize::MAX; n];
+    for (i, &v) in active.iter().enumerate() {
+        place[v] = i;
+    }
+    let (rows, columns) = result;
+    let bytes = rows as u128 * columns as u128 * size_of::<(Arc<str>, f64)>() as u128;
+    check_memory(
+        bytes.saturating_add(3 * size_of::<f64>() as u128 * k as u128 * k as u128),
+        format_args!("the similarity of {k} nodes with edges, for {rows} x {columns} pairs,"),
+    )?;
+    // Normalized in-weights per active node: its in-neighbors and their shares.
+    let shares: Vec<Vec<(usize, f64)>> = active
+        .iter()
+        .map(|&v| {
             let (from, ws) = g.adj(v, g.directed);
             let total: f64 = if weighted {
                 ws.iter().map(|&w| w as f64).sum()
@@ -282,48 +371,51 @@ pub(super) fn simrank(
             }
             from.iter()
                 .zip(ws)
-                .map(|(&u, &w)| (u as usize, if weighted { w as f64 } else { 1.0 } / total))
+                .map(|(&u, &w)| {
+                    let weight = if weighted { w as f64 } else { 1.0 };
+                    (place[u as usize], weight / total)
+                })
                 .collect()
         })
         .collect();
-    let mut sim = square(n, 0.0f64, 3)?;
-    for v in 0..n {
-        sim[v * n + v] = 1.0;
+    let mut sim = vec![0.0f64; k * k];
+    for v in 0..k {
+        sim[v * k + v] = 1.0;
     }
-    let mut tmp = vec![0.0f64; n * n];
-    let mut next = vec![0.0f64; n * n];
-    if n == 0 {
-        return Ok(Some(sim));
-    }
+    let mut tmp = vec![0.0f64; k * k];
+    let mut next = vec![0.0f64; k * k];
+    let mut settled = n == 0;
     for _ in 0..max_iterations {
+        if settled {
+            break;
+        }
         // tmp[a][v] = sum over b in I(v) of share(b) * sim[a][b]
-        for a in 0..n {
-            let row = &sim[a * n..(a + 1) * n];
-            for v in 0..n {
+        for a in 0..k {
+            let row = &sim[a * k..(a + 1) * k];
+            for v in 0..k {
                 g.tick_by(1 + shares[v].len() / 64);
-                tmp[a * n + v] = shares[v].iter().map(|&(b, s)| s * row[b]).sum();
+                tmp[a * k + v] = shares[v].iter().map(|&(b, s)| s * row[b]).sum();
             }
         }
         // next[u][v] = C * sum over a in I(u) of share(a) * tmp[a][v]
-        for u in 0..n {
-            for v in 0..n {
+        for u in 0..k {
+            for v in 0..k {
                 g.tick_by(1 + shares[u].len() / 16);
-                next[u * n + v] = if u == v {
+                next[u * k + v] = if u == v {
                     1.0
                 } else {
-                    importance_factor
-                        * shares[u]
-                            .iter()
-                            .map(|&(a, s)| s * tmp[a * n + v])
-                            .sum::<f64>()
+                    let sum: f64 = shares[u].iter().map(|&(a, s)| s * tmp[a * k + v]).sum();
+                    // An empty sum is -0.0.
+                    importance_factor * sum + 0.0
                 };
             }
         }
-        let settled = sim.iter().zip(&next).all(|(&old, &new)| close(old, new));
+        settled = sim.iter().zip(&next).all(|(&old, &new)| close(old, new));
         std::mem::swap(&mut sim, &mut next);
-        if settled {
-            return Ok(Some(sim));
-        }
     }
-    Ok(None)
+    Ok(settled.then_some(Similarities {
+        place,
+        rows: k,
+        values: sim,
+    }))
 }

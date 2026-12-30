@@ -20,6 +20,7 @@ use chronograph_core::{
     AttrTarget, Attrs, Conflict, Error, ErrorKind, GraphDiff, Resolution, Value,
 };
 
+use crate::args::Args;
 use crate::json::{Json, obj};
 
 /// Largest integer JavaScript represents exactly (`Number.MAX_SAFE_INTEGER`).
@@ -93,6 +94,10 @@ impl From<Error> for ApiError {
     fn from(e: Error) -> Self {
         let message = e.to_string();
         let kind = kind_name(e.kind());
+        let e = match e {
+            Error::AtVersion { source, .. } => *source,
+            e => e,
+        };
         let (name, details): (&'static str, Vec<(&'static str, Json)>) = match &e {
             Error::NodeNotFound(n) => ("NodeNotFoundError", vec![("node", Json::Str(n.clone()))]),
             Error::EdgeNotFound(u, v) => ("EdgeNotFoundError", vec![("edge", pair(u, v))]),
@@ -260,12 +265,10 @@ fn conflict_json(c: &Conflict) -> Json {
 
 /// What tells a conflict from the others: these fields of [`conflict_json`], as text.
 fn conflict_name(of: &Json) -> String {
-    let fields = ["kind", "edge", "node", "key"].map(|key| match of {
-        Json::Obj(entries) => {
-            let found = entries.iter().find(|(k, _)| k == key);
-            found.map_or(Json::Null, |(_, value)| value.clone())
-        }
-        _ => Json::Null,
+    let entries = dict(of).expect("a conflict is an object");
+    let fields = ["kind", "edge", "node", "key"].map(|key| {
+        let found = entries.iter().find(|(k, _)| k == key);
+        found.map_or(Json::Null, |(_, value)| value.clone())
     });
     Json::Arr(fields.into()).to_text()
 }
@@ -280,27 +283,71 @@ impl Decisions {
         let mut out = HashMap::new();
         for (i, item) in items.iter().enumerate() {
             let what = format!("resolve[{i}]");
-            let Json::Obj(entries) = item else {
-                return Err(ApiError::request(format!("{what} must be an object")));
+            let a = Args::new(item, &what)?;
+            let kind = a.str("kind")?;
+            let edge = || {
+                if a.strings("edge")?.len() != 2 {
+                    return Err(ApiError::request(format!(
+                        "{what}.edge must hold two node IDs"
+                    )));
+                }
+                Ok(())
             };
-            let get = |key: &str| entries.iter().find(|(k, _)| k == key).map(|(_, v)| v);
-            let resolution = match (get("take"), get("value")) {
-                (Some(Json::Str(side)), None) if side == "ours" => Resolution::Ours,
-                (Some(Json::Str(side)), None) if side == "theirs" => Resolution::Theirs,
-                (None, Some(value)) => {
-                    let is_edge = matches!(get("kind"), Some(Json::Str(kind)) if kind == "edge");
-                    match value {
-                        Json::Null if is_edge => Resolution::Weight(None),
-                        value if is_edge => Resolution::Weight(Some(weight(value, &what)?)),
-                        value => Resolution::Value(opt_value_in(value, &what)?),
+            match kind {
+                "edge" => edge()?,
+                "node_in_use" => {
+                    a.str("node")?;
+                    a.opt_pairs("edges")?;
+                }
+                "missing_endpoint" => {
+                    a.str("node")?;
+                    edge()?;
+                }
+                "attribute" | "missing_attribute_target" | "attributes_in_use" => {
+                    if a.read("node").is_some() {
+                        a.str("node")?;
+                    } else {
+                        edge()?;
+                    }
+                    if kind == "attributes_in_use" {
+                        a.opt_strings("keys")?;
+                    } else {
+                        a.str("key")?;
                     }
                 }
+                _ => {
+                    return Err(ApiError::request(format!(
+                        "{what}: unknown conflict kind {kind:?}"
+                    )));
+                }
+            }
+            a.opt_str("message")?;
+            let settle = |value: &Json, field: &str| match kind {
+                "edge" => Ok(Resolution::Weight(match value {
+                    Json::Null => None,
+                    _ => Some(weight(value, field)?),
+                })),
+                "attribute" => Ok(Resolution::Value(opt_value_in(value, field)?)),
+                _ => Err(ApiError::request(format!("{field} cannot settle {kind}"))),
+            };
+            if matches!(kind, "edge" | "attribute") {
+                for field in ["base", "ours", "theirs"] {
+                    if let Some(value) = a.opt(field) {
+                        settle(value, &a.field(field))?;
+                    }
+                }
+            }
+            let resolution = match (a.read("take"), a.read("value")) {
+                (Some(Json::Str(side)), None) if side == "ours" => Resolution::Ours,
+                (Some(Json::Str(side)), None) if side == "theirs" => Resolution::Theirs,
+                (None, Some(value)) => settle(value, &a.field("value"))?,
                 _ => {
                     return Err(ApiError::request(format!(
                         "{what} needs \"take\" (\"ours\" or \"theirs\") or \"value\""
                     )));
                 }
             };
+            a.finish()?;
             if out.insert(conflict_name(item), resolution).is_some() {
                 return Err(ApiError::request(format!(
                     "{what} decides about a conflict of an earlier entry"
@@ -351,7 +398,7 @@ pub(crate) fn float(x: f64) -> Json {
 }
 
 /// The single tag key of a one-entry object, if any.
-fn tag(entries: &[(String, Json)]) -> Option<(&str, &Json)> {
+pub(crate) fn tag(entries: &[(String, Json)]) -> Option<(&str, &Json)> {
     match entries {
         [(key, value)] if TAGS.contains(&key.as_str()) => Some((key.as_str(), value)),
         _ => None,
@@ -371,38 +418,44 @@ pub(crate) fn type_name(j: &Json) -> &'static str {
     }
 }
 
+/// The digits of the `$int` tag, a canonical decimal integer of any size; `None` when `j` is
+/// something else.
+pub(crate) fn int_tag<'a>(j: &'a Json, what: &str) -> Result<Option<&'a str>, ApiError> {
+    let Json::Obj(entries) = j else {
+        return Ok(None);
+    };
+    match tag(entries) {
+        Some(("$int", Json::Str(digits))) if is_decimal(digits) => Ok(Some(digits)),
+        Some(("$int", Json::Str(digits))) => Err(ApiError::request(format!(
+            "{what}: invalid $int {digits:?}"
+        ))),
+        Some(("$int", held)) => Err(ApiError::request(format!(
+            "{what}: $int must hold a string, not {}",
+            type_name(held)
+        ))),
+        _ => Ok(None),
+    }
+}
+
 /// Reads an integer: a JSON integer or the `$int` tag. Floats, even integral ones, and other
 /// types are rejected so that `3.5` or `true` never becomes a weight.
 pub(crate) fn read_int(j: &Json, what: &str) -> Result<i128, ApiError> {
     match j {
         Json::Int(i) => Ok(*i),
-        Json::Obj(entries) => match tag(entries) {
-            Some(("$int", Json::Str(digits))) if is_decimal(digits) => {
-                digits.parse().map_err(|_| {
-                    ApiError::request(format!("{what}: integer {digits} is out of range"))
-                })
-            }
-            Some(("$int", Json::Str(digits))) => Err(ApiError::request(format!(
-                "{what}: invalid $int {digits:?}"
-            ))),
-            Some(("$int", held)) => Err(ApiError::request(format!(
-                "{what}: $int must hold a string, not {}",
-                type_name(held)
-            ))),
-            _ => Err(ApiError::request(format!(
+        other => match int_tag(other, what)? {
+            Some(digits) => digits.parse().map_err(|_| {
+                ApiError::request(format!("{what}: integer {digits} is out of range"))
+            }),
+            None => Err(ApiError::request(format!(
                 "{what} must be an integer, not {}",
-                type_name(j)
+                type_name(other)
             ))),
         },
-        other => Err(ApiError::request(format!(
-            "{what} must be an integer, not {}",
-            other.type_name()
-        ))),
     }
 }
 
 /// Whether `s` is a canonical decimal integer: optional `-`, no leading zeros, no `-0`.
-pub(crate) fn is_decimal(s: &str) -> bool {
+fn is_decimal(s: &str) -> bool {
     let digits = s.strip_prefix('-').unwrap_or(s);
     !digits.is_empty()
         && digits.bytes().all(|b| b.is_ascii_digit())
@@ -418,11 +471,8 @@ pub(crate) fn read_u128(j: &Json, what: &str) -> Result<u128, ApiError> {
             "{what} must be an unsigned 128-bit integer, not {value}"
         ))
     };
-    if let Json::Obj(entries) = j
-        && let Some(("$int", Json::Str(digits))) = tag(entries)
-        && is_decimal(digits)
-    {
-        return digits.parse::<u128>().map_err(|_| out_of_range(digits));
+    if let Some(digits) = int_tag(j, what)? {
+        return digits.parse::<u128>().map_err(|_| out_of_range(&digits));
     }
     let i = read_int(j, what)?;
     u128::try_from(i).map_err(|_| out_of_range(&i))
@@ -431,22 +481,21 @@ pub(crate) fn read_u128(j: &Json, what: &str) -> Result<u128, ApiError> {
 /// Reads a float: any JSON number or the `$float` tag (integers, including `$int` tags of any
 /// size, convert to the nearest float).
 pub(crate) fn read_float(j: &Json, what: &str) -> Result<f64, ApiError> {
+    // JavaScript sends integral numbers beyond 2^53 as their exact integers, which can exceed the
+    // i128 range of integer fields (1e300 is an integral double).
+    if let Some(digits) = int_tag(j, what)? {
+        return digits
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| ApiError::request(format!("{what}: integer {digits} is out of range")));
+    }
     match j {
         Json::Float(x) => Ok(*x),
         Json::Int(i) => Ok(*i as f64),
         Json::Obj(entries) => match tag(entries) {
             Some(("$float", Json::Str(s))) => parse_special_float(s)
                 .ok_or_else(|| ApiError::request(format!("{what}: invalid $float {s:?}"))),
-            // JavaScript sends integral numbers beyond 2^53 as their exact integers, which can
-            // exceed the i128 range of integer fields (1e300 is an integral double).
-            Some(("$int", Json::Str(digits))) if is_decimal(digits) => digits
-                .parse::<f64>()
-                .ok()
-                .filter(|x| x.is_finite())
-                .ok_or_else(|| {
-                    ApiError::request(format!("{what}: integer {digits} is out of range"))
-                }),
-            Some(("$int", _)) => read_int(j, what).map(|i| i as f64),
             _ => Err(ApiError::request(format!(
                 "{what} must be a number, not an object"
             ))),
@@ -508,7 +557,11 @@ pub(crate) type WriteValue = fn(&Value) -> Json;
 
 /// An attribute map as a JSON object, escaped with `$map` when its only key is a tag name.
 pub(crate) fn map_json(map: &Attrs, write: WriteValue) -> Json {
-    let entries: Vec<(String, Json)> = map.iter().map(|(k, v)| (k.to_string(), write(v))).collect();
+    escaped(map.iter().map(|(k, v)| (k.to_string(), write(v))).collect())
+}
+
+/// An object whose keys are the caller's, escaped with `$map` when its only key is a tag name.
+pub(crate) fn escaped(entries: Vec<(String, Json)>) -> Json {
     if tag(&entries).is_some() {
         obj([("$map", Json::Obj(entries))])
     } else {

@@ -5,10 +5,11 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 
 use chronograph_core::{
-    CommitId, Error, Graph, Remote, RemoteRepository, Repository, RepositoryServer, ServerOptions,
-    Snapshot, merge, revert,
+    CommitId, Error, GcOptions, Graph, Remote, RemoteRepository, Repository, RepositoryServer,
+    ServerOptions, Snapshot, merge, revert,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -497,7 +498,7 @@ fn a_push_names_the_nested_refs_that_are_in_the_way() {
         mine.publish(here, &base(), None).unwrap();
         let before = origin.refs().unwrap();
         let place = |pushed: Result<CommitId, Error>| match pushed {
-            Err(Error::Io { path, message }) => {
+            Err(Error::Io { path, message, .. }) => {
                 assert_eq!(message, expected);
                 path
             }
@@ -891,6 +892,41 @@ fn batch_requests_are_bounded_and_checked() {
     server.stop();
 }
 
+/// The age of a commit protects it between its upload and the move of a ref to it.
+#[test]
+fn an_upload_of_a_commit_that_is_there_renews_its_age() {
+    let tmp = TempDir::new();
+    let (server, _, id) = serve(&tmp, None);
+    let origin = Repository::open(tmp.join("origin")).unwrap();
+    origin.update_ref("main", None, Some(id)).unwrap();
+    let hex = id.to_string();
+    let file = tmp.join("origin").join("objects");
+    let file = file.join(&hex[..2]).join(&hex[2..]);
+    let object = std::fs::read(&file).unwrap();
+    let mut frame: Vec<u8> = (0..64)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    frame.extend((object.len() as u64).to_le_bytes());
+    frame.extend(&object);
+    let hour = GcOptions::new()
+        .with_min_age(Duration::from_secs(3600))
+        .with_dry_run(true);
+    let one = format!("PUT /objects/{id}");
+    for (what, body) in [(one.as_str(), &object), ("POST /objects", &frame)] {
+        let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        handle.set_modified(old).unwrap();
+        drop(handle);
+        assert_eq!(origin.gc(&hour).unwrap().recent, 0, "{what}");
+        let head = format!("{what} HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len());
+        let (status, answer) = raw(server.local_addr(), &[head.as_bytes(), body].concat());
+        assert!(matches!(status, 200 | 201), "{what}: {status} {answer}");
+        assert_eq!(origin.gc(&hour).unwrap().recent, 1, "{what}");
+    }
+    server.stop();
+}
+
 #[test]
 fn listings_that_lead_in_circles_are_detected() {
     let tmp = TempDir::new();
@@ -1013,6 +1049,79 @@ fn a_dishonest_history_listing_is_detected() {
     let requests = done.join().unwrap();
     assert!(requests[1].starts_with("GET /chain/"), "{requests:?}");
     assert!(!local.contains(tip), "nothing was stored");
+}
+
+#[test]
+fn a_push_whose_reply_was_lost_can_already_be_in_the_history() {
+    let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    let tip = CommitId::from_str(&"cd".repeat(32)).unwrap();
+    let parent = CommitId::from_str(&"ef".repeat(32)).unwrap();
+    for merged in [true, false] {
+        let (url, done) = mock(3, move |i, s| {
+            let head = head_of(s);
+            if i < 2 {
+                assert_eq!(drain_body(s, &head), id.to_string().as_bytes());
+                if i == 1 {
+                    reply(
+                        s,
+                        "409 Conflict",
+                        &format!("NotFastForward\nmain\n{tip}\n{id}"),
+                    );
+                }
+            } else {
+                assert!(head.starts_with(&format!("GET /chain/{tip}/")));
+                let page = if merged {
+                    format!("{tip} {parent} {id}\n{parent}\n{id}\n")
+                } else {
+                    format!("{tip} {parent}\n{parent}\n")
+                };
+                reply(s, "200 OK", &page);
+            }
+            head
+        });
+        let remote = RemoteRepository::new(&url).unwrap();
+        let result = remote.remote_fast_forward("main", id);
+        if merged {
+            assert_eq!(result.unwrap(), id);
+        } else {
+            assert!(matches!(result, Err(Error::NotFastForward { .. })));
+        }
+        done.join().unwrap();
+    }
+}
+
+#[test]
+fn a_push_must_acknowledge_the_id_sent() {
+    let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    let (url, done) = mock(1, |_, s| {
+        let head = head_of(s);
+        drain_body(s, &head);
+        reply(s, "200 OK", &"cd".repeat(32));
+        head
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    assert!(matches!(
+        remote.remote_fast_forward("main", id),
+        Err(Error::Io { .. })
+    ));
+    done.join().unwrap();
+}
+
+#[test]
+fn only_response_headers_may_lack_a_colon() {
+    let headers = "ignored\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n";
+    let remote = answer(1, format!("HTTP/1.1 200 OK\r\n{headers}"));
+    assert!(remote.remote_refs().unwrap().is_empty());
+    let tmp = TempDir::new();
+    let (server, _, _) = serve(&tmp, None);
+    assert_eq!(
+        raw(
+            server.local_addr(),
+            format!("GET /refs HTTP/1.1\r\n{headers}").as_bytes()
+        )
+        .0,
+        400
+    );
 }
 
 #[test]
@@ -1321,7 +1430,7 @@ fn unexpected_successful_replies_are_transport_errors() {
     ];
     for (what, err) in failures {
         assert!(
-            matches!(&err, Error::Io { path, message } if *path == url && message.starts_with("unexpected response")),
+            matches!(&err, Error::Io { path, message, .. } if *path == url && message.starts_with("unexpected response")),
             "{what}: {err:?}"
         );
     }

@@ -66,7 +66,7 @@ PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t")
 # The version whose installed-wheel tests require these packages (requirements-test.txt installs them
 # there; docs/verification.md, "Test requirements by interpreter").
 NUMPY_PYTHON = "3.13"
-ONE_PYTHON = ("NumPy", "SciPy", "PyArrow", "Polars", "pandas")
+ONE_PYTHON = ("NumPy", "SciPy", "PyArrow", "Polars", "pandas", "DuckDB")
 # The random cases are the same in every run, so a wheel is tried with all of them on one interpreter only.
 ONE_CASE_IN_FOUR = {"CHRONOGRAPH_ONE_CASE_IN": "4"}
 # What the builds and the checks read, for the evidence fingerprint: fingerprint_inputs() adds the
@@ -1974,6 +1974,11 @@ def coverage_env(r: Runner) -> dict[str, str]:
     return env
 
 
+def extension_name() -> str:
+    """The importable name for this interpreter, including free-threaded builds without a stable ABI."""
+    return f"_native{sysconfig.get_config_var('EXT_SUFFIX')}"
+
+
 def entry_points_text() -> str:
     """The entry points of pyproject.toml as an installed distribution has them."""
     groups = project_table().get("entry-points", {})
@@ -1983,16 +1988,29 @@ def entry_points_text() -> str:
     )
 
 
+def assemble_packages(library: Path, site: Path, packages: Iterable[Path], *, replace: bool = False) -> Path:
+    """Copy the packages and name the extension for the interpreter that will import it."""
+    for package in packages:
+        target = site / package.name
+        if replace:
+            shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(package, target, ignore=shutil.ignore_patterns("__pycache__"))
+    module = site / "chronograph" / extension_name()
+    shutil.copy2(library, module)
+    return module
+
+
 INSTALL_INSTRUMENTED = """
-import importlib, os, shutil, sys, sysconfig
+import importlib, shutil, sys, sysconfig
 from pathlib import Path
 
-library, points, *packages = map(Path, sys.argv[1:])
+sys.path.insert(0, sys.argv[1])
+from verify import assemble_packages
+sys.path.pop(0)
+
+library, points, *packages = map(Path, sys.argv[2:])
 site = Path(sysconfig.get_paths()["purelib"])
-for package in packages:
-    shutil.copytree(package, site / package.name, ignore=shutil.ignore_patterns("__pycache__"))
-module = site / "chronograph" / ("_native.pyd" if os.name == "nt" else "_native.abi3.so")
-shutil.copy2(library, module)
+module = assemble_packages(library, site, packages)
 # This proves that the instrumented module loads. The tests compare the version with the metadata of the
 # distribution, which the installation of a wheel would have written.
 importlib.invalidate_caches()
@@ -2015,7 +2033,8 @@ def install_instrumented(r: Runner, py: Path, library: Path, tmp: Path, env: dic
     points.write_text(entry_points_text(), encoding="utf-8")
     name = "coverage: install the package with the instrumented extension"
     packages = [ROOT / package for package in PY_PACKAGES]
-    return r.run(name, [py, "-I", script, library, points, *packages], env=env).status == "PASS"
+    command = [py, "-I", script, Path(__file__).resolve().parent, library, points, *packages]
+    return r.run(name, command, env=env).status == "PASS"
 
 
 def native_library(directory: Path) -> Path:

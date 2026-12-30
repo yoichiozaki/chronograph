@@ -10,7 +10,6 @@ import io
 import os
 import subprocess
 import sys
-import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -23,6 +22,7 @@ import vendor_w3c_rdf
 import vendor_w3c_shacl
 import vendor_w3c_sparql
 import vendoring
+from _helpers import temporary_directory
 
 REAL_ROOT = Path(__file__).resolve().parents[2]
 CRLF = b"<s> <p> <o> .\r\n"
@@ -59,6 +59,9 @@ JSONLD = {
     "tests/toRdf/a.nq": CRLF,
     "tests/fromRdf-manifest.jsonld": b'{"sequence":[{"input":"fromRdf/a.nq"}]}',
     "tests/fromRdf/a.nq": CRLF,
+    "tests/compact-manifest.jsonld": b'{"sequence":[{"input":"compact/a.jsonld","context":"compact/c.jsonld"}]}',
+    "tests/compact/a.jsonld": b"{}",
+    "tests/compact/c.jsonld": b'{"@context":{}}',
 }
 SPARQL_SUITES = {
     "sparql10": vendor_w3c_sparql.SUITES_10,
@@ -107,13 +110,10 @@ class Refresh(unittest.TestCase):
     )
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # git's objects are read-only
-        self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name)
+        self.tmp = temporary_directory(self, ignore_cleanup_errors=True)  # git's objects are read-only
         # Reading a clone starts git twice; the runs with one clone share what it said.
         patcher = mock.patch.object(vendoring, "Clone", functools.cache(vendoring.Clone))
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.enterContext(patcher)
 
     def clone(self, name: str, files: dict[str, bytes]) -> Path:
         root = self.tmp / name
@@ -135,8 +135,7 @@ class Refresh(unittest.TestCase):
             (self.dest / file).parent.mkdir(parents=True, exist_ok=True)
             (self.dest / file).write_bytes(data)
         patcher = mock.patch.object(module, "DEST", self.dest)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.enterContext(patcher)
         return old
 
     def content(self) -> dict[str, bytes]:
@@ -171,10 +170,12 @@ class Refresh(unittest.TestCase):
         for module, clones, suites in self.SCRIPTS:
             old = self.destination(module, list(suites))
             suffix, empty, first = "manifest.ttl", b"# nothing\n<> a mf:Manifest .\n", "manifest.ttl"
+            # Which missing file is named depends on the system: one sorts capital letters first.
             if module is vendor_w3c_jsonld:
-                suffix, empty, first = "-manifest.jsonld", b'{"sequence":[]}', r"(?:LICENSE\.md|context\.jsonld)"
+                suffix, empty = "-manifest.jsonld", b'{"sequence":[]}'
+                first = r"(?:LICENSE\.md|compact-manifest\.jsonld)"
             elif module is vendor_w3c_sparql:
-                first = r"(?:LICENSE|manifest\.ttl)"  # which one comes first depends on the system
+                first = r"(?:LICENSE|manifest\.ttl)"
             # A valid checkout of something else: this repository.
             with self.subTest(module.__name__, source="another repository"):
                 with self.assertRaisesRegex(SystemExit, f"{first} is missing.*Nothing was changed"):

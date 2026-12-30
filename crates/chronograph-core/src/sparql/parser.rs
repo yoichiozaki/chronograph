@@ -9,6 +9,7 @@
 //! the steps of a path) is a list in the trees, so the length of a text costs no stack.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::Boxed as Result;
 use super::ast::*;
@@ -144,8 +145,12 @@ pub(crate) struct Parser<'a> {
     pos: usize,
     tok: Tok,
     start: usize,
+    /// Where the token before the current one ends.
+    last_end: usize,
     base: Option<String>,
     prefixes: HashMap<String, String>,
+    /// `base` and `prefixes` as declarations, once a `SERVICE` needs them.
+    declarations: Option<Arc<str>>,
     anon: usize,
     /// The basic graph pattern each blank node label of a graph pattern was used in.
     labels: HashMap<String, usize>,
@@ -158,6 +163,9 @@ pub(crate) struct Parser<'a> {
     op: usize,
     blank_mode: BlankMode,
     var_mode: VarMode,
+    parameters: HashMap<Var, Term>,
+    graph_vars: HashMap<Var, usize>,
+    in_subquery: bool,
     /// Whether aggregates are allowed in the current expression.
     aggregates: bool,
     /// The constructs around the current token that can contain themselves.
@@ -177,10 +185,30 @@ pub(crate) fn parse_query(text: &str, base: Option<&str>) -> error::Result<Query
         .map_err(|e| *e)
 }
 
-/// Parses an update request.
-pub(crate) fn parse_update(text: &str, base: Option<&str>) -> error::Result<Vec<Operation>> {
+/// The namespaces that the prologue of a query declares, by prefix.
+pub(super) fn prefixes(text: &str, base: Option<&str>) -> error::Result<HashMap<String, String>> {
     Parser::new(text, base)
         .and_then(|mut p| {
+            p.prologue()?;
+            Ok(p.prefixes)
+        })
+        .map_err(|e| *e)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_update(text: &str, base: Option<&str>) -> error::Result<Vec<Operation>> {
+    Ok(parse_update_with(text, base, &[])?.ops)
+}
+
+/// Reads parameters as RDF terms where the grammar needs ground data or graph IRIs.
+pub(super) fn parse_update_with(
+    text: &str,
+    base: Option<&str>,
+    bindings: &[(Var, Term)],
+) -> error::Result<super::Update> {
+    Parser::new(text, base)
+        .and_then(|mut p| {
+            p.parameters.extend(bindings.iter().cloned());
             let mut ops = Vec::new();
             loop {
                 p.prologue()?;
@@ -199,7 +227,10 @@ pub(crate) fn parse_update(text: &str, base: Option<&str>) -> error::Result<Vec<
                 break;
             }
             p.expect_eof()?;
-            Ok(ops)
+            Ok(super::Update {
+                ops,
+                graph_vars: p.graph_vars,
+            })
         })
         .map_err(|e| *e)
 }
@@ -214,8 +245,10 @@ impl<'a> Parser<'a> {
             pos: 0,
             tok: Tok::Eof,
             start: 0,
+            last_end: 0,
             base: base.map(str::to_owned),
             prefixes: HashMap::new(),
+            declarations: None,
             anon: 0,
             labels: HashMap::new(),
             template_labels: HashMap::new(),
@@ -224,6 +257,9 @@ impl<'a> Parser<'a> {
             op: 0,
             blank_mode: BlankMode::Pattern,
             var_mode: VarMode::Allowed,
+            parameters: HashMap::new(),
+            graph_vars: HashMap::new(),
+            in_subquery: false,
             aggregates: false,
             depth: 0,
         };
@@ -309,6 +345,7 @@ impl<'a> Parser<'a> {
     /// Reads the next token into `self.tok`.
     fn advance(&mut self) -> Result<()> {
         cancel::poll();
+        self.last_end = self.pos;
         self.skip_ws();
         self.start = self.pos;
         self.tok = self.scan()?;
@@ -800,6 +837,7 @@ impl<'a> Parser<'a> {
     }
 
     fn prologue(&mut self) -> Result<()> {
+        self.declarations = None;
         loop {
             if self.is_word("BASE") {
                 self.advance()?;
@@ -833,6 +871,24 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
         }
+    }
+
+    /// The declarations that hold here, one in each line, those of prefixes in the order of their names.
+    fn declarations(&mut self) -> Arc<str> {
+        let (base, prefixes) = (&self.base, &self.prefixes);
+        let made = self.declarations.get_or_insert_with(|| {
+            let mut out = String::new();
+            if let Some(base) = base {
+                out.push_str(&format!("BASE <{base}>\n"));
+            }
+            let mut prefixes: Vec<_> = prefixes.iter().collect();
+            prefixes.sort();
+            for (name, iri) in prefixes {
+                out.push_str(&format!("PREFIX {name}: <{iri}>\n"));
+            }
+            out.into()
+        });
+        made.clone()
     }
 
     /// `VersionSpecifier`: a short string. The version only announces what the text uses, but one
@@ -1008,7 +1064,7 @@ impl<'a> Parser<'a> {
         if let Tok::Var(v) = &self.tok {
             let at = self.start;
             let v: Var = v.as_str().into();
-            if self.var_mode == VarMode::Forbidden {
+            if self.var_mode == VarMode::Forbidden && !self.parameters.contains_key(&v) {
                 return self.err_at(
                     at,
                     "variables are not allowed in INSERT DATA and DELETE DATA",
@@ -1030,6 +1086,9 @@ impl<'a> Parser<'a> {
     /// `VarOrTerm` (without collections, blank node property lists and reified triples).
     fn var_or_term(&mut self) -> Result<Option<TermPat>> {
         if let Some(v) = self.var_token()? {
+            if self.var_mode == VarMode::Forbidden {
+                return Ok(Some(TermPat::Term(self.parameters[&v].clone())));
+            }
             return Ok(Some(TermPat::Var(v)));
         }
         if let Some(i) = self.try_iri()? {
@@ -1058,10 +1117,36 @@ impl<'a> Parser<'a> {
     }
 
     fn var_or_iri(&mut self) -> Result<TermPat> {
+        if self.var_mode == VarMode::Forbidden {
+            return Ok(TermPat::Term(Term::Iri(self.parameter_iri()?)));
+        }
         if let Some(v) = self.var_token()? {
             return Ok(TermPat::Var(v));
         }
         Ok(TermPat::Term(Term::Iri(self.iri()?)))
+    }
+
+    fn parameter_iri(&mut self) -> Result<Iri> {
+        let at = self.start;
+        if let Some(v) = self.var_token()? {
+            return match self.parameters.get(&v) {
+                Some(Term::Iri(i)) => Ok(i.clone()),
+                _ => self.err_at(at, format!("expected an IRI for ?{v}")),
+            };
+        }
+        self.iri()
+    }
+
+    fn graph_name(&mut self) -> Result<TermPat> {
+        let at = self.start;
+        let name = self.var_or_iri()?;
+        if self.op != 0
+            && !self.in_subquery
+            && let TermPat::Var(v) = &name
+        {
+            self.graph_vars.entry(v.clone()).or_insert(at);
+        }
+        Ok(name)
     }
 
     /// `Verb`: a variable, an IRI or `a`.
@@ -1589,7 +1674,10 @@ impl<'a> Parser<'a> {
     fn group_graph_pattern(&mut self) -> Result<Group> {
         self.open("{")?;
         let group = if self.is_word("SELECT") {
-            Group::SubSelect(Box::new(self.select_query(true)?))
+            let saved = std::mem::replace(&mut self.in_subquery, true);
+            let sub = self.select_query(true)?;
+            self.in_subquery = saved;
+            Group::SubSelect(Box::new(sub))
         } else {
             let saved = (self.scope, self.aggregates);
             self.scope = self.new_scope();
@@ -1654,7 +1742,12 @@ impl<'a> Parser<'a> {
         let graph = self.is_word("GRAPH");
         self.advance()?;
         let silent = !graph && self.eat_word("SILENT")?;
-        let name = self.var_or_iri()?;
+        let name = if graph {
+            self.graph_name()?
+        } else {
+            self.var_or_iri()?
+        };
+        let start = self.start;
         let group = self.group_graph_pattern()?;
         Ok(if graph {
             Elem::Graph(name, group)
@@ -1663,6 +1756,8 @@ impl<'a> Parser<'a> {
                 silent,
                 name,
                 group,
+                prologue: self.declarations(),
+                text: self.text[start..self.last_end].into(),
             }
         })
     }
@@ -1970,8 +2065,8 @@ impl<'a> Parser<'a> {
             }
             if self.eat_word("GRAPH")? {
                 let at = self.start;
-                let name = if let Some(v) = self.var_token()? {
-                    TermPat::Var(v)
+                let name = if matches!(self.tok, Tok::Var(_)) {
+                    self.graph_name()?
                 } else if let Some(i) = self.try_iri()? {
                     TermPat::Term(Term::Iri(i))
                 } else {
@@ -2037,10 +2132,10 @@ impl<'a> Parser<'a> {
         let at = self.start;
         if self.eat_word("LOAD")? {
             let silent = self.eat_word("SILENT")?;
-            let source = self.iri()?;
+            let source = self.parameter_iri()?;
             let into = if self.eat_word("INTO")? {
                 self.expect_word("GRAPH")?;
-                Some(self.iri()?)
+                Some(self.parameter_iri()?)
             } else {
                 None
             };
@@ -2066,7 +2161,7 @@ impl<'a> Parser<'a> {
             self.expect_word("GRAPH")?;
             return Ok(UpdateOp::Create {
                 silent,
-                graph: self.iri()?,
+                graph: self.parameter_iri()?,
             });
         }
         for (kw, kind) in [
@@ -2121,7 +2216,7 @@ impl<'a> Parser<'a> {
             return self.modify(None, delete, insert);
         }
         if self.eat_word("WITH")? {
-            let with = self.iri()?;
+            let with = self.parameter_iri()?;
             let (delete, insert) = if self.eat_word("DELETE")? {
                 let d = self.quads_in(BlankMode::Forbidden, VarMode::Allowed)?;
                 let i = if self.eat_word("INSERT")? {
@@ -2161,9 +2256,9 @@ impl<'a> Parser<'a> {
         while self.eat_word("USING")? {
             any = true;
             if self.eat_word("NAMED")? {
-                using.named.push(self.iri()?);
+                using.named.push(self.parameter_iri()?);
             } else {
-                using.default.push(self.iri()?);
+                using.default.push(self.parameter_iri()?);
             }
         }
         self.expect_word("WHERE")?;
@@ -2179,7 +2274,7 @@ impl<'a> Parser<'a> {
 
     fn graph_ref_all(&mut self) -> Result<GraphTarget> {
         if self.eat_word("GRAPH")? {
-            return Ok(GraphTarget::Named(self.iri()?));
+            return Ok(GraphTarget::Named(self.parameter_iri()?));
         }
         if self.eat_word("DEFAULT")? {
             return Ok(GraphTarget::Default);
@@ -2198,7 +2293,7 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.eat_word("GRAPH")?;
-        Ok(Some(self.iri()?))
+        Ok(Some(self.parameter_iri()?))
     }
 
     // ----- expressions -----

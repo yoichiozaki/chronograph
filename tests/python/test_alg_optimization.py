@@ -153,6 +153,14 @@ class Bipartite(OracleCase):
 
 @needs_networkx
 class Cliques(OracleCase):
+    def test_clique_prefixes(self) -> None:
+        for seed in SEEDS:
+            s, g = random_pair(seed, 15, 52, directed=False, loops=True)
+            expected = groups(nx.find_cliques(nx.Graph(g)))
+            self.assertEqual(alg.find_cliques(s), expected)
+            for limit in (0, 1, 10, len(expected), len(expected) + 1):
+                self.assertEqual(alg.find_cliques(s, limit=limit), expected[:limit])
+
     def test_cliques(self) -> None:
         for seed in SEEDS:
             s, g = random_pair(seed, 18, 70, directed=False, loops=True)
@@ -306,6 +314,20 @@ class Flows(OracleCase):
             s = cg.from_edges(order, directed=True)
             self.assertEqual(alg.maximum_flow(s, "s", "t"), (1, [("a", "c", 1), ("c", "t", 1), ("s", "a", 1)]))
 
+    def test_flow_and_cut_together_choose_as_the_two_alone(self) -> None:
+        # Unit capacities leave many maximum flows and minimum cuts to choose from.
+        for seed, directed in itertools.product(range(20), (False, True)):
+            s, g = random_pair(seed, 10, 22, directed=directed, wmax=1, loops=True)
+            for src, dst in itertools.permutations(("n00", "n04", "n09"), 2):
+                value, flows, cut = alg.maximum_flow_minimum_cut(s, src, dst)
+                self.assertEqual(value, nx.maximum_flow_value(g, src, dst, capacity="weight"))
+                self.assertEqual((value, flows), alg.maximum_flow(s, src, dst))
+                self.assertEqual((value, cut), alg.minimum_cut(s, src, dst))
+        with self.assertRaises(cg.InvalidValueError):
+            alg.maximum_flow_minimum_cut(s, "n00", "n00")
+        with self.assertRaises(cg.NodeNotFoundError):
+            alg.maximum_flow_minimum_cut(s, "n00", "zz")
+
     def test_capacity_keys_that_normalize_to_the_same_edge(self) -> None:
         class Name(str):
             def __eq__(self, other: object) -> bool:
@@ -313,16 +335,16 @@ class Flows(OracleCase):
 
             __hash__ = str.__hash__
 
-        s = cg.from_edges([("a", "b")], directed=False)
         entries = [(("a", "b"), 0), ((Name("a"), "b"), 1)]
-        for demand in ({"a": -1, "b": 1}, {"a": 0, "b": 0}):
-            for order in (entries, entries[::-1]):
-                caps = dict(order)
-                self.assertEqual(len(caps), 2)
-                equal = dict.fromkeys(caps, 1)
-                self.assertEqual(alg.min_cost_flow(s, demand, equal), alg.min_cost_flow(s, demand))
-                with self.assertRaisesRegex(cg.InvalidValueError, "conflicting capacities"):
-                    alg.min_cost_flow(s, demand, caps)
+        for directed in (False, True):
+            s = cg.from_edges([("a", "b")], directed=directed)
+            for demand in ({"a": -1, "b": 1}, {"a": 0, "b": 0}):
+                for order in (entries, entries[::-1]):
+                    caps = dict(order)
+                    self.assertEqual(len(caps), 2)
+                    for capacity in (caps, dict.fromkeys(caps, 1)):
+                        with self.assertRaisesRegex(cg.InvalidValueError, "capacity"):
+                            alg.min_cost_flow(s, demand, capacity)
 
     def test_max_flow_and_cuts(self) -> None:
         for seed, directed in itertools.product(range(8), (False, True)):
@@ -348,6 +370,7 @@ class Flows(OracleCase):
                 )
                 self.assertEqual(crossing, want)
                 self.assertEqual(sorted(side + rest), sorted(g))
+                self.assertEqual(alg.maximum_flow_minimum_cut(s, src, dst), (value, flows, (side, rest)))
             self.assertEqual(alg.edge_connectivity(s), nx.edge_connectivity(g))
             self.assertEqual(alg.edge_connectivity(s, "n00", "n05"), nx.edge_connectivity(g, "n00", "n05"))
             self.assertEqual(len(alg.minimum_edge_cut(s, "n00", "n05")), nx.edge_connectivity(g, "n00", "n05"))
@@ -372,6 +395,17 @@ class Flows(OracleCase):
                 if not g.has_edge(a, b):
                     self.assertEqual(alg.node_connectivity(s, a, b), nx.node_connectivity(g, a, b))
                     self.assertEqual(len(alg.minimum_node_cut(s, a, b)), nx.node_connectivity(g, a, b))
+
+    def test_cuts_need_two_nodes_apart(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c")], directed=False)
+        for cut in (alg.edge_connectivity, alg.minimum_edge_cut, alg.node_connectivity, alg.minimum_node_cut):
+            with (
+                self.subTest(cut.__name__),
+                self.assertRaisesRegex(cg.InvalidValueError, "source and sink must differ"),
+            ):
+                cut(s, "a", "a")
+        with self.assertRaisesRegex(cg.InvalidValueError, "no node cut between adjacent nodes"):
+            alg.minimum_node_cut(s, "a", "b")
 
     def test_directed_node_connectivity_brute_force(self) -> None:
         for seed in range(60):

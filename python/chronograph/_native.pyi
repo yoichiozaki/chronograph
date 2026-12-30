@@ -10,7 +10,7 @@ import pathlib
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
-from typing import Any, Final, Literal, Never, Self, SupportsIndex, TypedDict, TypeVar, final, overload
+from typing import Any, Final, Literal, Never, Self, SupportsIndex, TypeVar, final, overload
 
 from typing_extensions import Buffer
 
@@ -38,6 +38,7 @@ from chronograph._types import (
     PathsStats,
     Policy,
     RelationKind,
+    ShaclStats,
     SpanningForestStats,
     StandingSparqlStats,
     StandingStats,
@@ -98,17 +99,22 @@ __all__ = [
     "_arrow_tables",
     "_csr_arrays",
     "_csr_rows",
+    "_datalog_history",
     "_draft",
     "_exact_arithmetic",
     "_execute",
+    "_explain",
     "_float_from_bits",
     "_greedy_modularity_communities",
     "_is_networkx_graph_of",
     "_kept",
     "_label_propagation",
+    "_linear_program_result",
+    "_multicommodity_flow_result",
     "_ontology_align",
     "_ontology_evaluate",
     "_ontology_generate",
+    "_ontology_history",
     "_ontology_integrate",
     "_ontology_reasoner",
     "_ontology_repair",
@@ -125,6 +131,7 @@ __all__ = [
     "_rdf_compare",
     "_rdf_double",
     "_rdf_expand",
+    "_rdf_format",
     "_rdf_from_terms",
     "_rdf_graphs",
     "_rdf_iri",
@@ -132,20 +139,25 @@ __all__ = [
     "_rdf_load_into",
     "_rdf_parse",
     "_rdf_parse_quads",
+    "_rdf_prefixes",
     "_rdf_quads",
     "_rdf_serialize",
     "_rdf_term",
     "_rdf_to_terms",
     "_rdf_triple",
     "_rdf_xsd",
+    "_sequence_allowed",
+    "_shacl_history",
     "_shacl_shapes",
     "_shacl_validator",
     "_shacl_validator_of_reasoner",
     "_simrank_similarity",
     "_snapshot_from_bytes",
     "_sparql_boolean",
+    "_sparql_explain",
     "_sparql_query",
     "_sparql_query_history",
+    "_sparql_read_results",
     "_sparql_solutions",
     "_sparql_update",
     "_square_clustering",
@@ -274,6 +286,7 @@ __all__ = [
     "dominator_tree",
     "dominators",
     "double_edge_swap",
+    "earliest_arrival_legs",
     "earliest_arrival_path",
     "earliest_arrival_times",
     "eccentricity",
@@ -408,6 +421,7 @@ __all__ = [
     "maximal_matching",
     "maximum_branching",
     "maximum_flow",
+    "maximum_flow_minimum_cut",
     "maximum_flow_value",
     "maximum_independent_set",
     "maximum_spanning_arborescence",
@@ -580,18 +594,30 @@ class Graph:
     @property
     def uncommitted(self) -> bool: ...
     def add_parallel_edge(
-        self, u: str, v: str, weight: int = 1, attrs: Mapping[str, AttrInput] | None = None, *, key: str | None = None
+        self,
+        u: str,
+        v: str,
+        weight: SupportsIndex = 1,
+        attrs: Mapping[str, AttrInput] | None = None,
+        *,
+        key: str | None = None,
     ) -> str: ...
     def add_parallel_edges(
         self,
         edges: Iterable[
-            tuple[str, str, str | None, int]
-            | tuple[str, str, str | None, int, Mapping[str, AttrInput] | None]
-            | list[str | int | Mapping[str, AttrInput] | None]
+            tuple[str, str, str | None, SupportsIndex]
+            | tuple[str, str, str | None, SupportsIndex, Mapping[str, AttrInput] | None]
+            | list[str | SupportsIndex | Mapping[str, AttrInput] | None]
         ],
     ) -> list[str]: ...
     def set_parallel_edge(
-        self, u: str, v: str, key: str, *, weight: int | None = None, attrs: Mapping[str, AttrInput] | None = None
+        self,
+        u: str,
+        v: str,
+        key: str,
+        *,
+        weight: SupportsIndex | None = None,
+        attrs: Mapping[str, AttrInput] | None = None,
     ) -> None: ...
     def remove_parallel_edge(self, u: str, v: str, key: str) -> None: ...
     @overload
@@ -604,14 +630,16 @@ class Graph:
     ) -> list[tuple[str, str, str, int]] | list[tuple[str, str, str, int, Attrs]]: ...
     def add_node(self, id: str, attrs: Mapping[str, AttrInput] | None = None) -> None: ...
     def remove_node(self, id: str) -> None: ...
-    def add_edge(self, u: str, v: str, weight: int = 1, attrs: Mapping[str, AttrInput] | None = None) -> None: ...
+    def add_edge(
+        self, u: str, v: str, weight: SupportsIndex = 1, attrs: Mapping[str, AttrInput] | None = None
+    ) -> None: ...
     def remove_edge(self, u: str, v: str) -> None: ...
-    def set_weight(self, u: str, v: str, weight: int) -> None: ...
+    def set_weight(self, u: str, v: str, weight: SupportsIndex) -> None: ...
     def add_nodes(self, ids: Iterable[str]) -> None: ...
-    def add_edges(self, edges: Iterable[tuple[str, str, int] | list[str | int]]) -> None: ...
+    def add_edges(self, edges: Iterable[tuple[str, str, SupportsIndex] | list[str | SupportsIndex]]) -> None: ...
     def remove_nodes(self, ids: Iterable[str]) -> None: ...
     def remove_edges(self, edges: Iterable[tuple[str, str] | list[str]]) -> None: ...
-    def set_weights(self, edges: Iterable[tuple[str, str, int] | list[str | int]]) -> None: ...
+    def set_weights(self, edges: Iterable[tuple[str, str, SupportsIndex] | list[str | SupportsIndex]]) -> None: ...
     def apply_diff(self, changes: Diff, *, implied_nodes: bool = False, resolve: Resolve | None = None) -> None: ...
     def has_node(self, id: str) -> bool: ...
     def has_edge(self, u: str, v: str) -> bool: ...
@@ -808,9 +836,9 @@ class Diff:
         cls,
         added_nodes: Iterable[str] = (),
         removed_nodes: Iterable[str] = (),
-        added_edges: Iterable[tuple[str, str, int]] = (),
-        removed_edges: Iterable[tuple[str, str, int]] = (),
-        weight_changes: Iterable[tuple[str, str, int, int]] = (),
+        added_edges: Iterable[tuple[str, str, SupportsIndex]] = (),
+        removed_edges: Iterable[tuple[str, str, SupportsIndex]] = (),
+        weight_changes: Iterable[tuple[str, str, SupportsIndex, SupportsIndex]] = (),
         node_attr_changes: Iterable[tuple[str, str, AttrInput | None, AttrInput | None]] = (),
         edge_attr_changes: Iterable[tuple[str, str, str, AttrInput | None, AttrInput | None]] = (),
     ) -> Self: ...
@@ -945,6 +973,7 @@ class MaxFlow:
     def source_side(self) -> list[str]: ...
     def on_source_side(self, node: str) -> bool: ...
     def cut_edges(self) -> list[tuple[str, str, int]]: ...
+    def flow(self) -> list[tuple[str, str, int]]: ...
     def with_policy(self, policy: Policy) -> MaxFlow: ...
     def at(self, target: Snapshot) -> MaxFlow: ...
     def diff(self, other: MaxFlow) -> dict[str, tuple[bool, bool]]: ...
@@ -1037,6 +1066,7 @@ class Datalog:
     def with_policy(self, policy: Policy) -> Datalog: ...
     def at(self, target: Snapshot) -> Datalog: ...
     def changes(self, other: Datalog) -> DatalogChanges: ...
+    def timeline(self, versions: Iterable[Snapshot]) -> list[DatalogChanges]: ...
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: object, /) -> Self: ...
 
@@ -1112,7 +1142,7 @@ class Repository:
     def __contains__(self, key: object, /) -> bool: ...
     def store(self, snapshot: Snapshot) -> str: ...
     def load(self, commit_id: str) -> Snapshot: ...
-    def log(self, commit_id: str) -> list[CommitInfo]: ...
+    def log(self, commit_id: str, *, limit: SupportsIndex | None = None) -> list[CommitInfo]: ...
     def is_ancestor(self, ancestor: str, descendant: str) -> bool: ...
     def refs(self) -> dict[str, str]: ...
     def get_ref(self, name: str) -> str | None: ...
@@ -1175,6 +1205,7 @@ class RemoteRepository:
     def timeout(self) -> float: ...
     def refs(self) -> dict[str, str]: ...
     def get_ref(self, name: str) -> str | None: ...
+    def __contains__(self, key: object, /) -> bool: ...
     def __reduce__(
         self,
     ) -> tuple[Callable[[str, str | None, float], RemoteRepository], tuple[str, str | None, float]]: ...
@@ -1199,7 +1230,7 @@ class RepositoryServer:
         exc_type: type[BaseException] | None,
         exc_value: BaseException | None,
         traceback: types.TracebackType | None,
-    ) -> bool: ...
+    ) -> Literal[False]: ...
 
 @final
 class Transaction:
@@ -1216,7 +1247,7 @@ class Transaction:
         exc_type: type[BaseException] | None,
         exc_value: BaseException | None,
         traceback: types.TracebackType | None,
-    ) -> bool: ...
+    ) -> Literal[False]: ...
 
 @final
 class CancellationToken:
@@ -1362,6 +1393,15 @@ def datalog(
     max_facts: SupportsIndex = 10_000_000,
     max_work: SupportsIndex = 1_000_000_000,
 ) -> Datalog: ...
+def _datalog_history(
+    snapshot: Snapshot,
+    program: str,
+    relation: str,
+    policy: Policy,
+    max_facts: SupportsIndex,
+    max_work: SupportsIndex,
+    since: str | None,
+) -> _QueryHistory: ...
 def _pagerank(
     snapshot: Snapshot, damping: FloatInput, max_iterations: SupportsIndex, tolerance: FloatInput
 ) -> tuple[list[tuple[str, float]], int, bool]: ...
@@ -1370,18 +1410,30 @@ def _label_propagation(
 ) -> tuple[list[tuple[str, str]], int, bool]: ...
 def _draft(directed: bool, multigraph: bool) -> Graph: ...
 def _snapshot_from_bytes(data: Buffer) -> Snapshot: ...
-def _float_from_bits(bits: int) -> float: ...
+def _float_from_bits(bits: SupportsIndex) -> float: ...
 def _open_repository(path: str | os.PathLike[str], lock_timeout: FloatInput) -> Repository: ...
 def _open_remote_repository(url: str, token: str | None, timeout: FloatInput) -> RemoteRepository: ...
 def _query(
-    snapshot: Snapshot, text: str, params: Mapping[str, AttrInput | None] | None = None
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, AttrInput | None] | None = None,
+    max_rows: SupportsIndex | None = None,
 ) -> tuple[list[str], list[tuple[AttrValue | None, ...]]]: ...
+def _explain(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, AttrInput | None] | None = None,
+    run: bool = False,
+    max_rows: SupportsIndex | None = None,
+) -> tuple[tuple[tuple[Any, ...], ...], bool, str | None, str]: ...
 def _execute(
     graph: Graph,
     text: str,
     params: Mapping[str, AttrInput | None] | None,
     result: Callable[[list[str], list[tuple[AttrValue | None, ...]], dict[str, int]], _T],
+    max_rows: SupportsIndex | None = None,
 ) -> _T: ...
+def _sequence_allowed(obj: object) -> bool: ...
 def _watched(items: Iterable[_T]) -> Iterator[_T]: ...
 
 # Arrow tables (wrapped by chronograph.from_arrow and chronograph.to_arrow).
@@ -1393,26 +1445,32 @@ class _ArrowColumn:
     def __new__(
         cls,
         kind: str,
-        length: int,
-        first: int,
+        length: SupportsIndex,
+        first: SupportsIndex,
         buffers: Sequence[Buffer | None],
         children: Sequence[_ArrowColumn] = ...,
         names: Sequence[str] = ...,
-        number: int = 0,
+        number: SupportsIndex = 0,
     ) -> Self: ...
 
 # The number of rows and the columns, None for one that the table lacks.
-_ArrowRows = tuple[int, Sequence[_ArrowColumn | None]]
+_ArrowRows = tuple[SupportsIndex, Sequence[_ArrowColumn | None]]
 # Kind, length, number of nulls, buffers and children with their names.
 _ArrowArray = tuple[str, int, int, list[bytes | None], list[tuple[str, "_ArrowArray"]]]
 
-def _arrow_arguments(default_weight: int, timestamp: SupportsIndex | None) -> tuple[int, int | None]: ...
-def _arrow_add_nodes(graph: Graph, first: int, names: Sequence[str | None], parts: Sequence[_ArrowRows]) -> None: ...
+def _arrow_arguments(default_weight: SupportsIndex, timestamp: SupportsIndex | None) -> tuple[int, int | None]: ...
+def _arrow_add_nodes(
+    graph: Graph, first: SupportsIndex, names: Sequence[str | None], parts: Sequence[_ArrowRows]
+) -> None: ...
 def _arrow_add_edges(
-    graph: Graph, first: int, names: Sequence[str | None], parts: Sequence[_ArrowRows], default_weight: int
+    graph: Graph,
+    first: SupportsIndex,
+    names: Sequence[str | None],
+    parts: Sequence[_ArrowRows],
+    default_weight: SupportsIndex,
 ) -> None: ...
 def _arrow_tables(
-    snapshot: Snapshot, names: tuple[str, str, str, str | None, str], limit: int
+    snapshot: Snapshot, names: tuple[str, str, str, str | None, str], limit: SupportsIndex
 ) -> tuple[list[tuple[str, list[_ArrowArray]]], list[tuple[str, list[_ArrowArray]]]]: ...
 
 # Arrays (wrapped by chronograph._csr).
@@ -1464,21 +1522,24 @@ def _standing_query(
     text: str,
     params: Mapping[str, AttrInput | None] | None = None,
     policy: Policy = "conservative",
+    max_rows: SupportsIndex | None = None,
 ) -> _StandingQuery: ...
 
 # (The columns, the rows, for each of them the versions and times since and until which it was there, and the stats.)
-_QueryHistory = tuple[
+_History = tuple[
     list[str],
-    list[tuple[AttrValue | None, ...]],
+    _T,
     list[tuple[str, str | None, int | None, int | None]],
     HistoryStats,
 ]
+_QueryHistory = _History[list[tuple[AttrValue | None, ...]]]
 
 def _query_history(
     snapshot: Snapshot,
     text: str,
     params: Mapping[str, AttrInput | None] | None = None,
     since: str | None = None,
+    max_rows: SupportsIndex | None = None,
 ) -> _QueryHistory: ...
 
 # The backend of NetworkX (used by chronograph._networkx). A place is the number of a node in the order of its graph.
@@ -1763,12 +1824,16 @@ def _rdf_parse(
     message: str = "",
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> Snapshot: ...
 def _rdf_parse_quads(
     data: str | Buffer,
     format: str,
     base: str | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> list[tuple[str, str, str, str | None]]: ...
 def _rdf_load_into(
     graph: Graph,
@@ -1777,6 +1842,8 @@ def _rdf_load_into(
     base: str | None = None,
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> None: ...
 def _rdf_append_into(
     graph: Graph,
@@ -1785,12 +1852,14 @@ def _rdf_append_into(
     base: str | None = None,
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> None: ...
 def _rdf_serialize(
     snapshot: Snapshot,
     format: str,
     prefixes: Sequence[tuple[str, str]],
-    ld: tuple[bool, bool, str | None] | None = None,
+    ld: tuple[bool, bool, str | None, str | None, Sequence[tuple[str, str]], bool] | None = None,
 ) -> str: ...
 def _rdf_canonicalize(
     source: Snapshot | str | Buffer,
@@ -1799,7 +1868,16 @@ def _rdf_canonicalize(
     hash: str = "sha256",
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> str: ...
+def _rdf_format(name: str) -> str: ...
+def _rdf_prefixes(
+    data: str | Buffer,
+    format: str,
+    base: str | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+) -> list[tuple[str, str]]: ...
 def _rdf_graphs(snapshot: Snapshot) -> list[str]: ...
 def _rdf_quads(
     snapshot: Snapshot, graphs: list[str | None] | None = None
@@ -1837,23 +1915,10 @@ def _rdf_triple(subject: str, predicate: str, object: str) -> str: ...
 def _rdf_xsd(lexical: str, datatype: str) -> tuple[str, str, float | None] | None: ...
 def _rdf_compare(a: str, b: str) -> Literal[-1, 0, 1] | None: ...
 def _rdf_double(x: float) -> str: ...
-def _rdf_expand(curie: str, prefixes: Sequence[tuple[str, str]]) -> str: ...
-def _rdf_compact(iri: str, prefixes: Sequence[tuple[str, str]]) -> str | None: ...
+def _rdf_expand(curie: str, known: Sequence[tuple[str, str]], prefixes: Sequence[tuple[str, str]]) -> str: ...
+def _rdf_compact(iri: str, known: Sequence[tuple[str, str]], prefixes: Sequence[tuple[str, str]]) -> str | None: ...
 
 # SHACL validation (wrapped by chronograph.shacl).
-
-class _ShaclStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_triples: int
-    affected_focus_nodes: int
-    validated_focus_nodes: int
-    inserted_results: int
-    removed_results: int
-    search_steps: int
-    work: int
-    copied_blocks: int
 
 _ShaclResult = tuple[str, str | None, str | None, str, str, str, list[str], str | None]
 
@@ -1893,22 +1958,41 @@ class _ShaclValidator:
     @property
     def policy(self) -> Policy: ...
     @property
-    def stats(self) -> _ShaclStats: ...
+    def stats(self) -> ShaclStats: ...
     def results(self) -> list[_ShaclResult]: ...
     def results_for(self, node: str) -> list[_ShaclResult]: ...
     def report(self) -> Snapshot: ...
     def at(self, target: Snapshot) -> _ShaclValidator: ...
     def at_reasoner(self, target: _Reasoner) -> _ShaclValidator: ...
     def changes(self, other: _ShaclValidator) -> tuple[str, list[_ShaclResult], list[_ShaclResult]]: ...
+    def timeline(self, versions: Iterable[Snapshot]) -> list[tuple[str, list[_ShaclResult], list[_ShaclResult]]]: ...
     def with_policy(self, policy: Policy) -> _ShaclValidator: ...
 
 def _shacl_shapes(
-    source: Snapshot | str | Buffer, format: str | None, base: str | None, graphs: Sequence[str | None]
+    source: Snapshot | str | Buffer,
+    format: str | None,
+    base: str | None,
+    graphs: Sequence[str | None],
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> _ShaclShapes: ...
 def _shacl_validator(
-    snapshot: Snapshot, shapes: _ShaclShapes, policy: Policy, graphs: Sequence[str | None]
+    snapshot: Snapshot,
+    shapes: _ShaclShapes,
+    policy: Policy,
+    graphs: Sequence[str | None],
+    max_solutions: SupportsIndex | None = None,
 ) -> _ShaclValidator: ...
-def _shacl_validator_of_reasoner(reasoner: _Reasoner, shapes: _ShaclShapes, policy: Policy) -> _ShaclValidator: ...
+def _shacl_validator_of_reasoner(
+    reasoner: _Reasoner, shapes: _ShaclShapes, policy: Policy, max_solutions: SupportsIndex | None = None
+) -> _ShaclValidator: ...
+def _shacl_history(
+    snapshot: Snapshot,
+    shapes: _ShaclShapes,
+    policy: Policy,
+    graphs: Sequence[str | None],
+    since: str | None,
+    max_solutions: SupportsIndex | None = None,
+) -> _History[list[_ShaclResult]]: ...
 
 # Ontology toolkit (wrapped by chronograph.ontology).
 
@@ -1957,6 +2041,7 @@ class _Reasoner:
     def classes(self) -> list[str]: ...
     def is_subclass(self, a: str, b: str) -> bool: ...
     def superclasses(self, c: str) -> list[str]: ...
+    def subclasses(self, c: str) -> list[str]: ...
     def subsumptions(self) -> list[tuple[str, str]]: ...
     def equivalent_classes(self) -> list[list[str]]: ...
     def unsatisfiable_classes(self) -> list[str]: ...
@@ -1969,6 +2054,7 @@ class _Reasoner:
     def materialize_into(self, graph: str | None, message: str) -> Snapshot: ...
     def at(self, target: Snapshot) -> _Reasoner: ...
     def changes(self, other: _Reasoner) -> tuple[str, _Entailments, _Entailments]: ...
+    def timeline(self, versions: Iterable[Snapshot]) -> list[tuple[str, _Entailments, _Entailments]]: ...
     def with_policy(self, policy: str) -> _Reasoner: ...
 
 def _ontology_reasoner(
@@ -1979,9 +2065,26 @@ def _ontology_reasoner(
     max_work: SupportsIndex,
     graphs: Sequence[str | None],
 ) -> _Reasoner: ...
+def _ontology_history(
+    snapshot: Snapshot,
+    profile: str,
+    policy: Policy,
+    max_facts: SupportsIndex,
+    max_work: SupportsIndex,
+    graphs: Sequence[str | None],
+    pattern: tuple[str | None, str | None, str | None],
+    since: str | None,
+) -> _QueryHistory: ...
 def _ontology_rules(profile: str) -> list[tuple[str, str, bool, str]]: ...
 def _ontology_align(
-    a: Snapshot, b: Snapshot, threshold: FloatInput, structural: bool, properties: bool, subsumptions: bool
+    a: Snapshot,
+    b: Snapshot,
+    threshold: FloatInput,
+    structural: bool,
+    properties: bool,
+    subsumptions: bool,
+    left_graphs: Sequence[str | None],
+    right_graphs: Sequence[str | None],
 ) -> list[_OntologyCorrespondence]: ...
 def _ontology_evaluate(
     found: Sequence[_OntologyCorrespondence], reference: Sequence[_OntologyCorrespondence]
@@ -1994,6 +2097,8 @@ def _ontology_repair(
     profile: str,
     exact_limit: SupportsIndex,
     max_nodes: SupportsIndex,
+    left_graphs: Sequence[str | None],
+    right_graphs: Sequence[str | None],
 ) -> _OntologyRepair: ...
 def _ontology_integrate(
     a: Snapshot,
@@ -2007,6 +2112,9 @@ def _ontology_integrate(
     vocabulary: str,
     provenance: str,
     message: str,
+    left_graphs: Sequence[str | None],
+    right_graphs: Sequence[str | None] | None,
+    graph: Sequence[str | None],
 ) -> tuple[Snapshot, Snapshot, list[_OntologyCorrespondence], _OntologyRepair | None, dict[str, int | list[str]]]: ...
 def _ontology_generate(
     seed: SupportsIndex,
@@ -2087,16 +2195,33 @@ def _sparql_query(
     now: str | None = None,
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
+    service: Callable[[str, str], object] | None = None,
+    form: str | None = None,
 ) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
-def _sparql_boolean(value: bool, format: str) -> str: ...
-def _sparql_solutions(variables: Sequence[str], rows: Sequence[Sequence[str | None]], format: str) -> str: ...
-def _sparql_update(
-    graph: Graph,
+def _sparql_explain(
+    snapshot: Snapshot,
     text: str,
+    bindings: Sequence[tuple[str, str]] = ...,
+    run: bool = False,
     base: str | None = None,
     now: str | None = None,
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
+    service: Callable[[str, str], object] | None = None,
+) -> tuple[tuple[tuple[Any, ...], ...], bool, str | None, str]: ...
+def _sparql_boolean(value: bool, format: str) -> str: ...
+def _sparql_read_results(data: str | Buffer, format: str) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
+def _sparql_solutions(variables: Sequence[str], rows: Sequence[Sequence[str | None]], format: str) -> str: ...
+def _sparql_update(
+    graph: Graph,
+    text: str,
+    bindings: Sequence[tuple[str, str]] = ...,
+    base: str | None = None,
+    now: str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+    load: Callable[[str], object] | None = None,
+    service: Callable[[str, str], object] | None = None,
 ) -> tuple[int, int, int]: ...
 
 # Algorithm library (re-exported by chronograph.algorithms).
@@ -2176,13 +2301,23 @@ def astar_path_length(
     weighted: bool = True,
 ) -> int | None: ...
 def all_pairs_shortest_path_length(
-    snapshot: Snapshot, *, weighted: bool = True, cutoff: SupportsIndex | None = None
+    snapshot: Snapshot,
+    *,
+    weighted: bool = True,
+    cutoff: SupportsIndex | None = None,
+    sources: Iterable[str] | None = None,
 ) -> dict[str, dict[str, int]]: ...
 def all_pairs_shortest_path(
-    snapshot: Snapshot, *, weighted: bool = True, cutoff: SupportsIndex | None = None
+    snapshot: Snapshot,
+    *,
+    weighted: bool = True,
+    cutoff: SupportsIndex | None = None,
+    sources: Iterable[str] | None = None,
 ) -> dict[str, dict[str, Path]]: ...
 def floyd_warshall(snapshot: Snapshot, *, weighted: bool = True) -> dict[str, dict[str, int]]: ...
-def all_shortest_paths(snapshot: Snapshot, source: str, target: str, *, weighted: bool = True) -> list[Path]: ...
+def all_shortest_paths(
+    snapshot: Snapshot, source: str, target: str, *, weighted: bool = True, limit: SupportsIndex | None = None
+) -> list[Path]: ...
 def k_shortest_paths(
     snapshot: Snapshot, source: str, target: str, k: SupportsIndex, *, weighted: bool = True
 ) -> list[tuple[int, Path]]: ...
@@ -2200,7 +2335,11 @@ def multi_source_dijkstra_path_length(
     snapshot: Snapshot, sources: Iterable[str], *, weight: str = "weight", cutoff: FloatInput | None = None
 ) -> dict[str, float]: ...
 def all_pairs_dijkstra_path_length(
-    snapshot: Snapshot, *, weight: str = "weight", cutoff: FloatInput | None = None
+    snapshot: Snapshot,
+    *,
+    weight: str = "weight",
+    cutoff: FloatInput | None = None,
+    sources: Iterable[str] | None = None,
 ) -> dict[str, dict[str, float]]: ...
 def bellman_ford_path(snapshot: Snapshot, source: str, target: str, *, weight: str = "weight") -> Path | None: ...
 def bellman_ford_path_length(
@@ -2213,11 +2352,13 @@ def single_source_bellman_ford_path_length(
     snapshot: Snapshot, source: str, *, weight: str = "weight"
 ) -> dict[str, float]: ...
 def all_pairs_bellman_ford_path_length(
-    snapshot: Snapshot, *, weight: str = "weight"
+    snapshot: Snapshot, *, weight: str = "weight", sources: Iterable[str] | None = None
 ) -> dict[str, dict[str, float]]: ...
 def negative_edge_cycle(snapshot: Snapshot, *, weight: str = "weight") -> bool: ...
 def find_negative_cycle(snapshot: Snapshot, source: str, *, weight: str = "weight") -> Path | None: ...
-def johnson(snapshot: Snapshot, *, weight: str = "weight") -> dict[str, dict[str, Path]]: ...
+def johnson(
+    snapshot: Snapshot, *, weight: str = "weight", sources: Iterable[str] | None = None
+) -> dict[str, dict[str, Path]]: ...
 def minimum_spanning_edges(snapshot: Snapshot, *, weight: str = "weight") -> list[tuple[str, str, float]]: ...
 def maximum_spanning_edges(snapshot: Snapshot, *, weight: str = "weight") -> list[tuple[str, str, float]]: ...
 
@@ -2244,6 +2385,16 @@ def earliest_arrival_path(
     time: str = "time",
     duration: str = "duration",
 ) -> list[tuple[str, str, Time]] | None: ...
+def earliest_arrival_legs(
+    snapshot: Snapshot,
+    source: str,
+    target: str,
+    start: TimeInput,
+    *,
+    end: TimeInput | None = None,
+    time: str = "time",
+    duration: str = "duration",
+) -> list[tuple[str, str, str | None, int, Time, Time]] | None: ...
 def latest_departure_times(
     snapshot: Snapshot,
     target: str,
@@ -2522,7 +2673,12 @@ def has_eulerian_path(snapshot: Snapshot, source: str | None = None) -> bool: ..
 def eulerian_circuit(snapshot: Snapshot, source: str | None = None) -> list[Edge]: ...
 def eulerian_path(snapshot: Snapshot, source: str | None = None) -> list[Edge]: ...
 def all_simple_paths(
-    snapshot: Snapshot, source: str, target: str | Iterable[str], *, cutoff: SupportsIndex | None = None
+    snapshot: Snapshot,
+    source: str,
+    target: str | Iterable[str],
+    *,
+    cutoff: SupportsIndex | None = None,
+    limit: SupportsIndex | None = None,
 ) -> list[Path]: ...
 def is_simple_path(snapshot: Snapshot, nodes: Iterable[str]) -> bool: ...
 
@@ -2533,9 +2689,9 @@ def is_arborescence(snapshot: Snapshot) -> bool: ...
 def is_branching(snapshot: Snapshot) -> bool: ...
 def maximum_spanning_forest(snapshot: Snapshot) -> list[tuple[str, str, int]]: ...
 def number_of_spanning_trees(snapshot: Snapshot, *, root: str | None = None, weighted: bool = False) -> float: ...
-def minimum_spanning_arborescence(snapshot: Snapshot) -> list[tuple[str, str, int]]: ...
-def maximum_spanning_arborescence(snapshot: Snapshot) -> list[tuple[str, str, int]]: ...
-def maximum_branching(snapshot: Snapshot) -> list[tuple[str, str, int]]: ...
+def minimum_spanning_arborescence(snapshot: Snapshot, *, root: str | None = None) -> list[tuple[str, str, int]]: ...
+def maximum_spanning_arborescence(snapshot: Snapshot, *, root: str | None = None) -> list[tuple[str, str, int]]: ...
+def maximum_branching(snapshot: Snapshot, *, root: str | None = None) -> list[tuple[str, str, int]]: ...
 def steiner_tree(
     snapshot: Snapshot, terminals: Iterable[str], *, method: Literal["mehlhorn", "kou"] = "mehlhorn"
 ) -> list[tuple[str, str, int]]: ...
@@ -2545,9 +2701,9 @@ def max_weight_matching(snapshot: Snapshot, *, maxcardinality: bool = False, wei
 def min_weight_matching(snapshot: Snapshot, *, weighted: bool = True) -> list[Edge]: ...
 def maximal_matching(snapshot: Snapshot) -> list[Edge]: ...
 def min_edge_cover(snapshot: Snapshot) -> list[Edge]: ...
-def is_matching(snapshot: Snapshot, matching: Iterable[tuple[str, str]] | dict[str, str]) -> bool: ...
-def is_maximal_matching(snapshot: Snapshot, matching: Iterable[tuple[str, str]] | dict[str, str]) -> bool: ...
-def is_perfect_matching(snapshot: Snapshot, matching: Iterable[tuple[str, str]] | dict[str, str]) -> bool: ...
+def is_matching(snapshot: Snapshot, matching: Iterable[tuple[str, str]] | Mapping[str, str]) -> bool: ...
+def is_maximal_matching(snapshot: Snapshot, matching: Iterable[tuple[str, str]] | Mapping[str, str]) -> bool: ...
+def is_perfect_matching(snapshot: Snapshot, matching: Iterable[tuple[str, str]] | Mapping[str, str]) -> bool: ...
 
 # Bipartite graphs
 def is_bipartite(snapshot: Snapshot) -> bool: ...
@@ -2556,7 +2712,7 @@ def is_bipartite_node_set(snapshot: Snapshot, nodes: Iterable[str]) -> bool: ...
 def bipartite_sets(snapshot: Snapshot, top_nodes: Iterable[str] | None = None) -> tuple[list[str], list[str]]: ...
 def hopcroft_karp_matching(snapshot: Snapshot, top_nodes: Iterable[str] | None = None) -> list[Edge]: ...
 def bipartite_vertex_cover(
-    snapshot: Snapshot, matching: Iterable[tuple[str, str]] | dict[str, str], top_nodes: Iterable[str] | None = None
+    snapshot: Snapshot, matching: Iterable[tuple[str, str]] | Mapping[str, str], top_nodes: Iterable[str] | None = None
 ) -> list[str]: ...
 def minimum_weight_full_matching(
     snapshot: Snapshot, top_nodes: Iterable[str] | None = None, *, weighted: bool = True
@@ -2565,7 +2721,7 @@ def bipartite_projected_graph(snapshot: Snapshot, nodes: Iterable[str], *, weigh
 def bipartite_density(snapshot: Snapshot, nodes: Iterable[str]) -> float: ...
 
 # Cliques, coloring, covers
-def find_cliques(snapshot: Snapshot) -> Groups: ...
+def find_cliques(snapshot: Snapshot, limit: SupportsIndex | None = None) -> Groups: ...
 def max_clique(snapshot: Snapshot) -> list[str]: ...
 def clique_number(snapshot: Snapshot) -> int: ...
 def node_clique_number(snapshot: Snapshot) -> dict[str, int]: ...
@@ -2600,6 +2756,9 @@ def densest_subgraph(snapshot: Snapshot, *, iterations: SupportsIndex = 1) -> tu
 
 # Flows and cuts
 def maximum_flow(snapshot: Snapshot, source: str, sink: str) -> tuple[int, list[tuple[str, str, int]]]: ...
+def maximum_flow_minimum_cut(
+    snapshot: Snapshot, source: str, sink: str
+) -> tuple[int, list[tuple[str, str, int]], tuple[list[str], list[str]]]: ...
 def maximum_flow_value(snapshot: Snapshot, source: str, sink: str) -> int: ...
 def minimum_cut(snapshot: Snapshot, source: str, sink: str) -> tuple[int, tuple[list[str], list[str]]]: ...
 def minimum_cut_value(snapshot: Snapshot, source: str, sink: str) -> int: ...
@@ -2629,6 +2788,15 @@ def min_cost_flow(
 
 # Exact linear programming and multicommodity flows
 ExactNumber = SupportsIndex | float | Fraction
+_Coefficients = (
+    Iterable[ExactNumber]
+    | Mapping[SupportsIndex, ExactNumber]
+    | Mapping[str, ExactNumber]
+    | Mapping[SupportsIndex | str, ExactNumber]
+)
+_Constraint = tuple[_Coefficients, RelationKind, ExactNumber]
+_BoundPair = tuple[ExactNumber | None, ExactNumber | None]
+_Index = TypeVar("_Index", bound=SupportsIndex)
 
 @final
 class LinearProgramBasis:
@@ -2666,6 +2834,15 @@ class LinearProgramResult:
     def basis(self) -> LinearProgramBasis: ...
     @property
     def stats(self) -> LinearProgramStats: ...
+    def verify(self, program: LinearProgram) -> Literal[True]: ...
+    def by_name(self) -> dict[Literal["x", "duals", "reduced_costs", "ray"], dict[str, Fraction]]: ...
+    def rhs_range(
+        self, constraint: SupportsIndex | str, program: LinearProgram | None = None
+    ) -> tuple[Fraction | None, Fraction | None]: ...
+    def cost_range(
+        self, variable: SupportsIndex | str, program: LinearProgram | None = None
+    ) -> tuple[Fraction | None, Fraction | None]: ...
+    def __reduce__(self) -> tuple[Any, ...]: ...
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: object, /) -> Self: ...
 
@@ -2675,14 +2852,14 @@ class LinearProgram:
 
     def __new__(
         cls,
-        objective: Iterable[ExactNumber],
-        constraints: Iterable[
-            tuple[Iterable[ExactNumber] | Mapping[SupportsIndex, ExactNumber], RelationKind, ExactNumber]
-        ]
-        | None = None,
+        objective: Iterable[ExactNumber] | Mapping[str, ExactNumber],
+        constraints: Iterable[_Constraint] | Mapping[str, _Constraint] | None = None,
         *,
-        bounds: tuple[ExactNumber | None, ExactNumber | None]
-        | Iterable[tuple[ExactNumber | None, ExactNumber | None]]
+        bounds: _BoundPair
+        | Iterable[_BoundPair]
+        | Mapping[_Index, _BoundPair]
+        | Mapping[str, _BoundPair]
+        | Mapping[SupportsIndex | str, _BoundPair]
         | None = None,
         maximize: bool = False,
     ) -> Self: ...
@@ -2692,22 +2869,39 @@ class LinearProgram:
     def variable_count(self) -> int: ...
     @property
     def constraint_count(self) -> int: ...
-    def cost(self, variable: SupportsIndex) -> Fraction: ...
-    def bounds(self, variable: SupportsIndex) -> tuple[Fraction | None, Fraction | None]: ...
-    def constraint(self, constraint: SupportsIndex) -> tuple[dict[int, Fraction], RelationKind, Fraction]: ...
+    @property
+    def variable_names(self) -> list[str | None]: ...
+    @property
+    def constraint_names(self) -> list[str | None]: ...
+    def cost(self, variable: SupportsIndex | str) -> Fraction: ...
+    def bounds(self, variable: SupportsIndex | str) -> tuple[Fraction | None, Fraction | None]: ...
+    def constraint(self, constraint: SupportsIndex | str) -> tuple[dict[int, Fraction], RelationKind, Fraction]: ...
     def add_variable(
-        self, cost: ExactNumber, lower: ExactNumber | None = 0, upper: ExactNumber | None = None
+        self,
+        cost: ExactNumber,
+        lower: ExactNumber | None = 0,
+        upper: ExactNumber | None = None,
+        name: str | None = None,
     ) -> int: ...
     def add_constraint(
         self,
-        coefficients: Iterable[ExactNumber] | Mapping[SupportsIndex, ExactNumber],
+        coefficients: _Coefficients,
         relation: RelationKind,
         rhs: ExactNumber,
+        name: str | None = None,
     ) -> int: ...
-    def set_cost(self, variable: SupportsIndex, cost: ExactNumber) -> None: ...
-    def set_bounds(self, variable: SupportsIndex, lower: ExactNumber | None, upper: ExactNumber | None) -> None: ...
-    def set_rhs(self, constraint: SupportsIndex, rhs: ExactNumber) -> None: ...
-    def solve(self, *, basis: LinearProgramBasis | None = None, float_guidance: bool = True) -> LinearProgramResult: ...
+    def set_cost(self, variable: SupportsIndex | str, cost: ExactNumber) -> None: ...
+    def set_bounds(
+        self, variable: SupportsIndex | str, lower: ExactNumber | None, upper: ExactNumber | None
+    ) -> None: ...
+    def set_rhs(self, constraint: SupportsIndex | str, rhs: ExactNumber) -> None: ...
+    def solve(
+        self,
+        *,
+        basis: LinearProgramBasis | None = None,
+        float_guidance: bool = True,
+        max_pivots: SupportsIndex | None = None,
+    ) -> LinearProgramResult: ...
     def copy(self) -> Self: ...
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: object, /) -> Self: ...
@@ -2735,20 +2929,27 @@ class MulticommodityFlowResult:
     def bound(self) -> Fraction: ...
     @property
     def stats(self) -> MulticommodityStats: ...
+    def verify(
+        self, snapshot: Snapshot, commodities: Iterable[tuple[str, str] | tuple[str, str, ExactNumber | None]]
+    ) -> Literal[True]: ...
+    def __reduce__(self) -> tuple[Any, ...]: ...
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: object, /) -> Self: ...
 
 def linear_program(
-    objective: Iterable[ExactNumber],
-    constraints: Iterable[tuple[Iterable[ExactNumber] | Mapping[SupportsIndex, ExactNumber], RelationKind, ExactNumber]]
-    | None = None,
+    objective: Iterable[ExactNumber] | Mapping[str, ExactNumber],
+    constraints: Iterable[_Constraint] | Mapping[str, _Constraint] | None = None,
     *,
-    bounds: tuple[ExactNumber | None, ExactNumber | None]
-    | Iterable[tuple[ExactNumber | None, ExactNumber | None]]
+    bounds: _BoundPair
+    | Iterable[_BoundPair]
+    | Mapping[_Index, _BoundPair]
+    | Mapping[str, _BoundPair]
+    | Mapping[SupportsIndex | str, _BoundPair]
     | None = None,
     maximize: bool = False,
     float_guidance: bool = True,
     basis: LinearProgramBasis | None = None,
+    max_pivots: SupportsIndex | None = None,
 ) -> LinearProgramResult: ...
 def multicommodity_flow(
     snapshot: Snapshot,
@@ -2756,6 +2957,24 @@ def multicommodity_flow(
     *,
     objective: FlowObjectiveKind = "max_total",
     cost: str = "cost",
+    max_pivots: SupportsIndex | None = None,
+    start: MulticommodityFlowResult | None = None,
+) -> MulticommodityFlowResult: ...
+def _linear_program_result(
+    status: str,
+    objective: bytes,
+    vectors: Sequence[bytes],
+    basis: LinearProgramBasis,
+    stats: LinearProgramStats,
+    names: tuple[Sequence[str | None], Sequence[str | None]] | None = None,
+) -> LinearProgramResult: ...
+def _multicommodity_flow_result(
+    objective: tuple[str, str | None],
+    status: str,
+    numbers: Sequence[bytes],
+    flows: Sequence[tuple[Sequence[tuple[str, str]], bytes]],
+    lengths: tuple[Sequence[tuple[str, str]], bytes],
+    stats: MulticommodityStats,
 ) -> MulticommodityFlowResult: ...
 def _exact_arithmetic(op: str, a: object, b: object = None) -> object: ...
 def cut_size(
@@ -2792,6 +3011,7 @@ def louvain_communities(
     threshold: FloatInput = 1e-07,
     seed: SupportsIndex = 0,
     weighted: bool = False,
+    max_moves: SupportsIndex | None = None,
 ) -> Groups: ...
 def greedy_modularity_communities(
     snapshot: Snapshot,
@@ -3035,7 +3255,9 @@ def tutte_polynomial(snapshot: Snapshot) -> dict[tuple[int, int], int]: ...
 def chromatic_polynomial(snapshot: Snapshot) -> list[int]: ...
 def communicability_betweenness_centrality(snapshot: Snapshot) -> dict[str, float]: ...
 def markov_blanket(snapshot: Snapshot, node: str) -> list[str]: ...
-def max_weight_clique(snapshot: Snapshot, weights: Mapping[str, int] | None = None) -> tuple[list[str], int]: ...
+def max_weight_clique(
+    snapshot: Snapshot, weights: Mapping[str, SupportsIndex] | None = None
+) -> tuple[list[str], int]: ...
 def linear_sum_assignment(
     cost: Sequence[Sequence[FloatInput]], *, maximize: bool = False
 ) -> tuple[list[int], list[int]]: ...
@@ -3064,6 +3286,7 @@ def leiden_communities(
     max_level: SupportsIndex | None = None,
     seed: SupportsIndex = 0,
     weighted: bool = False,
+    max_moves: SupportsIndex | None = None,
 ) -> Groups: ...
 
 # Planarity

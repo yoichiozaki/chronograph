@@ -358,6 +358,12 @@ class Indexes(unittest.TestCase):
         self.assertEqual((flow.value, flow.source, flow.sink), (2, "a", "d"))
         # Both edges at "a" are saturated: the minimal cut separates "a" alone.
         self.assertEqual(flow.cut_edges(), [("a", "b", 1), ("a", "c", 1)])
+        net = dict.fromkeys("abcd", 0)
+        for u, v, amount in flow.flow():
+            self.assertTrue(0 < amount <= v2.weight(u, v))
+            net[u] += amount
+            net[v] -= amount
+        self.assertEqual((flow.flow(), net), (sorted(flow.flow()), {"a": 2, "b": 0, "c": 0, "d": -2}))
         self.assertFalse(flow.on_source_side("b"))
         self.assertIn("phases", flow.stats)
         d = cg.Graph(directed=True)

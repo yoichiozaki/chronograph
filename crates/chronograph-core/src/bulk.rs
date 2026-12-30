@@ -166,7 +166,10 @@ impl Graph {
         if !live_nodes_fit(0, nodes.len()) || !(fit(nodes.len()) || fit(nodes.len() - known())) {
             return Err(Error::CapacityExceeded);
         }
-        let handles = if self.claims.is_none() && symbols.intern_first(&nodes, positions) {
+        let handles = if self.claims.is_none()
+            && self.tentative.is_none()
+            && symbols.intern_first(&nodes, positions)
+        {
             (0..nodes.len() as Handle).collect()
         } else {
             symbols.intern_many(&nodes, self.claims.as_mut())?
@@ -208,6 +211,7 @@ impl Graph {
         let heaviest = edges.iter().map(|e| e.weight).max().unwrap_or(0);
         self.state.weight_bound = self.state.weight_bound.max(heaviest);
 
+        debug_assert!(node_attrs.is_empty() || self.state.lookups.is_empty());
         let mut attributed: Vec<(Handle, Arc<Attrs>)> = node_attrs
             .into_iter()
             .map(|(position, attrs)| (handle(position), attrs))

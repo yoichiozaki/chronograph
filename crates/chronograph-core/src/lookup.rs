@@ -284,7 +284,8 @@ impl Content<'_> {
 
     /// The index of `kind`, built in one pass and a sort. `O(n log n)` for the `n` nodes that
     /// have attributes.
-    fn build(&self, kind: &Kind, lineage: &Lineage) -> Index {
+    /// Whether it may leave the order of the nodes with the lineage is `keep`.
+    fn build(&self, kind: &Kind, lineage: &Lineage, keep: bool) -> Index {
         let ticker = Ticker::new();
         #[cfg(test)]
         probes::count(&probes::BUILT);
@@ -306,7 +307,7 @@ impl Content<'_> {
             add(node, self.values(kind, node));
         }
         let names = lineage.symbols.view();
-        let ranks = self.state.ranks(&lineage.symbols, true);
+        let ranks = self.state.ranks(&lineage.symbols, keep);
         let nodes = |x: u32, y: u32| match &ranks {
             // (A node that is gone from `state` may have no rank there.)
             Some(ranks) if self.before.0.is_empty() => ranks[x as usize].cmp(&ranks[y as usize]),
@@ -353,7 +354,7 @@ impl Content<'_> {
         let near = lineage.recent.nearest(kind, version, self.limit());
         let index = match near {
             Some((index, older)) => self.advance(index, kind, &older, &lineage.symbols.view()),
-            None => self.build(kind, lineage),
+            None => self.build(kind, lineage, true),
         };
         lineage.recent.keep(kind, version, &index);
         index
@@ -371,6 +372,15 @@ pub(crate) fn of_version(
     let before = &Before::default();
     for kind in own.missing(kinds) {
         let index = Content { state, before }.index(kind, version, lineage);
+        own.add(kind, index);
+    }
+}
+
+/// Completes `own` like [`of_version`], with indexes that nobody else gets to see.
+pub(crate) fn apart(own: &mut Lookups, kinds: &[Kind], state: &GraphState, lineage: &Lineage) {
+    let before = &Before::default();
+    for kind in own.missing(kinds) {
+        let index = Content { state, before }.build(kind, lineage, false);
         own.add(kind, index);
     }
 }
@@ -411,7 +421,7 @@ pub(crate) fn of_workspace<'p, I>(
                 let index = there.index(kind, version, lineage);
                 here.advance(index, kind, &since, &lineage.symbols.view())
             }
-            None => here.build(kind, lineage),
+            None => here.build(kind, lineage, true),
         };
         own.add(kind, index);
     }
@@ -642,6 +652,21 @@ mod tests {
         let state = g.with_lookups(kinds);
         assert!(state.lookups.has_all(kinds));
         state.lookups.verify(&state, &g.lineage);
+    }
+
+    #[test]
+    fn a_transaction_without_claims_sees_earlier_workspace_changes() {
+        let mut g = Graph::directed();
+        g.add_node_with_attrs("a", [("x", Value::Int(1))]).unwrap();
+        let parent = g.commit("first");
+        let kinds = [Kind::Attr("x".into())];
+        verify_version(&parent, &kinds);
+        g.set_node_attr("a", "x", 2).unwrap();
+        g.attempt(false, |g| {
+            verify_workspace(g, &kinds);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

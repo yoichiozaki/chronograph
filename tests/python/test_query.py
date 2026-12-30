@@ -3,9 +3,11 @@ Python as oracles."""
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import math
 import os
+import pickle
 import random
 import statistics
 import struct
@@ -135,6 +137,72 @@ class Basics(unittest.TestCase):
         union = "UNWIND [1, null, [2]] AS x RETURN x UNION ALL RETURN {k: null} AS x UNION ALL RETURN 1 AS x"
         self.assertEqual(cg.query(self.v2, union).column("x"), [1, None, [2], {"k": None}, 1])
         self.assertEqual(len(cg.query(self.v2, union.replace("UNION ALL", "UNION"))), 4)
+
+    def test_row_limit_counts_only_rows_needed_by_the_page(self) -> None:
+        self.assertEqual(cg.query(self.v2, "MATCH (n) RETURN n LIMIT 0", max_rows=0).rows, ())
+        page = "MATCH (n) WITH n SKIP 1 LIMIT 1 RETURN n"
+        self.assertEqual(cg.query(self.v2, page, max_rows=2).rows, (("Osaka",),))
+        with self.assertRaisesRegex(cg.LimitExceededError, "MATCH.*max_rows=1"):
+            cg.query(self.v2, page, max_rows=1)
+        for projection in ("n ORDER BY n", "DISTINCT 1", "count(*)"):
+            text = f"MATCH (n) RETURN {projection} LIMIT 1"
+            with self.subTest(text=text), self.assertRaises(cg.LimitExceededError):
+                cg.query(self.v2, text, max_rows=2)
+        with self.assertRaisesRegex(cg.LimitExceededError, "UNWIND"):
+            cg.query(self.v2, "UNWIND [1, 0] AS x RETURN 1 / x", max_rows=1)
+
+    def test_row_limit_counts_trails_even_when_none_pass_the_filter(self) -> None:
+        # Three direct trips from the two cities, plus Tokyo to Fuji via Osaka.
+        text = "MATCH (c:City)-[p*1..2]->(d) WHERE size(p) > 2 RETURN c"
+        self.assertEqual(cg.query(self.v2, text, max_rows=4).rows, ())
+        with self.assertRaises(cg.LimitExceededError):
+            cg.query(self.v2, text, max_rows=3)
+        first = "MATCH (c:City)-[*1..2]->(d) RETURN d LIMIT 1"
+        self.assertEqual(cg.query(self.v2, first, max_rows=1).rows, (("Fuji",),))
+
+    def test_row_limit_inside_exists(self) -> None:
+        first = "RETURN EXISTS { MATCH (n) }"
+        self.assertIs(cg.query(self.v2, first, max_rows=1).value(), True)
+        for body in ("MATCH (n) MATCH (:Missing)", "MATCH (n) RETURN n ORDER BY n LIMIT 1"):
+            with self.subTest(body=body), self.assertRaises(cg.LimitExceededError):
+                cg.query(self.v2, f"RETURN EXISTS {{ {body} }}", max_rows=2)
+
+
+class Plans(unittest.TestCase):
+    def test_a_plan_is_a_frozen_value(self) -> None:
+        g = cg.Graph()
+        g.add_node("a", {"label": "City"})
+        g.add_node("b")
+        g.add_edge("a", "b", 1)
+        s = g.commit()
+        text = "MATCH (x:City)-->(y) RETURN id(y) AS y"
+        plan = cg.explain(s, text)
+        start, hop = plan.steps[0].steps
+        self.assertEqual((start.access, start.lookup, start.estimate, start.binds), ("label", "label City", 1, ("x",)))
+        self.assertEqual((hop.access, hop.rows, hop.tried), ("neighbors", None, None))
+        self.assertEqual((plan.maintained, plan.reason), (True, None))
+        self.assertEqual(str(plan).splitlines()[-1], "standing query: maintained")
+        self.assertEqual(pickle.loads(pickle.dumps(plan)), plan)
+        self.assertEqual(hash(cg.explain(s, text)), hash(plan))
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            plan.maintained = False  # type: ignore[misc]
+        self.assertNotEqual(cg.explain(s, text, run=True), plan)
+
+    def test_explain_takes_the_arguments_of_query(self) -> None:
+        g = cg.Graph()
+        g.add_nodes("abc")
+        s = g.commit()
+        text = "MATCH (n) WHERE id(n) = $id RETURN n"
+        self.assertEqual(cg.explain(s, text, {"id": "b"}, run=True).steps[-1].rows, 1)
+        with self.assertRaises(cg.InvalidValueError):
+            cg.explain(s, text)
+        # A standing query is maintained within its limit.
+        self.assertTrue(cg.explain(s, "MATCH (n) RETURN n", max_rows=2).maintained)
+        with self.assertRaises(cg.LimitExceededError):
+            cg.explain(s, "MATCH (n) RETURN n", run=True, max_rows=2)
+        with self.assertRaises(cg.QuerySyntaxError) as caught:
+            cg.explain(s, "MATCH (n) RETURN 'é' +")
+        self.assertEqual(caught.exception.position, 22)
 
 
 class Semantics(unittest.TestCase):

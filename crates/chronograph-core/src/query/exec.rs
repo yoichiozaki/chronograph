@@ -7,6 +7,7 @@
 //! the next operator one at a time, and a `LIMIT` that is reached stops the operators before it;
 //! the other projections and the clauses that change the graph collect every row first.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -17,17 +18,18 @@ use super::analysis::{
     missing_param, no_aggregates, parts, to_columns, ungrouped,
 };
 use super::eval::{Cx, Members, Scope};
+use super::explain::Trace;
 use super::lists::{Lists, Recent};
-use super::matcher::{ClausePlan, Condition, Matcher, Step};
+use super::matcher::{ClausePlan, Condition, Matcher, NamedPath, Step};
 use super::seek;
 use super::syntax::{
     self, BinOp, Clause, ClauseKind, Dir, Expr, Pattern, RemoveItem, SetItem, SingleQuery,
-    Statement,
+    Statement, SubqueryKind,
 };
 use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
 use super::view::{GraphView, StateView};
-use super::{ColumnKind, QueryResult};
+use super::{ColumnKind, QueryOptions, QueryResult};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Large, Ticker};
 use crate::error::{Error, Result};
@@ -145,6 +147,7 @@ impl<'n> Names<'n> {
 
 /// A planned statement.
 pub(crate) struct Program<'q> {
+    pub(crate) options: QueryOptions,
     pub(crate) parts: Vec<Plan<'q>>,
     pub(crate) union_all: bool,
     /// The columns of the result (empty for a statement without `RETURN`).
@@ -157,6 +160,10 @@ pub(crate) struct Program<'q> {
     pub(crate) lists: Arc<Lists>,
     /// Those that came with the last rows.
     pub(crate) recent: Recent,
+    /// How many candidate nodes and edges its matchers examined.
+    pub(crate) work: Cell<u64>,
+    /// What each step does, if the statement is explained.
+    pub(crate) trace: Option<Box<Trace>>,
 }
 
 /// A planned subquery: the outer variables it reads, with their slots in its first segment.
@@ -346,46 +353,100 @@ impl Held {
     }
 }
 
+/// The kind of the variable of a whole pattern. (The variable of a variable-length relationship is
+/// called a path, too, and is the list of its relationships.)
+const NAMED_PATH: &str = "named path";
+
 impl Segment {
     /// What `e` gives, if the statement says so. (Any expression can also give null.)
     fn holds(&self, e: &Expr) -> Option<Held> {
+        self.holds_in(e, &[])
+    }
+
+    /// The same inside of comprehensions, with what their variables hold, the innermost one last.
+    fn holds_in(&self, e: &Expr, locals: &[(&str, Option<Held>)]) -> Option<Held> {
+        let holds = |x: &Expr| self.holds_in(x, locals);
         match e {
+            Expr::Var(v) if locals.iter().any(|(local, _)| local == v) => {
+                locals.iter().rfind(|(local, _)| local == v)?.1
+            }
             Expr::Var(v) if self.given.contains(v) => self.held.get(v).copied(),
             Expr::Var(v) => Some(match (*self.kinds.get(v)?)? {
                 "node" => Held::Node,
+                NAMED_PATH => return None,
                 // (A path is a list of relationships.)
                 _ => Held::Relationship,
             }),
-            Expr::List(items) => self.all_hold(items).map(Held::listed),
-            Expr::Case { whens, default, .. } => {
-                self.all_hold(whens.iter().map(|(_, x)| x).chain(default.as_deref()))
-            }
+            Expr::List(items) => self.all_hold(items, locals).map(Held::listed),
+            Expr::Case { whens, default, .. } => self.all_hold(
+                whens.iter().map(|(_, x)| x).chain(default.as_deref()),
+                locals,
+            ),
             // (With a text in the brackets, it can be a property.)
-            Expr::Index(x, i) if matches!(**i, Expr::Lit(Value::Int(_))) => {
-                self.holds(x)?.element()
-            }
-            Expr::Slice(x, ..) => self.holds(x)?.part(),
+            Expr::Index(x, i) if matches!(**i, Expr::Lit(Value::Int(_))) => holds(x)?.element(),
+            Expr::Slice(x, ..) => holds(x)?.part(),
             Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
-                ("startnode" | "endnode", _) => Some(Held::Node),
-                ("id", [x]) => Some(match self.holds(x)? {
+                ("startnode" | "endnode" | "nodes", _) => Some(Held::Node),
+                ("relationships", _) => Some(Held::Relationship),
+                ("id", [x]) => Some(match holds(x)? {
                     Held::Node => Held::Node,
                     _ => Held::Ends(Some(0)),
                 }),
-                ("collect", [x]) => self.holds(x).map(Held::listed),
-                ("min" | "max", [x]) => self.holds(x),
-                ("head" | "last", [x]) => self.holds(x)?.element(),
-                ("tail", [x]) => self.holds(x)?.part(),
-                ("coalesce", _) => self.all_hold(args),
+                ("collect", [x]) => holds(x).map(Held::listed),
+                ("min" | "max", [x]) => holds(x),
+                ("head" | "last", [x]) => holds(x)?.element(),
+                ("tail", [x]) => holds(x)?.part(),
+                ("coalesce", _) => self.all_hold(args, locals),
                 _ => None,
             },
+            Expr::ListComp { var, list, map, .. } => {
+                let list = holds(list);
+                match map {
+                    None => list?.part(),
+                    Some(map) => {
+                        let local = (&**var, list.and_then(Held::element));
+                        let inner = [locals, &[local]].concat();
+                        self.holds_in(map, &inner).map(Held::listed)
+                    }
+                }
+            }
+            Expr::Collect(_, query) => {
+                let [
+                    Clause {
+                        kind: ClauseKind::Match { patterns, .. },
+                        ..
+                    },
+                    Clause {
+                        kind: ClauseKind::Return(p),
+                        ..
+                    },
+                ] = &query.clauses[..]
+                else {
+                    return None;
+                };
+                let mut inner = locals.to_vec();
+                for p in patterns {
+                    let nodes = [&p.start].into_iter().chain(p.steps.iter().map(|(_, n)| n));
+                    let nodes = nodes.filter_map(|n| n.var.as_deref());
+                    inner.extend(nodes.map(|v| (v, Some(Held::Node))));
+                    let rels = p.steps.iter().filter_map(|(r, _)| r.var.as_deref());
+                    inner.extend(rels.map(|v| (v, Some(Held::Relationship))));
+                    inner.extend(p.path.as_deref().map(|v| (v, None)));
+                }
+                self.holds_in(&p.items[0].0, &inner).map(Held::listed)
+            }
             _ => None,
         }
     }
 
     /// What every one of `exprs` gives, if they agree. (`null` does with all.)
-    fn all_hold<'e>(&self, exprs: impl IntoIterator<Item = &'e Expr>) -> Option<Held> {
+    fn all_hold<'e>(
+        &self,
+        exprs: impl IntoIterator<Item = &'e Expr>,
+        locals: &[(&str, Option<Held>)],
+    ) -> Option<Held> {
         let exprs = exprs.into_iter().filter(|e| !matches!(e, Expr::Null));
-        let held = exprs.map(|e| self.holds(e));
+        let held = exprs.map(|e| self.holds_in(e, locals));
         held.reduce(|a, b| a?.or(b?)).flatten()
     }
 }
@@ -451,7 +512,7 @@ impl GraphView for EmptyView {
 }
 
 /// Every expression of `clauses`, recursively (patterns, conditions, projections, updates).
-fn clause_exprs<'q>(clauses: &'q [Clause], out: &mut Vec<&'q Expr>) {
+pub(crate) fn clause_exprs<'q>(clauses: &'q [Clause], out: &mut Vec<&'q Expr>) {
     fn pattern<'q>(p: &'q Pattern, out: &mut Vec<&'q Expr>) {
         out.extend(p.start.props.iter().map(|(_, e)| e));
         for (rel, node) in &p.steps {
@@ -615,7 +676,7 @@ pub(crate) fn plan<'q>(
     let mut subs: Vec<Option<SubPlan>> = stmt.subqueries.iter().map(|_| None).collect();
     while let Some((k, names)) = planner.pending.pop_front() {
         let (mut plan, _) = planner.query(&stmt.subqueries[k], names)?;
-        plan.note_wanted(Some(1));
+        plan.note_wanted((stmt.kinds[k] != SubqueryKind::Comprehension).then_some(1));
         let imports = planner.imports[k].iter().cloned().zip(0..);
         subs[k] = Some(SubPlan {
             imports: imports.collect(),
@@ -632,6 +693,7 @@ pub(crate) fn plan<'q>(
         }
     }
     Ok(Program {
+        options: QueryOptions::default(),
         parts,
         union_all: stmt.union_all,
         columns: columns.unwrap_or_default(),
@@ -639,6 +701,8 @@ pub(crate) fn plan<'q>(
         subs,
         lists: Arc::new(Lists::new(stmt.lists, params)),
         recent: Recent::new(stmt.lists),
+        work: Cell::new(0),
+        trace: None,
     })
 }
 
@@ -763,6 +827,23 @@ impl<'q> Planner<'q, '_> {
         Ok(Some(plan.layouts[seg.layout].declare(v)))
     }
 
+    /// Declares the variable of the whole pattern `p`, which must be a new one.
+    pub(crate) fn declare_path(
+        &mut self,
+        plan: &mut Plan<'q>,
+        seg: &mut Segment,
+        p: &Pattern,
+    ) -> Result<Option<usize>> {
+        if let Some(v) = &p.path
+            && plan.layouts[seg.layout].has(v)
+        {
+            return Err(err(format!(
+                "variable `{v}` is already bound, so it cannot name a path"
+            )));
+        }
+        self.declare(plan, seg, &p.path, NAMED_PATH)
+    }
+
     /// Checks an expression outside a projection: it reads only the names `visible`, and has no
     /// aggregate, whether or not a row will reach it.
     pub(crate) fn check_expr(&mut self, e: &Expr, visible: Names<'_>) -> Result<()> {
@@ -786,7 +867,7 @@ impl<'q> Planner<'q, '_> {
         let known = |v: &str| locals.contains(&v) || visible.has(v);
         match e {
             Expr::Var(v) if !known(v) => Err(visible.unknown(v)),
-            Expr::Exists(k, _) => self.note_subquery(k.0, visible, locals),
+            Expr::Exists(k, _) | Expr::Collect(k, _) => self.note_subquery(k.0, visible, locals),
             _ => {
                 let aggregate = matches!(e, Expr::Call { name, .. } if is_aggregate(name));
                 let visible = Names {
@@ -809,7 +890,7 @@ impl<'q> Planner<'q, '_> {
     fn note_subquery(&mut self, k: usize, visible: Names<'_>, locals: &[&str]) -> Result<()> {
         let clauses = &self.stmt.subqueries[k].clauses;
         // Nested EXISTS can introduce names of their own, but still need outer imports.
-        if self.stmt.predicates[k]
+        if self.stmt.kinds[k] == SubqueryKind::Predicate
             && let Some(v) = mentioned_in(clauses, false)
                 .into_iter()
                 .find(|v| visible.outer(v, locals).is_none())
@@ -854,7 +935,9 @@ impl<'q> Planner<'q, '_> {
         let mut steps = Vec::new();
         // For each variable the clause binds, in the order of their slots, the step that does.
         let mut binding_step: Vec<usize> = Vec::new();
+        let mut paths = Vec::new();
         for p in patterns {
+            let first = steps.len();
             let slot = self.declare(plan, seg, &p.start.var, "node")?;
             binding_step.resize(plan.layouts[seg.layout].width() - bound, steps.len());
             steps.push(Step::Start {
@@ -876,8 +959,12 @@ impl<'q> Planner<'q, '_> {
                     node,
                     rel_slot,
                     node_slot,
+                    shortest: p.shortest,
                 });
             }
+            let slot = self.declare_path(plan, seg, p)?;
+            binding_step.resize(plan.layouts[seg.layout].width() - bound, steps.len() - 1);
+            paths.extend(NamedPath::of(slot, first, p));
         }
         let layout = &plan.layouts[seg.layout];
         let visible = Names::of(layout);
@@ -937,6 +1024,7 @@ impl<'q> Planner<'q, '_> {
                 steps,
                 before,
                 after,
+                paths,
                 weights: false,
                 wanted: None,
             },
@@ -1110,7 +1198,7 @@ enum Stage<'s, 'a, 'q, G: GraphView + 'a> {
 
 impl<G: GraphView> Stage<'_, '_, '_, G> {
     /// Puts the next row into `row`; without another one, `row` is the row received.
-    fn next(&mut self, row: &mut Row) -> Result<bool> {
+    fn next(&mut self, row: &mut Row, paths: &mut Vec<u64>) -> Result<bool> {
         match self {
             Stage::Match {
                 matcher,
@@ -1121,7 +1209,7 @@ impl<G: GraphView> Stage<'_, '_, '_, G> {
                     row[slots.clone()].fill(None);
                     return Ok(false);
                 }
-                if matcher.next(row)? {
+                if matcher.next(row, paths)? {
                     *unmatched = None;
                     return Ok(true);
                 }
@@ -1145,6 +1233,14 @@ impl<G: GraphView> Stage<'_, '_, '_, G> {
     }
 }
 
+#[derive(Default)]
+struct Page {
+    skip: usize,
+    taken: u64,
+    /// Paths yielded by each variable-length step, across all input rows.
+    paths: Vec<u64>,
+}
+
 /// Moves rows of one segment through the streaming operators `start..end` of a plan (`end` is
 /// the first operator that needs every row, or the end of the plan).
 struct Stream<'s, 'a, 'q, G> {
@@ -1152,8 +1248,9 @@ struct Stream<'s, 'a, 'q, G> {
     plan: &'s Plan<'q>,
     start: usize,
     end: usize,
-    /// Per operator from `start`, for projections: rows still to skip, and rows taken so far.
-    pages: Vec<(usize, usize)>,
+    options: QueryOptions,
+    result_clause: &'static str,
+    pages: Vec<Page>,
     /// Rows that reached `end`.
     out: Large<Vec<Row>>,
     /// The values of a streamed final `RETURN`.
@@ -1161,6 +1258,7 @@ struct Stream<'s, 'a, 'q, G> {
     /// Stop at the first row that reaches the end of the plan (for `EXISTS`).
     first_only: bool,
     ticker: Ticker,
+    trace: Option<&'s Trace>,
 }
 
 impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
@@ -1190,10 +1288,27 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
             }
             // The last operator that has another row goes on.
             loop {
-                let Some(stage) = stages.last_mut() else {
+                let Some(i) = stages.len().checked_sub(1) else {
                     return Ok(Flow::Continue);
                 };
-                if stage.next(&mut row)? {
+                let stage = &mut stages[i];
+                let page = &mut self.pages[i];
+                if stage.next(&mut row, &mut page.paths)? {
+                    if let Some(trace) = self.trace
+                        && !matches!(stage, Stage::Project { .. })
+                    {
+                        trace.note_row(self.plan, self.start + i);
+                    }
+                    // Projections already count their page in open_project.
+                    if self.options.max_rows.is_some() && !matches!(stage, Stage::Project { .. }) {
+                        page.taken += 1;
+                        let clause = match &self.plan.ops[self.start + i] {
+                            Op::Match(m) if m.optional => "OPTIONAL MATCH",
+                            Op::Match(_) => "MATCH",
+                            _ => "UNWIND",
+                        };
+                        self.options.check(page.taken, clause)?;
+                    }
                     break;
                 }
                 if let Some(Stage::Project { last: true, .. }) = stages.pop() {
@@ -1260,16 +1375,16 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
         row: &Row,
         stages: &mut Vec<Stage<'s, 'a, 'q, G>>,
     ) -> Result<Flow> {
-        let (skip, taken) = &mut self.pages[i - self.start];
+        let Page { skip, taken, .. } = &mut self.pages[i - self.start];
         if *skip > 0 {
             *skip -= 1;
             return Ok(Flow::Continue);
         }
-        if p.page.1.is_some_and(|limit| *taken >= limit) {
+        if p.page.1.is_some_and(|limit| *taken >= limit as u64) {
             return Ok(Flow::Stop);
         }
         *taken += 1;
-        let last = p.page.1.is_some_and(|limit| *taken >= limit);
+        let last = p.page.1.is_some_and(|limit| *taken >= limit as u64);
         let done = if last { Flow::Stop } else { Flow::Continue };
         #[cfg(test)]
         if p.next.is_none() {
@@ -1279,10 +1394,16 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
         let Some(values) = projected(self.cx, p, slots, row)? else {
             return Ok(done);
         };
+        if let Some(trace) = self.trace {
+            trace.note_row(self.plan, i);
+        }
         let Some(next) = p.next else {
+            self.options
+                .check(self.results.len() as u64 + 1, self.result_clause)?;
             self.results.push(values);
             return Ok(if self.first_only { Flow::Stop } else { done });
         };
+        self.options.check(*taken, "WITH")?;
         stages.push(Stage::Project {
             other: into_row(values, self.plan.layouts[next].width()),
             given: false,
@@ -1345,6 +1466,13 @@ pub(crate) fn run_reads<G: GraphView>(
     first_only: bool,
 ) -> Result<(usize, Vec<Row>)> {
     let ticker = Ticker::new();
+    let program = cx.program.expect("planned statement");
+    let (options, trace) = (program.options, program.trace.as_deref());
+    let result_clause = if results.is_empty() {
+        "RETURN"
+    } else {
+        "UNION"
+    };
     loop {
         let end = plan.ops[start..]
             .iter()
@@ -1356,9 +1484,12 @@ pub(crate) fn run_reads<G: GraphView>(
             .any(|op| matches!(op, Op::Project(p) if p.page.1 == Some(0)));
         let pages = plan.ops[start..end]
             .iter()
-            .map(|op| match op {
-                Op::Project(p) => (p.page.0, 0),
-                _ => (0, 0),
+            .map(|op| Page {
+                skip: match op {
+                    Op::Project(p) => p.page.0,
+                    _ => 0,
+                },
+                ..Page::default()
             })
             .collect();
         let mut stream = Stream {
@@ -1366,11 +1497,14 @@ pub(crate) fn run_reads<G: GraphView>(
             plan,
             start,
             end,
+            options,
+            result_clause,
             pages,
             out: Large::new(Vec::new()),
             results,
             first_only,
             ticker: Ticker::new(),
+            trace,
         };
         if !empty_page {
             for row in rows {
@@ -1386,13 +1520,32 @@ pub(crate) fn run_reads<G: GraphView>(
         }
         match &plan.ops[end] {
             Op::Project(p) => {
-                let values = finish_projection(cx, plan, p, reached)?;
+                // The preceding operator already bounded the collection as it grew.
+                // A leading projection can also receive the implicit unit row.
+                let clause = if p.aggregating {
+                    if p.next.is_some() {
+                        "WITH aggregation"
+                    } else {
+                        "RETURN aggregation"
+                    }
+                } else if p.distinct {
+                    "DISTINCT"
+                } else {
+                    "ORDER BY"
+                };
+                options.check(reached.len() as u64, clause)?;
+                let values = finish_projection(cx, plan, p, reached, options)?;
+                if let Some(trace) = trace {
+                    trace.note_rows(plan, end, values.len() as u64);
+                }
                 match p.next {
                     None => {
+                        options.check((results.len() + values.len()) as u64, result_clause)?;
                         results.extend(values);
                         return Ok((plan.ops.len(), Vec::new()));
                     }
                     Some(next) => {
+                        options.check(values.len() as u64, "WITH")?;
                         let width = plan.layouts[next].width();
                         rows = values.into_iter().map(|v| into_row(v, width)).collect();
                         start = end + 1;
@@ -1415,6 +1568,7 @@ fn finish_projection<G: GraphView>(
     plan: &Plan<'_>,
     p: &ProjectOp,
     rows: Large<Vec<Row>>,
+    options: QueryOptions,
 ) -> Result<Vec<Vec<V>>> {
     let ticker = Ticker::new();
     let layout = &plan.layouts[p.layout];
@@ -1430,6 +1584,11 @@ fn finish_projection<G: GraphView>(
     } else {
         projection.each()?
     });
+    // A global aggregate can give DISTINCT or ORDER BY one row even on empty input.
+    if p.aggregating && rows.is_empty() && (p.distinct || !p.order.is_empty()) {
+        let clause = if p.distinct { "DISTINCT" } else { "ORDER BY" };
+        options.check(projected.len() as u64, clause)?;
+    }
     if p.distinct {
         let mut seen = BTreeSet::new();
         projected.retain(|(values, _)| {
@@ -1592,9 +1751,33 @@ impl<G: GraphView> Projection<'_, '_, G> {
 /// Whether subquery `k` has a result on the row of `scope`.
 #[inline(never)]
 pub(crate) fn exists<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<bool> {
+    let mut results = Vec::new();
+    let reached = run_subquery(cx, k, scope, "EXISTS", &mut results, true)?;
+    Ok(!results.is_empty() || !reached.is_empty())
+}
+
+/// The list of what subquery `k`, a pattern comprehension, returns on the row of `scope`.
+#[inline(never)]
+pub(crate) fn collect<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<V> {
+    let mut results = Vec::new();
+    run_subquery(cx, k, scope, "a pattern comprehension", &mut results, false)?;
+    let values = results.into_iter().flatten().map(V::inner);
+    Ok(V::List(values.collect::<Result<Vec<V>>>()?.into()))
+}
+
+/// Runs subquery `k`, called `what`, on the row of `scope`: only up to its first result if `first`.
+/// Returns the rows that reached its end without a `RETURN`.
+fn run_subquery<G: GraphView>(
+    cx: &Cx<'_, G>,
+    k: usize,
+    scope: &Scope<'_>,
+    what: &str,
+    results: &mut Vec<Vec<V>>,
+    first: bool,
+) -> Result<Vec<Row>> {
     let program = cx
         .program
-        .ok_or_else(|| err("EXISTS is not allowed here"))?;
+        .ok_or_else(|| err(format!("{what} is not allowed here")))?;
     let sub = program.subs[k]
         .as_ref()
         .expect("subqueries are planned before anything runs");
@@ -1602,9 +1785,13 @@ pub(crate) fn exists<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) 
     for (name, slot) in &sub.imports {
         row[*slot] = Some(scope.value(name)?.clone());
     }
-    let mut results = Vec::new();
-    let (_, reached) = run_reads(cx, &sub.plan, 0, vec![row], &mut results, true)?;
-    Ok(!results.is_empty() || !reached.is_empty())
+    let (_, reached) = run_reads(cx, &sub.plan, 0, vec![row], results, first)?;
+    if let Some(trace) = &program.trace {
+        let found = results.len() + reached.len();
+        let found = if first { found.min(1) } else { found };
+        trace.note_asked(&sub.plan, found as u64);
+    }
+    Ok(reached)
 }
 
 /// The first row of a part: one row of the first segment with nothing bound.
@@ -1627,13 +1814,15 @@ pub(crate) fn combine(program: &Program<'_>, rows: Vec<Vec<V>>) -> Vec<Vec<V>> {
         .collect()
 }
 
-/// Runs a parsed read-only statement on a snapshot (see [`super::query`]).
-pub(crate) fn run(
+/// Runs a read-only statement and reports the number of candidate nodes and edges examined.
+pub(crate) fn run_counted_with(
     snapshot: &Snapshot,
     stmt: &Statement,
     params: &BTreeMap<String, Value>,
-) -> Result<QueryResult> {
+    options: &QueryOptions,
+) -> Result<(QueryResult, u64)> {
     let mut program = plan(stmt, params)?;
+    program.options = *options;
     let kinds = program.kinds();
     let view = StateView::of_version(snapshot, &kinds, program.traverses_all());
     let mut rows = read(&program, &view, params);
@@ -1642,14 +1831,15 @@ pub(crate) fn run(
         let view = StateView::of_version(snapshot, &kinds, true);
         rows = read(&program, &view, params);
     }
-    Ok(QueryResult {
+    let result = QueryResult {
         columns: std::mem::take(&mut program.columns),
         rows: rows?,
-    })
+    };
+    Ok((result, program.work.get()))
 }
 
 /// The rows of a planned read-only statement on `view`.
-fn read(
+pub(crate) fn read(
     program: &Program<'_>,
     view: &StateView,
     params: &BTreeMap<String, Value>,

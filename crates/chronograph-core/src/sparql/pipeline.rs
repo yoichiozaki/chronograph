@@ -27,6 +27,7 @@ use super::Boxed as Result;
 use super::algebra::{Atom, CExpr, Op, PTerm, Slot, Step, stateful};
 use super::eval::{Bound, Eval, Row};
 use super::paths::Walk;
+use super::service::Calls;
 use super::store::{GraphSel, Scan, Tid, UNBOUND};
 use crate::cancel::{Large, Ticker};
 use crate::rdf::mapping::{graph_name, is_graph_name};
@@ -36,6 +37,8 @@ pub(crate) struct Cursor<'q> {
     state: State<'q>,
     /// How many solutions it has given.
     given: u64,
+    /// The operator, unless something else counts its solutions.
+    op: Option<&'q Op>,
 }
 
 enum State<'q> {
@@ -57,7 +60,11 @@ enum State<'q> {
 
 impl<'q> Cursor<'q> {
     pub(crate) fn new(op: &'q Op) -> Cursor<'q> {
-        State::New(op).into()
+        Cursor {
+            state: State::New(op),
+            given: 0,
+            op: Some(op),
+        }
     }
 
     /// Adds the next `want` solutions to `out`, or all that are left if they are fewer.
@@ -97,7 +104,11 @@ impl<'q> Cursor<'q> {
             }
             State::Slice(slice) => slice.fill(want, out, ev)?,
         }
-        self.given += (out.len() - start) as u64;
+        let more = (out.len() - start) as u64;
+        self.given += more;
+        if let (Some(trace), Some(op)) = (&mut ev.store.trace, self.op) {
+            trace.count(op, more, 0);
+        }
         ev.check_size(self.given)
     }
 
@@ -149,7 +160,11 @@ fn fill_from(
 
 impl<'q> From<State<'q>> for Cursor<'q> {
     fn from(state: State<'q>) -> Cursor<'q> {
-        Cursor { state, given: 0 }
+        Cursor {
+            state,
+            given: 0,
+            op: None,
+        }
     }
 }
 
@@ -405,6 +420,8 @@ struct Steps<'q> {
     stages: Vec<Stage<'q>>,
     /// How many stages have a solution that they are not done with, from the first one on.
     busy: usize,
+    /// Nothing comes any more from the stages before this one.
+    over: usize,
     /// A solution on its way to the next stage.
     moving: Vec<Row>,
 }
@@ -415,6 +432,7 @@ impl<'q> Steps<'q> {
             first: Cursor::new(first),
             stages: steps.iter().map(Stage::new).collect(),
             busy: 0,
+            over: 0,
             moving: Vec::new(),
         }
     }
@@ -438,10 +456,21 @@ impl<'q> Steps<'q> {
             }
             match self.moving.pop() {
                 Some(row) => {
-                    self.stages[self.busy].start(row, ev)?;
-                    self.busy += 1;
+                    if self.stages[self.busy].start(row, ev)? {
+                        self.busy += 1;
+                    }
                 }
-                None if self.busy == 0 => break,
+                None if self.busy == self.over => {
+                    // The last block of a service is as large as it is.
+                    let mut next = self.over;
+                    while next < self.stages.len() && !self.stages[next].ask_for_rest(ev)? {
+                        next += 1;
+                    }
+                    if next == self.stages.len() {
+                        break;
+                    }
+                    (self.over, self.busy) = (next, next + 1);
+                }
                 None => self.busy -= 1,
             }
         }
@@ -464,7 +493,11 @@ fn step_by_step(first: &Op, steps: &[Step], ev: &mut Eval<'_>) -> Result<Vec<Row
         let mut out = Large::new(Vec::new());
         for row in Large::new(rows.into_iter()).by_ref() {
             ev.store.tick();
-            stage.start(row, ev)?;
+            if stage.start(row, ev)? {
+                stage.fill(usize::MAX, &mut out, ev)?;
+            }
+        }
+        if stage.ask_for_rest(ev)? {
             stage.fill(usize::MAX, &mut out, ev)?;
         }
         rows = out.into_inner();
@@ -483,6 +516,7 @@ struct Stage<'q> {
     matched: bool,
     /// How many solutions it has given.
     given: u64,
+    calls: Option<Box<Calls<'q>>>,
 }
 
 /// Where a join finds the solutions that go with the left one.
@@ -501,11 +535,30 @@ impl<'q> Stage<'q> {
             left: None,
             matched: false,
             given: 0,
+            calls: match step {
+                Step::Service(call) => Some(Box::new(Calls::new(call))),
+                _ => None,
+            },
         }
     }
 
-    /// Gives the stage its next solution.
-    fn start(&mut self, row: Row, ev: &mut Eval<'_>) -> Result<()> {
+    /// Asks a service for the solutions that wait for that; whether there are some.
+    fn ask_for_rest(&mut self, ev: &mut Eval<'_>) -> Result<bool> {
+        match &mut self.calls {
+            Some(calls) if calls.waits() => calls.ask(ev).map(|()| true),
+            _ => Ok(false),
+        }
+    }
+
+    /// Gives the stage its next solution; whether it can go on with it, and does not wait for more.
+    fn start(&mut self, row: Row, ev: &mut Eval<'_>) -> Result<bool> {
+        if let Some(calls) = &mut self.calls {
+            return if calls.gather(row) {
+                calls.ask(ev).map(|()| true)
+            } else {
+                Ok(false)
+            };
+        }
         if let Step::Join(b) | Step::LeftJoin(b, _) | Step::Minus(b) = self.step {
             let right = self.right.get_or_insert_with(|| {
                 let pattern = match (self.step, b) {
@@ -525,7 +578,7 @@ impl<'q> Stage<'q> {
             match right {
                 Right::Pattern(pattern) if matches!(self.step, Step::Join(_)) => {
                     pattern.start(row.renew(), ev);
-                    return Ok(());
+                    return Ok(true);
                 }
                 Right::Pattern(pattern) => pattern.start(row.renewed(), ev),
                 Right::Kept(kept) => {
@@ -538,7 +591,7 @@ impl<'q> Stage<'q> {
         }
         self.matched = false;
         self.left = Some(row);
-        Ok(())
+        Ok(true)
     }
 
     /// Adds the next `want` solutions that `left` leads to, or all that are left.
@@ -553,8 +606,16 @@ impl<'q> Stage<'q> {
                     out.extend(ev.extend(row, items)?);
                 }
             }
+            Step::Service(_) => {
+                let calls = self.calls.as_mut().expect("a service has calls");
+                calls.fill(want, out, ev)?;
+            }
         }
-        self.given += (out.len() - start) as u64;
+        let more = (out.len() - start) as u64;
+        self.given += more;
+        if let Some(trace) = &mut ev.store.trace {
+            trace.count(self.step, more, 0);
+        }
         ev.check_size(self.given)
     }
 
@@ -961,8 +1022,16 @@ impl<'q> Pattern<'q> {
                 matches: Matches::None,
                 given: 0,
             });
+            if let Some(trace) = &mut ev.store.trace {
+                trace.order(self.atoms, self.levels.iter().map(|level| level.atom));
+            }
         }
+        let read = ev.store.matched;
         self.levels[self.open].start(&self.row, ev)?;
+        if let Some(trace) = &mut ev.store.trace {
+            let read = ev.store.matched - read;
+            trace.count(self.levels[self.open].atom, 0, read);
+        }
         self.open += 1;
         Ok(())
     }
@@ -999,7 +1068,21 @@ impl Level<'_> {
     }
 
     /// Puts the values of the next match into `row`; `false` if there is none.
+    #[inline]
     fn next(&mut self, row: &mut Row, ev: &mut Eval<'_>) -> Result<bool> {
+        if ev.store.trace.is_none() {
+            return self.advance(row, ev);
+        }
+        let read = ev.store.matched;
+        let found = self.advance(row, ev)?;
+        let read = ev.store.matched - read;
+        if let Some(trace) = &mut ev.store.trace {
+            trace.count(self.atom, u64::from(found), read);
+        }
+        Ok(found)
+    }
+
+    fn advance(&mut self, row: &mut Row, ev: &mut Eval<'_>) -> Result<bool> {
         loop {
             self.binds.clear(row);
             let fits = match &mut self.matches {

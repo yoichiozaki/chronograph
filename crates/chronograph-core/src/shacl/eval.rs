@@ -204,6 +204,7 @@ pub(crate) struct Eval<'c, 'd> {
     pending: Vec<Pair>,
     /// Runs the SPARQL queries of constraints, from the first one on.
     pub(crate) runner: Option<Runner>,
+    pub(crate) max_solutions: Option<u64>,
     /// The first error of a query. The results are not complete then.
     pub(crate) error: Option<Error>,
 }
@@ -220,6 +221,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             solvers: Vec::new(),
             pending: Vec::new(),
             runner: None,
+            max_solutions: None,
             error: None,
         }
     }
@@ -229,8 +231,18 @@ impl<'c, 'd> Eval<'c, 'd> {
         if let Some(s) = self.supers.get(class) {
             return s.clone();
         }
+        let out = Arc::new(self.above([class.clone()]));
+        self.supers.insert(class.clone(), out.clone());
+        out
+    }
+
+    /// The classes above some of `classes` (`rdfs:subClassOf+`).
+    pub(crate) fn above(
+        &mut self,
+        classes: impl IntoIterator<Item = Arc<str>>,
+    ) -> HashSet<Arc<str>> {
         let mut seen: HashSet<Arc<str>> = HashSet::new();
-        let mut queue: VecDeque<Arc<str>> = VecDeque::from([class.clone()]);
+        let mut queue: VecDeque<Arc<str>> = classes.into_iter().collect();
         while let Some(c) = queue.pop_front() {
             for s in self.data.objects(&c, RDFS_SUB_CLASS_OF, &mut self.work) {
                 if seen.insert(s.clone()) {
@@ -238,9 +250,7 @@ impl<'c, 'd> Eval<'c, 'd> {
                 }
             }
         }
-        let out = Arc::new(seen);
-        self.supers.insert(class.clone(), out.clone());
-        out
+        seen
     }
 
     /// Whether `v` is a SHACL instance of `class` (`rdf:type/rdfs:subClassOf*`).
@@ -289,6 +299,7 @@ impl<'c, 'd> Eval<'c, 'd> {
                 self.data
                     .with_predicate(p, &mut self.work)
                     .into_iter()
+                    .inspect(|_| crate::cancel::poll())
                     .map(|(s, _)| s),
             );
         }
@@ -297,6 +308,7 @@ impl<'c, 'd> Eval<'c, 'd> {
                 self.data
                     .with_predicate(p, &mut self.work)
                     .into_iter()
+                    .inspect(|_| crate::cancel::poll())
                     .map(|(_, o)| o),
             );
         }

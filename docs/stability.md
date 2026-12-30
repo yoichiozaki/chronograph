@@ -50,7 +50,9 @@ The following are **public API** and follow the policy above:
   the bytes produced for a given content never change within a format version.
 
 **Not covered** (may change in any release): `repr()` strings and `Display` texts of errors
-(match on exception classes and attributes, not on messages), the format of `version_id` strings
+(match on exception classes and attributes, not on messages), the plans of `explain`: their text, which changes only
+with a reason, so that doctests can use it, and which steps, lookups and numbers a query has (the names and types
+of the fields are covered), the format of `version_id` strings
 (opaque; compare them only for equality within one process), the exact values of work counters in
 `stats` (their meaning is stable, but better algorithms do less work), performance
 characteristics, private modules (those whose names begin with an underscore, such as
@@ -67,7 +69,8 @@ marked internal.
 | Rust (`chronograph-core`) | MSRV 1.88; development toolchain 1.100.1 | the job `gpu_msrv` of CI and every native job |
 | Operating systems | Linux (glibc, x86_64 and aarch64), Windows (x86_64), macOS (arm64) | CI |
 
-PyPy, CPython ≤ 3.10 and 32-bit platforms are not supported. A version or platform counts as
+Subinterpreters (including `concurrent.interpreters`), PyPy, CPython ≤ 3.10 and 32-bit platforms
+are not supported. A version or platform counts as
 supported only after CI ran the full installed test suite on it; [STATUS.md](../STATUS.md)
 records the runs.
 

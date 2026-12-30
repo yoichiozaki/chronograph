@@ -46,6 +46,29 @@ def path_cost(g: Any, path: list[str]) -> float:
 
 @needs_networkx
 class RealCosts(OracleCase):
+    def test_all_pairs_source_blocks(self) -> None:
+        for seed in range(12):
+            s, g = cost_pair(seed, 10, 20, directed=seed % 2 == 0, negative=False)
+            block = ["n09", "n02", "n09"]
+            want = {u: nx.single_source_dijkstra_path_length(g, u, weight="cost") for u in block}
+            self.assertEqual(alg.all_pairs_bellman_ford_path_length(s, weight="cost", sources=block), want)
+            near = alg.all_pairs_dijkstra_path_length(s, weight="cost", cutoff=1.5, sources=iter(block))
+            self.assertEqual(list(near), ["n02", "n09"])
+            self.assertEqual(near, {u: {v: d for v, d in row.items() if d <= 1.5} for u, row in want.items()})
+            paths = alg.johnson(s, weight="cost")
+            self.assertEqual(alg.johnson(s, weight="cost", sources=block), {u: paths[u] for u in block})
+            hops = {u: dict(nx.single_source_shortest_path_length(g, u, cutoff=2)) for u in block}
+            self.assertEqual(alg.all_pairs_shortest_path_length(s, weighted=False, cutoff=2, sources=block), hops)
+            paths = alg.all_pairs_shortest_path(s, weighted=False, cutoff=2)
+            self.assertEqual(
+                alg.all_pairs_shortest_path(s, weighted=False, cutoff=2, sources=block), {u: paths[u] for u in block}
+            )
+        self.assertEqual(alg.all_pairs_shortest_path(s, sources=[]), {})
+        with self.assertRaises(cg.NodeNotFoundError):
+            alg.johnson(s, sources=["missing"])
+        with self.assertRaises(TypeError):
+            alg.all_pairs_dijkstra_path_length(s, sources="n02")
+
     def test_dijkstra_family_matches_networkx(self) -> None:
         for seed in range(30):
             directed = seed % 2 == 0
@@ -208,6 +231,18 @@ def chain(costs: Sequence[float]) -> cg.Snapshot:
     return g.commit()
 
 
+class SignedZeros(unittest.TestCase):
+    def test_spanning_edges_do_not_show_the_order_of_parallel_edges(self) -> None:
+        for keys, forest in itertools.product(("xy", "yx"), (alg.minimum_spanning_edges, alg.maximum_spanning_edges)):
+            g = cg.Graph(directed=False, multigraph=True)
+            g.add_nodes(["a", "b"])
+            for key, weight in zip(keys, (-0.0, 0.0), strict=True):
+                g.add_parallel_edge("a", "b", 1, {"weight": weight}, key=key)
+            ((_, _, weight),) = forest(g.commit())
+            with self.subTest(forest.__name__, keys=keys):
+                self.assertEqual(math.copysign(1.0, weight), 1.0)
+
+
 class LargeCosts(unittest.TestCase):
     def test_integer_cutoffs_are_exact(self) -> None:
         for cost in (2**53, 2**53 + 1, 2**53 + 4, 2**60 + 129, 2**64 - 1):
@@ -355,6 +390,17 @@ class RealCostErrors(unittest.TestCase):
             alg.multi_source_dijkstra_path_length(s, [], weight="missing")
         with self.assertRaises(cg.InvalidValueError):
             alg.single_source_dijkstra(s, "a", weight="missing", cutoff=math.nan)
+
+    def test_source_block_skips_unreachable_negative_cycle(self) -> None:
+        g = cg.Graph(directed=False)
+        g.add_nodes(["a", "x", "y"])
+        g.add_edge("x", "y", 1, {"cost": -1})
+        s = g.commit()
+        self.assertEqual(alg.all_pairs_bellman_ford_path_length(s, weight="cost", sources=["a"]), {"a": {"a": 0}})
+        with self.assertRaises(cg.NegativeCycleError):
+            alg.all_pairs_bellman_ford_path_length(s, weight="cost", sources=["y"])
+        with self.assertRaises(cg.NegativeCycleError):
+            alg.johnson(s, weight="cost", sources=["a"])
 
     def test_negative_cycle_error_details(self) -> None:
         g = cg.Graph(directed=False)

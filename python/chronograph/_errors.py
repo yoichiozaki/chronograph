@@ -420,16 +420,19 @@ class RdfSyntaxError(InvalidValueError):
 class RepositoryError(ChronographError, OSError):
     """A :class:`~chronograph.Repository` operation failed in the file system, the path is not a
     repository, or a :class:`~chronograph.RemoteRepository` could not be used (unreachable,
-    a wrong token, an unexpected reply). ``str(error)`` names the path or URL and the cause."""
+    a wrong token, an unexpected reply). ``str(error)`` names the path or URL and the cause.
+    ``errno`` is set when the operating system supplied an error code."""
 
     def __str__(self) -> str:
+        if self.strerror is not None:
+            return str(self.strerror)
         return str(self.args[0]) if self.args else ""
 
 
 class RepositoryLockedError(RepositoryError, TimeoutError):
     """A ref update waited longer than the repository's ``lock_timeout`` for another writer's
-    lock file. If no writer is running (a crashed process), delete the lock file named in the
-    message."""
+    lock file. The lock of a crashed process is taken over where the system can tell that it runs
+    no more. If it is still there and no writer is running, delete the lock file named in the message."""
 
 
 class CommitNotFoundError(NotFoundError):
@@ -553,7 +556,8 @@ class Conflict(_ExactPickle):
         """What a ``resolve`` function returns to give the edge another weight (kind ``"edge"``), or the
         attribute another value (kind ``"attribute"``). ``None`` removes the edge or the attribute. A
         parallel edge of a multigraph is a dict with its ``"weight"`` and its ``"attrs"``, as in
-        :attr:`ours`."""
+        :attr:`ours`. The weight may also be an integer up to ``2**64 - 1`` even when the record
+        stores it as a decimal string."""
         return Settled(value)
 
 
@@ -631,7 +635,9 @@ class NotConnectedError(InvalidValueError):
 
 class ConvergenceError(ChronographError, RuntimeError):
     """An iterative method (eigenvector, Katz or HITS centrality, ...) did not reach its
-    tolerance within the iteration limit, available as :attr:`iterations`."""
+    tolerance within the iteration limit, an exact optimization needs more pivots than its
+    ``max_pivots``, or a community search more moves than its ``max_moves``. The limit is available as
+    :attr:`iterations`."""
 
     def __str__(self) -> str:
         return str(self.args[0]) if self.args else ""

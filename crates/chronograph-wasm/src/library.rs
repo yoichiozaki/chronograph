@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use chronograph_core::algorithms as alg;
-use chronograph_core::{PageRankOptions, Snapshot, Value};
+use chronograph_core::{Error, PageRankOptions, Snapshot, Value};
 
 use crate::args::Args;
 use crate::convert::{ApiError, float, read_value, uint, value_json};
@@ -238,6 +238,7 @@ pub(crate) const NAMES: &[&str] = &[
     "minimum_node_cut",
     "stoer_wagner",
     "multicommodity_flow",
+    "min_cost_flow",
     // Trees, matching, tours
     "minimum_spanning_forest",
     "minimum_spanning_edges",
@@ -308,6 +309,33 @@ fn cut(value: u128, (left, right): alg::Halves) -> Output {
     ]))
 }
 
+/// `min_cost_flow`: `demand` maps nodes to integers, `capacity` lists `[u, v, capacity]`.
+fn min_cost_flow(s: &Snapshot, a: &Args) -> Result<Json, ApiError> {
+    let demand = a.integers("demand")?;
+    let mut capacities = HashMap::new();
+    for (u, v, value) in a.edge_numbers("capacity")? {
+        // An entry that names no edge would be ignored, leaving that capacity unbounded.
+        s.weight(u, v)?;
+        let key = if !s.is_directed() && u > v {
+            (v, u)
+        } else {
+            (u, v)
+        };
+        if capacities
+            .insert(key, value)
+            .is_some_and(|old| old != value)
+        {
+            let (u, v) = key;
+            return Err(Error::InvalidArgument(format!(
+                "conflicting capacities for edge ({u:?}, {v:?})"
+            ))
+            .into());
+        }
+    }
+    let (cost, flows) = alg::min_cost_flow(s, &demand, &|u, v| capacities.get(&(u, v)).copied())?;
+    Ok(obj([("cost", uint(cost)), ("flows", flows.to_json())]))
+}
+
 fn time(a: &Args, key: &str) -> Result<Option<Value>, ApiError> {
     a.opt(key).map(|j| read_value(j, &a.field(key))).transpose()
 }
@@ -318,7 +346,7 @@ pub(crate) fn run(
     s: &Snapshot,
     name: &str,
     a: &Args,
-    resolve: &dyn Fn(u64) -> Option<Snapshot>,
+    resolve: &dyn Fn(&str) -> Result<Snapshot, ApiError>,
 ) -> Result<Output, ApiError> {
     if !NAMES.contains(&name) {
         return Err(ApiError::request(format!(
@@ -441,14 +469,15 @@ pub(crate) fn run(
                 ("converged", Json::Bool(lp.converged())),
             ]))
         }
-        "louvain_communities" => json(alg::louvain_communities(
+        "louvain_communities" => json(alg::louvain_communities_with_max_moves(
             s,
             a.f64_or("resolution", 1.0)?,
             a.f64_or("threshold", 1e-7)?,
             a.u64_or("seed", 0)?,
             weighted(false)?,
+            a.opt_u32("max_moves")?,
         )?),
-        "leiden_communities" => json(alg::leiden_communities(
+        "leiden_communities" => json(alg::leiden_communities_with_max_moves(
             s,
             a.f64_or("resolution", 1.0)?,
             a.str_or("metric", "cpm")?,
@@ -456,6 +485,7 @@ pub(crate) fn run(
             a.opt_usize("max_level")?,
             a.u64_or("seed", 0)?,
             weighted(false)?,
+            a.opt_u32("max_moves")?,
         )?),
         "greedy_modularity_communities" => json(alg::greedy_modularity_communities(
             s,
@@ -529,7 +559,7 @@ pub(crate) fn run(
                 ("nodes", nodes.to_json()),
             ]))
         }
-        "find_cliques" => json(alg::find_cliques(s)?),
+        "find_cliques" => json(alg::find_cliques_with_limit(s, a.opt_usize("limit")?)?),
         "max_clique" => json(alg::max_clique(s)?),
         "clique_number" => json(alg::clique_number(s)?),
         "greedy_color" => json(alg::greedy_color(
@@ -567,11 +597,12 @@ pub(crate) fn run(
             weighted(true)?,
             a.opt_u128("cutoff")?,
         )?),
-        "all_shortest_paths" => json(alg::all_shortest_paths(
+        "all_shortest_paths" => json(alg::all_shortest_paths_with_limit(
             s,
             a.str("source")?,
             a.str("target")?,
             weighted(true)?,
+            a.opt_usize("limit")?,
         )?),
         "k_shortest_paths" => json(alg::k_shortest_paths(
             s,
@@ -712,6 +743,7 @@ pub(crate) fn run(
             cut(value, halves)
         }
         "multicommodity_flow" => Output::Value(crate::exact::multicommodity_flow(s, a)?),
+        "min_cost_flow" => Output::Value(min_cost_flow(s, a)?),
         "minimum_spanning_forest" => json(chronograph_core::minimum_spanning_forest(s)?),
         "minimum_spanning_edges" => json(alg::minimum_spanning_edges(
             s,
@@ -721,7 +753,9 @@ pub(crate) fn run(
             s,
             a.str_or("weight", "weight")?,
         )?),
-        "minimum_spanning_arborescence" => json(alg::minimum_spanning_arborescence(s)?),
+        "minimum_spanning_arborescence" => {
+            json(alg::minimum_spanning_arborescence(s, a.opt_str("root")?)?)
+        }
         "steiner_tree" => json(alg::steiner_tree(
             s,
             &a.strings("terminals")?,
@@ -828,14 +862,7 @@ pub(crate) fn run(
             )?)
         }
         "is_isomorphic" => {
-            let h = a.u64("other")?;
-            let other = resolve(h).ok_or_else(|| {
-                let mut e =
-                    ApiError::request(format!("request.args.other: {h} is not a live handle"));
-                e.name = "HandleError";
-                e.kind = "NotFound";
-                e
-            })?;
+            let other = resolve("other")?;
             json(alg::is_isomorphic(s, &other, weighted(false)?)?)
         }
         "earliest_arrival_times" => {

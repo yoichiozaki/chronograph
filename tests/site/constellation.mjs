@@ -25,8 +25,8 @@ import {
 import { Curve, FAILS } from "../../site/demo/constellation/history.js";
 import { Network, REFRESH, STRETCH } from "../../site/demo/constellation/network.js";
 import { clockText } from "../../site/demo/constellation/strip.js";
+import { checks, wasm } from "./checks.mjs";
 
-const wasm = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(wasm));
 const earth = JSON.parse(await readFile("site/demo/constellation/earth.json", "utf8"));
 const parity = JSON.parse(await readFile("tests/site/constellation_parity.json", "utf8"));
@@ -36,12 +36,7 @@ const city = (name) => {
   assert.notEqual(i, -1, name);
   return i;
 };
-let checks = 0;
-const check = async (label, fn) => {
-  await fn();
-  checks += 1;
-  console.log(`ok - constellation: ${label}`);
-};
+const { check, count } = checks("constellation");
 
 const SECOND = 1_000_000;
 const key = (a, b) => (a < b ? `${a} ${b}` : `${b} ${a}`);
@@ -165,6 +160,14 @@ const until = (network, time) => time - network.line.timeOf(network.version);
 
 const everywhere = ["London", "New York", "São Paulo", "Sydney", "Johannesburg", "Mumbai", "Los Angeles", "Singapore"].map(city);
 const start = (options = {}) => new Network(cg, net, { source: city("Tokyo"), targets: everywhere, window: 60 * SECOND, ...options });
+
+await check("ground distances agree with Python to a metre, even at the antipode", () => {
+  for (const [source, target, km] of parity.ground_km) {
+    const a = earth.cities[city(source)];
+    const b = target === "antipode" ? [target, -a[1], a[2] - 180] : earth.cities[city(target)];
+    assert.ok(Math.abs(overGround(a, b) - km) < 0.001, `${source} to ${target}`);
+  }
+});
 
 await check("the shells are the authorized ones, and orbits obey Kepler", () => {
   assert.equal(net.satellites, 4408);
@@ -1380,4 +1383,4 @@ await check("the clock shows hours when there are any, and never sixty seconds",
   assert.deepEqual(texts, ["0:00.0", "0:59.9", "0:59", "1:00.0", "1:59.9", "59:59.9", "1:00:00", "1:15:12.3"]);
 });
 
-console.log(`${checks} constellation checks passed`);
+console.log(`${count()} constellation checks passed`);

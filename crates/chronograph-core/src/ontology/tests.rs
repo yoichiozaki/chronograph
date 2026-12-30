@@ -923,7 +923,13 @@ fn check_cases(profile: Profile, cases: &[Case]) {
                     "{}: ({a} {b} {d})",
                     c.rule
                 );
-                let steps = r.explain(&s1, &p1, &o1).unwrap().unwrap();
+                let public = r.explain(&s1, &p1, &o1).unwrap();
+                let steps = if matches!(c.expect, Generalized(..)) {
+                    assert!(public.is_none());
+                    r.explain_generalized(&s1, &p1, &o1).unwrap().unwrap()
+                } else {
+                    public.unwrap()
+                };
                 check_explanation(&r, &steps);
                 assert_eq!(steps[0].rule, Some(c.rule), "{}: {steps:?}", c.rule);
                 assert_ne!(steps[0].kind, ExplanationKind::Asserted, "{}", c.rule);
@@ -1209,6 +1215,21 @@ fn assert_like_the_letter(r: &Reasoner, letter: &Datalog, what: &str) -> usize {
         assert!(known && literal.starts_with('"'), "{what}: {extra:?}");
     }
     all.len() - found.len()
+}
+
+#[test]
+fn another_name_of_a_datatype_can_read_literal_types() {
+    let one = "\"1\"^^xsd:integer";
+    let s = snapshot(
+        &[
+            (":a", ":p", one),
+            ("xsd:integer", "owl:sameAs", "owl:Class"),
+        ],
+        &[],
+    );
+    let r = reason(&s, Profile::OwlRl);
+    assert_like_the_letter(&r, &to_the_letter(&s).unwrap(), "datatype alias");
+    assert!(holds(&r, ("owl:Nothing", "rdfs:subClassOf", one)));
 }
 
 #[test]
@@ -3061,10 +3082,16 @@ fn classes(names: &[&str], disjoint: &[(&str, &str)], edges: &[(&str, &str)]) ->
     g.commit("")
 }
 
+/// The default graphs of two snapshots as one.
+fn union(a: &Snapshot, b: &Snapshot) -> crate::Result<Snapshot> {
+    let default = Graphs::default();
+    integrate::union((a, &default), (b, &default))
+}
+
 /// Whether the union plus the kept correspondences leaves no class unsatisfiable that the
 /// union alone leaves satisfiable.
 fn coherent(a: &Snapshot, b: &Snapshot, kept: &[Correspondence]) -> bool {
-    let mut g = integrate::union(a, b).unwrap().branch();
+    let mut g = union(a, b).unwrap().branch();
     let before = reason(&g.commit(""), Profile::OwlRl).unsatisfiable_classes();
     for c in kept {
         let (s, p, o) = c.triple(Vocabulary::Owl).unwrap();
@@ -3092,7 +3119,7 @@ fn unions_add_each_new_triple_once_in_linear_time() {
         };
         let expected = parse((0..n).map(both).collect());
         let start = Instant::now();
-        let union = integrate::union(&a, &b).unwrap();
+        let union = union(&a, &b).unwrap();
         let elapsed = start.elapsed();
         assert_eq!(union.content_digest(), expected.content_digest());
         elapsed
@@ -3223,7 +3250,7 @@ fn greedy_conflicts_are_minimal() {
         eq(":A2", ":B2", 0.7),
     ];
     let unsatisfiable = |set: &[usize], class: &str| {
-        let mut g = integrate::union(&a, &b).unwrap().branch();
+        let mut g = union(&a, &b).unwrap().branch();
         for &i in set {
             let (s, p, o) = alignment[i].triple(Vocabulary::Owl).unwrap();
             put(&mut g, &s, &p, &o);
@@ -3423,6 +3450,26 @@ fn exact_repairs_are_minimal_against_brute_force() {
 
 // ---------------------------------------------------------------------------------------------
 // Integration.
+
+#[test]
+fn taxonomy_keeps_both_paths_to_a_shared_ancestor() {
+    let direct = [(":Z", ":B"), (":Z", ":C"), (":B", ":A"), (":C", ":A")];
+    let a = classes(&[], &[], &direct);
+    let b = classes(&[], &[], &[(":Y", ":X")]);
+    let alignment = [eq(":A", ":Y", 1.0)];
+    let out = integrate(&a, &b, &alignment, &IntegrateOptions::new()).unwrap();
+    for (x, y) in direct.into_iter().chain([(":A", ":X")]) {
+        assert!(out.taxonomy.has_edge(&id(x), &id(y)));
+    }
+    assert_eq!(out.taxonomy.edge_count(), 5);
+    let r = out.report;
+    assert_eq!(
+        (r.classes, r.groups, r.merged_groups, r.taxonomy_edges),
+        (6, 5, 1, 5)
+    );
+    // Z, B and C are below Y; all four classes of a are below X.
+    assert_eq!(r.cross_subsumptions, 7);
+}
 
 #[test]
 fn integration_records_provenance_and_builds_a_taxonomy() {
@@ -3999,7 +4046,7 @@ fn blank_nodes_of_two_ontologies_stay_apart() {
     ]
     .concat();
     let types: Vec<_> = labels.iter().map(|l| (&**l, "rdf:type", ":P")).collect();
-    let twice = super::integrate::union(&snapshot(&types, &[]), &snapshot(&types, &[]));
+    let twice = union(&snapshot(&types, &[]), &snapshot(&types, &[]));
     assert_eq!(blank_nodes(&twice.unwrap()), 2 * labels.len());
 }
 
@@ -4159,7 +4206,7 @@ fn unions_are_rdf_merges() {
         }
         relabelled += crate::rdf::blank::standardize_apart(&a, &b).len();
         // A repair reasons over the same default graph.
-        let read = super::integrate::union(&a, &b).unwrap();
+        let read = union(&a, &b).unwrap();
         let read = crate::rdf::RdfView::new(&read).unwrap().quads();
         assert_eq!(read, view.graph(None));
     }
@@ -4191,4 +4238,235 @@ fn integration_repairs_incoherent_alignments() {
     )
     .unwrap();
     assert!(!raw.report.unsatisfiable.is_empty() && raw.repair.is_none());
+}
+
+#[test]
+fn ontologies_in_graphs_are_those_of_snapshots_of_their_own() {
+    type Model = BTreeSet<(usize, String, String, String)>;
+    // Four graphs of a dataset. Half of the names in the last two are of another namespace.
+    let dataset = |rng: &mut Rng| {
+        let mut g = Graph::new_multi(true);
+        let mut model = Model::new();
+        for _ in 0..50 {
+            let (mut s, p, mut o) = random_triple(rng);
+            let i = rng.below(4) as usize;
+            if i > 1 && rng.below(2) == 0 {
+                (s, o) = (s.replace(EX, "http://ey/"), o.replace(EX, "http://ey/"));
+            }
+            if put(&mut g, &s, &edge_key(&p, graph_name(i).as_deref()), &o) {
+                model.insert((i, s, p, o));
+            }
+        }
+        (g.commit("dataset"), model)
+    };
+    let copy = |model: &Model, graphs: &[usize]| {
+        let mut g = Graph::new_multi(true);
+        for (_, s, p, o) in model.iter().filter(|t| graphs.contains(&t.0)) {
+            put(&mut g, s, p, o);
+        }
+        g.commit("copy")
+    };
+    let triples = |s: &Snapshot, graph: usize| -> BTreeSet<[String; 3]> {
+        let quads = RdfView::new(s).unwrap().graph(graph_name(graph).as_deref());
+        let ids = quads
+            .iter()
+            .map(|q| [q.subject(), q.predicate(), q.object()]);
+        ids.map(|t| t.map(str::to_owned)).collect()
+    };
+    let sides: [(&[usize], &[usize]); 6] = [
+        (&[0], &[2]),
+        (&[1], &[2]),
+        (&[1], &[1]),
+        (&[3], &[0, 2]),
+        (&[0, 1], &[1, 2, 3]),
+        (&[1, 2], &[3]),
+    ];
+    let (mut aligned, mut removed) = (0, 0);
+    for seed in 0..(8 / ONE_IN) as u64 {
+        let mut rng = Rng::new(851 + seed);
+        let (d, in_d) = dataset(&mut rng);
+        let (e, in_e) = dataset(&mut rng);
+        let mut same: Vec<Correspondence> = Vec::new();
+        for i in 0..4 {
+            let mut c = eq(&format!(":C{i}"), ":C0", 0.5 + 0.1 * i as f64);
+            c.target = format!("http://ey/C{}", rng.below(POOL_CLASSES as u64));
+            same.push(c);
+        }
+        for (at, (left, right)) in sides.iter().enumerate() {
+            let (other, in_other) = [(&d, &in_d), (&e, &in_e)][(at + seed as usize) % 2];
+            let what = format!("seed {seed} {left:?} {right:?}");
+            let (l, r) = (selection(left), selection(right));
+            let (a, b) = (copy(&in_d, left), copy(in_other, right));
+            let options = AlignOptions::new().with_threshold(0.5);
+            let found = align_on((&d, &l), (other, &r), &options).unwrap();
+            assert_eq!(found, align(&a, &b, &options).unwrap(), "{what}");
+            aligned += found.len();
+            let options = RepairOptions::new();
+            let fix = repair_on((&d, &l), (other, &r), &same, &options).unwrap();
+            assert_eq!(fix, repair(&a, &b, &same, &options).unwrap(), "{what}");
+            removed += fix.removed.len();
+
+            let options = IntegrateOptions::new();
+            let expected = integrate(&a, &b, &same, &options).unwrap();
+            let options = options.with_left_graphs(l).with_right_graphs(r);
+            assert_eq!(
+                integrate(&d, other, &same, &options).is_ok(),
+                left.len() == 1,
+                "{what}"
+            );
+            for target in [left[0], (left[0] + 1 + seed as usize) % 4] {
+                let options = options.clone().with_graph(graph_name(target).as_deref());
+                let out = integrate(&d, other, &same, &options).unwrap();
+                let mut all = triples(&expected.snapshot, 0);
+                all.extend(triples(&d, target));
+                assert_eq!(triples(&out.snapshot, target), all, "{what} {target}");
+                for i in (0..4).filter(|&i| i != target) {
+                    assert_eq!(triples(&out.snapshot, i), triples(&d, i), "{what} {target}");
+                }
+                assert_eq!(out.repair, expected.repair, "{what} {target}");
+                assert_eq!(out.snapshot.parent_id(), Some(d.version_id()));
+                if left.contains(&target) {
+                    let mut report = out.report.clone();
+                    assert_eq!(report.triples, out.snapshot.parallel_edge_count().unwrap());
+                    report.triples = expected.report.triples;
+                    assert_eq!(report, expected.report, "{what} {target}");
+                    let (x, y) = (&out.taxonomy, &expected.taxonomy);
+                    assert_eq!(x.content_digest(), y.content_digest(), "{what} {target}");
+                }
+            }
+            // Without the argument, the named graphs of the second ontology come along.
+            if *right == [0] || left.len() > 1 {
+                continue;
+            }
+            let options = IntegrateOptions::new().with_left_graphs(selection(left));
+            let out = integrate(&d, other, &[], &options).unwrap();
+            for i in 0..4 {
+                let mut all = triples(&d, i);
+                // Another snapshot's graph with a blank name is another graph.
+                if i > 0 && (i < 3 || std::ptr::eq(other, &d)) {
+                    all.extend(triples(other, i));
+                }
+                if left[0] == i {
+                    all.extend(triples(other, 0));
+                }
+                assert_eq!(triples(&out.snapshot, i), all, "{what} {i}");
+            }
+        }
+    }
+    assert!(aligned > 0 && removed > 0, "{aligned} {removed}");
+}
+
+#[test]
+fn ontologies_in_graphs_of_one_dataset() {
+    let turtle = |doc: &str| {
+        let doc = format!(
+            "PREFIX : <{EX}> PREFIX owl: <{OWL}> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> {doc}"
+        );
+        let options = crate::rdf::ParseOptions::default();
+        crate::rdf::parse(&doc, crate::rdf::Format::TriG, &options, "").unwrap()
+    };
+    let one = |name: &str| Graphs::named(&id(name)).unwrap();
+    let doc =
+        |graph: &str, class: &str| format!("{graph} {{ _:x a {class} . {class} a owl:Class }}");
+    let both = turtle(&(doc(":g1", ":Cat") + &doc(":g2", ":Dog")));
+    let options = IntegrateOptions::new()
+        .with_left_graphs(one(":g1"))
+        .with_right_graphs(one(":g2"));
+    // One label is one node in a dataset, and two in two snapshots.
+    let blank = |out: Integration| {
+        let quads = RdfView::new(&out.snapshot).unwrap().graph(Some(&id(":g1")));
+        let subjects = quads.iter().map(|q| q.subject().to_owned());
+        subjects
+            .filter(|s| s.starts_with("_:"))
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    assert_eq!(blank(integrate(&both, &both, &[], &options).unwrap()), 1);
+    let anonymous = |graph: &str, class: &str| {
+        let mut g = Graph::new_multi(true);
+        put(
+            &mut g,
+            "_:x",
+            &edge_key(&id("rdf:type"), Some(&id(graph))),
+            &id(class),
+        );
+        g.commit("")
+    };
+    let (a, b) = (anonymous(":g1", ":Cat"), anonymous(":g2", ":Dog"));
+    assert_eq!(blank(integrate(&a, &b, &[], &options).unwrap()), 2);
+
+    // A graph that is not there is an empty ontology.
+    let (g1, none) = (one(":g1"), one(":none"));
+    let align_options = AlignOptions::new();
+    for (x, y) in [(&g1, &none), (&none, &g1), (&none, &none)] {
+        assert!(
+            align_on((&both, x), (&both, y), &align_options)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let same = [eq(":Cat", ":Dog", 0.5)];
+    let empty = (&both, &none);
+    let fix = repair_on(empty, empty, &same, &RepairOptions::new()).unwrap();
+    assert_eq!(fix.kept, [0]);
+    let options = options.with_right_graphs(none.clone());
+    let out = integrate(&both, &both, &[], &options).unwrap();
+    assert_eq!(out.snapshot.content_digest(), both.content_digest());
+    // A graph that no graph can have as its name is an error.
+    let wrong = options.with_graph(Some("\"text\""));
+    let error = integrate(&both, &both, &[], &wrong).unwrap_err();
+    assert!(matches!(error, crate::Error::InvalidArgument(_)), "{error}");
+
+    // The result in a graph of its own, twice: what is there stays, and nothing is written again.
+    let options = IntegrateOptions::new()
+        .with_left_graphs(g1)
+        .with_right_graphs(one(":g2"))
+        .with_graph(Some(&id(":both")));
+    let first = integrate(&both, &both, &same, &options).unwrap();
+    assert_eq!(
+        (first.report.written, first.report.already_asserted),
+        (1, 0)
+    );
+    let (s, p, o) = same[0].triple(Vocabulary::Owl).unwrap();
+    let view = RdfView::new(&first.snapshot).unwrap();
+    assert!(view.contains(&s, &p, &o, Some(&id(":both"))));
+    assert!(!view.contains(&s, &p, &o, None));
+    let again = integrate(&first.snapshot, &first.snapshot, &same, &options).unwrap();
+    assert_eq!(
+        (again.report.written, again.report.already_asserted),
+        (0, 1)
+    );
+    assert_eq!(
+        again.snapshot.content_digest(),
+        first.snapshot.content_digest()
+    );
+    // An annotation that the graph of the result has stays, then that of the left ontology counts.
+    let noted = |graphs: &[&str]| {
+        let mut g = Graph::new_multi(true);
+        for n in [":Cat", ":A"] {
+            g.add_node(&id(n)).unwrap();
+        }
+        for graph in graphs {
+            let key = edge_key(&id("rdfs:subClassOf"), Some(&id(graph)));
+            let by = [("by", Value::Str((*graph).into()))];
+            g.add_parallel_edge(&id(":Cat"), &id(":A"), Some(&key), 1, by)
+                .unwrap();
+        }
+        g.commit("")
+    };
+    for (graphs, by) in [
+        (&[":g1", ":g2"][..], ":g1"),
+        (&[":g1", ":g2", ":both"], ":both"),
+        (&[":g2"], ":g2"),
+    ] {
+        let s = noted(graphs);
+        let out = integrate(&s, &s, &[], &options).unwrap().snapshot;
+        let quads = RdfView::new(&out).unwrap().graph(Some(&id(":both")));
+        assert_eq!(quads.len(), 1);
+        assert_eq!(
+            quads[0].annotations().get("by"),
+            Some(&Value::Str(by.into())),
+            "{graphs:?}"
+        );
+    }
 }

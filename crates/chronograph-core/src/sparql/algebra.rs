@@ -12,6 +12,7 @@ use super::ast::{
     self, AggFunc, ArithOp, Builtin, CmpOp, Elem, Expr, Form, Group, Path, Pred, TermPat, Var,
 };
 use super::constants::Constants;
+use super::service::Call;
 use super::store::{Store, Tid, UNBOUND};
 use crate::error::Error;
 use crate::rdf::{Term, xsd};
@@ -200,6 +201,8 @@ pub(crate) enum Step {
     Minus(Op),
     /// Assigns the expressions to their slots in order, in each solution.
     Extend(Vec<(Slot, CExpr)>),
+    /// `SERVICE`, also as all that an `OPTIONAL` has.
+    Service(Box<Call>),
 }
 
 /// Whether the evaluation of an operator calls a function whose value depends on the calls before
@@ -213,6 +216,7 @@ pub(crate) fn stateful(op: &Op) -> bool {
                     Step::Join(b) | Step::Minus(b) => stateful(b),
                     Step::LeftJoin(b, f) => stateful(b) || f.as_ref().is_some_and(CExpr::stateful),
                     Step::Extend(items) => items.iter().any(|(_, e)| e.stateful()),
+                    Step::Service(call) => call.condition.as_ref().is_some_and(CExpr::stateful),
                 })
         }
         Op::Filter(fs, a) => fs.iter().any(CExpr::stateful) || stateful(a),
@@ -283,9 +287,13 @@ pub(crate) enum Output {
 pub(crate) struct Plan {
     pub(crate) op: Op,
     pub(crate) slots: usize,
+    /// The names of the variables, by slot; `_:%` and a number for those that the text does not name.
+    pub(crate) names: Vec<Arc<str>>,
     pub(crate) output: Output,
     /// See [`Translator::refused`].
     pub(crate) refused: Option<String>,
+    /// See [`Translator::unasked`].
+    pub(crate) unasked: Vec<TermPat>,
 }
 
 fn err<T>(position: usize, message: impl Into<String>) -> Result<T> {
@@ -357,6 +365,10 @@ pub(crate) struct Translator<'s> {
     exists: Vec<Given>,
     /// Why the query cannot run, whatever the data is: it has a `SERVICE` without `SILENT`.
     pub(crate) refused: Option<String>,
+    /// Whether somebody answers `SERVICE`.
+    pub(crate) services: bool,
+    /// The names of the `SERVICE SILENT` that nobody answers. There is nothing to do for them.
+    pub(crate) unasked: Vec<TermPat>,
 }
 
 impl<'s> Translator<'s> {
@@ -370,6 +382,8 @@ impl<'s> Translator<'s> {
             params: Vec::new(),
             exists: Vec::new(),
             refused: None,
+            services: false,
+            unasked: Vec::new(),
         }
     }
 
@@ -501,7 +515,7 @@ impl<'s> Translator<'s> {
                 // Only the filters of the group itself see the solutions before it (section 18.2.2.6).
                 let (a, filters) = self.parts(p)?;
                 let condition = (!filters.is_empty()).then_some(CExpr::And(filters));
-                g.then(Step::LeftJoin(a, condition));
+                g.then(left_join(a, condition));
             }
             Elem::Minus(p) => {
                 let a = self.group(p)?;
@@ -518,16 +532,13 @@ impl<'s> Translator<'s> {
                 let inner = Box::new(self.group(p)?);
                 g.join(Op::Graph(name, inner));
             }
-            // `SILENT` makes a service that cannot be called one solution that binds nothing.
             Elem::Service {
-                silent: true,
+                silent,
                 name,
                 group,
-            } => {
-                g.in_scope.extend(name.var().cloned());
-                g.in_scope.extend(scope_vars_group(group));
-            }
-            Elem::Service { name, .. } => self.refuse(name),
+                prologue,
+                text,
+            } => self.service(*silent, name, group, [prologue, text], g),
             Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g)?,
             Elem::Values(values) => {
                 g.in_scope.extend(values.vars.iter().cloned());
@@ -553,7 +564,33 @@ impl<'s> Translator<'s> {
         }
     }
 
-    /// Records that the query calls a service, which this engine does not.
+    /// `SERVICE`. If nobody answers it, `SILENT` makes it one solution that binds nothing.
+    fn service(
+        &mut self,
+        silent: bool,
+        name: &TermPat,
+        group: &Group,
+        [prologue, text]: [&str; 2],
+        g: &mut Partial,
+    ) {
+        if !self.services && !silent {
+            return self.refuse(name);
+        }
+        let mut vars = scope_vars_group(group);
+        g.in_scope.extend(name.var().cloned());
+        g.in_scope.extend(vars.iter().cloned());
+        if self.services {
+            vars.retain(|v| !v.starts_with("_:"));
+            let vars = vars.into_iter().map(|v| (v.clone(), self.slot(&v)));
+            let vars = vars.collect();
+            let call = Call::new(self.name(name), silent, vars, prologue, text);
+            g.then(Step::Service(Box::new(call)));
+        } else {
+            self.unasked.push(name.clone());
+        }
+    }
+
+    /// Records that the query calls a service that nobody answers.
     fn refuse(&mut self, service: &TermPat) {
         let service = match service {
             TermPat::Term(t) => t.to_string(),
@@ -561,7 +598,10 @@ impl<'s> Translator<'s> {
             other => unreachable!("a service is a variable or an IRI, not {other:?}"),
         };
         self.refused.get_or_insert_with(|| {
-            format!("SERVICE {service} is not supported (federated queries need a network)")
+            format!(
+                "SERVICE {service} is not supported here: Chronograph opens no connection (queries and \
+                 updates take a function that asks the service)"
+            )
         });
     }
 
@@ -1182,7 +1222,34 @@ fn join(a: Op, b: Op) -> Op {
     match (a, b) {
         (Op::Unit, b) => b,
         (a, Op::Unit) => a,
-        (a, b) => then(a, Step::Join(b)),
+        (a, b) => match only_service(b) {
+            Ok(call) => then(a, Step::Service(call)),
+            Err(b) => then(a, Step::Join(b)),
+        },
+    }
+}
+
+/// `OPTIONAL { b }` with the filters that stand in it. The values before a service narrow the request.
+fn left_join(b: Op, condition: Option<CExpr>) -> Step {
+    match only_service(b) {
+        Ok(mut call) => {
+            (call.optional, call.condition) = (true, condition);
+            Step::Service(call)
+        }
+        Err(b) => Step::LeftJoin(b, condition),
+    }
+}
+
+/// The call of a service if that is all that the operator does, or else the operator.
+fn only_service(op: Op) -> std::result::Result<Box<Call>, Op> {
+    match op {
+        Op::Steps(first, mut steps) if matches!((&*first, &steps[..]), (Op::Unit, [Step::Service(c)]) if !c.optional) => {
+            match steps.pop() {
+                Some(Step::Service(call)) => Ok(call),
+                _ => unreachable!("it is the only step"),
+            }
+        }
+        op => Err(op),
     }
 }
 
@@ -1207,6 +1274,7 @@ fn cast_target(iri: &str) -> Option<&'static str> {
         xsd::INTEGER => xsd::INTEGER,
         xsd::FLOAT => xsd::FLOAT,
         xsd::DOUBLE => xsd::DOUBLE,
+        xsd::DATE => xsd::DATE,
         xsd::DATE_TIME => xsd::DATE_TIME,
         _ => return None,
     })
@@ -1336,7 +1404,9 @@ pub(crate) fn compile_with(t: &mut Translator<'_>, q: &ast::Query) -> Result<Pla
     Ok(Plan {
         op,
         slots: t.names.len(),
+        names: t.names.clone(),
         output,
         refused: t.refused.take(),
+        unasked: std::mem::take(&mut t.unasked),
     })
 }

@@ -35,17 +35,20 @@ assert alg.linear_program([0.1], [([1], ">=", 3)]).objective == 3 * Fraction(0.1
 ## Linear programs
 
 `linear_program(objective, constraints=None, *, bounds=None, maximize=False,
-float_guidance=True, basis=None)` minimizes `objective · x` (or maximizes it with
+float_guidance=True, basis=None, max_pivots=None)` minimizes `objective · x` (or maximizes it with
 `maximize=True`) subject to:
 
 - **`constraints`**: `(coefficients, relation, rhs)` triples. The coefficients are a sequence
   with one entry per variable, or a mapping `{index: value}` for sparse rows, whose keys may be
   NumPy's integers (`np.flatnonzero` finds such positions). The relation is `"<="`, `"=="` or `">="`.
-- **`bounds`**: one `(lower, upper)` pair for every variable, or a list with one pair per
-  variable. `None` means no bound. The default is `(0, None)`, as in SciPy's `linprog`.
+- **`bounds`**: one `(lower, upper)` pair for every variable, a list with one pair per variable, or a
+  mapping `{index: (lower, upper)}` for some of them. `None` means no bound. The default, also for
+  variables that a mapping leaves out, is `(0, None)`, as in SciPy's `linprog`.
 
 Numbers are `int`s of any size (or what Python [takes for one](semantics.md#errors), such as NumPy's
 integers), finite `float`s (their exact binary value) or `Fraction`s.
+The objective needs one coefficient per variable in order. A mapping as the objective or as the
+constraints gives [names](#names). Sets and text are not sequences of coefficients.
 Generators serve as well as lists, and other mappings as well as a dict: each row, pair and
 coefficient is converted before the next one is asked for, so they may fill one list, dict or number
 again and again.
@@ -61,7 +64,7 @@ The result is a `LinearProgramResult`:
 | `reduced_costs` | one per variable | `[]` | `[]` |
 | `ray` | `[]` | `[]` | a direction of unbounded improvement |
 | `basis` | the basis that the solve ended with, to start from after a [change](#scenarios) | the same | the same |
-| `stats` | work counters: `float_pivots`, `exact_pivots`, `bland_pivots`, `factorizations`, `basis_repairs` | | |
+| `stats` | work counters: `float_pivots`, `exact_pivots`, `bland_pivots`, `factorizations`, `basis_repairs`, `refinements`, `exact_solves` ([what they count](#method)) | | |
 
 Every number is a `Fraction`. The lists are new on every access, so changing one never changes the
 result; keep one in a variable when a loop reads it. The `Fraction`s of a list are made on the first
@@ -88,11 +91,69 @@ two_limits.set_bounds(0, 0, 2)           # the bound has the price 1, but the co
 assert two_limits.solve(basis=at_the_corner.basis).objective == at_the_corner.objective == 1
 ```
 
+### Names
+
+Variables and constraints are positions, counted from 0. They can have names as well: the objective is
+then a mapping `{name: cost}` and the constraints are a mapping `{name: (coefficients, relation, rhs)}`,
+one of them or both. The order of the mapping gives the positions. Wherever a variable or a constraint
+is asked for (the keys of coefficients and `bounds`, `set_cost`, `set_rhs`, `rhs_range` and the others),
+its name serves as well as its position.
+
+```python
+plants = alg.linear_program(
+    {"coal": 3, "gas": 5},
+    {"power": ({"coal": 1, "gas": 1}, ">=", 10)},
+    bounds={"coal": (0, 4)},
+)
+assert plants.x == [4, 6]                                  # by position, as without names
+named = plants.by_name()
+assert named["x"] == {"coal": 4, "gas": 6} and named["duals"] == {"power": 5}
+assert named["reduced_costs"] == {"coal": -2, "gas": 0}
+```
+
+`by_name()` returns a new dict with `x`, `duals`, `reduced_costs` and `ray`, each from names to
+`Fraction`s; what has no name is not in it. Names are part of what a saved result holds.
+
+A name is a `str` and stands for one variable or one constraint: giving it twice is an
+`InvalidValueError`, and so is an unknown one. A variable and a constraint may share a name. A name
+cannot be changed. `"0"` is a name, `0` a position. One mapping may use both, but not for the same
+variable.
+
+### How far a price holds
+
+`rhs_range(constraint)` and `cost_range(variable)` of an optimal result say how far that one number can
+move, everything else unchanged, while the basis of the result stays optimal. Both return
+`(lower, upper)`, exact `Fraction`s with the ends included, and `None` where there is no end. Within
+the range of a right-hand side the duals stay as they are, so the optimum moves by exactly the price
+times the change. Within the range of a cost, `x` stays optimal.
+
+```python
+assert lp.rhs_range(0) == (3, 5)         # from 3 to 5, a unit of the first right-hand side is worth 2
+assert lp.rhs_range(1) == (6, None)      # the second one is not used up
+assert lp.cost_range(0) == (2, None)     # x = 3, y = 1 is the best plan from a cost of 2 for x on
+assert lp.cost_range(1) == (0, 3)
+```
+
+The range belongs to the basis that was found. Where more restrictions meet in the optimal point than
+it takes to fix it (a degenerate basis), other bases have the same solution and other ranges: the range
+can begin or end at the present value, or be that single point, although the price holds further. So
+outside of the range nothing is said, and a change there needs [another solve](#scenarios):
+
+```python
+assert at_the_corner.rhs_range(0) == (1, None)   # below 1, this constraint sets the limit
+```
+
+The ranges are computed on request, not in every solve, and each call factorizes the basis again. They
+are for the program as it was solved, which the result keeps, also when the `LinearProgram` changes
+afterwards. A pickled result does not hold its program: give it as the second argument,
+`rhs_range(0, program)`. A result that is not optimal has no ranges (`InvalidValueError`), and neither
+has one whose basis is not optimal for the program given.
+
 ### Certificates
 
 The solver checks the certificate against the program in rational arithmetic before it
-returns, and `LpSolution::verify` repeats the check in Rust. A failed check would be a bug in
-the solver: it is reported as an error, never returned as an answer.
+returns. A failed check would be a bug in the solver: it is reported as an error, never returned
+as an answer. `verify` repeats the check [at any time](#checking-an-answer-again).
 
 | Status | Checked |
 |---|---|
@@ -108,6 +169,37 @@ assert bad.duals == [-1, 1]           # -(x + y) >= -1 and x + y >= 2 add up to 
 free = alg.linear_program([-1, 0], [([1, -1], "<=", 1)])
 assert free.status == "unbounded" and free.x == [1, 0] and free.ray == [1, 1]
 ```
+
+### Checking an answer again
+
+`result.verify(program)` checks the certificate against a `LinearProgram`, in exact arithmetic, from
+the numbers of the result alone: no basis and nothing else of the solver takes part. It returns `True`,
+or raises an `InvalidValueError` that names the first condition that fails. The program may have
+changed since, and the result may have been saved: a `LinearProgramResult` can be pickled, with every
+digit.
+
+```python
+import pickle
+
+plan = alg.LinearProgram([3, 2], [([1, 1], "<=", 4), ([1, 3], "<=", 9)], bounds=[(0, 3), (0, None)], maximize=True)
+saved = pickle.dumps(plan.solve())
+old = pickle.loads(saved)
+assert old.verify(plan) is True
+
+plan.set_rhs(1, 8)                    # this constraint was not tight: the answer still holds
+assert old.verify(plan)
+plan.set_rhs(0, 5)                    # this one was
+try:
+    old.verify(plan)
+except cg.InvalidValueError as error:
+    assert "constraint 0 has a nonzero dual but is not tight" in str(error)
+else:
+    raise AssertionError
+```
+
+`True` is a proof. A rejection is none of the opposite: where several certificates or solutions are
+optimal, `x` can still be optimal in the changed program, with other duals. Solve it again to know, from
+the [basis](#scenarios) of the old result.
 
 ### Method
 
@@ -147,7 +239,10 @@ The floating-point simplex only proposes, so it may give up. After `20 (m + n) +
 `m` constraints and `n` variables, or `200 (m + n)` if that is less, and as many again for step 4, it
 hands over the basis it has. When a number leaves the range of a `float`, a coefficient above
 `1.8e308` or a product of smaller ones, its basis means nothing and is dropped. A singular basis is
-repaired by swapping in logical variables. `exact_pivots` counts pivots in step 5, not calls to it.
+repaired by swapping in logical variables. `refinements` counts the further floating-point solves of
+step 4, `exact_solves` the runs of the exact simplex (0 or 1 for a linear program), and `exact_pivots`
+the pivots in it. So an answer with `exact_solves == 0` came from the floating-point basis alone, and
+`exact_pivots == 0` does not say that.
 The exact simplex can finish at initialization without a pivot, for example by putting a bounded
 variable at its upper bound in a maximization with no constraints and a cost of `2**1024`.
 There were exact pivots for none of the measured programs and for one of the 5,000 random ones
@@ -166,6 +261,26 @@ division, Lehmer's algorithm finished by Stein's binary algorithm for the gcd), 
 values. Python integers cross the boundary as bytes, so they are not subject to Python's
 4,300-digit conversion limit. That limit still applies to `str(result.objective)`; the `repr` of a
 result gives the size of a number of more than 256 bits, not its digits.
+
+### A budget of pivots
+
+`max_pivots` limits the pivots of a call, floating-point and exact ones together (`float_pivots +
+exact_pivots`). A call that needs more ends with a `ConvergenceError`, whose `iterations` is the limit,
+and returns no unproved answer. By default there is no limit. With 0, only a program whose first basis
+is optimal already is solved. The number of pivots is the same on every machine, unlike a time: to limit
+that, see [stopping long calls](python-api.md#stopping-long-calls).
+
+```python
+try:
+    alg.linear_program([3, 2], [([1, 1], "<=", 4), ([1, 3], "<=", 9)], maximize=True, max_pivots=0)
+except cg.ConvergenceError as error:
+    assert error.iterations == 0
+else:
+    raise AssertionError
+```
+
+`LinearProgram.solve` has the same parameter. For `multicommodity_flow` it is one budget for all rounds
+of the column generation.
 
 ## Scenarios
 
@@ -195,10 +310,10 @@ assert costs == {10: 375, 15: 385, 20: None}            # 70 units cannot serve 
 | Member | |
 |---|---|
 | `LinearProgram(objective, constraints=None, *, bounds=None, maximize=False)` | the program, described as for `linear_program` |
-| `set_cost(variable, cost)`, `set_bounds(variable, lower, upper)`, `set_rhs(constraint, rhs)` | change numbers of it |
-| `add_variable(cost, lower=0, upper=None)`, `add_constraint(coefficients, relation, rhs)` | extend it and return the position of what is new |
-| `solve(*, basis=None, float_guidance=True)` | a `LinearProgramResult` for the program as it is now |
-| `cost(variable)`, `bounds(variable)`, `constraint(constraint)`, `variable_count`, `constraint_count`, `maximize` | read it |
+| `set_cost(variable, cost)`, `set_bounds(variable, lower, upper)`, `set_rhs(constraint, rhs)` | change numbers of it, by position or [name](#names) |
+| `add_variable(cost, lower=0, upper=None, *, name=None)`, `add_constraint(coefficients, relation, rhs, *, name=None)` | extend it and return the position of what is new |
+| `solve(*, basis=None, float_guidance=True, max_pivots=None)` | a `LinearProgramResult` for the program as it is now |
+| `cost(variable)`, `bounds(variable)`, `constraint(constraint)`, `variable_count`, `constraint_count`, `variable_names`, `constraint_names`, `maximize` | read it; `constraint` gives the coefficients by position |
 | `copy()` | an independent program with the same contents, in constant time |
 
 Variables and constraints are numbered from 0 in the order in which they were given. A change that
@@ -235,8 +350,8 @@ assert today.basis == alg.LinearProgramBasis("BLBLBB", "BULLL")
 
 ## Multicommodity flows
 
-`multicommodity_flow(snapshot, commodities, *, objective="max_total", cost="cost")` routes
-several commodities through the same capacities: the edge weights. An undirected edge's
+`multicommodity_flow(snapshot, commodities, *, objective="max_total", cost="cost", max_pivots=None,
+start=None)` routes several commodities through the same capacities: the edge weights. An undirected edge's
 capacity is shared by both directions, and every edge's by all commodities. `commodities` lists
 `(source, sink)` or `(source, sink, demand)` tuples (from a generator too, as above).
 
@@ -250,13 +365,16 @@ The result is a `MulticommodityFlowResult`:
 
 - `objective`, `status`, `value` (the total flow, `λ` or the total cost; `None` if
   infeasible);
-- `routed`: the flow per commodity;
+- `routed`: the flow per commodity. With `"max_concurrent"` that is at least `value` times its demand
+  and can be more, for example if another commodity has no path at all and `value` is 0;
 - `flows`: per commodity, `{(u, v): flow}` on the edges it uses, in the direction it runs;
 - `lengths`, `potentials`: the certificate, edge lengths (positive ones only, `u <= v` for
   undirected edges) and one potential per commodity;
 - `bound`: what the certificate proves, equal to `value` when optimal;
-- `stats`: `rounds`, `exact_rounds`, `columns` (paths generated), `rows` (of the final master
-  problem), `float_pivots` and `exact_pivots`.
+- `stats`: `rounds`, `exact_rounds`, `columns` (paths generated or taken from `start`),
+  `start_columns` (those of them from [`start`](#a-flow-from-an-earlier-result)), `rows` (of the final master
+  problem), `float_pivots`, `exact_pivots`, `refinements` and `exact_solves`, the last four
+  [as for a linear program](#method), added up over the rounds.
 
 As for linear programs, the lists and dicts are new on every access.
 
@@ -301,12 +419,70 @@ demands. The certificate satisfies:
 
 By weak duality, the bound limits every feasible flow: from above when maximizing, from below
 for costs. Every result is checked, flows and certificate, with the check's own shortest-path
-searches before it is returned (`MulticommodityFlow::verify` in Rust). An edge with a positive
+searches before it is returned; [`verify`](#is-the-plan-still-optimal) repeats that. An edge with a positive
 length is saturated in every optimal flow (complementary slackness). On an edge of positive
 capacity, one more unit raises a maximum by at most its length (zero if not listed).
 For an edge of capacity zero, solve again after reopening it: even an unlisted edge can be
 the only route from source to sink.
 The [Resilience Lab](resilience-lab.md#product-families) reads its bottlenecks this way.
+
+### Is the plan still optimal?
+
+`result.verify(snapshot, commodities)` checks a result against a snapshot and commodities, with loops of
+its own in exact arithmetic and nothing of the solver. It returns `True`, or raises an `InvalidValueError`
+that names the first condition that fails. The snapshot may be another version of the graph than the one
+the result is from, and the result may have been saved (a `MulticommodityFlowResult` can be pickled).
+Its objective, and for `"min_cost"` the name of the cost attribute, are part of the result.
+
+```python
+demands = [("a", "c", 2), ("b", "d", 2)]
+last_week = pickle.loads(pickle.dumps(cheap))
+assert last_week.verify(priced, demands) is True
+
+def reopened(cost):
+    road = priced.branch()
+    road.add_edge("b", "d", 4)
+    road.update_edge_attrs("b", "d", {"cost": cost})
+    return road.commit(f"b-d is open again, at {cost}")
+
+assert last_week.verify(reopened(6), demands)     # the road is no better than what is in use
+try:
+    last_week.verify(reopened(1), demands)
+except cg.InvalidValueError as error:             # it is: the plan can be improved
+    assert "commodity 0: its potential violates the dual conditions" in str(error)
+else:
+    raise AssertionError
+```
+
+The flows are checked first: capacities, conservation at every node, demands, and the value. If the error
+is about a potential, a length or the bound, the flow is feasible in this version, but the certificate
+does not prove that it is the best; another one still might, so solve again to know. An edge that the
+certificate does not list, such as a new one, has the length 0. For an infeasible problem, `True` means
+that the demands cannot be routed in this version either. A commodity whose source or sink is missing
+from the snapshot is a `NodeNotFoundError`.
+
+### A flow from an earlier result
+
+A study that closes one road after the other solves nearly the same problem each time. `start` takes an
+earlier `MulticommodityFlowResult`, whose paths are then the first ones, as far as the new version still
+has them:
+
+```python
+road = ring.branch()
+road.remove_edge("a", "d")
+closed = road.commit("a-d is closed")
+pairs = [("a", "c", 3), ("b", "d", 2)]
+after = alg.multicommodity_flow(closed, pairs, objective="max_concurrent", start=both)
+assert after.value == Fraction(3, 5) and after.verify(closed, pairs)
+assert after.stats["start_columns"] == 2
+assert alg.multicommodity_flow(closed, pairs, objective="max_concurrent").value == after.value
+```
+
+The search goes on from there as it does without a start, and the certificate is checked in the same
+way. So the start can be the result for any graph, commodities and objective: `status` and `value` do
+not depend on it, and one that does not fit costs time only. Where several flows are optimal, which of
+them comes out may depend on it, and so may the certificate. A path serves every commodity that has its
+source and its sink.
 
 ### Method
 
@@ -318,7 +494,10 @@ Path-based column generation (Ford and Fulkerson, 1958) on the exact solver:
    method (Plotkin, Shmoys and Tardos 1995; Garg and Könemann 2007) finds more: in up to 15 passes (30
    for `"min_cost"`), every commodity sends its demand along the path that is cheapest at the moment,
    and every use of an edge raises its price by the share of the capacity that it takes. That solves
-   the problem nearly, so the prices of the first master problem are nearly the final ones.
+   the problem nearly, so the prices of the first master problem are nearly the final ones. With a
+   [`start`](#a-flow-from-an-earlier-result), the paths that carry the earlier flow take the place of
+   these passes, and a commodity without one gets its best path. The passes run all the same if no
+   commodity has such a path, or for `"max_concurrent"` if more than an eighth of them have none.
 2. Pricing runs one Dijkstra search per distinct source under the master problem's dual edge
    prices (plus the unit costs for `"min_cost"`). For each commodity with a negative reduced
    cost path, it adds one shortest such path, breaking ties by the fewest edges. Other improving
@@ -340,15 +519,19 @@ because its costs are edge attributes.
 
 ## Errors
 
-- `LimitExceededError` for more than 2³¹ variables or more than 2³¹ constraints, including in a
-  generated master problem, or more than 2³² − 1 arcs in a flow network (each undirected edge
-  of positive capacity counts twice; self-loops and zero capacities do not count).
+- `LimitExceededError` for more than 2³¹ variables, more than 2³¹ constraints or more than 2³² − 1
+  nonzero coefficients. The same holds for the master problem of a multicommodity flow, whose
+  variables are the generated paths and `λ`, or one more per commodity for `"min_cost"`. Also for more
+  than 2³² − 1 arcs in a flow network (each undirected edge of positive capacity counts twice;
+  self-loops and zero capacities do not count).
 - `TypeError` for an argument of the wrong type, for example a constraint that is not a
   triple, or a `bool` or `str` given as a number.
 - `InvalidValueError` for:
   - an invalid number: `NaN`, an infinity, a lower bound above its upper bound;
-  - a constraint of the wrong length, an unknown variable or constraint, an unknown relation or
-    objective;
+  - a constraint of the wrong length, an unknown variable or constraint, by position or by name, an
+    unknown relation or objective;
+  - a name that is there already, and a variable that one mapping has by position and by name;
+  - a range of a result that is not optimal, or for a program for which its basis is not;
   - a basis with more variables or constraints than the program, or with another letter;
   - a commodity whose source is its sink, a negative demand, or a missing demand where the
     objective needs one;
@@ -357,7 +540,9 @@ because its costs are edge attributes.
 - `NodeNotFoundError` for an unknown commodity endpoint.
 - `LimitExceededError` for the number of a variable or constraint, as an argument of its own, that is
   negative or beyond 64 bits. In a mapping of coefficients, such a number is an unknown variable
-  (`InvalidValueError`).
+  (`InvalidValueError`). `max_pivots` must be below 2³².
+- `ConvergenceError` if the call needs more than [`max_pivots`](#a-budget-of-pivots) pivots.
+- `InvalidValueError` from `verify` for a certificate that does not hold.
 
 Both functions and `LinearProgram.solve` release the GIL while they work, and a program that takes too
 long can be [stopped](python-api.md#stopping-long-calls). Threads may share a `LinearProgram`: its calls
@@ -378,6 +563,7 @@ lp.add_constraint([(x, r(1)), (y, r(1))], Relation::LessEqual, r(4))?;
 let s = lp.solve()?;                       // solve_with(LpOptions) to change the options
 assert_eq!(s.status(), LpStatus::Optimal);
 assert_eq!(s.objective(), Some(&r(11)));
+s.verify(&lp)?;                            // the certificate holds
 
 lp.set_rhs(0, r(5))?;                      // set_cost and set_bounds likewise
 let t = lp.solve_from(s.basis(), LpOptions::new())?;
@@ -390,12 +576,18 @@ let ring = g.commit("ring");
 let pair = [Commodity::new("a", "c", Some(r(3))), Commodity::new("b", "d", Some(r(2)))];
 let both = multicommodity_flow(&ring, &pair, FlowObjective::MaxConcurrent)?;
 assert_eq!(both.value(), Some(&"4/5".parse()?));
+both.verify(&ring, &pair)?;                // here or in another version
 ```
 
 The Rust types are `lp::{LinearProgram, Goal, Relation, LpOptions, LpStatus, LpStats,
-LpSolution, LpBasis, BasisState}` and `algorithms::{multicommodity_flow, Commodity, FlowObjective,
-MulticommodityFlow, MulticommodityStats, RationalEdge}`, with `BigInt` and `Rational` at the
-crate root. In WebAssembly, `linear_program` is an
+LpSolution, LpParts, LpBasis, BasisState}` and `algorithms::{multicommodity_flow,
+multicommodity_flow_with, multicommodity_flow_from, Commodity, FlowObjective, FlowOptions, MulticommodityFlow, FlowParts,
+MulticommodityStats, RationalEdge}`, with `BigInt` and `Rational` at the crate root. `max_pivots` is
+`LpOptions::with_max_pivots` and `FlowOptions::with_max_pivots`. `into_parts` and `from_parts` of
+both results are for saving them; `verify` tells whether what was loaded holds. Names come from
+`add_named_variable` and `add_named_constraint`; `variable_named` and `constraint_named` find the
+position, which everything else takes. `LpSolution::rhs_range` and `cost_range` get the program and
+the position, and `multicommodity_flow_from` gets the earlier flow. In WebAssembly, `linear_program` is an
 [operation](wasm.md#operations) and `multicommodity_flow` a
 [library function](wasm.md#algorithms-and-generators). Their rationals are
 [`"p/q"` strings](wasm.md#protocol). `lp_create` keeps a program in the session, `lp_update` changes
@@ -412,6 +604,22 @@ const today = cg.call("lp_solve", { program });       // objective "11/1", basis
 cg.call("lp_update", { program, rhs: { 0: 5 } });     // costs, bounds, add_variables, add_constraints
 const then = cg.call("lp_solve", { program, basis: today.basis });     // objective "13/1"
 cg.release([], [], [program]);
+```
+
+[Names](#names) are the keys of objects there, too, and the request says which
+[ranges](#how-far-a-price-holds) the answer has:
+
+```js
+const plan = cg.call("linear_program", {
+  objective: { coal: 3, gas: 5 },
+  constraints: { power: [{ coal: 1, gas: 1 }, ">=", 10] },
+  bounds: { coal: [0, 4] },
+  rhs_ranges: ["power"],
+  cost_ranges: ["gas"],
+});
+plan.by_name.x;       // { coal: "4/1", gas: "6/1" }
+plan.rhs_ranges;      // [["4/1", null]]
+plan.cost_ranges;     // [["3/1", null]]
 ```
 
 ## Cost
@@ -457,6 +665,11 @@ The solver has no presolve, no interior-point method and no integer variables.
   against HiGHS. Bases of random letters, of dependent columns and of the wrong size give the right
   answer or are refused. One change to a transportation problem takes less than a quarter of the
   pivots of a solve from scratch, and no change takes none.
+- **Ranges.** On random programs, every right-hand side and every cost is moved to both ends of its range
+  and just beyond, and the program solved there from scratch, in exact arithmetic: within the range, the
+  optimum is what the price or the plan says; beyond an end, the basis is no longer optimal.
+- **Flows with a start.** Against those without one, on versions with closed roads and with starts that
+  belong to other problems: the same value, and a certificate that `verify` accepts.
 - **Multicommodity flows.** One commodity against `maximum_flow_value` (Dinic) and the
   incremental `max_flow` on random graphs (150 cases in Rust, 80 in Python). The path
   formulation against the arc formulation solved as a plain linear program (240 cases in Rust,
@@ -466,6 +679,12 @@ The solver has no presolve, no interior-point method and no integer variables.
   and pivots. Demands that fit the capacities, or do not, by one part in 10¹⁹. The tests check every
   certificate again with their own Bellman–Ford searches on exact rationals, and it is accepted for
   another problem, with a different capacity, cost or demand, only where the answer is the same.
+- **Checks from outside.** Answers whose numbers were changed one at a time are rejected with the name
+  of the condition, and saved ones are accepted. Whether a flow stays proved after changes of the graph is
+  compared with a solve of the new version: what is accepted has its optimal value. Infeasible problems,
+  demands of zero and undirected edges used in both directions are among them.
+- **Limits.** The conversions of sizes are tested at their boundaries on numbers, without allocating
+  anything of that size. A budget of exactly the pivots of a solve changes nothing, and one less ends it.
 - **Mutation controls.** Six deliberate bugs, each caught by a named test: no switch to
   Bland's rule, a floating-point basis that counts as optimal whatever its exact reduced costs are, a
   lifted solution that is taken before it is certain, the duals of the last basis reported as Farkas

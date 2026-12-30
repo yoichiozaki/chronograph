@@ -11,6 +11,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
 use super::frozen::Frozen;
+use super::potentials::reduced;
 use super::{Edge, FlowEdge, Halves, require_nodes, require_undirected, to_edge, to_ids};
 use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
@@ -201,6 +202,11 @@ pub fn maximum_flow(
     distinct(s, t)?;
     let (mut net, arcs) = network(&g, false);
     let value = net.max_flow(s, t, u128::MAX);
+    Ok((value, flow_edges(&g, &net, arcs)))
+}
+
+/// The positive flow on each edge in the direction it runs, sorted.
+fn flow_edges(g: &Frozen, net: &Network, arcs: Vec<(usize, usize, usize)>) -> Vec<FlowEdge> {
     let mut flows = Vec::new();
     for (u, v, id) in arcs {
         // Net flow along u -> v: residual of the reverse arc minus its initial capacity.
@@ -217,7 +223,32 @@ pub fn maximum_flow(
         }
     }
     cancel::sort(&mut flows);
-    Ok((value, flows))
+    flows
+}
+
+/// The two sides of the cut around `s` in the residual network of a maximum flow.
+fn cut_sides(g: &Frozen, net: &Network, s: usize) -> Halves {
+    let side = net.source_side(s);
+    (
+        to_ids(g, (0..g.n()).filter(|&v| side[v])),
+        to_ids(g, (0..g.n()).filter(|&v| !side[v])),
+    )
+}
+
+/// The results of [`maximum_flow`] and [`minimum_cut`] from one computation: the value, which is
+/// also the capacity of the cut, the flow on each edge and the partition.
+pub fn maximum_flow_minimum_cut(
+    snapshot: &Snapshot,
+    source: &str,
+    sink: &str,
+) -> Result<(u128, Vec<FlowEdge>, Halves)> {
+    let g = snapshot.frozen();
+    let (s, t) = (g.index(source)?, g.index(sink)?);
+    distinct(s, t)?;
+    let (mut net, arcs) = network(&g, false);
+    let value = net.max_flow(s, t, u128::MAX);
+    let cut = cut_sides(&g, &net, s);
+    Ok((value, flow_edges(&g, &net, arcs), cut))
 }
 
 fn distinct(s: usize, t: usize) -> Result<()> {
@@ -244,14 +275,7 @@ pub fn minimum_cut(snapshot: &Snapshot, source: &str, sink: &str) -> Result<(u12
     distinct(s, t)?;
     let (mut net, _) = network(&g, false);
     let value = net.max_flow(s, t, u128::MAX);
-    let side = net.source_side(s);
-    Ok((
-        value,
-        (
-            to_ids(&g, (0..g.n()).filter(|&v| side[v])),
-            to_ids(&g, (0..g.n()).filter(|&v| !side[v])),
-        ),
-    ))
+    Ok((value, cut_sides(&g, &net, s)))
 }
 
 /// Edge connectivity: the fewest edges whose removal disconnects `t` from `s`, or with neither
@@ -271,6 +295,24 @@ pub fn edge_connectivity(snapshot: &Snapshot, s: Option<&str>, t: Option<&str>) 
     }
 }
 
+/// The edges that leave the source side of `s` after a maximum flow, from that side to the other.
+/// A directed edge back into the side is none of them.
+fn crossing(
+    g: &Frozen,
+    net: &Network,
+    arcs: &[(usize, usize, usize)],
+    s: usize,
+) -> Vec<(usize, usize)> {
+    let side = net.source_side(s);
+    arcs.iter()
+        .filter_map(|&(u, v, _)| match (side[u], side[v]) {
+            (true, false) => Some((u, v)),
+            (false, true) if !g.directed => Some((v, u)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Global minimum edge cut size and one cut (as arcs/edges).
 fn global_edge_cut(g: &Frozen) -> (usize, Vec<(usize, usize)>) {
     let n = g.n();
@@ -287,20 +329,7 @@ fn global_edge_cut(g: &Frozen) -> (usize, Vec<(usize, usize)>) {
         let (mut net, arcs) = network(g, true);
         let f = net.max_flow(a, b, best.0 as u128) as usize;
         if f < best.0 {
-            let side = net.source_side(a);
-            let cut = arcs
-                .iter()
-                .filter_map(|&(u, v, _)| {
-                    if side[u] && !side[v] {
-                        Some((u, v))
-                    } else if !g.directed && side[v] && !side[u] {
-                        Some((v, u))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            best = (f, cut);
+            best = (f, crossing(g, &net, &arcs, a));
         }
     }
     best
@@ -320,18 +349,7 @@ pub fn minimum_edge_cut(
             distinct(a, b)?;
             let (mut net, arcs) = network(&g, true);
             net.max_flow(a, b, u128::MAX);
-            let side = net.source_side(a);
-            arcs.iter()
-                .filter_map(|&(u, v, _)| {
-                    if side[u] && !side[v] {
-                        Some((u, v))
-                    } else if !g.directed && side[v] && !side[u] {
-                        Some((v, u))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
+            crossing(&g, &net, &arcs, a)
         }
         (None, None) => global_edge_cut(&g).1,
         _ => {
@@ -480,8 +498,8 @@ fn node_connectivity_with_pair(g: &Frozen) -> (usize, Option<(usize, usize)>) {
 }
 
 /// A minimum node cut separating `t` from `s` (which must not be adjacent), or of the whole
-/// graph without `s` and `t`; sorted. `InvalidArgument` when no node cut exists (adjacent `s`
-/// and `t`, a disconnected graph, or a complete graph).
+/// graph without `s` and `t`; sorted. `InvalidArgument` when no node cut exists (equal or adjacent
+/// `s` and `t`, a disconnected graph, or a complete graph).
 pub fn minimum_node_cut(
     snapshot: &Snapshot,
     s: Option<&str>,
@@ -501,6 +519,7 @@ pub fn minimum_node_cut(
     let cut = match (s, t) {
         (Some(s), Some(t)) => {
             let (a, b) = (g.index(s)?, g.index(t)?);
+            distinct(a, b)?;
             cut_between(a, b).ok_or_else(|| {
                 Error::InvalidArgument("there is no node cut between adjacent nodes".into())
             })?
@@ -648,8 +667,8 @@ pub fn gomory_hu_tree(snapshot: &Snapshot) -> Result<Vec<FlowEdge>> {
 /// Minimum-cost flow meeting node demands (negative demand = supply): edge weights are costs
 /// per unit, `capacity(u, v)` the capacity of each edge (`None` = unbounded; both directions
 /// of an undirected edge). Successive shortest paths with potentials. Returns the total cost
-/// and the positive flows `(u, v, flow)`, sorted. `InvalidArgument` if the demands do not sum
-/// to zero or cannot be met; `Overflow` if a node's demand, the total supply or the total cost
+/// and the positive flows `(u, v, flow)`, sorted. `InvalidArgument` if the demands repeat a node,
+/// do not sum to zero or cannot be met; `Overflow` if the total supply or the total cost
 /// does not fit its type.
 pub fn min_cost_flow(
     snapshot: &Snapshot,
@@ -659,9 +678,13 @@ pub fn min_cost_flow(
     let g = snapshot.frozen();
     let n = g.n();
     let mut need = vec![0i128; n];
+    let mut seen = vec![false; n];
     for (v, d) in demand {
         let i = g.index(v)?;
-        need[i] = need[i].checked_add(*d).ok_or(Error::Overflow("demand"))?;
+        if std::mem::replace(&mut seen[i], true) {
+            return Err(super::duplicate_node(v));
+        }
+        need[i] = *d;
     }
     // Total supply and total demand, each `None` if it exceeds u128.
     let total = |positive: bool| {
@@ -725,6 +748,7 @@ pub fn min_cost_flow(
             add(&mut arcs, &mut out, v, t, need[v].unsigned_abs(), 0);
         }
     }
+    // See `potentials.rs`.
     let mut pot = vec![0i128; n + 2];
     let mut sent = 0u128;
     while sent < supply {
@@ -743,7 +767,7 @@ pub fn min_cost_flow(
                 if arc.cap == 0 {
                     continue;
                 }
-                let nd = d + arc.cost + pot[x] - pot[arc.to];
+                let nd = d + reduced(arc.cost, pot[x], pot[arc.to]);
                 if nd < dist[arc.to] {
                     dist[arc.to] = nd;
                     via[arc.to] = a;
@@ -835,6 +859,17 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_demand_keys_are_rejected() {
+        let s = snapshot(true, &["a", "b"], &[("a", "b", 1)]);
+        for (x, y) in [(0, -1), (-1, 0), (i128::MAX, 1)] {
+            assert!(matches!(
+                min_cost_flow(&s, &[("a", x), ("b", 1), ("a", y)], &unbounded),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
     fn min_cost_flow_checks_its_arithmetic() {
         let half = 1i128 << 126;
         for directed in [true, false] {
@@ -856,7 +891,7 @@ mod tests {
                 assert_eq!(flows, [(Arc::from("a"), Arc::from("b"), f as u128)]);
             }
         }
-        let s = snapshot(true, &["a", "b", "c"], &[]);
+        let s = snapshot(true, &["a", "b", "c", "d", "e"], &[]);
         // Positive demands only, summing to 2**128: unbalanced, not zero.
         let max = i128::MAX;
         assert!(matches!(
@@ -871,17 +906,12 @@ mod tests {
                     ("a", i128::MIN),
                     ("b", i128::MIN),
                     ("c", max),
-                    ("c", max),
-                    ("a", 0)
+                    ("d", max),
+                    ("e", 2)
                 ],
                 &unbounded
             )
             .unwrap_err(),
-            Error::Overflow("demand")
-        );
-        // A repeated node whose total demand leaves i128.
-        assert_eq!(
-            min_cost_flow(&s, &[("a", max), ("a", 1)], &unbounded).unwrap_err(),
             Error::Overflow("demand")
         );
         // i128::MIN as a supply.

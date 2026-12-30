@@ -29,6 +29,7 @@
 )]
 #![warn(missing_docs)]
 
+mod analytics;
 mod api;
 mod args;
 mod convert;
@@ -97,6 +98,8 @@ fn error_response(message: &str) -> String {
     out
 }
 
+#[cfg(test)]
+mod testing;
 #[cfg(test)]
 mod tests;
 

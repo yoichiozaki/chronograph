@@ -220,16 +220,22 @@ export class Chronograph {
       }),
       ...encodeRecord(given),
     };
-    const bytes = this.#encoder.encode(JSON.stringify(request));
+    const reply = JSON.parse(this.exchange(JSON.stringify(request)));
+    if (reply.error) throw new ChronographError(decode(reply.error));
+    return decode(reply.ok);
+  }
+
+  /** Sends a request as JSON text and returns the response as JSON text, an error too. A worker passes both
+   * on as they are: a message between threads would take the class from a Float64 or a ChronographError. */
+  exchange(text) {
+    const bytes = this.#encoder.encode(text);
     const wasm = this.#exports;
     const input = wasm.cg_input(bytes.length) >>> 0;
     new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes);
     const length = wasm.cg_call(bytes.length) >>> 0;
     // Handling the request may have grown the memory, so take a fresh view of it.
     const output = new Uint8Array(wasm.memory.buffer, wasm.cg_output() >>> 0, length);
-    const reply = JSON.parse(this.#decoder.decode(output));
-    if (reply.error) throw new ChronographError(decode(reply.error));
-    return decode(reply.ok);
+    return this.#decoder.decode(output);
   }
 
   /** Size of the module's memory in bytes. It grows with what the session holds and never shrinks;
@@ -272,19 +278,48 @@ export class Chronograph {
   }
   /** The `columns` and `rows` of the result. In the rows a node is its ID, a string like any other, and a
    * relationship `[u, v]`; `kinds` says for each column whether it holds these: "node", "relationship"
-   * or null. */
-  query(snapshot, query, params = {}) {
-    return this.call("query", { snapshot, query, params });
+   * or null. `max_rows` bounds each step here, in `queryHistory` and in `execute`. */
+  query(snapshot, query, params = {}, max_rows) {
+    return this.call("query", { snapshot, query, params, max_rows });
+  }
+  /** How `query` is answered: its `steps`, whether a standing query of it is `maintained`, the `reason` if
+   * not, and the plan as `text`. The query does not run, unless `run` is true: then the steps have counts. */
+  explain(snapshot, query, params = {}, run = false, max_rows) {
+    return this.call("query_explain", { snapshot, query, params, run, max_rows });
   }
   /** The rows that `query` has had along the history of `snapshot`, from the version `since` (its
    * beginning if omitted): `spans`, each with its `row`, the version `since` which it is there and the
    * version `until` which it was (null if it still is), and their times. */
-  queryHistory(snapshot, query, params = {}, since) {
-    return this.call("query_history", { snapshot, query, params, since });
+  queryHistory(snapshot, query, params = {}, since, max_rows) {
+    return this.call("query_history", { snapshot, query, params, since, max_rows });
   }
   /** The new version, with what `query` returns for the statement and with `counters` of its changes. */
-  execute(parent, query, params = {}, message = "", timestamp) {
-    return this.call("execute", { parent, query, params, message, timestamp });
+  execute(parent, query, params = {}, message = "", timestamp, max_rows) {
+    return this.call("execute", { parent, query, params, message, timestamp, max_rows });
+  }
+  rdfParse(data, format, options = {}) {
+    return this.#request({ op: "rdf_parse", data, format }, options);
+  }
+  rdfSerialize(snapshot, format = "turtle", options = {}) {
+    return this.#request({ op: "rdf_serialize", snapshot, format }, options);
+  }
+  sparqlQuery(snapshot, query, params = {}, options = {}) {
+    return this.#request({ op: "sparql_query", snapshot, query, params }, options);
+  }
+  sparqlUpdate(parent, update, params = {}, options = {}) {
+    return this.#request({ op: "sparql_update", parent, update, params }, options);
+  }
+  sparqlQueryHistory(snapshot, query, params = {}, since, options = {}) {
+    return this.#request({ op: "sparql_query_history", snapshot, query, params, since }, options);
+  }
+  shaclValidate(data, options = {}) {
+    return this.#request({ op: "shacl_validate", data }, options);
+  }
+  datalog(snapshot, program, options = {}) {
+    return this.#request({ op: "datalog", snapshot, program }, options);
+  }
+  linearProgram(objective, constraints = [], options = {}) {
+    return this.#request({ op: "linear_program", objective, constraints }, options);
   }
   run(snapshot, algorithm, args = {}) {
     return this.call("run", { snapshot, algorithm, args });

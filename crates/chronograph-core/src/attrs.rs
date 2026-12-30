@@ -322,14 +322,18 @@ impl From<Attrs> for Value {
 /// either set to a value or not set; nulls may appear inside lists and maps) and nested at most
 /// [`MAX_VALUE_DEPTH`] levels deep.
 pub(crate) fn check_value(value: &Value) -> crate::Result<()> {
+    check_attribute(value, MAX_VALUE_DEPTH, "attribute values")
+}
+
+pub(crate) fn check_attribute(value: &Value, limit: usize, what: &str) -> crate::Result<()> {
     if value.is_null() {
         return Err(crate::Error::InvalidArgument(
             "an attribute cannot be set to null; remove it instead".into(),
         ));
     }
-    if !fits_depth(value, MAX_VALUE_DEPTH) {
+    if !fits_depth(value, limit) {
         return Err(crate::Error::InvalidArgument(format!(
-            "attribute values may nest at most {MAX_VALUE_DEPTH} levels deep"
+            "{what} may nest at most {limit} levels deep"
         )));
     }
     Ok(())

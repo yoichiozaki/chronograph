@@ -8,11 +8,11 @@ use std::sync::Arc;
 use super::analysis::{connections_in, mentioned};
 use super::eval::{Cx, Scope};
 use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment};
-use super::matcher::{ClausePlan, Matcher, Step};
+use super::matcher::{ClausePlan, Matcher, NamedPath, Step};
 use super::seek;
 use super::store::{EdgeState, Store};
 use super::syntax::{BinOp, Clause, ClauseKind, Dir, Expr, NodePat, Pattern, RemoveItem, SetItem};
-use super::value::{Slots, V, equal, err, labels};
+use super::value::{Slots, Trail, V, equal, err, labels};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value, check_value};
 use crate::cancel::{Large, Ticker, poll};
@@ -104,6 +104,8 @@ pub(crate) struct RelSpec<'q> {
 pub(crate) struct CreatePlan<'q> {
     nodes: Vec<NodeSpec<'q>>,
     rels: Vec<RelSpec<'q>>,
+    /// The slot of the variable of the path.
+    path: Option<usize>,
 }
 
 pub(crate) enum SetPlan<'q> {
@@ -258,7 +260,8 @@ fn plan_create<'q>(
         });
         nodes.push(node(planner, plan, seg, end, false)?);
     }
-    Ok(CreatePlan { nodes, rels })
+    let path = planner.declare_path(plan, seg, p)?;
+    Ok(CreatePlan { nodes, rels, path })
 }
 
 /// Plans a clause that changes the graph. (Every kind of clause has a function of its own, here
@@ -367,6 +370,7 @@ fn plan_merge<'q>(
             node,
             rel_slot: slot(&rel.var),
             node_slot: slot(&node.var),
+            shortest: None,
         });
     }
     let after: Vec<Vec<_>> = (0..steps.len()).map(|_| Vec::new()).collect();
@@ -384,6 +388,9 @@ fn plan_merge<'q>(
             steps,
             before: Vec::new(),
             after,
+            paths: NamedPath::of(created.path, 0, pattern)
+                .into_iter()
+                .collect(),
             weights: true,
             wanted: None,
         },
@@ -481,7 +488,7 @@ fn deletable(e: &Expr) -> Deletable {
             branches.fold(default, Deletable::max)
         }
         Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
-            ("startnode" | "endnode", _) => Whole,
+            ("startnode" | "endnode" | "nodes" | "relationships", _) => Whole,
             ("coalesce", _) => args.iter().map(deletable).max().unwrap_or(Nothing),
             ("reverse", [x]) => deletable(x),
             // Which items of a list that is written there they take is known.
@@ -502,6 +509,10 @@ fn deletable(e: &Expr) -> Deletable {
         | Expr::HasLabels(..)
         | Expr::Quantified { .. }
         | Expr::Exists(..) => Nothing,
+        Expr::Collect(_, query) => match query.clauses.last().map(|c| &c.kind) {
+            Some(ClauseKind::Return(p)) => deletable(&p.items[0].0),
+            _ => Nothing,
+        },
     }
 }
 
@@ -1115,6 +1126,7 @@ fn create_row(
         }
         ends.push(v);
     }
+    let mut edges = Vec::new();
     for (i, rel) in pattern.rels.iter().enumerate() {
         let (a, b) = (ends[i], ends[i + 1]);
         let (tail, head) = if rel.dir == Dir::In { (b, a) } else { (a, b) };
@@ -1127,6 +1139,10 @@ fn create_row(
         if let Some(s) = rel.slot {
             row[s] = Some(V::Edge(key.0, key.1));
         }
+        edges.push(key);
+    }
+    if let Some(s) = pattern.path {
+        row[s] = Some(V::Path(Trail::new(ends[0], edges).into()));
     }
     Ok(())
 }
@@ -1177,6 +1193,12 @@ impl Forget {
         match v {
             V::Node(n) if !store.node_alive(*n) => *v = V::Null,
             V::Edge(a, b) if store.edge_deleted_since((*a, *b), self.since) => *v = V::Null,
+            V::Path(path)
+                if !path.nodes.iter().all(|&n| store.node_alive(n))
+                    || (path.edges.iter()).any(|&e| store.edge_deleted_since(e, self.since)) =>
+            {
+                *v = V::Null;
+            }
             V::List(_) | V::Map(_) => {
                 let Some(at) = v.shared_at() else {
                     return self.parts(v, store);
@@ -1212,8 +1234,8 @@ impl Forget {
     }
 }
 
-/// Collects the elements that a target of `DELETE` gives: a node, a relationship, or those of a
-/// list, also of lists in it. Null gives none; any other value is refused.
+/// Collects the elements that a target of `DELETE` gives: a node, a relationship, those of a path
+/// or of a list, also of lists in it. Null gives none; any other value is refused.
 fn deleted_in(v: &V, nodes: &mut RowNodes<()>, edges: &mut BTreeSet<(u32, u32)>) -> Result<()> {
     match v {
         V::Null => Ok(()),
@@ -1224,6 +1246,13 @@ fn deleted_in(v: &V, nodes: &mut RowNodes<()>, edges: &mut BTreeSet<(u32, u32)>)
         }
         V::Edge(a, b) => {
             edges.insert((*a, *b));
+            Ok(())
+        }
+        V::Path(path) => {
+            for &n in &path.nodes {
+                nodes.record(n);
+            }
+            edges.extend(&path.edges);
             Ok(())
         }
         other => Err(err(format!(
@@ -1250,6 +1279,17 @@ fn apply(
         plan,
         layout: op.layout(),
     };
+    if program.options.max_rows == Some(0) && !rows.is_empty() {
+        let clause = match op {
+            WriteOp::Create { .. } => "CREATE",
+            WriteOp::Merge { .. } => "MERGE",
+            WriteOp::Set { .. } => "SET",
+            WriteOp::Remove { .. } => "REMOVE",
+            WriteOp::Delete { .. } => "DELETE",
+            WriteOp::Foreach { .. } => "FOREACH",
+        };
+        program.options.check(rows.len() as u64, clause)?;
+    }
     match op {
         WriteOp::Create { patterns, .. } => {
             for row in rows.iter_mut() {
@@ -1305,11 +1345,16 @@ fn merge_rows(
         {
             let cx = at.cx(store);
             let mut matches = Matcher::new(&cx, matcher, at.slots());
-            while matches.next(&mut row)? {
+            let mut paths = Vec::new();
+            while matches.next(&mut row, &mut paths)? {
+                at.program
+                    .options
+                    .check((out.len() + found.len()) as u64 + 1, "MERGE")?;
                 found.push(row.clone());
             }
         }
         if found.is_empty() {
+            at.program.options.check(out.len() as u64 + 1, "MERGE")?;
             create_row(store, at, pattern, &mut row, true)?;
             set_rows(store, at, on_create, std::slice::from_ref(&row))?;
             out.push(row);

@@ -21,22 +21,29 @@
   <section class="pg-intro">
     <div>
       <h1>Playground</h1>
-      <p>The real Chronograph engine, compiled to WebAssembly, running in this tab: nothing is sent to
-        a server. Edit a graph, commit versions, branch and merge, scrub through history, compare
+      <p>The real Chronograph engine, compiled to WebAssembly, running in a worker of this tab: nothing is
+        sent to a server, and what takes too long can be stopped. Edit a graph, commit versions, branch and merge, scrub through history, compare
         versions, run graph queries and the
         <a href="../docs/wasm.html#algorithms-and-generators">algorithms of the WebAssembly build</a>
-        (a subset of the library), and watch an incremental index follow your commits.</p>
+        (a subset of the library), and watch an incremental index follow your commits. Open and save snapshots and
+        <a href="../docs/rdf.html">RDF</a> (Turtle, TriG, N-Triples, N-Quads, RDF/XML, JSON-LD).</p>
     </div>
     <div class="pg-toolbar">
       <label>Start from <select id="sample"></select></label>
       <button id="load-sample" type="button">Load</button>
-      <button id="export" type="button" title="Download the viewed version in the binary snapshot format">Download .cgs</button>
-      <label class="file-button" title="Open a snapshot file written by any Chronograph binding">Open .cgs<input id="import" type="file" accept=".cgs,application/octet-stream"></label>
+      <label class="file-button" title="Open a snapshot file (.cgs) or a document in RDF as a new history">Open file<input id="import" type="file" accept=".cgs,.nt,.nq,.ttl,.trig,.rdf,.owl,.xml,.jsonld,application/octet-stream"></label>
+      <label>Save as <select id="save-format"></select></label>
+      <button id="export" type="button" title="Download the viewed version in this format">Download</button>
       <span id="engine" class="pg-engine">loading engine…</span>
     </div>
   </section>
 
+  <div id="work" class="pg-work" hidden>
+    <span><span id="work-name" role="status"></span> <span id="work-progress" class="small"></span> <span id="work-more" class="small" role="status"></span></span>
+    <button id="stop" type="button">Stop</button>
+  </div>
   <div id="banner" class="pg-banner" hidden></div>
+  <section id="conflicts" class="pg-panel pg-conflicts" aria-labelledby="conflicts-title" hidden></section>
 
   <section class="pg-layout">
     <aside class="pg-panel pg-history" aria-label="Versions">
@@ -170,12 +177,26 @@
           <option value="shortest_paths">Shortest paths from a source</option>
           <option value="components">Connected components</option>
           <option value="pagerank">PageRank (dynamic push)</option>
+          <option value="strong_components">Strongly connected components (directed)</option>
+          <option value="triangles">Triangles (undirected)</option>
+          <option value="core_numbers">Core numbers (undirected)</option>
+          <option value="max_flow">Maximum flow and minimum cut</option>
+          <option value="spanning_forest">Minimum spanning forest (undirected)</option>
+          <option value="dominators">Dominators from a root</option>
+          <option value="standing_query">Standing query</option>
         </select></label>
-        <label data-index="shortest_paths">Source node <input id="index-source" placeholder="the selected or first node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-        <label data-index="shortest_paths components">Update policy <select id="index-policy"><option>conservative</option><option>dynamic</option></select></label>
+        <label data-index="shortest_paths max_flow">Source node <input id="index-source" placeholder="the selected or first node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <label data-index="max_flow">Sink node <input id="index-sink" placeholder="the second selected or last node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <label data-index="dominators">Root node <input id="index-root" placeholder="the selected or first node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <label data-index="standing_query">Query <textarea id="index-query" rows="4" spellcheck="false">MATCH (n)--(m)
+RETURN id(n) AS node, count(m) AS degree
+ORDER BY degree DESC, node LIMIT 10</textarea></label>
+        <label data-index="standing_query">Parameters (JSON) <input id="index-params" value="{}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <label data-index="shortest_paths components strong_components triangles core_numbers max_flow spanning_forest dominators standing_query">Update policy <select id="index-policy"><option>conservative</option><option>dynamic</option></select></label>
         <div class="row"><button id="build-index" class="primary">Build on branch head</button><button id="drop-index" type="button">Stop</button></div>
         <div id="index-error" class="pg-error" role="alert" hidden></div>
         <p id="index-state" class="small"></p>
+        <div id="index-result" class="pg-result"></div>
         <ol id="index-log" class="pg-index-log"></ol>
       </section>
 

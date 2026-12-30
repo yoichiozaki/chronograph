@@ -1314,6 +1314,23 @@ fn delete_takes_lists_of_elements() {
             vec![null.clone(), Value::Bool(true)],
             (2, 2),
         ),
+        // A path is its nodes and relationships.
+        (
+            "MATCH p = ()-[*3]->() DELETE p RETURN p".into(),
+            vec![null.clone()],
+            (4, 3),
+        ),
+        (
+            "MATCH p = ()-[*3]->() DELETE relationships(p) RETURN p".into(),
+            vec![null.clone()],
+            (0, 3),
+        ),
+        (
+            "MATCH (n)-->() WITH collect([(n)-[r]->() | r]) AS rs DELETE rs RETURN rs = [], size(rs)"
+                .into(),
+            vec![Value::Bool(false), i(3)],
+            (0, 3),
+        ),
         // Every expression that gives a list or an element of one.
         (
             format!("{ids} WITH [a, b] AS l, [e] AS k DETACH DELETE l[1..], l + k, k RETURN l, k"),
@@ -1856,4 +1873,45 @@ fn undirected_graphs_and_multigraphs() {
     let r = x(&mut m, "MATCH ()-[r]->() DELETE r");
     assert_eq!(r.counters.edges_deleted, 3);
     assert_eq!(m.commit("deleted").parallel_edges().unwrap().len(), 0);
+}
+
+#[test]
+fn created_and_merged_patterns_can_have_a_name() {
+    let mut g = Graph::directed();
+    let path = "RETURN [n IN nodes(p) | n.k] AS ks, length(p) AS n, \
+                [r IN relationships(p) | [startNode(r).k, type(r)]] AS rs";
+    let row = |ks: &[i64], rs: &[(i64, &str)]| {
+        let ks = ks.iter().map(|&k| i(k)).collect();
+        let n = i(rs.len() as i64);
+        let rs = rs.iter().map(|&(k, t)| list(vec![i(k), s(t)])).collect();
+        vec![list(ks), n, list(rs)]
+    };
+    let r = x(
+        &mut g,
+        &format!("CREATE p = ({{k: 1}})-[:R]->({{k: 2}})<-[:S]-({{k: 3}}) {path}"),
+    );
+    assert_eq!(r.rows, [row(&[1, 2, 3], &[(1, "R"), (3, "S")])]);
+    // One that is found, one that is created and one without a relationship.
+    let r = x(
+        &mut g,
+        &format!("MATCH (a {{k: 1}}), (b {{k: 2}}) MERGE p = (a)-[:R]->(b) {path}"),
+    );
+    assert_eq!(r.rows, [row(&[1, 2], &[(1, "R")])]);
+    assert_eq!(r.counters.edges_created, 0);
+    let r = x(
+        &mut g,
+        &format!("MATCH (b {{k: 2}}), (c {{k: 3}}) MERGE p = (b)-[:T]->(c) {path}"),
+    );
+    assert_eq!(r.rows, [row(&[2, 3], &[(2, "T")])]);
+    assert_eq!(r.counters.edges_created, 1);
+    let r = x(&mut g, &format!("MERGE p = ({{k: 4}}) {path}"));
+    assert_eq!(r.rows, [row(&[4], &[])]);
+    for text in [
+        "CREATE shortestPath((a)-[:R]->(b))",
+        "MERGE p = shortestPath((a)-[:R]->(b))",
+        "MATCH (p) CREATE p = (a)-[:R]->(b)",
+        "MERGE (a {k: [(b)-->(c) | 1]})",
+    ] {
+        assert!(execute(&mut g, text, &BTreeMap::new()).is_err(), "{text}");
+    }
 }

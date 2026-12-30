@@ -8,12 +8,14 @@ use std::rc::Rc;
 use super::super::lex::syntax_error;
 use crate::{Error, Result, cancel};
 
-pub(super) type Object = BTreeMap<String, Json>;
+pub(crate) type Object = BTreeMap<String, Json>;
 pub(super) const MAX_DEPTH: usize = 64;
 
 #[derive(Debug, Clone)]
-pub(super) struct Json {
+pub(crate) struct Json {
     pub at: usize,
+    /// Start of the key for members of an object, otherwise `at`.
+    pub key_at: usize,
     pub size: usize,
     pub value: Value,
 }
@@ -26,7 +28,7 @@ impl PartialEq for Json {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum Value {
+pub(crate) enum Value {
     Null,
     Bool(bool),
     Number(Rc<str>),
@@ -200,7 +202,18 @@ pub(super) fn number(x: f64) -> String {
 }
 
 pub(super) fn parse(text: &str) -> Result<Json> {
+    parse_as("JSON-LD", text, MAX_DEPTH)
+}
+
+/// A document of the SPARQL results format, which may nest deeper.
+pub(crate) fn parse_results(text: &str, max_depth: usize) -> Result<Json> {
+    parse_as("JSON", text, max_depth)
+}
+
+fn parse_as(name: &'static str, text: &str, max_depth: usize) -> Result<Json> {
     let mut p = Reader {
+        name,
+        max_depth,
         text,
         bytes: text.as_bytes(),
         pos: if text.starts_with('\u{feff}') { 3 } else { 0 },
@@ -214,6 +227,8 @@ pub(super) fn parse(text: &str) -> Result<Json> {
 }
 
 struct Reader<'a> {
+    name: &'static str,
+    max_depth: usize,
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
@@ -248,8 +263,9 @@ impl Reader<'_> {
         self.space();
         let at = self.pos;
         let value = match self.peek() {
-            Some(b'{' | b'[') if depth >= MAX_DEPTH => {
-                return Err(self.error("nesting deeper than 64 levels"));
+            Some(b'{' | b'[') if depth >= self.max_depth => {
+                let levels = self.max_depth;
+                return Err(self.error(&format!("nesting deeper than {levels} levels")));
             }
             Some(b'{') => self.object(depth + 1)?,
             Some(b'[') => self.array(depth + 1)?,
@@ -272,6 +288,7 @@ impl Reader<'_> {
         };
         Ok(Json {
             at,
+            key_at: at,
             size: self.pos - at,
             value,
         })
@@ -312,14 +329,16 @@ impl Reader<'_> {
                     return Err(syntax_error(
                         self.text,
                         at,
-                        "invalid JSON-LD: duplicate key",
+                        format!("invalid {}: duplicate key", self.name),
                     ));
                 };
                 self.space();
                 if !self.take(b':') {
                     return Err(self.error("expected ':'"));
                 }
-                slot.insert(self.value(depth)?);
+                let mut value = self.value(depth)?;
+                value.key_at = at;
+                slot.insert(value);
                 self.space();
                 if self.take(b'}') {
                     break;

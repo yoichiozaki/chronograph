@@ -14,14 +14,14 @@ use std::collections::{BinaryHeap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::attrs::Value;
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::lookup::Recent;
 use crate::merge::Nodes;
-use crate::symbols::{Handle, SymbolTable};
+use crate::symbols::{Claims, Handle, SymbolTable};
 
 static NEXT_LINEAGE: AtomicU64 = AtomicU64::new(1);
 
@@ -114,6 +114,55 @@ impl Lineage {
     /// that every version committed since then is gone.
     pub(crate) fn set_sequence(&self, seq: u64) {
         self.next_seq.store(seq, Ordering::Relaxed);
+    }
+}
+
+/// The identifiers that an attempt interned which may still fail (see [`crate::Snapshot::tentatively`]).
+/// Every workspace and every version of the attempt holds this, so with it goes the last one that can
+/// contain their handles, and the identifiers leave the lineage. After [`Tentative::keep`] they stay.
+pub(crate) struct Tentative {
+    lineage: Arc<Lineage>,
+    /// Nothing once the identifiers stay.
+    claims: Mutex<Option<Claims>>,
+}
+
+impl Tentative {
+    pub(crate) fn new(lineage: Arc<Lineage>) -> Tentative {
+        Tentative {
+            lineage,
+            claims: Mutex::new(Some(Claims::default())),
+        }
+    }
+
+    fn claims(&self) -> MutexGuard<'_, Option<Claims>> {
+        self.claims.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `intern` with the claims that it has to add to, if there are any.
+    pub(crate) fn intern<T>(&self, intern: impl FnOnce(Option<&mut Claims>) -> T) -> T {
+        intern(self.claims().as_mut())
+    }
+
+    /// Takes over the claims of a transaction that succeeded.
+    pub(crate) fn absorb(&self, claims: Claims) {
+        match &mut *self.claims() {
+            Some(all) => all.absorb(claims),
+            None => self.lineage.symbols.keep(claims),
+        }
+    }
+
+    pub(crate) fn keep(&self) {
+        if let Some(claims) = self.claims().take() {
+            self.lineage.symbols.keep(claims);
+        }
+    }
+}
+
+impl Drop for Tentative {
+    fn drop(&mut self) {
+        if let Some(claims) = self.claims().take() {
+            self.lineage.symbols.release(claims);
+        }
     }
 }
 
@@ -420,6 +469,8 @@ pub(crate) struct VersionMeta {
     pub(crate) weight_bound: u64,
     /// Content-addressed commit ID (see `repo`), computed on first request.
     pub(crate) commit_id: std::sync::OnceLock<Box<[u8; 32]>>,
+    /// Keeps the IDs that only this version and those made with it use ([`Tentative`]).
+    pub(crate) tentative: Option<Arc<Tentative>>,
 }
 
 impl VersionMeta {

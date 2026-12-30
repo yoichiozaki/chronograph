@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import pickle
 import random
 import unittest
 from collections.abc import Iterator
 from fractions import Fraction
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import chronograph as cg
 from chronograph import algorithms as alg
@@ -294,12 +295,132 @@ class MulticommodityFlows(unittest.TestCase):
         self.assertEqual(res.bound, Fraction(1, 2))
         self.assertTrue(all(isinstance(v, Fraction) for v in [*res.routed, *res.potentials]))
         self.assertIn("max_concurrent", repr(res))
-        self.assertEqual(set(res.stats), {"rounds", "exact_rounds", "columns", "rows", "float_pivots", "exact_pivots"})
+        self.assertEqual(
+            set(res.stats),
+            {
+                *("rounds", "exact_rounds", "columns", "start_columns", "rows", "float_pivots", "exact_pivots"),
+                *("refinements", "exact_solves"),
+            },
+        )
+        self.assertEqual((res.stats["refinements"], res.stats["exact_solves"]), (0, 0))
         check_certificate(s, heavy, res)
         # Fractions and floats as demands; the min-cost result is exact.
         res = alg.multicommodity_flow(s, [("a", "c", Fraction(3, 2)), ("b", "c", 0.25)], objective="min_cost")
         self.assertEqual(res.value, Fraction(0))  # no edge has a cost attribute
         self.assertEqual(res.routed, [Fraction(3, 2), Fraction(1, 4)])
+
+    def test_a_saved_result_is_checked_against_another_version(self) -> None:
+        """Where it still holds, the arc formulation of the changed problem has the same optimum."""
+        rng = random.Random(858)
+        seen: dict[tuple[str, bool], int] = {}
+        for case in range(120):
+            objective = ("max_total", "max_concurrent", "min_cost")[case % 3]
+            s = random_graph(rng, case % 2 == 0, 5, 12, 5)
+            commodities = random_commodities(rng, 5, 2, objective != "max_total")
+            if objective == "max_concurrent" and not any(d for *_, d in commodities):
+                continue
+            solved = alg.multicommodity_flow(s, commodities, objective=objective)  # type: ignore[arg-type]
+            saved = pickle.loads(pickle.dumps(solved, case % (pickle.HIGHEST_PROTOCOL + 1)))
+            self.assertIs(saved.verify(s, commodities), True)
+            for _ in range(5):
+                g = s.branch()
+                u, v, w = rng.choice(s.edges())
+                if rng.random() < 0.7:
+                    g.set_weight(u, v, (w + rng.randint(1, 3)) % 6)
+                else:
+                    g.set_edge_attr(u, v, "cost", rng.randint(0, 4))
+                later = g.commit("later")
+                try:
+                    proved = saved.verify(later, commodities)
+                except cg.InvalidValueError as e:
+                    proved = False
+                    self.assertRegex(str(e), "multicommodity flow certificate rejected: ")
+                if proved:
+                    self.assertEqual(saved.value, arc_program(later, commodities, objective))
+                key = (objective, proved)
+                seen[key] = seen.get(key, 0) + 1
+        self.assertEqual(len(seen), 6, seen)
+        self.assertGreaterEqual(min(seen.values()), 20, seen)
+
+    def test_last_weeks_plan_after_a_road_was_reopened(self) -> None:
+        g = cg.Graph(directed=False)
+        g.add_nodes(["a", "b", "c"])
+        for u, v, room, toll in (("a", "b", 4, 1), ("b", "c", 4, 1), ("a", "c", 0, 1)):
+            g.add_edge(u, v, room)
+            g.set_edge_attr(u, v, "toll", toll)
+        last_week = g.commit("last week")
+        demands: list[Commodity] = [("a", "c", 3), ("c", "a", 1), ("b", "a", 0)]
+        plan = alg.multicommodity_flow(last_week, demands, objective="min_cost", cost="toll")
+        self.assertEqual(plan.value, 8)
+        plan = pickle.loads(pickle.dumps(plan))
+        self.assertTrue(plan.verify(last_week, demands))
+        g.set_weight("a", "c", 2)
+        with self.assertRaisesRegex(cg.InvalidValueError, "commodity 0: its potential violates the dual conditions"):
+            plan.verify(g.commit("reopened"), demands)
+        g.set_edge_attr("a", "c", "toll", 2)  # The attribute's name was saved, too.
+        self.assertTrue(plan.verify(g.commit("with a toll"), demands))
+        g.set_weight("a", "b", 3)
+        with self.assertRaisesRegex(cg.InvalidValueError, r'edge \("a", "b"\) exceeds its capacity$'):
+            plan.verify(g.commit("road works"), demands)
+        g.remove_node("a")
+        with self.assertRaises(cg.NodeNotFoundError):
+            plan.verify(g.commit("gone"), demands)
+        with self.assertRaisesRegex(cg.InvalidValueError, "the result does not match the problem"):
+            plan.verify(last_week, demands[:1])
+        with self.assertRaises(TypeError):
+            plan.verify(last_week, "ab")
+
+    def test_a_start_changes_the_way_and_not_the_answer(self) -> None:
+        rng, used = random.Random(905), 0
+        for case in range(60):
+            directed = case % 2 == 0
+            s = random_graph(rng, directed, 7, 14, 6)
+            objective: Any = ("max_total", "max_concurrent", "min_cost")[case % 3]
+            commodities = random_commodities(rng, 7, 3, True)
+            earlier = alg.multicommodity_flow(s, commodities, objective=objective)
+            self.assertEqual(earlier.stats["start_columns"], 0)
+            branch = s.branch()
+            u, v = rng.choice([(u, v) for u, v, _ in s.edges()])
+            branch.remove_edge(u, v)
+            closed = branch.commit("closed")
+            asked = rng.sample(commodities, len(commodities))  # in another order
+            for start in (earlier, pickle.loads(pickle.dumps(earlier))):
+                with self.subTest(case=case, objective=objective):
+                    plain = alg.multicommodity_flow(closed, asked, objective=objective)
+                    res = alg.multicommodity_flow(closed, asked, objective=objective, start=start)
+                    self.assertEqual((res.status, res.value, res.bound), (plain.status, plain.value, plain.bound))
+                    self.assertTrue(res.verify(closed, asked))
+                    check_certificate(closed, asked, res)
+                    check_flows(closed, asked, res)
+                    self.assertLessEqual(res.stats["start_columns"], res.stats["columns"])
+                    used += res.stats["start_columns"] > 0
+        self.assertGreater(used, 40)
+        with self.assertRaises(TypeError):
+            alg.multicommodity_flow(closed, asked, start=cast(Any, asked))
+
+    def test_a_concurrent_flow_can_route_more_than_its_share(self) -> None:
+        g = cg.Graph(directed=False)
+        g.add_nodes(["a", "b", "c"])
+        g.add_edge("a", "b", 3)
+        res = alg.multicommodity_flow(g.commit(), [("a", "b", 1), ("a", "c", 1)], objective="max_concurrent")
+        assert res.value is not None
+        self.assertEqual((res.value, res.routed[1]), (0, 0))
+        self.assertGreaterEqual(res.routed[0], res.value)
+
+    def test_a_budget_of_pivots(self) -> None:
+        rng = random.Random(5)
+        s = random_graph(rng, True, 8, 40, 9)
+        commodities = random_commodities(rng, 8, 4, False)
+        free = alg.multicommodity_flow(s, commodities)
+        used = free.stats["float_pivots"] + free.stats["exact_pivots"]
+        self.assertGreater(free.stats["rounds"], 1)
+        same = alg.multicommodity_flow(s, commodities, max_pivots=used)
+        self.assertEqual((same.flows, same.stats), (free.flows, free.stats))
+        with self.assertRaises(cg.ConvergenceError) as caught:
+            alg.multicommodity_flow(s, commodities, max_pivots=used - 1)
+        self.assertEqual(caught.exception.iterations, used - 1)
+        with self.assertRaises(cg.LimitExceededError):
+            alg.multicommodity_flow(s, commodities, max_pivots=-1)
 
     def test_demands_beyond_floats(self) -> None:
         s = cg.from_edges([("a", "b", 2), ("b", "c", 3), ("a", "c", 4)], directed=False)

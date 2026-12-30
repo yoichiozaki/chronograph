@@ -126,20 +126,45 @@ macro_rules! graph_binding {
     };
 }
 
-graph_binding!(
+macro_rules! rows_binding {
+    ($(#[$doc:meta])* $name:ident, $rows:ident) => {
+        $(#[$doc])*
+        #[pyfunction]
+        #[pyo3(signature = (snapshot, *, weight = "weight", sources = None))]
+        fn $name<'py>(
+            py: Python<'py>,
+            snapshot: PyRef<'_, PySnapshot>,
+            weight: &str,
+            sources: Option<&Bound<'_, PyAny>>,
+        ) -> Out<'py> {
+            let (g, w) = (snapshot.inner.clone(), weight.to_owned());
+            let sources = sources.map(|s| ids(s, "sources")).transpose()?;
+            py.compute(move || match sources {
+                Some(s) => alg::$rows(&g, &w)?.collect_sources(&refs(&s)),
+                None => alg::$name(&g, &w),
+            }).py()?.to_py(py)
+        }
+    };
+}
+
+rows_binding!(
     /// ``{source: {target: cost}}`` for all pairs under costs that may be negative (Bellman–Ford
-    /// from every node); NegativeCycleError if the graph has a negative cycle.
-    all_pairs_bellman_ford_path_length
+    /// from every node). Supply ``sources`` to compute only those rows, once per distinct source
+    /// in ID order. NegativeCycleError if a negative cycle is reachable from any selected source.
+    all_pairs_bellman_ford_path_length,
+    all_pairs_bellman_ford_path_length_rows
 );
 graph_binding!(
     /// Whether the graph has a cycle of negative total cost anywhere (a negative undirected
     /// edge counts, as in NetworkX). Costs are added exactly, ints and floats.
     negative_edge_cycle
 );
-graph_binding!(
+rows_binding!(
     /// ``{source: {target: path}}`` cheapest paths for all pairs under costs that may be
     /// negative (Johnson's reweighting); NegativeCycleError if the graph has a negative cycle.
-    johnson
+    /// Supply ``sources`` to compute only those rows, once per distinct source in ID order.
+    johnson,
+    johnson_rows
 );
 graph_binding!(
     /// Minimum spanning forest of an undirected graph under the costs in ``weight`` (Kruskal,
@@ -154,18 +179,27 @@ graph_binding!(
 
 /// ``{source: {target: cost}}`` for all pairs up to ``cutoff`` (Dijkstra from every node;
 /// nonnegative costs), and for every node with itself with any ``cutoff``.
+/// Supply ``sources`` to compute only those rows, once per distinct source in ID order.
 #[pyfunction]
-#[pyo3(signature = (snapshot, *, weight = "weight", cutoff = None))]
+#[pyo3(signature = (snapshot, *, weight = "weight", cutoff = None, sources = None))]
 fn all_pairs_dijkstra_path_length<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     weight: &str,
     #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<alg::Cutoff>,
+    sources: Option<&Bound<'_, PyAny>>,
 ) -> Out<'py> {
     let (g, w) = (snapshot.inner.clone(), weight.to_owned());
-    py.compute(move || alg::all_pairs_dijkstra_path_length(&g, &w, cutoff.unwrap_or_default()))
-        .py()?
-        .to_py(py)
+    let sources = sources.map(|s| ids(s, "sources")).transpose()?;
+    let cutoff = cutoff.unwrap_or_default();
+    py.compute(move || match sources {
+        Some(s) => {
+            alg::all_pairs_dijkstra_path_length_rows(&g, &w, cutoff)?.collect_sources(&refs(&s))
+        }
+        None => alg::all_pairs_dijkstra_path_length(&g, &w, cutoff),
+    })
+    .py()?
+    .to_py(py)
 }
 
 /// ``{node: cost}`` from the nearest of ``sources``, up to ``cutoff`` (Dijkstra; nonnegative

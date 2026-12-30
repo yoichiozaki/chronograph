@@ -12,9 +12,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
-use super::{NodeMap, to_map};
+use super::{NodeMap, same_kind, to_map};
 use crate::cancel::{self, Large};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::graph::Snapshot;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -601,14 +601,6 @@ impl<'a> Matcher<'a> {
     }
 }
 
-fn same_kind(a: &Frozen, b: &Frozen) -> Result<()> {
-    if a.directed == b.directed {
-        Ok(())
-    } else {
-        Err(Error::DirectednessMismatch)
-    }
-}
-
 fn degree_signature(g: &Frozen) -> Vec<(usize, usize, bool)> {
     let mut s: Vec<(usize, usize, bool)> = (0..g.n())
         .map(|v| (g.inc(v).len(), g.out(v).len(), g.has_self_loop(v)))
@@ -747,17 +739,18 @@ pub fn could_be_isomorphic(a: &Snapshot, b: &Snapshot) -> Result<bool> {
     if sorted(la.clone()) != sorted(lb.clone()) {
         return Ok(false);
     }
-    let with_cliques = |g: &Frozen, local: Vec<(usize, usize)>| {
+    let with_cliques = |g: &Frozen, local: Vec<(usize, usize)>| -> Result<_> {
         let mut cliques = vec![0usize; g.n()];
         super::cliques::visit_maximal_cliques(&super::cliques::simple_adj(g), &mut |c| {
             g.tick();
             for &v in c {
                 cliques[v] += 1;
             }
-        });
-        sorted(local.into_iter().zip(cliques).collect())
+            Ok(())
+        })?;
+        Ok(sorted(local.into_iter().zip(cliques).collect()))
     };
-    Ok(with_cliques(&ga, la) == with_cliques(&gb, lb))
+    Ok(with_cliques(&ga, la)? == with_cliques(&gb, lb)?)
 }
 
 #[cfg(test)]

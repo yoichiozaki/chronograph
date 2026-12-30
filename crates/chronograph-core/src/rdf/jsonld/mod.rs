@@ -2,8 +2,8 @@
 //!
 //! [`super::Format::JsonLd`] uses the defaults. Use [`Options`] to supply remote
 //! contexts or select a direction mapping. No operation dereferences an IRI.
-//! The writer produces deterministic, flattened expanded JSON-LD, not a compact
-//! or framed document. Triple terms and RDF 1.2 directional literals have no
+//! The writer produces deterministic, flattened JSON-LD, optionally compacted
+//! with a context. Triple terms and RDF 1.2 directional literals have no
 //! mapping in JSON-LD 1.1 and are rejected.
 //!
 //! ```
@@ -12,23 +12,25 @@
 //! let mut ld = jsonld::Options::default();
 //! ld.contexts.insert("https://ex/context".into(), r#"{"@context":{"name":"urn:name"}}"#.into());
 //! let doc = r#"{"@context":"context","@id":"alice","name":"Alice"}"#;
-//! let opts = ParseOptions { base: Some("https://ex/".into()), work_limit: None };
+//! let opts = ParseOptions { base: Some("https://ex/".into()), ..ParseOptions::default() };
 //! let s = ld.parse(doc, &opts, "first")?;
 //! assert!(ld.serialize(&s)?.contains("https://ex/alice"));
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 
+mod compact;
 mod context;
 mod expand;
 mod from_rdf;
-mod json;
+mod inverse;
+pub(crate) mod json;
 mod to_rdf;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use super::{Dataset, ParseOptions, iri, lex, mapping};
+use super::{Dataset, DropReason, Dropped, ParseOptions, Prefixes, iri, lex, mapping};
 use crate::{Error, Graph, Result, Snapshot, cancel};
 use json::Json;
 
@@ -68,12 +70,20 @@ impl RdfDirection {
 /// [`ParseOptions`], as for the other RDF formats.
 #[derive(Clone, Default, Debug, Eq, PartialEq)]
 pub struct Options {
+    /// Collect or reject omissions. Takes precedence over [`ParseOptions::dropped`].
+    pub dropped: Option<Dropped>,
     /// Absolute URL to JSON document with a top-level `@context`. This is the
     /// only loader, also for nested contexts and `@import`.
     pub contexts: BTreeMap<String, String>,
     /// Initial context: a URL or JSON text (an object with or without
     /// `@context`, or an array of contexts).
     pub expand_context: Option<String>,
+    /// Output context: a URL in `contexts` or JSON text, as for `expand_context`.
+    pub context: Option<String>,
+    /// Collapse singleton arrays where allowed (default true).
+    pub compact_arrays: Option<bool>,
+    /// Use relative identifiers when compacting against a base (default true).
+    pub compact_to_relative: Option<bool>,
     /// Mapping for `@direction` in either direction. The JSON-LD 1.1 default
     /// (`None`) drops direction on input and does not interpret it on output.
     pub rdf_direction: Option<RdfDirection>,
@@ -87,49 +97,110 @@ pub struct Options {
 impl Options {
     /// Expands a JSON-LD document and converts it to a set of quads.
     pub fn parse_dataset(&self, text: &str, base: Option<&str>) -> Result<Dataset> {
+        self.read_dataset(text, base, None, None)
+    }
+
+    pub(super) fn read_dataset(
+        &self,
+        text: &str,
+        base: Option<&str>,
+        dropped: Option<&Dropped>,
+        declared: Option<&mut Prefixes>,
+    ) -> Result<Dataset> {
+        let mut processor = self.processor(text, base, dropped)?;
+        processor.declared = declared.is_some().then(RefCell::default);
+        let doc = json::parse(text)?;
+        let nodes = processor.expand(&doc)?;
+        if let (Some(declared), Some(found)) = (declared, processor.declared.take()) {
+            *declared = found.into_inner();
+        }
+        to_rdf::convert(&processor, nodes)
+    }
+
+    /// The prefixes that a document declares, as in [`declared_prefixes`](super::declared_prefixes), with those of
+    /// the contexts that these options supply.
+    pub fn declared_prefixes(&self, text: &str, base: Option<&str>) -> Result<Prefixes> {
+        let mut found = Prefixes::new();
+        self.read_dataset(text, base, None, Some(&mut found))?;
+        Ok(found)
+    }
+
+    fn processor<'a>(
+        &'a self,
+        text: &'a str,
+        base: Option<&str>,
+        dropped: Option<&'a Dropped>,
+    ) -> Result<Processor<'a>> {
         if let Some(iri) = base {
             iri::check_absolute(iri)?;
         }
-        let doc = json::parse(text)?;
-        let mut processor = Processor {
+        Ok(Processor {
             options: self,
+            dropped: self.dropped.as_ref().or(dropped),
             text,
             supplied: false,
             original: base.map(Rc::from),
             loaded: BTreeMap::new(),
             remote: Vec::new(),
             budget: Cell::new(4_000_000usize.saturating_add(text.len().saturating_mul(64))),
-        };
-        let nodes = processor.expand(&doc)?;
-        to_rdf::convert(&processor, nodes)
+            declared: None,
+        })
     }
 
     /// Parses JSON-LD as a new root snapshot, with stable blank labels.
     pub fn parse(&self, text: &str, options: &ParseOptions, message: &str) -> Result<Snapshot> {
-        let data = self.parse_dataset(text, options.base.as_deref())?;
+        let data = self.read_dataset(
+            text,
+            options.base.as_deref(),
+            options.dropped.as_ref(),
+            None,
+        )?;
         super::from_dataset(&data, options.work_limit, message)
     }
 
     /// Replaces the workspace's RDF with the document, like [`super::load_into`].
     pub fn load_into(&self, graph: &mut Graph, text: &str, options: &ParseOptions) -> Result<()> {
         mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
-        let data = self.parse_dataset(text, options.base.as_deref())?;
+        let data = self.read_dataset(
+            text,
+            options.base.as_deref(),
+            options.dropped.as_ref(),
+            None,
+        )?;
         super::replace_dataset(graph, data, options.work_limit)
     }
 
     /// Merges the document into the workspace, like [`super::append_into`].
     pub fn append_into(&self, graph: &mut Graph, text: &str, options: &ParseOptions) -> Result<()> {
         mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
-        let data = self.parse_dataset(text, options.base.as_deref())?;
+        let data = self.read_dataset(
+            text,
+            options.base.as_deref(),
+            options.dropped.as_ref(),
+            None,
+        )?;
         super::append_dataset(graph, data, options.work_limit)
     }
 
-    /// Writes expanded JSON-LD for an RDF dataset.
-    pub fn write(&self, dataset: &Dataset) -> Result<String> {
-        from_rdf::write(dataset, self)
+    /// Expands and compacts a JSON-LD document without passing through RDF.
+    pub fn compact(&self, text: &str, base: Option<&str>) -> Result<String> {
+        let mut processor = self.processor(text, base, None)?;
+        let mut nodes = processor.expand(&json::parse(text)?)?;
+        nodes.retain(|item| matches!(item, expand::Item::Node(n) if !n.properties.is_empty() || !n.types.is_empty() || n.graph.is_some() || !n.included.is_empty() || n.index.is_some()));
+        processor.compact(compact::expanded(nodes), false)
     }
 
-    /// Writes expanded JSON-LD for the RDF of a snapshot.
+    /// Writes expanded JSON-LD unless an output context is supplied.
+    pub fn write(&self, dataset: &Dataset) -> Result<String> {
+        let expanded = from_rdf::write(dataset, self)?;
+        if self.context.is_none() {
+            return Ok(expanded);
+        }
+        let mut processor = self.processor(&expanded, None, None)?;
+        processor.compact(json::parse(&expanded)?.items().to_vec(), true)
+    }
+
+    /// Writes JSON-LD for the RDF of a snapshot, as in [`Self::write`].
     pub fn serialize(&self, snapshot: &Snapshot) -> Result<String> {
         self.write(&super::to_dataset(snapshot)?)
     }
@@ -137,6 +208,7 @@ impl Options {
 
 struct Processor<'a> {
     options: &'a Options,
+    dropped: Option<&'a Dropped>,
     /// What the positions of the JSON at hand refer to: the document, or `expand_context`.
     text: &'a str,
     /// Whether `text` is `expand_context`.
@@ -145,9 +217,18 @@ struct Processor<'a> {
     loaded: BTreeMap<String, Json>,
     remote: Vec<Rc<str>>,
     budget: Cell<usize>,
+    /// The terms that are prefixes, if somebody asks for them.
+    declared: Option<RefCell<Prefixes>>,
 }
 
 impl Processor<'_> {
+    fn drop_statement(&self, at: usize, reason: DropReason, value: &str) -> Result<()> {
+        if let Some(dropped) = self.dropped {
+            dropped.record(self.text, at, reason, value)?;
+        }
+        Ok(())
+    }
+
     fn error(&self, value: &Json, message: impl Into<String>) -> Error {
         lex::syntax_error(self.text, value.at, message)
     }

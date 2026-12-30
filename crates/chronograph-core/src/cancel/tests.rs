@@ -1,12 +1,16 @@
 //! Computations that are stopped at every single one of their polls.
 
 use std::collections::BTreeMap;
+use std::convert::identity;
 use std::fmt::Debug;
 use std::sync::mpsc::{Sender, channel};
 use std::thread::ThreadId;
 
-use super::{Large, collect, poll, run_until};
+use super::{CancelToken, Large, collect, poll, run, run_until};
+use crate::lp::{LinearProgram, Relation};
+use crate::ontology::{Profile, Reasoner};
 use crate::rdf::{self, Format, ParseOptions, RdfView};
+use crate::shacl::{Shapes, Validator};
 use crate::{
     Attrs, Components, ConnectivityOptions, CoreNumbers, Datalog, Dominators, Graph, GraphDiff,
     MaxFlow, Nodes, PageRankIndex, ShortestPaths, Snapshot, SpanningForest, SsspOptions,
@@ -565,4 +569,352 @@ fn diff_inverse_and_composition_stop_and_retry() {
         assert!(run_until(n, || add.then(&remove, true)).is_none());
         assert!(add.then(&remove, true).unwrap().is_empty());
     }
+}
+
+/// Unlike `at_every_poll`, skip no polls. Start cold each time, but retry on the very same
+/// inputs. Keep the checks and result extraction outside the fuse.
+fn consecutive<T, R, A: PartialEq + Debug>(
+    name: &str,
+    make: impl Fn() -> T,
+    call: impl Fn(&mut T) -> R,
+    unchanged: impl Fn(&T),
+    answer: impl Fn(T, R) -> A,
+) {
+    let mut clean = make();
+    let result = call(&mut clean);
+    let expected = answer(clean, result);
+    for n in 0.. {
+        let mut input = make();
+        // The fuse cancels the outermost token. Catch its error before it becomes an Option.
+        let result = run(&CancelToken::new(), || run_until(n, || call(&mut input)));
+        match result {
+            Err(crate::Error::Cancelled { timed_out: false }) => {
+                unchanged(&input);
+                let retry = call(&mut input);
+                assert_eq!(answer(input, retry), expected, "{name} after poll {n}");
+            }
+            Ok(Some(done)) => {
+                assert!(n > 0, "{name} never polls");
+                assert_eq!(answer(input, done), expected, "{name} at completion");
+                break;
+            }
+            _ => panic!("{name} did not report cancellation at poll {n}"),
+        }
+    }
+}
+
+fn small(directed: bool) -> Snapshot {
+    let mut g = Graph::new(directed);
+    g.add_nodes(["c", "a", "b"]).unwrap();
+    g.add_edges([("b", "c", 1), ("a", "c", 4), ("a", "b", 2)])
+        .unwrap();
+    g.set_node_attr("b", "rank", 3i64).unwrap();
+    g.set_edge_attr("a", "b", "seen", true).unwrap();
+    g.commit("triangle")
+}
+
+fn on_version<R, A: PartialEq + Debug>(
+    name: &str,
+    version: &Snapshot,
+    call: impl Fn(&Snapshot) -> R,
+    answer: impl Fn(R) -> A,
+) {
+    let bytes = version.to_bytes();
+    consecutive(
+        name,
+        || Snapshot::from_bytes(&bytes).unwrap(),
+        |s| call(s),
+        |s| assert_eq!(s.to_bytes(), bytes, "{name} changed the version"),
+        |_, result| answer(result),
+    );
+}
+
+#[test]
+fn consecutive_polls_of_snapshots_and_diffs() {
+    let s = small(true);
+    let bytes = s.to_bytes();
+    consecutive(
+        "load",
+        || (),
+        |()| Snapshot::from_bytes(&bytes).unwrap(),
+        |()| assert_eq!(s.to_bytes(), bytes),
+        |(), loaded| {
+            assert_eq!(loaded.to_bytes(), bytes);
+        },
+    );
+    on_version("save", &s, Snapshot::to_bytes, identity);
+    on_version("nodes", &s, Snapshot::nodes, identity);
+    on_version("edges", &s, Snapshot::edges, identity);
+    on_version("node attributes", &s, Snapshot::nodes_with_attrs, identity);
+    on_version("edge attributes", &s, Snapshot::edges_with_attrs, identity);
+    let mut g = s.branch();
+    g.set_weight("a", "b", 5).unwrap();
+    g.add_node("d").unwrap();
+    g.add_edge("b", "d", 2).unwrap();
+    let mid = g.commit("more");
+    g.remove_node("c").unwrap();
+    g.set_weight("a", "b", 2).unwrap();
+    let end = g.commit("less");
+    let first = diff(&s, &mid).unwrap();
+    let second = diff(&mid, &end).unwrap();
+    let before = [&s, &mid, &end].map(Snapshot::to_bytes);
+    consecutive(
+        "inverse",
+        || (),
+        |()| first.inverse(),
+        |()| assert_eq!(diff(&s, &mid).unwrap(), first),
+        |(), inverse| assert_eq!(inverse, diff(&mid, &s).unwrap()),
+    );
+    consecutive(
+        "composition",
+        || (),
+        |()| first.then(&second, true).unwrap(),
+        |()| {
+            assert_eq!([&s, &mid, &end].map(Snapshot::to_bytes), before);
+            assert_eq!(diff(&s, &mid).unwrap(), first);
+            assert_eq!(diff(&mid, &end).unwrap(), second);
+        },
+        |(), composed| assert_eq!(composed, diff(&s, &end).unwrap()),
+    );
+}
+
+#[test]
+fn consecutive_polls_of_index_builds() {
+    let s = small(true);
+    on_version(
+        "shortest paths",
+        &s,
+        |s| ShortestPaths::build(s, "a").unwrap(),
+        |i| (i.distances(), i.tree()),
+    );
+    on_version(
+        "strong components",
+        &s,
+        |s| StrongComponents::build(s).unwrap(),
+        |i| i.components(),
+    );
+    on_version(
+        "dominators",
+        &s,
+        |s| Dominators::build(s, "a").unwrap(),
+        |i| i.tree(),
+    );
+    on_version(
+        "flow",
+        &s,
+        |s| MaxFlow::build(s, "a", "c").unwrap(),
+        |i| (i.value(), i.cut_edges()),
+    );
+    on_version(
+        "PageRank",
+        &s,
+        |s| PageRankIndex::build(s, 0.85, 1e-4).unwrap(),
+        |i| i.scores(),
+    );
+    on_version(
+        "local",
+        &s,
+        |s| {
+            crate::LocalIndex::build::<crate::Error>(s, 1, |s, n| {
+                Ok(Value::Int(s.out_degree(n)? as i64))
+            })
+            .unwrap()
+        },
+        |i| i.values(),
+    );
+    on_version(
+        "Datalog",
+        &s,
+        |s| Datalog::build(s, "link(X, Y) :- edge(X, Y).").unwrap(),
+        |i| i.relation("link").unwrap(),
+    );
+    let text = "MATCH (n {rank: 3}) RETURN id(n)";
+    on_version(
+        "standing query",
+        &s,
+        |s| StandingQuery::build(s, text, &BTreeMap::new()).unwrap(),
+        |i| i.result(),
+    );
+    let u = small(false);
+    on_version(
+        "components",
+        &u,
+        |s| Components::build(s).unwrap(),
+        |i| i.components(),
+    );
+    on_version(
+        "cores",
+        &u,
+        |s| CoreNumbers::build(s).unwrap(),
+        |i| i.core_numbers(),
+    );
+    on_version(
+        "forest",
+        &u,
+        |s| SpanningForest::build(s).unwrap(),
+        |i| i.edges(),
+    );
+    on_version(
+        "triangles",
+        &u,
+        |s| Triangles::build(s).unwrap(),
+        |i| i.node_triangles(),
+    );
+}
+
+#[test]
+fn consecutive_polls_of_rdf_import() {
+    let doc = "<urn:a> <urn:p> <urn:b> . _:x <urn:q> <urn:c> .";
+    let options = ParseOptions::default();
+    let base = rdf::parse("<urn:a> <urn:p> <urn:c> .", Format::Turtle, &options, "").unwrap();
+    let bytes = base.to_bytes();
+    consecutive(
+        "RDF parse",
+        || (),
+        |()| rdf::parse(doc, Format::Turtle, &options, "").unwrap(),
+        |()| assert_eq!(base.to_bytes(), bytes),
+        |(), loaded| loaded.to_bytes(),
+    );
+    for (name, import) in [
+        (
+            "load",
+            rdf::load_into as fn(&mut Graph, &str, Format, &ParseOptions) -> crate::Result<()>,
+        ),
+        ("append", rdf::append_into),
+    ] {
+        consecutive(
+            name,
+            || {
+                let parent = Snapshot::from_bytes(&bytes).unwrap();
+                let mut g = parent.branch();
+                g.set_node_attr("urn:a", "pending", true).unwrap();
+                let before = (g.storage_stats(), g.lineage.symbols.len());
+                (g, parent, before)
+            },
+            |(g, ..)| import(g, doc, Format::Turtle, &options).unwrap(),
+            |(g, parent, before)| {
+                assert_eq!(g.parent_id(), Some(parent.version_id()));
+                assert_eq!(parent.to_bytes(), bytes);
+                assert_eq!((g.storage_stats(), g.lineage.symbols.len()), *before);
+                assert!(g.has_uncommitted_edits());
+                assert_eq!((g.node_count(), g.edge_count()), (2, 1));
+                assert_eq!(g.node_attrs("urn:a").unwrap()["pending"], Value::Bool(true));
+                assert_eq!(
+                    g.parallel_edges_between("urn:a", "urn:c").unwrap(),
+                    base.parallel_edges().unwrap()
+                );
+            },
+            |(mut g, ..), ()| content(&g.commit("import")),
+        );
+    }
+}
+
+#[test]
+fn consecutive_polls_of_rdf_indexes_and_exports() {
+    let doc = "<urn:a> <urn:p> <urn:b> .";
+    let s = rdf::parse(doc, Format::Turtle, &ParseOptions::default(), "").unwrap();
+    on_version(
+        "parallel edges",
+        &s,
+        |s| s.parallel_edges().unwrap(),
+        identity,
+    );
+    on_version(
+        "RDF export",
+        &s,
+        |s| rdf::serialize(s, Format::NTriples, &Default::default()).unwrap(),
+        identity,
+    );
+    let text = "SELECT ?s { ?s <urn:p> ?o }";
+    let rows = sparql::query(&s, text, &Default::default()).unwrap();
+    let bytes = s.to_bytes();
+    use sparql::QueryResult;
+    for (name, export) in [
+        ("CSV", QueryResult::to_csv as fn(&QueryResult) -> _),
+        ("TSV", QueryResult::to_tsv),
+        ("JSON", QueryResult::to_json),
+        ("XML", QueryResult::to_xml),
+    ] {
+        consecutive(
+            name,
+            || rows.clone(),
+            |result| export(result).unwrap(),
+            |result| {
+                assert_eq!(s.to_bytes(), bytes);
+                assert_eq!(result, &rows);
+            },
+            |_, output| output,
+        );
+    }
+    on_version(
+        "standing SPARQL",
+        &s,
+        |s| sparql::standing_query(s, text, &Default::default()).unwrap(),
+        |i| i.result(),
+    );
+    let shapes = Shapes::parse(
+        "PREFIX sh: <http://www.w3.org/ns/shacl#>
+         <urn:check> a sh:NodeShape ; sh:targetNode <urn:a> ; sh:class <urn:C> .",
+        Format::Turtle,
+        None,
+    )
+    .unwrap();
+    on_version(
+        "SHACL",
+        &s,
+        |s| Validator::build(s, &shapes).unwrap(),
+        |i| i.results(),
+    );
+    on_version(
+        "RDFS",
+        &s,
+        |s| Reasoner::build(s, Profile::Rdfs).unwrap(),
+        |i| i.triples(),
+    );
+}
+
+#[test]
+fn consecutive_polls_of_linear_programs() {
+    let variables = || {
+        let mut lp = LinearProgram::maximize();
+        for cost in [3i64, 2] {
+            lp.add_variable(cost.into(), Some(0i64.into()), None)
+                .unwrap();
+        }
+        lp
+    };
+    let constrain = |lp: &mut LinearProgram| {
+        lp.add_constraint(
+            [(1, 1i64.into()), (0, 1i64.into())],
+            Relation::LessEqual,
+            4i64.into(),
+        )
+        .unwrap()
+    };
+    consecutive(
+        "add constraint",
+        variables,
+        constrain,
+        |lp| assert_eq!(lp.constraint_count(), 0),
+        |lp, row| (row, lp.solve().unwrap().into_parts()),
+    );
+    let mut lp = variables();
+    constrain(&mut lp);
+    let solution = lp.solve().unwrap();
+    assert_eq!(solution.values(), [4i64.into(), 0i64.into()]);
+    let parts = solution.clone().into_parts();
+    consecutive(
+        "solve",
+        || (),
+        |()| lp.solve().unwrap(),
+        |()| solution.verify(&lp).unwrap(),
+        |(), result| result.into_parts(),
+    );
+    consecutive(
+        "verify",
+        || (),
+        |()| solution.verify(&lp).unwrap(),
+        |()| assert_eq!(solution.clone().into_parts(), parts),
+        |(), ()| (),
+    );
 }

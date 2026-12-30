@@ -493,6 +493,51 @@ mark; XML element nesting deeper than 256 levels; and nesting of triple terms, c
 node property lists or annotations deeper than 64 levels together (`MAX_NESTING`), where the triple
 term of an annotated or reified triple counts too.
 
+## Dropped statements
+
+Some valid documents say less in RDF than their authors might expect. For example, without
+a context `{"name":"Ada"}` gives no triple. `rdf.parse`, `rdf.parse_dataset`, `rdf.load_into`,
+`rdf.append_into` and `rdf.canonicalize` on documents take `dropped="ignore"` (the default),
+`dropped="error"` (raise `RdfSyntaxError` at the first omission), or a callable such as
+`dropped=warnings.append` for a list `warnings`. The callable gets a dictionary for each of
+the first 100 omissions, with `reason`, `value`, `line`, `column`, `offset` and `count`
+(the total, including those beyond 100). Positions are as for syntax errors, at the start
+of the key or value (the opening quote for a string). The order is that of processing,
+not necessarily the order in the file: [expansion](https://www.w3.org/TR/json-ld11-api/#expansion-algorithm)
+precedes [conversion to RDF](https://www.w3.org/TR/json-ld11-api/#deserialize-json-ld-to-rdf-algorithm).
+
+| Step | `reason` | What was left out |
+|---|---|---|
+| JSON-LD expansion | `unmapped_property` | A property whose name expands to null or to neither a keyword nor a name containing `:`. The report points to the key, not to the contents of the property. |
+| JSON-LD expansion | `null_value` | A JSON `null`, including one in an array, a language map or an `@value` object. Null in an `@json` literal is data and stays. |
+| JSON-LD expansion | `free_floating` | A scalar, value object, list or bare node reference with no property to attach it to, for example a top-level `{"@id":"urn:x"}`, or an object with just `@language`. |
+| JSON-LD expansion or conversion to RDF | `invalid_iri` | An identifier or type that cannot be expanded, or a malformed IRI in a graph name, subject, predicate, type or object. |
+| JSON-LD conversion to RDF | `relative_iri` | A resource still relative after expansion. Supply a `base` for the document. |
+| JSON-LD conversion to RDF | `blank_predicate` | A blank node used as a predicate. RDF permits blank nodes as subjects, objects and graph names, not as predicates. |
+| JSON-LD conversion to RDF | `invalid_language` | A literal with an ill-formed language tag. |
+| RDF/XML | `unknown_parse_type` | `rdf:parseType="Triple"` where RDF 1.2 is not in scope. Other unrecognized spellings read as XML literals are not omissions. |
+
+The count is of decisions to omit, not a guess at the number of triples a corrected document
+would have. One rejected property or graph name can stand for many values. Statements about
+embedded nodes or nested graphs that can still be expressed in RDF are kept. Comments,
+`@context`, `@index`, the default handling of `@direction` and duplicate triples are not
+dropped statements. Turtle, TriG, N-Triples and N-Quads report none.
+
+In Rust, set `rdf::ParseOptions::dropped` or `rdf::jsonld::Options::dropped` to
+`Some(rdf::Dropped::default())` to collect, `Some(rdf::Dropped::error())` to reject, or
+`None` to ignore. The JSON-LD option, if set, takes precedence. Use a fresh collector for
+each document; clones share it. `count()` gives the total and `entries()` the first 100
+`rdf::DroppedStatement` records, with `reason` (`rdf::DropReason`, spellings above via `as_str()`),
+`value` (the name or value concerned), `line`, `column` and `offset`.
+For a dataset use the `parse_dataset` method of the options. To inspect the report before
+editing a workspace, pass that dataset to `rdf::replace_dataset` or `rdf::append_dataset`.
+For streaming reads use `ParseOptions::parse_quads`; a later error cannot undo calls to the sink.
+
+In WebAssembly use `dropped: "ignore"`, `"error"` or `"collect"`; collection adds `dropped`
+(the first 100 records) and `dropped_count` to the result, with positions as for JavaScript
+syntax errors. `python -m chronograph` warns on standard error with the total and the first
+omission and continues.
+
 ## JSON-LD 1.1
 
 Read a [JSON-LD 1.1](https://www.w3.org/TR/json-ld11/) document as a dataset, not as a tree
@@ -538,7 +583,8 @@ scoped and protected contexts, expand terms, lists, maps, `@reverse`, `@included
 named `@graph` objects, then make the RDF dataset. As in those algorithms, a property without
 an IRI mapping, a blank predicate, a resource left relative (also by an `@base` that is no
 valid IRI) or an ill-formed language tag can
-give **no triple**, not an error. Give an `@vocab` or define the terms; JSON without a context
+give **no triple**, not an error. [Ask for a report](#dropped-statements) to find them.
+Give an `@vocab` or define the terms; JSON without a context
 is not a generic graph import. Duplicate object keys are invalid, even if one is escaped.
 Syntax errors have positions as above; processing errors include the JSON-LD error code.
 
@@ -560,10 +606,35 @@ Syntax errors have positions as above; processing errors include the JSON-LD err
   no syntax for those or for triple terms. Writing either, including an annotation that needs
   a triple term, raises `InvalidValueError`. Use TriG for these.
 
-**What is written.** A deterministic array of expanded nodes, with full IRIs, named graphs
+**What is written.** By default, a deterministic array of expanded nodes, with full IRIs, named graphs
 under `@graph` and ordinary lists under `@list`. Shared cells, cycles and deeply nested lists
-stay explicit. There is no compaction (`prefixes` do not apply), framing, HTML extraction,
-generalized RDF or 1.0 processing mode. By default, numbers keep their lexical forms as typed
+stay explicit. `prefixes` do not apply. There is no framing, HTML extraction, generalized RDF
+or 1.0 processing mode.
+
+To write compact JSON-LD, pass `context` in the same forms as `expand_context`: a dictionary
+with or without the `@context` wrapper, a list, JSON text, or a URL in `contexts`. The writer
+includes the context as `@context`. A URL stays a URL, so supply `contexts` again when reading.
+For example, with `book` above:
+
+```python
+import json
+
+compact = rdf.serialize(book, "jsonld", context="https://books.example/terms", contexts=contexts)
+assert json.loads(compact)["author"] == "https://books.example/people/1"
+assert rdf.canonicalize(compact, "jsonld", contexts=contexts) == rdf.canonicalize(book)
+```
+
+The writer chooses terms according to the values they describe and leaves values explicit
+when the context cannot express them. A single value is written without an array where
+allowed. Set `compact_arrays=False` to keep arrays (`Some(false)` in Rust).
+Compaction does not restore the layout of the original document.
+In Rust, `jsonld::Options::context` selects compaction for `write` and `serialize`.
+`Options::compact(text, base)` instead expands and compacts a JSON-LD document directly,
+preserving information such as indexes that does not survive conversion to RDF.
+Set `compact_to_relative` to `Some(false)` to keep identifiers absolute rather than
+relativizing them against the base. The context, nesting and work limits apply as on input.
+
+By default, numbers keep their lexical forms as typed
 strings. A noncanonical `rdf:JSON` string keeps its explicit datatype so reading it back
 does not change its spelling. So does a JSON value that would nest too deeply in the output.
 An invalid one is an error. Two options:
@@ -576,9 +647,10 @@ An invalid one is an error. Two options:
   optional `@type` of `rdf:List`.
 
 **Limits.** At most 64 levels of JSON arrays and objects and 32 recursive steps of
-expansion, context processing and term dependencies together. Cyclic term mappings and ordinary
+expansion or compaction, context processing and term dependencies together. Cyclic term mappings and ordinary
 recursive context inclusions are errors. A separate work limit (4,000,000 units plus 64 per
-input byte) charges context processing, term table copies, repeated IRI expansion and quad
+input byte, using the expanded document for dataset output) charges context processing,
+term table copies, inverse context creation, IRI expansion and compaction, and quad
 generation before small inputs can multiply their size without bound. Exceeding it raises
 `LimitExceededError`. In Python, converting one context supplied as objects to JSON has its
 own limit of 4,000,000 units (16 per value plus string and key lengths); pass text for a
@@ -731,17 +803,26 @@ run for software development: they are not a claim of conformance.
 
 The [W3C JSON-LD API tests](https://github.com/w3c/json-ld-api) are vendored separately
 under `crates/chronograph-core/tests/data/w3c-jsonld` with their licence. `tests/jsonld_w3c.rs`
-pins all counts and checks 502 cases, including the non-normative direction and JCS examples:
+pins all counts and checks 736 cases, including the non-normative direction and JCS examples:
 
 - `toRdf`: 340 evaluations by dataset isomorphism against the published N-Quads, 16 positive
   syntax cases and 93 errors with their exact codes. The manifest and every context are local.
 - `fromRdf`: 51 evaluations by JSON-LD object comparison (order matters for `@list`, not for
   sets) using a separate JSON reader, and two invalid JSON literals.
-- All 20 exclusions require JSON-LD 1.0. In `toRdf`, `specVersion` selects 1.0 for
+- `compact`: 226 evaluations against the published JSON after expansion and compaction, and
+  eight errors with their exact codes. The comparison ignores object key order but preserves
+  array order, including lists and JSON literals hidden behind terms in the context.
+  For each positive case the test also writes and reads a dataset with the supplied context
+  and checks isomorphism. It uses the input dataset except for `#ta038`, where conflicting
+  indexes on the same node prevent conversion to RDF, so it uses a separate triple.
+- All 33 exclusions require JSON-LD 1.0. In `toRdf`, `specVersion` selects 1.0 for
   `#t0118`, `#te014`, `#te026`, `#te038`, `#te071`, `#te115`, `#te116`, `#ter02`, `#ter03`,
   `#ter24`, `#ter32`; `processingMode` requests 1.0 for `#tc029`, `#te075`, `#tep02`,
   `#ter21`, `#ter42`, `#tpi01`, `#tso01`, `#ttn01`. `#t0118` and `#te075` also require
   generalized RDF. In `fromRdf`, `#t0008` is specific to 1.0; `#tli03` tests its 1.1 semantics.
+  In `compact`, `specVersion` selects 1.0 for `#t0038` and `#te001`; `processingMode`
+  requests 1.0 for `#t0075`, `#t0106`, `#tep05`, `#tep07`, `#tep10`, `#tep11`, `#tep12`,
+  `#tep13`, `#tep14`, `#tep15` and `#tp001`.
 
 On generated JSON-LD documents `tests/python/test_jsonld.py` checks both directions by
 rdflib graph isomorphism. rdflib 7.6.0 starts serialization at IRIs and unreferenced blank

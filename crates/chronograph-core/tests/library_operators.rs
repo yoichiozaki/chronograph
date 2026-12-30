@@ -7,9 +7,9 @@ use chronograph_core::algorithms::generators::{
     complete_graph, empty_graph, path_graph, star_graph,
 };
 use chronograph_core::algorithms::{
-    cartesian_product, complement, compose, connected_double_edge_swap, disjoint_union,
+    arc_values, cartesian_product, complement, compose, connected_double_edge_swap, disjoint_union,
     double_edge_swap, edge_subgraph, ego_graph, is_connected, lattice_reference,
-    lexicographic_product, line_graph, omega, power, quotient_graph, random_reference,
+    lexicographic_product, line_graph, modularity, omega, power, quotient_graph, random_reference,
     relabel_nodes, reverse, sigma, strong_product, subgraph, tensor_product, to_directed, union,
 };
 use chronograph_core::{Error, ErrorKind, Graph, Snapshot, Value};
@@ -177,6 +177,39 @@ fn operators_that_keep_nodes_and_edges_keep_their_attributes() {
                 t.node_attr("a", "type").unwrap(),
                 Some(Value::from("start"))
             );
+        }
+    }
+}
+
+#[test]
+fn attributes_are_read_in_versions_that_use_few_of_their_handles() {
+    for multigraph in [false, true] {
+        let mut g = if multigraph {
+            Graph::new_multi(true)
+        } else {
+            Graph::new(true)
+        };
+        let gone: Vec<String> = (0..2_000).map(|i| format!("gone{i}")).collect();
+        g.add_nodes(&gone).unwrap();
+        g.remove_nodes(&gone).unwrap();
+        g.add_nodes(["b", "a", "c"]).unwrap();
+        g.set_node_attr("a", "color", "red").unwrap();
+        for (u, v, cost) in [("b", "a", 7), ("a", "c", 5)] {
+            if multigraph {
+                g.add_parallel_edge(u, v, None, 1, [("cost", Value::Int(cost))])
+                    .unwrap();
+            } else {
+                g.add_edge_with_attrs(u, v, 1, [("cost", Value::Int(cost))])
+                    .unwrap();
+            }
+        }
+        let s = g.commit("few nodes");
+        assert_eq!(arc_values(&s, "cost", false).unwrap(), [5.0, 7.0]);
+        let r = reverse(&s).unwrap();
+        assert_eq!(r.node_attr("a", "color"), Ok(Some(Value::from("red"))));
+        if !multigraph {
+            assert_eq!(r.edge_attr("a", "b", "cost"), Ok(Some(Value::Int(7))));
+            assert_eq!(r.edge_attr("c", "a", "cost"), Ok(Some(Value::Int(5))));
         }
     }
 }
@@ -535,4 +568,28 @@ fn impossible_products_raise_size_errors() {
         let star = star_graph(300_000).unwrap();
         assert_eq!(line_graph(&star, ",").unwrap_err(), edges);
     }
+}
+
+/// Of several faults the first in the order of the blocks is reported, and an empty block or a
+/// missing node only when no node is unknown or there twice.
+#[test]
+fn faults_of_partitions_are_told_apart() {
+    let s = path_graph(3, false).unwrap();
+    let text = |e: Error| e.to_string();
+    let quotient = |blocks: &[Vec<&str>]| text(quotient_graph(&s, blocks, true).unwrap_err());
+    let quality = |blocks: &[Vec<&str>]| text(modularity(&s, blocks, 1.0, true).unwrap_err());
+    let twice = [vec![], vec!["0", "1"], vec!["1", "x"]];
+    assert!(quotient(&twice).ends_with("\"1\" is in two blocks"));
+    assert!(quality(&twice).ends_with("the communities are not a partition: \"1\" appears twice"));
+    let unknown = [vec![], vec!["0", "x"], vec!["0"]];
+    for got in [quotient(&unknown), quality(&unknown)] {
+        assert_eq!(got, text(Error::NodeNotFound("x".into())));
+    }
+    let empty = [vec!["0"], vec![]];
+    assert!(
+        quotient(&empty).ends_with("block 1 is empty: every block needs a member to name its node")
+    );
+    assert!(quality(&empty).ends_with("the communities are not a partition: some node is in none"));
+    assert!(quotient(&[vec!["0"]]).ends_with("the blocks must partition the nodes"));
+    assert!(modularity(&s, &[vec!["0", "1", "2"], vec![]], 1.0, true).is_ok());
 }

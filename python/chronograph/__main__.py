@@ -1,21 +1,25 @@
-"""Command line: ``python -m chronograph serve PATH`` serves a repository over HTTP, and
-``python -m chronograph gc PATH`` deletes the commits that no ref reaches. ``text``, ``diff`` and ``merge``
-are for graphs in files, as Git keeps them."""
+"""Command line tools for repositories and graphs in files."""
 
 from __future__ import annotations
 
 import argparse
+import errno
 import ipaddress
 import json
 import os
+import signal
 import socket
+import stat
 import sys
-from collections.abc import Sequence
+import traceback
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import chronograph as cg
 from chronograph import _files, rdf, shacl
+from chronograph._interop import _write_atomically
 
 #: Seconds an interrupted server waits for the requests it is executing (ref updates included).
 DRAIN_SECONDS = 30.0
@@ -47,7 +51,8 @@ def _parser() -> argparse.ArgumentParser:
         "serve",
         help="serve a repository over HTTP",
         description=(
-            "Serve a repository to RemoteRepository clients until interrupted (Ctrl+C), then "
+            "Serve a repository to RemoteRepository clients until interrupted (Ctrl+C, SIGTERM, "
+            "or on Windows Ctrl+Break or console close), then "
             "complete the requests in progress (for at most 30 seconds) and exit. The first line "
             "of output is the URL. There is no TLS: across untrusted networks, keep the default "
             "host and reach the server through an SSH tunnel or a TLS-terminating reverse proxy."
@@ -111,6 +116,67 @@ def _parser() -> argparse.ArgumentParser:
         "--format", metavar="NAME", help="the format of the files, if their names do not tell: turtle, ntriples, ..."
     )
     reading.add_argument("--base", metavar="IRI", dest="iri", help="the base of relative IRIs in the files")
+    reading.add_argument(
+        "--contexts",
+        metavar="URL=FILE",
+        action="append",
+        default=[],
+        help=(
+            "the document at a URL that JSON-LD files name as a context, because nothing is fetched. The last = ends "
+            "the URL. May be repeated"
+        ),
+    )
+    reading.add_argument(
+        "--expand-context", metavar="FILE", help="a JSON-LD context that JSON-LD files have before their own"
+    )
+    output = _Parser(add_help=False)
+    output.add_argument("--json", action="store_true", help="write one JSON object per line")
+    for name, help_text in (
+        ("clone", "copy all refs from a path or HTTP URL"),
+        ("push", "fast-forward remote refs (default: all local refs)"),
+        ("fetch", "copy commits without moving refs (default: all remote refs)"),
+        ("pull", "fetch and fast-forward one local ref"),
+    ):
+        command = commands.add_parser(name, parents=[output], help=help_text, allow_abbrev=False)
+        command.add_argument("--token-env", metavar="NAME", help=f"HTTP token variable (default: {TOKEN_VARIABLE})")
+        if name == "clone":
+            command.add_argument("remote", metavar="FROM")
+            command.add_argument("path", metavar="TO")
+        else:
+            command.add_argument("path", metavar="REPO")
+            command.add_argument("remote", metavar="REMOTE")
+            command.add_argument("refs", metavar="REF", nargs=1 if name == "pull" else "*")
+    for name, help_text in (
+        ("init", "create or open a repository"),
+        ("refs", "list refs and their commits"),
+        ("log", "list commits newest first"),
+        ("show", "show the size or content of a version"),
+        ("branch", "create or delete a ref"),
+        ("compact", "shorten a history, changing all commit IDs"),
+        ("import", "commit the difference from a snapshot or RDF file"),
+        ("export", "write a snapshot or RDF file"),
+    ):
+        parents = [output, reading] if name == "import" else [output]
+        command = commands.add_parser(name, parents=parents, help=help_text, allow_abbrev=False)
+        command.add_argument("path", metavar="REPO")
+        if name in ("log", "show"):
+            command.add_argument("revision", metavar="REF-or-COMMIT")
+        if name == "log":
+            command.add_argument("--limit", type=int, default=sys.maxsize, metavar="N")
+        elif name == "show":
+            command.add_argument("--text", action="store_true", help="print the snapshot as text")
+        elif name == "branch":
+            command.add_argument("name")
+            command.add_argument("commit", nargs="?", help="start at this commit (default: main)")
+            command.add_argument("--delete", action="store_true")
+        elif name in ("compact", "import", "export"):
+            command.add_argument("ref")
+            if name == "compact":
+                command.add_argument("--yes", action="store_true", help="confirm changing all commit IDs")
+            else:
+                command.add_argument("file")
+                if name == "export":
+                    command.add_argument("--format", metavar="NAME", help="snapshot or an RDF format")
     text = commands.add_parser(
         "text",
         parents=[reading],
@@ -122,17 +188,20 @@ def _parser() -> argparse.ArgumentParser:
             "it is, with the reason on the standard error, because Git would stop at a failure."
         ),
     )
-    text.add_argument("--compact", action="store_true", help="shorten IRIs with the prefixes of the file")
+    style = text.add_mutually_exclusive_group()
+    style.add_argument("--compact", action="store_true", help="shorten IRIs with the prefixes of the file")
+    style.add_argument("--context", action="store_true", help="write JSON-LD with the top-level context of the file")
     text.add_argument("file")
     diff = commands.add_parser(
         "diff",
-        parents=[reading],
-        help="print what two graphs in files do not have in common",
+        parents=[reading, output],
+        help="compare two files or two repository versions",
         description=(
-            "Print the statements that only one of two files has, after - or +. The exit status is 0 if the graphs are "
-            "equal, 1 if they are not, and 2 if there was a problem."
+            "Compare OLD NEW or REPO OLD NEW, with - for removals and + for additions. The exit status is 0 if the "
+            "graphs are equal, 1 if they are not, and 2 if there was a problem."
         ),
     )
+    diff.add_argument("repo", nargs="?")
     diff.add_argument("old")
     diff.add_argument("new")
     merge = commands.add_parser(
@@ -161,7 +230,10 @@ def _parser() -> argparse.ArgumentParser:
     merge.add_argument(
         "--shapes",
         metavar="FILE",
-        help="an RDF document with SHACL shapes: a violation that is new with the merge counts as a conflict",
+        help=(
+            "an RDF document with SHACL shapes: a violation that is new with the merge counts as a conflict. Snapshot "
+            "files must hold RDF then"
+        ),
     )
     merge.add_argument(
         "--path", metavar="NAME", help="the name of the file for messages and to tell its format, %%P in Git"
@@ -169,8 +241,12 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-class _Refused(Exception):
-    """The command line asks for something unsafe or contradictory; nothing was started."""
+class _Failed(Exception):
+    """The command ends with this message and this exit status."""
+
+    def __init__(self, message: object, status: int = 2) -> None:
+        super().__init__(str(message))
+        self.status = status
 
 
 def _secret(option: str, name: str | None, default: str | None = None) -> str | None:
@@ -187,7 +263,7 @@ def _secret(option: str, name: str | None, default: str | None = None) -> str | 
         return None
     where = f"{option} {variable}" if name is not None else variable
     state = "not set" if value is None else "empty"
-    raise _Refused(f"{where}: the environment variable is {state}, so there is no token to require")
+    raise _Failed(f"{where}: the environment variable is {state}, so there is no token to require")
 
 
 def _only_local(host: str) -> bool:
@@ -195,8 +271,8 @@ def _only_local(host: str) -> bool:
     try:
         found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
         return all(ipaddress.ip_address(str(info[4][0]).partition("%")[0]).is_loopback for info in found)
-    except (OSError, ValueError):
-        return False
+    except (OSError, ValueError) as exc:
+        raise _Failed(f"cannot resolve --host {host!r}: {exc}") from exc
 
 
 def _tokens(args: argparse.Namespace) -> tuple[str | None, str | None]:
@@ -206,7 +282,7 @@ def _tokens(args: argparse.Namespace) -> tuple[str | None, str | None]:
         return os.environ.get(TOKEN_VARIABLE) or None, read_token
     token = _secret("--token-env", args.token_env, TOKEN_VARIABLE)
     if token is None and read_token is None and not _only_local(args.host):
-        raise _Refused(
+        raise _Failed(
             f"--host {args.host} lets other machines connect, which needs a token: set {TOKEN_VARIABLE} (or name "
             "another variable with --token-env), or pass --allow-no-token to let whoever connects read and write "
             "the repository"
@@ -223,8 +299,7 @@ def _gc(args: argparse.Namespace) -> int:
         repo = cg.Repository(args.path)
         report = repo.gc(keep_commits=args.keep, min_age_seconds=args.min_age, dry_run=args.dry_run)
     except cg.ChronographError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2 if isinstance(exc, cg.InvalidValueError) else 1
+        raise _Failed(exc, 2 if isinstance(exc, cg.InvalidValueError) else 1) from exc
     if args.json:
         fields = ("reachable", "recent", "removed", "freed_bytes", "temporary_files", "dry_run")
         print(json.dumps({field: getattr(report, field) for field in fields}))
@@ -240,21 +315,159 @@ def _gc(args: argparse.Namespace) -> int:
 
 def _print(data: bytes) -> None:
     """Text for Git and other programs: UTF-8 with the line ends as they are, also on Windows."""
-    sys.stdout.flush()
-    sys.stdout.buffer.write(data)
-    sys.stdout.buffer.flush()
+    if not hasattr(sys.stdout, "buffer"):
+        sys.stdout.write(data.decode())
+        return
+    try:
+        sys.stdout.flush()
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    except OSError as exc:
+        # The C library of Windows calls a pipe that nobody reads any more an invalid argument.
+        if os.name == "nt" and exc.errno == errno.EINVAL:
+            raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE)) from exc
+        raise
 
 
 def _lines(lines: list[str]) -> bytes:
     return "".join(line + "\n" for line in lines).encode()
 
 
+def _emit(args: argparse.Namespace, text: str, **fields: object) -> None:
+    _print(_lines([json.dumps(fields) if args.json else text]))
+
+
+def _statements(args: argparse.Namespace, lines: list[str]) -> None:
+    if args.json:
+        lines = [json.dumps({"line": line}) for line in lines]
+    _print(_lines(lines))
+
+
+def _resolve(repo: cg.Repository, revision: str) -> str:
+    commit = repo.get_ref(revision)
+    if commit is not None:
+        return commit
+    if len(revision) == 64 and all(c in "0123456789abcdef" for c in revision):
+        return revision
+    raise _Failed(f"no such ref: {revision}", 1)
+
+
+def _branch(repo: cg.Repository, args: argparse.Namespace) -> None:
+    if args.delete:
+        expected = repo.get_ref(args.name) if args.commit is None else args.commit
+        if expected is None:
+            raise _Failed(f"no such ref: {args.name}", 1)
+        repo.update_ref(args.name, None, expected=expected)
+        _emit(args, f"deleted {args.name} {expected}", name=args.name, commit_id=expected, deleted=True)
+    else:
+        commit = _resolve(repo, "main" if args.commit is None else args.commit)
+        repo.update_ref(args.name, commit, expected=None)
+        _emit(args, f"{args.name} {commit}", name=args.name, commit_id=commit, deleted=False)
+
+
+def _export(repo: cg.Repository, args: argparse.Namespace) -> None:
+    graph = repo.checkout(args.ref)
+    path = Path(args.file)
+    fmt = args.format or _files._FORMATS.get(path.suffix.lower())
+    if fmt is None:
+        raise _Failed(f"cannot tell the format of {path}; use --format")
+    if fmt == "snapshot":
+        cg.save(graph, path)
+    else:
+        _write_atomically(path, rdf.serialize(graph, fmt).encode())
+    _emit(args, f"{graph.commit_id} {path}", commit_id=graph.commit_id, file=str(path))
+
+
+def _replicate(args: argparse.Namespace) -> int:
+    remote: cg.Repository | cg.RemoteRepository
+    if "://" in args.remote:
+        token = _secret("--token-env", args.token_env, TOKEN_VARIABLE)
+        remote = cg.RemoteRepository(args.remote, token=token)
+    else:
+        remote = cg.Repository(args.remote)
+    if args.command == "clone":
+        repo = cg.Repository.clone_from(remote, args.path)
+        _emit(args, str(repo.path), path=str(repo.path))
+    else:
+        repo = cg.Repository(args.path)
+        source = repo if args.command == "push" else remote
+        transfer = {"push": repo.push, "fetch": repo.fetch, "pull": repo.pull}[args.command]
+        for name in args.refs or sorted(source.refs()):
+            commit = transfer(remote, name)
+            _emit(args, f"{name} {commit}", name=name, commit_id=commit)
+    return 0
+
+
+def _repository(args: argparse.Namespace) -> int:
+    command = args.command
+    if command == "init":
+        repo = cg.Repository.init(args.path)
+        _emit(args, str(repo.path), path=str(repo.path))
+        return 0
+    repo = cg.Repository(args.path)
+    if command == "refs":
+        for name, commit in sorted(repo.refs().items()):
+            _emit(args, f"{name} {commit}", name=name, commit_id=commit)
+    elif command == "log":
+        for info in repo.log(_resolve(repo, args.revision), limit=args.limit):
+            merged = f" merged {info.merged}" if info.merged else ""
+            time = "-" if info.timestamp is None else str(info.timestamp)
+            _emit(
+                args,
+                f"{info.commit_id} {time}{merged} {info.message}",
+                commit_id=info.commit_id,
+                parent=info.parent,
+                merged=info.merged,
+                timestamp=info.timestamp,
+                message=info.message,
+            )
+    elif command == "show":
+        graph = repo.load(_resolve(repo, args.revision))
+        if args.text:
+            _statements(args, _files.snapshot_text(graph))
+        else:
+            _emit(
+                args,
+                f"{_count(graph.node_count, 'node')}, {_count(graph.edge_count, 'edge')}",
+                nodes=graph.node_count,
+                edges=graph.edge_count,
+            )
+    elif command == "branch":
+        _branch(repo, args)
+    elif command == "compact":
+        if not args.yes:
+            raise _Failed("compact rewrites history and changes all commit IDs; pass --yes to confirm")
+        short = repo.compact_ref(args.ref)
+        _emit(args, f"{args.ref} {short.commit_id}", name=args.ref, commit_id=short.commit_id)
+    elif command == "import":
+        document = _files.read(args.file, format=args.format)
+        document = document._replace(options=_jsonld(args, document.format))
+        base = repo.get_ref(args.ref)
+        tip = _files._graph(document, args.iri, None if base is None else repo.load(base), for_git=False)
+        commit = repo.store(tip)
+        repo.update_ref(args.ref, commit, expected=base)
+        _emit(args, f"{args.ref} {commit}", name=args.ref, commit_id=commit)
+    elif command == "export":
+        _export(repo, args)
+    return 0
+
+
+def _jsonld(args: argparse.Namespace, *formats: str) -> dict[str, Any]:
+    """The options for the JSON-LD among files of these formats."""
+    if not args.contexts and args.expand_context is None:
+        return {}
+    if "jsonld" not in formats:
+        raise cg.InvalidValueError("--contexts and --expand-context are for JSON-LD files")
+    return _files.jsonld_options(args.contexts, args.expand_context, args.iri)
+
+
 def _text(args: argparse.Namespace) -> int:
     document = _files.read(args.file, format=args.format)
+    document = document._replace(options=_jsonld(args, document.format))
     if args.iri is not None:
         rdf.iri(args.iri)
     try:
-        lines = _lines(_files.text(document, base=args.iri, compact=args.compact))
+        lines = _lines(_files.text(document, base=args.iri, compact=args.compact, context=args.context))
     except _files.NoGraphError as exc:
         print(f"{exc}\n{document.name}: printed as it is", file=sys.stderr)
         lines = document.data
@@ -263,17 +476,27 @@ def _text(args: argparse.Namespace) -> int:
 
 
 def _diff(args: argparse.Namespace) -> int:
-    old, new = (_files.read(path, format=args.format) for path in (args.old, args.new))
-    changes = _files.diff(old, new, base=args.iri)
-    _print(_lines(changes))
+    if args.repo is None:
+        old, new = (_files.read(path, format=args.format) for path in (args.old, args.new))
+        options = _jsonld(args, old.format, new.format)
+        old, new = (d._replace(options=options) if d.format == "jsonld" else d for d in (old, new))
+        changes = _files.diff(old, new, base=args.iri)
+    else:
+        repo = cg.Repository(args.repo)
+        changes = _files.snapshot_diff(*(repo.load(_resolve(repo, rev)) for rev in (args.old, args.new)))
+    _statements(args, changes)
     return 1 if changes else 0
 
 
 def _merge(args: argparse.Namespace) -> int:
     name = args.path or args.current
     ours = _files.read(args.current, name, args.format)
-    base, theirs = (_files.Document(name, Path(path).read_bytes(), ours.format) for path in (args.before, args.other))
-    shapes = None if args.shapes is None else shacl.Shapes(Path(args.shapes))
+    kind = None if args.shapes is None else rdf._EXTENSIONS.get(Path(args.shapes).suffix.lower())
+    options = _jsonld(args, ours.format, *filter(None, [kind]))
+    if ours.format == "jsonld":
+        ours = ours._replace(options=options)
+    base, theirs = (ours._replace(data=Path(path).read_bytes()) for path in (args.before, args.other))
+    shapes = None if args.shapes is None else shacl.Shapes(Path(args.shapes), **(options if kind == "jsonld" else {}))
     if args.iri is not None:
         rdf.iri(args.iri)
     try:
@@ -289,62 +512,125 @@ def _merge(args: argparse.Namespace) -> int:
     if args.stdout:
         _print(merged.data)
     else:
-        Path(args.current).write_bytes(merged.data)
+        target = Path(os.path.realpath(args.current))
+        _write_atomically(target, merged.data, stat.S_IMODE(target.stat().st_mode))
     return min(len(merged.conflicts), 127)
 
 
 def _with_files(args: argparse.Namespace) -> int:
+    status = MERGE_FAILED if args.command == "merge" else 2
     try:
         return {"text": _text, "diff": _diff, "merge": _merge}[args.command](args)
+    except BrokenPipeError:
+        raise
+    except _Failed as exc:
+        raise _Failed(exc, status) from exc
     except (cg.ChronographError, OSError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return MERGE_FAILED if args.command == "merge" else 2
+        raise _Failed(exc, status) from exc
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # a panic of the engine is no Exception
+        # Python would exit with 1, which means one conflict, or a difference.
+        traceback.print_exc()
+        raise _Failed(f"unexpected {type(exc).__name__}: {exc}", status) from exc
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
-    if args.command in ("text", "diff", "merge"):
-        return _with_files(args)
-    return _gc(args) if args.command == "gc" else _serve(args)
+    try:
+        args = _parser().parse_args(argv)
+        if args.command in ("text", "diff", "merge"):
+            return _with_files(args)
+        if args.command in ("gc", "serve"):
+            return _gc(args) if args.command == "gc" else _serve(args)
+        if args.command in ("clone", "push", "fetch", "pull"):
+            return _replicate(args)
+        return _repository(args)
+    except BrokenPipeError:
+        # Do not flush the broken pipe again at interpreter shutdown.
+        with open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+        return 0
+    except _Failed as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.status
+    except (cg.ChronographError, OSError, OverflowError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        if isinstance(exc, (cg.RefConflictError, cg.NotFastForwardError)):
+            return 1
+        return 2 if isinstance(exc, (ValueError, OverflowError)) else 1
+
+
+def _shutdown_handlers(stack: ExitStack) -> Callable[[], bool]:
+    # A second signal must not interrupt drain, nor the first one interrupt startup.
+    stopping = False
+
+    def stop(signum: int, frame: object) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if sys.platform == "win32":
+        import ctypes
+        import threading
+        from ctypes import wintypes
+
+        signals.append(signal.SIGBREAK)
+        drained = threading.Event()
+
+        def on_console_event(event: int) -> bool:
+            nonlocal stopping
+            if event != 2:  # CTRL_CLOSE_EVENT
+                return False
+            # Windows ends the process when this callback returns or its own deadline expires.
+            stopping = True
+            drained.wait(DRAIN_SECONDS)
+            return True
+
+        handler = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(on_console_event)
+        register = ctypes.WinDLL("kernel32", use_last_error=True).SetConsoleCtrlHandler
+        if register(handler, True):
+            stack.callback(register, handler, False)
+            stack.callback(drained.set)
+        elif ctypes.get_last_error() != 6:  # ERROR_INVALID_HANDLE: no console
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    for sig in signals:
+        previous = signal.signal(sig, stop)
+        stack.callback(signal.signal, sig, signal.SIG_DFL if previous is None else previous)
+    return lambda: stopping
 
 
 def _serve(args: argparse.Namespace) -> int:
+    if not args.host:
+        raise _Failed("--host must not be empty")
     if not 0 <= args.port <= 65535:
-        print(f"error: --port must be between 0 and 65535, not {args.port}", file=sys.stderr)
-        return 2
-    try:
-        token, read_token = _tokens(args)
-    except _Refused as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    try:
-        repo = cg.Repository.init(args.path) if args.init else cg.Repository(args.path)
-        server = repo.serve(args.host, args.port, token=token, read_token=read_token)
-    except cg.ChronographError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    print(server.url, flush=True)
+        raise _Failed(f"--port must be between 0 and 65535, not {args.port}")
+    token, read_token = _tokens(args)
     if token is None and read_token is None:
         note = f"no token (set {TOKEN_VARIABLE} to require one)"
     else:
         note = "a token is required"
         if read_token is not None:
             note += ", and nobody can write" if token is None else "; another one allows reading only"
-    print(f"serving {repo.path} ({note}); press Ctrl+C to stop", file=sys.stderr, flush=True)
-    try:
-        server.wait()
-    except KeyboardInterrupt:
-        print("stopping: completing the requests in progress", file=sys.stderr, flush=True)
-    finally:
-        # Stop accepting, then let the requests being executed finish their ref updates (and
-        # release their lock files) before the process exits.
-        drained = server.drain(DRAIN_SECONDS)
+    with ExitStack() as stack:
+        try:
+            repo = cg.Repository.init(args.path) if args.init else cg.Repository(args.path)
+            stopping = _shutdown_handlers(stack)
+            server = repo.serve(args.host, args.port, token=token, read_token=read_token)
+        except (cg.ChronographError, OSError) as exc:
+            raise _Failed(exc, 1) from exc
+        try:
+            print(server.url, flush=True)
+            print(f"serving {repo.path} ({note}); press Ctrl+C to stop", file=sys.stderr, flush=True)
+            while not stopping():
+                if server.wait(timeout=0.05):
+                    break
+            else:
+                print("stopping: completing the requests in progress", file=sys.stderr, flush=True)
+        finally:
+            drained = server.drain(DRAIN_SECONDS)
     if not drained:
-        print(
-            f"error: requests still in progress after {DRAIN_SECONDS:g} seconds were abandoned",
-            file=sys.stderr,
-        )
-        return 1
+        raise _Failed(f"requests still in progress after {DRAIN_SECONDS:g} seconds were abandoned", 1)
     return 0
 
 

@@ -59,20 +59,15 @@ pub fn max_weight_clique(
     let n = g.n();
     let weight: Vec<u128> = match weights {
         None => vec![1; n],
-        Some(pairs) => {
-            let mut w: Vec<Option<u128>> = vec![None; n];
-            for &(id, x) in pairs {
-                w[g.index(id)?] = Some(u128::from(x));
-            }
-            w.iter()
-                .enumerate()
-                .map(|(v, x)| {
-                    x.ok_or_else(|| {
-                        Error::InvalidArgument(format!("node {:?} has no weight", &*g.ids[v]))
-                    })
+        Some(pairs) => super::node_values(&g, pairs)?
+            .into_iter()
+            .enumerate()
+            .map(|(v, x)| {
+                x.map(u128::from).ok_or_else(|| {
+                    Error::InvalidArgument(format!("node {:?} has no weight", &*g.ids[v]))
                 })
-                .collect::<Result<_>>()?
-        }
+            })
+            .collect::<Result<_>>()?,
     };
     let adj = |u: usize, v: usize| u != v && g.has_edge(u, v);
     let mut order: Vec<usize> = (0..n).collect();
@@ -281,7 +276,8 @@ const ASSIGNMENT_TERMS: u128 = 8;
 /// The column of every row in an optimal assignment of the `n x m` matrix `cells` (`n <= m`,
 /// row by row, as [`Scale::split`] gives the costs). Adds the rows one at a time: Dijkstra's
 /// algorithm on the reduced costs, which the potentials keep nonnegative, finds the shortest
-/// alternating path from the new row to a free column (ties to the smaller column).
+/// alternating path from the new row to a free column (ties to the smaller column). See
+/// `potentials.rs` for the method.
 fn assign<T: Exact>(cells: &[(i64, u32)], n: usize, m: usize) -> Vec<usize> {
     let ticker = Ticker::new();
     const FREE: usize = usize::MAX;
@@ -423,6 +419,11 @@ pub fn neighborhood_function(
     seed: u64,
     max_distance: Option<usize>,
 ) -> Result<Vec<f64>> {
+    if !(4..=16).contains(&log2m) {
+        return Err(Error::InvalidArgument(format!(
+            "log2m must be in 4..=16, got {log2m}"
+        )));
+    }
     let g = snapshot.frozen();
     let n = g.n();
     let limit = max_distance.unwrap_or(usize::MAX);
@@ -460,11 +461,6 @@ pub fn neighborhood_function(
                 acc as f64
             })
             .collect());
-    }
-    if !(4..=16).contains(&log2m) {
-        return Err(Error::InvalidArgument(format!(
-            "log2m must be in 4..=16, got {log2m}"
-        )));
     }
     let salt = splitmix(seed);
     let mut counters: Vec<Hll> = (0..n)

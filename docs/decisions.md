@@ -1165,8 +1165,8 @@ order.
       are percentiles of 10,000, not picked by hand. Damage of different events overlaps: the state
       of a day is the intact network under the union of what is still broken, reached from the
       previous day with `apply_diff`, which repairs and breaks in one commit.
-    - **Goods.** `MaxFlow` exposes the value and the minimum cut but no flow on single edges, since
-      an incremental update may end with another maximum flow than a fresh build. The replays route
+    - **Goods.** `MaxFlow` exposes the value and the minimum cut but no flow on single edges (it does since
+      decision 133), since an incremental update may end with another maximum flow than a fresh build. The replays route
       every state from scratch as a minimum-cost flow over the transit minutes with an overflow arc.
       That picks one maximum flow by a rule that can be stated (the fewest pallet-minutes), and
       checks the index with another algorithm on every state shown.
@@ -3920,3 +3920,100 @@ order.
      goes to `main` in one pull request with all required checks. What it costs: if a check fails, one has to find out which
      of the changes it was. So far the message of the failing test said so. Rejected: fewer checks for small changes, because
      several of the small ones had broken something far away.
+130. **What people miss first (0.5, #831 to #834, #839 to #841, #843, #854).** After looking for mistakes, the same models wrote down what
+     somebody misses who comes from another tool. Where a choice was open, we took these ways:
+     - **Cypher does what the TCK says, and rounds once.** `^` always gives a float and goes from the left (`2 ^ 3 ^ 2` is `64.0`), and a
+       sign binds tighter (`-3 ^ 2` is `9.0`). `stDev` and `stDevP` are computed exactly and rounded at the end, as `avg` is, so they do
+       not depend on the order of the rows. The trigonometric functions and `^` are made of basic operations in
+       `algorithms::portable`, because an answer has to have the same bits on Windows, Linux, macOS and in a browser. (The `pow` of
+       MinGW is wrong by up to a hundred units in the last place.)
+     - **`max_rows` counts what each step gives**, not the sum of all, and only rows that somebody needed: a query that stops early
+       because of its `LIMIT` does not fail for what it never looked for. That is what `max_solutions` means in SPARQL.
+     - **The parameters of an update stand everywhere**, also in `INSERT DATA`, where the standard allows no variables. There they are
+       not variables but values, and the text without them is refused as before. Otherwise everybody would write texts by hand, with
+       the quotation marks of others in them.
+     - **`YEAR` and its neighbors answer for a date.** The standard knows them for `xsd:dateTime` only and wants an error for `xsd:date`.
+       rdflib and Oxigraph answer as we do now, and nobody can want the error.
+     - **Readers stay silent about what they leave out, unless they are asked.** JSON-LD and RDF/XML define that a name without a
+       meaning gives no triple, so it is no mistake of the document. `dropped=` gives a report of the first hundred and the number of
+       all, or an error. The command line, which people read, always says it.
+     - **A weight takes what has `__index__`**, as sizes and seeds do. `True` and `3.0` stay errors, because each of them is more often a
+       mistake than a weight.
+     - **A page that computes for long has its engine in a worker**, and to stop a call means to end the worker. The next one gets the
+       same versions by the requests that made them. A snapshot file would not do: it has no history, so merges, differences and names
+       of versions would be others.
+131. **What people miss first, second part (0.5, #842, #858 to #861, #863, #870, #889).**
+     - **`SERVICE` and `LOAD` call a function of the caller.** Chronograph opens no connection, so that the text of a query can never
+       make a server ask another one. The function gets the query for the service with the values that are bound already as `VALUES`,
+       for a hundred solutions at a time: one request for each solution would be slow, and one for all could be too long.
+     - **A standing query with `max_rows` counts every row of a step**, also those that a fresh query does not reach because a `LIMIT`
+       stops it. As long as none is beyond the limit, no fresh query can fail, and the result is maintained; otherwise a fresh query
+       decides. How many rows a fresh query sees depends on the order in which it searches, and an update does not know that order.
+     - **What checks a flow shares nothing with what finds it**, and it looks at the flow before the certificate. So the error tells
+       "no longer possible" from "no longer proved to be the best".
+     - **Budgets count steps and not time**: pivots (`max_pivots`) and moves (`max_moves`). Their number is the same on every machine.
+     - **`limit` gives the first answers in the order of the IDs.** The search for all cliques begins with a pivot and does not find
+       them in that order. With a limit it goes through the nodes in their order and leaves out a branch only if a node that was
+       excluded is adjacent to all that is left. In the worst case that takes longer than the search for all, but not usually: with
+       100 nodes and 98 percent of the edges, the first thousand cliques took 0.06 seconds, and all of them more than 30.
+     - **A path is a map of IDs, and shortest paths come before `WHERE`.** Results have nodes as IDs and relationships as pairs of IDs,
+       and paths follow that. Of several shortest paths, `shortestPath` takes the first by ID. To search on for a longer path that
+       satisfies any condition can take exponential time; `WHERE` with a pattern of variable length does that for whoever wants it.
+     - **Compact JSON-LD is read again before it is returned.** A context can give a name another meaning than the writer chose it for.
+       So the writer compares what a reader gets with what it had, and where these differ, it writes the nodes in full below the
+       context. That costs the time of reading once more, and nothing is lost, whatever the context is.
+     - **A rooted branching may leave nodes out, a rooted arborescence may not** (`NotConnectedError`), as their names say.
+     - **Where an order counts, a mapping, a set and a text are errors.** Python goes through all of them, and so
+       `linear_program({0: 3, 1: 2}, ...)` optimized the keys. A generator is still fine, since whoever writes one gives it an order.
+132. **What the third look at the whole library corrected (0.5, #888, #897 to #899).**
+     - **A call asks for signals once more directly before a change**, however short it was, because a `KeyboardInterrupt` that comes out
+       of a call has to mean that nothing has changed. What is left is the moment of the change itself: microseconds as a rule, and some
+       milliseconds with tens of thousands of new names. To take a change back afterwards would not do, since another thread may have
+       seen it.
+     - **SHACL: shapes that need entailments are refused where there are none.** The Recommendation wants a failure if a processor does
+       not support the regime that `sh:entailment` names (section 1.5). A reasoner has the entailments of RDFS under both of its
+       profiles. It is refused for the regimes of OWL, because OWL 2 RL is a part of them only.
+     - **SHACL: a class is a target if it is declared as a shape.** Section 2.1.3.3 asks for the type `sh:NodeShape` or `sh:PropertyShape`.
+       pySHACL takes every shape that is a class. We follow the text: who gives a class a constraint without the type gets no target,
+       and the guide says so.
+     - **Limits count while facts are collected.** An update can collect more changes than it keeps, because some cancel each other. If
+       these alone are more than the limit, it starts afresh, and the fresh evaluation decides whether the limit is passed.
+133. **What people miss first, third part (0.5, #849 to #852, #855, #856, #862, #864, #887, #890, #905, #909).**
+     - **A plan comes from the code that runs the query.** `explain` calls the function that chooses the lookups, and the counts are noted
+       by the matcher and the operators themselves, so it cannot say anything else than what happens. The names and types of its fields
+       are public API. Its text and the steps that a query has are not, because better choices must stay possible. An index that the
+       choice needs is built for the plan and dropped, so asking about a query does not make the next one faster.
+     - **Git merges prefer the merge of lines to the text of one side.** This changes decision 122: the text of a side can say what the
+       merge says and lack a comment that the other side has written. So the merge of lines and that of statements come first.
+     - **An index of a maximum flow shows the flow.** An update may end with another maximum flow than a new index, which was the reason
+       to hide it. But whoever has to send goods needs the amounts, and they are a certificate that anybody can check. The guide
+       says that they depend on the history of the index; the value and the minimum cut do not.
+     - **`commit_id in repository` looks at the disk**, as it always did, and so does the same question to a `RemoteRepository`. Only `load`
+       answers from memory. So there is no argument that chooses between the two.
+     - **Scratch arrays follow the version, not the names of its history.** Builds and searches keep a value for each node in an array
+       that has a slot for each number that a node of the lineage has had, which is the fastest way as long as most numbers are in
+       use. Beyond 16 slots for each node and edge they keep values for the nodes of the version only and find them by binary
+       search. Each computation is compiled for both, so the usual case costs what it did. Versions just beyond the limit pay: with
+       1,500 nodes among 100,000 names, `bfs` took 89 microseconds instead of 28, and with ten nodes `triangles` took 1.8 instead of 749.
+     - **A lock is taken over only if it is certain that its holder has gone.** On Windows the system deletes the file with the process. On
+       Linux the file says which machine, boot, namespaces and start the process has; if all are ours and there is no such process,
+       it is dead. In every other case the lock stays, as before: to wait for a person is better than two writers. Because a file server
+       can delete the lock of somebody who lives, a writer asks for its own lock directly before it moves the ref.
+     - **A repository that is not there any more is an error**, and no writer creates its directories again. An empty mount point looks like
+       a repository without refs, and a new history in it would be lost as soon as the volume is back.
+     - **What an integration makes goes into one graph**, by default that of the first ontology, and what this graph had before stays, also the
+       correspondences of an earlier run. Whoever makes the model anew clears the graph first. Correspondences are values: a repair
+       takes them out of the alignment and never out of a graph.
+     - **A limit for queries in shapes makes updates look at more.** A step in the middle of a query can give too many rows although the result
+       does not change. So a validator with `max_solutions` runs its queries again for every focus node, and one without does not.
+     - **A wrong `--contexts` stops a merge** and does not lead to a merge of the lines, as a document that cannot be read does: the mistake
+       is in the configuration and would be there at every merge. The initial context is not written into files.
+     - **The names in a linear program are the keys of mappings**, not lists beside the numbers, because whoever has names has the numbers
+       in dictionaries. A result keeps the program as it was solved, so that `rhs_range` can ask it; a saved one does not, and is given
+       the program. `start` is a hint, as `basis` is: it changes how long the search takes and which of several optimal flows
+       comes out, never the value.
+     - **The commands of a repository do what the methods do, and nothing more.** `compact` wants `--yes`, since it changes all commit IDs.
+       `fetch` moves no ref, and `branch --delete` deletes only what it has read. A token comes from the environment, never from
+       an argument, which other users of the machine could read.
+     - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
+       it has seen, and sends a decision for each.

@@ -5,11 +5,12 @@
 use std::sync::Arc;
 
 use super::frozen::Frozen;
-use super::{NodeMap, check_dense, require_undirected, to_groups, to_ids, to_map};
-use crate::cancel::{Large, Ticker};
+use super::{Lists, NodeMap, check_dense, require_undirected, to_ids, to_map};
+use crate::cancel::{self, Ticker};
 use crate::error::Result;
 use crate::graph::Snapshot;
 
+/// The neighbors of every node without itself, ascending.
 pub(crate) fn simple_adj(g: &Frozen) -> Vec<Vec<usize>> {
     (0..g.n())
         .map(|v| {
@@ -63,92 +64,98 @@ fn search_smaller(short: usize, long: usize) -> bool {
     short.saturating_mul(16) < long
 }
 
-/// Sorted intersection of two sorted slices.
-pub(super) fn intersect(a: &[usize], b: &[usize], ticker: &Ticker) -> Vec<usize> {
+/// Calls `f` for every element that two sorted slices share, ascending, until it returns `false`.
+fn visit_common(a: &[usize], b: &[usize], mut f: impl FnMut(usize) -> bool) {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    ticker.tick_by(1 + short.len() / 16);
     if search_smaller(short.len(), long.len()) {
-        return short
-            .iter()
-            .copied()
-            .filter(|x| long.binary_search(x).is_ok())
-            .collect();
+        for &x in short {
+            if long.binary_search(&x).is_ok() && !f(x) {
+                return;
+            }
+        }
+        return;
     }
     let (mut i, mut j) = (0, 0);
-    let mut out = Vec::new();
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
             std::cmp::Ordering::Less => i += 1,
             std::cmp::Ordering::Greater => j += 1,
             std::cmp::Ordering::Equal => {
-                out.push(a[i]);
+                if !f(a[i]) {
+                    return;
+                }
                 i += 1;
                 j += 1;
             }
         }
     }
+}
+
+/// Sorted intersection of two sorted slices.
+pub(super) fn intersect(a: &[usize], b: &[usize], ticker: &Ticker) -> Vec<usize> {
+    ticker.tick_by(1 + a.len().min(b.len()) / 16);
+    let mut out = Vec::new();
+    visit_common(a, b, |x| {
+        out.push(x);
+        true
+    });
     out
 }
 
 /// Size of the intersection of two sorted slices.
 pub(super) fn intersection_size(a: &[usize], b: &[usize], ticker: &Ticker) -> usize {
-    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    ticker.tick_by(1 + short.len() / 16);
-    if search_smaller(short.len(), long.len()) {
-        return short
-            .iter()
-            .filter(|x| long.binary_search(x).is_ok())
-            .count();
-    }
-    let (mut i, mut j, mut count) = (0, 0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                count += 1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
+    ticker.tick_by(1 + a.len().min(b.len()) / 16);
+    let mut count = 0;
+    visit_common(a, b, |_| {
+        count += 1;
+        true
+    });
     count
 }
 
 /// Whether two sorted slices share an element.
 fn intersects(a: &[usize], b: &[usize]) -> bool {
-    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    if search_smaller(short.len(), long.len()) {
-        return short.iter().any(|x| long.binary_search(x).is_ok());
-    }
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => return true,
-        }
-    }
-    false
+    let mut found = false;
+    visit_common(a, b, |_| {
+        found = true;
+        false
+    });
+    found
 }
 
-/// Bron–Kerbosch with Tomita pivoting; `r` the current clique, `p` candidates, `x` excluded
-/// (sorted lists). The cliques found do not depend on the pivot, so the pivot is the first node
-/// of `P ∪ X` with the most neighbors in `P`, and the search for it stops at a node adjacent to
-/// every other candidate.
-fn bron_kerbosch(
-    adj: &[Vec<usize>],
-    r: &mut Vec<usize>,
+struct Frame {
     p: Vec<usize>,
-    mut x: Vec<usize>,
-    visit: &mut dyn FnMut(&[usize]),
+    x: Vec<usize>,
+    candidates: std::vec::IntoIter<usize>,
+}
+
+/// For a nonempty candidate set `p` and excluded set `x`, choose branches in ID
+/// order or use the first pivot covering the most candidates (Tomita).
+fn frame(
+    adj: &[Vec<usize>],
+    p: Vec<usize>,
+    x: Vec<usize>,
+    ordered: bool,
     ticker: &Ticker,
-) {
-    if p.is_empty() {
-        if x.is_empty() {
-            visit(r);
-        }
-        return;
+) -> Frame {
+    if ordered {
+        // Pivoting can skip the lexicographically first answer. Try every next ID,
+        // unless an excluded vertex extends every possible completion.
+        let candidates = if x
+            .iter()
+            .any(|&u| intersection_size(&p, &adj[u], ticker) == p.len())
+        {
+            Vec::new()
+        } else if intersection_size(&p, &adj[p[0]], ticker) == p.len() - 1 {
+            vec![p[0]] // Every maximal completion must include the first candidate.
+        } else {
+            p.clone()
+        };
+        return Frame {
+            p,
+            x,
+            candidates: candidates.into_iter(),
+        };
     }
     let (mut pivot, mut most) = (p[0], None);
     for (k, &u) in p.iter().chain(&x).enumerate() {
@@ -165,29 +172,11 @@ fn bron_kerbosch(
         .copied()
         .filter(|v| adj[pivot].binary_search(v).is_err())
         .collect();
-    let mut p = p;
-    for v in candidates {
-        let p2 = intersect(&p, &adj[v], ticker);
-        r.push(v);
-        if p2.is_empty() {
-            // R + v is maximal unless an excluded node is adjacent to v.
-            if !intersects(&x, &adj[v]) {
-                visit(r);
-            }
-        } else {
-            bron_kerbosch(adj, r, p2, intersect(&x, &adj[v], ticker), visit, ticker);
-        }
-        r.pop();
-        if let Ok(i) = p.binary_search(&v) {
-            p.remove(i);
-        }
-        let i = x.binary_search(&v).unwrap_or_else(|i| i);
-        x.insert(i, v);
+    Frame {
+        p,
+        x,
+        candidates: candidates.into_iter(),
     }
-}
-
-fn maximal_cliques(g: &Frozen) -> Vec<Vec<usize>> {
-    maximal_cliques_of(&simple_adj(g))
 }
 
 /// A degeneracy ordering in `O(n + m)` (Batagelj–Zaversnik bucket sort; unlike
@@ -240,30 +229,41 @@ pub(super) fn bucket_degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
 thread_local! {
     /// Maximal cliques that [`visit_maximal_cliques`] found.
     pub(super) static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Maximal cliques that [`maximal_cliques_of`] held.
+    /// Maximal cliques that [`find_cliques`] held.
     pub(super) static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Maximal cliques of a simple graph given as sorted adjacency lists (in no particular order).
-pub(crate) fn maximal_cliques_of(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let mut out = Large::new(Vec::new());
-    visit_maximal_cliques(adj, &mut |c| {
-        #[cfg(test)]
-        HELD.with(|n| n.set(n.get() + 1));
-        out.push(c.to_vec());
-    });
-    out.into_inner()
+/// Calls `visit` with each maximal clique of a simple graph given as sorted adjacency lists (in no
+/// particular order), holding only one at a time. The first error of `visit` ends the search.
+pub(crate) fn visit_maximal_cliques(
+    adj: &[Vec<usize>],
+    visit: &mut dyn FnMut(&[usize]) -> Result<()>,
+) -> Result<()> {
+    bron_kerbosch(adj, None, visit)
 }
 
-/// Calls `visit` with each clique of [`maximal_cliques_of`], holding only one at a time.
-pub(crate) fn visit_maximal_cliques(adj: &[Vec<usize>], visit: &mut dyn FnMut(&[usize])) {
-    let mut visit = |c: &[usize]| {
+fn bron_kerbosch(
+    adj: &[Vec<usize>],
+    limit: Option<usize>,
+    visit: &mut dyn FnMut(&[usize]) -> Result<()>,
+) -> Result<()> {
+    let ordered = limit.is_some();
+    let mut remaining = limit;
+    let mut visit = |c: &[usize]| -> Result<bool> {
         #[cfg(test)]
         VISITED.with(|n| n.set(n.get() + 1));
-        visit(c);
+        visit(c)?;
+        if let Some(n) = &mut remaining {
+            *n -= 1;
+        }
+        Ok(remaining == Some(0))
     };
     let ticker = Ticker::new();
-    let order = bucket_degeneracy_order(adj);
+    let order = if ordered {
+        (0..adj.len()).collect()
+    } else {
+        bucket_degeneracy_order(adj)
+    };
     let mut pos = vec![0usize; adj.len()];
     for (i, &v) in order.iter().enumerate() {
         pos[v] = i;
@@ -280,16 +280,72 @@ pub(crate) fn visit_maximal_cliques(adj: &[Vec<usize>], visit: &mut dyn FnMut(&[
             .copied()
             .filter(|&u| pos[u] < pos[v])
             .collect();
-        bron_kerbosch(adj, &mut vec![v], p, x, &mut visit, &ticker);
+        let mut r = vec![v];
+        if p.is_empty() {
+            if x.is_empty() && visit(&r)? {
+                return Ok(());
+            }
+            continue;
+        }
+        let mut stack = vec![frame(adj, p, x, ordered, &ticker)];
+        while let Some(f) = stack.last_mut() {
+            let Some(u) = f.candidates.next() else {
+                stack.pop();
+                r.pop();
+                continue;
+            };
+            // Moving u from P to X before descending does not affect either
+            // intersection: u is not its own neighbor.
+            let i = f.p.partition_point(|&w| w < u);
+            f.p.remove(i);
+            f.x.insert(f.x.partition_point(|&w| w < u), u);
+            let p = intersect(&f.p, &adj[u], &ticker);
+            r.push(u);
+            if p.is_empty() {
+                if !intersects(&f.x, &adj[u]) && visit(&r)? {
+                    return Ok(());
+                }
+                r.pop();
+            } else {
+                let x = intersect(&f.x, &adj[u], &ticker);
+                stack.push(frame(adj, p, x, ordered, &ticker));
+            }
+        }
     }
+    Ok(())
 }
 
 /// Every maximal clique of an undirected graph, each sorted, sorted by members. Isolated nodes
-/// are cliques of size 1. The number of maximal cliques can grow exponentially.
+/// are cliques of size 1. The number of maximal cliques can grow exponentially; `LimitExceeded` when
+/// there is no memory for the next one.
 pub fn find_cliques(snapshot: &Snapshot) -> Result<Vec<Vec<Arc<str>>>> {
+    find_cliques_with_limit(snapshot, None)
+}
+
+/// The first `limit` maximal cliques in sorted order, or all of them for `None`.
+pub fn find_cliques_with_limit(
+    snapshot: &Snapshot,
+    limit: Option<usize>,
+) -> Result<Vec<Vec<Arc<str>>>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    Ok(to_groups(&g, maximal_cliques(&g)))
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
+    let mut out = Lists::new("maximal cliques");
+    bron_kerbosch(&simple_adj(&g), limit, &mut |c| {
+        #[cfg(test)]
+        HELD.with(|n| n.set(n.get() + 1));
+        let mut c = c.to_vec();
+        if limit.is_none() {
+            cancel::sort(&mut c);
+        }
+        out.push(c)
+    })?;
+    if limit.is_none() {
+        cancel::sort(&mut out.lists);
+    }
+    out.ids(&g)
 }
 
 /// Size of the largest maximal clique containing each node (1 for isolated nodes).
@@ -297,11 +353,12 @@ pub fn node_clique_number(snapshot: &Snapshot) -> Result<NodeMap<usize>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let mut best = vec![0usize; g.n()];
-    for c in maximal_cliques(&g) {
-        for &v in &c {
+    visit_maximal_cliques(&simple_adj(&g), &mut |c| {
+        for &v in c {
             best[v] = best[v].max(c.len());
         }
-    }
+        Ok(())
+    })?;
     Ok(to_map(&g, best.into_iter().enumerate()))
 }
 
@@ -453,6 +510,15 @@ mod tests {
         HELD.with(|c| c.set(0));
         let out = f();
         (out, VISITED.with(|c| c.get()), HELD.with(|c| c.get()))
+    }
+
+    #[test]
+    fn only_requested_cliques_are_visited() {
+        let s = complete_multipartite_graph(&[3; 30]).unwrap();
+        assert_eq!(
+            counted(|| find_cliques_with_limit(&s, Some(10)).unwrap().len()),
+            (10, 10, 10)
+        );
     }
 
     #[test]

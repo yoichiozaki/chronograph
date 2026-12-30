@@ -8,6 +8,7 @@ or hide each other after a projection.
 
 from __future__ import annotations
 
+import bisect
 import collections
 import random
 import unittest
@@ -37,16 +38,30 @@ def stored(graph: PropertyGraph) -> cg.Graph:
     return g
 
 
+def content(snapshot: cg.Snapshot) -> PropertyGraph:
+    graph = PropertyGraph(snapshot.directed)
+    graph.nodes = {node: snapshot.node_attrs(node) for node in snapshot.nodes()}
+    for u, v, weight in snapshot.edges():
+        graph.edges[graph.key(u, v)] = (weight, snapshot.edge_attrs(u, v))
+    return graph
+
+
 def exact(rows: Sequence[Sequence[Any]]) -> list[str]:
     """Rows in which ``1``, ``1.0`` and ``True`` differ."""
     return [repr([*row]) for row in rows]
 
 
-def answer(snapshot: cg.Snapshot, text: str) -> list[str] | tuple[type, str]:
+def answer(snapshot: cg.Snapshot, text: str, max_rows: int | None = None) -> list[str] | tuple[type, str]:
     try:
-        return exact(cg.query(snapshot, text).rows)
+        return exact(cg.query(snapshot, text, max_rows=max_rows).rows)
     except cg.ChronographError as e:
         return (type(e), str(e))
+
+
+def enough(snapshot: cg.Snapshot, text: str, max_rows: int) -> bool:
+    """Whether a query does not fail because of this row limit."""
+    found = answer(snapshot, text, max_rows)
+    return not (isinstance(found, tuple) and found[0] is cg.LimitExceededError)
 
 
 def fruitful(generator: Generator, snapshot: cg.Snapshot) -> str:
@@ -101,6 +116,26 @@ def history(generator: Generator, length: int, *, branches: bool = True) -> list
 
 
 class AgainstTheGuide(unittest.TestCase):
+    def test_smallest_row_limit(self) -> None:
+        for seed in seeds(1000):
+            generator = Generator(random.Random(seed), exhaustive=True)
+            graph = generator.graph()
+            model = Model(graph)
+            clauses = generator.query()
+            text = write_query(clauses)
+            try:
+                rows = model.rows(clauses, [{}])
+            except QueryError:
+                continue
+            peak = model.peak_rows
+            snapshot = stored(graph).commit()
+            want = exact([[returned(x) for x in row] for row in rows])
+            with self.subTest(seed=seed, text=text, peak=peak):
+                self.assertEqual(exact(cg.query(snapshot, text, max_rows=peak).rows), want)
+                if peak:
+                    with self.assertRaises(cg.LimitExceededError):
+                        cg.query(snapshot, text, max_rows=peak - 1)
+
     def test_random_queries(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()
         for seed in seeds(4000):
@@ -126,21 +161,60 @@ class AgainstTheGuide(unittest.TestCase):
                 kinds["rows" if rows else "none"] += 1
         self.assertGreater(kinds["rows"], kinds["none"] // 3, kinds)
 
-    def test_standing_queries_follow_random_histories(self) -> None:
-        kinds: collections.Counter[str] = collections.Counter()
-        for seed in seeds(500):
+    def test_plans_count_what_the_model_counts(self) -> None:
+        for seed in seeds(300):
             generator = Generator(random.Random(seed))
+            graph = generator.graph()
+            snapshot = stored(graph).commit()
+            context = f"seed {seed}, directed={graph.directed}\n{graph.nodes}\n{graph.edges}"
+            nodes = len(graph.nodes)
+            plan = cg.explain(snapshot, "MATCH (a)-->(b)-->(c) RETURN a, b, c", run=True)
+            match, _ = plan.steps
+            hops = [(a, b, key) for a in graph.nodes for b, key in graph.neighbors(a, "out")]
+            ends = [len(graph.neighbors(b, "out")) for _, b, _ in hops]
+            paths = sum(key != other for _, b, key in hops for _, other in graph.neighbors(b, "out"))
+            counts = [(step.rows, step.tried) for step in match.steps]
+            self.assertEqual(counts, [(nodes, nodes), (len(hops), len(hops)), (paths, sum(ends))], context)
+            self.assertEqual(match.rows, paths, context)
+
+            text = write_query(generator.query())
+            want = answer(snapshot, text)
+            if isinstance(want, tuple):
+                kind: type[Exception] = want[0]
+                with self.assertRaises(kind) as caught:
+                    cg.explain(snapshot, text, run=True)
+                self.assertEqual(str(caught.exception), want[1], f"{context}\n{text}")
+                continue
+            planned = cg.explain(snapshot, text)
+            self.assertIsNone(planned.steps[-1].rows)
+            self.assertEqual(cg.explain(snapshot, text, run=True).steps[-1].rows, len(want), f"{context}\n{text}")
+            # What explaining needed is not there for the queries after it.
+            self.assertEqual(answer(snapshot, text), want, f"{context}\n{text}")
+            self.assertEqual(cg.explain(snapshot, text), planned, f"{context}\n{text}")
+
+    def follow(self, cases: int, *, failing: bool, limited: bool = False) -> collections.Counter[str]:
+        """Moves standing queries through random histories, and counts how they got to the answers.
+
+        With ``limited`` there is a row limit around what one of the versions needs."""
+        kinds: collections.Counter[str] = collections.Counter()
+        for seed in seeds(cases):
+            generator = Generator(random.Random(seed), failing=failing, maintained=limited)
             versions = history(generator, 6)
             text = fruitful(generator, versions[-1][0])
-            fresh = [answer(snapshot, text) for snapshot, _ in versions]
+            limit = None
+            if limited:
+                some = generator.rng.choice(versions)[0]
+                least = bisect.bisect_left(range(1000), True, key=lambda n: enough(some, text, n))
+                limit = max(least + generator.rng.choice([-1, 0, 0, 1, 4]), 0)
+            fresh = [answer(snapshot, text, limit) for snapshot, _ in versions]
             followed: list[cg.StandingQuery | None] = []
             for i, (snapshot, parent) in enumerate(versions):
                 policy = generator.rng.choice(["dynamic", "dynamic", "conservative"])
-                context = f"seed {seed}, version {i}, {policy}\n{text}"
+                context = f"seed {seed}, version {i}, {policy}, max_rows={limit}\n{text}"
                 before = followed[parent] if parent >= 0 else None
                 try:
                     if before is None:
-                        now = cg.standing_query(snapshot, text, policy=policy)  # type: ignore[arg-type]
+                        now = cg.standing_query(snapshot, text, policy=policy, max_rows=limit)  # type: ignore[arg-type]
                     else:
                         now = before.with_policy(policy).at(snapshot)  # type: ignore[arg-type]
                 except cg.ChronographError as e:
@@ -158,12 +232,64 @@ class AgainstTheGuide(unittest.TestCase):
                     old, new = (collections.Counter(fresh[k]) for k in (j, i))
                     self.assertEqual(collections.Counter(exact(delta.added.rows)), new - old, context)
                     self.assertEqual(collections.Counter(exact(delta.removed.rows)), old - new, context)
+        return kinds
+
+    def test_standing_queries_follow_random_histories(self) -> None:
+        kinds = self.follow(500, failing=False)
         self.assertGreater(kinds["incremental"], kinds["rebuild"], kinds)
+
+    def test_standing_queries_raise_the_errors_of_fresh_ones(self) -> None:
+        kinds = self.follow(2000, failing=True)
+        self.assertTrue(kinds["error"] and kinds["incremental"], kinds)
+
+    def test_standing_queries_with_a_row_limit_follow_random_histories(self) -> None:
+        kinds = self.follow(1000, failing=False, limited=True)
+        self.assertGreater(kinds["incremental"], kinds["not maintained"], kinds)
+        self.assertTrue(kinds["error"] and kinds["not maintained"], kinds)
+
+    def test_standing_queries_are_maintained_exactly_within_the_row_limit(self) -> None:
+        kinds: collections.Counter[str] = collections.Counter()
+        for seed in seeds(500):
+            generator = Generator(random.Random(seed), exhaustive=True, maintained=True)
+            versions = history(generator, 6)
+            clauses = generator.query()
+            text = write_query(clauses)
+            peaks = []
+            try:
+                for snapshot, _ in versions:
+                    model = Model(content(snapshot))
+                    model.rows(clauses, [{}])
+                    peaks.append(model.peak_rows)
+            except QueryError:
+                continue
+            # (Not 0: an aggregate of no rows gives a row, which counts here even if a SKIP drops it.)
+            limit = max(generator.rng.choice(peaks), 1)
+            followed: list[cg.StandingQuery | None] = []
+            for i, (snapshot, parent) in enumerate(versions):
+                context = f"seed {seed}, version {i}, max_rows={limit}, needed: {peaks}\n{text}"
+                before = followed[parent] if parent >= 0 else None
+                try:
+                    if before is None:
+                        now = cg.standing_query(snapshot, text, policy="dynamic", max_rows=limit)
+                    else:
+                        now = before.at(snapshot)
+                except cg.LimitExceededError:
+                    self.assertGreater(peaks[i], limit, context)
+                    followed.append(None)
+                    kinds["error"] += 1
+                    continue
+                self.assertLessEqual(peaks[i], limit, context)
+                self.assertTrue(now.maintained, context)
+                self.assertEqual(exact(now.result.rows), answer(snapshot, text), context)
+                followed.append(now)
+                kinds[now.mode] += 1
+        self.assertGreater(kinds["incremental"], kinds["rebuild"], kinds)
+        self.assertTrue(kinds["error"], kinds)
 
     def test_histories_are_the_answers_of_every_version(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()
         for seed in seeds(500):
-            generator = Generator(random.Random(seed))
+            generator = Generator(random.Random(seed), failing=seed % 2 == 1)
             versions = [snapshot for snapshot, _ in history(generator, generator.rng.randint(1, 8), branches=False)]
             text = fruitful(generator, versions[-1])
             answers = [answer(snapshot, text) for snapshot in versions]

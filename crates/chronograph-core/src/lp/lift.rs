@@ -186,7 +186,7 @@ impl Coefficient for BigInt {
 const SHORT_SUM: u64 = 62;
 
 /// A basis of a form whose rows are multiplied by what makes their coefficients integers.
-struct Lifting<'a> {
+pub(super) struct Lifting<'a> {
     form: &'a Form<Rational>,
     basis: &'a LpBasis,
     /// The factor of every row, and the coefficients of all structural columns times it. The logical
@@ -204,7 +204,7 @@ struct Lifting<'a> {
 
 impl<'a> Lifting<'a> {
     /// `None` if the basis is singular modulo `P` or none at all.
-    fn new(form: &'a Form<Rational>, basis: &'a LpBasis) -> Option<Self> {
+    pub(super) fn new(form: &'a Form<Rational>, basis: &'a LpBasis) -> Option<Self> {
         let m = form.sizes()[1];
         let (rows, values) = form.entries();
         let ticker = Ticker::new();
@@ -291,6 +291,11 @@ impl<'a> Lifting<'a> {
             lifting.words = Some(lifting.value.iter().map(word).collect());
         }
         Some(lifting)
+    }
+
+    /// The basic variable of every row.
+    pub(super) fn head(&self) -> &[Var] {
+        &self.head
     }
 
     /// The scaled entries of structural column `j`.
@@ -435,6 +440,43 @@ impl<'a> Lifting<'a> {
         let b = Fractions::new(b.iter());
         let mut x = self.solve(&b.numerators, transposed);
         x.denominator = &x.denominator * &b.denominator;
+        x
+    }
+
+    /// The same for the basis as it is, without the factors of the rows.
+    pub(super) fn solve_unscaled(
+        &mut self,
+        mut b: Vec<Rational>,
+        transposed: bool,
+    ) -> Vec<Rational> {
+        let factor = |s: &BigInt| Rational::from(s.clone());
+        let logical = |v: &Var, x: &mut Rational, scale: &[BigInt]| {
+            if v.side() == 1 && !x.is_zero() {
+                *x = &*x / &factor(&scale[v.index()]);
+            }
+        };
+        let rows = |x: &mut [Rational], scale: &[BigInt]| {
+            for (x, s) in x.iter_mut().zip(scale).filter(|(_, s)| !s.is_one()) {
+                *x = &*x * &factor(s);
+            }
+        };
+        if transposed {
+            for (v, b) in self.head.iter().zip(&mut b) {
+                logical(v, b, &self.scale);
+            }
+        } else {
+            rows(&mut b, &self.scale);
+        }
+        let x = self.solve_rational(&b, transposed);
+        let numerators = x.numerators.into_iter();
+        let mut x: Vec<Rational> = numerators.map(|n| fraction_of(n, &x.denominator)).collect();
+        if transposed {
+            rows(&mut x, &self.scale);
+        } else {
+            for (v, x) in self.head.iter().zip(&mut x) {
+                logical(v, x, &self.scale);
+            }
+        }
         x
     }
 

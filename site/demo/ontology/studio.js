@@ -69,9 +69,32 @@ export const FORMATS = [
   { id: "trig", name: "TriG", ending: "trig", type: "application/trig" },
   { id: "ntriples", name: "N-Triples", ending: "nt", type: "application/n-triples" },
   { id: "nquads", name: "N-Quads", ending: "nq", type: "application/n-quads" },
+  { id: "rdfxml", name: "RDF/XML", ending: "rdf", type: "application/rdf+xml" },
+  { id: "jsonld", name: "JSON-LD", ending: "jsonld", type: "application/ld+json" },
 ];
 
 const clock = () => globalThis.performance.now();
+
+// Structured clone keeps shared references, Maps, Sets and BigInts, but not the
+// prototype that distinguishes a Float64 from a map with a field called "value".
+export function pack(message) {
+  const floats = [];
+  const seen = new Set();
+  function visit(x) {
+    if (!x || typeof x !== "object" || seen.has(x)) return;
+    seen.add(x);
+    if (x instanceof Float64) floats.push(x);
+    else if (x instanceof Map || x instanceof Set) x.forEach(visit);
+    else for (const value of Object.values(x)) visit(value);
+  }
+  visit(message);
+  return { message, floats };
+}
+
+export function unpack({ message, floats }) {
+  for (const value of floats) Object.setPrototypeOf(value, Float64.prototype);
+  return message;
+}
 
 /** Runs `fn` and returns `[result, milliseconds]`. */
 export function timed(fn, now = clock) {
@@ -441,6 +464,20 @@ export function parseParams(text) {
   return params;
 }
 
+/** Parameters for SPARQL, where each value is an RDF term. A string is the node ID of one; integers,
+ * floats and booleans become an `xsd:integer`, `xsd:double` and `xsd:boolean`. */
+function rdfParams(params) {
+  const typed = (text, datatype) => `"${text}"^^<${XSD}${datatype}>`;
+  const term = (name, x) => {
+    if (typeof x === "string") return x;
+    if (typeof x === "boolean") return typed(x, "boolean");
+    if (typeof x === "bigint" || (Number.isInteger(x) && !Object.is(x, -0))) return typed(BigInt(x), "integer");
+    if (typeof x === "number" || x instanceof Float64) return typed(canonicalDouble(Number(x)), "double");
+    throw new Error(`the parameter ${name} is ${x === null ? "null" : Array.isArray(x) ? "a list" : "an object"}, which is no RDF term: use a string with a node ID, a number or a boolean`);
+  };
+  return Object.fromEntries(Object.entries(params).map(([name, x]) => [name, term(name, x)]));
+}
+
 /** Whether the engine knows operation `op` (an unknown operation is a RequestError that says so;
  * any other answer, such as a missing field, means the operation exists). */
 export function engineSupports(cg, op) {
@@ -502,7 +539,7 @@ export const QUERY_BACKENDS = [
     unavailable: "This build of the engine has no sparql_query operation.",
     examples: sparqlExamples,
     run(cg, snapshot, text, params = {}) {
-      const out = cg.call("sparql_query", { snapshot, query: text, params });
+      const out = cg.call("sparql_query", { snapshot, query: text, params: rdfParams(params) });
       if (typeof out.boolean === "boolean") return { columns: ["ASK"], rows: [[out.boolean]] };
       if (Array.isArray(out.triples)) return { columns: ["subject", "predicate", "object"], rows: out.triples };
       const vars = out.head?.vars ?? [];
@@ -511,8 +548,8 @@ export const QUERY_BACKENDS = [
       const value = (solution, name) => (Object.hasOwn(solution, name) ? termOfBinding(solution[name]) : null);
       return { columns: vars, rows: (out.results?.bindings ?? []).map((solution) => vars.map((name) => value(solution, name))) };
     },
-    update(cg, parent, text, message) {
-      return cg.call("sparql_update", { parent, update: text, message });
+    update(cg, parent, text, message, params = {}) {
+      return cg.call("sparql_update", { parent, update: text, message, params: rdfParams(params) });
     },
   },
 ];
@@ -573,6 +610,7 @@ export class Studio {
   /** `bundle` is the manifest (`bundle.json`) plus `texts`, the four documents by name. */
   constructor(cg, bundle, { now = clock } = {}) {
     this.cg = cg;
+    this.discarded = 0;
     this.bundle = bundle;
     this.m = bundle.manifest;
     this.now = now;
@@ -735,6 +773,7 @@ export class Studio {
 
   /** Releases what was prepared for a version that will not be published. */
   discard(rec) {
+    this.discarded++;
     this.cg.release([rec.snapshot], INDEXES.filter((name) => rec[name]).map((name) => rec[name].index));
   }
 
@@ -909,8 +948,8 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
   }
 
   /** Precision, recall and F1 of a version's alignment against the reference. */
-  evaluate(version) {
-    const found = this.alignmentOf(version).map(correspondence);
+  evaluate(version, held = this.alignmentOf(version)) {
+    const found = held.map(correspondence);
     return this.cg.call("ontology_evaluate", { found, reference: this.reference });
   }
 
@@ -1044,7 +1083,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
       const unsure = held.filter((c) => c.sure === null).length;
       return { ...result, alignment: result.alignment.map((c) => rows.get(keyOf(c))), unsure, ms, version };
     } finally {
-      this.cg.release([scratch.snapshot]);
+      this.discard(scratch);
     }
   }
 
@@ -1090,8 +1129,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
   /** Commits step `index` of a curator's scenario on their branch (started at main's head): what is left to do
    * there, for the branch can have started from a version into which another curator has brought the same
    * change. */
-  applyStep(curator, index) {
-    const step = this.m.scenario[curator][index];
+  applyStep(curator, index, step = this.m.scenario[curator][index]) {
     const starts = !this.branches.has(curator);
     if (starts) this.branch(curator);
     try {
@@ -1296,14 +1334,14 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     this.result = null;
   }
 
-  /** Applies an update request (SPARQL Update) to the head of `branch` as one commit: the new
-   * version with the request's `operations`, `deleted` and `inserted` quads. Nothing changes when
+  /** Applies an update request (SPARQL Update) with its parameters to the head of `branch` as one commit: the
+   * new version with the request's `operations`, `deleted` and `inserted` quads. Nothing changes when
    * the request fails. */
-  update(backendId, branch, text, message = "SPARQL update") {
+  update(backendId, branch, text, message = "SPARQL update", params = {}) {
     const backend = QUERY_BACKENDS.find((b) => b.id === backendId);
     if (!backend?.update) throw new Error(`${backendId} has no updates here`);
     const parent = this.head(branch);
-    const [summary, ms] = timed(() => backend.update(this.cg, parent.snapshot, text, message), this.now);
+    const [summary, ms] = timed(() => backend.update(this.cg, parent.snapshot, text, message, params), this.now);
     const rec = this.adopt(summary, parent, { branch, kind: "update" });
     rec.update = { operations: summary.operations, deleted: summary.deleted, inserted: summary.inserted, ms };
     return rec;
@@ -1314,14 +1352,25 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     return this.cg.call("explain", { index: result.index, relation: result.relation, fact });
   }
 
-  /** Watches a Cypher query: a standing query on the head of `branch` that every later commit on
+  queryHistory(backend, version, query, params = {}) {
+    if (backend !== "cypher" && backend !== "sparql") throw new Error(`${backend} has no query history here`);
+    const snapshot = this.record(version).snapshot;
+    const rdf = backend === "sparql";
+    const history = this.cg.call(rdf ? "sparql_query_history" : "query_history", { snapshot, query, params: rdf ? rdfParams(params) : params, ...(!rdf && { typed: true }) });
+    return { ...history, version, query, rdf };
+  }
+
+  /** Watches a Cypher or SPARQL query: a standing query on the head of `branch` that every later commit on
    * the branch moves with index_at, recording the rows each commit adds and removes. It takes the
    * place of the query watched before. */
-  startWatch(branch, text, params = {}) {
+  startWatch(branch, text, params = {}, backend = "cypher") {
+    if (backend !== "cypher" && backend !== "sparql") throw new Error(`${backend} has no standing queries here`);
     const head = this.head(branch);
-    const index = this.cg.call("index", { snapshot: head.snapshot, kind: "standing_query", query: text, params, policy: "dynamic" });
+    const rdf = backend === "sparql";
+    const kind = rdf ? "standing_sparql" : "standing_query";
+    const index = this.cg.call("index", { snapshot: head.snapshot, kind, query: text, params: rdf ? rdfParams(params) : params, policy: "dynamic" });
     this.stopWatch();
-    this.watch = { branch, text, params, index, version: head.version, feed: [] };
+    this.watch = { branch, text, params, rdf, index, version: head.version, feed: [] };
     return this.watch;
   }
 
@@ -1347,9 +1396,9 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     let literals = [];
     try {
       // A row that is gone may name a node that is gone too.
-      literals = [...this.literalsIn(changes.added, rec.snapshot), ...this.literalsIn(changes.removed, this.record(w.version).snapshot)];
+      literals = [...this.literalsIn(changes.added, rec.snapshot, w.rdf), ...this.literalsIn(changes.removed, this.record(w.version).snapshot, w.rdf)];
     } catch {}
-    w.feed.push({ version: rec.version, from: w.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes, literals: new Set(literals) });
+    w.feed.push({ version: rec.version, from: w.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes, rdf: w.rdf, literals: new Set(literals) });
     this.cg.release([], [w.index.index]);
     w.index = moved;
     w.version = rec.version;
@@ -1361,7 +1410,16 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     this.stopped = null;
   }
 
-  // ------------------------------------------------------------ export
+  // ------------------------------------------------------------ import and export
+
+  /** Adds a document to the head of `branch`. The record has what the document says that RDF cannot:
+   * `dropped`, the first 100 omissions, and `dropped_count`, all of them. */
+  importText(branch, data, format = "turtle") {
+    const parent = this.head(branch);
+    const message = `Import ${FORMATS.find((f) => f.id === format)?.name ?? format}`;
+    const summary = this.cg.call("rdf_append", { parent: parent.snapshot, data, format, message, dropped: "collect" });
+    return this.adopt(summary, parent, { branch, kind: "import" });
+  }
 
   /** A version as RDF text, optionally with the reasoner's entailments, marked `attr:inferred`. The counts
    * are those of the text in any format (`TEXT_COUNTS`); `kept` is how many triples the version counts,
@@ -1379,7 +1437,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
       const { triples, provenance, marked } = TEXT_COUNTS;
       return { data, ms, triples: count(triples), kept, provenance: count(provenance), marked: count(marked), format, inferred };
     } finally {
-      if (made) this.cg.release([made.snapshot]);
+      if (made) this.discard(made);
     }
   }
 

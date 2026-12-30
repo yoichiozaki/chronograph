@@ -46,7 +46,7 @@ use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use crate::attrs::{Attrs, Value, check_value, empty_attrs};
+use crate::attrs::{Attrs, MAX_VALUE_DEPTH, Value, check_attribute, empty_attrs};
 use crate::bulk::Content;
 use crate::cancel::{self, Ticker};
 use crate::diff::GraphDiff;
@@ -288,7 +288,12 @@ where
 {
     let mut out = Attrs::new();
     for (k, value) in attrs {
-        check_value(&value)?;
+        // The record and its attributes map take two levels.
+        check_attribute(
+            &value,
+            MAX_VALUE_DEPTH - 2,
+            "the attributes of a parallel edge",
+        )?;
         let k = k.as_ref();
         if out.insert(k.into(), value).is_some() {
             return Err(Error::DuplicateAttribute {
@@ -508,10 +513,8 @@ impl Graph {
                     pair.add(edge.key.clone(), edge.record.clone());
                 }
             } else {
-                let value = record(weight, attrs);
-                check_value(&value)?;
                 keys.push(key.into());
-                pair.add(keys[i].clone(), value);
+                pair.add(keys[i].clone(), record(weight, attrs));
             }
         }
         self.edit(|g| g.apply_pairs(batch.pairs, &names));
@@ -675,7 +678,6 @@ impl Graph {
             });
         }
         let value = record(weight, collect_attrs(attrs, u, v)?);
-        check_value(&value)?;
         self.unlocked(|g| {
             g.set_edge_attr(u, v, key, value)?;
             g.refresh_projection(u, v)

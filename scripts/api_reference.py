@@ -50,12 +50,13 @@ class Module:
 
 def _items(text: str) -> Iterator[tuple[str | None, str, str, str, str]]:
     """``(owner, kind, name, attributes, doc)`` of the functions and structs of a file, where the
-    owner is the type of the ``#[pymethods]`` block around a method."""
+    owner is the type of the ``#[pymethods]`` block around a method, or ``$index`` for a shared method."""
     doc: list[str] = []
     attributes = ""
     depth = 0
     owner: str | None = None
-    for line in text.splitlines():
+    lines = iter(text.splitlines())
+    for line in lines:
         stripped = line.strip()
         if depth:
             attributes += " " + stripped
@@ -70,8 +71,17 @@ def _items(text: str) -> Iterator[tuple[str | None, str, str, str, str]]:
         else:
             if m := re.match(r"impl (\w+) \{$", line):
                 owner = m[1] if "pymethods" in attributes else None
+            elif stripped == "impl $index {":
+                owner = "$index"
+            elif stripped.endswith("incremental::index_methods! {"):
+                # The first argument names the class. Each invocation documents its own
+                # with_policy and at; the macro supplies the common getters.
+                owner = next(lines).partition(",")[0].strip()
+                yield None, "index", owner, "", ""
             elif line == "}":
                 owner = None
+            elif owner and stripped in ("with_policy;", "at;"):
+                yield owner, "fn", stripped[:-1], attributes, "\n".join(doc).strip()
             elif m := re.match(r"(?:pub(?:\([a-z]+\))? )?(fn|struct) (\w+)", stripped):
                 yield owner, m[1], m[2], attributes, "\n".join(doc).strip()
             elif doc and (m := re.fullmatch(r"(\w+)(?:\(.*\)|,)?", stripped)):
@@ -83,6 +93,8 @@ def _items(text: str) -> Iterator[tuple[str | None, str, str, str, str]]:
 def rust_docs() -> dict[str, str]:
     """Descriptions by Python name: ``function``, ``Class`` and ``Class.method``."""
     out: dict[str, str] = {}
+    shared: dict[str, str] = {}
+    indexes: set[str] = set()
     for file in sorted(BINDINGS.rglob("*.rs")):
         classes: dict[str, str] = {}
         text = file.read_text(encoding="utf-8")
@@ -99,10 +111,15 @@ def rust_docs() -> dict[str, str]:
                 continue
             renamed = re.search(r'name = "(\w+)"', attributes)
             shown = registered.get(name) or (renamed[1] if renamed else name)
-            if owner is not None:
+            if owner == "$index":
+                shared[shown] = doc
+            elif owner is not None:
                 out[f"{classes.get(owner, owner.removeprefix('Py'))}.{shown}"] = doc
             elif "pyfunction" in attributes:
                 out[shown] = doc
+        indexes.update(classes[name] for _, kind, name, _, _ in items if kind == "index")
+    for index in indexes:
+        out.update((f"{index}.{name}", doc) for name, doc in shared.items())
     return out
 
 
@@ -482,7 +499,7 @@ def links_of(modules: Iterable[Module], module: Module) -> dict[str, str]:
             if other.name in ("chronograph", module.name):
                 out[e.name] = target
                 for m in e.members:
-                    out[f"{e.name}.{m.name}"] = target
+                    out[f"{e.name}.{m.name}"] = f"{target}.{m.name}"
         for name in other.aliases if other.name == module.name else ():
             out.setdefault(name, f"#type-{name}")
     return out

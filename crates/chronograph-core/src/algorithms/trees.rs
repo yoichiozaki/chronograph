@@ -4,6 +4,7 @@
 
 use super::components::weak_components;
 use super::determinant::{Arcs, arborescences};
+use super::disjoint::Dsu;
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search};
 use super::{require_directed, require_nodes, require_undirected, square};
@@ -40,29 +41,6 @@ pub fn is_branching(snapshot: &Snapshot) -> Result<bool> {
     let g = snapshot.frozen();
     require_directed(&g)?;
     Ok(is_forest(snapshot)? && (0..g.n()).all(|v| g.inc(v).len() <= 1))
-}
-
-struct Dsu(Vec<usize>);
-
-impl Dsu {
-    fn new(n: usize) -> Self {
-        Dsu((0..n).collect())
-    }
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.0[x] != x {
-            self.0[x] = self.0[self.0[x]];
-            x = self.0[x];
-        }
-        x
-    }
-    fn union(&mut self, a: usize, b: usize) -> bool {
-        let (a, b) = (self.find(a), self.find(b));
-        if a == b {
-            return false;
-        }
-        self.0[a.max(b)] = a.min(b);
-        true
-    }
 }
 
 fn to_weighted(g: &Frozen, edges: Vec<(usize, usize, u64)>) -> Vec<WeightedEdge> {
@@ -311,22 +289,34 @@ fn edmonds(n: usize, root: usize, arcs: &[(usize, usize, i128)]) -> Option<Vec<u
     Some(out)
 }
 
-fn arborescence(g: &Frozen, maximize: bool) -> Result<Vec<WeightedEdge>> {
+fn arborescence(g: &Frozen, root: Option<&str>, maximize: bool) -> Result<Vec<WeightedEdge>> {
     let n = g.n();
+    let root = root.map(|r| g.index(r)).transpose()?;
     let edges: Vec<(usize, usize, u64)> = g.edge_list();
     let top: i128 = edges
         .iter()
         .map(|&(_, _, w)| i128::from(w))
         .max()
         .unwrap_or(0);
+    let cost = |w: u64| {
+        let w = i128::from(w);
+        if maximize { top - w } else { w }
+    };
+    if let Some(root) = root {
+        let arcs: Vec<(usize, usize, i128)> =
+            edges.iter().map(|&(u, v, w)| (u, v, cost(w))).collect();
+        let chosen = edmonds(n, root, &arcs)
+            .ok_or_else(|| Error::NotConnected("the root does not reach every node".into()))?;
+        return Ok(to_weighted(
+            g,
+            chosen.into_iter().map(|i| edges[i]).collect(),
+        ));
+    }
     // Super root n: an arc n -> v costs more than any arborescence of the graph itself, so an
     // optimum uses exactly one of them whenever a spanning arborescence exists.
     let big = (n as i128 + 1) * (top + 1);
     let mut arcs: Vec<(usize, usize, i128)> = (0..n).map(|v| (n, v, big)).collect();
-    arcs.extend(edges.iter().map(|&(u, v, w)| {
-        let w = i128::from(w);
-        (u, v, if maximize { top - w } else { w })
-    }));
+    arcs.extend(edges.iter().map(|&(u, v, w)| (u, v, cost(w))));
     let chosen = edmonds(n + 1, n, &arcs).unwrap_or_default();
     if chosen.iter().filter(|&&i| i < n).count() != 1 || n == 0 {
         return Err(Error::InvalidArgument(
@@ -341,28 +331,39 @@ fn arborescence(g: &Frozen, maximize: bool) -> Result<Vec<WeightedEdge>> {
     Ok(to_weighted(g, picked))
 }
 
-/// Minimum-weight spanning arborescence of a directed graph (Chu–Liu/Edmonds over every
-/// root), as `(u, v, weight)` sorted. `InvalidArgument` if none exists.
-pub fn minimum_spanning_arborescence(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>> {
+/// Minimum-weight spanning arborescence of a directed graph (Chu–Liu/Edmonds), as
+/// `(u, v, weight)` sorted: over every root (`InvalidArgument` if none exists), or the one of
+/// least weight from `root` (`NotConnected` if it does not reach every node).
+pub fn minimum_spanning_arborescence(
+    snapshot: &Snapshot,
+    root: Option<&str>,
+) -> Result<Vec<WeightedEdge>> {
     let g = snapshot.frozen();
     require_directed(&g)?;
-    arborescence(&g, false)
+    arborescence(&g, root, false)
 }
 
-/// Maximum-weight spanning arborescence of a directed graph. `InvalidArgument` if none exists.
-pub fn maximum_spanning_arborescence(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>> {
+/// Maximum-weight spanning arborescence of a directed graph, over every root or from `root`, with
+/// the errors of [`minimum_spanning_arborescence`].
+pub fn maximum_spanning_arborescence(
+    snapshot: &Snapshot,
+    root: Option<&str>,
+) -> Result<Vec<WeightedEdge>> {
     let g = snapshot.frozen();
     require_directed(&g)?;
-    arborescence(&g, true)
+    arborescence(&g, root, true)
 }
 
 /// Maximum-weight branching of a directed graph (Edmonds): a forest of arborescences with the
-/// largest total weight. Edges of weight 0 are never needed and are left out.
-pub fn maximum_branching(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>> {
+/// largest total weight, with `root` the largest one in which no edge enters that node. It need
+/// not reach every node. Edges of weight 0 are never needed and are left out.
+pub fn maximum_branching(snapshot: &Snapshot, root: Option<&str>) -> Result<Vec<WeightedEdge>> {
     let g = snapshot.frozen();
     require_directed(&g)?;
     let n = g.n();
-    let edges = g.edge_list();
+    let root = root.map(|r| g.index(r)).transpose()?;
+    let mut edges = g.edge_list();
+    edges.retain(|&(_, v, _)| Some(v) != root);
     // Super root n with free arcs to every node; minimizing -w picks the heaviest branching.
     let mut arcs: Vec<(usize, usize, i128)> = (0..n).map(|v| (n, v, 0)).collect();
     arcs.extend(edges.iter().map(|&(u, v, w)| (u, v, -i128::from(w))));

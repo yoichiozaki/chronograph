@@ -3,43 +3,31 @@
 
 Version control compares and merges lines. The lines of a graph can come in any order, two that are next to
 each other need not have anything to do with one another, and one that is fine on its own can need another one
-that is gone. So these functions read the graphs, and compare and merge what they say. What is written in the
-end is the text that keeps most of what people have written, their order, layout and comments, among those
-that say what the merge says.
+that is gone. So these functions read the graphs, and compare and merge what they say. ``_layout.py`` finds the
+text for a merge.
 """
 
 from __future__ import annotations
 
-import codecs
-import html
 import json
-import re
-import subprocess
-import tempfile
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path, PurePath
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import chronograph as cg
-from chronograph import rdf, shacl
+from chronograph import _layout, rdf, shacl
+from chronograph._layout import REIFIES, Document, jsonld, nquads, prefixes
+from chronograph._native import _rdf_format
 from chronograph.rdf import Quad
 
 Favor = Literal["ours", "theirs", "union"]
 
 #: The first bytes of every snapshot file, and the name of their format here.
 _MAGIC, _SNAPSHOT = b"CHRGRAPH", "snapshot"
-#: The formats in which a ``#`` starts a comment and a statement ends with a dot.
-_STATEMENTS = ("ntriples", "nquads", "turtle", "trig")
-_REIFIES = rdf.RDF + "reifies"
-
-
-class Document(NamedTuple):
-    """A file with a graph, by the name that messages give it."""
-
-    name: str
-    data: bytes
-    format: str
+#: The formats of files, by the ends of their names.
+_FORMATS = {**rdf._EXTENSIONS, ".chrono": _SNAPSHOT}
 
 
 class Merged(NamedTuple):
@@ -54,31 +42,83 @@ class NoGraphError(cg.InvalidValueError):
 def read(path: str, name: str | None = None, format: str | None = None) -> Document:
     """The file at ``path``. Its format is that of its content, if that is a snapshot, or of its ``name``."""
     data, name = Path(path).read_bytes(), name or path
+    given = None if format is None else _rdf_format(format)
     if data.startswith(_MAGIC):
         return Document(name, data, _SNAPSHOT)
-    format = format or rdf._EXTENSIONS.get(PurePath(name).suffix.lower())
-    if format is None:
-        known = ", ".join(rdf._EXTENSIONS)
+    found = given or _FORMATS.get(PurePath(name).suffix.lower())
+    if found is None:
+        known = ", ".join(_FORMATS)
         raise cg.InvalidValueError(f"cannot tell the format of {name!r}: it is no snapshot file, and none of {known}")
-    return Document(name, data, format)
+    return Document(name, data, found)
 
 
-def _graph(document: Document, base: str | None, root: cg.Snapshot | None = None) -> cg.Snapshot:
+def jsonld_options(contexts: Iterable[str], expand_context: str | None, base: str | None) -> dict[str, Any]:
+    """The options for JSON-LD of :func:`chronograph.rdf.parse`: ``contexts`` from ``URL=FILE``, and
+    ``expand_context`` from the name of a file. What is wrong with them is an error here already, because a document
+    that cannot be read is taken for one that is no graph."""
+
+    def text(path: str) -> tuple[str, object]:
+        try:
+            content = Path(path).read_bytes().decode("utf-8-sig")
+            return content, json.loads(content)
+        except (ValueError, RecursionError) as exc:
+            raise cg.InvalidValueError(f"{path}: {exc}") from exc
+
+    found: dict[str, str] = {}
+    for given in contexts:
+        url, _, path = given.rpartition("=")
+        if not url or not path:
+            raise cg.InvalidValueError(f"--contexts takes URL=FILE, not {given!r}")
+        rdf.iri(url)
+        if url in found:
+            raise cg.InvalidValueError(f"--contexts has {url} twice")
+        found[url], value = text(path)
+        if not isinstance(value, dict) or "@context" not in value:
+            raise cg.InvalidValueError(f"{path}: a document with a JSON-LD context is an object with @context")
+    options: dict[str, Any] = {"contexts": found}
+    if expand_context is not None:
+        options["expand_context"], _ = text(expand_context)
+        try:
+            rdf.parse_dataset("{}", "jsonld", base=base, **options)
+        except cg.ChronographError as exc:
+            raise cg.InvalidValueError(f"{expand_context}: {exc}") from exc
+    return options
+
+
+def _graph(
+    document: Document, base: str | None, root: cg.Snapshot | None = None, *, for_git: bool = True
+) -> cg.Snapshot:
     """The graph in a document: a version of its own, or one that comes after ``root``, with which it can be
     compared and merged then."""
     try:
         if document.format != _SNAPSHOT:
             work = cg.Graph(directed=True, multigraph=True) if root is None else root.branch()
             # Git gives an empty file for one that is not there, which is no document in XML and JSON.
-            empty = not document.data.strip()
-            rdf.load_into(work, b"" if empty else document.data, "nquads" if empty else document.format, base=base)
+            empty = for_git and not document.data.strip()
+            reports: list[dict[str, str | int]] = []
+            rdf.load_into(
+                work,
+                b"" if empty else document.data,
+                "nquads" if empty else document.format,
+                base=base,
+                dropped=reports.append,
+                **({} if empty else document.options),
+            )
+            if reports:
+                first = reports[0]
+                noun = "statement" if first["count"] == 1 else "statements"
+                print(
+                    f"warning: {document.name}: dropped {first['count']} {noun}; "
+                    f"first at {first['line']}:{first['column']}: {first['reason']} {first['value']!r}",
+                    file=sys.stderr,
+                )
             return work.commit()
         own = cg.Snapshot.from_bytes(document.data)
         if root is None:
             return own
         work = root.branch()
         work.apply_diff(cg.diff_by_content(root, own))
-        return work.commit(own.message)
+        return work.commit(own.message, timestamp=None if for_git else own.timestamp)
     except cg.ChronographError as exc:
         raise NoGraphError(f"{document.name}: {exc}") from exc
 
@@ -86,70 +126,16 @@ def _graph(document: Document, base: str | None, root: cg.Snapshot | None = None
 # --- statements -------------------------------------------------------------------------------------
 
 
-def _prefixes(*documents: Document) -> dict[str, str]:
-    """The prefixes that the documents declare. The first one to use a name has it."""
-    found: dict[str, str] = {}
-    for document in documents:
-        try:
-            declared = [*_DECLARED[document.format](_decoded(document))] if document.format in _DECLARED else []
-        except ValueError:
-            continue  # it is no text, or no JSON: reading the graph says so
-        for name, namespace in declared:
-            try:
-                namespace = rdf.iri(namespace)
-                rdf.compact(namespace, {name: namespace})
-            except cg.InvalidValueError:
-                continue  # relative to a base, or a name that Turtle does not allow
-            found.setdefault(name, namespace)
-    return found
-
-
-def _declared_in_turtle(text: str) -> Iterator[tuple[str, str]]:
-    for block in _blocks(text)[0]:
-        if declared := re.match(r"@?prefix\s*([^\s:]*):\s*<([^>]*)>", block.statement, re.IGNORECASE):
-            yield declared[1], declared[2]
-
-
-def _declared_in_xml(text: str) -> Iterator[tuple[str, str]]:
-    entities = {name: one or other for name, one, other in _ENTITY.findall(text)}
-    for name, one, other in _XMLNS.findall(text):
-        yield name, html.unescape(re.sub(r"&([^;&\s]+);", lambda m: entities.get(m[1], m[0]), one or other))
-
-
-def _declared_in_json(text: str) -> Iterator[tuple[str, str]]:
-    def items(value: object) -> list[object]:
-        return value if isinstance(value, list) else [value]
-
-    for node in items(json.loads(text)):
-        for context in items(node.get("@context")) if isinstance(node, dict) else []:
-            for name, term in context.items() if isinstance(context, dict) else ():
-                # What JSON-LD takes for a prefix by itself, or is told to.
-                if isinstance(term, str) and term.endswith((*":/?#[]@",)):
-                    yield name, term
-                elif isinstance(term, dict) and term.get("@prefix") is True:
-                    yield name, str(term.get("@id"))
-
-
-_ENTITY = re.compile(r"""<!ENTITY\s+([^\s%]+)\s+(?:"([^"]*)"|'([^']*)')\s*>""")
-_XMLNS = re.compile(r"""\sxmlns(?::([^\s=]+))?\s*=\s*(?:"([^"]*)"|'([^']*)')""")
-_DECLARED: Mapping[str, Callable[[str], Iterator[tuple[str, str]]]] = {
-    "turtle": _declared_in_turtle,
-    "trig": _declared_in_turtle,
-    "rdfxml": _declared_in_xml,
-    "jsonld": _declared_in_json,
-}
-
-
-def _shown(node: str, prefixes: Mapping[str, str]) -> str:
+def _shown(node: str, known: Mapping[str, str]) -> str:
     """A term as a line of text has it."""
     term = rdf.term(node)
     if term.kind == "iri":
-        return rdf.compact(node, prefixes) or f"<{node}>"
+        return rdf.compact(node, known) or f"<{node}>"
     if term.kind == "triple":
-        parts = (_shown(part, prefixes) for part in (term.subject, term.predicate, term.object) if part is not None)
+        parts = (_shown(part, known) for part in (term.subject, term.predicate, term.object) if part is not None)
         return f"<<( {' '.join(parts)} )>>"
     if term.datatype is not None and term.language is None and term.datatype != rdf.XSD + "string":
-        return f"{node.rpartition('^^')[0]}^^{_shown(term.datatype, prefixes)}"
+        return f"{node.rpartition('^^')[0]}^^{_shown(term.datatype, known)}"
     return node
 
 
@@ -162,13 +148,13 @@ def _quads(graph: cg.Snapshot) -> list[Quad]:
     return rdf.parse_dataset(rdf.serialize(graph, "nquads"), "nquads")
 
 
-def _text(graph: cg.Snapshot, format: str, prefixes: Mapping[str, str]) -> list[str]:
+def _text(graph: cg.Snapshot, format: str, known: Mapping[str, str]) -> list[str]:
     if format != _SNAPSHOT:
         terms: dict[str, str] = {}
 
         def show(node: str) -> str:
             if node not in terms:
-                terms[node] = _shown(node, prefixes)
+                terms[node] = _shown(node, known)
             return terms[node]
 
         return sorted(_line(quad, show) for quad in _quads(graph))
@@ -191,19 +177,36 @@ def _text(graph: cg.Snapshot, format: str, prefixes: Mapping[str, str]) -> list[
     return lines
 
 
-def text(document: Document, *, base: str | None = None, compact: bool = False) -> list[str]:
+def text(document: Document, *, base: str | None = None, compact: bool = False, context: bool = False) -> list[str]:
     """What the graph says, a line per statement or element in a fixed order: equal for equal graphs. If
-    ``compact``, IRIs are written with the prefixes of the document, on which the lines depend then."""
-    prefixes = _prefixes(document) if compact else rdf.PREFIXES
-    return _text(_graph(document, base), document.format, prefixes)
+    ``compact``, IRIs are written with the prefixes of the document, on which the lines depend then.
+    ``context`` writes a JSON-LD document instead."""
+    if context:
+        if document.format != "jsonld":
+            raise cg.InvalidValueError("--context is for JSON-LD files")
+        return jsonld(_graph(document, base), document, base).removesuffix("\n").split("\n")
+    known = prefixes(document, base=base) if compact else rdf.PREFIXES
+    return _text(_graph(document, base), document.format, known)
 
 
 def diff(old: Document, new: Document, *, base: str | None = None) -> list[str]:
     """The lines of :func:`text` that only one of the two has, after ``-`` or ``+``."""
     if (old.format == _SNAPSHOT) != (new.format == _SNAPSHOT):
         raise cg.InvalidValueError(f"{old.name} and {new.name} are different kinds of graphs: only one holds RDF")
-    prefixes = _prefixes(new, old)
-    before, after = (set(_text(_graph(d, base), d.format, prefixes)) for d in (old, new))
+    known = prefixes(new, old, base=base)
+    before, after = (set(_text(_graph(d, base), d.format, known)) for d in (old, new))
+    return _changes(before, after)
+
+
+def snapshot_text(graph: cg.Snapshot) -> list[str]:
+    return _text(graph, _SNAPSHOT, {})
+
+
+def snapshot_diff(old: cg.Snapshot, new: cg.Snapshot) -> list[str]:
+    return _changes(set(snapshot_text(old)), set(snapshot_text(new)))
+
+
+def _changes(before: set[str], after: set[str]) -> list[str]:
     changes = [(line, "-") for line in before - after] + [(line, "+") for line in after - before]
     return [f"{sign} {line}" for line, sign in sorted(changes)]
 
@@ -223,14 +226,16 @@ def merge(
     """``ours`` with what ``theirs`` has changed since ``base``. What is in conflict is as in ``ours``, unless
     ``favor`` says otherwise: then it is no conflict."""
     if ours.format == _SNAPSHOT or theirs.format == _SNAPSHOT:
-        return _merge_snapshots(ours, base, theirs, favor)
-    prefixes = _prefixes(ours, theirs, base)
+        return _merge_snapshots(ours, base, theirs, favor, shapes)
+    known = prefixes(ours, theirs, base, base=iri)
     root = _graph(base, iri)
     left, right = _graph(ours, iri, root), _graph(theirs, iri, root)
     conflicts: list[str] = []
+    settled: dict[tuple[str, str, str | None] | Quad, Literal["ours", "theirs"]] = {}
+    winner: Literal["ours", "theirs"] = "theirs" if favor == "theirs" else "ours"
 
     def show(node: str) -> str:
-        return _shown(node, prefixes)
+        return _shown(node, known)
 
     def settle(conflict: cg.Conflict) -> Literal["ours", "theirs"]:
         assert conflict.edge is not None and conflict.key is not None
@@ -238,7 +243,8 @@ def merge(
         quad = Quad(conflict.edge[0], predicate, conflict.edge[1], graph or None)
         if favor in (None, "union"):
             conflicts.append(f"{_line(quad, show)[:-2]}: the two sides have changed what is said about this statement")
-        return "theirs" if favor == "theirs" else "ours"
+        settled[quad] = winner
+        return winner
 
     merged = cg.merge(left, right, implied_nodes=True, resolve=settle)
     if favor != "union":
@@ -246,6 +252,7 @@ def merge(
         for (subject, predicate, graph), was, mine, other in _rivals(root, left, right):
             keep, drop = (other, mine) if favor == "theirs" else (mine, other)
             lost += [Quad(subject, predicate, value, graph) for value in drop - keep]
+            settled[subject, predicate, graph] = winner
             if favor is None:
                 before, one, two = (", ".join(sorted(map(show, v))) or "no value" for v in (was, mine, other))
                 place = " ".join(show(part) for part in (subject, predicate, graph) if part is not None)
@@ -254,16 +261,21 @@ def merge(
             merged = _without(merged, lost, right if favor == "theirs" else left)
     if shapes is not None:
         conflicts += _violations(shapes, left, right, merged, show)
-    data = _document(merged, ours, base, theirs, prefixes, iri)
-    if conflicts and ours.format in _STATEMENTS:
-        data = "".join(f"# CONFLICT {line}\n" for line in conflicts).encode() + data
-    elif conflicts and ours.format == "rdfxml":
-        notes = "".join(f"<!-- CONFLICT {line.replace('--', '- -')} -->\n" for line in conflicts)
-        data = _encoded(_decoded(Document(ours.name, data, ours.format)).rstrip() + "\n" + notes, data)
-    return Merged(data, conflicts)
+    text = _layout.written(merged, ours, base, theirs, known, iri, settled, conflicts)
+    if text.anew:
+        print(f"{ours.name}: written anew: comments and layout are lost", file=sys.stderr)
+    return Merged(text.data, conflicts)
 
 
-def _merge_snapshots(ours: Document, base: Document, theirs: Document, favor: Favor | None) -> Merged:
+def merge_lines(ours: Document, base: Document, theirs: Document) -> Merged | None:
+    """What Git makes of the three files, or ``None`` if it cannot merge their lines."""
+    lines = None if ours.format == _SNAPSHOT else _layout.merge_lines(ours, base, theirs)
+    return None if lines is None else Merged(*lines)
+
+
+def _merge_snapshots(
+    ours: Document, base: Document, theirs: Document, favor: Favor | None, shapes: shacl.Shapes | None
+) -> Merged:
     if favor == "union":
         raise cg.InvalidValueError("--union is for RDF, where a property can have several values")
     kind = _graph(ours, None)
@@ -280,6 +292,16 @@ def _merge_snapshots(ours: Document, base: Document, theirs: Document, favor: Fa
         return "theirs" if favor == "theirs" else "ours"
 
     merged = cg.merge(left, right, kind.message, timestamp=kind.timestamp, resolve=settle)
+    if shapes is not None:
+        try:
+            rdf.quads(merged)
+            for node in merged.nodes():
+                rdf.term(node)
+        except cg.ChronographError as exc:
+            raise cg.InvalidValueError(
+                f"--shapes is for RDF, and the merged graph holds something else: {exc}"
+            ) from exc
+        conflicts += _violations(shapes, left, right, merged, lambda node: _shown(node, rdf.PREFIXES))
     return Merged(merged.to_bytes(), conflicts)
 
 
@@ -320,7 +342,7 @@ def _without(merged: cg.Snapshot, lost: list[Quad], winner: cg.Snapshot) -> cg.S
     quads, dropped = _quads(merged), set(lost)
     terms = {(rdf.triple_term(q.subject, q.predicate, q.object), q.graph) for q in lost}
     # What is said about a triple goes with it.
-    reifiers = {q.subject for q in quads if q.predicate == _REIFIES and (q.object, q.graph) in terms}
+    reifiers = {q.subject for q in quads if q.predicate == REIFIES and (q.object, q.graph) in terms}
     queue = [node for node in (*(q.object for q in lost), *reifiers) if node.startswith("_:")]
     of, uses = _by_subject(q for q in quads if q not in dropped)
     if queue:
@@ -335,7 +357,7 @@ def _without(merged: cg.Snapshot, lost: list[Quad], winner: cg.Snapshot) -> cg.S
             uses[q.object] -= 1
             queue += [q.object] if q.object.startswith("_:") else []
     work = merged.branch()
-    rdf.load_into(work, _nquads(q for q in quads if q not in dropped), "nquads")
+    rdf.load_into(work, nquads(q for q in quads if q not in dropped), "nquads")
     return work.commit()
 
 
@@ -358,14 +380,7 @@ def _said(node: str, of: Mapping[str, list[Quad]]) -> str:
         new = {q.object for q in own if q.object.startswith("_:")} - found
         found |= new
         todo += new
-    return rdf.canonicalize(_nquads(quads), "nquads")
-
-
-def _nquads(quads: Iterable[Quad]) -> str:
-    def full(node: str) -> str:
-        return node if node.startswith(("_:", '"', "<<(")) else f"<{node}>"
-
-    return "".join(_line(quad, full) + "\n" for quad in quads)
+    return rdf.canonicalize(nquads(quads), "nquads")
 
 
 def _violations(
@@ -388,205 +403,3 @@ def _violations(
             why = " ".join(rdf.term(r.messages[0]).value.split())
         out.append(f"{show(r.focus_node)}{f' {path}' if path else ''}: {why} (shape {show(r.source_shape)})")
     return out
-
-
-# --- writing ----------------------------------------------------------------------------------------
-
-
-_UTF16 = {codecs.BOM_UTF16_LE: "utf-16-le", codecs.BOM_UTF16_BE: "utf-16-be"}
-
-
-def _decoded(document: Document) -> str:
-    if document.format == "rdfxml" and document.data[:2] in _UTF16:
-        return document.data[2:].decode(_UTF16[document.data[:2]])
-    return document.data.decode("utf-8-sig")
-
-
-def _encoded(text: str, like: bytes) -> bytes:
-    """The text as bytes, in the encoding of a file: UTF-8, unless it begins with a mark of UTF-16."""
-    return like[:2] + text.encode(_UTF16[like[:2]]) if like[:2] in _UTF16 else text.encode()
-
-
-def _document(
-    merged: cg.Snapshot, ours: Document, base: Document, theirs: Document, prefixes: dict[str, str], iri: str | None
-) -> bytes:
-    """The merge as a text in the format of ``ours``: the first one that says it, of these: that of a side,
-    that of a merge of lines, that of a merge of statements, and one that is written anew."""
-    meant = rdf.canonicalize(merged)
-    ways: list[Callable[[], str | None]] = [lambda: _decoded(ours)]
-    if base.format == theirs.format == ours.format:
-        ways += [lambda: _decoded(theirs), lambda: _merged_lines(ours, base, theirs)]
-        if ours.format in _STATEMENTS:
-            ways.append(lambda: _merged_statements(merged, ours, base, theirs, prefixes, iri))
-    for way in ways:
-        try:
-            text = way()
-            data = b"" if text is None else _encoded(text, ours.data)
-            if text is not None and rdf.canonicalize(data, ours.format, base=iri) == meant:
-                return data
-        except (cg.ChronographError, UnicodeDecodeError):
-            continue  # it is no document at all
-    return rdf.serialize(merged, ours.format, prefixes=prefixes).encode()
-
-
-def merge_lines(ours: Document, base: Document, theirs: Document) -> Merged | None:
-    """What Git makes of the three texts, with its markers around conflicts, or ``None`` if there is no Git or no
-    text."""
-    if ours.format == _SNAPSHOT:
-        return None
-    with tempfile.TemporaryDirectory() as directory:
-        for name, document in (("ours", ours), ("base", base), ("theirs", theirs)):
-            Path(directory, name).write_bytes(document.data)
-        command = ["git", "merge-file", "-p", "-q", "ours", "base", "theirs"]
-        try:
-            done = subprocess.run(command, capture_output=True, cwd=directory)
-        except OSError:
-            return None
-    if done.returncode > 127:
-        return None
-    return Merged(done.stdout, ["lines between <<<<<<< and >>>>>>>"] * done.returncode)
-
-
-def _merged_lines(ours: Document, base: Document, theirs: Document) -> str | None:
-    merged = merge_lines(ours, base, theirs)
-    if merged is None or merged.conflicts:
-        return None
-    return _decoded(Document(ours.name, merged.data, ours.format))
-
-
-class _Block(NamedTuple):
-    """A statement at the top level of a document, with the comments before it and the rest of its line."""
-
-    before: str
-    statement: str
-
-    def __str__(self) -> str:
-        return self.before + self.statement
-
-
-_TOKEN = re.compile(
-    r"""(?P<space>\s+|\#[^\r\n]*)
-    |\"{3}(?:[^"\\]|\\.|"(?!""))*\"{3}|'{3}(?:[^'\\]|\\.|'(?!''))*'{3}|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'
-    |<[^<>\s]*>
-    |(?P<open>\{(?!\|))|(?P<close>(?<!\|)\})
-    |(?P<end>\.(?=[\s\#]|\Z))
-    |[^\s"'<{}.\#\\]+|\\.|.""",
-    re.DOTALL | re.VERBOSE,
-)
-#: What ends without a dot.
-_DIRECTIVE = re.compile(r"""prefix\s+[^\s:]*:\s*<[^>]*>|base\s*<[^>]*>|version\s+(?:"[^"]*"|'[^']*')""", re.IGNORECASE)
-_REST_OF_LINE = re.compile(r"[^\S\r\n]*(?:#[^\r\n]*)?(?:\r\n|\r|\n)?")
-
-
-def _blocks(text: str) -> tuple[list[_Block], str]:
-    """The statements at the top level of a document of :data:`_STATEMENTS`, and what comes after the last one."""
-    out: list[_Block] = []
-    at = start = depth = 0
-    begin: int | None = None
-    while m := _TOKEN.match(text, at):
-        at = m.end()
-        if m.lastgroup == "space":
-            continue
-        ended = False
-        if begin is None:
-            begin = m.start()
-            if directive := _DIRECTIVE.match(text, begin):
-                at, ended = directive.end(), True
-        if m.lastgroup == "open":
-            depth += 1
-        elif m.lastgroup == "close":
-            depth -= 1
-            ended = depth == 0
-        elif m.lastgroup == "end":
-            ended = depth == 0
-        if ended:
-            rest = _REST_OF_LINE.match(text, at)
-            at = rest.end() if rest else at
-            out.append(_Block(text[start:begin], text[begin:at]))
-            start, begin, depth = at, None, 0
-    return out, text[start:]
-
-
-def _is_directive(block: _Block) -> bool:
-    return block.statement.startswith("@") or _DIRECTIVE.match(block.statement) is not None
-
-
-def _head(block: _Block) -> str:
-    """What a statement is about: the prefix that it declares, its first term, or all of it if it begins with a
-    blank node without a label."""
-    if _is_directive(block):
-        declared = re.match(r"@?([a-z]+)\s*([^\s:<\"']*)", block.statement, re.IGNORECASE)
-        return f"{declared.group(1).lower()} {declared.group(2)}" if declared else block.statement
-    subject = re.match(r"<[^<>\s]*>|[^\s;,\[\]()<>\"']+", block.statement)
-    return subject.group() if subject else block.statement.strip()
-
-
-def _merged_statements(
-    merged: cg.Snapshot, ours: Document, base: Document, theirs: Document, prefixes: dict[str, str], iri: str | None
-) -> str | None:
-    """The statements of ``ours`` with those that ``theirs`` has changed. One that both have changed is written
-    anew, from what the merge says about its subject."""
-    texts = [_blocks(_decoded(document)) for document in (ours, base, theirs)]
-    counts = [Counter(map(_head, blocks)) for blocks, _ in texts]
-    often = {head for count in counts for head, n in count.items() if n > 1}
-
-    def named(blocks: list[_Block]) -> dict[str, _Block]:
-        heads = ((_head(block), block) for block in blocks)
-        return {block.statement.strip() if head in often else head: block for head, block in heads}
-
-    def directives(blocks: dict[str, _Block]) -> str:
-        return "".join(block.statement + "\n" for block in blocks.values() if _is_directive(block))
-
-    mine, was, other = (named(blocks) for blocks, _ in texts)
-    needed: dict[str, _Block] = {}  # the prefixes of the statements that are written anew
-    unknown = False
-
-    def anew(block: _Block, side: dict[str, _Block]) -> _Block:
-        nonlocal unknown
-        subjects = {q.subject for q in rdf.parse_dataset(directives(side) + block.statement, ours.format, base=iri)}
-        queue = {subject for subject in subjects if not subject.startswith("_:")}
-        if len(queue) != 1:
-            unknown = True
-            return block
-        about: list[Quad] = []
-        while queue:
-            about += (own := [q for q in quads if q.subject in queue])
-            queue = {q.object for q in own if q.object.startswith("_:")} - {q.subject for q in about}
-        if not about:
-            return _Block("", "")
-        blocks, _ = _blocks(rdf.serialize(rdf.parse(_nquads(about), "nquads"), ours.format, prefixes=prefixes))
-        needed.update((_head(b), b) for b in blocks if _is_directive(b))
-        return _Block(block.before, "".join(str(b) for b in blocks if not _is_directive(b)).lstrip("\r\n"))
-
-    quads = _quads(merged)
-    out: dict[str, _Block] = {}
-    for name, block in mine.items():
-        if name in other:
-            change = other[name]
-            if block == change or change == was.get(name):
-                out[name] = block
-            else:
-                out[name] = change if block == was.get(name) else anew(block, mine)
-        elif name not in was:
-            out[name] = block
-        elif block != was[name]:
-            out[name] = anew(block, mine)
-    names, at = list(out), 0
-    for name, block in other.items():
-        if name not in mine and (name not in was or block != was[name]):
-            # After the statement that it comes after, and what ours has added there.
-            while at < len(names) and names[at] not in was and names[at] not in other:
-                at += 1
-            names.insert(at, name)
-            out[name] = anew(block, other) if name in was else block
-        if name in out:
-            at = names.index(name) + 1
-    if unknown:
-        return None
-    parts = [str(out[name]) for name in names]
-    declared = [i for i, name in enumerate(names) if _is_directive(out[name])]
-    end = declared[-1] + 1 if declared else 0
-    parts[end:end] = [f"{block.statement.strip()}\n" for name, block in needed.items() if name not in out]
-    ends = [part if not part or part.endswith(("\n", "\r")) else part + "\n" for part in parts]
-    tails = [tail for _, tail in texts]
-    return "".join(ends) + (tails[2] if tails[0] == tails[1] else tails[0])

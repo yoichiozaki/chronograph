@@ -6,34 +6,14 @@ use std::collections::HashMap;
 use chronograph_core as core;
 use core::algorithms as alg;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyInt, PyString};
+use pyo3::types::{PyDict, PyInt, PyMapping, PyString};
 
-use super::advanced::mapping;
-use super::{Out, ToPy, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result};
+use super::{
+    Out, ToPy, edge_mapping, ids, node_mapping, number_of, one_or_many, opt_id, pair_refs, pairs,
+    refs, snapshot_result,
+};
 use crate::cancel::{Compute, dict};
-use crate::{IntoPyResult, PySnapshot, arg, check_id, extract_pair};
-
-macro_rules! plain {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g)).py()?.to_py(py)
-        }
-    };
-}
-
-macro_rules! infallible {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g))?.to_py(py)
-        }
-    };
-}
+use crate::{IntoPyResult, PySnapshot, arg, check_id, exc};
 
 macro_rules! with_nodes {
     ($(#[$doc:meta])* $name:ident, $arg:literal) => {
@@ -47,22 +27,6 @@ macro_rules! with_nodes {
             let g = snapshot.inner.clone();
             let v = ids(nodes, $arg)?;
             py.compute(move || alg::$name(&g, &refs(&v))).py()?.to_py(py)
-        }
-    };
-}
-
-macro_rules! weighted {
-    ($(#[$doc:meta])* $name:ident, $default:tt) => {
-        $(#[$doc])*
-        #[pyfunction]
-        #[pyo3(signature = (snapshot, *, weighted = $default))]
-        fn $name<'py>(
-            py: Python<'py>,
-            snapshot: PyRef<'_, PySnapshot>,
-            weighted: bool,
-        ) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g, weighted)).py()?.to_py(py)
         }
     };
 }
@@ -100,15 +64,13 @@ macro_rules! optional_node {
     };
 }
 
-/// A matching given as (u, v) pairs or as a dict {u: v} (both orientations collapse).
+/// A matching given as (u, v) pairs or as a mapping {u: v} (both orientations collapse).
 fn matching_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
-    if obj.is_instance_of::<PyDict>() {
+    if obj.cast::<PyMapping>().is_ok() {
         let mut seen = std::collections::BTreeSet::new();
-        mapping(obj, "a matching", |k, v| {
-            let (a, b) = (check_id(k, "u")?, check_id(&v, "v")?);
+        for (a, b) in node_mapping(obj, "matching", |_, v| check_id(&v, "v"))? {
             seen.insert(if a <= b { (a, b) } else { (b, a) });
-            Ok(())
-        })?;
+        }
         return Ok(seen.into_iter().collect());
     }
     pairs(obj)
@@ -244,7 +206,8 @@ pair_scores!(
     jaccard_coefficient
 );
 pair_scores!(
-    /// ``[(u, v, score)]``: Adamic-Adar index.
+    /// ``[(u, v, score)]``: Adamic-Adar index. A pair ``(u, u)`` raises ``InvalidValueError`` if ``u`` has a
+    /// neighbor of degree 1.
     adamic_adar_index
 );
 pair_scores!(
@@ -292,26 +255,32 @@ fn simrank_similarity<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, t) = (opt_id(source, "source")?, opt_id(target, "target")?);
-    for id in s.iter().chain(&t) {
-        if !g.has_node(id) {
-            return Err(crate::exc::NodeNotFoundError::new_err((id.clone(),)));
-        }
-    }
-    let all = py
+    let one = (s.is_some(), t.is_some());
+    let found = py
         .compute(move || {
-            alg::simrank_similarity(&g, importance_factor, max_iterations, tolerance, weighted)
+            alg::simrank_similarity_of(
+                &g,
+                s.as_deref(),
+                t.as_deref(),
+                importance_factor,
+                max_iterations,
+                tolerance,
+                weighted,
+            )
         })
         .py()?;
-    match (s, t) {
-        (None, None) => all.to_py(py),
-        (Some(s), None) => all[s.as_str()].to_py(py),
-        (Some(s), Some(t)) => all[s.as_str()][t.as_str()].to_py(py),
-        (None, Some(t)) => {
-            let col: alg::NodeMap<f64> = all
-                .iter()
-                .map(|(u, row)| (u.clone(), row[t.as_str()]))
-                .collect();
-            col.to_py(py)
+    match one {
+        (false, false) => found.to_py(py),
+        (true, false) => found.into_values().next().to_py(py),
+        (true, true) => found
+            .into_values()
+            .flat_map(|row| row.into_values())
+            .next()
+            .to_py(py),
+        (false, true) => {
+            let column = |(u, row): (_, alg::NodeMap<f64>)| Some((u, row.into_values().next()?));
+            let column: alg::NodeMap<f64> = found.into_iter().filter_map(column).collect();
+            column.to_py(py)
         }
     }
 }
@@ -366,25 +335,52 @@ fn numeric_assortativity_coefficient(
     snapshot: PyRef<'_, PySnapshot>,
     values: &Bound<'_, PyAny>,
 ) -> PyResult<f64> {
-    let mut integers = HashMap::new();
-    let map: HashMap<String, f64> = mapping(values, "values", |k, v| {
-        let id = check_id(k, "node")?;
-        let number = arg::read(&v, &"a value in values")?;
+    enum Measurement {
+        Integer(core::BigInt),
+        Float(f64),
+    }
+    let items = node_mapping(values, "values", |_, v| {
         if v.is_exact_instance_of::<PyInt>() {
-            integers.insert(id.clone(), crate::lp::int_to_big(&v)?);
+            crate::lp::int_to_big(&v).map(Measurement::Integer)
+        } else {
+            arg::read(&v, &"a value in values").map(Measurement::Float)
         }
-        Ok((id, number))
-    })?
-    .into_iter()
-    .collect();
+    })?;
+    let mut integers = HashMap::new();
+    let mut map = HashMap::new();
+    for (id, value) in items {
+        match value {
+            Measurement::Integer(x) => {
+                integers.insert(id, x);
+            }
+            Measurement::Float(x) => {
+                map.insert(id, x);
+            }
+        }
+    }
     let g = snapshot.inner.clone();
+    if map.is_empty() {
+        return py
+            .compute(move || {
+                known(&g, &integers)?;
+                Ok(alg::integer_assortativity_coefficient(&g, &integers))
+            })
+            .py();
+    }
+    for (id, x) in integers {
+        let value = x.to_f64();
+        if !value.is_finite() {
+            return Err(exc::LimitExceededError::new_err((
+                "a value in values must be in the range of a float",
+            )));
+        }
+        map.insert(id, value);
+    }
     py.compute(move || {
         known(&g, &map)?;
-        Ok(if integers.len() == map.len() {
-            alg::integer_assortativity_coefficient(&g, &integers)
-        } else {
-            alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied())
-        })
+        Ok(alg::numeric_assortativity_coefficient(&g, |id| {
+            map.get(id).copied()
+        }))
     })
     .py()
 }
@@ -398,16 +394,8 @@ fn attribute_assortativity_coefficient(
     labels: &Bound<'_, PyAny>,
 ) -> PyResult<f64> {
     let categories = PyDict::new(py);
-    let map: Vec<(String, usize)> = mapping(labels, "labels", |k, v| {
-        let next = categories.len();
-        let id = match categories.get_item(&v)? {
-            Some(c) => c.extract::<usize>()?,
-            None => {
-                categories.set_item(&v, next)?;
-                next
-            }
-        };
-        Ok((check_id(k, "node")?, id))
+    let map = node_mapping(labels, "labels", |_, v| {
+        number_of(&categories, &v, categories.len())
     })?;
     let map: HashMap<String, usize> = map.into_iter().collect();
     let g = snapshot.inner.clone();
@@ -734,20 +722,21 @@ optional_node!(
     source
 );
 
-/// Every simple path from ``source`` to ``target`` (a node or an iterable of nodes) with at most
-/// ``cutoff`` edges, in depth-first order.
+/// Simple paths from ``source`` to ``target`` (a node or an iterable of nodes) with at most
+/// ``cutoff`` edges, in depth-first order, stopping after ``limit`` paths (default: all).
 #[pyfunction]
-#[pyo3(signature = (snapshot, source, target, *, cutoff = None))]
+#[pyo3(signature = (snapshot, source, target, *, cutoff = None, limit = None))]
 fn all_simple_paths<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     source: &Bound<'_, PyAny>,
     target: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<usize>,
+    #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, t) = (check_id(source, "source")?, one_or_many(target, "target")?);
-    py.compute(move || alg::all_simple_paths(&g, &s, &refs(&t), cutoff))
+    py.compute(move || alg::all_simple_paths_with_limit(&g, &s, &refs(&t), cutoff, limit))
         .py()?
         .to_py(py)
 }
@@ -805,16 +794,35 @@ fn number_of_spanning_trees(
         .py()
 }
 
-plain!(
-    /// Minimum-weight spanning arborescence (Chu-Liu/Edmonds).
+macro_rules! rooted {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[pyfunction]
+        #[pyo3(signature = (snapshot, *, root = None))]
+        fn $name<'py>(
+            py: Python<'py>,
+            snapshot: PyRef<'_, PySnapshot>,
+            root: Option<&Bound<'_, PyAny>>,
+        ) -> Out<'py> {
+            let g = snapshot.inner.clone();
+            let r = opt_id(root, "root")?;
+            py.compute(move || alg::$name(&g, r.as_deref())).py()?.to_py(py)
+        }
+    };
+}
+
+rooted!(
+    /// Minimum-weight spanning arborescence (Chu-Liu/Edmonds), over every root or from ``root``
+    /// (NotConnectedError if it does not reach every node).
     minimum_spanning_arborescence
 );
-plain!(
-    /// Maximum-weight spanning arborescence.
+rooted!(
+    /// Maximum-weight spanning arborescence, over every root or from ``root``
+    /// (NotConnectedError if it does not reach every node).
     maximum_spanning_arborescence
 );
-plain!(
-    /// Maximum-weight branching (Edmonds).
+rooted!(
+    /// Maximum-weight branching (Edmonds), with ``root`` one in which no edge enters that node.
     maximum_branching
 );
 
@@ -879,7 +887,7 @@ macro_rules! matching_check {
 }
 
 matching_check!(
-    /// Whether ``matching`` (pairs or a dict) is a matching of the graph.
+    /// Whether ``matching`` (pairs or a mapping) is a matching of the graph.
     is_matching
 );
 matching_check!(
@@ -935,7 +943,8 @@ with_top!(
     bipartite_sets
 );
 with_top!(
-    /// Maximum-cardinality bipartite matching (Hopcroft-Karp) as ``(top, bottom)`` pairs.
+    /// Maximum-cardinality bipartite matching (Hopcroft-Karp) as ``(top, bottom)`` pairs. The smallest node
+    /// of each component is on top unless ``top_nodes`` says otherwise.
     hopcroft_karp_matching
 );
 
@@ -1005,10 +1014,20 @@ with_nodes!(
 // ---------------------------------------------------------------------------------------------
 // Cliques, coloring, covers
 
-plain!(
-    /// Every maximal clique, sorted.
-    find_cliques
-);
+/// Maximal cliques in lexicographic order (at most ``limit``).
+#[pyfunction]
+#[pyo3(signature = (snapshot, limit = None))]
+fn find_cliques<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    py.compute(move || alg::find_cliques_with_limit(&g, limit))
+        .py()?
+        .to_py(py)
+}
+
 plain!(
     /// One maximum clique, sorted.
     max_clique
@@ -1046,9 +1065,7 @@ fn is_proper_coloring(
     snapshot: PyRef<'_, PySnapshot>,
     coloring: &Bound<'_, PyAny>,
 ) -> PyResult<bool> {
-    let items: Vec<(String, usize)> = mapping(coloring, "coloring", |k, v| {
-        Ok((check_id(k, "node")?, arg::read(&v, &"a color")?))
-    })?;
+    let items = node_mapping(coloring, "coloring", |_, v| arg::read(&v, &"a color"))?;
     let g = snapshot.inner.clone();
     py.compute(move || {
         let refs: Vec<(&str, usize)> = items.iter().map(|(a, c)| (a.as_str(), *c)).collect();
@@ -1206,6 +1223,12 @@ source_sink!(
     maximum_flow
 );
 source_sink!(
+    /// ``(value, [(u, v, flow)], (source side, sink side))``: the results of maximum_flow and
+    /// minimum_cut from one computation.
+    maximum_flow_minimum_cut,
+    maximum_flow_minimum_cut
+);
+source_sink!(
     /// Value of a maximum flow.
     maximum_flow_value,
     maximum_flow_value
@@ -1279,15 +1302,9 @@ fn min_cost_flow<'py>(
     demand: &Bound<'_, PyAny>,
     capacity: Option<&Bound<'_, PyAny>>,
 ) -> Out<'py> {
-    let need: Vec<(String, i128)> = mapping(demand, "demand", |k, v| {
-        Ok((check_id(k, "node")?, arg::read(&v, &"a demand")?))
-    })?;
+    let need = node_mapping(demand, "demand", |_, v| arg::read(&v, &"a demand"))?;
     let entries: Vec<((String, String), u128)> = capacity
-        .map(|c| {
-            mapping(c, "capacity", |k, v| {
-                Ok((extract_pair(k)?, arg::read(&v, &"a capacity")?))
-            })
-        })
+        .map(|c| edge_mapping(c, "capacity", |v| arg::read(&v, &"a capacity")))
         .transpose()?
         .unwrap_or_default();
     let g = snapshot.inner.clone();
@@ -1549,6 +1566,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         k_truss,
         densest_subgraph,
         maximum_flow,
+        maximum_flow_minimum_cut,
         maximum_flow_value,
         minimum_cut,
         minimum_cut_value,

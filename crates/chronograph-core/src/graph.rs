@@ -9,6 +9,7 @@
 //! block list for a chunked one); every other node entry, bucket and block stays shared with
 //! the parent version.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,10 +25,11 @@ use crate::lookup::{self, Kind, Lookups};
 use crate::once::Once;
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sha256::{Sha256, hex};
+use crate::slots::{NodeRanks, PerNode, Slots};
 use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
 use crate::version::{
-    CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, Own, VersionId,
-    VersionMeta, is_descendant, kept_beyond, walk_back,
+    CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, Own, Tentative,
+    VersionId, VersionMeta, is_descendant, kept_beyond, walk_back,
 };
 
 /// Neighbor order used while merging a batch of edges into buckets (UTF-8 order of IDs, either
@@ -196,6 +198,10 @@ pub(crate) struct GraphState {
 }
 
 impl GraphState {
+    pub(crate) fn find(&self, symbols: &SymbolTable, id: &str) -> Option<Handle> {
+        symbols.lookup(id).filter(|&h| self.contains(h))
+    }
+
     /// Attributes of node `h`, if it has any.
     #[inline]
     pub(crate) fn node_attr_map(&self, h: Handle) -> Option<&Arc<Attrs>> {
@@ -265,8 +271,13 @@ impl GraphState {
     /// The nodes in ID order. `O(n log n)` comparisons on every call, of integer ranks
     /// instead of IDs when a rank table is available.
     pub(crate) fn sorted_nodes(&self, symbols: &SymbolTable, names: &NamesView) -> Vec<Handle> {
+        self.sorted_by(self.ranks(symbols, true), names)
+    }
+
+    /// [`GraphState::sorted_nodes`] with the rank table `ranks`, if there is one.
+    pub(crate) fn sorted_by(&self, ranks: Option<Arc<[u32]>>, names: &NamesView) -> Vec<Handle> {
         let mut nodes: Vec<Handle> = self.nodes.iter().map(|(h, _)| h as Handle).collect();
-        match self.ranks(symbols, true) {
+        match ranks {
             Some(ranks) => {
                 cancel::sort_by(&mut nodes, |&a, &b| {
                     #[cfg(test)]
@@ -318,64 +329,8 @@ pub struct StorageStats {
     pub bucket_entries_written: u64,
 }
 
-/// Work counters for internal tests, per thread (so concurrently running tests do not mix).
 #[cfg(test)]
-pub(crate) mod work {
-    use std::cell::Cell;
-    use std::thread::LocalKey;
-
-    thread_local! {
-        /// Entries written into rebuilt edge-attribute buckets.
-        pub(crate) static EDGE_ATTR_ENTRIES_WRITTEN: Cell<usize> = const { Cell::new(0) };
-        /// Attributes written into new attribute maps of edges (all entries of each map).
-        pub(crate) static EDGE_ATTRS_WRITTEN: Cell<usize> = const { Cell::new(0) };
-        /// Comparisons in the search for the attributes of an edge.
-        pub(crate) static ATTRIBUTE_MAPS_COMPARED: Cell<usize> = const { Cell::new(0) };
-        /// Slots of the ID-rank tables computed for a lineage.
-        pub(crate) static RANK_SLOTS: Cell<usize> = const { Cell::new(0) };
-        pub(crate) static RANK_COMPARISONS: Cell<usize> = const { Cell::new(0) };
-        pub(crate) static ENDPOINT_SEARCHES: Cell<usize> = const { Cell::new(0) };
-        /// Slots of the maps from handles to the node indexes of dense views.
-        pub(crate) static INDEX_SLOTS: Cell<usize> = const { Cell::new(0) };
-        /// Parent or preorder slots initialized by static forest and dominator builds.
-        pub(crate) static HANDLE_SLOTS: Cell<usize> = const { Cell::new(0) };
-        /// Slots of the dense arrays that bulk node insertions build tries from.
-        pub(crate) static DENSE_NODE_SLOTS: Cell<usize> = const { Cell::new(0) };
-        /// Pending-change entries a transaction moved into its workspace's pending set.
-        pub(crate) static PENDING_ENTRIES_MOVED: Cell<usize> = const { Cell::new(0) };
-        /// Sorted node lists built for reads (`Snapshot::sorted_handles`).
-        pub(crate) static SORTED_NODE_LISTS: Cell<usize> = const { Cell::new(0) };
-        /// Parallel-edge records decoded.
-        pub(crate) static RECORD_DECODES: Cell<usize> = const { Cell::new(0) };
-        /// Version metadata collected into history paths.
-        pub(crate) static PATH_ENTRIES: Cell<usize> = const { Cell::new(0) };
-        /// Parent links followed between two versions, also by walks that find no connection.
-        pub(crate) static LINKS_FOLLOWED: Cell<usize> = const { Cell::new(0) };
-        /// Commits undone or made again to rebuild a version.
-        pub(crate) static COMMITS_PASSED: Cell<usize> = const { Cell::new(0) };
-        /// Persistent-vector iterators created (each allocates its traversal stack).
-        pub(crate) static PVEC_ITERATORS: Cell<usize> = const { Cell::new(0) };
-        /// Pairs of common versions that a merge has compared to find what it starts from in a statement.
-        pub(crate) static STATEMENTS_COMPARED: Cell<usize> = const { Cell::new(0) };
-        /// Slots and adjacency entries that differences of two indexes read.
-        pub(crate) static DIFF_WORK: Cell<usize> = const { Cell::new(0) };
-        /// Views made of adjacency buckets.
-        pub(crate) static BUCKET_VIEWS: Cell<usize> = const { Cell::new(0) };
-        /// Blocks compared with a position to find the entry there.
-        pub(crate) static BLOCKS_COMPARED: Cell<usize> = const { Cell::new(0) };
-        /// Predecessors examined to extract a cycle after a failed topological sort.
-        pub(crate) static CYCLE_PROBES: Cell<usize> = const { Cell::new(0) };
-    }
-
-    pub(crate) fn add(counter: &'static LocalKey<Cell<usize>>, n: usize) {
-        counter.with(|c| c.set(c.get() + n));
-    }
-
-    /// The counter's value since the last call, resetting it.
-    pub(crate) fn take(counter: &'static LocalKey<Cell<usize>>) -> usize {
-        counter.with(|c| c.replace(0))
-    }
-}
+pub(crate) use tests::work;
 
 /// Key of a node attribute change.
 type NodeAttrKey = (Handle, Arc<str>);
@@ -383,6 +338,33 @@ type NodeAttrKey = (Handle, Arc<str>);
 type EdgeAttrKey = ((Handle, Handle), Arc<str>);
 /// First `before` and last `after` of one attribute (`None` = unset).
 type AttrSpan = (Option<Value>, Option<Value>);
+
+/// See [`Pending::absorb`].
+fn absorb<K: Eq + std::hash::Hash, V>(
+    earlier: &mut HashMap<K, (V, V)>,
+    mut later: HashMap<K, (V, V)>,
+) {
+    if earlier.len() < later.len() {
+        for (key, change) in std::mem::take(earlier) {
+            match later.entry(key) {
+                Entry::Occupied(mut e) => e.get_mut().0 = change.0,
+                Entry::Vacant(e) => {
+                    e.insert(change);
+                }
+            }
+        }
+        *earlier = later;
+        return;
+    }
+    for (key, change) in later {
+        match earlier.entry(key) {
+            Entry::Occupied(mut e) => e.get_mut().1 = change.1,
+            Entry::Vacant(e) => {
+                e.insert(change);
+            }
+        }
+    }
+}
 
 /// Normalized pending changes: first `before`, last `after` per key.
 #[derive(Clone, Default)]
@@ -427,25 +409,17 @@ impl Pending {
     }
 
     /// Records the changes of `later`, which were made after the ones recorded here (first
-    /// `before`, last `after` per key). `O(entries of later)`.
+    /// `before`, last `after` per key). `O(entries)` of the smaller of the two, for each kind.
     fn absorb(&mut self, later: Pending) {
         #[cfg(test)]
         work::add(
             &work::PENDING_ENTRIES_MOVED,
             later.nodes.len() + later.edges.len() + later.node_attrs.len() + later.edge_attrs.len(),
         );
-        for (h, (before, after)) in later.nodes {
-            self.node(h, before, after);
-        }
-        for (key, (before, after)) in later.edges {
-            self.edge(key, before, after);
-        }
-        for (key, (before, after)) in later.node_attrs {
-            self.node_attr(key, before, after);
-        }
-        for (key, (before, after)) in later.edge_attrs {
-            self.edge_attr(key, before, after);
-        }
+        absorb(&mut self.nodes, later.nodes);
+        absorb(&mut self.edges, later.edges);
+        absorb(&mut self.node_attrs, later.node_attrs);
+        absorb(&mut self.edge_attrs, later.edge_attrs);
     }
 
     fn into_delta(self) -> CommitDelta {
@@ -608,9 +582,18 @@ pub struct Graph {
     pub(crate) merging: Option<Merging>,
     /// Inside a transaction, its claims on the IDs it interned.
     pub(crate) claims: Option<Claims>,
-    /// Whether a cancellation may stop an edit half way: a transaction takes it back then, or
-    /// nobody sees the workspace (see [`Graph::draft`]).
-    stoppable: bool,
+    /// Who holds the IDs that the workspace interns, if they are not the lineage's for good.
+    pub(crate) tentative: Option<Arc<Tentative>>,
+    mode: EditMode,
+}
+
+/// Only ordinary edits must finish on cancellation. A transaction rolls back, and a draft
+/// is not visible to the caller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditMode {
+    Ordinary,
+    Draft,
+    Transaction,
 }
 
 /// A running [`Graph::transaction`]: what it changed is taken back when this is dropped, however
@@ -630,7 +613,7 @@ struct Before {
     dirty: bool,
     storage: StorageStats,
     unlocked: bool,
-    stoppable: bool,
+    mode: EditMode,
 }
 
 impl<'g> Transaction<'g> {
@@ -643,12 +626,18 @@ impl<'g> Transaction<'g> {
             dirty: graph.dirty,
             storage: graph.storage,
             unlocked: graph.unlocked,
-            stoppable: std::mem::replace(&mut graph.stoppable, true),
+            mode: std::mem::replace(&mut graph.mode, EditMode::Transaction),
         };
         Transaction {
             graph,
             before: Some(before),
         }
+    }
+
+    /// Whether somebody sees the changes once they are kept.
+    fn is_outermost(&self) -> bool {
+        let before = self.before.as_ref();
+        before.is_some_and(|before| before.mode == EditMode::Ordinary)
     }
 
     fn keep(mut self) {
@@ -660,7 +649,10 @@ impl<'g> Transaction<'g> {
             let claims = std::mem::replace(&mut g.claims, outer).unwrap_or_default();
             match &mut g.claims {
                 Some(outer) => outer.absorb(claims),
-                None => g.lineage.symbols.keep(claims),
+                None => match &g.tentative {
+                    Some(tentative) => tentative.absorb(claims),
+                    None => g.lineage.symbols.keep(claims),
+                },
             }
         }
         if let Some(mut outer) = before.pending {
@@ -669,7 +661,7 @@ impl<'g> Transaction<'g> {
             g.pending = Some(outer);
         }
         g.unlocked = before.unlocked;
-        g.stoppable = before.stoppable;
+        g.mode = before.mode;
     }
 }
 
@@ -688,7 +680,7 @@ impl Drop for Transaction<'_> {
         g.dirty = before.dirty;
         g.storage = before.storage;
         g.unlocked = before.unlocked;
-        g.stoppable = before.stoppable;
+        g.mode = before.mode;
         if let Some(outer) = before.claims {
             let claims = std::mem::replace(&mut g.claims, outer).unwrap_or_default();
             g.lineage.symbols.release(claims);
@@ -750,7 +742,8 @@ impl Graph {
             unlocked: false,
             merging: None,
             claims: None,
-            stoppable: false,
+            tentative: None,
+            mode: EditMode::Ordinary,
         }
     }
 
@@ -810,6 +803,7 @@ impl Graph {
         Some(Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage: self.lineage.clone(),
+                tentative: self.tentative.clone(),
                 meta,
                 state: self.state.clone(),
                 lookups: Mutex::new(self.state.lookups.clone()),
@@ -854,10 +848,7 @@ impl Graph {
     }
 
     pub(crate) fn find(&self, id: &str) -> Option<Handle> {
-        self.lineage
-            .symbols
-            .lookup(id)
-            .filter(|&h| self.state.contains(h))
+        self.state.find(&self.lineage.symbols, id)
     }
 
     pub(crate) fn names_view(&self) -> NamesView {
@@ -870,7 +861,7 @@ impl Graph {
         if !self.state.lookups.has_all(kinds) {
             let parent = self.parent.as_ref().zip(self.pending.as_ref());
             // (During a transaction, the pending changes are not all since the parent.)
-            let parent = parent.filter(|_| self.claims.is_none());
+            let parent = parent.filter(|_| self.mode != EditMode::Transaction);
             let parent = parent.map(|(version, pending)| {
                 let changes = move || {
                     let changes = pending.node_attrs.iter();
@@ -908,6 +899,9 @@ impl Graph {
         let transaction = Transaction::begin(self, claims);
         let out = f(transaction.graph);
         if out.is_ok() {
+            if transaction.is_outermost() {
+                cancel::last_look();
+            }
             transaction.keep();
         }
         out
@@ -917,7 +911,7 @@ impl Graph {
     /// transaction, which undoes it, and in a [`Graph::draft`].
     pub(crate) fn edit<T>(&mut self, f: impl FnOnce(&mut Graph) -> T) -> T {
         self.look_before();
-        if self.stoppable {
+        if self.mode != EditMode::Ordinary {
             f(self)
         } else {
             cancel::shield(|| f(self))
@@ -928,7 +922,7 @@ impl Graph {
     /// cancellation. Whoever would undo it anyway only looks now and then.
     #[inline]
     fn look_before(&self) {
-        if self.stoppable {
+        if self.mode != EditMode::Ordinary {
             cancel::poll();
         } else {
             cancel::check();
@@ -940,7 +934,7 @@ impl Graph {
     /// Python binding.)
     #[doc(hidden)]
     pub fn draft(mut self) -> Graph {
-        self.stoppable = true;
+        self.mode = EditMode::Draft;
         self
     }
 
@@ -1254,7 +1248,12 @@ impl Graph {
             return Err(Error::CapacityExceeded);
         }
         let symbols = &self.lineage.symbols;
-        let handles = symbols.intern_many(ids, self.claims.as_mut())?;
+        let handles = match (&mut self.claims, &self.tentative) {
+            (None, Some(tentative)) => {
+                tentative.intern(|claims| symbols.intern_many(ids, claims))?
+            }
+            (claims, _) => symbols.intern_many(ids, claims.as_mut())?,
+        };
         // Slots a bottom-up build would cover: up to the largest new handle. Handles are
         // lineage-wide, so a few new nodes can have large handles (for example on a branch of an
         // empty root after siblings interned many IDs); those are inserted by path copying.
@@ -1408,10 +1407,14 @@ impl Graph {
             .collect();
         let mut changes = self.resolve_existing_edges(&edges)?;
         self.edit(|g| {
-            for (change, (_, _, weight)) in changes.iter_mut().zip(&owned) {
-                let old = std::mem::replace(&mut change.2, *weight);
-                g.note_edge(g.key(change.0, change.1), Some(old), Some(*weight));
-            }
+            let mut weights = owned.iter().map(|&(_, _, weight)| weight);
+            // The same weight is a net-zero edit that keeps the stored blocks shared.
+            changes.retain_mut(|change| {
+                let weight = weights.next().expect("one weight for each edge");
+                let old = std::mem::replace(&mut change.2, weight);
+                g.note_edge(g.key(change.0, change.1), Some(old), Some(weight));
+                old != weight
+            });
             g.reweigh_all(&changes);
         });
         Ok(())
@@ -1725,7 +1728,9 @@ impl Graph {
             .state
             .edge_weight(hu, hv, &names)
             .ok_or_else(|| Error::EdgeNotFound(u.into(), v.into()))?;
-        self.reweigh(hu, hv, weight, &names);
+        if weight != old {
+            self.reweigh(hu, hv, weight, &names);
+        }
         let key = self.key(hu, hv);
         self.note_edge(key, Some(old), Some(weight));
         Ok(())
@@ -2181,7 +2186,8 @@ impl Graph {
             unlocked: self.unlocked,
             merging: self.merging.clone(),
             claims: None,
-            stoppable: self.stoppable,
+            tentative: self.tentative.clone(),
+            mode: self.mode,
         };
         let version = committed.commit_again(message, timestamp, None)?;
         let out = then(&version)?;
@@ -2231,6 +2237,7 @@ impl Graph {
             bound: self.state.bound,
             weight_bound: self.state.weight_bound,
             commit_id: OnceLock::new(),
+            tentative: self.tentative.clone(),
         });
         self.parent = Some(meta.clone());
         self.pending = Some(Pending::default());
@@ -2238,6 +2245,7 @@ impl Graph {
         Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage: self.lineage.clone(),
+                tentative: self.tentative.clone(),
                 meta,
                 state: self.state.clone(),
                 lookups: Mutex::new(self.state.lookups.clone()),
@@ -2470,10 +2478,12 @@ impl Snapshot {
             bound: old.meta.bound,
             weight_bound: old.meta.weight_bound,
             commit_id: OnceLock::new(),
+            tentative: old.tentative.clone(),
         };
         Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage: old.lineage.clone(),
+                tentative: old.tentative.clone(),
                 meta: Arc::new(meta),
                 state: old.state.clone(),
                 lookups: Mutex::new(lookup::lock(&old.lookups).clone()),
@@ -2512,7 +2522,8 @@ impl Snapshot {
             unlocked: false,
             merging: None,
             claims: None,
-            stoppable: true,
+            tentative: None,
+            mode: EditMode::Draft,
         };
         let mut again = Vec::new();
         walk_back(&self.inner.meta, target, |of_self, version| {
@@ -2535,6 +2546,7 @@ impl Snapshot {
         let snapshot = Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage,
+                tentative: target.tentative.clone(),
                 meta: target.clone(),
                 lookups: Mutex::new(g.state.lookups.clone()),
                 lists_read: AtomicU64::new(0),
@@ -2550,6 +2562,8 @@ impl Snapshot {
 
 pub(crate) struct SnapshotInner {
     pub(crate) lineage: Arc<Lineage>,
+    /// What a branch of this version starts with (see [`Snapshot::tentatively`]).
+    tentative: Option<Arc<Tentative>>,
     pub(crate) meta: Arc<VersionMeta>,
     pub(crate) state: GraphState,
     /// The indexes of `state` that lookups have asked for so far, also after the commit.
@@ -2586,6 +2600,34 @@ impl fmt::Debug for Snapshot {
 }
 
 impl Snapshot {
+    /// This version for an attempt that may fail: the IDs that branches of it intern, and those of the
+    /// versions made on them, leave the lineage with the last of these versions, unless somebody else
+    /// interned them too, or [`Snapshot::keep_names`] is called on one of them. Whoever holds such a
+    /// version, for example a check that refuses it, can go on using it.
+    pub(crate) fn tentatively(&self) -> Snapshot {
+        let old = &*self.inner;
+        Snapshot {
+            inner: Arc::new(SnapshotInner {
+                lineage: old.lineage.clone(),
+                tentative: Some(Arc::new(Tentative::new(old.lineage.clone()))),
+                meta: old.meta.clone(),
+                state: old.state.clone(),
+                lookups: Mutex::new(lookup::lock(&old.lookups).clone()),
+                lists_read: AtomicU64::new(old.lists_read.load(Ordering::Relaxed)),
+                digest: old.digest.clone(),
+                frozen: old.frozen.clone(),
+                sparql: old.sparql.clone(),
+            }),
+        }
+    }
+
+    /// The attempt that made this version ([`Snapshot::tentatively`]) has succeeded: its IDs stay.
+    pub(crate) fn keep_names(&self) {
+        if let Some(tentative) = &self.inner.tentative {
+            tentative.keep();
+        }
+    }
+
     pub(crate) fn state(&self) -> &GraphState {
         &self.inner.state
     }
@@ -2639,6 +2681,16 @@ impl Snapshot {
         state
     }
 
+    /// The content of this version with the indexes of `kinds`. Those that it has not are built for
+    /// the caller alone: neither the version nor its lineage keeps anything.
+    pub(crate) fn with_own_lookups(&self, kinds: &[Kind]) -> GraphState {
+        let mut state = self.content();
+        let mut own = state.lookups.clone();
+        lookup::apart(&mut own, kinds, &state, &self.inner.lineage);
+        state.lookups = own;
+        state
+    }
+
     pub(crate) fn names(&self) -> NamesView {
         self.inner.lineage.symbols.view()
     }
@@ -2649,25 +2701,29 @@ impl Snapshot {
         self.inner.state.ranks(&self.inner.lineage.symbols, compute)
     }
 
-    /// Ranks of this version's nodes in ID order, by handle: the lineage's table, or one of this
-    /// version's nodes only (other handles have rank 0) where computing that is not worth it.
-    /// `O(n log n)` plus the table's `O(bound)` slots, for callers with arrays of that size.
-    pub(crate) fn node_ranks(&self) -> Arc<[u32]> {
-        self.tie_ranks(true).unwrap_or_else(|| {
-            let mut ranks = vec![0u32; self.inner.state.bound];
+    /// The table of [`Snapshot::tie_ranks`] for these slots.
+    pub(crate) fn known_ranks<S: Slots>(&self, slots: S, compute: bool) -> Option<NodeRanks<S>> {
+        let table = self.tie_ranks(compute)?;
+        let values = slots.select(table);
+        Some(PerNode { slots, values })
+    }
+
+    /// Ranks of this version's nodes in ID order: from the lineage's table, or of this version's
+    /// nodes only (other handles have rank 0) where computing that is not worth it. `O(n log n)`
+    /// plus the slots.
+    pub(crate) fn node_ranks<S: Slots>(&self, slots: S) -> NodeRanks<S> {
+        self.known_ranks(slots, true).unwrap_or_else(|| {
+            let mut ranks = slots.array(0u32);
             for (rank, h) in self.sorted_handles(&self.names()).into_iter().enumerate() {
-                ranks[h as usize] = rank as u32;
+                ranks[h] = rank as u32;
             }
-            ranks.into()
+            let values = ranks.values.into();
+            PerNode { slots, values }
         })
     }
 
     pub(crate) fn find(&self, id: &str) -> Option<Handle> {
-        self.inner
-            .lineage
-            .symbols
-            .lookup(id)
-            .filter(|&h| self.inner.state.contains(h))
+        self.inner.state.find(&self.inner.lineage.symbols, id)
     }
 
     pub(crate) fn resolve(&self, id: &str) -> Result<Handle> {
@@ -2738,26 +2794,41 @@ impl Snapshot {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn node_history(&self, id: &str) -> Vec<(VersionId, bool, bool)> {
-        let ticker = Ticker::new();
         let Some(h) = self.inner.lineage.symbols.lookup(id) else {
             return Vec::new();
         };
+        self.element_history(
+            |delta| {
+                let i = delta.nodes.binary_search_by_key(&h, |c| c.node).ok()?;
+                let c = delta.nodes[i];
+                Some((c.before, c.after))
+            },
+            || self.inner.state.contains(h),
+        )
+    }
+
+    /// The default value (`false` or `None`) means absent.
+    fn element_history<T: Clone + Default + PartialEq>(
+        &self,
+        change: impl Fn(&CommitDelta) -> Option<(T, T)>,
+        current: impl FnOnce() -> T,
+    ) -> Vec<(VersionId, T, T)> {
+        let ticker = Ticker::new();
         let mut out = Vec::new();
         let mut cur = Some(&*self.inner.meta);
         let mut root = &*self.inner.meta;
         while let Some(meta) = cur {
             ticker.tick();
-            if let Ok(i) = meta.delta.nodes.binary_search_by_key(&h, |c| c.node) {
-                let c = meta.delta.nodes[i];
-                out.push((meta.id(), c.before, c.after));
+            if let Some((before, after)) = change(&meta.delta) {
+                out.push((meta.id(), before, after));
             }
             root = meta;
             cur = meta.parent.as_deref();
         }
         // The value at the root: before the oldest change, or the current one if none.
-        let at_root = out.last().map_or(self.inner.state.contains(h), |e| e.1);
-        if at_root {
-            out.push((root.id(), false, true));
+        let at_root = out.last().map_or_else(current, |e| e.1.clone());
+        if at_root != T::default() {
+            out.push((root.id(), T::default(), at_root));
         }
         out.reverse();
         out
@@ -2798,33 +2869,25 @@ impl Snapshot {
         hu: Handle,
         hv: Handle,
     ) -> Vec<(VersionId, Option<u64>, Option<u64>)> {
-        let ticker = Ticker::new();
         let key = self.edge_key(hu, hv);
-        let mut out = Vec::new();
-        let mut cur = Some(&*self.inner.meta);
-        let mut root = &*self.inner.meta;
-        while let Some(meta) = cur {
-            ticker.tick();
-            if let Ok(i) = meta.delta.edges.binary_search_by_key(&key, |c| (c.u, c.v)) {
-                let c = meta.delta.edges[i];
-                out.push((meta.id(), c.before, c.after));
-            }
-            root = meta;
-            cur = meta.parent.as_deref();
-        }
-        let state = &self.inner.state;
-        let at_root = match out.last() {
-            Some(e) => e.1,
-            None if state.contains(hu) && state.contains(hv) => {
-                state.edge_weight(hu, hv, &self.names())
-            }
-            None => None,
-        };
-        if let Some(w) = at_root {
-            out.push((root.id(), None, Some(w)));
-        }
-        out.reverse();
-        out
+        self.element_history(
+            |delta| {
+                let i = delta
+                    .edges
+                    .binary_search_by_key(&key, |c| (c.u, c.v))
+                    .ok()?;
+                let c = delta.edges[i];
+                Some((c.before, c.after))
+            },
+            || {
+                let state = &self.inner.state;
+                if state.contains(hu) && state.contains(hv) {
+                    state.edge_weight(hu, hv, &self.names())
+                } else {
+                    None
+                }
+            },
+        )
     }
 
     /// SHA-256 digest of the logical content: directedness, node IDs and edges with weights in
@@ -3018,39 +3081,25 @@ impl Snapshot {
         id: &str,
         key: &str,
     ) -> Vec<(VersionId, Option<Value>, Option<Value>)> {
-        let ticker = Ticker::new();
         let Some(h) = self.inner.lineage.symbols.lookup(id) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        let mut cur = Some(&*self.inner.meta);
-        let mut root = &*self.inner.meta;
-        while let Some(meta) = cur {
-            ticker.tick();
-            let changes = &meta.delta.node_attrs();
-            if let Ok(i) = changes.binary_search_by(|c| (c.node, &*c.key).cmp(&(h, key))) {
-                out.push((
-                    meta.id(),
-                    changes[i].before.clone(),
-                    changes[i].after.clone(),
-                ));
-            }
-            root = meta;
-            cur = meta.parent.as_deref();
-        }
-        let at_root = match out.last() {
-            Some(e) => e.1.clone(),
-            None => self
-                .inner
-                .state
-                .node_attr_map(h)
-                .and_then(|m| m.get(key).cloned()),
-        };
-        if let Some(value) = at_root {
-            out.push((root.id(), None, Some(value)));
-        }
-        out.reverse();
-        out
+        self.element_history(
+            |delta| {
+                let changes = delta.node_attrs();
+                let i = changes
+                    .binary_search_by(|c| (c.node, &*c.key).cmp(&(h, key)))
+                    .ok()?;
+                let c = &changes[i];
+                Some((c.before.clone(), c.after.clone()))
+            },
+            || {
+                self.inner
+                    .state
+                    .node_attr_map(h)
+                    .and_then(|m| m.get(key).cloned())
+            },
+        )
     }
 
     /// Changes of attribute `key` of edge `(u, v)` along the history of this version, like
@@ -3062,43 +3111,27 @@ impl Snapshot {
         v: &str,
         key: &str,
     ) -> Vec<(VersionId, Option<Value>, Option<Value>)> {
-        let ticker = Ticker::new();
         let symbols = &self.inner.lineage.symbols;
         let (Some(hu), Some(hv)) = (symbols.lookup(u), symbols.lookup(v)) else {
             return Vec::new();
         };
         let edge = self.edge_key(hu, hv);
-        let mut out = Vec::new();
-        let mut cur = Some(&*self.inner.meta);
-        let mut root = &*self.inner.meta;
-        while let Some(meta) = cur {
-            ticker.tick();
-            let changes = &meta.delta.edge_attrs();
-            if let Ok(i) =
-                changes.binary_search_by(|c| (c.u, c.v, &*c.key).cmp(&(edge.0, edge.1, key)))
-            {
-                out.push((
-                    meta.id(),
-                    changes[i].before.clone(),
-                    changes[i].after.clone(),
-                ));
-            }
-            root = meta;
-            cur = meta.parent.as_deref();
-        }
-        let at_root = match out.last() {
-            Some(e) => e.1.clone(),
-            None => self
-                .inner
-                .state
-                .edge_attr_map(edge)
-                .and_then(|m| m.get(key).cloned()),
-        };
-        if let Some(value) = at_root {
-            out.push((root.id(), None, Some(value)));
-        }
-        out.reverse();
-        out
+        self.element_history(
+            |delta| {
+                let changes = delta.edge_attrs();
+                let i = changes
+                    .binary_search_by(|c| (c.u, c.v, &*c.key).cmp(&(edge.0, edge.1, key)))
+                    .ok()?;
+                let c = &changes[i];
+                Some((c.before.clone(), c.after.clone()))
+            },
+            || {
+                self.inner
+                    .state
+                    .edge_attr_map(edge)
+                    .and_then(|m| m.get(key).cloned())
+            },
+        )
     }
 
     /// Whether this version is `other` or one of its ancestors (always `false` across
@@ -3287,7 +3320,8 @@ impl Snapshot {
             unlocked: false,
             merging: None,
             claims: None,
-            stoppable: false,
+            tentative: self.inner.tentative.clone(),
+            mode: EditMode::Ordinary,
         }
     }
 
@@ -3448,8 +3482,66 @@ impl Snapshot {
 }
 
 #[cfg(test)]
-mod batch_tests {
+mod tests {
     use super::{earliest_repeat, first_duplicate, radix_sort, tag_positions};
+
+    /// Work counters for internal tests, per thread (so concurrently running tests do not mix).
+    pub(crate) mod work {
+        use std::cell::Cell;
+        use std::thread::LocalKey;
+
+        thread_local! {
+            /// Entries written into rebuilt edge-attribute buckets.
+            pub(crate) static EDGE_ATTR_ENTRIES_WRITTEN: Cell<usize> = const { Cell::new(0) };
+            /// Attributes written into new attribute maps of edges (all entries of each map).
+            pub(crate) static EDGE_ATTRS_WRITTEN: Cell<usize> = const { Cell::new(0) };
+            /// Comparisons in the search for the attributes of an edge.
+            pub(crate) static ATTRIBUTE_MAPS_COMPARED: Cell<usize> = const { Cell::new(0) };
+            /// Slots of the ID-rank tables computed for a lineage.
+            pub(crate) static RANK_SLOTS: Cell<usize> = const { Cell::new(0) };
+            pub(crate) static RANK_COMPARISONS: Cell<usize> = const { Cell::new(0) };
+            pub(crate) static ENDPOINT_SEARCHES: Cell<usize> = const { Cell::new(0) };
+            /// Slots of the maps from handles to the node indexes of dense views.
+            pub(crate) static INDEX_SLOTS: Cell<usize> = const { Cell::new(0) };
+            /// Slots of the scratch arrays with a value for each node ([`crate::slots`]).
+            pub(crate) static HANDLE_SLOTS: Cell<usize> = const { Cell::new(0) };
+            /// Slots of the dense arrays that bulk node insertions build tries from.
+            pub(crate) static DENSE_NODE_SLOTS: Cell<usize> = const { Cell::new(0) };
+            /// Pending-change entries a transaction moved into its workspace's pending set.
+            pub(crate) static PENDING_ENTRIES_MOVED: Cell<usize> = const { Cell::new(0) };
+            /// Sorted node lists built for reads (`Snapshot::sorted_handles`).
+            pub(crate) static SORTED_NODE_LISTS: Cell<usize> = const { Cell::new(0) };
+            /// Parallel-edge records decoded.
+            pub(crate) static RECORD_DECODES: Cell<usize> = const { Cell::new(0) };
+            /// Version metadata collected into history paths.
+            pub(crate) static PATH_ENTRIES: Cell<usize> = const { Cell::new(0) };
+            /// Parent links followed between two versions, also by walks that find no connection.
+            pub(crate) static LINKS_FOLLOWED: Cell<usize> = const { Cell::new(0) };
+            /// Commits undone or made again to rebuild a version.
+            pub(crate) static COMMITS_PASSED: Cell<usize> = const { Cell::new(0) };
+            /// Persistent-vector iterators created (each allocates its traversal stack).
+            pub(crate) static PVEC_ITERATORS: Cell<usize> = const { Cell::new(0) };
+            /// Pairs of common versions that a merge has compared to find what it starts from in a statement.
+            pub(crate) static STATEMENTS_COMPARED: Cell<usize> = const { Cell::new(0) };
+            /// Slots and adjacency entries that differences of two indexes read.
+            pub(crate) static DIFF_WORK: Cell<usize> = const { Cell::new(0) };
+            /// Views made of adjacency buckets.
+            pub(crate) static BUCKET_VIEWS: Cell<usize> = const { Cell::new(0) };
+            /// Blocks compared with a position to find the entry there.
+            pub(crate) static BLOCKS_COMPARED: Cell<usize> = const { Cell::new(0) };
+            /// Predecessors examined to extract a cycle after a failed topological sort.
+            pub(crate) static CYCLE_PROBES: Cell<usize> = const { Cell::new(0) };
+        }
+
+        pub(crate) fn add(counter: &'static LocalKey<Cell<usize>>, n: usize) {
+            counter.with(|c| c.set(c.get() + n));
+        }
+
+        /// The counter's value since the last call, resetting it.
+        pub(crate) fn take(counter: &'static LocalKey<Cell<usize>>) -> usize {
+            counter.with(|c| c.replace(0))
+        }
+    }
 
     #[test]
     fn radix_sort_matches_a_stable_comparison_sort() {

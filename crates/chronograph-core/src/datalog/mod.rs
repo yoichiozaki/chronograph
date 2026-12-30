@@ -107,6 +107,7 @@ use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::rdf::Graphs;
+use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::{VersionId, descendant_path};
 
@@ -302,14 +303,11 @@ impl<'a> Facts<'a> {
     }
 
     /// Visits the facts that begin with `prefix` when their columns are put in the order `order`,
-    /// sorted in that order. The program's plans must use the order.
-    pub(crate) fn scan(&self, order: &[usize], prefix: &[u32], mut f: impl FnMut(&[u32])) {
+    /// sorted in that order, until `f` returns `false`. The program's plans must use the order.
+    pub(crate) fn scan(&self, order: &[usize], prefix: &[u32], mut f: impl FnMut(&[u32]) -> bool) {
         let index = self.info.indexes.iter().position(|o| o == order);
         let index = index.expect("a column order of the program's plans");
-        self.rel.scan(index, prefix, &mut |fact, _| {
-            f(fact);
-            true
-        });
+        self.rel.scan(index, prefix, &mut |fact, _| f(fact));
     }
 }
 
@@ -466,6 +464,18 @@ impl Datalog {
             })?;
         let prog = &inner.program;
         let mut stats = DatalogStats::new(UpdateMode::Incremental);
+        if path.is_empty() {
+            return Ok(Datalog {
+                inner: Arc::new(Inner {
+                    program: prog.clone(),
+                    snapshot: target.clone(),
+                    options: inner.options,
+                    store: inner.store.clone(),
+                    stats: Arc::new(stats),
+                    full: inner.full,
+                }),
+            });
+        }
         stats.version_steps = path.len() as u64;
         let used = prog.used();
         let (deleted, inserted) = edb::changes(me, target, &path, used);
@@ -560,14 +570,7 @@ impl Datalog {
         let mut compared = self.compared(other)?;
         let (mut added, mut removed) = (BTreeMap::new(), BTreeMap::new());
         for (name, &rel) in &self.inner.program.defined {
-            let mut sides = [Vec::new(), Vec::new()];
-            compared.relation(rel, |dict, fact, is_new| {
-                let terms = fact.iter().map(|id| dict.term(*id).clone());
-                sides[usize::from(is_new)].push(terms.collect::<Vec<Term>>());
-            });
-            let [mut gone, mut new] = sides;
-            cancel::sort(&mut gone);
-            cancel::sort(&mut new);
+            let [gone, new] = compared.difference(rel);
             let name: Arc<str> = name.as_str().into();
             removed.insert(name.clone(), gone);
             added.insert(name, new);
@@ -577,6 +580,12 @@ impl Datalog {
             added,
             removed,
         })
+    }
+
+    /// One [`Datalog::changes`] per target, each the previous version or a descendant,
+    /// starting at this index. An error identifies the failing target.
+    pub fn timeline(&self, versions: &[Snapshot]) -> Result<Vec<DatalogChanges>> {
+        crate::spans::timeline(self, versions, Self::at, Self::changes)
     }
 
     /// The number of a relation that the program defines, for [`Comparison::relation`].
@@ -690,7 +699,10 @@ impl Datalog {
     /// The facts of a relation the program defines, sorted (in the order of [`Term`], column
     /// by column). `InvalidArgument` for a name the program does not define.
     pub fn relation(&self, name: &str) -> Result<Vec<Vec<Term>>> {
-        let rel = self.defined(name)?;
+        Ok(self.rows_of(self.defined(name)?))
+    }
+
+    fn rows_of(&self, rel: RelId) -> Vec<Vec<Term>> {
         let dict = &self.inner.store.dict;
         let mut out = Vec::with_capacity(self.inner.store.rels[rel].len());
         self.inner.store.rels[rel].facts.scan(&[], &mut |t, _| {
@@ -702,7 +714,7 @@ impl Datalog {
             true
         });
         cancel::stable_sort_by(&mut out, Ord::cmp);
-        Ok(out)
+        out
     }
 
     /// Number of facts of a relation the program defines.
@@ -815,6 +827,80 @@ impl Datalog {
 /// Evaluates `program` on `snapshot` with the default options (same as [`Datalog::build`]).
 pub fn datalog(snapshot: &Snapshot, program: &str) -> Result<Datalog> {
     Datalog::build(snapshot, program)
+}
+
+/// Spans of the facts of one defined relation, from `since` (or the root) through
+/// `snapshot` along its parent line. Columns are numbered from `"0"`.
+pub fn datalog_history(
+    snapshot: &Snapshot,
+    program: &str,
+    relation: &str,
+    since: Option<VersionId>,
+) -> Result<QueryHistory<Vec<Term>>> {
+    datalog_history_with(
+        snapshot,
+        program,
+        relation,
+        DatalogOptions::default(),
+        since,
+    )
+}
+
+/// Like [`datalog_history`], with the policy and per-version limits of [`Datalog::build_with`].
+pub fn datalog_history_with(
+    snapshot: &Snapshot,
+    program: &str,
+    relation: &str,
+    options: DatalogOptions,
+    since: Option<VersionId>,
+) -> Result<QueryHistory<Vec<Term>>> {
+    along(snapshot, since, |first| {
+        let index = Datalog::build_with(first, program, options)?;
+        let rel = index.defined(relation)?;
+        Ok(Relation { index, rel })
+    })
+}
+
+struct Relation {
+    index: Datalog,
+    rel: RelId,
+}
+
+impl Follow for Relation {
+    type Row = Vec<Term>;
+    type Key = Self::Row;
+
+    fn key(row: &Self::Row) -> Self::Key {
+        row.clone()
+    }
+
+    fn columns(&self) -> Vec<String> {
+        (0..self.index.inner.program.rels[self.rel].arity)
+            .map(|i| i.to_string())
+            .collect()
+    }
+
+    fn rows(&self) -> Vec<Self::Row> {
+        self.index.rows_of(self.rel)
+    }
+
+    fn next(&self, version: &Snapshot) -> Result<Moved<Self>> {
+        let index = self.index.at(version)?;
+        let [removed, added] = self.index.compared(&index)?.difference(self.rel);
+        Ok(Moved {
+            query: Self {
+                index,
+                rel: self.rel,
+            },
+            added,
+            removed,
+        })
+    }
+
+    fn effort(&self) -> (UpdateMode, Option<&String>, u64) {
+        let stats = self.index.stats();
+        (stats.mode, stats.reason.as_ref(), stats.work)
+    }
 }
 
 #[cfg(test)]

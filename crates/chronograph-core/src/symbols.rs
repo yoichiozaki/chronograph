@@ -11,7 +11,8 @@
 //! they also stay once anybody else interned them outside a transaction. If it fails, an
 //! identifier that no other transaction claims leaves the table, and its handle goes to the next
 //! new one. No version can contain such a handle: versions take handles from `intern_many` only,
-//! and what the failed transaction built is gone. A caller that owns a whole lineage can also take
+//! and what the failed transaction built is gone. The versions of a replay in a repository claim their
+//! identifiers together until it is published (see `version::Tentative`). A caller that owns a whole lineage can also take
 //! back everything that was interned since a [`Mark`] (see `savepoint`).
 //!
 //! Many identifiers are looked up and interned in batches, each under a lock of its own. In between,

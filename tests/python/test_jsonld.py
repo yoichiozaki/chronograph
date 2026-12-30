@@ -28,6 +28,51 @@ CONTEXTS: dict[str, rdf.JsonLdContext] = {
 
 
 class Documents(unittest.TestCase):
+    def test_dropped_statements(self) -> None:
+        doc = '{\n  "@id":"urn:a", "urn:p":"é", "missing":1}'
+        start = doc.index('"missing"')
+        offset = len(doc[:start].encode())
+        expected = {
+            "reason": "unmapped_property",
+            "value": "missing",
+            "line": 2,
+            "column": start - 1,
+            "offset": offset,
+            "count": 1,
+        }
+        reports: list[dict[str, str | int]] = []
+        snapshot = rdf.parse(doc, "jsonld", dropped=reports.append)
+        quads = [rdf.Quad("urn:a", "urn:p", '"é"', None)]
+        self.assertEqual(rdf.quads(snapshot), quads)
+        self.assertEqual(rdf.parse_dataset(doc, "jsonld", contexts={}, dropped=reports.append), quads)
+        self.assertEqual(rdf.canonicalize(doc, "jsonld", dropped=reports.append), '<urn:a> <urn:p> "é" .\n')
+        self.assertEqual(reports, [expected] * 3)
+        with self.assertRaises(cg.RdfSyntaxError) as caught:
+            rdf.parse(doc, "jsonld", contexts={}, dropped="error")
+        error = caught.exception
+        self.assertEqual((error.line, error.column, error.offset), (2, start - 1, offset))
+        with self.assertRaisesRegex(cg.InvalidValueError, "dropped"):
+            rdf.parse(doc, "jsonld", dropped="warn")  # type: ignore[arg-type]
+
+        many = json.dumps([{"missing": n} for n in range(105)])
+        reports.clear()
+        self.assertEqual(rdf.parse_dataset(many, "jsonld", dropped=reports.append), [])
+        self.assertEqual([item["count"] for item in reports], [105] * 100)
+
+    def test_dropped_callback_can_abort_an_import(self) -> None:
+        def reject(item: dict[str, str | int]) -> None:
+            raise RuntimeError(item["value"])
+
+        doc = '{"@id":"urn:a","urn:p":1,"missing":2}'
+        before = rdf.parse('<urn:b> <urn:p> "old" .', "nt")
+        work = before.branch()
+        for method in (rdf.load_into, rdf.append_into):
+            with self.assertRaisesRegex(RuntimeError, "missing"):
+                method(work, doc, "jsonld", expand_context={}, dropped=reject)
+            with self.assertRaises(cg.RdfSyntaxError):
+                method(work, doc, "jsonld", dropped="error")
+            self.assertEqual(rdf.quads(work.commit()), rdf.quads(before))
+
     def test_offline_contexts_paths_and_named_graphs(self) -> None:
         doc = '{"@context":"terms/context","@id":"g","@graph":[{"@id":"a","label":"Ann","score":2}]}'
         quads = [
@@ -99,6 +144,50 @@ class Documents(unittest.TestCase):
             else:
                 self.assertEqual(len(rdf.triples(s)), 4)
 
+    def test_write_with_context(self) -> None:
+        s = rdf.parse('<urn:s> <urn:name> "Ann" .', "nt")
+        terms = {"label": "urn:name"}
+        for context in (terms, json.dumps(terms), {"@context": terms}, REMOTE):
+            with self.subTest(context=context):
+                text = rdf.serialize(s, "jsonld", context=context, contexts=CONTEXTS)
+                self.assertEqual(
+                    json.loads(text),
+                    {"@context": REMOTE if context == REMOTE else terms, "@id": "urn:s", "label": "Ann"},
+                )
+                self.assertEqual(rdf.parse_dataset(text, "jsonld", contexts=CONTEXTS), rdf.quads(s))
+        text = rdf.serialize(s, "jsonld", context=[terms], compact_arrays=False)
+        self.assertEqual(json.loads(text)["@graph"], [{"@id": "urn:s", "label": ["Ann"]}])
+        with self.assertRaisesRegex(cg.RdfSyntaxError, REMOTE):
+            rdf.serialize(s, "jsonld", context=REMOTE)
+        with cg.cancellation() as token:
+            token.cancel()
+            with self.assertRaises(cg.ComputationCancelledError):
+                rdf.serialize(s, "jsonld", context=terms)
+
+    def test_compaction_of_mixed_datasets(self) -> None:
+        context = {
+            "@vocab": EX,
+            "label": {"@container": "@language"},
+            "link": {"@type": "@id"},
+            "value": {"@type": "urn:code"},
+        }
+        objects = ['"plain"', '"chat"@fr', '"01"^^<urn:code>', "<urn:a>", "_:b"]
+        for seed in range(some(40)):
+            rng = random.Random(seed)
+            lines = []
+            for _ in range(20):
+                subject = rng.choice(["<urn:a>", "<urn:b>", "_:b"])
+                predicate = rng.choice(["label", "link", "value", "other"])
+                graph = rng.choice(["", "<urn:g>", "_:g"])
+                lines.append(f"{subject} <{EX}{predicate}> {rng.choice(objects)} {graph} .\n")
+            with self.subTest(seed=seed):
+                original = rdf.parse("".join(lines), "nq")
+                compact = rdf.serialize(original, "jsonld", context=context)
+                self.assertEqual(rdf.canonicalize(compact, "jsonld", dropped="error"), rdf.canonicalize(original))
+                rng.shuffle(lines)
+                reordered = rdf.parse("".join(lines), "nq")
+                self.assertEqual(rdf.serialize(reordered, "jsonld", context=context), compact)
+
     def test_bad_options_and_syntax(self) -> None:
         doc = '\ufeff{"🍏": 1,\r\n "x": ]}'
         with self.assertRaises(cg.RdfSyntaxError) as raised:
@@ -119,6 +208,12 @@ class Documents(unittest.TestCase):
         s = rdf.parse("", "nt")
         with self.assertRaises(TypeError):
             rdf.serialize(s, "jsonld", use_rdf_type=bad)
+        with self.assertRaises(TypeError):
+            rdf.serialize(s, "jsonld", context=bad)
+        with self.assertRaises(TypeError):
+            rdf.serialize(s, "jsonld", context={}, compact_arrays=bad)
+        with self.assertRaisesRegex(cg.InvalidValueError, "JSON-LD"):
+            rdf.serialize(s, "ttl", context={})
         with self.assertRaisesRegex(cg.InvalidValueError, "JSON-LD"):
             rdf.serialize(s, "ttl", use_native_types=True)
         with self.assertRaisesRegex(cg.InvalidValueError, "JSON-LD"):
@@ -174,6 +269,10 @@ class AgainstRdflib(unittest.TestCase):
                     self.assertTrue(rdflib.compare.isomorphic(expected, rdf.to_rdflib(snapshot)))
                     written = rdf.serialize(snapshot, "jsonld")
                     read_back = rdflib.Graph().parse(data=written, format="json-ld")
+                    self.assertTrue(rdflib.compare.isomorphic(expected, read_back))
+                    compact = rdf.serialize(snapshot, "jsonld", context=context, compact_arrays=bool(seed % 2))
+                    self.assertEqual(rdf.canonicalize(compact, "jsonld"), rdf.canonicalize(snapshot))
+                    read_back = rdflib.Graph().parse(data=compact, format="json-ld")
                     self.assertTrue(rdflib.compare.isomorphic(expected, read_back))
                     # Its writer starts at IRIs and unreferenced blanks. Give it an
                     # entry point even into disconnected cycles of blank subjects.

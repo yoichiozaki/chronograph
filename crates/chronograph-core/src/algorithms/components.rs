@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE, Rows};
+use super::lowlink::{Marks, blocks, strong_components};
 use super::{
     Edge, Nodes, check_memory, check_more_memory, require_directed, require_nodes,
     require_undirected, to_edge, to_groups, to_ids,
@@ -152,67 +153,23 @@ pub(super) fn path_ids(pred: &[u32], reached: impl Fn(usize) -> bool) -> u128 {
     total
 }
 
-/// Strongly connected components (connected components if undirected) by an iterative Tarjan
-/// search, in reverse topological order of the condensation (sink components first); members
+/// Strongly connected components (connected components if undirected) in reverse topological order of the condensation (sink components first); members
 /// sorted.
 pub(crate) fn tarjan(g: &Rows) -> Vec<Vec<usize>> {
-    let n = g.n();
     let ticker = Ticker::new();
-    let mut index = vec![NONE; n];
-    let mut low = vec![0u32; n];
-    let mut on_stack = vec![false; n];
-    let mut stack: Vec<usize> = Vec::new();
+    let arc = |v: usize, pos: usize| {
+        ticker.tick();
+        g.out(v).get(pos).map(|&w| Some(w as usize))
+    };
+    let mut label = vec![0u32; g.n()];
     let mut count = 0;
-    let mut counter = 0u32;
-    let mut call: Vec<(usize, usize)> = Vec::new();
-    for s in 0..n {
-        if index[s] != NONE {
-            continue;
+    strong_components(&mut Marks::new(g.n()), 0..g.n(), arc, |members| {
+        for &v in members {
+            label[v] = count;
         }
-        index[s] = counter;
-        low[s] = counter;
-        counter += 1;
-        stack.push(s);
-        on_stack[s] = true;
-        call.push((s, 0));
-        while let Some(&(v, pos)) = call.last() {
-            ticker.tick();
-            let nbrs = g.out(v);
-            if pos < nbrs.len() {
-                if let Some(top) = call.last_mut() {
-                    top.1 += 1;
-                }
-                let w = nbrs[pos] as usize;
-                if index[w] == NONE {
-                    index[w] = counter;
-                    low[w] = counter;
-                    counter += 1;
-                    stack.push(w);
-                    on_stack[w] = true;
-                    call.push((w, 0));
-                } else if on_stack[w] {
-                    low[v] = low[v].min(index[w]);
-                }
-                continue;
-            }
-            call.pop();
-            if let Some(&(p, _)) = call.last() {
-                low[p] = low[p].min(low[v]);
-            }
-            if low[v] == index[v] {
-                // Low links of finished components are no longer read.
-                while let Some(w) = stack.pop() {
-                    on_stack[w] = false;
-                    low[w] = count;
-                    if w == v {
-                        break;
-                    }
-                }
-                count += 1;
-            }
-        }
-    }
-    members_by_id(&low, count as usize)
+        count += 1;
+    });
+    members_by_id(&label, count as usize)
 }
 
 fn scc_by_id(g: &Rows) -> Vec<Vec<usize>> {
@@ -379,60 +336,13 @@ pub fn is_semiconnected(snapshot: &Snapshot) -> Result<bool> {
     Ok(linked.iter().take(comps.len() - 1).all(|&x| x))
 }
 
-/// Biconnected components as edge lists (iterative Hopcroft–Tarjan); self-loops are ignored.
+/// Biconnected components as edge lists; self-loops are ignored.
 fn biconnected(g: &Frozen) -> Vec<Vec<(usize, usize)>> {
-    let n = g.n();
-    let mut disc = vec![NONE; n];
-    let mut low = vec![0u32; n];
-    let mut time = 0u32;
-    let mut edge_stack: Vec<(usize, usize)> = Vec::new();
+    let arc = |v: usize, pos: usize| g.out(v).get(pos).map(|&w| Some(w as usize));
     let mut comps = Vec::new();
-    for root in 0..n {
-        if disc[root] != NONE {
-            continue;
-        }
-        disc[root] = time;
-        low[root] = time;
-        time += 1;
-        let mut stack: Vec<(usize, usize, usize)> = vec![(usize::MAX, root, 0)];
-        while let Some(&(parent, v, pos)) = stack.last() {
-            let nbrs = g.out(v);
-            if pos < nbrs.len() {
-                if let Some(top) = stack.last_mut() {
-                    top.2 += 1;
-                }
-                let w = nbrs[pos] as usize;
-                if w == parent || w == v {
-                    continue;
-                }
-                if disc[w] == NONE {
-                    disc[w] = time;
-                    low[w] = time;
-                    time += 1;
-                    edge_stack.push((v, w));
-                    stack.push((v, w, 0));
-                } else if disc[w] < disc[v] {
-                    low[v] = low[v].min(disc[w]);
-                    edge_stack.push((v, w));
-                }
-                continue;
-            }
-            stack.pop();
-            if parent != usize::MAX {
-                low[parent] = low[parent].min(low[v]);
-                if low[v] >= disc[parent] {
-                    let mut comp = Vec::new();
-                    while let Some(e) = edge_stack.pop() {
-                        comp.push(e);
-                        if e == (parent, v) {
-                            break;
-                        }
-                    }
-                    comps.push(comp);
-                }
-            }
-        }
-    }
+    blocks(&mut Marks::new(g.n()), 0..g.n(), arc, |edges| {
+        comps.push(edges.to_vec());
+    });
     comps
 }
 

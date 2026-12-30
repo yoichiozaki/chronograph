@@ -7,6 +7,15 @@ the trie height (within one level for the node trie, whose leaves hold 8 entries
 converting results to Python objects. A term `bound` or `N` is for arrays with a slot for each handle:
 it is about `n`, unless the version has only a small part of the nodes that its lineage has seen before.
 
+**Scratch arrays.** Algorithms that run on the persistent adjacency keep a value for each node while they
+run (a mark, a label, a number). Such an array has a slot for each handle below `bound` while that is at
+most `16 (n + m)`. Beyond, it has `n` slots, and a handle is found by binary search in the sorted handles of
+the version: the adjacency entries then cost `O(m log n)` instead of `O(m)`. A search that may reach only a
+part of the nodes (maximum flows, dominator indexes, the constants of a Datalog program) takes a hash table
+instead. So a small branch in a lineage with many names costs what its own nodes and edges cost. Results,
+ties and statistics are the same either way. The costs below are those of the arrays by handle, without
+a term for their slots.
+
 Other libraries have algorithms that follow changes as well. Which ones, and what differs, is
 [on the page about other tools](alternatives.md#a-stream-of-changes).
 
@@ -56,7 +65,8 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 - **Batch removals and reweights** (`remove_nodes`, `remove_edges`, `set_weights`) validate the
   whole batch first (lookups, existence, duplicates by radix sort, first error in input order),
   then collect the changes of every bucket, each edge once also when both its ends are removed, and
-  rewrite each touched adjacency and attribute bucket once. Neighbors are put in order only where
+  rewrite each touched adjacency and attribute bucket once. A weight that an edge has already
+  touches no bucket. Neighbors are put in order only where
   a bucket has several changes. Undoing a commit, for time travel, takes the same path.
 - **Batches of parallel edges** (`add_parallel_edges`) validate the edges in input order against a
   plan per connected pair: the records the pair has, those added so far, their smallest weight
@@ -216,39 +226,39 @@ the remaining input before allocation, and writes the version in one pass: `O(by
 ## Traversals
 
 - BFS marks on enqueue; DFS uses an explicit stack of iterators over neighbors, which reproduces
-  the preorder of a recursive DFS that visits neighbors in ID order. Both are `O(N + n h + m)` time
-  (dense visited array plus trie walks).
+  the preorder of a recursive DFS that visits neighbors in ID order. Both are `O(n h + m)` time
+  (a [scratch array](#algorithms-correctness-and-complexity) of visited nodes plus trie walks).
 
 ## Structure algorithms
 
 - **Strongly connected components:** Tarjan's algorithm with an explicit frame stack (no
-  recursion; tested on a 200,000-node cycle followed by a 100,000-node chain), `O(N + n h + m)` plus `O(n log n)` to sort the
+  recursion; tested on a 200,000-node cycle followed by a 100,000-node chain), `O(n h + m)` plus `O(n log n)` to sort the
   output. On undirected graphs every edge is traversed in both directions, giving connected
   components.
 - **Topological order:** Kahn's algorithm with a min-heap keyed by ID rank, which yields the
-  lexicographically smallest order. Every node enters the heap once: `O(N + n h + m)` plus
+  lexicographically smallest order. Every node enters the heap once: `O(n h + m)` plus
   `O(n log n)`. If nodes remain, a cycle is extracted from
   them by walking remaining predecessors until a node repeats, so `NotAcyclic` always carries a
   real cycle. The walk visits a node once but may read all of its predecessors to find a remaining
-  one, and it keeps an array of positions: `O(N + n + m)`.
+  one, and it keeps an array of positions: `O(n + m)`.
 - **Minimum spanning forest:** Kruskal on edges sorted by `(weight, rank(u), rank(v))` with a
-  temporary union-find (path halving). Allow `O(n log n)` for ID ranks, `O(bound)` for parents
+  temporary union-find (path halving). Allow `O(n log n)` for ID ranks
   and `O(n h + m)` to collect edges, then `O(m log m)` for the sort plus near-linear finds. The total
   order on edges makes the forest unique; self-loops are skipped.
 - **Bridges and articulation points:** Hopcroft–Tarjan low links in one iterative DFS (the same
   frame stack as Tarjan's algorithm). A tree edge `p → c` is a bridge when `low(c) > pre(p)`; the
   parent edge is skipped once by edge identity, so a self-loop never counts. A non-root `p` is an
   articulation point when some child has `low(c) >= pre(p)`; the root is one when it has two or
-  more DFS children. `O(N + n h + m)` plus sorting.
+  more DFS children. `O(n h + m)` plus sorting.
 - **Dominator tree:** Lengauer–Tarjan with path compression ("simple" version, iterative DFS and
   iterative `eval`): semidominators in reverse preorder, then immediate dominators in preorder.
-  `O(bound)` to initialize preorder numbers, then `O(m log n)` for the reachable edges and
+  `O(n)` to initialize preorder numbers, then `O(m log n)` for the reachable edges and
   ordering the result. The immediate dominator of a reachable node is unique, so the result is canonical;
   `tests/resilience.rs` compares it with the definition (removing each candidate and re-running a
   reachability search) on random graphs.
 - **PageRank and label propagation:** synchronous iterations over arrays indexed by node rank
   (nodes in ID order). Before iteration both sort the IDs in `O(n log n)` and build neighbor
-  lists in `O(n h + bound + m)` with a dense handle index, or `O(n h + m log n)` after sorting
+  lists in `O(n h + m)` with a dense handle index, or `O(n h + m log n)` with
   an `n`-entry index when handles are sparse. PageRank adds the contributions of incoming
   neighbors in rank order, plus the dangling mass, so the floating-point sum, and therefore
   every score, is the same for the same content; each iteration is `O(n + m)`. CDLP counts the
@@ -263,8 +273,8 @@ the remaining input before allocation, and writes the version in one pass: `O(by
 
 Binary heap keyed by `(distance, ID)` with stale-entry rejection; labels change only on strict
 improvement and additions are checked (a sum that would not fit is an error, not a wrapped value).
-`O(m log n)` heap work plus `O(n h + N)` for trie walks and dense label arrays, followed by an
-`O(N)` bottom-up construction of the persistent label trie.
+`O(m log n)` heap work plus `O(n h)` for trie walks, followed by a bottom-up construction of the
+persistent label trie from the array of labels, `O(n h)` at most.
 
 Two implementation details keep the heap cheap without changing any result:
 
@@ -414,7 +424,7 @@ see [connectivity](#connectivity).
 
 A persistent disjoint-set forest stored in a persistent trie: union by size, **no path
 compression** (queries never mutate shared state). Builds label components by BFS so every initial
-tree has depth one, below its smallest ID (`O(N + n h + m)`). Union by size (of two equal
+tree has depth one, below its smallest ID (`O(n h + m)`). Union by size (of two equal
 components, the one with the smallest ID takes the other) bounds every find by `⌊log₂ n⌋` parent
 links, each a trie read of `O(h)`, so `connected` costs `O(h log n)`; a union path-copies two trie
 paths. Incremental updates add new nodes as singletons and union inserted edges (weights never
@@ -554,7 +564,7 @@ otherwise searches forward from `u` through components whose labels lie between 
 Builds orient edges from smaller to larger `(adjacency length, ID)`. A loop counts once in
 that length but never enters a forward list or counts towards clustering degrees. One pass
 builds the forward lists, each at most `√(2m)` long. Intersecting them finds each triangle once
-from its smallest vertex: `O(bound + m^{3/2})`, and `O(bound + m)` on a star, plus ID ranking.
+from its smallest vertex: `O(n h + m^{3/2})`, and `O(n h + m)` on a star, plus ID ranking.
 Inserting or removing an edge `{u, v}` creates or
 destroys exactly the triangles `{u, v, w}` for the common neighbors `w` of `u` and `v` in the graph
 "previous version, minus the removals processed so far, plus the insertions processed so far"; edges
@@ -573,7 +583,7 @@ such that every node has at most `core` neighbors after it. Lemma 5.1 of that pa
 `deg⁺(v)` counts the neighbors after `v`. Builds peel a node of minimum remaining degree at every
 step (smallest-last order, which is the paper's "small `deg⁺` first" heuristic): the running
 maximum of the removed degrees is the core number, the removal order is a k-order and each node's
-remaining degree when removed is its `deg⁺`. `O(bound + m)` with a bucket queue, which holds the nodes
+remaining degree when removed is its `deg⁺`. `O(n h + m)` with a bucket queue, which holds the nodes
 of one degree in ID order at first, plus `O(n log n)` to obtain that order.
 
 Each node's entry (core number, `deg⁺`, a `u64` position label inside its level, and the previous
@@ -677,7 +687,7 @@ by `(weight, smaller endpoint ID, larger endpoint ID)`. No two edges are equal i
 the minimum spanning forest `F(G)` is unique, and every update below changes `F` exactly as the
 graph changes; the result always equals a fresh build. Each tree is rooted and every node stores
 its parent and the weight of the edge to it in a persistent trie; builds root each tree at the
-middle of one of its longest paths (three breadth-first searches over the forest, `O(bound)`, after
+middle of one of its longest paths (three breadth-first searches over the forest, `O(n)`, after
 Kruskal's `O(m log m)`), and the index visits the trees by their smallest ID.
 
 An update applies the net changes of the version path (the conservative policy: the insertions and

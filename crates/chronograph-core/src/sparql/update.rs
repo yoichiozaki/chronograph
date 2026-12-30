@@ -12,7 +12,7 @@ use super::algebra::{Op, TTriple, Translator};
 use super::ast::{
     DatasetClause, GraphTarget, Group, Operation, QuadPattern, TermPat, TransferKind, UpdateOp,
 };
-use super::change::{change, new_label};
+use super::change::{change, map_blanks, new_label, replace_blanks};
 use super::eval::{Dataset, Eval, Random, Row, Settings};
 use super::store::{GraphSel, Store};
 use super::unbox;
@@ -40,11 +40,22 @@ pub(crate) fn run(
     graph: &mut Graph,
     ops: &[Operation],
     settings: &Settings,
+    bindings: &[(super::ast::Var, Term)],
 ) -> Result<UpdateStats> {
     require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let mut stats = UpdateStats::default();
+    let mut labels = HashMap::new();
+    if ops.len() > 1 {
+        for (_, value) in bindings {
+            crate::rdf::dataset::for_each_blank_in_term(value, &mut |label| {
+                labels.insert(label.clone(), label.clone());
+            });
+        }
+    }
     graph.transaction(|g| {
         let mut names = Names {
+            bindings,
+            labels,
             blanks: 0,
             random: Random::new(settings.seed),
         };
@@ -56,7 +67,8 @@ pub(crate) fn run(
             };
             let mut store = Store::of_graph(g);
             let (deleted, inserted) = effect(&mut store, op, &settings, &mut names)?;
-            let (deleted, inserted) = change(g, &store, &deleted, &inserted, None)?;
+            let (deleted, inserted) =
+                change(g, &store, &deleted, &inserted, None, &mut names.labels)?;
             stats.deleted += deleted;
             stats.inserted += inserted;
             stats.operations += 1;
@@ -67,10 +79,24 @@ pub(crate) fn run(
 }
 
 /// What the operations of one request make up, each going on where the one before it stopped.
-struct Names {
+struct Names<'a> {
+    bindings: &'a [(super::ast::Var, Term)],
+    /// Original blank node labels in parameters and their names in the current workspace.
+    labels: HashMap<Arc<str>, Arc<str>>,
     /// The template blank nodes labelled so far.
     blanks: u64,
     random: Random,
+}
+
+impl Names<'_> {
+    fn current(&self, term: &Term) -> Term {
+        if self.labels.is_empty() {
+            return term.clone();
+        }
+        map_blanks(term, &mut |label| {
+            Term::blank_unchecked(self.labels.get(label).unwrap_or(label).clone())
+        })
+    }
 }
 
 fn not_found(what: &str) -> Error {
@@ -85,7 +111,7 @@ fn effect(
     store: &mut Store,
     op: &UpdateOp,
     settings: &Settings,
-    names: &mut Names,
+    names: &mut Names<'_>,
 ) -> Result<(Vec<Quad>, Vec<Quad>)> {
     let selection = |graph: &Option<Iri>| match graph {
         Some(name) => GraphSel::Named(name.as_arc().clone()),
@@ -94,8 +120,8 @@ fn effect(
     let mut deleted = Vec::new();
     let mut inserted = Vec::new();
     match op {
-        UpdateOp::InsertData(quads) => inserted = ground_quads(quads, &mut names.blanks)?,
-        UpdateOp::DeleteData(quads) => deleted = ground_quads(quads, &mut names.blanks)?,
+        UpdateOp::InsertData(quads) => inserted = ground_quads(quads, names)?,
+        UpdateOp::DeleteData(quads) => deleted = ground_quads(quads, names)?,
         UpdateOp::Modify {
             with,
             delete,
@@ -118,16 +144,43 @@ fn effect(
             silent,
             source,
             into,
-        } => {
+        } if settings.load.is_none() => {
             if !*silent {
                 let target = into
                     .as_ref()
                     .map_or("the default graph".into(), |g| format!("<{}>", g.as_str()));
                 return Err(Error::InvalidArgument(format!(
-                    "LOAD <{}> into {target} is not supported: Chronograph does not fetch \
-                     documents (add it with rdf::append_into)",
+                    "LOAD <{}> into {target} is not supported without a function that \
+                     fetches the document (Chronograph opens no connection)",
                     source.as_str()
                 )));
+            }
+        }
+        UpdateOp::Load {
+            silent,
+            source,
+            into,
+        } => {
+            let loader = settings.load.as_ref().expect("checked above");
+            let document = match loader.fetch(source) {
+                Ok(document) => document,
+                Err(e) if *silent && !matches!(e, Error::Cancelled { .. }) => {
+                    return Ok((deleted, inserted));
+                }
+                Err(e) => return Err(e),
+            };
+            let into = into.as_ref().map(|name| Term::Iri(name.clone()));
+            let (mut blanks, mut seen) = (HashMap::new(), HashSet::new());
+            for quad in document.quads() {
+                cancel::poll();
+                let new = &mut |label: &_| blank(&mut blanks, label, &mut names.blanks);
+                let mut quad = replace_blanks(quad, new);
+                if quad.graph.is_none() {
+                    quad.graph.clone_from(&into);
+                }
+                if seen.insert(quad.clone()) {
+                    inserted.push(quad);
+                }
             }
         }
         UpdateOp::Clear { silent, target } | UpdateOp::Drop { silent, target } => {
@@ -203,9 +256,20 @@ fn modify(
     using: Option<&DatasetClause>,
     pattern: &Group,
     settings: &Settings,
-    names: &mut Names,
+    names: &mut Names<'_>,
 ) -> Result<(Vec<Quad>, Vec<Quad>)> {
     let mut t = Translator::new(store);
+    t.services = settings.service.is_some();
+    if names.labels.is_empty() {
+        t.set_initial(names.bindings);
+    } else {
+        let current: Vec<_> = names
+            .bindings
+            .iter()
+            .map(|(v, t)| (v.clone(), names.current(t)))
+            .collect();
+        t.set_initial(&current);
+    }
     let op: Op = t.group(pattern).map_err(unbox)?;
     if let Some(reason) = t.refused.take() {
         return Err(Error::InvalidArgument(reason));
@@ -233,7 +297,7 @@ fn modify(
             named: None,
         },
     };
-    let Names { blanks, random } = names;
+    let Names { blanks, random, .. } = names;
     let mut ev = Eval::new(store, slots, dataset, settings.clone(), random);
     let rows = Large::new(ev.solutions(&op).rest(&mut ev).map_err(unbox)?);
     let deleted = instantiate(&mut ev, &rows, &del, with, blanks, false)?;
@@ -241,10 +305,13 @@ fn modify(
     Ok((deleted, inserted))
 }
 
-/// The quads of `INSERT DATA` or `DELETE DATA`, each once. Their blank nodes are new ones.
-fn ground_quads(quads: &[QuadPattern], fresh: &mut u64) -> Result<Vec<Quad>> {
+/// The quads of `INSERT DATA` or `DELETE DATA`, each once. Only template blanks are fresh.
+fn ground_quads(quads: &[QuadPattern], names: &mut Names<'_>) -> Result<Vec<Quad>> {
     let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
-    let mut term = |p: &TermPat| ground_term(p, &mut |b| blank(&mut blanks, b, fresh));
+    let mut term = |p: &TermPat| {
+        let t = ground_term(p, &mut |b| blank(&mut blanks, b, &mut names.blanks))?;
+        Some(names.current(&t))
+    };
     let mut out = Vec::with_capacity(quads.len());
     let mut seen: HashSet<Quad> = HashSet::with_capacity(quads.len());
     for q in quads {

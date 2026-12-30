@@ -7,13 +7,37 @@ use std::sync::Arc;
 
 use crate::attrs::Value;
 use crate::cancel::Ticker;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::sssp::UpdateMode;
 use crate::version::{VersionId, VersionMeta};
 
 /// Versions that are rebuilt at once, at least.
 const STRETCH: usize = 64;
+
+/// Keep just the current index between targets, not a version of it per feed.
+pub(crate) fn timeline<I: Clone, C>(
+    index: &I,
+    versions: &[Snapshot],
+    at: fn(&I, &Snapshot) -> Result<I>,
+    changes: fn(&I, &I) -> Result<C>,
+) -> Result<Vec<C>> {
+    let mut current = index.clone();
+    let mut feeds = Vec::with_capacity(versions.len());
+    for version in versions {
+        let context = |error| match error {
+            Error::NotDescendant { .. } => error,
+            _ => Error::AtVersion {
+                version: version.version_id(),
+                source: Box::new(error),
+            },
+        };
+        let next = at(&current, version).map_err(context)?;
+        feeds.push(changes(&current, &next).map_err(context)?);
+        current = next;
+    }
+    Ok(feeds)
+}
 
 /// A row of a query and the versions of a history that have it: those from `since` on, up to the one
 /// before `until`.

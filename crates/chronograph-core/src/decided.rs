@@ -164,7 +164,7 @@ impl Merge {
             Ok(Resolution::Ours)
         });
         let changes = incoming(&ours, None, &theirs, nodes)?.changes(&ours, &theirs);
-        let mut plain = ours.branch();
+        let mut plain = ours.branch().draft();
         plain.apply_settled(&changes, Theirs::Version(&|| theirs.clone()), &mut options)?;
         let plain = plain.commit("");
         drop(options);

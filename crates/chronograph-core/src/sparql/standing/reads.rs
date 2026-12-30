@@ -261,6 +261,7 @@ impl Reads {
                                 self.expr(e, g, store, d)?;
                             }
                         }
+                        Step::Service(_) => unreachable!("a standing query calls no service"),
                         Step::Extend(items) => {
                             for (_, e) in items {
                                 self.expr(e, g, store, d)?;

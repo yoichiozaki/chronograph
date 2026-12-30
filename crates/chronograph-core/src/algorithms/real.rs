@@ -28,16 +28,17 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use super::components::{Pairs, check_pairs, path_ids};
+use super::components::{check_pairs, path_ids};
+use super::disjoint::Dsu;
 use super::fixed::{Exact, Scale, with_exact};
 use super::frozen::{Frozen, NONE};
 use super::{
-    NodeMap, Path, RealEdge, TotalF64, for_each_attributed_edge, for_each_parallel_edge,
+    NodeMap, Path, PathRows, RealEdge, TotalF64, for_each_attributed_edge, for_each_parallel_edge,
     require_undirected, to_map,
 };
 use crate::attrs::Value;
 use crate::bigint::BigInt;
-use crate::cancel::{self, Large, Ticker};
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::rational::Rational;
@@ -861,21 +862,26 @@ pub fn all_pairs_dijkstra_path_length(
     cutoff: impl Into<Cutoff>,
 ) -> Result<NodeMap<NodeMap<f64>>> {
     let cutoff = cutoff.into();
+    let unlimited = cutoff.is_unlimited();
+    all_pairs_dijkstra_path_length_rows(snapshot, weight, cutoff)?.collect_all(unlimited)
+}
+
+/// [`all_pairs_dijkstra_path_length`] one source at a time. Checks costs once for the graph.
+pub fn all_pairs_dijkstra_path_length_rows(
+    snapshot: &Snapshot,
+    weight: &str,
+    cutoff: impl Into<Cutoff>,
+) -> Result<PathRows<f64>> {
+    let cutoff = cutoff.into();
     cutoff.check()?;
     let g = snapshot.frozen();
     let costs = Costs::of(snapshot, &g, weight)?;
     require_nonnegative(&g, &costs, weight)?;
-    if cutoff.is_unlimited() {
-        check_pairs::<f64>(&g)?;
-    }
-    let mut pairs = Pairs::default();
-    let mut out = Large::new(NodeMap::new());
-    for s in 0..g.n() {
-        let tree = dijkstra(&g, &costs, &[s], &cutoff, None);
+    Ok(PathRows::new(g, move |g, s, pairs| {
+        let tree = dijkstra(g, &costs, &[s], &cutoff, None);
         pairs.add_row::<f64>(tree.count(), 0)?;
-        out.insert(g.id(s), tree.lengths(&g)?);
-    }
-    Ok(out.into_inner())
+        tree.lengths(g)
+    }))
 }
 
 /// A cheapest path `source → target` under costs that may be negative (Bellman–Ford), `None`
@@ -938,17 +944,22 @@ pub fn all_pairs_bellman_ford_path_length(
     snapshot: &Snapshot,
     weight: &str,
 ) -> Result<NodeMap<NodeMap<f64>>> {
+    all_pairs_bellman_ford_path_length_rows(snapshot, weight)?.collect_all(true)
+}
+
+/// [`all_pairs_bellman_ford_path_length`] one source at a time. A row fails with
+/// `NegativeCycle` if a negative cycle is reachable from that source.
+pub fn all_pairs_bellman_ford_path_length_rows(
+    snapshot: &Snapshot,
+    weight: &str,
+) -> Result<PathRows<f64>> {
     let g = snapshot.frozen();
     let costs = Costs::of(snapshot, &g, weight)?;
-    check_pairs::<f64>(&g)?;
-    let mut pairs = Pairs::default();
-    let mut out = Large::new(NodeMap::new());
-    for s in 0..g.n() {
-        let tree = bellman_ford(&g, &costs, &[s]).map_err(|cycle| negative_cycle(&g, cycle))?;
+    Ok(PathRows::new(g, move |g, s, pairs| {
+        let tree = bellman_ford(g, &costs, &[s]).map_err(|cycle| negative_cycle(g, cycle))?;
         pairs.add_row::<f64>(tree.count(), 0)?;
-        out.insert(g.id(s), tree.lengths(&g)?);
-    }
-    Ok(out.into_inner())
+        tree.lengths(g)
+    }))
 }
 
 /// Whether the graph has a cycle of negative total cost anywhere (Bellman–Ford from every
@@ -981,21 +992,33 @@ pub fn find_negative_cycle(
 /// never merges the costs of different paths. `NegativeCycle` if the graph has one.
 /// `O(nm + n (n + m) log n)` plus the total length of the paths, which is up to `O(n³)`.
 pub fn johnson(snapshot: &Snapshot, weight: &str) -> Result<NodeMap<NodeMap<Path>>> {
-    let g = snapshot.frozen();
-    let costs = Costs::of(snapshot, &g, weight)?;
-    check_pairs::<Path>(&g)?;
-    let scale = costs.scale(&g);
-    with_exact!(scale.bits, exact_johnson(&g, &costs, &scale))
+    prepare_johnson(snapshot, weight, true)?.collect_all(false)
 }
 
-fn exact_johnson<T: Exact>(
-    g: &Frozen,
+/// [`johnson`] one source at a time. Computes potentials once, failing with `NegativeCycle`
+/// before the first row if there is a negative cycle anywhere in the graph.
+pub fn johnson_rows(snapshot: &Snapshot, weight: &str) -> Result<PathRows<Path>> {
+    prepare_johnson(snapshot, weight, false)
+}
+
+fn prepare_johnson(snapshot: &Snapshot, weight: &str, all: bool) -> Result<PathRows<Path>> {
+    let g = snapshot.frozen();
+    let costs = Costs::of(snapshot, &g, weight)?;
+    if all {
+        check_pairs::<Path>(&g)?;
+    }
+    let scale = costs.scale(&g);
+    with_exact!(scale.bits, exact_johnson(g, &costs, &scale))
+}
+
+fn exact_johnson<T: Exact + Send + 'static>(
+    g: Frozen,
     costs: &Costs,
     scale: &Scale,
-) -> Result<NodeMap<NodeMap<Path>>> {
+) -> Result<PathRows<Path>> {
     let all: Vec<usize> = (0..g.n()).collect();
     let (potential, _) =
-        exact_distances::<T>(g, costs, scale, &all).map_err(|cycle| negative_cycle(g, cycle))?;
+        exact_distances::<T>(&g, costs, scale, &all).map_err(|cycle| negative_cycle(&g, cycle))?;
     let potential: Vec<T> = potential
         .into_iter()
         .map(|p| p.unwrap_or(T::zero()))
@@ -1008,16 +1031,13 @@ fn exact_johnson<T: Exact>(
             reduced.push(cost.map(|c| c.add(potential[u]).sub(potential[v as usize])));
         }
     }
-    let mut pairs = Pairs::default();
-    let mut out = Large::new(NodeMap::new());
-    for s in 0..g.n() {
+    Ok(PathRows::new(g, move |g, s, pairs| {
         let (dist, pred) = exact_dijkstra(g, &[s], None, None, |slot| reduced[slot]);
         let reached: Vec<bool> = dist.iter().map(Option::is_some).collect();
         let count = reached.iter().filter(|&&r| r).count();
         pairs.add_row::<Path>(count, path_ids(&pred, |v| reached[v]))?;
-        out.insert(g.id(s), tree_paths(g, &pred, &reached));
-    }
-    Ok(out.into_inner())
+        Ok(tree_paths(g, &pred, &reached))
+    }))
 }
 
 /// A minimum spanning forest of an undirected graph under the costs in attribute `weight`
@@ -1052,21 +1072,12 @@ fn spanning(snapshot: &Snapshot, weight: &str, maximum: bool) -> Result<Vec<Real
             .expect("costs are not NaN")
             .then((a.0, a.1).cmp(&(b.0, b.1)))
     });
-    let mut parent: Vec<usize> = (0..g.n()).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
+    let mut sets = Dsu::new(g.n());
     let mut chosen = Vec::new();
     for (u, v, c) in edges {
         g.tick();
-        let (a, b) = (find(&mut parent, u), find(&mut parent, v));
-        if a != b {
-            parent[a.max(b)] = a.min(b);
-            chosen.push((u, v, c.float));
+        if sets.union(u, v) {
+            chosen.push((u, v, c.float + 0.0)); // Not -0.0.
         }
     }
     cancel::sort_by(&mut chosen, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));

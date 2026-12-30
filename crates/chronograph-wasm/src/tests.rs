@@ -1,5 +1,6 @@
 //! End-to-end tests of the protocol through [`Session::handle`].
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chronograph_core::algorithms as alg;
@@ -8,43 +9,12 @@ use chronograph_core::{Graph, Snapshot, Value};
 use crate::Session;
 use crate::json::{Json, parse};
 use crate::library::{NAMES, ToJson};
-
-/// Sends `request` and returns the `ok` value, failing on an error response.
-fn ok(s: &mut Session, request: &str) -> Json {
-    let reply = parse(&s.handle(request)).expect("responses are valid JSON");
-    match (reply.get("ok"), reply.get("error")) {
-        (Some(v), None) => v.clone(),
-        _ => panic!("{request} failed: {}", reply.to_text()),
-    }
-}
-
-/// Sends `request` and returns the `error` object, failing on success.
-fn err(s: &mut Session, request: &str) -> Json {
-    let reply = parse(&s.handle(request)).expect("responses are valid JSON");
-    match reply.get("error") {
-        Some(e) => e.clone(),
-        None => panic!("{request} unexpectedly succeeded: {}", reply.to_text()),
-    }
-}
+use crate::testing::{err, int, ok, text};
 
 fn name(e: &Json) -> &str {
     match e.at("name") {
         Json::Str(n) => n,
         other => panic!("bad error name {other:?}"),
-    }
-}
-
-fn int(j: &Json) -> i128 {
-    match j {
-        Json::Int(i) => *i,
-        other => panic!("expected an integer, got {}", other.to_text()),
-    }
-}
-
-fn text(j: &Json) -> &str {
-    match j {
-        Json::Str(s) => s,
-        other => panic!("expected a string, got {}", other.to_text()),
     }
 }
 
@@ -297,6 +267,42 @@ fn conflicts_are_reported_and_nothing_is_registered() {
     assert_eq!(name(&e), "ReplayConflictError");
 }
 
+#[test]
+fn decisions_are_checked_even_without_a_conflict() {
+    let mut s = Session::new();
+    let root = ok(&mut s, r#"{"op":"create"}"#);
+    let h = handle(&root);
+    let v = root.at("version").to_text();
+    let diff = ok(&mut s, &format!(r#"{{"op":"diff","old":{h},"new":{h}}}"#)).to_text();
+    for op in [
+        format!(r#""merge","ours":{h},"theirs":{h}"#),
+        format!(r#""merge_changes","ours":{h},"theirs":{h}"#),
+        format!(r#""rebase","snapshot":{h},"onto":{h}"#),
+        format!(r#""amend","snapshot":{h},"version":{v},"diff":{diff}"#),
+        format!(r#""revert","snapshot":{h},"version":{v}"#),
+        format!(r#""apply_diff","snapshot":{h},"diff":{diff}"#),
+    ] {
+        for item in [
+            r#"{"kind":"edge","edge":["a","b"],"take":"ours","typo":1}"#,
+            r#"{"knid":"edge","edge":["a","b"],"value":-5}"#,
+            r#"{"kind":"unknown","take":"ours"}"#,
+            r#"{"kind":"edge","edge":["a"],"value":1}"#,
+            r#"{"kind":"attribute","node":"a","value":1}"#,
+            r#"{"kind":"attribute","node":"a","edge":["a","b"],"key":"k","value":1}"#,
+            r#"{"kind":"node_in_use","node":"a","value":1}"#,
+            r#"{"$int":"3"}"#,
+            r#"{"$float":"inf"}"#,
+        ] {
+            let request = format!(r#"{{"op":{op},"resolve":[{item}]}}"#);
+            let e = err(&mut s, &request);
+            assert_eq!(name(&e), "RequestError", "{request}");
+            if item.starts_with(r#"{"$"#) {
+                assert!(text(e.at("message")).starts_with("resolve[0] must be an object"));
+            }
+        }
+    }
+}
+
 /// A rule settles conflicts in every operation that applies changes: a side, or the conflicts of the error
 /// with a decision for each.
 #[test]
@@ -383,6 +389,12 @@ fn conflicts_are_settled_by_a_side_or_one_by_one() {
     let e = err(&mut s, &format!(r#"{{"op":"merge",{on},"resolve":{one}}}"#));
     assert_eq!(name(&e), "MergeConflictError");
     assert_eq!(e.at("conflicts"), &Json::Arr(vec![conflicts[1].clone()]));
+    let wrapped = format!(r#"{{"$map":{}}}"#, with(&conflicts[0], r#""take":"ours""#));
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"merge",{on},"resolve":[{wrapped}]}}"#),
+    );
+    assert_eq!(e.at("conflicts"), &Json::Arr(vec![conflicts[1].clone()]));
     let twice = with(&conflicts[0], r#""take":"ours""#);
     for resolve in [
         r#""mine""#.to_string(),
@@ -401,6 +413,71 @@ fn conflicts_are_settled_by_a_side_or_one_by_one() {
         assert_eq!(name(&e), "RequestError", "{resolve}");
     }
     assert_eq!(s.live_handles(), live);
+}
+
+/// Every kind of conflict can be sent back as it came, with a decision: one for each is the same as one for all.
+#[test]
+fn a_conflict_of_every_kind_can_be_copied_into_a_decision() {
+    let mut s = Session::new();
+    let edits = |edits: &[&str]| format!("[{}]", edits.join(","));
+    let nodes =
+        ["a", "b", "c", "d", "e", "f"].map(|id| format!(r#"{{"op":"add_node","id":"{id}"}}"#));
+    let edge = r#"{"op":"add_edge","u":"a","v":"b","weight":1}"#;
+    let made = format!(r#"{{"op":"create","edits":[{},{edge}]}}"#, nodes.join(","));
+    let base = handle(&ok(&mut s, &made));
+    let mut commit = |list: String| {
+        let op = format!(r#"{{"op":"commit","parent":{base},"edits":{list}}}"#);
+        handle(&ok(&mut s, &op))
+    };
+    let ours = commit(edits(&[
+        r#"{"op":"set_weight","u":"a","v":"b","weight":2}"#,
+        r#"{"op":"set_node_attr","id":"a","key":"k","value":2}"#,
+        r#"{"op":"remove_node","id":"c"}"#,
+        r#"{"op":"remove_node","id":"d"}"#,
+        r#"{"op":"add_edge","u":"a","v":"e","weight":1}"#,
+        r#"{"op":"set_node_attr","id":"f","key":"k","value":2}"#,
+    ]));
+    let theirs = commit(edits(&[
+        r#"{"op":"set_weight","u":"a","v":"b","weight":3}"#,
+        r#"{"op":"set_node_attr","id":"a","key":"k","value":3}"#,
+        r#"{"op":"add_edge","u":"a","v":"c","weight":1}"#,
+        r#"{"op":"set_node_attr","id":"d","key":"k","value":3}"#,
+        r#"{"op":"remove_node","id":"e"}"#,
+        r#"{"op":"remove_node","id":"f"}"#,
+    ]));
+    let merge = format!(r#"{{"op":"merge","ours":{ours},"theirs":{theirs}"#);
+    let e = err(&mut s, &format!("{merge}}}"));
+    let Json::Arr(conflicts) = e.at("conflicts") else {
+        panic!()
+    };
+    let mut kinds: Vec<&str> = conflicts.iter().map(|c| text(c.at("kind"))).collect();
+    kinds.sort_unstable();
+    let all = [
+        "attribute",
+        "attributes_in_use",
+        "edge",
+        "missing_attribute_target",
+        "missing_endpoint",
+        "node_in_use",
+    ];
+    assert_eq!(kinds, all);
+    for side in ["ours", "theirs"] {
+        let decisions: Vec<String> = conflicts
+            .iter()
+            .map(|c| {
+                format!(
+                    r#"{},"take":"{side}"}}"#,
+                    c.to_text().strip_suffix('}').unwrap()
+                )
+            })
+            .collect();
+        let one_by_one = ok(
+            &mut s,
+            &format!(r#"{merge},"resolve":[{}]}}"#, decisions.join(",")),
+        );
+        let at_once = ok(&mut s, &format!(r#"{merge},"resolve":"{side}"}}"#));
+        assert_eq!(one_by_one.at("digest"), at_once.at("digest"), "{side}");
+    }
 }
 
 #[test]
@@ -1072,6 +1149,53 @@ fn query_syntax_errors_report_utf16_offsets() {
         utf16, byte,
         "the test query must contain non-ASCII text before the error"
     );
+}
+
+#[test]
+fn explain_gives_the_plan_of_a_query() {
+    let mut s = Session::new();
+    let h = create(&mut s, true, &DAG);
+    let snapshot = core_graph(true, &DAG);
+    let query = "MATCH (a)-->(b) WHERE id(a) = $id RETURN b";
+    let request = |rest: &str| {
+        format!(
+            r#"{{"op":"query_explain","snapshot":{h},"query":"{query}","params":{{"id":"a"}}{rest}}}"#
+        )
+    };
+    let plan = ok(&mut s, &request(""));
+    let params = [("id".to_owned(), "a".into())].into();
+    let expected = chronograph_core::query::explain(&snapshot, query, &params).unwrap();
+    assert_eq!(plan.at("text"), &Json::Str(expected.to_string()));
+    let start = |plan: &Json| match plan.at("steps") {
+        Json::Arr(steps) => match steps[0].at("steps") {
+            Json::Arr(inner) => inner[0].to_text(),
+            _ => panic!(),
+        },
+        _ => panic!(),
+    };
+    assert_eq!(
+        start(&plan),
+        r#"{"kind":"start","part":"(a)","binds":["a"],"access":"id","lookup":"id = \"a\"","estimate":1,"rows":null,"tried":null,"steps":[]}"#
+    );
+    let counted = start(&ok(&mut s, &request(r#","run":true"#)));
+    assert!(counted.contains(r#""rows":1,"tried":1"#), "{counted}");
+    let e = err(&mut s, &request(r#","run":true,"max_rows":0"#));
+    assert_eq!(name(&e), "LimitExceededError");
+
+    let data = "<http://ex/a> <http://ex/p> <http://ex/b> .";
+    let h = handle(&ok(
+        &mut s,
+        &format!(r#"{{"op":"rdf_parse","data":"{data}","format":"nt"}}"#),
+    ));
+    let text = "SELECT ?o { ?s <http://ex/p>+ ?o }";
+    let request =
+        format!(r#"{{"op":"sparql_explain","snapshot":{h},"query":"{text}","run":true}}"#);
+    let plan = ok(&mut s, &request);
+    assert_eq!(plan.at("maintained"), &Json::Bool(false));
+    let reason = "a repeated, optional or negated property path";
+    assert_eq!(plan.at("reason"), &Json::Str(reason.into()));
+    let e = err(&mut s, &request.replace("SELECT", "SELEKT"));
+    assert_eq!(name(&e), "QuerySyntaxError");
 }
 
 #[test]
@@ -1807,6 +1931,61 @@ fn rejected_requests_leave_no_trace() {
     );
 }
 
+/// The number of the lineage that `request` starts.
+fn next_lineage(s: &mut Session, request: &str) -> u64 {
+    let summary = ok(s, request);
+    let version = summary.at("version").to_text();
+    let (lineage, _) = version.trim_matches('"').split_once(':').unwrap();
+    lineage.parse().unwrap()
+}
+
+#[test]
+fn answered_requests_that_leave_no_handle_leave_no_trace() {
+    let setup = [
+        r#"{"op":"create","directed":false,"edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},{"op":"add_node","id":"c"},{"op":"add_edge","u":"a","v":"b","weight":1},{"op":"add_edge","u":"b","v":"c","weight":1}]}"#,
+        r#"{"op":"rdf_parse","data":"<http://ex/a> <http://ex/p> 'x' .","format":"turtle"}"#,
+    ];
+    let later = [
+        r#"{"op":"commit","parent":1,"edits":[{"op":"add_node","id":"d"}]}"#,
+        r#"{"op":"rdf_commit","parent":2,"data":"<http://ex/b> <http://ex/p> 'y' .","format":"turtle"}"#,
+        r#"{"op":"create"}"#,
+        r#"{"op":"history","snapshot":3}"#,
+        r#"{"op":"handles"}"#,
+    ];
+    let replies = |between: Option<&str>| -> Vec<String> {
+        let mut s = Session::new();
+        let mut all: Vec<Json> = setup.iter().map(|r| ok(&mut s, r)).collect();
+        if let Some(request) = between {
+            ok(&mut s, request);
+        }
+        all.extend(later.iter().map(|r| ok(&mut s, r)));
+        let mut seen = Vec::new();
+        all.iter()
+            .map(|r| without_lineages(r, &mut seen).to_text())
+            .collect()
+    };
+    let expected = replies(None);
+    for request in [
+        // It takes copies of the graph apart, which are lineages of their own.
+        r#"{"op":"run","snapshot":1,"algorithm":"girvan_newman"}"#,
+        r#"{"op":"query","snapshot":1,"query":"MATCH (n) RETURN id(n) + ' is new' AS text"}"#,
+    ] {
+        assert_eq!(replies(Some(request)), expected, "{request}");
+        // The counter of lineages belongs to the process, whose other tests use it at the same time.
+        // They can only make the distance longer, so it is enough that it is 1 once.
+        let mut s = Session::new();
+        for r in setup {
+            ok(&mut s, r);
+        }
+        let follows = (0..10_000).any(|_| {
+            let before = next_lineage(&mut s, r#"{"op":"create"}"#);
+            ok(&mut s, request);
+            next_lineage(&mut s, r#"{"op":"create"}"#) == before + 1
+        });
+        assert!(follows, "{request} uses up version IDs");
+    }
+}
+
 #[test]
 fn rejected_rdf_and_ontology_requests_leave_no_trace() {
     let n = 600;
@@ -1865,6 +2044,42 @@ fn rejected_rdf_and_ontology_requests_leave_no_trace() {
         r#"{"op":"ontology_materialize","index":2}"#.to_string(),
     ];
     assert_no_trace(&setup, &[(&materialize, "RequestError")], &later);
+}
+
+#[test]
+fn isomorphic_other_is_a_snapshot_handle() {
+    let mut s = Session::new();
+    let h = create(&mut s, true, &DAG);
+    for bad in [
+        "",
+        r#""1""#,
+        "-1",
+        "1.5",
+        r#"{"$int":"18446744073709551616"}"#,
+        "999",
+    ] {
+        let field = |key: &str| {
+            if bad.is_empty() {
+                String::new()
+            } else {
+                format!(r#","{key}":{bad}"#)
+            }
+        };
+        let info = err(&mut s, &format!(r#"{{"op":"info"{}}}"#, field("snapshot")));
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"is_isomorphic","args":{{"weighted":false{}}}}}"#,
+                field("other")
+            ),
+        );
+        assert_eq!(name(&e), "HandleError", "{bad}");
+        assert_eq!(e.at("kind"), info.at("kind"));
+        assert_eq!(
+            text(e.at("message")),
+            text(info.at("message")).replace("request.snapshot", "request.args.other")
+        );
+    }
 }
 
 #[test]
@@ -2002,6 +2217,563 @@ fn incremental_indexes_follow_versions() {
     );
 }
 
+/// The nodes that `from` reaches in `s` without passing through `without`, itself included.
+fn reached(s: &Snapshot, from: &str, without: Option<&str>) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut open = vec![from.to_string()];
+    while let Some(u) = open.pop() {
+        if Some(u.as_str()) != without && seen.insert(u.clone()) {
+            open.extend(s.neighbors(&u).unwrap().iter().map(|(v, _)| v.to_string()));
+        }
+    }
+    seen
+}
+
+/// Reads an index with `fields` (of `node` and `other`) and returns the answer as text.
+fn read_index(s: &mut Session, index: i128, fields: &str) -> String {
+    ok(
+        s,
+        &format!(r#"{{"op":"index_read","index":{index}{fields}}}"#),
+    )
+    .to_text()
+}
+
+/// Compares every answer of the index `kind` with what is computed from `g` from scratch.
+fn check_index(s: &mut Session, kind: &str, summary: &Json, g: &Snapshot) {
+    let index = int(summary.at("index"));
+    assert_eq!(text(summary.at("kind")), kind);
+    assert!(int(summary.at("stats").at("copied_blocks")) >= 0);
+    let all = read_index(s, index, "");
+    let nodes = g.nodes();
+    let from_a = reached(g, "a", None);
+    let number = |key: &str| summary.at(key).to_text();
+    let list = |value: &dyn ToJson| value.to_json().to_text();
+    match kind {
+        "strong_components" => {
+            let parts = chronograph_core::strongly_connected_components(g);
+            assert_eq!(number("component_count"), parts.len().to_string());
+            assert_eq!(
+                all,
+                format!(
+                    r#"{{"components":{},"component_count":{}}}"#,
+                    list(&parts),
+                    parts.len()
+                )
+            );
+            for part in &parts {
+                for node in part {
+                    assert_eq!(
+                        read_index(s, index, &format!(r#","node":"{node}""#)),
+                        format!(
+                            r#"{{"component_size":{},"representative":"{}"}}"#,
+                            part.len(),
+                            part[0]
+                        )
+                    );
+                }
+            }
+        }
+        "triangles" => {
+            let counts = alg::triangles(g).unwrap();
+            let total = counts.values().sum::<usize>() / 3;
+            assert_eq!(number("triangle_count"), total.to_string());
+            assert_eq!(
+                all,
+                format!(
+                    r#"{{"triangles":{},"triangle_count":{total}}}"#,
+                    list(&counts)
+                )
+            );
+            for ((node, n), (_, c)) in counts.iter().zip(alg::clustering(g, false)) {
+                assert_eq!(
+                    read_index(s, index, &format!(r#","node":"{node}""#)),
+                    format!(r#"{{"triangles":{n},"clustering":{}}}"#, list(&c))
+                );
+            }
+        }
+        "core_numbers" => {
+            let cores = alg::core_number(g).unwrap();
+            let top = *cores.values().max().unwrap();
+            assert_eq!(number("degeneracy"), top.to_string());
+            assert_eq!(
+                all,
+                format!(r#"{{"core_numbers":{},"degeneracy":{top}}}"#, list(&cores))
+            );
+            for (node, k) in &cores {
+                assert_eq!(
+                    read_index(s, index, &format!(r#","node":"{node}""#)),
+                    format!(r#"{{"core_number":{k}}}"#)
+                );
+            }
+        }
+        "max_flow" => {
+            let (value, (side, _)) = alg::minimum_cut(g, "a", "b").unwrap();
+            assert_eq!(number("value"), list(&value));
+            assert_eq!(
+                [text(summary.at("source")), text(summary.at("sink"))],
+                ["a", "b"]
+            );
+            let mut cut = Vec::new();
+            for u in &side {
+                for (v, w) in g.neighbors(u).unwrap() {
+                    if !side.contains(&v) {
+                        cut.push((u.clone(), v, w));
+                    }
+                }
+            }
+            assert_eq!(cut.iter().map(|e| u128::from(e.2)).sum::<u128>(), value);
+            let answers = format!(
+                r#"{{"value":{},"source_side":{},"cut_edges":{},"flow":"#,
+                list(&value),
+                list(&side),
+                list(&cut)
+            );
+            assert!(all.starts_with(&answers), "{all}");
+            // There can be several maximum flows. (The core checks that each is one.)
+            let read = format!(r#"{{"op":"index_read","index":{index}}}"#);
+            let read = ok(s, &read);
+            let Json::Arr(flow) = read.at("flow") else {
+                panic!("{all}")
+            };
+            let mut net = 0;
+            for arc in flow {
+                let Json::Arr(arc) = arc else { panic!("{all}") };
+                let (u, v) = (text(&arc[0]), text(&arc[1]));
+                let amount = match &arc[2] {
+                    Json::Int(n) => *n,
+                    large => text(large.at("$int")).parse().unwrap(),
+                };
+                assert!((1..=i128::from(g.weight(u, v).unwrap())).contains(&amount));
+                net += amount * (i128::from(u == "a") - i128::from(v == "a"));
+            }
+            assert_eq!(net.to_string(), value.to_string());
+            for node in &nodes {
+                assert_eq!(
+                    read_index(s, index, &format!(r#","node":"{node}""#)),
+                    format!(r#"{{"on_source_side":{}}}"#, side.contains(node))
+                );
+            }
+        }
+        "spanning_forest" => {
+            let forest = chronograph_core::minimum_spanning_forest(g).unwrap();
+            let total: u128 = forest.iter().map(|e| u128::from(e.2)).sum();
+            assert_eq!(number("total_weight"), list(&total));
+            assert_eq!(number("edge_count"), forest.len().to_string());
+            assert_eq!(
+                all,
+                format!(
+                    r#"{{"edges":{},"total_weight":{}}}"#,
+                    list(&forest),
+                    list(&total)
+                )
+            );
+            for u in &nodes {
+                let mut own: Vec<(Arc<str>, u64)> = forest
+                    .iter()
+                    .filter(|e| e.0 == *u || e.1 == *u)
+                    .map(|e| (if e.0 == *u { e.1.clone() } else { e.0.clone() }, e.2))
+                    .collect();
+                own.sort();
+                assert_eq!(
+                    read_index(s, index, &format!(r#","node":"{u}""#)),
+                    format!(r#"{{"neighbors":{}}}"#, list(&own))
+                );
+            }
+        }
+        "dominators" => {
+            let tree = chronograph_core::dominator_tree(g, "a").unwrap();
+            assert_eq!(number("reachable_count"), from_a.len().to_string());
+            assert_eq!(text(summary.at("root")), "a");
+            assert_eq!(
+                all,
+                format!(
+                    r#"{{"tree":{},"reachable_count":{}}}"#,
+                    list(&tree),
+                    from_a.len()
+                )
+            );
+            for node in &nodes {
+                let idom = tree.iter().find(|(v, _)| v == node).map(|(_, d)| d.clone());
+                assert_eq!(
+                    read_index(s, index, &format!(r#","node":"{node}""#)),
+                    format!(
+                        r#"{{"reachable":{},"idom":{}}}"#,
+                        from_a.contains(&**node),
+                        list(&idom)
+                    )
+                );
+            }
+        }
+        other => panic!("{other}"),
+    }
+    // Two nodes, compared with walks from one of them.
+    for u in &nodes {
+        let from_u = reached(g, u, None);
+        let past_u = reached(g, "a", Some(u));
+        for v in &nodes {
+            let expected = match kind {
+                "strong_components" => {
+                    let there = from_u.contains(&**v);
+                    let both = there && reached(g, v, None).contains(&**u);
+                    format!(r#"{{"strongly_connected":{both},"reaches":{there}}}"#)
+                }
+                "spanning_forest" => {
+                    let forest = chronograph_core::minimum_spanning_forest(g).unwrap();
+                    let inside = forest
+                        .iter()
+                        .any(|e| (&e.0, &e.1) == (u, v) || (&e.0, &e.1) == (v, u));
+                    format!(r#"{{"in_forest":{inside}}}"#)
+                }
+                "dominators" => {
+                    let dominates = from_a.contains(&**u)
+                        && from_a.contains(&**v)
+                        && (u == v || !past_u.contains(&**v));
+                    format!(r#"{{"dominates":{dominates}}}"#)
+                }
+                _ => return,
+            };
+            let fields = format!(r#","node":"{u}","other":"{v}""#);
+            assert_eq!(read_index(s, index, &fields), expected, "{kind} {u} {v}");
+        }
+    }
+}
+
+#[test]
+fn analytics_indexes_equal_a_computation_from_scratch_after_every_step() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let mut modes = BTreeSet::new();
+    for round in 0..16 {
+        let directed = round % 2 == 0;
+        let policy = ["conservative", "dynamic"][round / 2 % 2];
+        let kinds: &[&str] = if directed {
+            &["strong_components", "max_flow", "dominators"]
+        } else {
+            &[
+                "triangles",
+                "core_numbers",
+                "max_flow",
+                "spanning_forest",
+                "dominators",
+            ]
+        };
+        let mut s = Session::new();
+        let mut g = Graph::new(directed);
+        g.add_nodes(["a", "b"]).unwrap();
+        let mut current = g.commit("base");
+        let mut handles = handle(&ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"create","directed":{directed},"edits":[{{"op":"add_node","id":"a"}},{{"op":"add_node","id":"b"}}]}}"#
+            ),
+        ));
+        let mut indexes: Vec<Json> = kinds
+            .iter()
+            .map(|kind| {
+                let own = match *kind {
+                    "max_flow" => r#","source":"a","sink":"b""#,
+                    "dominators" => r#","root":"a""#,
+                    _ => "",
+                };
+                let made = ok(
+                    &mut s,
+                    &format!(
+                        r#"{{"op":"index","snapshot":{handles},"kind":"{kind}","policy":"{policy}"{own}}}"#
+                    ),
+                );
+                assert_eq!(text(made.at("mode")), "build");
+                check_index(&mut s, kind, &made, &current);
+                made
+            })
+            .collect();
+        for _ in 0..30 {
+            let mut g = current.branch();
+            let mut nodes: Vec<String> = current.nodes().iter().map(|n| n.to_string()).collect();
+            let mut edits = Vec::new();
+            for _ in 0..=below(3) {
+                let u = nodes[below(nodes.len() as u64) as usize].clone();
+                let v = nodes[below(nodes.len() as u64) as usize].clone();
+                let w = [1, 2, 3, u64::MAX][below(4) as usize];
+                let edge = g.has_edge(&u, &v);
+                match below(10) {
+                    0 | 1 if nodes.len() < 8 => {
+                        let new = ["c", "d", "e", "f", "g", "h"]
+                            .into_iter()
+                            .find(|n| !nodes.iter().any(|m| m == n))
+                            .unwrap();
+                        g.add_node(new).unwrap();
+                        nodes.push(new.to_string());
+                        edits.push(format!(r#"{{"op":"add_node","id":"{new}"}}"#));
+                    }
+                    2 if u != "a" && u != "b" => {
+                        g.remove_node(&u).unwrap();
+                        nodes.retain(|n| *n != u);
+                        edits.push(format!(r#"{{"op":"remove_node","id":"{u}"}}"#));
+                    }
+                    3 | 4 if edge => {
+                        g.remove_edge(&u, &v).unwrap();
+                        edits.push(format!(r#"{{"op":"remove_edge","u":"{u}","v":"{v}"}}"#));
+                    }
+                    _ if edge => {
+                        g.set_weight(&u, &v, w).unwrap();
+                        edits.push(format!(
+                            r#"{{"op":"set_weight","u":"{u}","v":"{v}","weight":{{"$int":"{w}"}}}}"#
+                        ));
+                    }
+                    _ if u != v => {
+                        g.add_edge(&u, &v, w).unwrap();
+                        edits.push(format!(
+                            r#"{{"op":"add_edge","u":"{u}","v":"{v}","weight":{{"$int":"{w}"}}}}"#
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            current = g.commit("step");
+            handles = handle(&ok(
+                &mut s,
+                &format!(
+                    r#"{{"op":"commit","parent":{handles},"edits":[{}]}}"#,
+                    edits.join(",")
+                ),
+            ));
+            for (kind, index) in kinds.iter().zip(&mut indexes) {
+                *index = ok(
+                    &mut s,
+                    &format!(
+                        r#"{{"op":"index_at","index":{},"snapshot":{handles}}}"#,
+                        int(index.at("index"))
+                    ),
+                );
+                modes.insert((*kind, text(index.at("mode")).to_string()));
+                check_index(&mut s, kind, index, &current);
+            }
+        }
+    }
+    for kind in [
+        "strong_components",
+        "triangles",
+        "core_numbers",
+        "max_flow",
+        "spanning_forest",
+        "dominators",
+    ] {
+        assert!(modes.contains(&(kind, "incremental".to_string())), "{kind}");
+    }
+}
+
+#[test]
+fn analytics_indexes_write_large_numbers_exactly_and_refuse_wrong_arguments() {
+    let mut s = Session::new();
+    let max = u64::MAX;
+    let edges = [
+        ("a", "b", max),
+        ("a", "c", max),
+        ("b", "f", max),
+        ("c", "f", max),
+    ];
+    let graphs = [true, false].map(|directed| create(&mut s, directed, &edges));
+    let [directed, undirected] = graphs;
+    let index = |s: &mut Session, h: i128, rest: &str| {
+        ok(s, &format!(r#"{{"op":"index","snapshot":{h},{rest}}}"#))
+    };
+    let flow = index(
+        &mut s,
+        directed,
+        r#""kind":"max_flow","source":"a","sink":"f""#,
+    );
+    let forest = index(&mut s, undirected, r#""kind":"spanning_forest""#);
+    let large = |n: u128| format!(r#"{{"$int":"{n}"}}"#);
+    let max = u128::from(max);
+    assert_eq!(flow.at("value").to_text(), large(2 * max));
+    assert_eq!(forest.at("total_weight").to_text(), large(3 * max));
+    assert_eq!(
+        read_index(&mut s, int(flow.at("index")), ""),
+        format!(
+            r#"{{"value":{},"source_side":["a"],"cut_edges":[["a","b",{m}],["a","c",{m}]],"flow":[["a","b",{m}],["a","c",{m}],["b","f",{m}],["c","f",{m}]]}}"#,
+            large(2 * max),
+            m = large(max)
+        )
+    );
+    let strong = index(&mut s, directed, r#""kind":"strong_components""#);
+    let triangles = index(&mut s, undirected, r#""kind":"triangles""#);
+    let cores = index(&mut s, undirected, r#""kind":"core_numbers""#);
+    let tree = index(&mut s, directed, r#""kind":"dominators","root":"a""#);
+
+    let before = s.live_handles();
+    let (d, u) = (directed, undirected);
+    let request = "RequestError";
+    for (h, rest, error, message) in [
+        (
+            d,
+            r#""kind":"max_flow","sink":"f""#,
+            request,
+            "request.source",
+        ),
+        (
+            d,
+            r#""kind":"max_flow","source":"a""#,
+            request,
+            "request.sink",
+        ),
+        (
+            d,
+            r#""kind":"max_flow","source":1,"sink":"f""#,
+            request,
+            "request.source",
+        ),
+        (
+            d,
+            r#""kind":"max_flow","source":"a","sink":1"#,
+            request,
+            "request.sink",
+        ),
+        (
+            d,
+            r#""kind":"max_flow","source":"x","sink":"f""#,
+            "NodeNotFoundError",
+            "x",
+        ),
+        (
+            d,
+            r#""kind":"max_flow","source":"a","sink":"x""#,
+            "NodeNotFoundError",
+            "x",
+        ),
+        (
+            d,
+            r#""kind":"max_flow","source":"a","sink":"a""#,
+            "InvalidValueError",
+            "differ",
+        ),
+        (d, r#""kind":"dominators""#, request, "request.root"),
+        (
+            d,
+            r#""kind":"dominators","root":null"#,
+            request,
+            "request.root",
+        ),
+        (
+            d,
+            r#""kind":"dominators","root":"x""#,
+            "NodeNotFoundError",
+            "x",
+        ),
+        (d, r#""kind":"triangles""#, "GraphKindError", ""),
+        (d, r#""kind":"core_numbers""#, "GraphKindError", ""),
+        (d, r#""kind":"spanning_forest""#, "GraphKindError", ""),
+        (u, r#""kind":"strong_components""#, "GraphKindError", ""),
+        (
+            u,
+            r#""kind":"triangles","root":"a""#,
+            request,
+            "request.root",
+        ),
+        (d, r#""kind":"flow""#, request, r#""dominators""#),
+    ] {
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"index","snapshot":{h},{rest}}}"#),
+        );
+        assert_eq!(name(&e), error, "{rest}: {}", e.to_text());
+        assert!(
+            text(e.at("message")).contains(message),
+            "{rest}: {}",
+            e.to_text()
+        );
+    }
+    for (h, rest) in [
+        (d, r#""kind":"strong_components""#),
+        (u, r#""kind":"triangles""#),
+        (u, r#""kind":"core_numbers""#),
+        (d, r#""kind":"max_flow","source":"a","sink":"f""#),
+        (u, r#""kind":"spanning_forest""#),
+        (d, r#""kind":"dominators","root":"a""#),
+    ] {
+        let of = |s: &mut Session, rest: &str, policy: &str| {
+            err(
+                s,
+                &format!(r#"{{"op":"index","snapshot":{h},{rest},"policy":{policy}}}"#),
+            )
+        };
+        let paths = r#""kind":"shortest_paths","source":"a""#;
+        for policy in [r#""fast""#, "1"] {
+            assert_eq!(
+                of(&mut s, rest, policy),
+                of(&mut s, paths, policy),
+                "{rest}"
+            );
+        }
+    }
+    for (index, pairs) in [
+        (&strong, true),
+        (&triangles, false),
+        (&cores, false),
+        (&flow, false),
+        (&forest, true),
+        (&tree, true),
+    ] {
+        let index = int(index.at("index"));
+        let read = |s: &mut Session, fields: &str| {
+            err(
+                s,
+                &format!(r#"{{"op":"index_read","index":{index},{fields}}}"#),
+            )
+        };
+        let e = read(&mut s, r#""node":"x""#);
+        assert_eq!([name(&e), text(e.at("node"))], ["NodeNotFoundError", "x"]);
+        assert_eq!(name(&read(&mut s, r#""node":1"#)), request);
+        if pairs {
+            let e = read(&mut s, r#""node":"a","other":"x""#);
+            assert_eq!([name(&e), text(e.at("node"))], ["NodeNotFoundError", "x"]);
+            let e = read(&mut s, r#""other":"a""#);
+            assert!(
+                text(e.at("message")).contains("request.node"),
+                "{}",
+                e.to_text()
+            );
+        } else {
+            let e = read(&mut s, r#""node":"a","other":"b""#);
+            assert!(
+                text(e.at("message")).contains("request.other"),
+                "{}",
+                e.to_text()
+            );
+        }
+    }
+    // A version without the source, the sink or the root has no such index.
+    for (index, node, error) in [
+        (&flow, "a", "SourceMissingError"),
+        (&flow, "f", "SinkMissingError"),
+        (&tree, "a", "SourceMissingError"),
+    ] {
+        let gone = handle(&ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"commit","parent":{d},"edits":[{{"op":"remove_node","id":"{node}"}}]}}"#
+            ),
+        ));
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"index_at","index":{},"snapshot":{gone}}}"#,
+                int(index.at("index"))
+            ),
+        );
+        assert_eq!(name(&e), error, "{}", e.to_text());
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"release","snapshots":[{gone}]}}"#),
+        );
+    }
+    assert_eq!(s.live_handles(), before);
+}
+
 /// Arguments for running every algorithm: `(name, directed graph?, args)`.
 fn algorithm_cases(other: i128) -> Vec<(&'static str, bool, String)> {
     let dag = [
@@ -2061,6 +2833,7 @@ fn algorithm_cases(other: i128) -> Vec<(&'static str, bool, String)> {
                 r#"{"source":"a","sink":"f"}"#.into()
             }
             "multicommodity_flow" => r#"{"commodities":[["a","f"],["b","e",2]]}"#.into(),
+            "min_cost_flow" => r#"{"demand":{"a":-2,"f":2}}"#.into(),
             "steiner_tree" => r#"{"terminals":["a","e","f"]}"#.into(),
             "common_neighbors" => r#"{"u":"a","v":"b"}"#.into(),
             "jaccard_coefficient" => r#"{"pairs":[["a","d"],["b","c"]]}"#.into(),
@@ -2183,6 +2956,224 @@ fn algorithm_results_match_the_core_library_with_python_defaults() {
             .to_json()
             .to_text()
     );
+}
+
+#[test]
+fn minimum_cost_flows_equal_an_exhaustive_search() {
+    let mut state = 7u64;
+    let mut below = |n: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) % n
+    };
+    let nodes = ["a", "b", "c", "d"];
+    let (mut met, mut unmet) = (0, 0);
+    for round in 0..120 {
+        let directed = round % 2 == 0;
+        let mut s = Session::new();
+        // (u, v, cost, capacity); at most two units flow, so that no capacity means 2.
+        let mut edges = Vec::new();
+        for (i, u) in nodes.iter().enumerate() {
+            for (j, v) in nodes.iter().enumerate() {
+                if (if directed { i != j } else { i < j }) && edges.len() < 6 && below(3) > 0 {
+                    edges.push((i, j, *u, *v, below(5) + 1, below(4)));
+                }
+            }
+        }
+        let list: Vec<_> = edges.iter().map(|e| (e.2, e.3, e.4)).collect();
+        let h = create(&mut s, directed, &list);
+        let mut demand = [0i64; 4];
+        for _ in 0..2 {
+            demand[below(4) as usize] -= 1;
+            demand[below(4) as usize] += 1;
+        }
+        let capacities: Vec<String> = edges
+            .iter()
+            .filter(|e| e.5 < 3)
+            .map(|e| {
+                // Either orientation names an undirected edge.
+                let (u, v) = if directed || e.4 % 2 == 0 {
+                    (e.2, e.3)
+                } else {
+                    (e.3, e.2)
+                };
+                format!(r#"["{u}","{v}",{}]"#, e.5)
+            })
+            .collect();
+        let request = format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"min_cost_flow","args":{{
+                "demand":{{"a":{},"b":{},"c":{},"d":{}}},"capacity":[{}]}}}}"#,
+            demand[0],
+            demand[1],
+            demand[2],
+            demand[3],
+            capacities.join(",")
+        );
+        // Every flow over every edge, negative against the direction if undirected.
+        let mut flows = vec![(0i64, [0i64; 4])];
+        for &(i, j, _, _, cost, capacity) in &edges {
+            let top = capacity.min(2) as i64;
+            let low = if directed { 0 } else { -top };
+            flows = flows
+                .iter()
+                .flat_map(|&(total, net)| {
+                    (low..=top).map(move |f| {
+                        let mut net = net;
+                        net[i] -= f;
+                        net[j] += f;
+                        (total + f.abs() * cost as i64, net)
+                    })
+                })
+                .collect();
+        }
+        let best = flows.iter().filter(|f| f.1 == demand).map(|f| f.0).min();
+        let Some(best) = best else {
+            assert_eq!(name(&err(&mut s, &request)), "InvalidValueError");
+            unmet += 1;
+            continue;
+        };
+        let result = ok(&mut s, &request);
+        assert_eq!(int(result.at("cost")), i128::from(best), "{request}");
+        let Json::Arr(flows) = result.at("flows") else {
+            panic!()
+        };
+        let (mut net, mut cost) = ([0i64; 4], 0);
+        for flow in flows {
+            let Json::Arr(flow) = flow else { panic!() };
+            let (u, v, f) = (text(&flow[0]), text(&flow[1]), int(&flow[2]) as i64);
+            let e = edges
+                .iter()
+                .find(|e| (e.2, e.3) == (u, v) || !directed && (e.3, e.2) == (u, v))
+                .unwrap();
+            assert!(f > 0 && f <= e.5.min(2) as i64);
+            net[nodes.iter().position(|n| *n == u).unwrap()] -= f;
+            net[nodes.iter().position(|n| *n == v).unwrap()] += f;
+            cost += f * e.4 as i64;
+        }
+        assert_eq!((net, cost), (demand, best));
+        met += 1;
+    }
+    assert!(met > 20 && unmet > 20, "{met} met, {unmet} not");
+}
+
+#[test]
+fn minimum_cost_flows_read_large_numbers_and_refuse_wrong_arguments() {
+    let mut s = Session::new();
+    let u = create(&mut s, false, &EDGES);
+    let d = create(&mut s, true, &DAG);
+    let request = |h: i128, args: &str| {
+        format!(r#"{{"op":"run","snapshot":{h},"algorithm":"min_cost_flow","args":{args}}}"#)
+    };
+    let half = 1i128 << 60;
+    let args = format!(
+        r#"{{"demand":{{"a":{{"$int":"-{half}"}},"b":{{"$int":"{half}"}}}},"capacity":[["b","a",{{"$int":"{half}"}}]]}}"#
+    );
+    assert_eq!(
+        ok(&mut s, &request(u, &args)).to_text(),
+        format!(r#"{{"cost":{{"$int":"{half}"}},"flows":[["a","b",{{"$int":"{half}"}}]]}}"#)
+    );
+    // An object whose only key is the name of a tag is escaped; equal capacities do not conflict.
+    ok(
+        &mut s,
+        &request(
+            u,
+            r#"{"demand":{"$map":{"a":0}},"capacity":[["a","b",1],["b","a",1]]}"#,
+        ),
+    );
+    let bad = "RequestError";
+    for (h, args, error, message) in [
+        (u, "{}", bad, "request.args.demand"),
+        (u, r#"{"demand":null}"#, bad, "request.args.demand"),
+        (u, r#"{"demand":[["a",1]]}"#, bad, "an object of integers"),
+        (
+            u,
+            r#"{"demand":{"a":1.5}}"#,
+            bad,
+            "request.args.demand.a must be an integer",
+        ),
+        (u, r#"{"demand":{"x":0}}"#, "NodeNotFoundError", "x"),
+        (
+            u,
+            r#"{"demand":{"a":1}}"#,
+            "InvalidValueError",
+            "sum to zero",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":{"a":1}}"#,
+            bad,
+            "[u, v, integer]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","b"]]}"#,
+            bad,
+            "[u, v, integer]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a",1,1]]}"#,
+            bad,
+            "[u, v, integer]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","b",-1]]}"#,
+            bad,
+            "request.args.capacity[0]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","b",null]]}"#,
+            bad,
+            "request.args.capacity[0]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","x",1]]}"#,
+            "NodeNotFoundError",
+            "x",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","f",1]]}"#,
+            "EdgeNotFoundError",
+            "f",
+        ),
+        (
+            d,
+            r#"{"demand":{},"capacity":[["b","a",1]]}"#,
+            "EdgeNotFoundError",
+            "a",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","b",1],["b","a",2]]}"#,
+            "InvalidValueError",
+            r#"conflicting capacities for edge ("a", "b")"#,
+        ),
+        (
+            d,
+            r#"{"demand":{},"capacity":[["a","b",1],["a","b",2]]}"#,
+            "InvalidValueError",
+            r#"conflicting capacities for edge ("a", "b")"#,
+        ),
+        (
+            u,
+            r#"{"demand":{},"costs":1}"#,
+            bad,
+            "unknown field request.args.costs",
+        ),
+    ] {
+        let e = err(&mut s, &request(h, args));
+        assert_eq!(name(&e), error, "{args}: {}", e.to_text());
+        assert!(
+            text(e.at("message")).contains(message),
+            "{args}: {}",
+            e.to_text()
+        );
+    }
 }
 
 #[test]
@@ -2355,6 +3346,18 @@ fn exact_results_are_rational_strings() {
     );
     // The cheapest a-f route under the cost attribute (weight + 0.5 per edge): a-c-d-f.
     assert_eq!(text(cost.at("value")), "11/2");
+    let stats = flow.at("stats");
+    assert_eq!(
+        int(stats.at("exact_solves")),
+        i128::from(core.stats().exact_solves)
+    );
+    let e = err(
+        &mut s,
+        &format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"multicommodity_flow","args":{{"commodities":[["a","f",3],["b","e","3/2"]],"objective":"max_concurrent","max_pivots":0}}}}"#
+        ),
+    );
+    assert_eq!(name(&e), "ConvergenceError");
     for bad in [
         r#"{"commodities":[["a"]]}"#,
         r#"{"commodities":[["a","f","x"]]}"#,
@@ -2433,6 +3436,18 @@ fn linear_programs_are_changed_and_solved_again() {
     let first = ok(&mut s, &solve("4", ""));
     assert!(pivots(&first) > 0);
     assert_eq!(basis(&first), r#"{"variables":"UB","constraints":"UB"}"#);
+    // The budget of pivots: enough of them change nothing, one less ends the call.
+    let budget = |max: i128| solve("4", &format!(r#","max_pivots":{max}"#));
+    assert_eq!(ok(&mut s, &budget(pivots(&first))), first);
+    let e = err(&mut s, &budget(pivots(&first) - 1));
+    assert_eq!(name(&e), "ConvergenceError");
+    assert_eq!(int(e.at("iterations")), pivots(&first) - 1);
+    assert_eq!(name(&err(&mut s, &budget(-1))), "RequestError");
+    let exact = ok(&mut s, &solve("4", r#","float_guidance":false"#));
+    for (answer, solves) in [(&first, 0), (&exact, 1)] {
+        assert_eq!(int(answer.at("stats").at("exact_solves")), solves);
+        assert_eq!(int(answer.at("stats").at("refinements")), 0);
+    }
     // The program at hand counts, not the one that the basis is from.
     let from = format!(r#","basis":{}"#, basis(&first));
     let warm = ok(&mut s, &solve("5", &from));
@@ -2556,6 +3571,151 @@ fn linear_programs_are_changed_and_solved_again() {
     assert_eq!((int(released.at("released")), s.live_programs()), (1, 0));
     let live = ok(&mut s, r#"{"op":"handles"}"#);
     assert_eq!(live.to_text(), r#"{"snapshots":0,"indexes":0}"#);
+}
+
+#[test]
+fn linear_programs_have_names_and_ranges() {
+    let mut s = Session::new();
+    // maximize 3x + 2y subject to x + y <= 4, x + 3y <= 9, 0 <= x <= 3, y >= 0
+    let plain = r#""objective":[3,2],"constraints":[[[1,1],"<=",4],[[1,3],"<=",9]],
+        "bounds":[[0,3],[0,null]],"maximize":true"#;
+    let named = r#""objective":{"x":3,"y":2},"maximize":true,"bounds":{"x":[0,3]},
+        "constraints":{"sum":[{"x":1,"1":1},"<=",4],"rest":[[1,3],"<=",9]}"#;
+    let asked = r#","rhs_ranges":[0,{"$int":"1"}],"cost_ranges":[1,0]"#;
+    let by_name = r#","rhs_ranges":["sum","rest"],"cost_ranges":["y","x"]"#;
+    let solve = |program: &str, more: &str| format!(r#"{{"op":"linear_program",{program}{more}}}"#);
+    let first = ok(&mut s, &solve(plain, asked));
+    assert_eq!(
+        first.at("rhs_ranges").to_text(),
+        r#"[["3/1","5/1"],["6/1",null]]"#
+    );
+    assert_eq!(
+        first.at("cost_ranges").to_text(),
+        r#"[["0/1","3/1"],["2/1",null]]"#
+    );
+    // The names change nothing about the answer and add to it.
+    let second = ok(&mut s, &solve(named, by_name));
+    for key in [
+        "status",
+        "objective",
+        "x",
+        "duals",
+        "reduced_costs",
+        "basis",
+        "stats",
+        "rhs_ranges",
+        "cost_ranges",
+    ] {
+        assert_eq!(first.at(key), second.at(key), "{key}");
+    }
+    assert_eq!(
+        second.at("by_name").to_text(),
+        r#"{"x":{"x":"3/1","y":"1/1"},"duals":{"sum":"2/1","rest":"0/1"},"reduced_costs":{"x":"1/1","y":"0/1"},"ray":{}}"#
+    );
+    // Only what is asked for, and only what has a name; a key like a tag is escaped.
+    let text_of = ok(&mut s, &solve(plain, "")).to_text();
+    assert!(!text_of.contains("by_name") && !text_of.contains("ranges"));
+    let tagged = ok(
+        &mut s,
+        r#"{"op":"linear_program","objective":{"$map":{"$int":1}},"constraints":[[[1],">=",2]]}"#,
+    );
+    let tagged = tagged.at("by_name");
+    assert_eq!(tagged.at("x").to_text(), r#"{"$map":{"$int":"2/1"}}"#);
+    assert_eq!(tagged.at("duals").to_text(), "{}");
+    let infeasible = ok(
+        &mut s,
+        r#"{"op":"linear_program","objective":[1],"constraints":[[[1],"<=",-1]],"rhs_ranges":[0]}"#,
+    );
+    assert_eq!(infeasible.at("rhs_ranges"), &Json::Null);
+
+    // Under a handle, with names and positions side by side.
+    ok(&mut s, &format!(r#"{{"op":"lp_create",{named}}}"#));
+    ok(
+        &mut s,
+        r#"{"op":"lp_update","program":1,"rhs":{"sum":5},"costs":{"y":"5/2"},"bounds":{"x":[1,2]},
+            "add_variables":{"z":[4,0,1]},"add_constraints":{"new":[{"z":2,"x":-1},"<=",0]}}"#,
+    );
+    let grown = ok(
+        &mut s,
+        r#"{"op":"lp_solve","program":1,"rhs_ranges":["new"]}"#,
+    );
+    let same = ok(
+        &mut s,
+        r#"{"op":"linear_program","objective":[3,"5/2",4],"maximize":true,
+            "constraints":[[[1,1,0],"<=",5],[[1,3,0],"<=",9],[[-1,0,2],"<=",0]],
+            "bounds":[[1,2],[0,null],[0,1]],"rhs_ranges":[2]}"#,
+    );
+    for key in ["x", "duals", "rhs_ranges"] {
+        assert_eq!(grown.at(key), same.at(key), "{key}");
+    }
+    for (bad, class) in [
+        (r#""costs":{"w":1}"#, "RequestError"),
+        (r#""costs":{"sum":1}"#, "RequestError"),
+        (r#""costs":{"x":1,"0":1}"#, "RequestError"),
+        (r#""rhs":{"sum":1,"0":1}"#, "RequestError"),
+        (r#""add_variables":{"7":[1,0,1]}"#, "RequestError"),
+        (r#""add_variables":{"x":[1,0,1]}"#, "InvalidValueError"),
+        (
+            r#""add_constraints":{"sum":[[1,1,1],"<=",1]}"#,
+            "InvalidValueError",
+        ),
+        (
+            r#""add_constraints":[[{"x":1,"0":1},"<=",1]]"#,
+            "InvalidValueError",
+        ),
+    ] {
+        let request = format!(r#"{{"op":"lp_update","program":1,{bad}}}"#);
+        let e = err(&mut s, &request);
+        assert_eq!(name(&e), class, "{bad}: {}", e.to_text());
+    }
+    for (bad, class) in [
+        (r#""rhs_ranges":[3]"#, "InvalidValueError"),
+        (r#""rhs_ranges":[-1]"#, "RequestError"),
+        (r#""rhs_ranges":["x"]"#, "RequestError"),
+        (r#""cost_ranges":[1.5]"#, "RequestError"),
+        (r#""cost_ranges":"x""#, "RequestError"),
+    ] {
+        let e = err(&mut s, &format!(r#"{{"op":"lp_solve","program":1,{bad}}}"#));
+        assert_eq!(name(&e), class, "{bad}: {}", e.to_text());
+    }
+    let e = err(
+        &mut s,
+        r#"{"op":"linear_program","objective":{"x":1},"bounds":{"1":[0,1]}}"#,
+    );
+    assert_eq!(name(&e), "InvalidValueError");
+}
+
+#[test]
+fn flows_start_from_an_earlier_answer() {
+    let mut s = Session::new();
+    let h = create(&mut s, false, &EDGES);
+    let flow = |start: &str| {
+        format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"multicommodity_flow","args":{{
+                "commodities":[["a","f",3],["b","e","3/2"]],"objective":"max_concurrent"{start}}}}}"#
+        )
+    };
+    let fresh = ok(&mut s, &flow(""));
+    assert_eq!(int(fresh.at("stats").at("start_columns")), 0);
+    let start = format!(r#","start":{}"#, fresh.to_text());
+    let warm = ok(&mut s, &flow(&start));
+    assert!(int(warm.at("stats").at("start_columns")) > 0);
+    assert_eq!(warm.at("value"), fresh.at("value"));
+    assert_eq!(warm.at("bound"), warm.at("value"));
+    // Paths of nodes that are not there cost nothing but time.
+    let other = ok(&mut s, &flow(r#","start":{"flows":[[["a","q","1/1"]]]}"#));
+    assert_eq!(other.at("value"), fresh.at("value"));
+    assert_eq!(int(other.at("stats").at("start_columns")), 0);
+    for bad in [
+        "[]",
+        "{}",
+        r#"{"flows":[["a"]]}"#,
+        r#"{"flows":[[["a","b"]]]}"#,
+        r#"{"flows":[[["a","b","x"]]]}"#,
+    ] {
+        let e = err(&mut s, &flow(&format!(r#","start":{bad}"#)));
+        assert_eq!(name(&e), "RequestError", "{bad}");
+    }
 }
 
 #[test]

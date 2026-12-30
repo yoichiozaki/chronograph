@@ -14,6 +14,7 @@ use crate::once::Once;
 use crate::rdf::check::check_graphs;
 use crate::rdf::mapping::edge_key;
 use crate::rdf::{Graphs, RdfView};
+use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::VersionId;
 
@@ -424,6 +425,7 @@ impl Reasoner {
             triples.scan(&[0, 1, 2], &[], |fact| {
                 ticker.tick();
                 n += u64::from(!is_rdf_fact([fact[0], fact[1]].map(|id| triples.term(id))));
+                true
             });
             n
         });
@@ -495,14 +497,42 @@ impl Reasoner {
     /// The named superclasses of a class (itself included), sorted; empty for a term that is
     /// not a named class.
     pub fn superclasses(&self, c: &str) -> Vec<String> {
-        let classes: BTreeSet<String> = self.classes().into_iter().collect();
-        self.relation("ptype")
-            .iter()
-            .inspect(|_| cancel::poll())
-            .map(|f| strings(f))
-            .filter(|f| f[0] == c && classes.contains(&f[1]))
-            .map(|mut f| f.remove(1))
-            .collect()
+        self.related_classes(c, &[0, 1])
+    }
+
+    /// The named subclasses of a class (itself included), sorted; empty for a term that is
+    /// not a named class.
+    pub fn subclasses(&self, c: &str) -> Vec<String> {
+        self.related_classes(c, &[1, 0])
+    }
+
+    fn related_classes(&self, c: &str, order: &[usize]) -> Vec<String> {
+        let facts = |name| self.index.facts(self.index.relation_id(name).unwrap());
+        let classes = facts("class");
+        let mut out = Vec::new();
+        if let Some(id) = classes.id(c) {
+            // Only the second column of ptype can be an anonymous class.
+            let named = |id| {
+                let mut found = false;
+                classes.scan(&[0], &[id], |_| {
+                    found = true;
+                    false
+                });
+                found
+            };
+            if order[0] == 1 && !named(id) {
+                return out;
+            }
+            facts("ptype").scan(order, &[id], |pair| {
+                cancel::poll();
+                if order[0] == 1 || named(pair[1]) {
+                    out.push(classes.string(pair[1]).unwrap().to_string());
+                }
+                true
+            });
+            cancel::sort(&mut out);
+        }
+        out
     }
 
     /// The pairs `(a, b)` of named classes with `a ⊑ b`, `a != b`, sorted.
@@ -615,6 +645,12 @@ impl Reasoner {
         })
     }
 
+    /// One [`Reasoner::changes`] per target, each the previous version or a descendant,
+    /// starting at this reasoner. An error identifies the failing target.
+    pub fn timeline(&self, versions: &[Snapshot]) -> Result<Vec<EntailmentChanges>> {
+        crate::spans::timeline(self, versions, Self::at, Self::changes)
+    }
+
     /// The entailed triples, generalized ones included: facts `(subject, predicate, object)`. The
     /// column orders (S, P, O) and (P, O, S) can be scanned: `cax-sco` and `rdfs9` join in both.
     pub(crate) fn triple_facts(&self) -> Facts<'_> {
@@ -713,6 +749,18 @@ impl Reasoner {
     /// first, then the steps of its premises, down to asserted triples and axioms. Each step
     /// names the rule of the specification that derives it.
     pub fn explain(&self, s: &str, p: &str, o: &str) -> Result<Option<Explanation>> {
+        if !is_rdf(s, p) {
+            return Ok(None);
+        }
+        self.explain_generalized(s, p, o)
+    }
+
+    pub(super) fn explain_generalized(
+        &self,
+        s: &str,
+        p: &str,
+        o: &str,
+    ) -> Result<Option<Explanation>> {
         Ok(self
             .index
             .explain("t", &triple_terms(s, p, o))?
@@ -782,5 +830,76 @@ impl Reasoner {
         let mut g = self.snapshot().branch();
         g.add_records(&edges)?;
         Ok(g.commit(message))
+    }
+}
+
+/// Spans of entailed RDF triples (including assertions) from `since` or the root through
+/// `snapshot` along its parent line. `None` matches any node ID in that position.
+pub fn history(
+    snapshot: &Snapshot,
+    graphs: &Graphs,
+    profile: Profile,
+    options: DatalogOptions,
+    pattern: (Option<&str>, Option<&str>, Option<&str>),
+    since: Option<VersionId>,
+) -> Result<QueryHistory<(String, String, String)>> {
+    along(snapshot, since, |first| {
+        Ok(Triples {
+            reasoner: Reasoner::build_on(first, graphs, profile, options)?,
+            pattern,
+        })
+    })
+}
+
+struct Triples<'a> {
+    reasoner: Reasoner,
+    pattern: (Option<&'a str>, Option<&'a str>, Option<&'a str>),
+}
+
+impl Triples<'_> {
+    fn matching(&self, mut triples: Vec<TripleIds>) -> Vec<TripleIds> {
+        let (subject, predicate, object) = self.pattern;
+        triples.retain(|(s, p, o)| {
+            cancel::poll();
+            subject.is_none_or(|id| id == s)
+                && predicate.is_none_or(|id| id == p)
+                && object.is_none_or(|id| id == o)
+        });
+        triples
+    }
+}
+
+impl Follow for Triples<'_> {
+    type Row = TripleIds;
+    type Key = TripleIds;
+
+    fn key(row: &Self::Row) -> Self::Key {
+        row.clone()
+    }
+
+    fn columns(&self) -> Vec<String> {
+        vec!["subject".into(), "predicate".into(), "object".into()]
+    }
+
+    fn rows(&self) -> Vec<Self::Row> {
+        self.matching(self.reasoner.triples())
+    }
+
+    fn next(&self, version: &Snapshot) -> Result<Moved<Self>> {
+        let reasoner = self.reasoner.at(version)?;
+        let changes = self.reasoner.changes(&reasoner)?;
+        Ok(Moved {
+            query: Self {
+                reasoner,
+                pattern: self.pattern,
+            },
+            added: self.matching(changes.added.triples),
+            removed: self.matching(changes.removed.triples),
+        })
+    }
+
+    fn effort(&self) -> (UpdateMode, Option<&String>, u64) {
+        let stats = self.reasoner.stats();
+        (stats.mode, stats.reason.as_ref(), stats.work)
     }
 }

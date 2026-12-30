@@ -34,9 +34,6 @@ use crate::shacl::Path;
 
 /// The variable that stands for the path of a property shape in the position of a predicate.
 const PATH: &str = "PATH";
-/// The optional pre-bound variables of the recommendation, which this engine does not support: a
-/// query that names them is an error.
-const UNSUPPORTED: [&str; 2] = ["shapesGraph", "currentShape"];
 
 /// The form a query must have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,6 +398,10 @@ fn names(q: &Query) -> Result<Names> {
 }
 
 impl Prebound {
+    pub(crate) fn binds(&self, name: &str) -> bool {
+        self.given.iter().any(|v| &**v == name)
+    }
+
     /// Parses and checks a query with the prefixes `prefixes` (names and absolute IRIs) and the
     /// pre-bound variables `given`; `path` is the path of a property shape, for `$PATH`. The error
     /// says what is wrong with the query.
@@ -408,7 +409,7 @@ impl Prebound {
         text: &str,
         prefixes: &BTreeMap<String, String>,
         kind: Kind,
-        given: Vec<Var>,
+        mut given: Vec<Var>,
         path: Option<&Path>,
     ) -> std::result::Result<Prebound, String> {
         let mut full = String::new();
@@ -442,10 +443,10 @@ impl Prebound {
         if names.contains(PATH) {
             return Err("it uses $PATH elsewhere than as the predicate of a triple pattern".into());
         }
-        if let Some(v) = UNSUPPORTED.iter().find(|v| names.contains(**v)) {
-            return Err(format!(
-                "it uses the optional variable ${v}, which is not supported"
-            ));
+        for name in ["currentShape", "shapesGraph"] {
+            if names.contains(name) {
+                given.push(name.into());
+            }
         }
         if kind == Kind::Select && !selected.iter().any(|v| &**v == "this") {
             return Err("it does not select $this".into());
@@ -534,20 +535,36 @@ pub(crate) struct Runner {
     /// By the address of the query.
     prepared: HashMap<*const Prebound, Rc<Prepared>>,
     runs: u64,
+    max_solutions: Option<u64>,
 }
 
 impl Runner {
+    pub(crate) fn set_shapes(&mut self, graph: crate::shacl::ShapesGraph) {
+        self.store.shapes = Some(Box::new(graph));
+    }
+
     /// Queries read the graphs `graphs` of a snapshot that holds RDF as their default graph: the
-    /// triples without the annotations of other triples, and no named graphs.
+    /// triples without the annotations of other triples.
     pub(crate) fn new(snapshot: &Snapshot, graphs: &Graphs) -> Runner {
         let mut store = Store::of_snapshot(snapshot);
         store.leave_out_annotations();
+        // A named graph of the data is a union of one: `Named` is for the shapes graph, which can have
+        // the same name.
+        let graph = match GraphSel::of(graphs) {
+            GraphSel::Named(_) => GraphSel::Union(graphs.clone()),
+            other => other,
+        };
         Runner {
             store,
-            graph: GraphSel::of(graphs),
+            graph,
             prepared: HashMap::new(),
             runs: 0,
+            max_solutions: None,
         }
+    }
+
+    pub(crate) fn set_max_solutions(&mut self, max_solutions: Option<u64>) {
+        self.max_solutions = max_solutions;
     }
 
     /// The triples matched and the evaluations so far.
@@ -564,7 +581,7 @@ impl Runner {
         for (v, id) in values {
             if q.loose.contains(v) {
                 let t = self.store.intern_id(id);
-                if !self.store.in_graph(t, &self.graph)? {
+                if q.binds("shapesGraph") || !self.store.in_graph(t, &self.graph)? {
                     return self.run_inserted(q, values);
                 }
             }
@@ -586,7 +603,7 @@ impl Runner {
         for &(around, inside) in &prepared.same {
             outer[inside] = outer[around];
         }
-        self.evaluate(&prepared.plan, outer, &q.query)
+        self.evaluate(&prepared.plan, outer, q)
     }
 
     /// [`Runner::run`] to the letter: values insertion.
@@ -611,7 +628,7 @@ impl Runner {
         });
         let plan = algebra::compile_with(&mut Translator::new(&mut self.store), &query);
         let plan = plan.map_err(unbox)?;
-        self.evaluate(&plan, Vec::new(), &query)
+        self.evaluate(&plan, Vec::new(), q)
     }
 
     fn prepare(&mut self, q: &Prebound) -> Result<Prepared> {
@@ -623,19 +640,22 @@ impl Runner {
     }
 
     /// Runs a plan with the values `outer` around it.
-    fn evaluate(&mut self, plan: &Plan, outer: Vec<Tid>, q: &Query) -> Result<Answer> {
+    fn evaluate(&mut self, plan: &Plan, outer: Vec<Tid>, q: &Prebound) -> Result<Answer> {
         let dataset = Dataset {
             default: self.graph.clone(),
             named: None,
         };
         let settings = Settings {
-            base: q.base.clone(),
+            base: q.query.base.clone(),
             exact_order: true,
+            max_solutions: self.max_solutions,
             ..Settings::default()
         };
         let mut random = Random::new(0);
         let mut ev = Eval::new(&mut self.store, plan.slots, dataset, settings, &mut random);
-        ev.dataset.named = Some(BTreeSet::new());
+        if !q.binds("shapesGraph") {
+            ev.dataset.named = Some(BTreeSet::new());
+        }
         ev.subst = outer;
         let mut solutions = ev.solutions(&plan.op);
         let Output::Select(columns) = &plan.output else {
@@ -817,7 +837,7 @@ impl Analysis<'_> {
                     self.connect(&mut open, &mut places);
                 }
                 Elem::Bind(e, ..) => self.expr(e, &restrict(&places, &vars)),
-                // There are no named graphs, and the other elements are not allowed.
+                // The only named graph is fixed at compilation.
                 Elem::Graph(..)
                 | Elem::Filter(_)
                 | Elem::Minus(_)

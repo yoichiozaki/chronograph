@@ -42,8 +42,9 @@ Versioned knowledge graphs, live queries and exact optimization
   and public ontologies.
 - **JSON-LD 1.1** ([RDF](docs/rdf.md#json-ld-11); [decision 120](docs/decisions.md); #723) in Rust, Python and WebAssembly:
   datasets with offline contexts, indexed and scoped terms, lists, named graphs and canonical JSON literals are read, and
-  expanded JSON-LD is written. Contexts come from the caller by their URL; nothing is ever fetched. The W3C `toRdf` and
-  `fromRdf` suites are vendored: all 502 cases of JSON-LD 1.1 pass, and the 20 exclusions require JSON-LD 1.0.
+  JSON-LD is written, expanded or with a context: `rdf.serialize(..., "jsonld", context=...)` shortens names and values by it
+  (#863). Contexts come from the caller by their URL; nothing is ever fetched. The W3C `toRdf`, `fromRdf` and `compact` suites
+  are vendored: all 736 cases of JSON-LD 1.1 pass, and the 33 exclusions require JSON-LD 1.0.
 - **SPARQL 1.1** ([SPARQL](docs/sparql.md); [decision 70](docs/decisions.md)): queries over
   snapshots that hold RDF and updates of workspaces, read directly from the RDF mapping.
   `SELECT`, `ASK`, `CONSTRUCT` and `DESCRIBE`; `OPTIONAL`, `UNION`, `MINUS`, `FILTER`, `BIND`,
@@ -217,7 +218,7 @@ Versioned knowledge graphs, live queries and exact optimization
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
 - Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0,
   `crates/chronograph-core/tests/data/tck`, run by `cargo test -p chronograph-core --test tck`) passes
-  535 of its 637 scenarios and lists the 102 others with reasons; a scenario that expects an error
+  1,255 of its 1,355 scenarios and lists the 100 others with reasons; a scenario that expects an error
   passes only with that error, in the phase the TCK names. A reference interpreter on map models checks
   random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
@@ -1143,6 +1144,10 @@ Versioned knowledge graphs, live queries and exact optimization
   same ID. Unknown nodes in `relabel_nodes`, in the values of the assortativity coefficients and in the labels of the
   Weisfeiler–Lehman hashes raise `NodeNotFoundError`. A call that has been cancelled asks an iterator for no further item, and
   the hash of an empty graph takes no time, however many iterations it has (#782).
+- **Algorithms and their mappings**: two keys that mean the same node, edge or layer (a text and an object of a class that
+  inherits from `str`, say) are an `InvalidValueError`; their values were added up, or the last one won. Matchings may be any
+  mapping. `numeric_assortativity_coefficient` takes plain integers of any size, and a `LabelPropagationResult` has
+  `label(node)` (#828).
 - **Edge lists**: an item of `from_edges` that is a text, a `set` or a mapping is a `TypeError`; `"ab"` was the edge from `a`
   to `b`. The first wrong item is the one that the error is about. `default_weight` is checked also if no edge uses it, in
   `from_networkx` as well (#757).
@@ -1152,7 +1157,140 @@ Versioned knowledge graphs, live queries and exact optimization
   `linear_program` and `multicommodity_flow` refuse integers written as `"+5"`, `"01"` or `"-0"` (#774).
 - **Site and examples**: the Ontology Studio runs or commits any text of SPARQL, whichever example was chosen before. In
   `examples/constellation.py` a city has a distance to itself and to its antipode, and storms count the cities that were cut
-  off before. The playground does not animate if reduced motion is asked for (#775).
+  off before. The playground does not animate if reduced motion is asked for (#775). On the page *Side by side*, a slider goes
+  through the roads by keyboard, and nothing moves before somebody asks for it if reduced motion is wanted (#834).
+- **Weights take what Python takes for an int**: `numpy.int64(3)` is a weight in every edit, batch, import and `Diff`, as it was for
+  sizes and seeds already. `True` and `3.0` are none (#854).
+- **More of Cypher**: the functions `substring`, `left`, `right`, `replace`, `split`, `ltrim`, `rtrim`, `toBoolean`, `log10`, the
+  trigonometric functions, `pi` and `e`, the aggregates `stDev`, `stDevP`, `percentileDisc` and `percentileCont`, the operator
+  `^`, the numbers `.5`, `0x1F` and `0o17`, and `r:TYPE` as a test. The vendored part of the openCypher TCK is twice as large as
+  before (#839).
+- **Paths and pattern comprehensions in Cypher**: `p = (a)-[*]->(b)` with `nodes`, `relationships` and `length`, `shortestPath`,
+  `allShortestPaths`, and `[(a)-->(b) WHERE ... | ...]`. A path is returned as `{"nodes": [...], "relationships": [[u, v], ...]}`.
+  Standing queries evaluate them from scratch (#861).
+- **SPARQL asks other endpoints, through you**: `sparql.query(..., service=function)` and `sparql.update(..., service=, load=)` call your
+  function for `SERVICE` and `LOAD`. Chronograph still opens no connection. A service gets the values that are bound already, a
+  hundred solutions at a time. `sparql.read_results` reads what an endpoint sends, in JSON, XML or TSV (#842).
+- **A limit for the rows of a query**: `max_rows=` of `query`, `execute`, `standing_query` and `query_history` ends a query with
+  `LimitExceededError` once a step gives more rows, at the same point on every machine (#840). A standing query is maintained as
+  long as every step is within the limit (#870).
+- **Exact answers can be checked again**: `verify` of a `LinearProgramResult` or a `MulticommodityFlowResult` proves the answer in
+  exact arithmetic and without the solver, also for a changed program or another version of the graph. Both results can be
+  pickled. `max_pivots` ends a computation that takes more pivots with a `ConvergenceError`, and `stats` counts `refinements` and
+  `exact_solves`. A linear program has at most 2³² − 1 coefficients that are not zero. In Rust, `LpStats` and
+  `MulticommodityStats` have two more fields (#858).
+- **The first answers, and no more**: `all_simple_paths`, `all_shortest_paths` and `find_cliques` take `limit=` and stop after so
+  many, in the order of the IDs. `louvain_communities` and `leiden_communities` take `max_moves=`. Distances and paths between all
+  pairs take `sources=` for a block of rows; in Rust there is an iterator over the rows. The search for cliques needs no deep
+  stack any more (#859).
+- **Journeys, rooted trees and cuts in detail**: `earliest_arrival_legs` tells which parallel edge and which of its times a journey
+  takes and when it arrives. `minimum_spanning_arborescence`, `maximum_spanning_arborescence` and `maximum_branching` take
+  `root=`. `maximum_flow_minimum_cut` gives the flow and the cut from one computation. `kamada_kawai_layout` puts nodes at
+  distance zero in one place. A table in the guide shows where a function and the index of the same measure differ. In Rust, the
+  three functions for trees have the new argument (#860).
+- **Arguments of Python**: a mapping, a set or a text where an order counts is a `TypeError` (the keys of a dict were taken for the
+  coefficients of an objective). Two keys with the same characters are an `InvalidValueError` in attributes, parameters of
+  queries and prefixes. `RepositoryError.errno` has the code of the operating system, and the first wrong item of an import is
+  the one that is reported, also if the iterator fails later. `sparql.select`, `ask` and `construct` return one type each. All
+  indexes, diffs and handles of repositories take weak references. In Rust, `Error::Io` has the field `raw_os_error` (#889).
+- **Readers of RDF say what they leave out**: JSON-LD and RDF/XML give no triple for some of what a document says, for example for a
+  name without a context. `rdf.parse`, `parse_dataset`, `load_into`, `append_into` and `canonicalize` take `dropped=`: a function
+  that gets each omission with its reason and position, or `"error"`. The command line warns. In WebAssembly `"dropped": "collect"`
+  (#843).
+- **WebAssembly has the indexes of the structure**: strong components, triangles, core numbers, maximum flows, minimum spanning
+  forests and dominator trees follow the versions (`index`, `index_at`, `index_read`), and `run` has `min_cost_flow` (#831).
+- **SPARQL updates take parameters**: `sparql.update(graph, text, params)` binds them in every operation, also in `INSERT DATA`
+  and `DELETE DATA` and as names of graphs, so nobody has to quote values. In Rust `UpdateOptions::bindings` (#841). `YEAR`,
+  `MONTH`, `DAY`, `TZ` and `TIMEZONE` answer for an `xsd:date`, too, and dates and times can be cast into each other; the
+  standard has an error there (#841).
+- **Ctrl+C and changes**: a call looks for Ctrl+C once more directly before it changes a graph or moves a ref. Before, `KeyboardInterrupt`
+  could come out of `rdf.load_into`, `sparql.update`, `Graph.apply_diff`, `execute` or a transaction whose change had been made, and
+  running it again made the change twice. A `Transaction` can be read while its version is published, a `check` may answer with
+  NumPy's `True`, what an object raises while it gives its bytes comes out as it is, and the methods of an index that read all of
+  the graph let other threads run and can be stopped (#888).
+- **Datalog, second check**: `max_facts` stops an evaluation as soon as there are too many facts, and not when all are collected. A
+  history that was cut by `without_history` costs an index nothing. The work of an aggregate counts everything that it reads and
+  writes. A dictionary gives back what it no longer needs, and a node with many labels takes no quadratic time (#897).
+- **SHACL, second check**: `Validator.results_for(node)` returns the results about `node`, also those of nested property shapes, and no
+  longer those of its neighbors. `at` fails where a new validation fails because of an edge that is no triple. The search for the
+  affected nodes keeps to its budget. A deactivated shape causes no work. Shapes with `sh:entailment` are refused unless they are
+  validated against a reasoner and need RDFS, and a class targets its instances only if it is declared as a shape, as the
+  Recommendation says ([why](docs/decisions.md), #898).
+- **Ontologies, second check**: `ontology.align` can be stopped while it compares long names, and compares them in quadratic instead
+  of cubic time. Another name for a datatype (`owl:sameAs`) no longer hides what follows from its literals. `explain` returns `None`
+  for what the reasoner does not hold to be a triple. `Reasoner.subclasses` is new, and `superclasses` reads only its own rows (#899).
+- **Graphs in Git, second check**: a merge keeps the comments of both sides, since it tries a merge of the lines first, and it
+  merges the statements in the braces of a TriG graph one by one, too. Line ends and the byte order mark stay. If the whole file
+  has to be written anew, the command says so. Every name of a format works with `--format`, and an unknown one stops the merge. A
+  `.chrono` file that is no snapshot no longer ends `git log -p`. An unexpected error ends `merge` with 129 and not with 1, which
+  means one conflict. Write `--path=%P` in the configuration of Git: with `--path %P`, a file whose name begins with `-` stops
+  the merge (#887).
+- **WebAssembly, second check**: decisions about conflicts are checked like every other part of a request. An unknown field, a wrong
+  `kind` or a number in the place of an object is a `RequestError`; such a decision was ignored. `is_isomorphic` gives a
+  `HandleError` for `other`, as every operation does. The JavaScript wrapper has `rdfParse`, `rdfSerialize`, `sparqlQuery`,
+  `sparqlUpdate`, `sparqlQueryHistory`, `shaclValidate`, `datalog` and `linearProgram` (#908).
+- **Stops**: with 200,000 elements, an index, a linear program, an import or an export looks at least every 25 milliseconds whether it is
+  cancelled, as far as we have measured. A maximum flow took 204 (#857).
+- **The flow itself**: `MaxFlow.flow()` gives the amount on every edge that carries something. `commit_id in remote` asks a
+  `RemoteRepository` whether it has a commit. `set_weight` and `set_weights` do not write weights that stay as they are, so a version
+  shares more with its parent. In Rust, `CommitChanges::timestamp` and `time` tell an index of your own when a commit was made (#855).
+- **Small versions of a long history**: indexes and searches on a small version take time and memory for its own nodes and edges, no
+  longer for every name that the history has had. In a branch of ten nodes after an import of 100,000, `triangles` took
+  749 microseconds and takes 1.8 (#856).
+- **Ontologies that are graphs of one dataset**: `ontology.align`, `repair` and `integrate` take `left_graph` and `right_graph`: the default
+  graph, a named graph, or several that are read as one, also of one snapshot. `integrate` takes `graph`, the graph that gets the
+  result ([guide](docs/ontology.md#two-ontologies-in-one-dataset), #851).
+- **Limits for shapes, and two more variables**: `max_solutions=` of `shacl.validator` and `shacl.history` bounds what each step of a
+  SPARQL constraint may give, also when the validator follows a version; the error names the shape. Constraints may use
+  `$currentShape` and `GRAPH $shapesGraph`, so all 23 tests of the W3C for SHACL-SPARQL pass (#852).
+- **JSON-LD whose context is somewhere else**: `shacl.Shapes` takes `contexts`, `expand_context` and `rdf_direction`, and `text`, `diff` and
+  `merge` on the command line take `--contexts URL=FILE` and `--expand-context FILE`. `merge --shapes` checks snapshot files that hold
+  RDF, too, and is an error for others; before, it ignored the option (#849).
+- **Since when does this follow, and which release broke that shape?** `timeline(versions)` of `Datalog`, `ontology.Reasoner` and
+  `shacl.Validator` gives what came and went with each version. `cg.datalog_history`, `ontology.history` and `shacl.history` say from
+  which version to which each fact, triple or result was there, as `query_history` does for queries (#850).
+- **Repositories in unusual directories**: a handle notices that its repository has gone (moved, or on a volume that is no longer
+  mounted) and raises `RepositoryError`; before, `update` began a new history in the empty place and reported success. Files that
+  are read-only and rights that are missing give their own error, soon. Lock files of processes that have crashed are taken over
+  on Windows and Linux if it is certain that nobody holds them, and a writer that has lost its lock changes nothing. A `publish`
+  that is refused leaves no names behind, an upload of a commit that is there renews its age, and `desktop.ini` and `Thumbs.db` are no
+  refs. On Windows, `save` and `load` wait for each other ([semantics](docs/semantics.md#repositories), #864).
+- **Commands for repositories**: `python -m chronograph` has `init`, `refs`, `log`, `show`, `diff REPO A B`, `branch`, `compact`,
+  `import`, `export`, `clone`, `push`, `fetch` and `pull`, with `--json` for one object per line. They do what the methods of
+  `Repository` and `RemoteRepository` do ([list and an example](docs/python-api.md#repository-commands), #890).
+- **Linear programs with names, and how far a price holds**: `linear_program` takes mappings for the objective, the bounds and the
+  coefficients, whose keys are the names of the variables and constraints; `add_variable` and `add_constraint` have `name=`, and
+  `by_name()` gives the result with them. `rhs_range` and `cost_range` say, as exact fractions, how far a right-hand side or a cost
+  can move before the basis changes. A `str` among the coefficients is an unknown name now (`InvalidValueError`), no longer a
+  `TypeError`. `multicommodity_flow(..., start=earlier)` starts from the paths of an earlier result: thirty closures of a street in a
+  grid took 295 milliseconds instead of 808, one after the other (#905).
+- **How a query is answered**: `cg.explain` and `sparql.explain` show in which order the parts of a query are searched, how each finds its
+  candidates and how many there are, with `run=True` also how many each step looked at and gave, and whether a standing query of the
+  text is maintained. The plan comes from the code that runs the query. [Slow queries](docs/slow-queries.md) reads three plans and
+  makes the queries fast. In Rust `query::explain` and `sparql::explain`, in WebAssembly `query_explain` and `sparql_explain` (#862).
+- **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as
+  before then. The six formats of RDF can be opened and saved (#832). Every index of the library and standing queries can follow a
+  branch, the conflicts of a merge can be settled one by one, by a side or a value of your own, and half characters are refused where
+  they are typed (#909).
+- **Ontology Studio**: the engine runs in a worker, so a long computation can be stopped, and the history is restored. SPARQL
+  queries can be watched like those in Cypher, *Over time* shows since when and until when each row of an answer was there, and
+  documents in all six formats can be imported and exported (#833). SPARQL takes numbers and booleans as parameters, too. A watch can
+  be stopped whatever language the editor has, and be replaced with one click. An import says what it has left out, and results
+  with the severity `sh:Info` are no longer shown as violations (#907).
+- **Servers and remote repositories, second check**: `python -m chronograph serve` completes its requests on SIGTERM, Ctrl+Break and
+  when the console is closed, too, and not only on Ctrl+C. A client begins with the address that has answered before, so
+  `http://localhost` is no longer slow on Windows. A push whose answer was lost succeeds if its commit has arrived, also when
+  others have pushed since. A server that confirms another commit than the one sent is not believed. `Repository.log` takes
+  `limit=` and lists the newest commits first then, without reading the rest (#865).
+- **The core, second check**: `pagerank_index` reaches strict tolerances that it refused, the error about a deep attribute of a parallel
+  edge names the limit of 30 levels, and `conflict.settle` takes integers up to `2**64 - 1` as the weight of a parallel edge. In Rust,
+  `BigInt` and `Rational` follow width, sign and padding of a format for every size (#866).
+- **Static algorithms, second check**: without `top_nodes`, the smallest node of each component is on top in
+  `hopcroft_karp_matching` and `bipartite_vertex_cover`, as in `bipartite_sets`. `circulant_graph` takes any integer as an offset.
+  `minimum_node_cut(s, a, a)` says that the nodes must differ. `adamic_adar_index` raises `InvalidValueError` for a pair `(u, u)`
+  if `u` has a neighbor of degree 1, and gave `inf`. Empty sums are `0.0` and not `-0.0`. `simrank_similarity` needs memory for the
+  nodes with edges only. `center` and `periphery` need fewer searches. `find_cliques`, `all_simple_paths` and
+  `all_shortest_paths` raise `LimitExceededError` when there is no memory for the next answer (#827).
 - **SPARQL, second check**: `DELETE WHERE` keeps the condition of an empty `GRAPH` block. A long string ends at the first three
   quotes. A named graph exists if it has a triple, not if some edge has its name. The arguments of an unknown function are
   checked for variables that are not grouped, and the variables of a `SERVICE SILENT` stay in scope. `EXISTS` makes no triple
@@ -1166,6 +1304,10 @@ Versioned knowledge graphs, live queries and exact optimization
   a local variable no longer hides that a value is not grouped. Unknown names in `SKIP` and `LIMIT` are errors. In
   `CREATE (a {x: 1, x: null})` the last value counts. `SET r += {}` in a multigraph is a `GraphKindError` like any other `SET`
   of such a relationship. The error of a `DELETE` or `SET a:Label` with several wrong rows is that of the first row (#823).
+- **Standing Cypher queries** and `query_history` raise the errors that a fresh query raises for the properties of a pattern, also
+  where a pattern returns to a node, and when the graph gets the last edge that a trail needs. A change of an attribute counts
+  only for the kind of element that the query reads it from. The work of a query that is evaluated from scratch is counted,
+  too (#814).
 - **RDF, blank nodes**: a new blank node of an update or of `append_into` was lost if the graph had a node, not one of RDF,
   with an ID such as `_:new 1`. After a merge that left gaps in the numbers of equal blank nodes, an update or append closes
   those that concern its own blank nodes (#810).

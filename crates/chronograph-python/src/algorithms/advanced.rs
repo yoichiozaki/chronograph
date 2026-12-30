@@ -7,33 +7,14 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
-use super::{Out, ToPy, ids, one_or_many, refs};
-use crate::cancel::{Compute, Objects, entries};
+use super::{Out, ToPy, ids, integer_mapping, node_mapping, number_of, one_or_many, refs};
+use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
-
-/// What `read` makes of the key and the value of each entry of any mapping, in its order (see
-/// [`entries`]), as long as nothing stops the call.
-pub(super) fn mapping<'py, T>(
-    obj: &Bound<'py, PyAny>,
-    what: &str,
-    mut read: impl FnMut(&Bound<'py, PyAny>, Bound<'py, PyAny>) -> PyResult<T>,
-) -> PyResult<Vec<T>> {
-    let mut entries =
-        entries(obj)?.ok_or_else(|| PyTypeError::new_err(format!("{what} must be a mapping")))?;
-    let objects = Objects::default();
-    let mut out = Vec::new();
-    while let Some(entry) = objects.read(obj.py(), &mut entries)? {
-        let (key, value) = entry?;
-        out.push(read(&key, value)?);
-    }
-    Ok(out)
-}
 
 /// `(node, float)` pairs of a mapping keyed by node ID.
 fn float_items(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<(String, f64)>> {
-    mapping(obj, what, |k, v| {
-        let node = check_id(k, what)?;
-        Ok((node, arg::read(&v, &format_args!("a value in {what}"))?))
+    node_mapping(obj, what, |_, v| {
+        arg::read(&v, &format_args!("a value in {what}"))
     })
 }
 
@@ -55,12 +36,10 @@ fn optional_nodes(obj: Option<&Bound<'_, PyAny>>, what: &str) -> PyResult<Option
 // ---------------------------------------------------------------------------------------------
 // Social network measures
 
-/// ``{triad type: count}`` of a directed graph (the sixteen MAN types).
-#[pyfunction]
-fn triadic_census<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-    let g = snapshot.inner.clone();
-    py.compute(move || alg::triadic_census(&g)).py()?.to_py(py)
-}
+plain!(
+    /// ``{triad type: count}`` of a directed graph (the sixteen MAN types).
+    triadic_census
+);
 
 /// Burt's local constraint of ``u`` on ``v``.
 #[pyfunction]
@@ -123,23 +102,14 @@ fn classify<'py>(
 ) -> Out<'py> {
     let keys = PyDict::new(py);
     let mut objects: Vec<(String, Bound<'py, PyAny>)> = Vec::new();
-    let pairs: Vec<(String, String)> = mapping(labels, "labels", |node, label| {
-        let node = check_id(node, "labels")?;
-        let key = match keys.get_item(&label)? {
-            Some(k) => {
-                let k = k.extract::<usize>()?;
-                if node < objects[k].0 {
-                    objects[k] = (node.clone(), label);
-                }
-                k
-            }
-            None => {
-                keys.set_item(&label, objects.len())?;
-                objects.push((node.clone(), label));
-                objects.len() - 1
-            }
-        };
-        Ok((node, key.to_string()))
+    let pairs = node_mapping(labels, "labels", |node, label| {
+        let key = number_of(&keys, &label, objects.len())?;
+        if key == objects.len() {
+            objects.push((node.to_owned(), label));
+        } else if node < objects[key].0.as_str() {
+            objects[key] = (node.to_owned(), label);
+        }
+        Ok(key.to_string())
     })?;
     let result = py
         .compute(move || {
@@ -378,17 +348,6 @@ fn pagerank_nibble<'py>(
 
 // ---------------------------------------------------------------------------------------------
 // Chordal graphs and tree decompositions
-
-macro_rules! plain {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g)).py()?.to_py(py)
-        }
-    };
-}
 
 plain!(
     /// Whether the graph is chordal.
@@ -684,7 +643,8 @@ fn markov_blanket<'py>(
         .to_py(py)
 }
 
-/// ``(clique, weight)`` of a maximum weight clique (node ``weights``, default 1 each).
+/// ``(clique, weight)`` of a maximum weight clique (nonnegative integer node ``weights``
+/// accepting ``__index__``, default 1 each).
 #[pyfunction]
 #[pyo3(signature = (snapshot, weights = None))]
 fn max_weight_clique<'py>(
@@ -694,11 +654,7 @@ fn max_weight_clique<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let weights: Option<Vec<(String, u64)>> = weights
-        .map(|w| {
-            mapping(w, "weights", |k, v| {
-                Ok((check_id(k, "weights")?, crate::check_weight(&v)?))
-            })
-        })
+        .map(|w| node_mapping(w, "weights", |_, v| crate::check_weight(&v)))
         .transpose()?;
     py.compute(move || {
         let weights = weights.as_deref().map(pair_refs);
@@ -757,6 +713,8 @@ fn effective_diameter<'py>(
 }
 
 /// Leiden communities (``metric``: ``"cpm"`` or ``"modularity"``).
+/// ConvergenceError if more than ``max_moves`` local changes of community are needed
+/// across all levels (unlimited by default). Refinement does not count.
 #[pyfunction]
 #[pyo3(signature = (
     snapshot,
@@ -766,7 +724,8 @@ fn effective_diameter<'py>(
     theta = 0.01,
     max_level = None,
     seed = 0,
-    weighted = false
+    weighted = false,
+    max_moves = None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn leiden_communities<'py>(
@@ -778,11 +737,14 @@ fn leiden_communities<'py>(
     #[pyo3(from_py_with = arg::max_level)] max_level: Option<usize>,
     #[pyo3(from_py_with = arg::seed)] seed: u64,
     weighted: bool,
+    #[pyo3(from_py_with = arg::max_moves)] max_moves: Option<u32>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let metric = metric.to_owned();
     py.compute(move || {
-        alg::leiden_communities(&g, resolution, &metric, theta, max_level, seed, weighted)
+        alg::leiden_communities_with_max_moves(
+            &g, resolution, &metric, theta, max_level, seed, weighted, max_moves,
+        )
     })
     .py()?
     .to_py(py)
@@ -919,7 +881,8 @@ fn spring_layout<'py>(
     .to_py(py)
 }
 
-/// Kamada-Kawai positions (stress majorization of graph distances).
+/// Kamada-Kawai positions (stress majorization of graph distances). Nodes at distance zero share
+/// one position; the arcs of a directed graph count in both directions.
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, iterations = 300, weighted = true, scale = 1.0, center = None))]
 fn kamada_kawai_layout<'py>(
@@ -1000,10 +963,7 @@ fn multipartite_layout<'py>(
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
     let horizontal = align_horizontal(align)?;
-    let layers: Vec<(i64, Vec<String>)> = mapping(subset_key, "subset_key", |key, members| {
-        let layer = arg::read(key, &"a layer of subset_key")?;
-        Ok((layer, ids(&members, "layer")?))
-    })?;
+    let layers = integer_mapping(subset_key, "subset_key", |members| ids(&members, "layer"))?;
     py.compute(move || {
         let layers: Vec<(i64, Vec<&str>)> = layers.iter().map(|(k, v)| (*k, refs(v))).collect();
         alg::multipartite_layout(&g, &layers, horizontal, scale, center)

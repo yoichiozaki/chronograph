@@ -6,7 +6,7 @@
 //! from the endpoint of smaller `(adjacency length, ID)` (a loop counts once) to the
 //! larger one (one pass over the adjacency builds these forward lists), and each triangle is
 //! found once from its smallest vertex by intersecting forward lists, which hold at most
-//! `√(2m)` entries each: `O(bound + m^{3/2})`, `O(bound + m)` on a star, plus ID ranking.
+//! `√(2m)` entries each: `O(n + m^{3/2})`, `O(n + m)` on a star, plus ID ranking.
 //!
 //! Advancing to a descendant processes the changed edges one at a time, each against the graph
 //! "previous version, minus the removals processed so far, plus the insertions processed so
@@ -31,6 +31,7 @@ use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec};
+use crate::slots::{Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NamesView};
 use crate::version::{VersionId, descendant_path};
@@ -189,35 +190,44 @@ impl Triangles {
         Self::full(snapshot, policy, TriangleStats::new(UpdateMode::Build))
     }
 
-    fn full(snapshot: &Snapshot, policy: UpdatePolicy, mut stats: TriangleStats) -> Result<Self> {
+    fn full(snapshot: &Snapshot, policy: UpdatePolicy, stats: TriangleStats) -> Result<Self> {
+        with_slots!(snapshot.state(), slots => Self::full_in(slots, snapshot, policy, stats))
+    }
+
+    fn full_in(
+        slots: impl Slots,
+        snapshot: &Snapshot,
+        policy: UpdatePolicy,
+        mut stats: TriangleStats,
+    ) -> Result<Self> {
         let ticker = Ticker::new();
         let state = snapshot.state();
-        let n = state.bound;
-        let ranks = snapshot.node_ranks();
-        let place: Vec<(usize, u32)> = (0..n)
-            .map(|h| (state.out(h as Handle).len(), ranks[h]))
-            .collect();
-        let higher = |a: Handle, b: Handle| place[a as usize] < place[b as usize];
+        let ranks = snapshot.node_ranks(slots).values;
+        // From here on, nodes are slots.
+        let mut place = slots.array((0usize, 0u32)).values;
+        for (slot, p) in place.iter_mut().enumerate() {
+            *p = (state.out(slots.handle(slot)).len(), ranks[slot]);
+        }
         // Forward lists (compressed): the neighbors of larger (degree, ID), so each edge
         // appears once and self-loops never. Reading every adjacency entry once builds them.
-        let mut start = Vec::with_capacity(n + 1);
-        let mut forward: Vec<Handle> = Vec::with_capacity(state.edge_count);
-        for h in 0..n as Handle {
+        let mut start = Vec::with_capacity(slots.count() + 1);
+        let mut forward: Vec<u32> = Vec::with_capacity(state.edge_count);
+        for (slot, own) in place.iter().enumerate() {
             ticker.tick();
             start.push(forward.len());
-            let adj = state.out(h);
+            let adj = state.out(slots.handle(slot));
             stats.scanned_edges += adj.len() as u64;
-            forward.extend(adj.iter().map(|a| a.node).filter(|&x| higher(h, x)));
+            let ends = adj.iter().map(|a| slots.at(a.node));
+            forward.extend(ends.filter(|&x| *own < place[x]).map(|x| x as u32));
         }
         start.push(forward.len());
-        let fwd = |h: Handle| &forward[start[h as usize]..start[h as usize + 1]];
-        let mut count = vec![0u64; n];
-        let mut stamp = vec![u32::MAX; n];
+        let fwd = |slot: u32| &forward[start[slot as usize]..start[slot as usize + 1]];
+        let mut count = slots.array(0u64).values;
+        let mut stamp = slots.array(u32::MAX).values;
         let mut total = 0u64;
         // Each triangle u < v < x is found once, from u: x is a forward neighbor of both u and
         // v. Only forward lists are intersected, at most √(2m) entries each.
-        for (u, _) in state.nodes.iter() {
-            let u = u as Handle;
+        for u in 0..slots.count() as u32 {
             for &v in fwd(u) {
                 stamp[v as usize] = u;
             }
@@ -237,14 +247,15 @@ impl Triangles {
                 }
             }
         }
-        let dense: Vec<Option<u64>> = (0..n)
-            .map(|h| state.contains(h as Handle).then_some(count[h]))
-            .collect();
+        let mut per_node = slots.array(None);
+        for (slot, n) in per_node.values.iter_mut().enumerate() {
+            *n = state.contains(slots.handle(slot)).then_some(count[slot]);
+        }
         Ok(Triangles {
             inner: Arc::new(TrianglesInner {
                 snapshot: snapshot.clone(),
                 policy,
-                per_node: PVec::from_dense(&dense),
+                per_node: per_node.into_trie(),
                 total,
                 stats: Arc::new(stats),
             }),

@@ -247,9 +247,16 @@ pub fn turan_graph(n: usize, r: usize) -> Result<Snapshot> {
 /// Circulant graph: node `i` joined to `i ± o (mod n)` for every offset `o` (an offset that is a
 /// multiple of `n` gives self-loops, as in NetworkX).
 pub fn circulant_graph(n: usize, offsets: &[usize]) -> Result<Snapshot> {
-    edges_fit(nodes(n)? as u128 * offsets.len() as u128)?;
-    let pairs = (0..n).flat_map(|i| offsets.iter().map(move |&o| (i, (i + o % n) % n)));
+    nodes(n)?;
+    let steps: BTreeSet<usize> = offsets.iter().map(|o| o % n.max(1)).collect();
+    edges_fit(n as u128 * steps.len() as u128)?;
+    let pairs = (0..n).flat_map(|i| steps.iter().map(move |&step| (i, stepped(i, step, n))));
     build(false, n, pairs, "circulant graph")
+}
+
+/// `(i + step) % n` for `i` and `step` below `n`. The sum need not fit the 32-bit `usize` of WebAssembly.
+fn stepped(i: usize, step: usize, n: usize) -> usize {
+    ((i as u64 + step as u64) % n as u64) as usize
 }
 
 /// `m x n` grid; node `"i,j"` for row `i` and column `j`.
@@ -643,20 +650,9 @@ pub fn powerlaw_cluster_graph(n: usize, m: usize, p: f64, seed: u64) -> Result<S
     build(false, n, pairs, "powerlaw cluster graph")
 }
 
-/// Watts–Strogatz small world: a ring where each node joins its `k` nearest neighbors (`k / 2`
-/// on each side), then each edge `(u, v)` is rewired with probability `p` to `(u, w)` for a
-/// random `w` avoiding self-loops and duplicates. `k == n` gives the complete graph.
-pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Snapshot> {
+/// The neighbors of every node in a ring where each node joins the `k / 2` next ones on each side.
+fn ring_lattice(n: usize, k: usize) -> Result<Vec<BTreeSet<usize>>> {
     let ticker = Ticker::new();
-    check_p(p)?;
-    if k > n {
-        return Err(Error::InvalidArgument("k must be at most n".into()));
-    }
-    if k == n {
-        return complete_graph(n, false);
-    }
-    edges_fit(nodes(n)? as u128 * (k / 2) as u128)?;
-    let mut rng = Rng::new(seed);
     let mut adj: Vec<BTreeSet<usize>> = per_node(n, BTreeSet::new())?;
     for j in 1..=k / 2 {
         for u in 0..n {
@@ -666,6 +662,33 @@ pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Sna
             adj[v].insert(u);
         }
     }
+    Ok(adj)
+}
+
+/// The undirected graph with these neighbors.
+fn build_adjacency(adj: &[BTreeSet<usize>], message: &str) -> Result<Snapshot> {
+    let pairs: Vec<(usize, usize)> = adj
+        .iter()
+        .enumerate()
+        .flat_map(|(u, nbrs)| nbrs.range(u + 1..).map(move |&v| (u, v)))
+        .collect();
+    build(false, adj.len(), pairs, message)
+}
+
+/// Watts–Strogatz small world: a ring where each node joins its `k` nearest neighbors (`k / 2`
+/// on each side), then each edge `(u, v)` is rewired with probability `p` to `(u, w)` for a
+/// random `w` avoiding self-loops and duplicates. `k == n` gives the complete graph.
+pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Snapshot> {
+    check_p(p)?;
+    if k > n {
+        return Err(Error::InvalidArgument("k must be at most n".into()));
+    }
+    if k == n {
+        return complete_graph(n, false);
+    }
+    edges_fit(nodes(n)? as u128 * (k / 2) as u128)?;
+    let mut rng = Rng::new(seed);
+    let mut adj = ring_lattice(n, k)?;
     for j in 1..=k / 2 {
         for u in 0..n {
             let v = (u + j) % n;
@@ -681,16 +704,7 @@ pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Sna
             }
         }
     }
-    let pairs: Vec<(usize, usize)> = (0..n)
-        .flat_map(|u| {
-            adj[u]
-                .iter()
-                .filter(move |&&v| u < v)
-                .map(move |&v| (u, v))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    build(false, n, pairs, "watts-strogatz graph")
+    build_adjacency(&adj, "watts-strogatz graph")
 }
 
 /// Newman–Watts–Strogatz small world: the ring lattice of [`watts_strogatz_graph`] plus, for
@@ -698,7 +712,6 @@ pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Sna
 /// that is neither `u` nor already adjacent to it (skipped if `u` is adjacent to every node).
 /// `k == n` gives the complete graph.
 pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Snapshot> {
-    let ticker = Ticker::new();
     check_p(p)?;
     if k > n {
         return Err(Error::InvalidArgument("k must be at most n".into()));
@@ -709,18 +722,8 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
     // The lattice edges and at most one shortcut each.
     edges_fit(2 * nodes(n)? as u128 * (k / 2) as u128)?;
     let mut rng = Rng::new(seed);
-    let mut adj: Vec<BTreeSet<usize>> = per_node(n, BTreeSet::new())?;
-    let mut lattice = Vec::new();
-    for j in 1..=k / 2 {
-        for u in 0..n {
-            ticker.tick();
-            let v = (u + j) % n;
-            adj[u].insert(v);
-            adj[v].insert(u);
-            lattice.push(u);
-        }
-    }
-    for u in lattice {
+    let mut adj = ring_lattice(n, k)?;
+    for u in (0..k / 2).flat_map(|_| 0..n) {
         if rng.unit() < p && adj[u].len() < n - 1 {
             let mut w = rng.below(n as u64) as usize;
             while w == u || adj[u].contains(&w) {
@@ -730,16 +733,7 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
             adj[w].insert(u);
         }
     }
-    let pairs: Vec<(usize, usize)> = (0..n)
-        .flat_map(|u| {
-            adj[u]
-                .iter()
-                .filter(move |&&v| u < v)
-                .map(move |&v| (u, v))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    build(false, n, pairs, "newman-watts-strogatz graph")
+    build_adjacency(&adj, "newman-watts-strogatz graph")
 }
 
 /// Random `d`-regular graph on `n` nodes, every such graph with (almost exactly) the same
@@ -1434,5 +1428,17 @@ mod tests {
                 assert_eq!(got, brute_force(&pos, radius), "radius {radius} on borders");
             }
         }
+    }
+
+    /// Such a graph has more nodes than a test can build.
+    #[test]
+    fn steps_around_a_circle_do_not_overflow_32_bits() {
+        let n = (1usize << 31) + 1;
+        assert_eq!(stepped(n - 1, n - 1, n), n - 2);
+        assert_eq!(stepped(1 << 31, 1, n), 0);
+        assert_eq!(stepped(2, 3, n), 5);
+        // Offsets with one remainder are one step.
+        let s = circulant_graph(5, &[1, 6, 11]).unwrap();
+        assert_eq!(s.edge_count(), 5);
     }
 }

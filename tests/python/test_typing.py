@@ -17,7 +17,7 @@ from typing import Any
 
 import chronograph as cg
 from chronograph import algorithms as alg
-from chronograph import generators, ontology, rdf, sparql
+from chronograph import generators, ontology, rdf, shacl, sparql
 from chronograph import typing as names
 
 
@@ -114,6 +114,7 @@ class Types(unittest.TestCase):
                 self.check(step, names.DatalogStep)
         self.check(cg.standing_query(base, "MATCH (n) RETURN n").stats, names.StandingStats)
         self.check(sparql.standing_query(rdf.parse("", "nt"), "ASK {}").stats, names.StandingSparqlStats)
+        self.check(shacl.validator(rdf.parse("", "nt"), shacl.Shapes("")).stats, names.ShaclStats)
         self.check(ontology.reasoner(rdf.parse("", "turtle")).stats, names.DatalogStats)
 
     def test_every_literal_is_accepted_and_no_other_text(self) -> None:
@@ -177,16 +178,16 @@ class Types(unittest.TestCase):
         refused: list[Callable[[], object]] = [
             lambda: program.cost(rounded),  # type: ignore[arg-type]
             lambda: program.set_cost(half, 1),  # type: ignore[arg-type]
-            lambda: program.add_constraint({rounded: 1}, "<=", 1),  # type: ignore[dict-item]
+            lambda: program.add_constraint({rounded: 1}, "<=", 1),  # type: ignore[arg-type]
             lambda: program.set_cost(0, rounded),  # type: ignore[arg-type]
             lambda: alg.earliest_arrival_times(s, "a", half),  # type: ignore[arg-type]
             lambda: alg.astar_path_length(s, "a", "b", lambda u, v: rounded),  # type: ignore[arg-type, return-value]
             lambda: alg.multipartite_layout(s, {rounded: ["a", "b"]}),  # type: ignore[type-var]
             lambda: cg.pagerank(s, damping=rounded),  # type: ignore[arg-type]
             lambda: cg.pagerank(s, max_iterations=half),  # type: ignore[arg-type]
-            # The numbers in a graph have to be plain ones.
-            lambda: s.branch().set_weight("a", "b", one),  # type: ignore[arg-type]
-            lambda: cg.from_edges([("a", "b")], default_weight=one),  # type: ignore[arg-type]
+            # A weight is an integer, and the numbers of attributes have to be plain ones.
+            lambda: s.branch().set_weight("a", "b", half),  # type: ignore[arg-type]
+            lambda: cg.from_edges([("a", "b")], default_weight=rounded),  # type: ignore[arg-type]
             lambda: s.branch().set_node_attr("a", "k", half),  # type: ignore[arg-type]
         ]
         for i, call in enumerate(refused):

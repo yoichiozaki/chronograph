@@ -55,6 +55,7 @@ sh! {
     DEACTIVATED = "deactivated";
     SEVERITY = "severity";
     MESSAGE = "message";
+    ENTAILMENT = "entailment";
     VIOLATION = "Violation";
     IRI = "IRI";
     BLANK_NODE = "BlankNode";
@@ -129,6 +130,8 @@ pub(crate) const FALSE: &str = "\"false\"^^<http://www.w3.org/2001/XMLSchema#boo
 pub(crate) const RDFS_CLASS: &str = "http://www.w3.org/2000/01/rdf-schema#Class";
 pub(crate) const RDFS_SUB_CLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 pub(crate) const OWL_IMPORTS: &str = "http://www.w3.org/2002/07/owl#imports";
+/// The entailment regime that a reasoner gives, whatever its profile.
+pub(crate) const RDFS_ENTAILMENT: &str = "http://www.w3.org/ns/entailment/RDFS";
 
 /// The parameters of the constraint components of SHACL Core and `sh:sparql`: a node that has a
 /// value for one of them is a shape.

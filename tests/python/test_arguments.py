@@ -8,6 +8,7 @@ their arguments from the annotations, so that everything the package exports is 
 
 from __future__ import annotations
 
+import array
 import ast
 import collections
 import contextlib
@@ -23,6 +24,7 @@ import operator
 import tempfile
 import unittest
 import warnings
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.util import find_spec
@@ -359,9 +361,72 @@ class Arguments(unittest.TestCase):
             "Triple": rdf.Triple("http://ex/a", "http://ex/p", "http://ex/b"),
             "Inconsistency": ontology.Inconsistency("rule", ("http://ex/a",)),
             "LinearProgram": algorithms.LinearProgram([1, 1], [([1, 1], ">=", 1)]),
+            "LinearProgramResult": algorithms.linear_program([1], [([1], ">=", 1)]),
             "LinearProgramBasis": algorithms.LinearProgramBasis("B", ""),
+            "MulticommodityFlowResult": algorithms.multicommodity_flow(s, [("a", "b")]),
             "CancellationToken": cg.CancellationToken(),
         }
+
+    def test_sequences_are_not_keys_or_sets(self) -> None:
+        facts = cg.datalog(self.snapshot, "p(X, Y) :- edge(X, Y).")
+        lp = algorithms.linear_program
+        cases: dict[str, tuple[Callable[[Any], object], tuple[Any, ...]]] = {
+            "objective": (lambda x: lp(x), (0, 1)),
+            "constraints": (lambda x: lp([1], x), (((1,), "<=", 2),)),
+            "bounds": (lambda x: lp([1], bounds=x), ((0, 1),)),
+            "commodities": (lambda x: algorithms.multicommodity_flow(self.snapshot, x), (("a", "b"),)),
+            "fact": (lambda x: facts.contains("p", x), ("a", "b")),
+            "correspondence": (lambda x: ontology.evaluate([x], []), ("a", "b")),
+            "edge": (lambda x: cg.from_edges([x]), ("a", "b")),
+            "keep_commits": (lambda x: self.objects["Repository"].gc(keep_commits=x, dry_run=True), ()),
+        }
+        for name, (read, keys) in cases.items():
+            for value in (dict.fromkeys(keys, 1), set(keys), frozenset(keys), b"", ""):
+                with self.subTest(name, value=value), self.assertRaises(TypeError):
+                    read(value)
+        with self.assertRaises(TypeError):
+            lp([1, 0], [({3, 1}, "<=", 6)])
+        self.assertEqual(lp([1, 0], [({0: 3, 1: 1}, "<=", 6)], maximize=True).x, [2, 0])
+
+    def test_same_characters_cannot_replace_a_value(self) -> None:
+        class Name(str):
+            __eq__ = object.__eq__
+            __hash__ = object.__hash__
+
+        values = {Name("k"): 1, "k": 2}
+        self.assertEqual(len(values), 2)
+        with self.assertRaises(cg.InvalidValueError):
+            self.workspace.set_node_attr("a", "m", values)
+        with self.assertRaises(cg.InvalidValueError):
+            cg.query(self.snapshot, "RETURN $k", values)
+        with self.assertRaises(cg.InvalidValueError):
+            rdf.serialize(rdf.parse("", "turtle"), prefixes={Name("k"): "http://a/", "k": "http://b/"})
+
+    def test_array_attributes_are_lists_of_values(self) -> None:
+        numbers = array.array("i", [1, 257])
+        self.workspace.set_node_attr("a", "array", numbers)
+        numbers[0] = 3
+        self.assertEqual(self.workspace.node_attrs("a")["array"], [1, 257])
+
+    def test_weak_references(self) -> None:
+        repo = self.objects["Repository"]
+        with repo.serve() as server:
+            objects = dict(self.objects, RepositoryServer=server, Transaction=repo.transaction("main"))
+            for name in (
+                "Diff",
+                "PageRankIndex",
+                "LocalIndex",
+                "StandingQuery",
+                "sparql.StandingQuery",
+                "Validator",
+                "Shapes",
+                "Reasoner",
+                "RemoteRepository",
+                "RepositoryServer",
+                "Transaction",
+            ):
+                with self.subTest(name):
+                    self.assertIs(weakref.ref(objects[name])(), objects[name])
 
     def make(self, annotation: ast.expr) -> Any:
         """A value of the annotated type."""
@@ -415,8 +480,6 @@ class Arguments(unittest.TestCase):
             if not leaf:
                 yield nx.Graph([("a", "b")])
             return
-        if ast.unparse(node.value) == "np.integer":  # stands beside int, which the values are of
-            return
         if name == leaf:
             yield wrong
         if name == "Literal":
@@ -444,7 +507,10 @@ class Arguments(unittest.TestCase):
             for i, item in enumerate(items) if leaf else ():
                 for bad in self.values(item, leaf, wrong):
                     yield tuple(bad if i == j else self.make(other) for j, other in enumerate(items))
-        elif ast.unparse(node) in ("list[str | int]", "list[str | int | Mapping[str, AttrInput] | None]"):
+        elif ast.unparse(node) in (
+            "list[str | SupportsIndex]",
+            "list[str | SupportsIndex | Mapping[str, AttrInput] | None]",
+        ):
             return  # an edge as a list, which a tuple stands for as well
         elif name in ("Iterable", "Sequence", "list", "tuple", "Iterator"):
             yield from ([item] for item in self.values(items[0], leaf, wrong))
@@ -478,6 +544,8 @@ class Arguments(unittest.TestCase):
             if call.owner is None
             else self.objects.get(f"{call.module}.{call.owner}", self.objects[call.owner])
         )
+        if call.owner == "Graph":
+            owner = self.snapshot.branch()  # comparing two edits needs the same starting state
         function = getattr(owner, call.label.rpartition(".")[2])
         return lambda: function(*positional, **keywords)
 
@@ -519,6 +587,8 @@ class Arguments(unittest.TestCase):
                 too_small = [-(2**128), -(10**5000)]
                 if ("", parameter.name) not in SIGNED:
                     too_small.append(-1)
+                if place in UNBOUNDED:
+                    too_large, too_small = [], []
                 for value, leaf in itertools.product(too_large + too_small, INTEGERS):
                     for _, run in self.wrong(leaf, [value], call, parameter):
                         found.add(place)
@@ -534,10 +604,11 @@ class Arguments(unittest.TestCase):
                         continue
                     if type(wrong) is float and "Time" in ast.unparse(parameter.annotation):
                         continue
+                    error_class = cg.InvalidValueError if wrong == "1" and place in NAMED else TypeError
                     for _, run in self.wrong(leaf, [wrong], call, parameter):
                         with (
                             self.subTest(call.label, parameter=parameter.name, wrong=wrong),
-                            self.assertRaises(TypeError),
+                            self.assertRaises(error_class),
                         ):
                             run()
         self.assertGreater(len(found), 150)
@@ -553,6 +624,10 @@ class Arguments(unittest.TestCase):
             for value, leaf in itertools.product((10**400, -(10**400), 10**5000), FLOATS):
                 for parameter, run in self.wrong(leaf, [value], call):
                     found.add((call.label, parameter.name))
+                    if call.label == "algorithms.numeric_assortativity_coefficient" and parameter.name == "values":
+                        # One plain integer is exact but leaves no edge with two measurements.
+                        self.assertTrue(math.isnan(cast(float, run())))
+                        run = self.arguments(call, parameter, {"a": value, "b": 0.0})
                     limit = self.assertRaisesRegex(cg.LimitExceededError, " must be in ")
                     with self.subTest(call.label, parameter=parameter.name, bits=value.bit_length()), limit:
                         run()
@@ -593,7 +668,9 @@ class Arguments(unittest.TestCase):
                             continue
                         for _, run in self.wrong(leaf, [value], call, parameter):
                             found[leaf].add(place)
-                            error = cg.InvalidValueError if place in REFUSED_FIRST else TypeError
+                            error: Any = cg.InvalidValueError if place in REFUSED_FIRST else TypeError
+                            if value == 123 and (call.label.rpartition(".")[2], parameter.name) in NAMED:
+                                error = (cg.InvalidValueError, TypeError)  # a position, unless only names go there
                             with self.subTest(call.label, parameter=parameter.name, wrong=value):
                                 self.assertRaises(error, run)
         self.assertGreater(len(found["bool"]), 80)
@@ -633,6 +710,30 @@ class Arguments(unittest.TestCase):
             with self.subTest(message), self.assertRaises(TypeError) as wrong:
                 call()
             self.assertEqual(str(wrong.exception), message)
+
+    def test_weights_are_read_with_index_as_each_edge_arrives(self) -> None:
+        weight = Number()
+        expected: list[tuple[str, str, int]] = []
+
+        def edges() -> Iterator[tuple[str, str, Number]]:
+            for node, value in (("b", 3), ("c", 2**64 - 1)):
+                weight.value = value
+                expected.append(("a", node, operator.index(weight)))
+                yield "a", node, weight
+
+        self.assertEqual(cg.from_edges(edges()).edges(), expected)
+        if np is not None:
+            graph = cg.Graph()
+            graph.add_nodes(["a", "b"])
+            graph.add_edge("a", "b", np.int64(3))
+            self.assertEqual(graph.weight("a", "b"), 3)
+        for value, error in ((-1, cg.InvalidWeightError), (2**64, cg.LimitExceededError)):
+            weight.value = value
+            with self.assertRaises(error) as plain:
+                cg.from_edges([], default_weight=value)
+            with self.assertRaises(error) as indexed:
+                cg.from_edges([], default_weight=weight)
+            self.assertEqual(str(indexed.exception), str(plain.exception))
 
     def test_objects_that_stand_for_an_int_are_read_as_python_reads_them(self) -> None:
         """``operator.index`` is the oracle: ``__index__`` is a method of the type, not of the object."""
@@ -715,9 +816,13 @@ class Arguments(unittest.TestCase):
             for x in others:
                 if name == "a time" and type(x) is float:
                     continue
+                if name in ("a variable", "a sparse row") and type(x) is str:
+                    with self.subTest(name, x="str"), self.assertRaisesRegex(cg.InvalidValueError, "unknown variable"):
+                        call(x)  # a name
+                    continue
                 with self.subTest(name, x=type(x).__name__):
                     self.assertRaises(TypeError, operator.index, x)
-                    message = f" must be an int( or a float)?, not {type(x).__name__}$"
+                    message = f" must be an int( or a (float|str))?, not {type(x).__name__}$"
                     with self.assertRaisesRegex(TypeError, message):
                         call(x)
             error, message = too_far.get(name, (cg.LimitExceededError, " must be in "))
@@ -824,8 +929,7 @@ class Arguments(unittest.TestCase):
                 algorithms.circular_layout(single, center=shape)  # type: ignore[arg-type]
 
     def test_the_annotation_says_which_objects_stand_for_a_number(self) -> None:
-        """``SupportsIndex`` where ``__index__`` is asked, ``FloatInput`` where ``__float__`` is, too, and ``int``
-        for the weights of a graph, which are plain numbers."""
+        """``SupportsIndex`` where ``__index__`` is asked, ``FloatInput`` where ``__float__`` is, too."""
 
         class Index:
             def __index__(self) -> int:
@@ -865,7 +969,8 @@ class Arguments(unittest.TestCase):
                             self.assertEqual(outcome(run), outcome(expected))
                         else:
                             self.assertRaises(TypeError, run)
-        self.assertEqual(len(found), 15)
+        # No public integer argument is restricted to plain ints any more.
+        self.assertEqual(set(found), set(itertools.product(stand_for.keys() - {"int"}, (Index, Float, Int))))
         self.assertGreater(min(found["SupportsIndex", Index], 2 * found["FloatInput", Index]), 200)
 
     def test_exceptions_of_the_callers_code_come_through(self) -> None:
@@ -960,6 +1065,19 @@ class Arguments(unittest.TestCase):
 
             return read
 
+        def shapes(name: str) -> Callable[[Any], object]:
+            context = '"@context":["urn:first","urn:second"],' if name == "contexts" else ""
+            doc = "{" + context + '"@id":"urn:s","p":{"@id":"urn:c"},"q":{"@id":"urn:d"}}'
+
+            def read(value: Any) -> object:
+                made = shacl.Shapes(doc, "jsonld", **{name: value})
+                return [
+                    shacl.validator(rdf.parse(f"<urn:n> a <{kind}> .", "ttl"), made).results
+                    for kind in ("urn:c", "urn:d")
+                ]
+
+            return read
+
         attrs = {"x": [1, {"y": [2], "z": [3]}, {"y": [4]}], "y": [[5], [6]], "z": {"x": [7], "y": [8]}}
         numbers = {"a": 1, "b": 3, "c": 7}
         definitions = {"p": {"@id": "urn:p"}, "q": {"@id": "urn:q"}}
@@ -967,12 +1085,24 @@ class Arguments(unittest.TestCase):
             "urn:first": {"@context": {"p": definitions["p"]}},
             "urn:second": {"@context": {"q": definitions["q"]}},
         }
+        constraints = {"p": {"@id": f"{shacl.SH}targetClass"}, "q": {"@id": f"{shacl.SH}class"}}
+        named = rdf.parse('<urn:s> <urn:p> "p"; <urn:q> "q" .', "ttl")
         cases: dict[tuple[str, str], tuple[Callable[[Any], object], Any]] = {
+            ("rdf.serialize", "context"): (lambda x: rdf.serialize(named, "jsonld", context=x), definitions),
+            ("rdf.serialize", "contexts"): (
+                lambda x: rdf.serialize(named, "jsonld", context=list(contexts), contexts=x),
+                contexts,
+            ),
             **{
                 (f"rdf.{method}", name): (jsonld(method, name), content)
                 for method in ("parse", "parse_dataset", "canonicalize", "append_into", "load_into")
                 for name, content in (("contexts", contexts), ("expand_context", definitions))
             },
+            ("shacl.Shapes", "contexts"): (
+                shapes("contexts"),
+                {url: {"@context": {k: v}} for url, (k, v) in zip(contexts, constraints.items(), strict=True)},
+            ),
+            ("shacl.Shapes", "expand_context"): (shapes("expand_context"), constraints),
             ("Graph.add_node", "attrs"): (lambda x: edited(s, lambda g: g.add_node("n", x)), attrs),
             ("Graph.add_edge", "attrs"): (lambda x: edited(s, lambda g: g.add_edge("a", "c", 1, x)), attrs),
             ("Graph.set_node_attr", "value"): (lambda x: edited(s, lambda g: g.set_node_attr("a", "k", x)), attrs),
@@ -1013,12 +1143,24 @@ class Arguments(unittest.TestCase):
             ("from_edges", "edges"): (lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), attrs),
             ("local_index", "function"): (lambda x: cg.local_index(s, lambda *_: x).values(), attrs),
             ("query", "params"): (lambda x: cg.query(s, "RETURN $x, $y, $z", x).rows, attrs),
+            ("explain", "params"): (
+                lambda x: cg.explain(s, "UNWIND [1, 2, 7] AS n WITH n WHERE n IN $z.x RETURN $y, n", x, run=True),
+                attrs,
+            ),
             ("query_history", "params"): (lambda x: cg.query_history(s, "RETURN $x, $y, $z", x).spans, attrs),
             ("Conflict.settle", "value"): (settled, attrs),
             ("execute", "params"): (lambda x: cg.execute(s.branch(), "RETURN $x, $y, $z", x).rows, attrs),
             ("standing_query", "params"): (lambda x: cg.standing_query(s, "RETURN $x, $y, $z", x).params, attrs),
             ("Datalog.contains", "fact"): (lambda x: lists.contains("r", x), [[1], [2]]),
             ("Datalog.explain", "fact"): (lambda x: lists.explain("r", x), [[1], [2]]),
+            **{
+                (f"algorithms.{f.__name__}", name): (call, content)
+                for f in (algorithms.linear_program, algorithms.LinearProgram)
+                for name, call, content in (
+                    ("objective", lambda x, f=f: program_text(f(x)), {"x": 1, "y": 2}),
+                    ("bounds", lambda x, f=f: program_text(f([1, 2], bounds=x)), {0: (1, 4), 1: (2, 5)}),
+                )
+            },
             ("algorithms.LinearProgram", "constraints"): (
                 lambda x: algorithms.LinearProgram([1, 1], [(x, "<=", 2)]).constraint(0),
                 {0: 1, 1: 2},
@@ -1035,6 +1177,10 @@ class Arguments(unittest.TestCase):
             ("algorithms.is_proper_coloring", "coloring"): (
                 lambda x: algorithms.is_proper_coloring(u, x),
                 {"0": 0, "1": 1, "2": 2},
+            ),
+            ("algorithms.max_weight_clique", "weights"): (
+                lambda x: algorithms.max_weight_clique(u, x),
+                {"0": 1, "1": 2, "2": 3},
             ),
             ("algorithms.min_cost_flow", "demand"): (
                 lambda x: algorithms.min_cost_flow(s, x),
@@ -1086,10 +1232,19 @@ class Arguments(unittest.TestCase):
         fixed |= {
             ("sparql.Triples.serialize", "prefixes"),
             ("sparql.query", "params"),
+            ("sparql.select", "params"),
+            ("sparql.ask", "params"),
+            ("sparql.construct", "params"),
+            ("sparql.explain", "params"),
             ("sparql.query_history", "params"),
             ("sparql.standing_query", "params"),
+            ("sparql.update", "params"),
         }
-        fixed |= {("algorithms.relabel_nodes", "mapping"), ("algorithms.max_weight_clique", "weights")}
+        fixed.add(("algorithms.relabel_nodes", "mapping"))
+        fixed |= {
+            (f"algorithms.{f}", "matching")
+            for f in ("is_matching", "is_maximal_matching", "is_perfect_matching", "bipartite_vertex_cover")
+        }
         fixed |= {
             (f"algorithms.{f}", "labels")
             for f in ("attribute_assortativity_coefficient", "harmonic_function", "local_and_global_consistency")
@@ -1157,6 +1312,7 @@ class Arguments(unittest.TestCase):
                         run()
                     with self.subTest(call.label, parameter=parameter.name):
                         self.assertEqual(called, [])
+        self.assertEqual(found.pop("int"), 0)
         self.assertGreater(min(found.values()), 0, found)
 
         def outcome(call: Callable[[Any], object], x: object) -> object:
@@ -1299,6 +1455,11 @@ class Arguments(unittest.TestCase):
             graph.add_edge("a", "b", 1, data)
             return graph.commit().edges(data=True)
 
+        def updated(data: Mapping[Any, Any]) -> object:
+            graph = cg.Graph(multigraph=True)
+            sparql.update(graph, "INSERT DATA { <http://ex/s> <http://ex/p> ?a, ?A }", data)
+            return rdf.serialize(graph.commit())
+
         iris = {"a": "http://ex/1#", "A": "http://ex/2#", "RDF": "http://ex/3#"}
         mappings: list[tuple[str, Callable[[Any], object], dict[str, Any]]] = [
             ("expand a", lambda x: rdf.expand("a:x", x), iris),
@@ -1308,6 +1469,7 @@ class Arguments(unittest.TestCase):
             ("query", lambda x: list(cast(Any, sparql.query(zoo, "SELECT ?a ?A {}", x))), {"a": 1, "A": 2}),
             ("standing", lambda x: sparql.standing_query(zoo, "SELECT ?a ?A {}", x).result, {"a": 1, "A": 2}),
             ("history", lambda x: sparql.query_history(zoo, "SELECT ?a ?A {}", x).spans, {"a": 1, "A": 2}),
+            ("update", updated, {"a": 1, "A": 2}),
             ("add_edge", edited, {"k": 1, "K": {"k": 1, "K": 2}}),
             ("from_edges", lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), {"k": 1, "K": 2}),
             ("within", lambda x: cg.from_edges([("a", "b", 1, {"x": [x]})]).edges(data=True), {"k": 1, "K": 2}),
@@ -1370,17 +1532,27 @@ class Arguments(unittest.TestCase):
         self.assertLessEqual({"save", "to_networkx", "query", "execute", "rdf.serialize", "ontology.repair"}, found)
 
 
+def program_text(made: algorithms.LinearProgram | algorithms.LinearProgramResult) -> object:
+    """What tells two programs apart, or what their results have."""
+    if isinstance(made, algorithms.LinearProgramResult):
+        return made.x, made.by_name()
+    variables = range(made.variable_count)
+    return [(made.cost(j), made.bounds(j)) for j in variables], made.variable_names
+
+
 LISTS = 'r(X, Y) :- eattr(U, V, "x", X), eattr(U, V, "y", Y).'
 """A Datalog program whose facts hold the lists of a snapshot."""
 RESULTS = {"ExecuteResult", "RepositoryServer"}
 """The classes that the sweeps leave out: a QueryResult, and a server that would have to run."""
-SIGNED = {("", name) for name in ("timestamp", "start", "end", "demand", "subset_key", "offsets")}
+SIGNED = {("", name) for name in ("timestamp", "start", "end", "demand", "subset_key")}
 """The integer parameters that take negative values."""
 WIDE = {
-    *(("", name) for name in ("capacity", "demand", "cutoff", "offsets")),
+    *(("", name) for name in ("capacity", "demand", "cutoff")),
     *(("ego_graph", "radius"), ("power", "k")),
 }
 """The integer parameters of 128 bits, by function (or ``""``) and name."""
+UNBOUNDED = {("circulant_graph", "offsets")}
+"""The integer parameters that take every int."""
 DOCUMENTED: dict[tuple[str, str], tuple[type[Exception], bool]] = {
     **{("", w): (cg.InvalidWeightError, False) for w in ("weight", "default_weight", "weights", "weight_changes")},
     **{("", w): (cg.InvalidWeightError, False) for w in ("edges", "added_edges", "removed_edges")},
@@ -1389,9 +1561,19 @@ DOCUMENTED: dict[tuple[str, str], tuple[type[Exception], bool]] = {
     # The index of a variable.
     **{(f, "constraints"): (cg.InvalidValueError, True) for f in ("linear_program", "LinearProgram")},
     ("add_constraint", "coefficients"): (cg.InvalidValueError, True),
+    ("linear_program", "bounds"): (cg.InvalidValueError, True),
+    ("LinearProgram", "bounds"): (cg.InvalidValueError, True),
 }
 """Other errors that the documentation names for integers out of range, and whether they stand for
 too large values too or for negative ones only."""
+NAMED = {
+    *((f, name) for f in ("linear_program", "LinearProgram") for name in ("constraints", "bounds")),
+    *(("add_constraint", "coefficients"), ("constraint", "constraint"), ("set_rhs", "constraint")),
+    *((f, "variable") for f in ("cost", "bounds", "set_cost", "set_bounds", "cost_range")),
+    ("rhs_range", "constraint"),
+}
+"""The parameters with a position or a name, by function and name: a str there is a name that nothing has, and
+an int a position."""
 REFUSED_FIRST = {
     *((f, name) for f in ("rdf.canonicalize", "shacl.Shapes") for name in ("format", "base")),  # with a snapshot
     *(("rdf.literal", name) for name in ("datatype", "language")),  # with a value that is no str
@@ -1400,7 +1582,7 @@ REFUSED_FIRST = {
 """The parameters that do not go with the other arguments of the sweeps, which is said first."""
 INTEGERS, FLOATS = ("SupportsIndex", "int"), ("FloatInput", "float")
 """The annotations of numbers: of all that can stand for one, and of plain ones."""
-BOUNDS = {"_Layer": "SupportsIndex"}
+BOUNDS = {"_Layer": "SupportsIndex", "_Index": "SupportsIndex"}
 """The type variables that stand for a number, and what it has to be."""
 VALUES = {"AttrInput", "DatalogInput", "ExactNumber", "Param", "NativeValue"}
 """The unions that stand for a value of the user's: every int is one."""

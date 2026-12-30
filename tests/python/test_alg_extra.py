@@ -17,6 +17,7 @@ import struct
 import unittest
 import warnings
 from collections.abc import Callable, Iterable, Iterator
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
@@ -369,6 +370,23 @@ class CommunityTests(OracleCase):
                     counts[label[u]] = counts.get(label[u], 0) + 1
                 self.assertEqual(counts.get(label[v], 0), max(counts.values()), v)
 
+    def test_one_vote_more_decides_whatever_the_number_of_votes(self) -> None:
+        # Floats near 2**63 are 1,024 apart, so rounded sums of these weights would be ties.
+        h = 2**62
+        for seed in range(30):
+            rng = random.Random(seed)
+            pairs = [p for p in itertools.combinations("abcdefgh", 2) if rng.random() < 0.6]
+            s = cg.from_edges([(u, v, h + rng.randrange(3)) for u, v in pairs], nodes="abcdefgh", directed=False)
+            for method in (alg.asyn_lpa_communities, alg.fast_label_propagation_communities):
+                parts = method(s, seed=seed, weighted=True)
+                label = {v: i for i, p in enumerate(parts) for v in p}
+                for v in s.nodes():
+                    votes: dict[int, int] = {}
+                    for u, w in s.neighbors(v):
+                        votes[label[u]] = votes.get(label[u], 0) + w
+                    if votes:
+                        self.assertEqual(votes.get(label[v], 0), max(votes.values()), (method.__name__, seed, v))
+
 
 @needs_networkx
 class IsomorphismTests(OracleCase):
@@ -601,6 +619,31 @@ class SpectralTests(unittest.TestCase):
                 self.assertGreater(first, 0)
             order = alg.spectral_ordering(s, weighted=True)
             self.assertEqual(sorted(order), nodes)
+
+    def test_a_tiny_first_entry_decides_the_sign_until_it_is_rounding(self) -> None:
+        # On the path b - a - c with weights p and q, a is almost the middle: its entry is about
+        # 1 / p. The second eigenvalue is p + q - sqrt(p^2 - p q + q^2), which 60 digits give here.
+        def exact(p: int, q: int) -> dict[str, Decimal]:
+            with localcontext(prec=60):
+                x, y = Decimal(p), Decimal(q)
+                value = x + y - (x * x - x * y + y * y).sqrt()
+                row = {"a": Decimal(1), "b": x / (x - value), "c": y / (y - value)}
+                length = sum((t * t for t in row.values()), Decimal(0)).sqrt()
+                return {v: t / length for v, t in row.items()}
+
+        for exponent in range(1, 16):
+            for p, q in ((10**exponent, 10**exponent + 1), (10**exponent + 1, 10**exponent)):
+                with self.subTest(p=p, q=q):
+                    s = cg.from_edges([("a", "b", p), ("a", "c", q)], directed=False)
+                    want, got = exact(p, q), alg.fiedler_vector(s, weighted=True)
+                    if want["a"] < Decimal("1e-14"):  # as good as 0, so the next entry is positive
+                        want = {v: t.copy_sign(t * want["b"]) for v, t in want.items()}
+                    for v, t in want.items():
+                        self.assertAlmostEqual(got[v], float(t), delta=1e-14)
+                    order = sorted(want, key=lambda v: -want[v])
+                    self.assertEqual(alg.spectral_ordering(s, weighted=True), order)
+                    across = alg.spectral_layout(s, weighted=True)
+                    self.assertEqual(sorted(across, key=lambda v: -across[v][0]), order)
 
     def test_communicability_matches_the_matrix_exponential(self) -> None:
         for s in [gen.petersen_graph(), gen.path_graph(5), *self.cases()[-2:]]:
@@ -1175,7 +1218,18 @@ class GeneratorTests(OracleCase):
             *(
                 (gen.circulant_graph(n, offsets), nx.circulant_graph(n, offsets))
                 for n in (0, 1, 3, 6)
-                for offsets in ([-1], [1, -1], [-2, 1], [-n], [n, -2 * n], [-n - 1], [2**64 - 1], [-(2**64)])
+                for offsets in (
+                    [-1],
+                    [1, -1],
+                    [-2, 1],
+                    [-n],
+                    [n, -2 * n],
+                    [-n - 1],
+                    [2**64 - 1],
+                    [-(2**64)],
+                    [2**128],
+                    [-(2**128)],
+                )
             ),
             (gen.ladder_graph(4), nx.ladder_graph(4)),
             (gen.circular_ladder_graph(4), nx.circular_ladder_graph(4)),
@@ -1378,7 +1432,90 @@ class CommunityErrorTests(unittest.TestCase):
             alg.is_isomorphic(gen.cycle_graph(3), gen.cycle_graph(3, directed=True))
 
 
+class Name(str):
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+    __hash__ = str.__hash__
+
+
 class MappingArgumentTests(unittest.TestCase):
+    def test_duplicate_node_keys(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c")], directed=False)
+        for a, other in (("a", Name("a")), (Name("a"), "a")):
+            values = {a: 1, other: 2, "b": 2, "c": 3}
+            for call in (
+                alg.attribute_assortativity_coefficient,
+                alg.is_proper_coloring,
+                alg.max_weight_clique,
+                alg.sweep_cut,
+                alg.harmonic_function,
+                alg.local_and_global_consistency,
+            ):
+                with self.subTest(call=call.__name__), self.assertRaises(cg.InvalidValueError):
+                    call(s, values)
+            for key in ("personalization", "nstart", "dangling"):
+                with self.assertRaises(cg.InvalidValueError):
+                    alg.personalized_pagerank(s, **{key: values})  # type: ignore[arg-type]
+            with self.assertRaises(cg.InvalidValueError):
+                alg.min_cost_flow(s, {a: -1, other: -1, "b": 2})
+            with self.assertRaises(cg.InvalidValueError):
+                alg.relabel_nodes(s, {a: "b", other: "c"})
+            with self.assertRaises(cg.InvalidValueError):
+                alg.weisfeiler_lehman_graph_hash(s, node_labels=values)
+            with self.assertRaises(cg.InvalidValueError):
+                alg.is_matching(s, {a: "b", other: "b"})
+
+    def test_numeric_keys_cannot_change_the_measurement_type(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c")], directed=False)
+        pair = [("a", 1), (Name("a"), 2.5)]
+        for order in (pair, pair[::-1]):
+            with self.assertRaises(cg.InvalidValueError):
+                alg.numeric_assortativity_coefficient(s, dict(order, b=2, c=3))
+        self.assertAlmostEqual(alg.numeric_assortativity_coefficient(s, {"a": 2.5, "b": 2, "c": 3}), -9 / 11)
+
+    def test_integer_differences_on_each_axis(self) -> None:
+        edge = cg.from_edges([("a", "b")], directed=False)
+        arcs = cg.from_edges([("a", "c"), ("b", "d")], directed=True)
+        for n in (10**400, 2**2200):
+            self.assertEqual(alg.numeric_assortativity_coefficient(edge, {"a": n, "b": n + 1}), -1.0)
+            self.assertEqual(alg.numeric_assortativity_coefficient(arcs, {"a": 0, "b": 1, "c": 0, "d": n}), 1.0)
+            with self.assertRaises(cg.LimitExceededError):
+                alg.numeric_assortativity_coefficient(edge, {"a": n, "b": 1.0})
+
+    def test_duplicate_layer_keys(self) -> None:
+        class Layer(int):
+            def __eq__(self, other: object) -> bool:
+                return self is other
+
+            __hash__ = int.__hash__
+
+        s = cg.from_edges([("a", "c"), ("b", "c")], directed=False)
+        layers = [(0, ["a"]), (Layer(0), ["b"]), (1, ["c"])]
+        for order in (layers, layers[::-1]):
+            with self.assertRaises(cg.InvalidValueError):
+                alg.multipartite_layout(s, dict(order))
+
+    def test_matching_mappings(self) -> None:
+        s = cg.from_edges([("a", "b")], directed=False)
+        for pairs in ({"a": "b"}, {"a": "b", "b": "a"}):
+            m = MappingProxyType(pairs)
+            self.assertTrue(alg.is_matching(s, m))
+            self.assertTrue(alg.is_maximal_matching(s, m))
+            self.assertTrue(alg.is_perfect_matching(s, m))
+            self.assertEqual(alg.bipartite_vertex_cover(s, m), alg.bipartite_vertex_cover(s, [("a", "b")]))
+        path = cg.from_edges([("a", "b"), ("b", "c")], directed=False)
+        self.assertFalse(alg.is_matching(path, MappingProxyType({"a": "b", "b": "c"})))
+
+    def test_label_nodes_and_values_are_text(self) -> None:
+        result = cg.LabelPropagationResult({Name("a"): Name("x"), Name("b"): Name("x")}, 1, True)
+        self.assertEqual(result.communities(), [["a", "b"]])
+        self.assertEqual(result.label(Name("a")), "x")
+        with self.assertRaises(cg.NodeNotFoundError):
+            result.label("missing")
+        with self.assertRaises(cg.InvalidValueError):
+            cg.LabelPropagationResult({Name("a"): "x", "a": "y"}, 1, True)
+
     def test_read_only_mappings_act_as_dicts(self) -> None:
         # The stubs take any Mapping; a read-only proxy must give the dict's result.
         s = cg.from_edges([("a", "b", 2), ("b", "c", 1), ("c", "d", 3), ("a", "d", 1)], directed=True)

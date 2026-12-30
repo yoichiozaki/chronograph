@@ -8,11 +8,12 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use super::components::{Pairs, check_pairs, path_ids};
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search, step};
-use super::{NodeMap, Nodes, Path, square, to_ids, to_map};
+use super::{Lists, NodeMap, Nodes, Path, square, to_ids, to_map};
 use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -365,6 +366,79 @@ pub fn astar_path(
     Ok(None)
 }
 
+type SearchRow<T> = dyn Fn(&Frozen, usize, &mut Pairs) -> Result<NodeMap<T>> + Send;
+
+/// Rows of an all-pairs search in source ID order. Each step searches one source and
+/// checks memory for that row only. The caller decides how many rows to keep.
+pub struct PathRows<T> {
+    g: Frozen,
+    next: usize,
+    search: Box<SearchRow<T>>,
+}
+
+impl<T> std::fmt::Debug for PathRows<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PathRows")
+            .field("remaining", &(self.g.n() - self.next))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> Iterator for PathRows<T> {
+    type Item = Result<(Arc<str>, NodeMap<T>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let s = self.next;
+        if s == self.g.n() {
+            return None;
+        }
+        self.next += 1;
+        Some((self.search)(&self.g, s, &mut Pairs::default()).map(|row| (self.g.id(s), row)))
+    }
+}
+
+impl<T: Send + 'static> PathRows<T> {
+    pub(super) fn new(
+        g: Frozen,
+        search: impl Fn(&Frozen, usize, &mut Pairs) -> Result<NodeMap<T>> + Send + 'static,
+    ) -> Self {
+        Self {
+            g,
+            next: 0,
+            search: Box::new(search),
+        }
+    }
+
+    /// Compute a block of rows, independently of the iterator's position. Each distinct
+    /// source is searched once, in ID order. Memory is checked for the whole block.
+    pub fn collect_sources(&self, sources: &[&str]) -> Result<NodeMap<NodeMap<T>>> {
+        let indices = sources
+            .iter()
+            .map(|id| self.g.index(id))
+            .collect::<Result<BTreeSet<_>>>()?;
+        self.collect_rows(indices)
+    }
+
+    pub(super) fn collect_all(self, check: bool) -> Result<NodeMap<NodeMap<T>>> {
+        if check {
+            check_pairs::<T>(&self.g)?;
+        }
+        self.collect_rows(0..self.g.n())
+    }
+
+    fn collect_rows(
+        &self,
+        indices: impl IntoIterator<Item = usize>,
+    ) -> Result<NodeMap<NodeMap<T>>> {
+        let mut pairs = Pairs::default();
+        let mut out = Large::new(NodeMap::new());
+        for s in indices {
+            out.insert(self.g.id(s), (self.search)(&self.g, s, &mut pairs)?);
+        }
+        Ok(out.into_inner())
+    }
+}
+
 /// Distances between every ordered pair of nodes that are connected by a path (one search per
 /// source: `O(n (m + n) log n)`, `O(n (n + m))` unweighted), up to `cutoff`.
 pub fn all_pairs_shortest_path_length(
@@ -372,24 +446,25 @@ pub fn all_pairs_shortest_path_length(
     weighted: bool,
     cutoff: Option<u128>,
 ) -> Result<NodeMap<NodeMap<u128>>> {
-    let g = snapshot.frozen();
-    if cutoff.is_none() {
-        check_pairs::<u128>(&g)?;
-    }
-    let mut pairs = Pairs::default();
-    let mut out = Large::new(NodeMap::new());
-    for s in 0..g.n() {
-        let tree = search(&g, &[s], weighted, false, cutoff, None);
+    all_pairs_shortest_path_length_rows(snapshot, weighted, cutoff).collect_all(cutoff.is_none())
+}
+
+/// [`all_pairs_shortest_path_length`] one source at a time.
+pub fn all_pairs_shortest_path_length_rows(
+    snapshot: &Snapshot,
+    weighted: bool,
+    cutoff: Option<u128>,
+) -> PathRows<u128> {
+    PathRows::new(snapshot.frozen(), move |g, s, pairs| {
+        let tree = search(g, &[s], weighted, false, cutoff, None);
         pairs.add_row::<u128>(tree.dist.iter().filter(|&&d| d != INF).count(), 0)?;
-        let row = to_map(
-            &g,
+        Ok(to_map(
+            g,
             (0..g.n())
                 .filter(|&v| tree.dist[v] != INF)
                 .map(|v| (v, tree.dist[v])),
-        );
-        out.insert(g.id(s), row);
-    }
-    Ok(out.into_inner())
+        ))
+    })
 }
 
 /// One shortest path between every ordered pair of connected nodes, up to `cutoff`.
@@ -399,27 +474,28 @@ pub fn all_pairs_shortest_path(
     weighted: bool,
     cutoff: Option<u128>,
 ) -> Result<NodeMap<NodeMap<Path>>> {
-    let g = snapshot.frozen();
-    if cutoff.is_none() {
-        check_pairs::<Path>(&g)?;
-    }
-    let mut pairs = Pairs::default();
-    let mut out = Large::new(NodeMap::new());
-    for s in 0..g.n() {
-        let tree = search(&g, &[s], weighted, false, cutoff, None);
+    all_pairs_shortest_path_rows(snapshot, weighted, cutoff).collect_all(cutoff.is_none())
+}
+
+/// [`all_pairs_shortest_path`] one source at a time.
+pub fn all_pairs_shortest_path_rows(
+    snapshot: &Snapshot,
+    weighted: bool,
+    cutoff: Option<u128>,
+) -> PathRows<Path> {
+    PathRows::new(snapshot.frozen(), move |g, s, pairs| {
+        let tree = search(g, &[s], weighted, false, cutoff, None);
         pairs.add_row::<Path>(
             tree.dist.iter().filter(|&&d| d != INF).count(),
             path_ids(&tree.pred, |v| tree.dist[v] != INF),
         )?;
-        let row = to_map(
-            &g,
+        Ok(to_map(
+            g,
             (0..g.n())
                 .filter(|&v| tree.dist[v] != INF)
-                .map(|v| (v, ids_path(&g, &tree.path(v)))),
-        );
-        out.insert(g.id(s), row);
-    }
-    Ok(out.into_inner())
+                .map(|v| (v, ids_path(g, &tree.path(v)))),
+        ))
+    })
 }
 
 /// All-pairs distances by the Floyd–Warshall recurrence on a dense matrix: `O(n^3)` time,
@@ -472,14 +548,15 @@ pub fn floyd_warshall(snapshot: &Snapshot, weighted: bool) -> Result<NodeMap<Nod
 }
 
 /// Every shortest simple path `source → target`, sorted by their ID sequences; empty if
-/// unreachable. The number of paths can grow exponentially with the graph.
+/// unreachable. The number of paths can grow exponentially with the graph; `LimitExceeded` when
+/// there is no memory for the next one.
 ///
-/// The paths are enumerated backwards from `target` through tight predecessors (`d(x) + w(x, y)
-/// = d(y)`). A positive tight arc leads to a node closer to `source` than every node on the
-/// path, from which a tight path to `source` always remains. Zero-cost tight arcs join nodes at
-/// one distance and may form cycles, so a zero-cost predecessor is only taken if `source` stays
-/// reachable without revisiting the path, as a search of that distance level from its nodes
-/// with a positive tight predecessor shows. Such a search is kept and reused while the path
+/// The paths are enumerated from `source` in ID order through tight successors (`w(y, x) + d(x)
+/// = d(y)` for distances to `target`). A positive tight arc leads to a node closer to `target`
+/// than every node on the path, from which a tight path to `target` always remains. Zero-cost tight
+/// arcs join nodes at one distance and may form cycles, so a zero-cost successor is only taken
+/// if `target` stays reachable without revisiting the path, as a search of that level from nodes
+/// with a positive tight successor shows. Such a search is kept and reused while the path
 /// changes (see below), so a long run of zero-cost steps takes one search, not one per step.
 /// Every partial path thus completes, and each node of an output path costs `O(n + m)` at
 /// most.
@@ -489,36 +566,48 @@ pub fn all_shortest_paths(
     target: &str,
     weighted: bool,
 ) -> Result<Vec<Path>> {
+    all_shortest_paths_with_limit(snapshot, source, target, weighted, None)
+}
+
+/// Like [`all_shortest_paths`], stopping after the first `limit` paths (`None` for all).
+pub fn all_shortest_paths_with_limit(
+    snapshot: &Snapshot,
+    source: &str,
+    target: &str,
+    weighted: bool,
+    limit: Option<usize>,
+) -> Result<Vec<Path>> {
     let g = snapshot.frozen();
     let (s, t) = (g.index(source)?, g.index(target)?);
-    let tree = search(&g, &[s], weighted, false, None, None);
-    let dist = &tree.dist;
-    if dist[t] == INF {
+    let limit = limit.unwrap_or(usize::MAX);
+    if limit == 0 {
         return Ok(Vec::new());
     }
     if s == t {
         return Ok(vec![ids_path(&g, &[s])]);
     }
+    let tree = search(&g, &[t], weighted, g.directed, None, None);
+    let dist = &tree.dist;
+    if dist[s] == INF {
+        return Ok(Vec::new());
+    }
     let n = g.n();
-    // Every node on a shortest path to t has distance <= dist(t); its tight predecessors are
-    // the in-neighbors x with dist(x) + w(x, y) = dist(y). `zero[x]` lists the heads of the
-    // zero-cost tight arcs out of x; `exit[y]` holds for s and for nodes with a positive tight
-    // predecessor.
-    let limit = dist[t];
-    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    // `zero[x]` lists the tails of zero-cost tight arcs into x; `exit[y]` holds for t and
+    // for nodes with a positive tight successor.
+    let mut successors: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut zero: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut exit = vec![false; n];
-    exit[s] = true;
+    exit[t] = true;
     for y in 0..n {
         let dy = dist[y];
-        if dy == INF || dy > limit || y == s {
+        if dy > dist[s] || y == t {
             continue;
         }
-        let (to, ws) = g.adj(y, g.directed);
+        let (to, ws) = g.adj(y, false);
         for (&x, &w) in to.iter().zip(ws) {
             let dx = dist[x as usize];
             if dx != INF && dx + step(weighted, w) == dy {
-                preds[y].push(x);
+                successors[y].push(x);
                 if dx == dy {
                     zero[x as usize].push(y as u32);
                 } else {
@@ -527,17 +616,17 @@ pub fn all_shortest_paths(
             }
         }
     }
-    let mut exits: Vec<usize> = (0..n).filter(|&x| exit[x] && dist[x] <= limit).collect();
+    let mut exits: Vec<usize> = (0..n).filter(|&x| exit[x]).collect();
     exits.sort_by_key(|&x| dist[x]);
-    // Enumerate simple paths backwards from t. Each frame is (node, start of its candidate
-    // predecessors in `cands`, next candidate); the top frame's candidates end `cands`.
+    // Enumerate simple paths forwards from s. Each frame is (node, start of its candidate
+    // successors in `cands`, next candidate); the top frame's candidates end `cands`.
     //
     // The kept level search (stamp `search`) gives every node it reaches a witness: `depth`
     // zero-cost arcs back to an exit through nodes of smaller depth, all off the path when it
     // ran (`blocked` marks that path). A witness still avoids the current path if no node added
     // to the path since, other than in `blocked`, has a smaller depth: `trust` holds, per frame,
     // the smallest depth of such a node up to it.
-    let mut out: Large<Vec<Vec<usize>>> = Large::new(Vec::new());
+    let mut out: Lists<usize> = Lists::new("shortest paths");
     let mut on_path = vec![false; n];
     let mut search = 0usize;
     let (mut reached, mut depth, mut blocked) = (vec![0usize; n], vec![0usize; n], vec![0usize; n]);
@@ -546,17 +635,17 @@ pub fn all_shortest_paths(
     let mut queue: Vec<usize> = Vec::new();
     let mut cands: Vec<u32> = Vec::new();
     let mut stack: Vec<(usize, usize, usize)> = Vec::new();
-    let mut enter = Some(t);
+    let mut enter = Some(s);
     loop {
         g.tick();
         if let Some(y) = enter.take() {
-            if y == s {
+            if y == t {
                 g.tick_by(stack.len() / 64);
-                out.push(
-                    std::iter::once(s)
-                        .chain(stack.iter().rev().map(|f| f.0))
-                        .collect(),
-                );
+                let path = stack.iter().map(|f| f.0).chain(std::iter::once(t));
+                out.push(path.collect())?;
+                if out.lists.len() == limit {
+                    break;
+                }
             } else {
                 on_path[y] = true;
                 let added = if search != 0 && reached[y] == search && blocked[y] != search {
@@ -570,7 +659,7 @@ pub fn all_shortest_paths(
                     search != 0 && reached[x] == search && depth[x] <= trust
                 };
                 let top = trust[trust.len() - 1];
-                if preds[y].iter().any(|&x| {
+                if successors[y].iter().any(|&x| {
                     let x = x as usize;
                     dist[x] == dy && !on_path[x] && !witnessed(x, top)
                 }) {
@@ -583,7 +672,7 @@ pub fn all_shortest_paths(
                     blocked[y] = search;
                     trust.fill(usize::MAX);
                     let mut pending = 0;
-                    for &x in &preds[y] {
+                    for &x in &successors[y] {
                         let x = x as usize;
                         if dist[x] == dy && !on_path[x] && want[x] != search {
                             want[x] = search;
@@ -619,7 +708,7 @@ pub fn all_shortest_paths(
                 }
                 let top = trust[trust.len() - 1];
                 let start = cands.len();
-                for &x in &preds[y] {
+                for &x in &successors[y] {
                     let xu = x as usize;
                     if dist[xu] < dy
                         || (!on_path[xu]
@@ -646,8 +735,7 @@ pub fn all_shortest_paths(
             stack.pop();
         }
     }
-    cancel::sort(&mut out);
-    Ok(out.iter().map(|p| ids_path(&g, p)).collect())
+    out.ids(&g)
 }
 
 #[cfg(test)]
@@ -1008,7 +1096,9 @@ pub fn k_shortest_paths(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
+    use super::super::cliques::find_cliques;
     use super::super::cycles::all_simple_paths;
+    use super::super::generators::complete_multipartite_graph;
     use super::super::rng::Rng;
     use super::super::{
         MEMORY, all_pairs_bellman_ford_path_length, all_pairs_dijkstra_path_length, johnson,
@@ -1105,6 +1195,44 @@ mod tests {
             needs_what_it_holds(|| all_pairs_bellman_ford_path_length(s, "cost"), |_| 0);
             needs_what_it_holds(|| johnson(s, "cost"), Vec::len);
         }
+    }
+
+    #[test]
+    fn all_pairs_rows_charge_only_the_rows_kept() {
+        use super::super::{
+            all_pairs_bellman_ford_path_length_rows, all_pairs_dijkstra_path_length_rows,
+            johnson_rows,
+        };
+
+        let s = snapshot(false, &[], &[("a", "b", 1), ("b", "c", 1)]);
+        let distances = floyd_warshall(&s, true).unwrap();
+        let paths = all_pairs_shortest_path(&s, true, None).unwrap();
+        let costs = all_pairs_dijkstra_path_length(&s, "cost", None).unwrap();
+        // Enough for the longest row of paths, but not even two such rows.
+        MEMORY.set(held(
+            &NodeMap::from([(s.frozen().id(0), paths["a"].clone())]),
+            Vec::len,
+        ));
+        let lengths =
+            all_pairs_shortest_path_length_rows(&s, true, None).collect::<Result<NodeMap<_>>>();
+        let routes = all_pairs_shortest_path_rows(&s, true, None).collect::<Result<NodeMap<_>>>();
+        let block = all_pairs_shortest_path_rows(&s, true, None).collect_sources(&["a", "c"]);
+        let dijkstra = all_pairs_dijkstra_path_length_rows(&s, "cost", None)
+            .unwrap()
+            .collect::<Result<NodeMap<_>>>();
+        let bellman = all_pairs_bellman_ford_path_length_rows(&s, "cost")
+            .unwrap()
+            .collect::<Result<NodeMap<_>>>();
+        let reweighted = johnson_rows(&s, "cost")
+            .unwrap()
+            .collect::<Result<NodeMap<_>>>();
+        MEMORY.set(u128::MAX);
+        assert_eq!(lengths.unwrap(), distances);
+        assert_eq!(routes.unwrap(), paths);
+        assert!(matches!(block, Err(Error::LimitExceeded(_))));
+        assert_eq!(dijkstra.unwrap(), costs);
+        assert_eq!(bellman.unwrap(), costs);
+        assert_eq!(reweighted.unwrap(), paths);
     }
 
     /// All-pairs distances by Floyd–Warshall (`None` if unreachable).
@@ -1549,6 +1677,35 @@ mod tests {
                     .collect();
                 assert_eq!(got, want, "round {round}, cutoff {cutoff:?}");
             }
+        }
+    }
+
+    /// 13 diamonds in a row: 8,192 paths of 27 nodes, and as many maximal cliques in the graph of 13
+    /// pairs.
+    #[test]
+    fn lists_that_grow_exponentially_are_refused_when_memory_ends() {
+        let mut arcs = Vec::new();
+        for i in 0..13 {
+            for side in ["x", "y"] {
+                arcs.push((format!("{i:02}"), format!("{i:02}{side}"), 1));
+                arcs.push((format!("{i:02}{side}"), format!("{:02}", i + 1), 1));
+            }
+        }
+        let arcs: Vec<(&str, &str, u64)> = arcs.iter().map(|(u, v, w)| (&**u, &**v, *w)).collect();
+        let s = snapshot(true, &[], &arcs);
+        let pairs = complete_multipartite_graph(&[2; 13]).unwrap();
+        type Lists = Result<Vec<Vec<std::sync::Arc<str>>>>;
+        let enumerations: [&dyn Fn() -> Lists; 3] = [
+            &|| all_shortest_paths(&s, "00", "13", true),
+            &|| all_simple_paths(&s, "00", &["13"], None),
+            &|| find_cliques(&pairs),
+        ];
+        for (i, f) in enumerations.iter().enumerate() {
+            assert_eq!(f().unwrap().len(), 1 << 13, "{i}");
+            MEMORY.set(3 << 19);
+            let refused = f();
+            MEMORY.set(u128::MAX);
+            assert!(matches!(refused, Err(Error::LimitExceeded(_))), "{i}");
         }
     }
 }

@@ -5,9 +5,10 @@
 
 use chronograph_core::datalog::DatalogOptions;
 use chronograph_core::ontology::{
-    AlignOptions, Correspondence, Entailments, EntityKind, Explanation, Inconsistency,
-    IntegrateOptions, PairOptions, Profile, Reasoner, Relation, Repair, RepairMethod,
-    RepairOptions, Vocabulary, align, evaluate, generate_pair, integrate, repair, rule_table,
+    AlignOptions, Correspondence, EntailmentChanges, Entailments, EntityKind, Explanation,
+    Inconsistency, IntegrateOptions, PairOptions, Profile, Reasoner, Relation, Repair,
+    RepairMethod, RepairOptions, Vocabulary, align_on, evaluate, generate_pair, integrate,
+    repair_on, rule_table,
 };
 use chronograph_core::rdf::{self, Format, Prefixes};
 use chronograph_core::{Snapshot, UpdatePolicy};
@@ -16,6 +17,7 @@ use crate::args::Args;
 use crate::convert::{ApiError, float, uint, value_json};
 use crate::json::{Json, obj};
 use crate::rdf::graphs_json;
+use crate::standing::{history_json, since};
 
 /// What an ontology operation produced.
 pub(crate) enum Output {
@@ -55,14 +57,17 @@ fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
     }
 }
 
+fn options(a: &Args) -> Result<DatalogOptions, ApiError> {
+    let d = DatalogOptions::new();
+    Ok(d.with_policy(policy(a)?)
+        .with_max_facts(a.u64_or("max_facts", d.max_facts)?)
+        .with_max_work(a.u64_or("max_work", d.max_work)?))
+}
+
 /// The `reasoner` kind of `index`: `snapshot`, `profile` ("owl-rl"), `graph` (what it reads, see
 /// [`Args::graphs`]), `policy` ("conservative"), `max_facts`, `max_work`.
 pub(crate) fn build(s: &Snapshot, a: &Args) -> Result<Reasoner, ApiError> {
-    let d = DatalogOptions::new();
-    let options = DatalogOptions::new()
-        .with_policy(policy(a)?)
-        .with_max_facts(a.u64_or("max_facts", d.max_facts)?)
-        .with_max_work(a.u64_or("max_work", d.max_work)?);
+    let options = options(a)?;
     let graphs = a.graphs("graph")?;
     Ok(Reasoner::build_on(s, &graphs, profile(a)?, options)?)
 }
@@ -143,10 +148,8 @@ fn inconsistencies_json(found: &[Inconsistency]) -> Json {
     Json::Arr(found.iter().map(one).collect())
 }
 
-/// `ontology_changes` (`index`, `other`: two reasoners) → `{version, added, removed}`, each
-/// `{triples, unsatisfiable, inconsistencies}` as `index_read` lists them.
-pub(crate) fn changes(r: &Reasoner, other: &Reasoner) -> Result<Json, ApiError> {
-    let c = r.changes(other)?;
+/// One feed of `ontology_changes` or `ontology_timeline`.
+pub(crate) fn changes(c: &EntailmentChanges) -> Json {
     let entailments = |e: &Entailments| {
         obj([
             ("triples", triples_json(&e.triples)),
@@ -154,17 +157,17 @@ pub(crate) fn changes(r: &Reasoner, other: &Reasoner) -> Result<Json, ApiError> 
             ("inconsistencies", inconsistencies_json(&e.inconsistencies)),
         ])
     };
-    Ok(obj([
+    obj([
         ("version", Json::Str(c.version_id.to_string())),
         ("added", entailments(&c.added)),
         ("removed", entailments(&c.removed)),
-    ]))
+    ])
 }
 
 /// `index_read` on a reasoner: `query` (`"triples"` by default, `"inferred"`, `"classes"`,
 /// `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`,
-/// `"contains"` with `triple`, `"is_subclass"` with `sub` and `sup`, `"superclasses"` with
-/// `class`).
+/// `"contains"` with `triple`, `"is_subclass"` with `sub` and `sup`, `"superclasses"` or
+/// `"subclasses"` with `class`).
 pub(crate) fn read(r: &Reasoner, a: &Args) -> Result<Json, ApiError> {
     Ok(match a.str_or("query", "triples")? {
         "triples" => obj([("triples", triples_json(&r.triples()))]),
@@ -197,11 +200,12 @@ pub(crate) fn read(r: &Reasoner, a: &Args) -> Result<Json, ApiError> {
             obj([("is_subclass", Json::Bool(holds))])
         }
         "superclasses" => obj([("classes", strs(&r.superclasses(a.str("class")?)))]),
+        "subclasses" => obj([("classes", strs(&r.subclasses(a.str("class")?)))]),
         other => {
             return Err(ApiError::request(format!(
                 "{} must be \"triples\", \"inferred\", \"classes\", \"subsumptions\", \
                  \"equivalent_classes\", \"unsatisfiable\", \"inconsistencies\", \"contains\", \
-                 \"is_subclass\" or \"superclasses\", not {other:?}",
+                 \"is_subclass\", \"superclasses\" or \"subclasses\", not {other:?}",
                 a.field("query")
             )));
         }
@@ -393,6 +397,22 @@ pub(crate) fn run(
     reasoner: &dyn Fn(&str) -> Result<Reasoner, ApiError>,
 ) -> Result<Output, ApiError> {
     Ok(match op {
+        "ontology_history" => {
+            let pattern = (
+                a.opt_str("subject")?,
+                a.opt_str("predicate")?,
+                a.opt_str("object")?,
+            );
+            let found = chronograph_core::ontology::history(
+                &snapshot("snapshot")?,
+                &a.graphs("graph")?,
+                profile(a)?,
+                options(a)?,
+                pattern,
+                since(a)?,
+            )?;
+            Output::Value(history_json(&found, |(s, p, o)| strs(&[s, p, o])))
+        }
         "ontology_materialize" => {
             let r = reasoner("index")?;
             let message = a.str_or("message", "materialize")?;
@@ -422,7 +442,11 @@ pub(crate) fn run(
                 .with_structural(a.bool_or("structural", d.structural)?)
                 .with_properties(a.bool_or("properties", d.properties)?)
                 .with_subsumptions(a.bool_or("subsumptions", d.subsumptions)?);
-            Output::Value(correspondences_json(&align(&x, &y, &options)?))
+            Output::Value(correspondences_json(&align_on(
+                (&x, &a.graphs("left_graph")?),
+                (&y, &a.graphs("right_graph")?),
+                &options,
+            )?))
         }
         "ontology_evaluate" => {
             let e = evaluate(
@@ -442,9 +466,9 @@ pub(crate) fn run(
         "ontology_repair" => {
             let (x, y) = (snapshot("a")?, snapshot("b")?);
             let alignment = read_alignment(a, "alignment")?;
-            Output::Value(repair_json(&repair(
-                &x,
-                &y,
+            Output::Value(repair_json(&repair_on(
+                (&x, &a.graphs("left_graph")?),
+                (&y, &a.graphs("right_graph")?),
                 &alignment,
                 &repair_options(a)?,
             )?))
@@ -459,12 +483,19 @@ pub(crate) fn run(
                     a.field("vocabulary")
                 ))
             })?;
-            let options = IntegrateOptions::new()
+            let mut options = IntegrateOptions::new()
                 .with_repair(a.bool_or("repair", true)?)
                 .with_repair_options(repair_options(a)?)
                 .with_vocabulary(vocabulary)
                 .with_provenance(a.str_or("provenance", "chronograph.ontology")?)
-                .with_message(a.str_or("message", "integrate")?);
+                .with_message(a.str_or("message", "integrate")?)
+                .with_left_graphs(a.graphs("left_graph")?);
+            if let Some(graphs) = a.opt_graphs("right_graph")? {
+                options = options.with_right_graphs(graphs);
+            }
+            if let Some(graph) = a.nullable_str("graph")? {
+                options = options.with_graph(graph);
+            }
             let out = integrate(&x, &y, &alignment, &options)?;
             let r = &out.report;
             let u = |x: usize| uint(x as u128);
@@ -527,27 +558,8 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use crate::Session;
-    use crate::json::{Json, parse};
-
-    fn reply(s: &mut Session, request: &str) -> Json {
-        parse(&s.handle(request)).expect("responses are valid JSON")
-    }
-
-    fn ok(s: &mut Session, request: &str) -> Json {
-        let r = reply(s, request);
-        match r.get("ok") {
-            Some(v) => v.clone(),
-            None => panic!("{request} failed: {}", r.to_text()),
-        }
-    }
-
-    fn err(s: &mut Session, request: &str) -> Json {
-        let r = reply(s, request);
-        match r.get("error") {
-            Some(e) => e.clone(),
-            None => panic!("{request} unexpectedly succeeded: {}", r.to_text()),
-        }
-    }
+    use crate::json::Json;
+    use crate::testing::{err, ok};
 
     const DOC: &str = r#"PREFIX : <http://ex/>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n:Cat rdfs:subClassOf :Animal ; owl:disjointWith :Dog .\n:CatDog rdfs:subClassOf :Cat, :Dog .\n:tom a :Cat ."#;
 
@@ -753,6 +765,76 @@ mod tests {
                 "<http://ex/tom> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> {line}\n"
             );
             assert!(nquads.contains(&inferred), "{nquads}");
+        }
+    }
+
+    #[test]
+    fn two_ontologies_in_the_graphs_of_a_dataset() {
+        let mut s = Session::new();
+        let owl = "http://www.w3.org/2002/07/owl#";
+        let zoo = format!(
+            "<http://a/Cat> a <{owl}Class> . <http://a/Dog> a <{owl}Class> ; <{owl}disjointWith> <http://a/Cat> ."
+        );
+        let vet = format!(
+            "<http://b/Cat> a <{owl}Class> . <http://b/Dog> a <{owl}Class> ; <{owl}equivalentClass> <http://b/Cat> ."
+        );
+        let dataset = format!("<urn:zoo> {{ {zoo} }} <urn:vet> {{ {vet} }}");
+        for doc in [&dataset, &zoo, &vet] {
+            ok(
+                &mut s,
+                &format!(r#"{{"op":"rdf_parse","data":"{doc}","format":"trig"}}"#),
+            );
+        }
+        // The first snapshot has both ontologies, the other two have one each.
+        let one = r#""a":1,"b":1,"left_graph":"urn:zoo","right_graph":["urn:vet"]"#;
+        let two = r#""a":2,"b":3"#;
+        let mut both = |op: &str, more: &str| {
+            [one, two].map(|sides| {
+                let request = format!(r#"{{"op":"{op}",{sides}{more}}}"#);
+                ok(&mut s, &request)
+            })
+        };
+        let [found, expected] = both("ontology_align", "");
+        assert_eq!(found, expected);
+        assert!(found.to_text().contains("http://b/Dog"));
+        let alignment = format!(r#","alignment":{}"#, found.to_text());
+        let [found, expected] = both("ontology_repair", &alignment);
+        assert_eq!(found, expected);
+        assert_ne!(found.at("removed"), &Json::Arr(vec![]));
+        let [found, expected] = both("ontology_integrate", &alignment);
+        for field in ["taxonomy", "correspondences", "repair"] {
+            assert_eq!(found.at(field), expected.at(field), "{field}");
+        }
+
+        let mut graphs = |request: &str| {
+            let request = format!(r#"{{"op":"ontology_integrate"{alignment},{request}}}"#);
+            let made = ok(&mut s, &request).at("snapshot").to_text();
+            let request = format!(r#"{{"op":"rdf_serialize","snapshot":{made},"format":"nq"}}"#);
+            let Json::Str(nquads) = ok(&mut s, &request).at("data").clone() else {
+                panic!("N-Quads")
+            };
+            ["<urn:zoo> .", "<urn:vet> .", "<urn:new> .", "Class> ."]
+                .map(|end| nquads.lines().any(|line| line.ends_with(end)))
+        };
+        // Into the graph that is read, into another one, and into the default graph.
+        assert_eq!(graphs(one), [true, true, false, false]);
+        let into = |graph: &str| format!(r#"{one},"graph":{graph}"#);
+        assert_eq!(graphs(&into(r#""urn:new""#)), [true, true, true, false]);
+        assert_eq!(graphs(&into("null")), [true, true, false, true]);
+        // Without the field the named graphs of `b` come along, with null they do not.
+        assert_eq!(graphs(r#""a":2,"b":1"#), [true, true, false, true]);
+        let alone = r#""a":2,"b":1,"right_graph":null"#;
+        assert_eq!(graphs(alone), [false, false, false, true]);
+
+        for (request, name) in [
+            (r#""left_graph":["urn:zoo","urn:vet"]"#, "InvalidValueError"),
+            (r#""right_graph":[]"#, "InvalidValueError"),
+            (r#""left_graph":1"#, "RequestError"),
+            (r#""graph":["urn:new"]"#, "RequestError"),
+        ] {
+            let request =
+                format!(r#"{{"op":"ontology_integrate","a":1,"b":1,"alignment":[],{request}}}"#);
+            assert_eq!(err(&mut s, &request).at("name"), &Json::Str(name.into()));
         }
     }
 

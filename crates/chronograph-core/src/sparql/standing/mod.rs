@@ -198,6 +198,7 @@ impl Statement {
                 now,
                 seed,
                 max_solutions: _,
+                service: _,
             } = &of.options;
             (base, now, seed)
         }
@@ -443,6 +444,27 @@ fn full(
     }
 }
 
+/// What a standing query has to keep, unless the plan cannot be maintained whatever the data is.
+fn readable(plan: &Plan, store: &Store, dataset: Dataset) -> Try<Reads> {
+    if plan.slots > 256 {
+        return Err(Stop::reason("more than 256 solution slots"));
+    }
+    Reads::of(&plan.op, store, dataset)
+}
+
+const FORMS: &str = "standing SPARQL queries support SELECT and ASK";
+
+/// Why a standing query evaluates every version from scratch, if the reason is in the query.
+pub(super) fn why_recomputed(plan: &Plan, store: &Store, dataset: Dataset) -> Option<String> {
+    if !matches!(plan.output, Output::Select(_) | Output::Ask) {
+        return Some(FORMS.into());
+    }
+    match readable(plan, store, dataset) {
+        Err(Stop::Reason(why)) => Some(why),
+        _ => None,
+    }
+}
+
 fn try_full(
     store: &mut Store,
     plan: &Plan,
@@ -450,10 +472,7 @@ fn try_full(
     query: &Statement,
     w: &mut Work<'_>,
 ) -> Try<Live> {
-    if plan.slots > 256 {
-        return Err(Stop::reason("more than 256 solution slots"));
-    }
-    let reads = Arc::new(Reads::of(&plan.op, store, dataset)?);
+    let reads = Arc::new(readable(plan, store, dataset)?);
     let data = Data::build(&store.src, &reads, w)?;
     let mut live = Live {
         reads,
@@ -503,7 +522,7 @@ impl Version {
             Delta::default()
         } else {
             let (plan, _) =
-                super::translate(&mut store, &q.ast, &q.bindings).map_err(Stop::failed)?;
+                super::translate(&mut store, &q.ast, &q.bindings, false).map_err(Stop::failed)?;
             run(&mut store, &plan, q, &mut live, Some(&edits), &mut w)?
         };
         Ok((Answer::Live(Box::new(live)), delta))
@@ -525,16 +544,15 @@ impl StandingQuery {
     ) -> Result<Self> {
         require_rdf_graph(snapshot.is_directed(), snapshot.is_multigraph())?;
         let ast = parser::parse_query(text, options.base.as_deref())?;
-        let (bindings, settings) = super::inputs(&ast, options)?;
+        let (bindings, mut settings) = super::inputs(&ast, options)?;
+        settings.service = None;
         let mut store = Store::of_snapshot(snapshot);
-        let (plan, dataset) = super::translate(&mut store, &ast, &bindings)?;
+        let (plan, dataset) = super::translate(&mut store, &ast, &bindings, false)?;
         let select = match &plan.output {
             Output::Select(columns) => Some(columns.clone()),
             Output::Ask => None,
             _ => {
-                return Err(Error::InvalidArgument(
-                    "standing SPARQL queries support SELECT and ASK".into(),
-                ));
+                return Err(Error::InvalidArgument(FORMS.into()));
             }
         };
         let query = Arc::new(Statement {
@@ -604,7 +622,7 @@ impl StandingQuery {
                 });
                 let start = stats.work;
                 let mut store = Store::of_snapshot(target);
-                let (plan, dataset) = super::translate(&mut store, &q.ast, &q.bindings)?;
+                let (plan, dataset) = super::translate(&mut store, &q.ast, &q.bindings, false)?;
                 let answer = full(q, target, &mut stats, &mut store, &plan, dataset)?;
                 let feed = difference(old.answer.values(q), answer.values(q));
                 (answer, feed, (stats.work - start).max(4096))

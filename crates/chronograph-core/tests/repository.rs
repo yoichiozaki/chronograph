@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use chronograph_core::{
-    CommitId, Error, GcOptions, GcReport, Graph, Remote, RemoteRepository, Repository,
+    CommitId, Error, GcOptions, GcReport, Graph, Nodes, Remote, RemoteRepository, Repository,
     RepositoryServer, Snapshot, Value, VersionId, common_ancestor, diff, merge, merge_at, rebase,
     revert,
 };
@@ -521,6 +521,22 @@ fn stale_publishes_match_a_model_of_histories() {
         }
     }
     assert!(replays > 30 && conflicts > 10, "{replays} {conflicts}");
+}
+
+#[test]
+fn a_limited_log_checks_only_the_commits_it_lists() {
+    let tmp = TempDir::new("limited-log");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let versions = history(11, 5);
+    let tip = repo.store(&versions[4]).unwrap();
+    let mut expected = repo.log(tip).unwrap();
+    expected.reverse();
+    std::fs::write(object_file(&repo, versions[2].commit_id()), b"broken").unwrap();
+    assert_eq!(repo.log_limited(tip, 2).unwrap(), expected[..2]);
+    assert!(matches!(
+        repo.log_limited(tip, 3),
+        Err(Error::InvalidFormat(_))
+    ));
 }
 
 #[test]
@@ -3317,4 +3333,586 @@ fn merges_load_while_their_handle_forgets() {
     for side in sides {
         assert_eq!(fit(&[tip, side].map(|id| repo.load(id).unwrap())), Ok(()));
     }
+}
+
+/// The Explorer of Windows leaves such files in the directories that it shows.
+#[test]
+fn files_of_other_programs_among_the_refs_are_no_refs() {
+    let tmp = TempDir::new("foreign");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let (main, _) = main_and_trial(&repo);
+    let tip = main[1].commit_id();
+    repo.update_ref("topic/one", Some(tip), None).unwrap();
+    // A ref can have such a name all the same.
+    repo.update_ref("topic/thumbs.db", Some(tip), None).unwrap();
+    let refs = repo.refs().unwrap();
+    assert!(refs.contains(&("topic/thumbs.db".to_string(), tip)));
+    let below = |name: &str| repo.path().join("refs").join(name);
+    std::fs::write(below("desktop.ini"), "[.ShellClassInfo]\r\n").unwrap();
+    std::fs::write(below("topic/Desktop.ini"), "\u{feff}[x]\r\n").unwrap();
+    std::fs::write(below("Thumbs.db"), [0xd0, 0xcf, 0x11, 0xe0]).unwrap();
+    assert_eq!(repo.refs().unwrap(), refs);
+    collect(&repo).unwrap();
+    let copy = repo.clone_to(tmp.path("copy")).unwrap();
+    assert_eq!(copy.refs().unwrap(), refs);
+    // Everything else can be a damaged ref of ours. The error names its file.
+    std::fs::write(below("topic/notes.txt"), "hello").unwrap();
+    let errors = [
+        repo.refs().map(drop),
+        repo.gc(&GcOptions::new()).map(drop),
+        repo.get_ref("topic/notes.txt").map(drop),
+        repo.clone_to(tmp.path("second")).map(drop),
+    ];
+    for error in errors {
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("refs/topic/notes.txt"), "{error}");
+        assert!(error.contains("delete it"), "{error}");
+    }
+}
+
+/// What can be unusual about the directory of a repository that somebody has a handle to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unusual {
+    /// It has been moved away, and nothing is there.
+    Moved,
+    /// The volume is no longer mounted: an empty directory is there.
+    Unmounted,
+    /// All its files are read-only, as copies from another medium can be.
+    ReadOnlyFiles,
+    /// Nobody may add files to it, or to a directory in it.
+    NoNewFiles,
+}
+
+/// The repository of the functions below, with a commit that no ref reaches. `cold` has read nothing yet.
+struct Scene {
+    tmp: TempDir,
+    cold: Repository,
+    /// With one more commit on `main`, and a ref that the first one does not have.
+    other: Repository,
+    _server: RepositoryServer,
+    remote: RemoteRepository,
+    /// The commits of `main`.
+    main: [Snapshot; 2],
+    /// On the second one, stored in neither.
+    new: Snapshot,
+}
+
+impl Scene {
+    fn new() -> Scene {
+        let tmp = TempDir::new("unusual");
+        let repo = Repository::init(tmp.path("r")).unwrap();
+        let (main, _) = main_and_trial(&repo);
+        let other = repo.clone_to(tmp.path("other")).unwrap();
+        let tip = Some(main[1].commit_id());
+        other
+            .publish("main", &grow(&main[1], "another"), tip)
+            .unwrap();
+        other.publish("extra", &main[1], None).unwrap();
+        repo.store(&grow(&main[1], "garbage")).unwrap();
+        let open = || {
+            let handle = Repository::open(repo.path()).unwrap();
+            handle.with_lock_timeout(Duration::from_secs(60))
+        };
+        let server = RepositoryServer::start(open(), "127.0.0.1:0", None).unwrap();
+        Scene {
+            cold: open(),
+            remote: RemoteRepository::new(&server.url()).unwrap(),
+            _server: server,
+            other,
+            new: grow(&main[1], "new"),
+            main,
+            tmp,
+        }
+    }
+
+    fn tip(&self) -> Option<CommitId> {
+        Some(self.main[1].commit_id())
+    }
+
+    /// Makes the directory `unusual`; `false` if this user has all rights all the same.
+    fn make(&self, unusual: Unusual) -> bool {
+        let root = self.cold.path();
+        match unusual {
+            Unusual::Moved | Unusual::Unmounted => {
+                std::fs::rename(root, self.tmp.path("volume")).unwrap();
+                if unusual == Unusual::Unmounted {
+                    std::fs::create_dir(root).unwrap();
+                }
+                true
+            }
+            Unusual::ReadOnlyFiles => {
+                files(root).keys().for_each(|file| read_only(file, true));
+                true
+            }
+            Unusual::NoNewFiles => {
+                directories(root).iter().for_each(|dir| closed(dir, true));
+                let probe = root.join("refs").join("probe");
+                let closed = std::fs::write(&probe, "").is_err();
+                let _ = std::fs::remove_file(probe);
+                closed
+            }
+        }
+    }
+
+    /// Makes it possible to delete the directory.
+    fn restore(&self) {
+        let root = self.cold.path();
+        if root.is_dir() {
+            directories(root).iter().for_each(|dir| closed(dir, false));
+            files(root).keys().for_each(|file| read_only(file, false));
+        }
+    }
+}
+
+fn read_only(file: &Path, read_only: bool) {
+    let mut permissions = std::fs::metadata(file).unwrap().permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(if read_only { 0o444 } else { 0o644 });
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(read_only);
+    std::fs::set_permissions(file, permissions).unwrap();
+}
+
+/// `dir` and the directories below it.
+fn directories(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![dir.to_path_buf()];
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(directories(&path));
+        }
+    }
+    out
+}
+
+/// Whether nobody may add a file or a directory to `dir`.
+fn closed(dir: &Path, closed: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if closed { 0o555 } else { 0o755 };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let mut icacls = std::process::Command::new("icacls");
+        let icacls = match closed {
+            true => icacls.arg(dir).arg("/deny").arg(format!("{user}:(WD,AD)")),
+            false => icacls.arg(dir).arg("/remove:d").arg(user),
+        };
+        let _ = icacls.stdout(std::process::Stdio::null()).status();
+    }
+}
+
+/// Longer than 200 attempts take on Windows, and shorter than the time in which a deletion must end (10 s).
+const LIMIT: Duration = Duration::from_secs(8);
+
+/// What a public function of [`Repository`] is expected to give.
+struct Row {
+    name: &'static str,
+    run: fn(&Scene) -> Result<(), Error>,
+    gone: &'static str,
+    read_only: &'static str,
+    /// Windows does not replace a file that is read-only.
+    read_only_on_windows: &'static str,
+    no_new_files: &'static str,
+}
+
+const ROWS: &[Row] = &[
+    Row {
+        name: "init",
+        run: |s| Repository::init(s.cold.path()).map(drop),
+        gone: "done",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "open",
+        run: |s| Repository::open(s.cold.path()).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "contains",
+        run: |s| match s.cold.contains(s.main[1].commit_id()) {
+            true => Ok(()),
+            false => Err(Error::CommitNotFound(String::new())),
+        },
+        gone: "CommitNotFound",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "store, a new commit",
+        run: |s| s.cold.store(&s.new).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "store, a commit that is there",
+        run: |s| s.cold.store(&s.main[1]).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "load",
+        run: |s| s.cold.load(s.main[1].commit_id()).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "log",
+        run: |s| s.cold.log(s.main[1].commit_id()).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "log_limited",
+        run: |s| s.cold.log_limited(s.main[1].commit_id(), 1).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "is_ancestor",
+        run: |s| {
+            s.cold
+                .is_ancestor(s.main[0].commit_id(), s.main[1].commit_id())
+                .map(drop)
+        },
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "get_ref",
+        run: |s| s.cold.get_ref("main").map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "get_ref, one that never was",
+        run: |s| s.cold.get_ref("no/such").map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "refs",
+        run: |s| s.cold.refs().map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "checkout",
+        run: |s| s.cold.checkout("main").map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "update_ref, a new ref",
+        run: |s| s.cold.update_ref("new/ref", s.tip(), None),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "update_ref, a move",
+        run: |s| {
+            s.cold
+                .update_ref("main", Some(s.main[0].commit_id()), s.tip())
+        },
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "update_ref, a deletion",
+        run: |s| s.cold.update_ref("main", None, s.tip()),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done or Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "update_ref, the deletion of a ref that is not there",
+        run: |s| s.cold.update_ref("no/such", None, None),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "publish, a new ref",
+        run: |s| s.cold.publish("new", &s.new, None).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "publish",
+        run: |s| s.cold.publish("main", &s.new, s.tip()).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "publish_with",
+        run: |s| {
+            s.cold
+                .publish_with("main", &s.new, s.tip(), Nodes::Implied)
+                .map(drop)
+        },
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "publish_checked",
+        run: |s| {
+            s.cold
+                .publish_checked("main", &s.new, s.tip(), Nodes::Explicit, |_| {
+                    Ok::<_, Error>(())
+                })
+                .map(drop)
+        },
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "update",
+        run: |s| {
+            let edit = |tip: Option<&Snapshot>| {
+                Ok::<_, Error>(match tip {
+                    Some(tip) => grow(tip, "updated"),
+                    None => Graph::directed().commit("begun again"),
+                })
+            };
+            s.cold.update("main", edit).map(drop)
+        },
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "compact_ref",
+        run: |s| s.cold.compact_ref("main", 0).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "push from it",
+        run: |s| s.cold.push(&s.other, "trial").map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "push to it",
+        run: |s| s.other.push(&s.cold, "main").map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "push to it over HTTP",
+        run: |s| s.other.push(&s.remote, "main").map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "push of a new ref to it over HTTP",
+        run: |s| s.other.push(&s.remote, "extra").map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "fetch",
+        run: |s| s.cold.fetch(&s.other, "main").map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "fetch from it over HTTP",
+        run: |s| s.other.fetch(&s.remote, "trial").map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "pull",
+        run: |s| s.cold.pull(&s.other, "main").map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "clone_to",
+        run: |s| s.cold.clone_to(s.tmp.path("clone")).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "clone_from, over HTTP",
+        run: |s| Repository::clone_from(&s.remote, s.tmp.path("clone")).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "clone_from, onto it",
+        run: |s| Repository::clone_from(&s.other, s.cold.path()).map(drop),
+        gone: "done",
+        read_only: "done",
+        read_only_on_windows: "Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "copy_refs_from",
+        run: |s| s.cold.copy_refs_from(&s.other),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "gc",
+        run: |s| collect(&s.cold).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done or Io",
+        no_new_files: "Io",
+    },
+    Row {
+        name: "gc, a dry run",
+        run: |s| s.cold.gc(&GcOptions::new().with_dry_run(true)).map(drop),
+        gone: "Io",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+    Row {
+        name: "forget",
+        run: |s| {
+            s.cold.forget();
+            Ok(())
+        },
+        gone: "done",
+        read_only: "done",
+        read_only_on_windows: "done",
+        no_new_files: "done",
+    },
+];
+
+/// Every public function that reads or writes files, against a directory in which something is not as
+/// usual, with the error that it gives. None waits as long as for a deletion, or for a lock.
+#[test]
+fn every_function_says_soon_what_is_wrong_with_the_directory() {
+    let states = [
+        Unusual::Moved,
+        Unusual::Unmounted,
+        Unusual::ReadOnlyFiles,
+        Unusual::NoNewFiles,
+    ];
+    let mut wrong = Vec::new();
+    for unusual in states {
+        for row in ROWS {
+            let scene = Scene::new();
+            let made = scene.make(unusual);
+            let begun = Instant::now();
+            let result = (row.run)(&scene);
+            let took = begun.elapsed();
+            let root = scene.cold.path();
+            let left = match unusual {
+                Unusual::Moved => root.exists(),
+                Unusual::Unmounted => !tree(root).is_empty(),
+                _ => false,
+            };
+            scene.restore();
+            if !made {
+                continue;
+            }
+            let expected = match unusual {
+                Unusual::Moved | Unusual::Unmounted => row.gone,
+                Unusual::ReadOnlyFiles if cfg!(windows) => row.read_only_on_windows,
+                Unusual::ReadOnlyFiles => row.read_only,
+                Unusual::NoNewFiles => row.no_new_files,
+            };
+            let found = match &result {
+                Ok(()) => "done",
+                Err(Error::Io { .. }) => "Io",
+                Err(Error::CommitNotFound(_)) => "CommitNotFound",
+                Err(_) => "another error",
+            };
+            // The file system has said why, but a server passes only the text on.
+            let codeless = matches!(
+                &result,
+                Err(Error::Io {
+                    raw_os_error: None,
+                    ..
+                })
+            );
+            // Where there is no repository, only these create one.
+            let creates = ["init", "clone_from, onto it"].contains(&row.name);
+            if !expected.split(" or ").any(|e| e == found)
+                || took > LIMIT
+                || left && !creates
+                || codeless && !row.name.contains("HTTP")
+            {
+                wrong.push(format!(
+                    "{unusual:?}, {}: {result:?} after {took:?}, created something: {left}",
+                    row.name
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

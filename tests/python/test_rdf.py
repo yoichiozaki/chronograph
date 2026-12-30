@@ -208,6 +208,25 @@ class Parsing(unittest.TestCase):
                         read(data)
                     self.assertEqual((ctx.exception.column, ctx.exception.offset), (len(before) + 1, expected))
 
+    def test_dropped_property_has_the_input_byte_offset(self) -> None:
+        before = f'<rdf:Description xmlns:rdf="{rdf.RDF}" xmlns:e="urn:e:"><!--😀-->\r\n<e:p '
+        data = (before + 'rdf:parseType="Triple"/></rdf:Description>').encode("utf-16")
+        reports: list[dict[str, str | int]] = []
+        self.assertEqual(rdf.parse_dataset(data, "xml", dropped=reports.append), [])
+        self.assertEqual(
+            reports,
+            [
+                {
+                    "reason": "unknown_parse_type",
+                    "value": "Triple",
+                    "line": 2,
+                    "column": 6,
+                    "offset": len(before.encode("utf-16")),
+                    "count": 1,
+                }
+            ],
+        )
+
     def test_random_and_malformed_input_fails_cleanly(self) -> None:
         rng = random.Random(259)
         pieces = [
@@ -630,6 +649,10 @@ class Terms(unittest.TestCase):
         self.assertEqual(rdf.compact(EX + "a", {"ex": EX}), "ex:a")
         self.assertIsNone(rdf.compact(EX + "a/b", {"ex": EX}))
         self.assertIsNone(rdf.compact(EX + "a"))
+        # One that is known already gets another meaning, or the same one again.
+        self.assertEqual(rdf.expand("owl:a", {"owl": EX}), EX + "a")
+        self.assertEqual(rdf.compact(EX + "a", {"owl": EX}), "owl:a")
+        self.assertEqual(rdf.compact(XSD + "integer", rdf.PREFIXES), "xsd:integer")
         for curie, prefixes in [("nope:x", None), ("noprefix", None), ("x:a", {"x y": EX})]:
             with self.subTest(curie=curie), self.assertRaises(cg.InvalidValueError):
                 rdf.expand(curie, prefixes)

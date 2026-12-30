@@ -366,15 +366,7 @@ pub fn densest_subgraph(snapshot: &Snapshot, iterations: usize) -> Result<(f64, 
     if n == 0 {
         return Ok((0.0, Vec::new()));
     }
-    let adj: Vec<Vec<usize>> = (0..n)
-        .map(|v| {
-            g.out(v)
-                .iter()
-                .map(|&u| u as usize)
-                .filter(|&u| u != v)
-                .collect()
-        })
-        .collect();
+    let adj = simple_adj(&g);
     let loops: Vec<u64> = (0..n).map(|v| u64::from(g.has_self_loop(v))).collect();
     let mut load = vec![0f64; n];
     let mut best = (-1.0f64, Vec::new());

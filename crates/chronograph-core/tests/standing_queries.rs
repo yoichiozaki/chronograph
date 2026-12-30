@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use chronograph_core::query::{
-    ColumnKind, QueryChanges, StandingOptions, StandingQuery, column_kinds,
+    ColumnKind, QueryChanges, QueryOptions, StandingOptions, StandingQuery, column_kinds,
+    query_history, query_with,
 };
 use chronograph_core::{
     Error, Graph, QueryResult, Snapshot, UpdateMode, UpdatePolicy, Value, query,
@@ -212,6 +213,7 @@ impl QueryGen {
             (5, _, _, Some(r)) => format!("weight({r}) >= {}", 1 + rng.below(4)),
             (6, Some(n), Some(m), _) => format!("{n} <> {m}"),
             (7, Some(n), Some(m), _) => format!("id({n}) < id({m})"),
+            (8, _, _, Some(r)) if rng.chance(50) => format!("{r}:{}", rng.pick(&["T", "U"])),
             (8, _, _, Some(r)) => format!("type({r}) = '{}'", rng.pick(&["T", "U"])),
             (9, Some(n), ..) => format!("{n}.k + 1 > 2"),
             // Raises for a zero (or a string) k: errors must match a fresh evaluation.
@@ -267,6 +269,7 @@ impl QueryGen {
             (2, _, Some(r)) => format!("weight({r})"),
             (3, Some(n), _) => format!("labels({n})"),
             (4, _, Some(r)) => r,
+            (5, Some(n), _) if rng.chance(30) => format!("{n}.k ^ 2"),
             (5, Some(n), _) => format!("{n}.k * 2"),
             (6, _, Some(r)) => format!("type({r})"),
             (7, Some(n), _) => format!("properties({n})"),
@@ -284,7 +287,7 @@ impl QueryGen {
             return format!("{}({v})", self.rng.pick(&["count", "min", "collect"]));
         }
         let rng = &mut self.rng;
-        match (rng.below(12), n, r) {
+        match (rng.below(14), n, r) {
             (0, ..) => "count(*)".into(),
             (1, Some(n), _) => format!("count({n}.k)"),
             (2, Some(n), _) => format!("sum({n}.k)"),
@@ -297,6 +300,11 @@ impl QueryGen {
             (9, Some(n), _) => format!("count(DISTINCT {n})"),
             (10, ..) => "count(*) * 2 + 1".into(),
             (11, Some(n), _) => format!("CASE WHEN count(*) > 1 THEN sum({n}.k) ELSE -1 END"),
+            (12, Some(n), _) => format!("{}({n}.k)", rng.pick(&["stDev", "stDevP"])),
+            (13, _, Some(r)) => {
+                let f = rng.pick(&["percentileDisc", "percentileCont"]);
+                format!("{f}(weight({r}), 0.4)")
+            }
             _ => "count(*)".into(),
         }
     }
@@ -388,9 +396,18 @@ impl QueryGen {
     }
 
     fn aggregates(&self, item: &str) -> bool {
-        ["count(", "sum(", "min(", "max(", "avg(", "collect("]
-            .iter()
-            .any(|f| item.contains(f))
+        [
+            "count(",
+            "sum(",
+            "min(",
+            "max(",
+            "avg(",
+            "collect(",
+            "stDev",
+            "percentile",
+        ]
+        .iter()
+        .any(|f| item.contains(f))
     }
 
     /// A `WITH` that keeps some of the variables, some under another name (at times that of
@@ -767,6 +784,9 @@ struct Tally {
     errors: u64,
     feeds: u64,
     changed_rows: u64,
+    /// With a row limit: updates, and versions evaluated from scratch.
+    limited: u64,
+    over_the_limit: u64,
 }
 
 thread_local! {
@@ -834,6 +854,73 @@ fn fits(cell: &Value, kind: Option<ColumnKind>) -> bool {
         (Value::List(items), _) => items.iter().all(|item| fits(item, kind)),
         _ => kind.is_none(),
     }
+}
+
+/// Follows `versions` (each after those that it descends from) with row limits around the smallest one
+/// with which the query has a result on one of them, under both policies. A step counted too low shows
+/// as rows where a fresh query fails, one counted too high as another state than that of a build.
+fn limited_history(
+    rng: &mut Rng,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+    versions: &[Snapshot],
+) -> Result<(), String> {
+    let fresh = |s: &Snapshot, max_rows| {
+        let options = QueryOptions { max_rows };
+        query_with(s, text, params, &options)
+    };
+    let some = &versions[rng.below(versions.len() as u64) as usize];
+    let passes = |limit: &u64| !matches!(fresh(some, Some(*limit)), Err(Error::LimitExceeded(_)));
+    let needed = (0..12).map(|i| 1 << i).find(passes).unwrap_or(1 << 12);
+    let needed = (needed / 2..needed).find(passes).unwrap_or(needed);
+    for limit in [needed.saturating_sub(1), needed, needed + 1 + rng.below(4)] {
+        for policy in [UpdatePolicy::Dynamic, UpdatePolicy::Conservative] {
+            let options = StandingOptions::new()
+                .with_policy(policy)
+                .with_max_rows(Some(limit));
+            let build = |s: &Snapshot| StandingQuery::build_with(s, text, params, options);
+            let mut moved: Vec<Indexed> = Vec::new();
+            for (i, s) in versions.iter().enumerate() {
+                let label = format!("{policy:?} with the row limit {limit}");
+                let before = moved.iter().zip(versions).rev();
+                let mut before = before.filter(|(sq, v)| sq.is_ok() && v.is_ancestor_of(s));
+                // (From time to time from another one than the last.)
+                let skipped = usize::from(rng.chance(20));
+                let sq = match before.nth(skipped) {
+                    Some((Ok(sq), _)) => sq.at(s),
+                    _ => build(s),
+                };
+                check(&label, &sq, &fresh(s, Some(limit)))?;
+                let built = build(s);
+                if let (Ok(sq), Ok(built)) = (&sq, &built) {
+                    if sq.is_maintained() != built.is_maintained() {
+                        return Err(format!(
+                            "{label}: version {i} is maintained after an update: {}, built: {}",
+                            sq.is_maintained(),
+                            built.is_maintained()
+                        ));
+                    }
+                    let whole = StandingQuery::build_with(s, text, params, StandingOptions::new());
+                    if let Ok(whole) = whole {
+                        let feed = sq.changes(&whole).map_err(|e| e.to_string())?;
+                        if !feed.added.is_empty() || !feed.removed.is_empty() {
+                            return Err(format!("{label}: {feed:?} without the limit"));
+                        }
+                    }
+                    TALLY.with(|t| {
+                        let mut t = t.borrow_mut();
+                        match (sq.is_maintained(), sq.mode()) {
+                            (true, UpdateMode::Incremental) => t.limited += 1,
+                            (false, _) => t.over_the_limit += 1,
+                            _ => {}
+                        }
+                    });
+                }
+                moved.push(sq);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> {
@@ -973,6 +1060,8 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
             other => apply(&mut ws, other),
         }
     }
+    let snapshots: Vec<Snapshot> = versions.iter().map(|(s, ..)| s.clone()).collect();
+    limited_history(&mut rng, &text, &params, &snapshots).map_err(|e| ctx(&e))?;
     // What the statement says of its columns, at every version. (Of a UNION, one part may give
     // nodes and the other, which gives something else, no rows.)
     for (_, result, ..) in &versions {
@@ -1042,7 +1131,8 @@ fn campaign(name: &str, directed: bool, default_seed: u64) {
         let t = t.borrow();
         eprintln!(
             "[standing campaign] {name}: seed={seed} histories={} versions={} maintained={} \
-             incremental={} rebuilds={} errors={} feeds={} changed_rows={}",
+             incremental={} rebuilds={} errors={} feeds={} changed_rows={} limited={} \
+             over_the_limit={}",
             t.histories,
             t.versions,
             t.maintained,
@@ -1050,7 +1140,9 @@ fn campaign(name: &str, directed: bool, default_seed: u64) {
             t.rebuilds,
             t.errors,
             t.feeds,
-            t.changed_rows
+            t.changed_rows,
+            t.limited,
+            t.over_the_limit
         );
     });
     if let Err(e) = result {
@@ -1197,10 +1289,34 @@ fn queries_standing_queries_do_not_maintain_are_recomputed_with_a_reason() {
     g.add_nodes(["a", "b", "c"]).unwrap();
     g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
     let base = g.commit("");
-    for text in [
-        "MATCH (x) WHERE (x)-->() RETURN x",
-        "MATCH (x) WHERE EXISTS { MATCH (x)-->(y) WHERE y.k IS NULL } RETURN x",
-        "MATCH (x) RETURN x UNION MATCH (x)-->(y) WHERE (y)-->() RETURN y AS x",
+    let subquery = "a pattern predicate or an EXISTS subquery";
+    for (text, reason) in [
+        ("MATCH (x) WHERE (x)-->() RETURN x", subquery),
+        (
+            "MATCH (x) WHERE EXISTS { MATCH (x)-->(y) WHERE y.k IS NULL } RETURN x",
+            subquery,
+        ),
+        (
+            "MATCH (x) RETURN x UNION MATCH (x)-->(y) WHERE (y)-->() RETURN y AS x",
+            subquery,
+        ),
+        ("MATCH p = (x)-->() RETURN p", "a named path"),
+        (
+            "MATCH (x) OPTIONAL MATCH p = (x)-[*2]->() RETURN x, length(p)",
+            "a named path",
+        ),
+        (
+            "MATCH shortestPath((x)-[*]->(y)) RETURN x, y",
+            "shortestPath or allShortestPaths",
+        ),
+        (
+            "MATCH p = allShortestPaths((x)-[*]->(y)) RETURN p",
+            "shortestPath or allShortestPaths",
+        ),
+        (
+            "MATCH (x) RETURN x, [(x)-->(y) | y] AS ys",
+            "a pattern comprehension",
+        ),
     ] {
         let sq = standing(&base, text, UpdatePolicy::Dynamic);
         assert!(!sq.is_maintained(), "{text}");
@@ -1211,10 +1327,7 @@ fn queries_standing_queries_do_not_maintain_are_recomputed_with_a_reason() {
         let next = sq.at(&w.commit("")).unwrap();
         assert_eq!(next.mode(), UpdateMode::Rebuild);
         let why = next.stats().reason.clone().unwrap();
-        assert!(
-            why.contains("a pattern predicate or an EXISTS subquery"),
-            "{text}: {why}"
-        );
+        assert!(why.contains(reason), "{text}: {why}");
         assert_fresh(&next);
     }
 }
@@ -1734,11 +1847,7 @@ fn patterns_of_more_than_128_steps_are_recomputed() {
         assert_eq!(rows(&next), [[Value::Int((steps - n) as i64)]]);
         assert_fresh(&next);
         let why = next.stats().reason.clone().unwrap_or_default();
-        assert_eq!(
-            why.contains("more than 128 nodes and relationships"),
-            !maintained,
-            "{why}"
-        );
+        assert_eq!(why.contains("more than 128 steps"), !maintained, "{why}");
     }
     // Many patterns and clauses count together.
     let text = format!("MATCH (a){} RETURN a", " MATCH (a), (a)".repeat(64));
@@ -1813,6 +1922,335 @@ fn updates_raise_the_errors_a_fresh_query_raises() {
     let next = sq.at(&w.commit("")).unwrap();
     assert_eq!(next.mode(), UpdateMode::Incremental);
     assert_eq!(rows(&next), strs(&[&["a", "c"]]));
+}
+
+/// Moves `text` from `base` to the version that `edit` makes of it: the update, under both policies,
+/// and the history raise the error of a fresh query, the division by zero.
+fn assert_moves_to_the_error(base: &Snapshot, text: &str, edit: impl FnOnce(&mut Graph)) {
+    let sq = StandingQuery::build(base, text, &no_params()).unwrap();
+    assert!(sq.is_maintained(), "{text}");
+    let mut w = base.branch();
+    edit(&mut w);
+    let target = w.commit("");
+    let fresh = query(&target, text, &no_params()).unwrap_err().to_string();
+    assert!(fresh.contains("division by zero"), "{text}: {fresh}");
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        let moved = sq.with_policy(policy).at(&target);
+        let got = moved.map(|sq| rows(&sq)).map_err(|e| e.to_string());
+        assert_eq!(got, Err(fresh.clone()), "{text}, {policy:?}");
+    }
+    let history = query_history(&target, text, &no_params(), None);
+    let got = history.map(|h| h.spans.len()).map_err(|e| e.to_string());
+    assert_eq!(got, Err(fresh), "{text}");
+}
+
+#[test]
+fn a_pattern_that_returns_to_a_node_raises_errors_on_the_way_to_others() {
+    // The query checks a relationship and the node after it before it compares this node with the
+    // one that is bound.
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("d", Value::Int(0))]).unwrap();
+    g.add_node("b").unwrap();
+    let base = g.commit("");
+    for text in [
+        "MATCH (a)-[{x: 1 / a.d}]->(a) RETURN a",
+        "MATCH (a)-->(a {x: 1 / 0}) RETURN a",
+        "MATCH (a)-[*]->(a {x: 1 / 0}) RETURN a",
+        "MATCH (a) WITH DISTINCT a MATCH (a)-->(a {x: 1 / 0}) RETURN a",
+    ] {
+        assert_moves_to_the_error(&base, text, |g| {
+            g.add_edge("a", "b", 1).unwrap();
+        });
+    }
+    // Between the same nodes, a label can be what lets the query come to the expression.
+    g.add_edge("a", "b", 1).unwrap();
+    let base = g.commit("");
+    for text in [
+        "MATCH (a)-->(a:L {x: 1 / 0}) RETURN a",
+        "MATCH (a)-[*]->(a:L {x: 1 / 0}) RETURN a",
+    ] {
+        assert_moves_to_the_error(&base, text, |g| g.set_node_attr("b", "label", "L").unwrap());
+    }
+    // With the error already there, a fresh standing query raises it as well.
+    for text in [
+        "MATCH (a)-->(a {x: 1 / 0}) RETURN a",
+        "MATCH (a)-[{x: 1 / 0}]->(a) RETURN a",
+    ] {
+        let got = StandingQuery::build(&base, text, &no_params()).unwrap_err();
+        assert!(got.to_string().contains("division by zero"), "{got}");
+    }
+    // What cannot fail is followed as before, and what can but does not gives the same rows.
+    for text in [
+        "MATCH (a)-[{x: 1}]->(a) RETURN a",
+        "MATCH (a)-[{x: 1 / a.k}]->(a {y: a.k * 2}) RETURN a",
+    ] {
+        let mut w = Graph::directed();
+        for id in ["a", "b", "c"] {
+            w.add_node_with_attrs(id, [("k", Value::Int(1)), ("y", Value::Int(2))])
+                .unwrap();
+        }
+        let sq = standing(&w.commit(""), text, UpdatePolicy::Dynamic);
+        for (tail, head) in [("a", "a"), ("a", "b"), ("b", "b")] {
+            w.add_edge_with_attrs(tail, head, 1, [("x", Value::Int(1))])
+                .unwrap();
+        }
+        w.set_node_attr("c", "y", 3).unwrap();
+        let next = sq.at(&w.commit("")).unwrap();
+        assert_eq!(next.mode(), UpdateMode::Incremental);
+        assert_eq!(rows(&next), strs(&[&["a"], &["b"]]));
+        assert_fresh(&next);
+    }
+}
+
+#[test]
+fn a_trail_that_gets_enough_edges_raises_the_errors_of_the_old_ones() {
+    // A query does not look for trails longer than the number of edges, so the first edge is
+    // checked only when there is a second one, wherever that is.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.set_node_attr("a", "d", 0).unwrap();
+    g.add_edge_with_attrs("a", "b", 1, [("type", Value::from("T"))])
+        .unwrap();
+    let base = g.commit("");
+    for text in [
+        "MATCH ()-[:T*2 {x: 1 / 0}]->() RETURN count(*)",
+        "MATCH (a)-[:T*2 {x: 1 / a.d}]->() RETURN count(*)",
+    ] {
+        assert_moves_to_the_error(&base, text, |g| {
+            g.add_edge("c", "d", 1).unwrap();
+        });
+    }
+    // Only an expression that can fail needs a full evaluation, and only at this number.
+    let edges = [("c", "d"), ("d", "c")];
+    for (text, modes) in [
+        (
+            "MATCH (a)-[*2 {x: 1}]->(b) RETURN a, b",
+            [UpdateMode::Incremental; 2],
+        ),
+        (
+            "MATCH (a)-[*2 {x: 2 / 2}]->(b) RETURN a, b",
+            [UpdateMode::Rebuild, UpdateMode::Incremental],
+        ),
+    ] {
+        let mut w = base.branch();
+        let mut sq = standing(&base, text, UpdatePolicy::Dynamic);
+        for ((tail, head), mode) in edges.into_iter().zip(modes) {
+            w.add_edge_with_attrs(tail, head, 1, [("x", Value::Int(1))])
+                .unwrap();
+            sq = sq.at(&w.commit("")).unwrap();
+            assert_eq!(sq.mode(), mode, "{text}");
+            let why = sq.stats().reason.clone().unwrap_or_default();
+            assert_eq!(
+                why.contains("2 edges"),
+                mode == UpdateMode::Rebuild,
+                "{why}"
+            );
+            assert_fresh(&sq);
+        }
+        assert_eq!(rows(&sq), strs(&[&["c", "c"], &["d", "d"]]));
+    }
+}
+
+/// The work of an evaluation by the matcher of queries, counted by hand: the candidate nodes and
+/// edges, as for the matcher of standing queries.
+#[test]
+fn full_evaluations_count_their_work() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    g.add_edge("a", "a", 1).unwrap();
+    let first = g.commit("");
+    let second = g.commit("");
+    for (text, work) in [
+        // The node; then for the predicate the node, the edge and the node behind it.
+        ("MATCH (n) WHERE (n)-->() RETURN n", 1 + 3),
+        ("MATCH (n) WHERE (n)-[*]->() RETURN n", 1 + 3),
+        ("MATCH (n) WHERE EXISTS { MATCH (m) } RETURN n", 1 + 1),
+    ] {
+        let sq = standing(&first, text, UpdatePolicy::Dynamic);
+        assert_eq!(rows(&sq), strs(&[&["a"]]));
+        let next = sq.at(&second).unwrap();
+        assert_eq!(next.mode(), UpdateMode::Rebuild);
+        assert_eq!((sq.stats().work, next.stats().work), (work, work), "{text}");
+        let history = query_history(&second, text, &no_params(), None).unwrap();
+        assert_eq!(history.stats.work, 2 * work, "{text}");
+    }
+    // An error behind the page: the standing matcher tries both nodes, and then the query one.
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("k", Value::Int(1))]).unwrap();
+    g.add_node_with_attrs("b", [("k", Value::Int(0))]).unwrap();
+    let text = "MATCH (n) WHERE 1 / n.k = 1 RETURN n LIMIT 1";
+    let sq = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
+    assert!(!sq.is_maintained());
+    assert_eq!(sq.stats().work, 2 + 1);
+    assert_eq!(sq.at(&g.commit("")).unwrap().stats().work, 2 + 1);
+}
+
+#[test]
+fn a_row_limit_follows_the_query_but_does_not_change_its_identity() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let first = g.commit("");
+    g.add_node("b").unwrap();
+    let second = g.commit("");
+    let params = BTreeMap::new();
+    let options = StandingOptions::new().with_max_rows(Some(1));
+    let count = "MATCH (n) RETURN count(*)";
+    let sq = StandingQuery::build_with(&first, count, &params, options).unwrap();
+    let moved = sq.clone().with_policy(UpdatePolicy::Dynamic);
+    let err = moved.at(&second).unwrap_err();
+    assert!(matches!(err, Error::LimitExceeded(_)));
+    let fresh = query_with(&second, count, &params, &QueryOptions { max_rows: Some(1) });
+    assert_eq!(err.to_string(), fresh.unwrap_err().to_string());
+    assert_eq!(moved.result(), query(&first, count, &params).unwrap());
+    let unlimited = StandingQuery::build(&second, count, &params).unwrap();
+    assert_eq!(
+        moved.changes(&unlimited).unwrap().added,
+        unlimited.result().rows
+    );
+
+    let page = "MATCH (n) RETURN n LIMIT 1";
+    let sq = StandingQuery::build_with(&first, page, &params, options).unwrap();
+    let next = sq.at(&second).unwrap();
+    assert_eq!(next.result(), query(&second, page, &params).unwrap());
+    assert!(!next.is_maintained());
+    assert_eq!(next.mode(), UpdateMode::Rebuild);
+    assert!(next.stats().reason.as_ref().unwrap().contains("max_rows"));
+}
+
+/// The smallest row limit with which `text` is maintained on `s`.
+fn rows_needed(s: &Snapshot, text: &str) -> u64 {
+    let maintained = |limit: &u64| {
+        let options = StandingOptions::new().with_max_rows(Some(*limit));
+        StandingQuery::build_with(s, text, &no_params(), options).is_ok_and(|q| q.is_maintained())
+    };
+    (0..100).find(maintained).unwrap()
+}
+
+/// Every step counts, as a fresh query counts it: here the numbers are counted by hand.
+#[test]
+fn a_row_limit_counts_the_rows_of_every_step() {
+    // a -> b -> c -> d, a -> c
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "d", 1), ("a", "c", 1)])
+        .unwrap();
+    let first = g.commit("");
+    // d -> e
+    g.add_node("e").unwrap();
+    g.add_edge("d", "e", 1).unwrap();
+    let second = g.commit("");
+    for (text, before, after) in [
+        ("MATCH (a)-->(b) RETURN a", 4, 5),
+        ("MATCH (a)-->(b) RETURN count(*)", 4, 5),
+        // The first clause gives more than the second one.
+        ("MATCH (a) MATCH (a)-->(b {k: 1}) RETURN b", 4, 5),
+        ("MATCH (a) MATCH (b) RETURN count(*)", 16, 25),
+        // Rows of nulls count: b, two of a, c and one for d; then d has one of its own.
+        ("MATCH (a) OPTIONAL MATCH (a)-->(b) RETURN b", 5, 6),
+        // The trails count before the node at their end is tested: 4 of one hop, 3 of two (abc, acd,
+        // bcd), 1 of three, and those that end in e.
+        ("MATCH ({id: 'none'})-[*]->(b) RETURN b", 0, 0),
+        ("MATCH (a)-[*]->(a) RETURN a", 8, 13),
+        ("MATCH (a)-[r*]->(a) RETURN r", 8, 13),
+        ("MATCH (a)-[*2]->(b) RETURN a", 3, 4),
+        ("MATCH (a) UNWIND [1, 2, 3] AS x RETURN count(*)", 12, 15),
+        (
+            "MATCH (a) WITH a ORDER BY id(a) LIMIT 1 MATCH (a)-->(b) RETURN b",
+            4,
+            5,
+        ),
+        ("MATCH (a) RETURN a UNION MATCH (a) RETURN a", 8, 10),
+        (
+            "MATCH (a) RETURN a LIMIT 3 UNION ALL MATCH (a) RETURN a LIMIT 3",
+            6,
+            6,
+        ),
+        ("MATCH (a) WHERE false RETURN count(*)", 1, 1),
+        ("MATCH (a) WHERE false RETURN a", 0, 0),
+        ("RETURN 1", 1, 1),
+    ] {
+        assert_eq!(rows_needed(&first, text), before, "{text}");
+        assert_eq!(rows_needed(&second, text), after, "{text}");
+        let options = StandingOptions::new().with_max_rows(Some(after));
+        let sq = StandingQuery::build_with(&first, text, &no_params(), options).unwrap();
+        let next = sq.at(&second).unwrap();
+        assert_eq!(next.mode(), UpdateMode::Incremental, "{text}");
+        assert_fresh(&next);
+    }
+    // A fresh query starts at the end of the pattern here, which no node is, and sees no trail.
+    let text = "MATCH (a)-[*]->({k: 1}) RETURN a";
+    let none = QueryOptions { max_rows: Some(0) };
+    assert!(query_with(&first, text, &no_params(), &none).is_ok());
+    for (max_rows, maintained) in [(7, false), (8, true)] {
+        let options = StandingOptions::new().with_max_rows(Some(max_rows));
+        let sq = StandingQuery::build_with(&first, text, &no_params(), options).unwrap();
+        assert_eq!(sq.is_maintained(), maintained);
+        assert_fresh(&sq);
+    }
+}
+
+#[test]
+fn a_query_beyond_its_row_limit_is_maintained_again_once_its_steps_fit() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let text = "MATCH (n) MATCH (m {k: 1}) RETURN m LIMIT 1";
+    let options = StandingOptions::new()
+        .with_policy(UpdatePolicy::Dynamic)
+        .with_max_rows(Some(2));
+    g.set_node_attr("a", "k", 1).unwrap();
+    let within = StandingQuery::build_with(&g.commit(""), text, &no_params(), options).unwrap();
+    assert!(within.is_maintained());
+    // Three rows of the first clause, of which a fresh query needs one.
+    g.add_node("c").unwrap();
+    let over = within.at(&g.commit("")).unwrap();
+    assert!(!over.is_maintained());
+    let reason = over.stats().reason.clone().unwrap();
+    assert!(reason.starts_with("a step of the query gives more than 2 rows (max_rows)"));
+    assert_fresh(&over);
+    // One node leaves and another one comes: still three, and then two.
+    g.remove_node("c").unwrap();
+    g.add_node("d").unwrap();
+    let still = over.at(&g.commit("")).unwrap();
+    assert!(!still.is_maintained());
+    g.remove_node("d").unwrap();
+    let back = still.at(&g.commit("")).unwrap();
+    assert!(back.is_maintained());
+    assert_eq!(back.mode(), UpdateMode::Rebuild);
+    let reason = back.stats().reason.clone().unwrap();
+    assert!(reason.starts_with("the previous version was evaluated from scratch"));
+    // As many come as leave: the number of rows is within the limit.
+    g.remove_node("b").unwrap();
+    g.add_node("e").unwrap();
+    let swapped = back.at(&g.commit("")).unwrap();
+    assert_eq!(swapped.mode(), UpdateMode::Incremental);
+    assert_fresh(&swapped);
+}
+
+/// An update that would find 40,000 rows stops once it has more than the limit.
+#[test]
+fn an_update_stops_at_the_row_limit() {
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "y"]).unwrap();
+    for i in 0..200 {
+        g.add_node(&format!("a{i}")).unwrap();
+        g.add_node(&format!("b{i}")).unwrap();
+        g.add_edge(&format!("a{i}"), "x", 1).unwrap();
+        g.add_edge("y", &format!("b{i}"), 1).unwrap();
+    }
+    let first = g.commit("");
+    g.add_edge("x", "y", 1).unwrap();
+    let second = g.commit("");
+    let text = "MATCH (a)-->(b)-->(c)-->(d) RETURN d LIMIT 1";
+    let work = |max_rows| {
+        let options = StandingOptions::new().with_max_rows(max_rows);
+        let sq = StandingQuery::build_with(&first, text, &no_params(), options).unwrap();
+        let next = sq.at(&second).unwrap();
+        assert_fresh(&next);
+        next.stats().work
+    };
+    // (Without a limit the update gives up at its work budget, and a rebuild finds them all.)
+    assert!(work(None) > 40_000);
+    assert!(work(Some(1_000)) < 6_000, "{}", work(Some(1_000)));
 }
 
 #[test]
@@ -2120,4 +2558,97 @@ fn timelines_list_the_changes_of_each_version() {
         sq.timeline(&[versions[2].clone(), versions[0].clone()])
             .is_err()
     );
+}
+
+#[test]
+fn attributes_are_read_of_the_kind_of_element_that_a_name_stands_for() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    g.set_node_attr("a", "x", 1i64).unwrap();
+    g.add_edge("a", "a", 1).unwrap();
+    g.set_edge_attr("a", "a", "x", 2i64).unwrap();
+    let base = g.commit("");
+    let mut w = base.branch();
+    w.set_node_attr("a", "x", 3i64).unwrap();
+    let node = w.commit("");
+    let mut w = base.branch();
+    w.set_edge_attr("a", "a", "x", 3i64).unwrap();
+    let edge = w.commit("");
+    let params = BTreeMap::from([("p".to_string(), Value::Int(1))]);
+    // The query, and whether it reads the attribute `x` of nodes and of edges.
+    for (text, nodes, edges) in [
+        ("RETURN {x: 1}.x", false, false),
+        ("MATCH (n) RETURN n.x", true, false),
+        ("MATCH (n {x: 1}) RETURN n", true, false),
+        ("MATCH (n) RETURN n['x']", true, false),
+        ("MATCH (n) RETURN keys(n), properties(n)", true, false),
+        ("MATCH ()-[r]->() RETURN r.x", false, true),
+        ("MATCH (n)-[r]->() RETURN n:L, r:T", false, false),
+        ("MATCH ()-[r {x: 2}]->() RETURN count(*)", false, true),
+        // A WITH changes what a name stands for, and ORDER BY sees the new meaning.
+        ("MATCH (n)-[r]->() WITH r AS n RETURN n.x", false, true),
+        ("MATCH (n)-[r]->() WITH n AS r RETURN r.x", true, false),
+        (
+            "MATCH (n)-[r]->() WITH {x: 1} AS n RETURN n.x",
+            false,
+            false,
+        ),
+        ("MATCH (n)-[r]->() WITH *, r AS m RETURN m.x", false, true),
+        ("MATCH (n)-[r]->() RETURN r AS n ORDER BY n.x", false, true),
+        // In an aggregate it still means the rows before.
+        (
+            "MATCH (n)-[r]->() RETURN type(r) AS n, count(*) ORDER BY sum(n.x)",
+            true,
+            false,
+        ),
+        // Nothing says what these are.
+        ("UNWIND [$p, null] AS v RETURN [v][1].x", true, true),
+        (
+            "MATCH (n)-[r]->() UNWIND [n, r] AS v RETURN v.x",
+            true,
+            true,
+        ),
+        ("MATCH (n) RETURN [n][0].x", true, true),
+        ("MATCH (n)-[r]->() RETURN coalesce(r, n).x", true, true),
+        ("MATCH (n)-[r]->() RETURN [n IN [r] | n.x]", true, true),
+        ("MATCH ()-[rs*1..1]->() RETURN rs[0].x", true, true),
+    ] {
+        for (snapshot, read) in [(&node, nodes), (&edge, edges)] {
+            let sq = StandingQuery::build(&base, text, &params).unwrap();
+            let moved = sq.at(snapshot).unwrap();
+            let stats = moved.stats();
+            let mode = if read {
+                UpdateMode::Rebuild
+            } else {
+                UpdateMode::Incremental
+            };
+            assert_eq!(moved.mode(), mode, "{text}");
+            if !read {
+                assert_eq!((stats.changed_nodes, stats.changed_edges), (0, 0), "{text}");
+            }
+            let fresh = query(snapshot, text, &params).unwrap();
+            assert_eq!(moved.result().rows, fresh.rows, "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_test_of_a_type_and_the_new_aggregates_follow_the_attributes_they_read() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("a", "c", 4)]).unwrap();
+    g.set_edge_attr("a", "b", "type", "T").unwrap();
+    let first = g.commit("first");
+    let filter = "MATCH (x)-[r]->(y) WHERE r:T RETURN y";
+    let spread = "MATCH ()-[r]->() RETURN r:T AS t, stDevP(weight(r)) AS s, \
+                  percentileCont(weight(r), 0.5) AS p";
+    let queries = [filter, spread].map(|q| standing(&first, q, UpdatePolicy::Dynamic));
+    g.set_edge_attr("a", "c", "type", "T").unwrap();
+    let second = g.commit("second");
+    let [filter, spread] = queries.map(|q| q.at(&second).unwrap());
+    assert_eq!(rows(&filter).len(), 2);
+    let expected = vec![Value::Bool(true), Value::Float(1.5), Value::Float(2.5)];
+    assert_eq!(rows(&spread), [expected]);
+    assert_fresh(&filter);
+    assert_fresh(&spread);
 }

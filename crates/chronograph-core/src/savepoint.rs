@@ -126,6 +126,120 @@ mod tests {
         s.inner.lineage.symbols.len()
     }
 
+    fn readers() -> (Snapshot, Snapshot) {
+        let mut g = ring(4).branch();
+        g.set_node_attr("r0", "label", "marked").unwrap();
+        let old = g.commit("old");
+        g.set_node_attr("r2", "label", "marked").unwrap();
+        (old, g.commit("base"))
+    }
+
+    fn check_reader(s: &Snapshot, clean: &Snapshot) {
+        use crate::lookup::Kind;
+
+        let frozen = s.frozen();
+        let nodes = clean.nodes();
+        assert_eq!(s.nodes(), nodes);
+        assert_eq!(frozen.edge_list(), clean.frozen().edge_list());
+        let ranks = s.node_ranks(crate::slots::All(s.state().bound));
+        let mut ordered = Vec::new();
+        for (i, id) in nodes.iter().enumerate() {
+            assert_eq!(frozen.id(i), *id);
+            assert_eq!(frozen.find(id), Some(i));
+            ordered.push(ranks[s.find(id).unwrap()]);
+        }
+        // Other branches can shift the ranks, but not their relative order.
+        assert!(ordered.is_sorted_by(|a, b| a < b));
+        let state = s.with_lookups(&[Kind::Label]);
+        let labels = state.lookups.get(&Kind::Label).unwrap();
+        let names = s.names();
+        let marked = labels
+            .nodes(labels.equal(&"marked".into()))
+            .map(|h| names.get(h));
+        let expected = nodes
+            .iter()
+            .filter(|id| clean.node_attr(id, "label").unwrap() == Some("marked".into()))
+            .map(AsRef::as_ref);
+        assert!(marked.eq(expected));
+        for id in ["a", "shared", "z"] {
+            assert_eq!(frozen.find(id), nodes.iter().position(|n| &**n == id));
+            if !clean.has_node(id) {
+                assert!(s.node_history(id).is_empty());
+                assert!(s.edge_history("r0", id).is_empty());
+            }
+        }
+    }
+
+    fn sibling(base: &Snapshot) -> Snapshot {
+        let mut g = base.branch();
+        g.add_node("shared").unwrap();
+        g.set_node_attr("shared", "label", "marked").unwrap();
+        g.add_edge("r0", "shared", 2).unwrap();
+        g.commit("sibling")
+    }
+
+    #[test]
+    fn readers_built_before_and_during_a_rejected_request_survive_rollback() {
+        let (old, base) = readers();
+        let (clean_old, clean) = readers();
+        check_reader(&old, &clean_old);
+        fail(&base, |g| {
+            g.add_nodes(["a", "shared"]).unwrap();
+            g.add_edge("r0", "a", 3).unwrap();
+            let first = g.commit("first");
+            first.frozen();
+            check_reader(&old, &clean_old);
+            check_reader(&base, &clean);
+            g.add_node("z").unwrap();
+            g.commit("second").frozen();
+            check_reader(&base, &clean);
+        });
+        check_reader(&old, &clean_old);
+        check_reader(&base, &clean);
+        let (next, expected) = (sibling(&base), sibling(&clean));
+        check_reader(&next, &expected);
+        assert_eq!(next.find("shared"), expected.find("shared"));
+        assert_eq!(
+            base.inner.lineage.sequence(),
+            clean.inner.lineage.sequence()
+        );
+        check_reader(&base, &clean);
+    }
+
+    #[test]
+    fn sibling_readers_keep_a_name_claimed_during_a_failed_transaction() {
+        let (old, base) = readers();
+        let (clean_old, clean) = readers();
+        let mut w = base.branch();
+        let mut kept = None;
+        let failed = w.transaction(|g| {
+            g.add_nodes(["a", "shared"])?;
+            check_reader(&old, &clean_old);
+            let pair = (sibling(&base), sibling(&clean));
+            check_reader(&pair.0, &pair.1);
+            kept = Some(pair);
+            g.add_node("r0")
+        });
+        assert_eq!(failed, Err(crate::Error::NodeExists("r0".into())));
+        let (other, expected) = kept.unwrap();
+        check_reader(&other, &expected);
+        check_reader(&w.commit("restored"), &clean.branch().commit("restored"));
+        assert_eq!(symbols(&base), symbols(&clean));
+        // Reuse the hole below "shared" with a name that sorts last instead of first.
+        let reuse = |mut g: Graph| {
+            g.add_node("z").unwrap();
+            g.set_node_attr("z", "label", "marked").unwrap();
+            g.add_edge("r0", "z", 3).unwrap();
+            g.commit("reuse")
+        };
+        let next = reuse(other.branch());
+        assert!(next.find("z").unwrap() < next.find("shared").unwrap());
+        check_reader(&next, &reuse(expected.branch()));
+        check_reader(&other, &expected);
+        check_reader(&old, &clean_old);
+        check_reader(&base, &clean);
+    }
+
     #[test]
     fn a_failed_attempt_leaves_no_trace_in_later_versions() {
         // The IDs of the attempt end inside the first chunk of names, at its end, in the next

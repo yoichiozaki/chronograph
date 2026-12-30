@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import os
 import secrets
+import stat
+import time
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
-from itertools import islice
+from itertools import count, islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, SupportsIndex, TypeVar, cast, runtime_checkable
 
 from chronograph._errors import (
     ComputationCancelledError,
@@ -21,7 +23,7 @@ from chronograph._errors import (
     EdgeExistsError,
     InvalidValueError,
 )
-from chronograph._native import Graph, Snapshot, _arrow_arguments, _draft, _watched
+from chronograph._native import Graph, Snapshot, _arrow_arguments, _draft, _sequence_allowed, _watched
 
 __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
 
@@ -43,12 +45,10 @@ class _NetworkXGraph(Protocol[_Node_co]):
 
 if TYPE_CHECKING:
     import networkx as nx
-    import numpy as np
 else:
-    # What the annotations mean at run time (typing.get_type_hints): NetworkX and NumPy are optional,
+    # What the annotations mean at run time (typing.get_type_hints): NetworkX is optional,
     # and only the stubs of NetworkX have generic classes.
     nx = types.SimpleNamespace(Graph=_NetworkXGraph)
-    np = types.SimpleNamespace(integer={Any: int})
 
 #: What the items of an edge list are.
 _EDGES = "edges must be (u, v) pairs, (u, v, weight) triples or (u, v, weight, attrs) quadruples"
@@ -56,6 +56,12 @@ _EDGES = "edges must be (u, v) pairs, (u, v, weight) triples or (u, v, weight, a
 _CHUNK = 1_000_000
 #: The deepest nesting of lists and maps in an attribute value (the core's ``MAX_VALUE_DEPTH``).
 _MAX_DEPTH = 32
+#: The errors of Windows while somebody else has a file open. Elsewhere that is in nobody's way.
+_BUSY: tuple[type[OSError], ...] = (PermissionError,) if os.name == "nt" else ()
+#: For how many seconds :func:`save` and :func:`load` wait for that.
+_PATIENCE = 10.0
+#: What :func:`_when_free` returns.
+_Result = TypeVar("_Result")
 
 
 def _chunks(items: Iterable[Any]) -> Iterable[list[Any]]:
@@ -252,20 +258,20 @@ def _message(message: object) -> str:
     return text
 
 
-def _default_weight(value: Any) -> int:
-    """The weight of edges that have none, which an importer checks before it reads anything, whether
-    an edge needs it or not."""
+def _weight(value: SupportsIndex) -> int:
+    """Check a default before reading any edges, or capture a weight before its producer reuses it."""
     return _arrow_arguments(value, None)[0]
+
+
+def _networkx_weight(value: Any) -> Any:
+    """Unbox NumPy data without copying a caller's indexable container as an attribute."""
+    return _plain(value) if type(value).__module__ == "numpy" else value
 
 
 def _is_row(item: object) -> bool:
     """Whether an object has values in an order, as a row of a NumPy array or of a data frame has, and is no text."""
     kind = type(item)
-    return (
-        hasattr(kind, "__len__")
-        and hasattr(kind, "__getitem__")
-        and not isinstance(item, (str, bytes, bytearray, Mapping))
-    )
+    return hasattr(kind, "__len__") and hasattr(kind, "__getitem__") and _sequence_allowed(item)
 
 
 def _require_snapshot(value: object) -> None:
@@ -281,7 +287,7 @@ def from_edges(
     *,
     directed: bool = True,
     nodes: Iterable[str] = (),
-    default_weight: int = 1,
+    default_weight: SupportsIndex = 1,
     message: str = "",
     multigraph: bool = False,
 ) -> Snapshot:
@@ -293,7 +299,8 @@ def from_edges(
     sequence, also a row of a NumPy array, but no text, ``set`` or mapping (``TypeError``).
     Every endpoint becomes a node; ``nodes`` adds further (for example isolated) nodes. Node IDs
     must be strings and weights integers in ``0..=2**64 - 1``, ``default_weight`` even if no edge
-    uses it. A repeated edge raises
+    uses it. Weights accept ``__index__`` (including NumPy integers), not bool or float.
+    A repeated edge raises
     :class:`~chronograph.DuplicateEdgeError` (for undirected graphs in either orientation), unless
     ``multigraph=True``: then every item becomes a parallel edge with an automatic key.
 
@@ -308,7 +315,7 @@ def from_edges(
         snap = cg.from_edges([("a", "b", 2), ("b", "c")], directed=False, message="import")
     """
     graph = _draft(directed, multigraph)
-    message, default_weight = _message(message), _default_weight(default_weight)
+    message, default_weight = _message(message), _weight(default_weight)
     size = _CHUNK
     known: set[str] = set()
     # The staged chunk: the nodes it introduces, its edges (multigraphs: with their attributes, the
@@ -338,7 +345,7 @@ def from_edges(
             else:
                 graph.add_edge(u, v, rest[0], attributes.get(i))
 
-    def flush() -> None:
+    def apply_batch() -> None:
         added = False
         error: Exception | None = None
         try:
@@ -362,20 +369,26 @@ def from_edges(
             except EdgeExistsError as exc:
                 raise _repeated(exc) from None
             raise error
-        new_nodes.clear()
-        staged.clear()
-        attributes.clear()
 
-    for node in _watched(nodes):
-        if not isinstance(node, str):
-            raise TypeError(f"node id must be a str, not {type(node).__name__}")
-        note(_exact_id(node))
-        if len(new_nodes) >= size:
-            flush()
-    flush()
-    for edge in _watched(edges):
-        attrs: Any = None
+    def flush() -> None:
         try:
+            apply_batch()
+        finally:
+            # Never retry a failed batch when checking for an earlier error.
+            new_nodes.clear()
+            staged.clear()
+            attributes.clear()
+
+    try:
+        for node in _watched(nodes):
+            if not isinstance(node, str):
+                raise TypeError(f"node id must be a str, not {type(node).__name__}")
+            note(_exact_id(node))
+            if len(new_nodes) >= size:
+                flush()
+        flush()
+        for edge in _watched(edges):
+            attrs: Any = None
             if not isinstance(edge, (tuple, list)) and not _is_row(edge):
                 raise TypeError(f"{_EDGES}, got {type(edge).__name__}")
             if len(edge) == 2:
@@ -389,20 +402,25 @@ def from_edges(
                     attrs = _captured_attrs(attrs)
             else:
                 raise TypeError(f"{_EDGES}, got length {len(edge)}")
-        except Exception:
+            if type(w) is not int:
+                w = _weight(w)
+            u, v = _exact_id(u), _exact_id(v)
+            note(u)
+            note(v)
+            if multigraph:
+                staged.append((u, v, None, w, attrs))
+            else:
+                if attrs is not None:
+                    attributes[len(staged)] = attrs
+                staged.append((u, v, w))
+            if len(staged) >= size:
+                flush()
+    except (ComputationCancelledError, MemoryError):
+        raise
+    except Exception:
+        if new_nodes or staged:
             flush()  # an earlier item that is wrong comes first
-            raise
-        u, v = _exact_id(u), _exact_id(v)
-        note(u)
-        note(v)
-        if multigraph:
-            staged.append((u, v, None, w, attrs))
-        else:
-            if attrs is not None:
-                attributes[len(staged)] = attrs
-            staged.append((u, v, w))
-        if len(staged) >= size:
-            flush()
+        raise
     flush()
     return graph.commit(message)
 
@@ -411,7 +429,7 @@ def from_networkx(
     graph: nx.Graph[_Node],
     *,
     weight: str | None = "weight",
-    default_weight: int | np.integer[Any] = 1,
+    default_weight: SupportsIndex = 1,
     node_id: Callable[[_Node], str] | None = None,
     attributes: bool = False,
     message: str = "",
@@ -438,7 +456,7 @@ def from_networkx(
     weight, attributes = _text_or_none("weight", weight), _switch("attributes", attributes)
     if not (node_id is None or callable(node_id)):
         raise TypeError(f"node_id must be callable, not {type(node_id).__name__}")
-    message, default = _message(message), _default_weight(_plain(default_weight))
+    message, default = _message(message), _weight(_networkx_weight(default_weight))
     convert: Callable[[_Node], Any] = node_id if node_id is not None else (lambda node: node)
     ids: dict[_Node, Any] = {}
     seen: dict[Any, _Node] = {}
@@ -465,7 +483,7 @@ def from_networkx(
 
         def parallel() -> Iterator[tuple[Any, Any, str, Any, dict[str, Any] | None]]:
             for u, v, key, data in graph.edges(keys=True, data=True):  # type: ignore[call-overload, unused-ignore]
-                w = default if weight is None else _plain(data.get(weight, default))
+                w = default if weight is None else _networkx_weight(data.get(weight, default))
                 yield ids[u], ids[v], str(key), w, _imported_attrs(data, weight) if attributes else None
 
         # The native batches read the generator themselves, so that whichever problem comes first
@@ -477,8 +495,8 @@ def from_networkx(
 
     def triples() -> Iterable[tuple[Any, Any, Any]]:
         for u, v, data in _watched(graph.edges(data=True)):
-            w = default if weight is None else _plain(data.get(weight, default))
-            yield (ids[u], ids[v], w)
+            w = default if weight is None else _networkx_weight(data.get(weight, default))
+            yield (ids[u], ids[v], w if type(w) is int else _weight(w))
 
     for chunk in _chunks(triples()):
         snapshot_graph.add_edges(chunk)
@@ -551,14 +569,43 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
     return out
 
 
+def _when_free(path: Path, use: Callable[[], _Result]) -> _Result:
+    """The result of ``use()``, which reads or replaces the file ``path``, as soon as nobody else is in
+    its way. What can only be a missing right is raised at once, or soon if there is no file."""
+    end = time.monotonic() + _PATIENCE
+    missing = 0
+    for _ in _watched(count()):
+        try:
+            return use()
+        except _BUSY:
+            try:
+                mode = os.stat(path).st_mode
+            except FileNotFoundError:
+                missing += 1
+            except OSError:
+                missing = 0
+            else:
+                missing = 0
+                if stat.S_ISDIR(mode) or not mode & stat.S_IWRITE:
+                    raise
+            if missing > 200 or time.monotonic() > end:
+                raise
+        time.sleep(0.005)
+    raise AssertionError("unreachable")
+
+
 def save(snapshot: Snapshot, path: str | os.PathLike[str]) -> None:
     """Writes ``snapshot.to_bytes()`` to ``path`` atomically: the data goes to a new temporary
     file in the same directory (created with the default permissions), is flushed to disk and
-    then replaces ``path``, so readers never observe a partially written file."""
+    then replaces ``path``, so readers never observe a partially written file. Windows denies that
+    while somebody reads the old file, so there it waits for up to ten seconds."""
     _require_snapshot(snapshot)
-    target = Path(path)
-    data = snapshot.to_bytes()
-    tmp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    _write_atomically(Path(path), snapshot.to_bytes())
+
+
+def _write_atomically(target: Path, data: bytes, mode: int | None = None) -> None:
+    """Replaces a file, with the permissions ``mode`` or the default ones, as :func:`save` says it."""
+    tmp = target.with_name(f".chronograph-{secrets.token_hex(8)}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     fd = os.open(tmp, flags, 0o666)
     try:
@@ -566,7 +613,9 @@ def save(snapshot: Snapshot, path: str | os.PathLike[str]) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, target)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        _when_free(target, lambda: os.replace(tmp, target))
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -580,5 +629,7 @@ def save(snapshot: Snapshot, path: str | os.PathLike[str]) -> None:
 
 def load(path: str | os.PathLike[str]) -> Snapshot:
     """Reads a snapshot written by :func:`save` (or any ``to_bytes()`` output). The result is the
-    root of a new lineage; :class:`~chronograph.SnapshotFormatError` for invalid data."""
-    return Snapshot.from_bytes(Path(path).read_bytes())
+    root of a new lineage; :class:`~chronograph.SnapshotFormatError` for invalid data. On Windows it
+    waits for up to ten seconds for a :func:`save` that is just replacing the file."""
+    source = Path(path)
+    return Snapshot.from_bytes(_when_free(source, source.read_bytes))

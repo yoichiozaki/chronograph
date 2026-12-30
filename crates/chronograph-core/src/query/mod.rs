@@ -21,6 +21,9 @@
 //!   `*n`, `*n..`, `*..m`) follows `min` to `max` edges, binding `e` to the list of edges. Within
 //!   one `MATCH`, an edge is used at most once (Cypher's relationship isomorphism), so variable
 //!   lengths enumerate trails. Variables shared between patterns or clauses join them.
+//!   `p = pattern` names the path of a match. `shortestPath((a)-[*]->(b))` and
+//!   `allShortestPaths(...)` in `MATCH` match one or all of the shortest paths between two nodes,
+//!   over one relationship pattern with a least length of 0 or 1; `WHERE` filters what they gave.
 //! * **Graph mapping.** Chronograph has no labels or relationship types of its own: a node has
 //!   label `L` if its attribute `label` is `L` or its attribute `labels` is a list containing
 //!   `L`, and an edge has type `T` if its attribute `type` is `T`. Properties are attributes;
@@ -32,24 +35,27 @@
 //!   like `RETURN`, after which only its items are in scope, with `ORDER BY`, `SKIP`, `LIMIT` and
 //!   then `WHERE`); `RETURN`; and `UNION` or `UNION ALL` between queries with the same columns.
 //! * **Expressions.** Literals (integers, floats, strings, `true`, `false`, `null`, lists, maps),
-//!   `$parameters`, `x.key`, `x[i]`, `x[from..to]`, arithmetic (`+ - * / %`, `+` also
+//!   `$parameters`, `x.key`, `x[i]`, `x[from..to]`, arithmetic (`+ - * / % ^`, `+` also
 //!   concatenates strings and lists), comparisons (`= <> < <= > >=`, chains like `1 < x < 5`),
 //!   `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `IS [NOT] NULL` (binding tighter than
-//!   comparisons: `x IN list IS NULL` is `(x IN list) IS NULL`), label tests `n:Label`, and
+//!   comparisons: `x IN list IS NULL` is `(x IN list) IS NULL`), label tests `n:Label` (`r:TYPE`), and
 //!   `AND`, `OR`, `XOR`, `NOT` with three-valued logic: comparisons involving `null` are `null`,
 //!   and `WHERE` keeps only rows where the condition is `true`. Numbers compare by their exact
 //!   values (`1 = 1.0`, even beyond `2^53`). `CASE` (simple and searched), list comprehensions
 //!   `[x IN list WHERE p | e]`, the quantifiers `all`, `any`, `none` and `single`, and pattern
 //!   predicates, true when the pattern (or query) has a result for the row: `(a)-->(b)` in
 //!   `WHERE` (of a clause, a comprehension or a quantifier) and `exists((a)-->(b))` anywhere
-//!   (both over bound variables only), and `EXISTS { MATCH ... }` subqueries. They read the
+//!   (both over bound variables only), and `EXISTS { MATCH ... }` subqueries. A pattern
+//!   comprehension `[(a)-->(b) WHERE p | e]` lists `e` for every match. They read the
 //!   variables of the row and of the comprehensions around them.
 //! * **Functions.** `id`, `weight`, `startNode`, `endNode`, `type`, `labels`, `properties`, `keys`,
-//!   `degree`, `in_degree`, `out_degree`, `size`, `length`, `head`, `last`, `tail`, `reverse`,
+//!   `degree`, `in_degree`, `out_degree`, `nodes`, `relationships`, `size`, `length`, `head`, `last`, `tail`, `reverse`,
 //!   `range`, `coalesce`, `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log`,
-//!   `toInteger`, `toFloat`, `toString`, `toLower`, `toUpper`, `trim` (names are
-//!   case-insensitive), and the aggregates `count(*)`, `count`, `sum`, `avg`, `min`, `max` and
-//!   `collect`, optionally with `DISTINCT`. Items of `RETURN` and `WITH` without aggregates group
+//!   `log10`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `degrees`, `radians`,
+//!   `haversin`, `pi`, `e`, `substring`, `left`, `right`, `replace`, `split`, `toInteger`,
+//!   `toFloat`, `toString`, `toBoolean`, `toLower`, `toUpper`, `trim`, `ltrim`, `rtrim` (names are
+//!   case-insensitive), and the aggregates `count(*)`, `count`, `sum`, `avg`, `min`, `max`,
+//!   `collect`, `stDev`, `stDevP`, `percentileDisc` and `percentileCont`, optionally with `DISTINCT`. Items of `RETURN` and `WITH` without aggregates group
 //!   the rows, and outside its aggregates an item that aggregates may read only these grouping
 //!   keys. Aggregates are allowed in those items and in `ORDER BY` only, and not in each other;
 //!   their arguments read the rows before the projection. `avg` is the float nearest to the
@@ -60,9 +66,9 @@
 //! * **Results.** `RETURN` items are named by their `AS` alias or their text (the names must be
 //!   distinct); `RETURN *` returns every variable. Nodes are returned as their IDs, edges as
 //!   `[u, v]` lists (`u` the tail; the smaller ID first if undirected), variable-length
-//!   relationships as lists of edges. Without `ORDER BY` the order is deterministic: nodes and
+//!   relationships as lists of edges, paths as maps of their `nodes` and `relationships`. Without `ORDER BY` the order is deterministic: nodes and
 //!   neighbors in ID order, groups in order of first appearance, the parts of a `UNION` in
-//!   order. `ORDER BY` sorts maps, lists, strings, booleans, numbers, then `null`; after
+//!   order. `ORDER BY` sorts maps, nodes, edges, lists, paths, strings, booleans, numbers, then `null`; after
 //!   aggregation or `DISTINCT` it reads only the projected columns (by name, or as expressions
 //!   equal to items) and aggregates. `SKIP` and `LIMIT` are evaluated before matching; without
 //!   `ORDER BY`, `DISTINCT` or aggregates the search stops once the page is complete, and only
@@ -176,7 +182,7 @@
 //! search takes the nodes that its checks ask for from the symbol table or an index (`seek`), and
 //! every node only without such a check. The indexes, of labels and of the values of
 //! attributes, are persistent trees that the first statement to use one builds and that then
-//! follow the versions (`crate::lookup`).
+//! follow the versions (`crate::lookup`). [`explain`] shows these choices, made by the same code.
 //!
 //! Expressions (`eval`) and the matcher read the graph only through a small trait (`view`),
 //! implemented by the content of a version or a workspace and by the working copy of [`execute`]
@@ -194,6 +200,7 @@
 mod analysis;
 mod eval;
 mod exec;
+mod explain;
 mod lists;
 mod matcher;
 mod seek;
@@ -204,7 +211,9 @@ mod update;
 mod value;
 mod view;
 
-pub use standing::{HistoryStats, QueryHistory, RowSpan, query_history};
+pub use crate::plan::{PlanStep, QueryPlan};
+pub use explain::{ExplainOptions, explain, explain_with};
+pub use standing::{HistoryStats, QueryHistory, RowSpan, query_history, query_history_with};
 pub use standing::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};
 pub(crate) use value::{cmp_values, node_labels, value_prefix};
 
@@ -287,6 +296,28 @@ fn check_params(params: &BTreeMap<String, Value>) -> Result<()> {
     }
 }
 
+/// Limits for a Cypher query or statement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryOptions {
+    /// Maximum rows per step, including intermediate rows and variable-length paths.
+    /// `None` imposes no limit. Rows not needed because the search stops early do not count.
+    pub max_rows: Option<u64>,
+}
+
+impl QueryOptions {
+    #[inline]
+    fn check(self, rows: u64, clause: &str) -> Result<()> {
+        if let Some(limit) = self.max_rows
+            && rows > limit
+        {
+            return Err(Error::LimitExceeded(format!(
+                "{clause} exceeded max_rows={limit}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Runs a query (see the [module documentation](self)) on `snapshot` with `params` for
 /// `$name` references. `QuerySyntax` for malformed text, and for clauses that change the graph
 /// (run those with [`execute`]); `InvalidArgument` for errors while running. Reads only
@@ -296,9 +327,19 @@ pub fn query(
     text: &str,
     params: &BTreeMap<String, Value>,
 ) -> Result<QueryResult> {
+    query_with(snapshot, text, params, &QueryOptions::default())
+}
+
+/// Like [`query`], returning `LimitExceeded` if a step exceeds [`QueryOptions::max_rows`].
+pub fn query_with(
+    snapshot: &Snapshot,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+    options: &QueryOptions,
+) -> Result<QueryResult> {
     check_params(params)?;
     let parsed = syntax::parse(text, true)?;
-    exec::run(snapshot, &parsed, params)
+    Ok(exec::run_counted_with(snapshot, &parsed, params, options)?.0)
 }
 
 /// What each column of the result of a statement holds, as far as the statement says so. (In the
@@ -325,7 +366,17 @@ pub fn execute(
     text: &str,
     params: &BTreeMap<String, Value>,
 ) -> Result<ExecuteResult> {
-    execute_after(graph, text, params, Ok)
+    execute_with(graph, text, params, &QueryOptions::default())
+}
+
+/// Like [`execute`], leaving the workspace unchanged also on `LimitExceeded`.
+pub fn execute_with(
+    graph: &mut Graph,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+    options: &QueryOptions,
+) -> Result<ExecuteResult> {
+    execute_after_with(graph, text, params, options, Ok)
 }
 
 /// [`execute`], which changes the workspace only after `prepare` has made of the result what the caller
@@ -338,9 +389,22 @@ pub fn execute_after<T, E: From<Error>>(
     params: &BTreeMap<String, Value>,
     prepare: impl FnOnce(ExecuteResult) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
+    execute_after_with(graph, text, params, &QueryOptions::default(), prepare)
+}
+
+/// [`execute_after`] with the limits of [`execute_with`].
+#[doc(hidden)]
+pub fn execute_after_with<T, E: From<Error>>(
+    graph: &mut Graph,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+    options: &QueryOptions,
+    prepare: impl FnOnce(ExecuteResult) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
     check_params(params)?;
     let parsed = syntax::parse(text, false)?;
     let mut program = exec::plan(&parsed, params)?;
+    program.options = *options;
     if graph.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
         return Err(Error::RequiresSimpleGraph.into());
     }
@@ -368,6 +432,9 @@ pub fn execute_after<T, E: From<Error>>(
         rows,
         counters: store.counters,
     })?;
-    store.apply(graph)?;
+    if store.has_changes() {
+        // It takes the store along, because releasing that is part of what can still be stopped.
+        graph.transaction(move |g| store.apply(g))?;
+    }
     Ok(result)
 }

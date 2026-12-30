@@ -18,6 +18,9 @@ pub(crate) fn poll_by(_: usize) {}
 pub(crate) fn check() {}
 
 #[inline(always)]
+pub(crate) fn last_look() {}
+
+#[inline(always)]
 pub(super) fn look_next() {}
 
 #[inline(always)]
@@ -46,6 +49,10 @@ pub(crate) struct Aside;
 impl Aside {
     pub(crate) fn new() -> Aside {
         Aside
+    }
+
+    pub(crate) fn last_look(&mut self) -> Result<()> {
+        Ok(())
     }
 }
 

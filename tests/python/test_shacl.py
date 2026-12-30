@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import copy
+import json
 import logging
 import pathlib
 import random
@@ -23,7 +24,7 @@ import threading
 import unittest
 import unittest.mock
 from collections.abc import Iterable
-from typing import cast
+from typing import Any, cast
 
 import chronograph as cg
 from _cases import ONE_IN, some
@@ -199,14 +200,13 @@ PYSHACL_ACCEPTS = {
     "beyond/select-query-this-star",
     "beyond/select-query-valid-ask",
     "beyond/select-query-valid-from",
-    # It supports the optional variable.
-    "beyond/pre-binding-limitations-currentShape",
 }
 # Those that pyshacl rejects although they are well-formed.
 PYSHACL_REJECTS = {
     "well-formed/PATH-position",  # ?PATHS is another variable
     "well-formed/components",  # a component without a validator is ignored
     "well-formed/pre-binding-limitations",  # MINUS, VALUES and SERVICE in a string
+    "well-formed/pre-binding-limitations-shapesGraph",  # pyshacl has no $shapesGraph
     "well-formed/sparql-constraints",  # the empty prefix
 }
 
@@ -399,6 +399,32 @@ class ShaclApiTests(unittest.TestCase):
         self.assertEqual(v2.changes(v1), shacl.ValidationChanges(v1.version_id, (r,), tuple(v2.results)))
         self.assertEqual(v2.changes(v2), shacl.ValidationChanges(v2.version_id, (), ()))
 
+    def test_query_limit_survives_moves_and_a_failed_update(self) -> None:
+        shapes = shacl.Shapes(
+            PREFIXES
+            + f"""ex:S sh:targetSubjectsOf ex:p ;
+                sh:sparql [ sh:select "SELECT $this ?value {{ $this <{EX}p> ?value }}" ] ."""
+        )
+        g = cg.Graph(directed=True, multigraph=True)
+        start = g.commit()
+        rdf.load_into(g, PREFIXES + "ex:a ex:p ex:x . ex:b ex:p ex:y .", "turtle")
+        one_each = g.commit()
+        rdf.load_into(g, PREFIXES + "ex:a ex:p ex:x, ex:z . ex:b ex:p ex:y .", "turtle")
+        two = g.commit()
+        for source in (start, ontology.reasoner(start)):
+            with self.assertRaisesRegex(TypeError, "max_solutions"):
+                shacl.validator(source, shapes, max_solutions=True)
+            limited = shacl.validator(source, shapes, max_solutions=1)
+            moved = copy.deepcopy(limited.with_policy("dynamic")).at(one_each)
+            self.assertCountEqual([r.value for r in moved.results], [EX + "x", EX + "y"])
+            with self.assertRaisesRegex(cg.LimitExceededError, EX + "S"):
+                moved.at(two)
+            self.assertEqual(moved.results, shacl.validator(one_each, shapes).results)
+        self.assertEqual(shacl.validator(two, shapes).result_count, 3)
+        with self.assertRaisesRegex(cg.LimitExceededError, EX + "S"):
+            shacl.history(two, shapes, max_solutions=1)
+        self.assertEqual(len(shacl.history(two, shapes, max_solutions=2).spans), 3)
+
     def test_queries_report_values_messages_and_failures(self) -> None:
         def shapes(select: str) -> str:
             return (
@@ -543,7 +569,8 @@ class ShaclApiTests(unittest.TestCase):
         text = PREFIXES + "ex:A sh:targetNode ex:x ; sh:nodeKind sh:IRI ."
         from_snapshot = shacl.Shapes(rdf.parse(text, "turtle"))
         self.assertEqual(from_snapshot.targeted_shapes, [EX + "A"])
-        for options in ({"format": "turtle"}, {"base": EX}):
+        documents: list[dict[str, Any]] = [{"format": "turtle"}, {"base": EX}]
+        for options in documents:
             with self.assertRaisesRegex(cg.InvalidValueError, "for documents, and a snapshot is given"):
                 shacl.Shapes(rdf.parse(text, "turtle"), **options)
         self.assertEqual(shacl.Shapes(text.encode()).targeted_shapes, [EX + "A"])
@@ -573,6 +600,56 @@ class ShaclApiTests(unittest.TestCase):
         formats = '"ntriples", "nquads", "turtle", "trig", "rdfxml" or "jsonld"'
         with self.assertRaisesRegex(cg.InvalidValueError, formats):
             shacl.Shapes(b"\xff", "nope")
+
+    def test_shapes_in_json_ld_take_their_contexts_and_a_base(self) -> None:
+        data = rdf.parse(
+            '@prefix ex: <http://example.org/> . ex:a a ex:P ; ex:says "x"@ar--rtl . ex:b a ex:P ; ex:says "x"@ar .',
+            "turtle",
+        )
+        body = {
+            "@id": "http://example.org/S",
+            "target": "http://example.org/P",
+            "property": {"@id": "_:p", "path": "http://example.org/says", "value": {"@value": "x", "@language": "ar"}},
+        }
+        terms: dict[str, object] = {
+            "@vocab": shacl.SH,
+            "target": {"@id": "targetClass", "@type": "@id"},
+            "path": {"@type": "@id"},
+            "value": "hasValue",
+        }
+        named = json.dumps({"@context": "../shapes", **body})
+        url, base = "http://example.org/shapes", "http://example.org/a/b"
+        turtle = """@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://example.org/> .
+            ex:S sh:targetClass ex:P ; sh:property _:p . _:p sh:path ex:says ; sh:hasValue "x"@ar ."""
+        expected = shacl.validator(data, shacl.Shapes(turtle)).results
+        self.assertEqual([r.focus_node for r in expected], ["http://example.org/a"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "shapes.jsonld")
+            path.write_text(named, encoding="utf-8")
+            for shapes in (
+                shacl.Shapes(named, "jsonld", base=base, contexts={url: {"@context": terms}}),
+                shacl.Shapes(path, base=base, contexts={url: json.dumps({"@context": terms})}),
+                shacl.Shapes(json.dumps(body), "jsonld", expand_context=terms),
+                shacl.Shapes(json.dumps(body), "jsonld", expand_context=url, contexts={url: {"@context": terms}}),
+            ):
+                self.assertEqual(shacl.validator(data, shapes).results, expected)
+            with self.assertRaisesRegex(cg.RdfSyntaxError, "loading remote context failed"):
+                shacl.Shapes(path, base=base)
+
+        # The direction of a text is lost, or a part of its datatype.
+        directed = json.dumps(body).replace('"@language": "ar"', '"@language": "ar", "@direction": "rtl"')
+        found = []
+        for direction in (None, "i18n-datatype"):
+            shapes = shacl.Shapes(directed, "jsonld", expand_context=terms, rdf_direction=direction)
+            found.append([r.focus_node for r in shacl.validator(data, shapes).results])
+        self.assertEqual(found, [["http://example.org/a"], ["http://example.org/a", "http://example.org/b"]])
+
+        options: list[dict[str, Any]] = [{"contexts": {}}, {"expand_context": {}}, {"rdf_direction": "i18n-datatype"}]
+        for option in options:
+            with self.assertRaisesRegex(cg.InvalidValueError, "a snapshot is given"):
+                shacl.Shapes(rdf.parse(turtle, "turtle"), **option)
+            with self.assertRaisesRegex(cg.InvalidValueError, "JSON-LD options require the jsonld format"):
+                shacl.Shapes(turtle, **option)
 
     def test_named_graphs(self) -> None:
         doc = (

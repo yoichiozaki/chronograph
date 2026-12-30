@@ -78,7 +78,7 @@ impl<'a> Args<'a> {
     }
 
     /// The value of `key` as it is, `None` if there is no such field.
-    fn read(&self, key: &str) -> Option<&'a Json> {
+    pub(crate) fn read(&self, key: &str) -> Option<&'a Json> {
         let i = self.entries.iter().position(|(k, _)| k == key)?;
         self.used
             .set(self.used.get() | 1u128.checked_shl(i as u32).unwrap_or(0));
@@ -148,6 +148,12 @@ impl<'a> Args<'a> {
     /// A selection of the graphs of a dataset: the node ID of a named graph, `null` (or no such
     /// field) for the default graph, or an array of them for a union.
     pub(crate) fn graphs(&self, key: &str) -> Result<Graphs, ApiError> {
+        Ok(self.opt_graphs(key)?.unwrap_or_default())
+    }
+
+    /// The same, `None` if there is no such field: where its absence means something else than
+    /// `null`.
+    pub(crate) fn opt_graphs(&self, key: &str) -> Result<Option<Graphs>, ApiError> {
         let name = |j: &'a Json| match j {
             Json::Null => Ok(None),
             Json::Str(s) => Ok(Some(s.as_str())),
@@ -158,11 +164,11 @@ impl<'a> Args<'a> {
             )),
         };
         let names = match self.read(key) {
-            None => vec![None],
+            None => return Ok(None),
             Some(Json::Arr(items)) => items.iter().map(name).collect::<Result<_, _>>()?,
             Some(one) => vec![name(one)?],
         };
-        Ok(Graphs::union(names)?)
+        Ok(Some(Graphs::union(names)?))
     }
 
     pub(crate) fn opt_f64(&self, key: &str) -> Result<Option<f64>, ApiError> {
@@ -200,6 +206,10 @@ impl<'a> Args<'a> {
         self.int(key, "an unsigned 64-bit integer")
     }
 
+    pub(crate) fn opt_u64(&self, key: &str) -> Result<Option<u64>, ApiError> {
+        self.opt_int(key, "an unsigned 64-bit integer")
+    }
+
     pub(crate) fn i64(&self, key: &str) -> Result<i64, ApiError> {
         self.int(key, "a signed 64-bit integer")
     }
@@ -226,10 +236,12 @@ impl<'a> Args<'a> {
             .unwrap_or(default))
     }
 
+    pub(crate) fn opt_u32(&self, key: &str) -> Result<Option<u32>, ApiError> {
+        self.opt_int(key, "a nonnegative 32-bit integer")
+    }
+
     pub(crate) fn u64_or(&self, key: &str, default: u64) -> Result<u64, ApiError> {
-        Ok(self
-            .opt_int(key, "an unsigned 64-bit integer")?
-            .unwrap_or(default))
+        Ok(self.opt_u64(key)?.unwrap_or(default))
     }
 
     pub(crate) fn opt_u128(&self, key: &str) -> Result<Option<u128>, ApiError> {
@@ -324,6 +336,47 @@ impl<'a> Args<'a> {
                 .map(Some),
             None => Err(mistyped(&field, "an object of numbers", j)),
         }
+    }
+
+    /// An object mapping node IDs to integers (required).
+    pub(crate) fn integers(&self, key: &str) -> Result<Vec<(&'a str, i128)>, ApiError> {
+        let j = self.req(key)?;
+        let field = self.field(key);
+        dict(j)
+            .ok_or_else(|| mistyped(&field, "an object of integers", j))?
+            .iter()
+            .map(|(k, v)| Ok((k.as_str(), read_int(v, &format!("{field}.{k}"))?)))
+            .collect()
+    }
+
+    /// Numbers of edges: an array of `[u, v, unsigned integer]`, empty if absent.
+    pub(crate) fn edge_numbers(
+        &self,
+        key: &str,
+    ) -> Result<Vec<(&'a str, &'a str, u128)>, ApiError> {
+        let Some(j) = self.opt(key) else {
+            return Ok(Vec::new());
+        };
+        let field = self.field(key);
+        let bad = || ApiError::request(format!("{field} must be an array of [u, v, integer]"));
+        let Json::Arr(items) = j else {
+            return Err(bad());
+        };
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| match item {
+                Json::Arr(parts) => match &parts[..] {
+                    [Json::Str(u), Json::Str(v), n] => Ok((
+                        u.as_str(),
+                        v.as_str(),
+                        read_u128(n, &format!("{field}[{i}]"))?,
+                    )),
+                    _ => Err(bad()),
+                },
+                _ => Err(bad()),
+            })
+            .collect()
     }
 
     /// An object mapping node IDs to strings.

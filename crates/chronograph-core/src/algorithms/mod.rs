@@ -26,9 +26,10 @@
 //!   result would be undefined.
 //! * **Threads.** Closeness, harmonic and betweenness centralities (and the edge betweenness
 //!   behind Girvan–Newman) split their sources into 16 fixed chunks run on scoped threads when
-//!   the input is large, and combine the chunk results in order, so results are bit-identical
-//!   whatever the thread count. The environment variable `CHRONOGRAPH_NUM_THREADS` (a positive
-//!   integer, read once per process) caps the threads; by default the cap is
+//!   the input is large, and combine the chunk results in order; so does [`multicommodity_flow`]
+//!   with the sources of its commodities. The results are bit-identical whatever the thread
+//!   count. The environment variable `CHRONOGRAPH_NUM_THREADS` (a positive integer, read once
+//!   per process) caps the threads; by default the cap is
 //!   [`std::thread::available_parallelism`]. Everything else runs on the calling thread.
 //!
 //! The repository's `docs/library.md` lists every function with its method and complexity.
@@ -56,7 +57,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use crate::cancel;
+use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::symbols::Handle;
@@ -83,8 +84,10 @@ mod cuts;
 mod cycles;
 mod dag;
 mod determinant;
+mod disjoint;
 mod distance;
 mod feedback;
+mod flow_check;
 mod flows;
 pub mod generators;
 mod hashing;
@@ -93,6 +96,7 @@ mod laplacian;
 mod layout;
 mod leiden;
 mod links;
+mod lowlink;
 mod matching;
 mod misc;
 mod multicommodity;
@@ -101,6 +105,7 @@ pub mod ordered;
 mod paths;
 mod planarity;
 mod polynomials;
+mod potentials;
 mod real;
 mod social;
 mod spectral;
@@ -116,7 +121,9 @@ pub use bipartite::*;
 pub use centrality::*;
 pub use chordal::*;
 pub use classification::*;
-pub use cliques::{clique_number, find_cliques, max_clique, node_clique_number};
+pub use cliques::{
+    clique_number, find_cliques, find_cliques_with_limit, max_clique, node_clique_number,
+};
 pub use clustering::{
     average_clustering, average_degree_connectivity, average_neighbor_degree, clustering,
     generalized_degree, rich_club_coefficient, square_clustering, transitivity, triangles,
@@ -132,8 +139,9 @@ pub use dag::*;
 pub use distance::*;
 pub use feedback::*;
 pub use flows::{
-    edge_connectivity, gomory_hu_tree, maximum_flow, maximum_flow_value, min_cost_flow,
-    minimum_cut, minimum_edge_cut, minimum_node_cut, node_connectivity, stoer_wagner,
+    edge_connectivity, gomory_hu_tree, maximum_flow, maximum_flow_minimum_cut, maximum_flow_value,
+    min_cost_flow, minimum_cut, minimum_edge_cut, minimum_node_cut, node_connectivity,
+    stoer_wagner,
 };
 pub use hashing::{weisfeiler_lehman_graph_hash, weisfeiler_lehman_subgraph_hashes};
 pub use isomorphism::*;
@@ -143,8 +151,8 @@ pub use links::*;
 pub use matching::*;
 pub use misc::*;
 pub use multicommodity::{
-    Commodity, FlowObjective, MulticommodityFlow, MulticommodityStats, RationalEdge,
-    multicommodity_flow,
+    Commodity, FlowObjective, FlowOptions, FlowParts, MulticommodityFlow, MulticommodityStats,
+    RationalEdge, multicommodity_flow, multicommodity_flow_from, multicommodity_flow_with,
 };
 pub use operators::*;
 pub use paths::*;
@@ -161,7 +169,7 @@ pub use trees::*;
 pub use tsp::*;
 pub use walks::*;
 
-use frozen::{Frozen, HandleIndex, Rows};
+use frozen::{Frozen, Rows};
 
 /// Values keyed by node ID, iterated in UTF-8 byte order of the IDs.
 pub type NodeMap<T> = BTreeMap<Arc<str>, T>;
@@ -289,6 +297,50 @@ impl Ord for TotalF64 {
     }
 }
 
+/// Why blocks of nodes are not a partition.
+enum NotPartition<'a> {
+    Twice(&'a str),
+    Empty(usize),
+    Missing,
+}
+
+/// The number of the block of every node. The first fault is reported in the words of `text`: a
+/// node that is unknown or there twice in the order of the blocks, then an empty block unless
+/// `empty` allows it, then a node that is in no block.
+fn block_labels<'a>(
+    g: &Frozen,
+    blocks: &[Vec<&'a str>],
+    empty: bool,
+    text: impl Fn(NotPartition<'a>) -> String,
+) -> Result<Vec<usize>> {
+    let fault = |f| Err(Error::InvalidArgument(text(f)));
+    let mut label = vec![usize::MAX; g.n()];
+    for (i, members) in blocks.iter().enumerate() {
+        for &id in members {
+            let v = g.index(id)?;
+            if label[v] != usize::MAX {
+                return fault(NotPartition::Twice(id));
+            }
+            label[v] = i;
+        }
+    }
+    if let Some(i) = blocks.iter().position(Vec::is_empty).filter(|_| !empty) {
+        return fault(NotPartition::Empty(i));
+    }
+    if label.contains(&usize::MAX) {
+        return fault(NotPartition::Missing);
+    }
+    Ok(label)
+}
+
+pub(crate) fn same_kind(a: &Frozen, b: &Frozen) -> Result<()> {
+    if a.directed == b.directed {
+        Ok(())
+    } else {
+        Err(Error::DirectednessMismatch)
+    }
+}
+
 pub(crate) fn require_directed(g: &Frozen) -> Result<()> {
     if g.directed {
         Ok(())
@@ -406,14 +458,13 @@ pub(crate) fn for_each_attributed_edge(
     if state.edge_attrs.len() == 0 {
         return Ok(());
     }
-    let index = HandleIndex::new(&g.handles, g.edges, state.bound);
     for (owner, bucket) in state.edge_attrs.iter() {
         g.tick();
         let Some(bucket) = bucket else { continue };
         // The bucket owner is the tail of a directed edge.
-        let u = index.get(owner as Handle) as usize;
+        let u = g.number(owner as Handle) as usize;
         for (other, attrs) in bucket.iter() {
-            f(u, index.get(*other) as usize, attrs)?;
+            f(u, g.number(*other) as usize, attrs)?;
         }
     }
     Ok(())
@@ -427,13 +478,12 @@ pub(crate) fn for_each_parallel_edge(
     mut f: impl FnMut(usize, usize, u64, &crate::attrs::Attrs) -> Result<()>,
 ) -> Result<()> {
     let state = snapshot.state();
-    let index = HandleIndex::new(&g.handles, g.edges, state.bound);
     for (owner, bucket) in state.edge_attrs.iter() {
         let Some(bucket) = bucket else { continue };
-        let u = index.get(owner as Handle) as usize;
+        let u = g.number(owner as Handle) as usize;
         for (other, records) in bucket.iter() {
             g.tick();
-            let v = index.get(*other) as usize;
+            let v = g.number(*other) as usize;
             for record in records.values() {
                 if let Some((weight, attrs)) = crate::multi::decode_record(record) {
                     f(u, v, weight, &attrs)?;
@@ -481,12 +531,80 @@ fn check_more_memory(held: u128, more: u128, what: std::fmt::Arguments<'_>) -> R
         fits
     });
     if fits {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(no_memory(bytes, what))
     }
-    Err(Error::LimitExceeded(format!(
+}
+
+fn no_memory(bytes: u128, what: std::fmt::Arguments<'_>) -> Error {
+    Error::LimitExceeded(format!(
         "{what} takes {:.1} GB, more than there is memory for",
         bytes as f64 / 1e9
-    )))
+    ))
+}
+
+/// A result of lists whose number can grow exponentially with the graph and is known only when all of
+/// them are found.
+struct Lists<T: Send + 'static> {
+    lists: Large<Vec<Vec<T>>>,
+    /// What the lists are, in errors.
+    what: &'static str,
+    /// The bytes that are held.
+    held: u128,
+    /// The bytes that there was memory for when it was last asked for, less those taken since.
+    room: u128,
+}
+
+impl<T: Send + 'static> Lists<T> {
+    /// The memory asked for at a time: asking takes longer than to add a short list.
+    const STEP: u128 = 1 << 20;
+
+    fn new(what: &'static str) -> Self {
+        Lists {
+            lists: Large::new(Vec::new()),
+            what,
+            held: 0,
+            room: 0,
+        }
+    }
+
+    /// `LimitExceeded` if there is no memory for `list` in addition to those before it.
+    fn push(&mut self, list: Vec<T>) -> Result<()> {
+        let bytes = (size_of_val(&*list) + size_of::<Vec<T>>()) as u128;
+        let (count, name) = (self.lists.len() + 1, self.what);
+        if bytes > self.room {
+            let more = bytes.max(Self::STEP);
+            check_more_memory(
+                self.held,
+                more,
+                format_args!("a list of at least {count} {name}"),
+            )?;
+            self.room = more;
+        }
+        self.lists.try_reserve(1).map_err(|_| {
+            no_memory(
+                self.held + bytes,
+                format_args!("a list of at least {count} {name}"),
+            )
+        })?;
+        self.room -= bytes;
+        self.held += bytes;
+        self.lists.push(list);
+        Ok(())
+    }
+}
+
+impl Lists<usize> {
+    /// The same lists in IDs.
+    fn ids(self, g: &Frozen) -> Result<Vec<Vec<Arc<str>>>> {
+        let mut out = Lists::new(self.what);
+        out.held = self.held;
+        for list in self.lists.iter() {
+            out.push(to_ids(g, list.iter().copied()))?;
+        }
+        Ok(out.lists.into_inner())
+    }
 }
 
 /// [`check_memory`] for a dense matrix with `bytes` in each cell.
@@ -504,6 +622,20 @@ fn square<T: Clone>(n: usize, value: T, count: usize) -> Result<Vec<T>> {
     Ok(vec![value; n * n])
 }
 
+fn duplicate_node(node: &str) -> Error {
+    Error::InvalidArgument(format!("node {node:?} appears more than once"))
+}
+
+fn node_values<T: Copy>(g: &Frozen, pairs: &[(&str, T)]) -> Result<Vec<Option<T>>> {
+    let mut values = vec![None; g.n()];
+    for &(node, value) in pairs {
+        if values[g.index(node)?].replace(value).is_some() {
+            return Err(duplicate_node(node));
+        }
+    }
+    Ok(values)
+}
+
 fn check_positive(name: &str, x: f64) -> Result<()> {
     if x > 0.0 && x.is_finite() {
         Ok(())
@@ -511,5 +643,53 @@ fn check_positive(name: &str, x: f64) -> Result<()> {
         Err(Error::InvalidArgument(format!(
             "{name} must be a positive finite number, got {x}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_node_keys_are_rejected() {
+        let mut g = crate::Graph::undirected();
+        g.add_node("a").unwrap();
+        let s = g.commit("singleton");
+        for (x, y) in [(0, 1), (1, 0)] {
+            let pairs = [("a", x), ("a", y)];
+            assert!(matches!(
+                is_proper_coloring(&s, &pairs),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                max_weight_clique(&s, Some(&[("a", x as u64), ("a", y as u64)])),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+        for (x, y) in [("x", "y"), ("y", "x")] {
+            let labels = [("a", x), ("a", y)];
+            assert!(matches!(
+                harmonic_function(&s, &labels, 1, false),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                local_and_global_consistency(&s, &labels, 0.5, 1, false),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn duplicate_layer_keys_are_rejected() {
+        let mut g = crate::Graph::undirected();
+        g.add_nodes(["a", "b"]).unwrap();
+        let s = g.commit("two nodes");
+        for (x, y) in [("a", "b"), ("b", "a")] {
+            let layers = [(0, vec![x]), (1, vec![]), (0, vec![y])];
+            assert!(matches!(
+                multipartite_layout(&s, &layers, false, 1.0, (0.0, 0.0)),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
     }
 }

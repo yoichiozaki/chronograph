@@ -1,10 +1,10 @@
 # Query language
 
-`cg.query(snapshot, text, params=None)` (Rust `chronograph_core::query`) runs a **read-only
+`cg.query(snapshot, text, params=None, *, max_rows=None)` (Rust `chronograph_core::query`) runs a **read-only
 query** written in a subset of [openCypher](https://opencypher.org/), the language of Neo4j and
 the basis of ISO GQL, on one snapshot. Because a query reads only the snapshot it is given,
 running the same query on `snapshot.as_of(t)` or any other version is time travel.
-`cg.execute(graph, text, params=None)` (Rust `chronograph_core::execute`) runs a statement in
+`cg.execute(graph, text, params=None, *, max_rows=None)` (Rust `chronograph_core::execute`) runs a statement in
 the same language that may also create, change and delete nodes and edges, atomically, on a
 `Graph` workspace: see [changing a workspace](#changing-a-workspace). A graph database does this too;
 what one gains here are [answers that stay up to date](alternatives.md#answers-that-stay-up-to-date) and
@@ -80,9 +80,8 @@ rows of the clauses before it, starting from one empty row.
   removes duplicate rows; `UNION ALL` keeps them. A statement uses one of the two.
 - `query` is read-only: the clauses that change the graph (`CREATE`, `MERGE`, `SET`, `REMOVE`,
   `DELETE`, `FOREACH`) are a `QuerySyntaxError` at the clause that points to `execute`. `//`
-  and `/* */` comments are allowed. Named paths (`p = (a)-->(b)`), procedure calls (`CALL`),
-  pattern comprehensions, `COUNT { }` subqueries and temporal or spatial values are not
-  supported.
+  and `/* */` comments are allowed. Procedure calls (`CALL`), `COUNT { }` subqueries and temporal
+  or spatial values are not supported.
 
 ```python
 rail = cg.query(japan, "MATCH (c:City) OPTIONAL MATCH (c)-[:RAIL]->(d) RETURN c, d ORDER BY c")
@@ -112,7 +111,7 @@ assert places.column("place") == ["Osaka", "Tokyo", "Fuji"]
 | `[p*]`, `[p*2]`, `[p*1..3]`, `[p*..4]`, `[p*0..]` | 1 or more, exactly 2, 1 to 3, up to 4, 0 or more edges; `p` is the list of edges |
 
 A missing lower bound means 1. A lower bound above the upper bound (`*2..1`, `*..0`)
-matches nothing. A variable already bound to a non-null value must hold a relationship to
+matches nothing, and so does a pattern that names one relationship twice. A variable already bound to a non-null value must hold a relationship to
 match a single edge.
 
 Within one `MATCH`, an edge is used at most once (openCypher's relationship isomorphism), so
@@ -128,10 +127,49 @@ before = japan.as_of(2026)
 assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value() == "Osaka"
 ```
 
+### Paths
+
+`p = pattern` names the whole match of a pattern, in `MATCH` and `OPTIONAL MATCH` (where `p` is `null` if nothing matches)
+and in the `CREATE` and `MERGE` of `execute`. `p` must be a new name. A path has nodes and the relationships between them:
+`nodes(p)` and `relationships(p)` list them in the order of the pattern, and `length(p)` is the number of relationships. A
+node alone, `p = (a)`, is a path of length 0. A path is returned as the map
+`{"nodes": [ID, ...], "relationships": [[u, v], ...]}`; a relationship is `[u, v]` as everywhere, also where the path goes
+through it from `v` to `u`.
+
+`shortestPath((a)-[*]->(b))` matches one shortest path from `a` to `b` and `allShortestPaths(...)` all of them, for each
+pair of ends that the rest of the statement leaves open. They stand in `MATCH` and `OPTIONAL MATCH`, with a name or without:
+
+- The pattern in them has exactly one relationship. It may have types, properties, any direction and an upper bound; its
+  least length is 0 or 1. Anything else is a `QuerySyntaxError`.
+- Labels and properties in the pattern restrict the search. `WHERE` goes through the paths that were found, so
+  `WHERE length(p) > 2` keeps those of the shortest paths that are longer than 2, and does not look for longer ones.
+- From a node to itself the shortest path has length 0. It is a match if the pattern allows this length (`[*0..]`), and
+  otherwise there is none.
+- They share no edge with the other patterns of their `MATCH`: a shortest path that uses such an edge is left out, and no longer
+  one takes its place.
+- `shortestPath` takes the same one of several paths every time: the first one that a breadth-first search in the order of IDs
+  finds. The ends come by their distance.
+
+Paths are equal if they have the same nodes and relationships in the same order.
+
+```python
+road = cg.Graph(directed=False)
+road.add_nodes(["a", "b", "c", "d"])
+road.add_edges([("a", "b", 1), ("a", "c", 1), ("b", "d", 1), ("c", "d", 1)])
+square = road.commit("square")
+
+between = "WHERE id(a) = 'a' AND id(d) = 'd'"
+one = cg.query(square, f"MATCH p = shortestPath((a)-[*]-(d)) {between} RETURN p")
+assert one.value() == {"nodes": ["a", "b", "d"], "relationships": [["a", "b"], ["b", "d"]]}
+every = cg.query(square, f"MATCH p = allShortestPaths((a)-[*]-(d)) {between} RETURN nodes(p) AS way, length(p) AS n")
+assert every.rows == ((["a", "b", "d"], 2), (["a", "c", "d"], 2))
+```
+
 ## Expressions
 
-- **Literals**: integers, finite floats, strings in single or double quotes (with `\n`, `\t`, `\\`,
-  `\'`, `\"`, `\uXXXX` escapes), `true`, `false`, `null`, lists `[1, 2]` and maps `{k: 1}`.
+- **Literals**: integers (`31`, `0x1F`, `0o37`), finite floats (`0.5`, `.5`, `1e3`), strings in single or
+  double quotes (with `\n`, `\t`, `\\`, `\'`, `\"`, `\uXXXX` escapes), `true`, `false`, `null`, lists
+  `[1, 2]` and maps `{k: 1}`.
   `$name` is a parameter from `params` (any attribute value, or `None`).
 - **Names** of variables, columns, properties, labels and types are identifiers, or any characters
   between backquotes: `` n.`zip code` AS `Zip code` ``. Double a backquote inside a name.
@@ -141,7 +179,9 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   `<=`, `>`, `>=`; `1 < x < 5` chains), the predicates `IN`, `STARTS WITH`, `ENDS WITH`,
   `CONTAINS` and `IS [NOT] NULL` (applied left to right, as in openCypher: `x IN list IS NULL`
   is `(x IN list) IS NULL` and `a = x IN list` is `a = (x IN list)`), `+` and `-`, `*`, `/` and
-  `%`, unary `+` and `-` on numbers. Integer arithmetic is exact and checked (overflow and division by zero are
+  `%`, `^`, unary `+` and `-` on numbers. `x ^ y` is always a float (`pow` of IEEE 754: `0 ^ 0` is
+  `1.0`, a fractional power of a negative number NaN), goes from the left (`2 ^ 3 ^ 2` is `64.0`) and
+  takes a sign with its number (`-3 ^ 2` is `9.0`). Integer arithmetic is exact and checked (overflow and division by zero are
   errors; `/` truncates); `+` also concatenates strings (with numbers and booleans as text) and
   lists.
 - **Null and logic**: comparisons involving `null` are `null`, `AND`/`OR`/`XOR`/`NOT` use
@@ -158,7 +198,8 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   pair that cannot be compared makes the result `null` (`[1, null] < [1, 2]` is `null`,
   `[1, 2] >= [3, null]` is `false`), and after an equal prefix the shorter list is smaller.
 - **Ordering** (`ORDER BY`, `min`, `max`, grouping, `DISTINCT`): maps, nodes, edges, lists,
-  strings (UTF-8 byte order), booleans, numbers, then `null`; descending reverses it.
+  paths, strings (UTF-8 byte order), booleans, numbers, then `null`; descending reverses it. Paths go by their
+  first node, then by each relationship and the node after it, and the shorter one first.
 - **Conditionals**: `CASE x WHEN v THEN r ... [ELSE d] END` returns the `r` of the first `v`
   equal to `x`, `CASE WHEN condition THEN r ... [ELSE d] END` the `r` of the first condition
   that is `true`; without a match and an `ELSE` the result is `null`.
@@ -166,7 +207,8 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   `[x IN list WHERE p | e]` builds a list from the elements for which `p` is `true` (both parts
   are optional); `all(x IN list WHERE p)`, `any(...)`, `none(...)` and `single(...)` test the
   elements with three-valued logic (`null` when elements for which `p` is `null` decide).
-- **Labels and patterns**: `n:City` (or `n:City:Port`) is whether node `n` has the labels. In
+- **Labels and patterns**: `n:City` (or `n:City:Port`) is whether node `n` has the labels, and
+  `r:ROAD` whether the `type` of relationship `r` is `ROAD` (`null` for `null`). In
   `WHERE` (of a clause, a comprehension or a quantifier), a pattern such as `(a)-[:ROAD]->(b)` or
   `(a)-->()` is whether it has a match for the row; `exists((a)-->(b))` is the same anywhere, and
   `exists(n.key)` whether the property is set. A bare pattern outside `WHERE` is a
@@ -177,6 +219,11 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   variables that are items; the name of any other variable before it is a new variable there.
   Both see the variables of the comprehensions and quantifiers around them:
   `[x IN ns WHERE (x)-->()]`.
+- **Pattern comprehensions**: `[(a)-->(b) WHERE b.x > 1 | b.name]` evaluates the pattern for the row, as a subquery does, and
+  lists the expression after `|` for its matches, in their order (`[]` without a match). `WHERE` is optional and `|` is not. The
+  pattern has at least one relationship, may bring new variables, which exist only between the brackets, and may have a name
+  (`[p = (a)-[*]->() | length(p)]`). It may stand wherever an expression may, in another comprehension too. It has no
+  aggregates: aggregate over its list instead (`size([(a)-->(b) | b])`).
 
 | Functions | |
 |---|---|
@@ -184,24 +231,33 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
 | `weight(r)`, `startNode(r)`, `endNode(r)`, `type(r)` | of a relationship: its weight (a signed integer, see below); endpoints; the `type` attribute |
 | `labels(n)`, `degree(n)`, `in_degree(n)`, `out_degree(n)` | of a node: its labels; neighbors (in plus out if directed) |
 | `properties(x)`, `keys(x)` | of a node, a relationship or a map: attributes as a map; attribute names |
-| `size(x)`, `length(x)` | the elements of a list, the characters of a string or the entries of a map |
+| `size(x)`, `length(x)` | the elements of a list, the characters of a string or the entries of a map; `length` also of a path: its relationships |
+| `nodes(p)`, `relationships(p)` | the nodes and the relationships of a path, as lists |
 | `head(l)`, `last(l)`, `tail(l)` | of a list: the first or last element (`null` if empty); all elements but the first |
 | `reverse(x)` | a list or a string, reversed |
 | `range(a, b[, step])` | a list of integers (see below) |
+| `substring(s, start[, length])`, `left(s, n)`, `right(s, n)` | a part of a string, from position `start` (the first is 0) or from an end; what lies beyond the end is left out, and a negative number is an error |
+| `replace(s, old, new)`, `split(s, by)` | every `old` replaced (an empty one stands between all characters and at both ends); the parts between the separators (an empty one gives the characters) |
 | `coalesce(x, ...)` | the first argument that is not `null` |
 | `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log` | of a number: `abs` keeps its type, `sign` is an integer, the others are floats; `round` takes the nearest integer, ties away from zero |
-| `toInteger`, `toFloat`, `toString`, `toLower`, `toUpper`, `trim` | conversions (see below for which return `null` and which raise) |
+| `log10`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2(y, x)`, `degrees`, `radians`, `haversin`, `pi()`, `e()` | floats, in radians; the same bits on every platform; NaN outside the domain |
+| `toInteger`, `toFloat`, `toString`, `toBoolean`, `toLower`, `toUpper`, `trim`, `ltrim`, `rtrim` | conversions (see below for which return `null` and which raise) |
 | `count(*)`, `count(x)`, `sum`, `avg`, `min`, `max`, `collect` | aggregates (`DISTINCT` allowed: `count(DISTINCT x)`, but not `count(DISTINCT *)`), ignoring `null` |
+| `stDev(x)`, `stDevP(x)`, `percentileDisc(x, p)`, `percentileCont(x, p)` | aggregates of numbers: the standard deviation of a sample and of a population; the value at percentile `p` (see below) |
 
-Function names are case-insensitive. `range(a, b, step)` lists `a`, `a + step`, ... as far as
+Function names are case-insensitive. Positions and lengths in strings count characters. `range(a, b, step)` lists `a`, `a + step`, ... as far as
 `b` inclusive (`step` defaults to 1 and must not be 0); it is empty when `b` lies behind `a` in
 the direction of `step` (`range(2, 1)` and `range(1, 2, -1)` are `[]`). Its arguments must be
 integers (`null` is an error too), and a range of more than 10,000,000 values is an error. `sum`
 adds integers exactly (an integer result outside 64 bits is an error) and returns a float when
 any value is a float; `avg` is the float nearest to the exact mean of its values, whatever their
 order and size (`avg` of `2^62 + 1` and `-2^62` is `0.5`; finite values never give an infinity,
-which only infinities and NaN among the values do). A global aggregate over
-no rows returns one row (`count(*) = 0`, `sum = 0`, `avg`, `min`, `max = null`, `collect = []`).
+which only infinities and NaN among the values do). `stDev` and `stDevP` are computed exactly and
+rounded at the end; they are `0.0` for fewer than two values and NaN if a value is not finite.
+`percentileDisc` is the first value in order with at least the share `p` of the values up to it,
+`percentileCont` a float between the two values next to `p * (n - 1)`. `p` is one number from 0 to 1
+for the whole group (another one is an error, and `null` gives `null`). A global aggregate over
+no rows returns one row (`count(*) = 0`, `sum = 0`, `avg`, `min`, `max` and percentiles `null`, `stDev = 0.0`, `collect = []`).
 Aggregates need the groups of a projection: they are allowed in the items of `RETURN` and `WITH`
 and in their `ORDER BY`, not inside each other, and nowhere else (property maps of patterns,
 `WHERE`, `UNWIND`, `SKIP`, `LIMIT`, comprehensions, the clauses that change the graph). Aggregate
@@ -214,16 +270,17 @@ for larger ones; read those with `Snapshot.weight(u, v)` (Rust `Snapshot::weight
 returns every weight exactly.
 
 Apart from the aggregates, `coalesce` and `range`, every function returns `null` for a `null`
-argument. Only `toInteger` and `toFloat` return `null` for a value they cannot convert; every
-other function raises `InvalidValueError` for an argument of a type it does not take
+argument. Only `toInteger` and `toFloat` return `null` for a value they cannot convert, and `toBoolean` for
+such a string; every other function raises `InvalidValueError` for an argument of a type it does not take
 (`size(5)`, `head('abc')`, `trim(2)`), and `abs` of `-2**63` overflows.
 
 | Conversion | Converts | Returns `null` for | Raises for |
 |---|---|---|---|
-| `toInteger(x)` | integers; floats, truncated toward zero, and numeric strings (`' 42 '`, `'4.7'`, `'1e3'`), truncated on their decimal digits without rounding, if the integer part fits in 64 bits; `true` and `false` to 1 and 0 | `null`, NaN, infinities, floats and strings out of range or not numeric, lists, maps, nodes, relationships | nothing |
-| `toFloat(x)` | integers (to the nearest float), floats, numeric strings (`' 2.5 '`, `'nan'`, `'inf'`) | `null`, booleans, other strings, lists, maps, nodes, relationships | nothing |
-| `toString(x)` | strings, integers, floats (`'1.0'`, `'1e20'`, `'NaN'`), booleans, nodes (their ID) | `null` | lists, maps, relationships |
-| `toLower(x)`, `toUpper(x)`, `trim(x)` | strings | `null` | every other type |
+| `toInteger(x)` | integers; floats, truncated toward zero, and numeric strings (`' 42 '`, `'4.7'`, `'1e3'`), truncated on their decimal digits without rounding, if the integer part fits in 64 bits; `true` and `false` to 1 and 0 | `null`, NaN, infinities, floats and strings out of range or not numeric, lists, maps, nodes, relationships, paths | nothing |
+| `toFloat(x)` | integers (to the nearest float), floats, numeric strings (`' 2.5 '`, `'nan'`, `'inf'`) | `null`, booleans, other strings, lists, maps, nodes, relationships, paths | nothing |
+| `toString(x)` | strings, integers, floats (`'1.0'`, `'1e20'`, `'NaN'`), booleans, nodes (their ID) | `null` | lists, maps, relationships, paths |
+| `toBoolean(x)` | booleans, integers (0 is `false`), `'true'` and `'false'` in any case, with spaces around | `null`, other strings | floats, lists, maps, nodes, relationships, paths |
+| `toLower(x)`, `toUpper(x)`, `trim(x)`, `ltrim(x)`, `rtrim(x)` | strings | `null` | every other type |
 
 ```python
 kinds = cg.query(
@@ -236,6 +293,8 @@ assert kinds.rows == (
     ("Osaka", "city", ["port"], True),
     ("Tokyo", "big", [], True),
 )
+roads = cg.query(japan, "MATCH (n) RETURN n, [(n)-[r:ROAD]->(m) WHERE weight(r) > 0 | m] AS next")
+assert roads.rows == (("Fuji", []), ("Osaka", ["Fuji"]), ("Tokyo", ["Fuji"]))
 ```
 
 ```python
@@ -268,7 +327,7 @@ written, without a comment or `;` that follows them; the names must be distinct,
 `RETURN n.x, n.x` needs an `AS` on one item) and `rows`; iterating yields `{column: value}`
 dicts, `column(name)` one column and `value()` the single value of a one-by-one result. Nodes are
 returned as IDs, edges as `[u, v]` lists (the tail first; the smaller ID first if undirected),
-variable-length relationships as lists of edges.
+variable-length relationships as lists of edges, and [paths](#paths) as maps with their nodes and relationships.
 Without `ORDER BY` rows come in a deterministic order: nodes and neighbors in ID order (an
 undirected pattern on a directed graph merges outgoing and incoming arcs by neighbor ID, the
 outgoing arc first when both exist), groups in order of first appearance, list elements in
@@ -295,7 +354,7 @@ empty snapshot is valid; type errors and overflow are found when a row reaches t
 `Error::InvalidArgument`.
 
 **Limits.** A statement nests at most 128 levels: parentheses, lists, maps, indexes, calls,
-`CASE`, list comprehensions, quantifiers, subqueries, `FOREACH`, `NOT` and signs open a level
+`CASE`, list and pattern comprehensions, quantifiers, subqueries, `FOREACH`, `NOT` and signs open a level
 each, and `.key`, `[i]`, `:Label` and `IS NULL` after an expression put it one level deeper.
 Deeper text is a `QuerySyntaxError` ("nested more than 128 levels deep") at the level that is
 too many. The lists and maps that a statement builds nest at most 128 levels, too
@@ -311,6 +370,34 @@ evaluated by `RETURN`, and the rows after the page are not looked for. So
 `d = 0`, and its cost does not grow with the number of matches after the page. `ORDER BY`,
 `DISTINCT` and aggregates need every row, so with them every row is found and evaluated before
 the page is taken.
+
+**Limiting intermediate rows.** `max_rows` is a nonnegative integer or `None` (no limit).
+It bounds each step separately, not the sum of the steps. Count the rows each clause passes
+on, including matches a later clause discards or skips, and the rows collected for `ORDER BY`,
+aggregation, `DISTINCT` or `UNION` before taking a page or removing duplicates. For each
+variable-length relationship count the paths in its length range, even before testing the
+end node; of `shortestPath` and `allShortestPaths` count the shortest paths they find to any node. The same
+limits apply inside each invocation of a subquery and of a pattern comprehension, whose list has one element for each row
+counted. A search that stops
+early (a full page or a successful `EXISTS`) does not count rows it never produces.
+This is not a limit on candidates examined, list sizes or elapsed time.
+
+Here the page needs one match, but counting needs all three, even though both return one row:
+
+```python
+assert len(cg.query(japan, "MATCH (n) RETURN n LIMIT 1", max_rows=1).rows) == 1
+try:
+    cg.query(japan, "MATCH (n) RETURN count(*)", max_rows=2)
+except cg.LimitExceededError as exc:
+    assert "MATCH" in str(exc) and "max_rows" in str(exc)
+else:
+    raise AssertionError("expected a third match")
+```
+
+`LimitExceededError` names the limit and the clause. `execute` leaves the workspace unchanged.
+For `standing_query` and `query_history` the limit applies afresh on each version. In Rust pass
+`&QueryOptions { max_rows: Some(2) }` as the last argument of `query_with`, `execute_with` or
+`query_history_with`, or use `StandingOptions::new().with_max_rows(Some(2))` with `StandingQuery::build_with`.
 
 Evaluation enumerates matches depth first from each candidate start node, so cost grows with the
 number of partial matches: anchor patterns with selective labels, properties or `WHERE`
@@ -338,6 +425,7 @@ the nodes with a road to Osaka. Lookups change what a statement costs and nothin
 found passes all checks in their order, and the rows, their order and the errors are those of
 trying every node. To that end, a condition that may raise an error, such as `n.pop + 1 > 3`,
 keeps the conditions after it from being used, so write selective ones first.
+[`cg.explain`](slow-queries.md) shows which lookup a query uses, and how many nodes it leaves.
 
 The indexes behind this need no care: there is nothing to create, name or drop. The first
 statement that can use an index builds it, by sorting the values of the attribute (or the labels)
@@ -357,7 +445,7 @@ many items as the graph has nodes, and otherwise asks every node whether it is i
 
 ## Changing a workspace
 
-`cg.execute(graph, text, params=None)` runs a statement on the `Graph` workspace `graph` and
+`cg.execute(graph, text, params=None, *, max_rows=None)` runs a statement on the `Graph` workspace `graph` and
 returns an `ExecuteResult`: a `QueryResult` with the rows of the statement's `RETURN` (none
 without one) and `counters`, an `UpdateCounters` with `nodes_created`, `nodes_deleted`,
 `edges_created`, `edges_deleted`, `properties_set`, `labels_added` and `labels_removed`. The
@@ -402,8 +490,8 @@ order.
   node that the pattern names before it (`MERGE (a:A {k: 1})-[:OF {k: a.k}]->(:B)`), since creating
   something leaves these alone. But it changes how nodes are connected:
   `MERGE (a:A)-[:R {d: out_degree(a)}]->(:B)` would ask for 0, create the relationship, and ask for
-  1 the next time. So a property that uses `degree`, `in_degree`, `out_degree`, a pattern predicate
-  or an `EXISTS` subquery is an error before the statement runs, whatever the graph. Compute the
+  1 the next time. So a property that uses `degree`, `in_degree`, `out_degree`, a pattern predicate,
+  an `EXISTS` subquery or a pattern comprehension is an error before the statement runs, whatever the graph. Compute the
   value before the clause if the statement does not change it, as in
   `MATCH (h:Hub) WITH h, degree(h) AS d MERGE (:Report {hub: id(h), roads: d})`, or set it
   afterwards: `MERGE (a:A)-[r:R]->(:B) ON CREATE SET r.d = out_degree(a)`. A `SET` may change what
@@ -423,13 +511,14 @@ order.
 - `DELETE` deletes the nodes and relationships its expressions give, at once; `null` is ignored.
   An expression may also give a list of them, with lists in it too, such as a collected one
   (`WITH collect(n) AS ns DETACH DELETE ns`) or the trail of a variable-length relationship
-  (`MATCH ()-[p*2]->() DELETE p`); openCypher takes only single elements and paths. One whose form
+  (`MATCH ()-[p*2]->() DELETE p`); a path (`MATCH p = ()-->() DELETE p`)
+  stands for its nodes and relationships. openCypher takes only single elements and paths. One whose form
   shows that it never gives an element, like `1 + 1`, is an error whether or not a row reaches it,
   and so is a list that is written with anything else in it, like `[n, 1]`. Where an expression takes
   a part of a list (`head(l)`, `l[..2]`, `[x IN l WHERE x <> 1]`), only that part counts. A node that
   still has a relationship that the clause does not delete is an error unless the clause is
   `DETACH DELETE`, which deletes the node's relationships too. Afterwards every reference to a
-  deleted element in the rows, in lists and maps too, is `null`, and stays so if a relationship is
+  deleted element in the rows, in lists and maps too, is `null`, as is a path with a deleted element, and stays so if a relationship is
   created again between the same nodes.
 - `FOREACH (x IN list | clauses)` runs its clauses, which must change the graph, once per
   element of each row's list, in order. What an iteration deletes is `null` in the later ones, in
@@ -539,14 +628,15 @@ simple graph has; `GraphKindError` for relationship updates in a multigraph. Cal
 ## Standing queries
 
 A query that is asked again on every version can be registered once:
-`cg.standing_query(snapshot, text, params=None, *, policy="conservative")` returns a
+`cg.standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)` returns a
 `StandingQuery` whose `at(target)` evaluates only the matches that involve changed elements and
 whose `result` always equals `query` on the version; `changes(other)` and `timeline(versions)`
 list the rows that appeared and disappeared. Every clause that reads is maintained; queries with a
-pattern predicate or an `EXISTS` subquery are evaluated from scratch on every version. See
+pattern predicate, an `EXISTS` subquery, a named path, `shortestPath`, `allShortestPaths` or a pattern
+comprehension are evaluated from scratch on every version. See
 [standing queries](standing-queries.md).
 
-`cg.query_history(snapshot, text, params=None, *, since=None)` looks back instead: every row that the query
+`cg.query_history(snapshot, text, params=None, *, since=None, max_rows=None)` looks back instead: every row that the query
 has had along the history of `snapshot`, with the versions in which it came and went
 ([details](standing-queries.md#what-a-query-has-returned-query_history)).
 
@@ -556,26 +646,28 @@ The [openCypher Technology Compatibility Kit](https://github.com/opencypher/open
 (TCK) defines the language by scenarios: a graph, a query, and the expected rows, side effects
 or error. [`tests/data/tck`](../crates/chronograph-core/tests/data/tck/README.md) of the core crate
 vendors, unmodified and with their Apache-2.0
-license and notice, the 75 feature files of the clauses this page describes (`CREATE`,
-`MERGE`, `SET`, `REMOVE`, `DELETE`, `UNWIND`, `WITH`, `UNION`, `OPTIONAL MATCH`) and of
-conditional, quantifier, list comprehension, pattern predicate and existential subquery
-expressions: 637 scenarios (1,359 cases once scenario outlines are expanded), which
+license and notice, the 185 feature files of the clauses this page describes (`MATCH`, `RETURN`,
+`WITH`, their `WHERE`, `ORDER BY`, `SKIP` and `LIMIT`, `UNWIND`, `UNION`, `CREATE`, `MERGE`, `SET`,
+`REMOVE`, `DELETE`) and of literals, lists, maps, strings, mathematics, comparisons, precedence,
+conversions, aggregation, `CASE`, quantifiers, paths, pattern predicates, pattern
+comprehensions and existential subqueries: 1,355 scenarios (2,556 cases once scenario outlines are expanded), which
 `cargo test -p chronograph-core --test tck` runs against `execute`. A scenario that expects an
 error passes only with that error, raised in the phase the TCK names: an error of compile time
-before the statement runs, even when no row reaches the clause. 535 pass. The other 102 are
+before the statement runs, even when no row reaches the clause. 1,255 pass. The other 100 are
 listed with their reasons in [`exclusions.txt`](../crates/chronograph-core/tests/data/tck/exclusions.txt), and the
 runner fails when a listed scenario passes, or fails for another reason, or another one fails:
 
 | Reason | Scenarios |
 |---|---|
 | temporal values (`date()`, `datetime()`, durations) are not supported | 31 |
-| named paths and path values (`p = ...`) are not supported | 25 |
-| `rand()` is not supported (results depend only on the graph and the parameters) | 19 |
-| a simple graph holds one relationship per pair and direction (a second one is `EdgeExistsError`) | 9 |
+| `rand()` is not supported (results depend only on the graph and the parameters) | 21 |
+| a simple graph holds one relationship per pair and direction (a second one is `EdgeExistsError`) | 12 |
 | labels and types are attributes, so `keys()` and `properties()` list them; attributes may hold maps | 9 |
-| the grouping rules above accept expressions that the TCK rejects | 4 |
-| type errors are raised when a row reaches the expression, not before the statement runs | 4 |
-| `split()` is not supported | 1 |
+| type errors are raised when a row reaches the expression, not before the statement runs | 13 |
+| the grouping rules above accept expressions that the TCK rejects | 6 |
+| a deleted element is `null` from then on, its type and its properties too | 4 |
+| `toInteger` and `toFloat` give `null` for what they cannot convert, and `toString` the ID of a node | 3 |
+| a pattern that names one relationship twice matches nothing instead of being an error | 1 |
 
 A scenario tests one rule. How rules work together is tested with random queries: a second interpreter does what this page
 says, with nested loops and nothing else, and [must give the same rows](verification.md#test-inventory)

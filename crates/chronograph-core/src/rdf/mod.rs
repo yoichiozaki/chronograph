@@ -72,8 +72,8 @@
 //! §5.2; language tags must be well-formed (BCP 47) and are stored in lower case. Errors carry the
 //! line, column and byte offset ([`Error::RdfSyntax`]). Nesting of triple terms deeper than
 //! [`MAX_NESTING`] levels is rejected. Empty named graphs are not represented (a dataset is a set
-//! of quads). JSON-LD 1.1 reads a whole document and writes expanded form; see [`jsonld`] for
-//! offline contexts, options and the limits of this syntax. Generalized RDF (literals as subjects)
+//! of quads). JSON-LD 1.1 reads a whole document and writes expanded form by default; see [`jsonld`]
+//! for compaction, offline contexts and the limits of this syntax. Generalized RDF (literals as subjects)
 //! is not supported.
 
 pub(crate) mod annotations;
@@ -93,8 +93,10 @@ mod term;
 mod turtle;
 mod view;
 mod writer;
-mod xml;
+pub(crate) mod xml;
 pub mod xsd;
+
+use std::sync::{Arc, Mutex};
 
 use crate::bulk::Content;
 use crate::error::{Error, Result};
@@ -187,6 +189,123 @@ impl Format {
     }
 }
 
+/// Why a reader left out a statement instead of rejecting the document.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DropReason {
+    /// A JSON-LD property has no IRI mapping.
+    UnmappedProperty,
+    /// A JSON-LD value is null, other than an explicit JSON literal.
+    NullValue,
+    /// A JSON-LD value, list or node reference has no property to attach to.
+    FreeFloating,
+    /// A JSON-LD IRI remains relative after expansion.
+    RelativeIri,
+    /// A JSON-LD name is not a well-formed IRI.
+    InvalidIri,
+    /// RDF does not allow a blank node as a predicate.
+    BlankPredicate,
+    /// A language tag is ill-formed.
+    InvalidLanguage,
+    /// The RDF/XML version in scope does not recognize this `rdf:parseType`.
+    UnknownParseType,
+}
+
+impl DropReason {
+    /// Stable spelling used by the bindings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnmappedProperty => "unmapped_property",
+            Self::NullValue => "null_value",
+            Self::FreeFloating => "free_floating",
+            Self::RelativeIri => "relative_iri",
+            Self::InvalidIri => "invalid_iri",
+            Self::BlankPredicate => "blank_predicate",
+            Self::InvalidLanguage => "invalid_language",
+            Self::UnknownParseType => "unknown_parse_type",
+        }
+    }
+}
+
+/// A statement or input value omitted by a reader, at the same position as a syntax error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DroppedStatement {
+    /// Why the reader omitted it.
+    pub reason: DropReason,
+    /// The name or value concerned.
+    pub value: String,
+    /// One-based line.
+    pub line: usize,
+    /// One-based character column.
+    pub column: usize,
+    /// Zero-based byte offset.
+    pub offset: usize,
+}
+
+#[derive(Debug, Default)]
+struct Report {
+    count: usize,
+    entries: Vec<DroppedStatement>,
+}
+
+/// Collect omissions with `Dropped::default()` or reject the first with [`Dropped::error`].
+/// Clones share one report. Use a fresh collector for each document.
+#[derive(Clone, Debug, Default)]
+pub struct Dropped {
+    report: Arc<Mutex<Report>>,
+    reject: bool,
+}
+
+impl PartialEq for Dropped {
+    fn eq(&self, other: &Self) -> bool {
+        self.reject == other.reject && Arc::ptr_eq(&self.report, &other.report)
+    }
+}
+
+impl Eq for Dropped {}
+
+impl Dropped {
+    /// Return an RDF syntax error instead of silently omitting a statement.
+    pub fn error() -> Self {
+        Self {
+            reject: true,
+            ..Self::default()
+        }
+    }
+
+    /// Total number of omissions, including those beyond the reporting limit.
+    pub fn count(&self) -> usize {
+        self.report.lock().unwrap().count
+    }
+
+    /// The first hundred omissions in processing order.
+    pub fn entries(&self) -> Vec<DroppedStatement> {
+        self.report.lock().unwrap().entries.clone()
+    }
+
+    fn record(&self, text: &str, offset: usize, reason: DropReason, value: &str) -> Result<()> {
+        if self.reject {
+            return Err(lex::syntax_error(
+                text,
+                offset,
+                format!("dropped {}: {value:?}", reason.as_str()),
+            ));
+        }
+        let mut report = self.report.lock().unwrap();
+        report.count += 1;
+        if report.count <= 100 {
+            let (line, column) = lex::position(text, offset);
+            report.entries.push(DroppedStatement {
+                reason,
+                value: value.to_owned(),
+                line,
+                column,
+                offset,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Options of [`parse`], [`load_into`] and [`append_into`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParseOptions {
@@ -195,6 +314,32 @@ pub struct ParseOptions {
     /// The work limit of the canonicalization that labels blank nodes (see
     /// [`default_work_limit`]; `None` for the default).
     pub work_limit: Option<u64>,
+    /// Collect or reject omissions in JSON-LD and RDF/XML. `None` ignores them.
+    pub dropped: Option<Dropped>,
+}
+
+impl ParseOptions {
+    /// Like [`parse_quads`], with the base and omission policy of these options.
+    pub fn parse_quads(
+        &self,
+        text: &str,
+        format: Format,
+        sink: impl FnMut(Quad) -> Result<()>,
+    ) -> Result<()> {
+        read_quads(
+            text,
+            format,
+            self.base.as_deref(),
+            self.dropped.as_ref(),
+            None,
+            sink,
+        )
+    }
+
+    /// Like [`parse_dataset`], with the base and omission policy of these options.
+    pub fn parse_dataset(&self, text: &str, format: Format) -> Result<Dataset> {
+        read_dataset(text, format, self.base.as_deref(), self.dropped.as_ref())
+    }
 }
 
 /// Checks that `bytes` are UTF-8 (an `RdfSyntax` error with the position of the first invalid
@@ -209,10 +354,31 @@ pub fn decode(bytes: &[u8]) -> Result<&str> {
 /// `base` resolves relative references in Turtle, TriG, RDF/XML and JSON-LD. JSON-LD is the
 /// exception to streaming: it expands a whole document and delivers the dataset's distinct, sorted
 /// quads.
-pub fn parse_quads<F>(text: &str, format: Format, base: Option<&str>, mut sink: F) -> Result<()>
+pub fn parse_quads<F>(text: &str, format: Format, base: Option<&str>, sink: F) -> Result<()>
 where
     F: FnMut(Quad) -> Result<()>,
 {
+    read_quads(text, format, base, None, None, sink)
+}
+
+/// The prefixes that a document declares, with their namespaces as the parser resolves them: the directives of
+/// Turtle and TriG, the `xmlns` attributes of RDF/XML, and the terms of a JSON-LD context that are prefixes.
+/// Of several declarations of a prefix the first one counts. What [`Prefixes`] cannot hold is left out, such as a
+/// name that Turtle does not allow. The document is read to its end, and an error in it is one here.
+pub fn declared_prefixes(text: &str, format: Format, base: Option<&str>) -> Result<Prefixes> {
+    let mut found = Prefixes::new();
+    read_quads(text, format, base, None, Some(&mut found), |_| Ok(()))?;
+    Ok(found)
+}
+
+fn read_quads(
+    text: &str,
+    format: Format,
+    base: Option<&str>,
+    dropped: Option<&Dropped>,
+    declared: Option<&mut Prefixes>,
+    mut sink: impl FnMut(Quad) -> Result<()>,
+) -> Result<()> {
     if let Some(b) = base {
         iri::check_absolute(b)?;
     }
@@ -220,12 +386,12 @@ where
     match format {
         Format::NTriples => ntriples::parse(text, false, &mut iris, sink),
         Format::NQuads => ntriples::parse(text, true, &mut iris, sink),
-        Format::Turtle => turtle::parse(text, false, base, &mut iris, sink),
-        Format::TriG => turtle::parse(text, true, base, &mut iris, sink),
-        Format::RdfXml => rdfxml::parse(text, base, &mut iris, sink),
+        Format::Turtle => turtle::parse(text, false, base, declared, &mut iris, sink),
+        Format::TriG => turtle::parse(text, true, base, declared, &mut iris, sink),
+        Format::RdfXml => rdfxml::parse(text, base, dropped, declared, &mut iris, sink),
         Format::JsonLd => {
             for quad in jsonld::Options::default()
-                .parse_dataset(text, base)?
+                .read_dataset(text, base, dropped, declared)?
                 .quads()
             {
                 crate::cancel::poll();
@@ -239,11 +405,20 @@ where
 /// Parses a document into a dataset, keeping the document's blank node labels (see
 /// [`parse_quads`]).
 pub fn parse_dataset(text: &str, format: Format, base: Option<&str>) -> Result<Dataset> {
+    read_dataset(text, format, base, None)
+}
+
+fn read_dataset(
+    text: &str,
+    format: Format,
+    base: Option<&str>,
+    dropped: Option<&Dropped>,
+) -> Result<Dataset> {
     if format == Format::JsonLd {
-        return jsonld::Options::default().parse_dataset(text, base);
+        return jsonld::Options::default().read_dataset(text, base, dropped, None);
     }
     let mut quads = Vec::new();
-    parse_quads(text, format, base, |q| {
+    read_quads(text, format, base, dropped, None, |q| {
         quads.push(q);
         Ok(())
     })?;
@@ -280,17 +455,19 @@ pub fn from_dataset(dataset: &Dataset, work_limit: Option<u64>, message: &str) -
     Ok(g.commit(message))
 }
 
-/// Makes `dataset` the content of a workspace, changing only what differs. All or nothing.
-fn replace_dataset(
+/// Like [`load_into`] after parsing, so the caller can inspect omissions before importing.
+pub fn replace_dataset(
     graph: &mut Graph,
     dataset: impl std::borrow::Borrow<Dataset>,
     work_limit: Option<u64>,
 ) -> Result<()> {
+    mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let content = content_of(dataset, work_limit)?;
     if graph.node_count() == 0 {
         return graph.fill(content);
     }
-    mapping::replace_content(graph, &content)
+    // (What it has read is released before the changes count: until then they can be stopped.)
+    graph.transaction(move |g| mapping::replace_content(g, &content))
 }
 
 /// Replaces the working state of `graph` (a directed multigraph) with the content of a
@@ -304,7 +481,7 @@ pub fn load_into(
     options: &ParseOptions,
 ) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
-    let dataset = parse_dataset(text, format, options.base.as_deref())?;
+    let dataset = options.parse_dataset(text, format)?;
     replace_dataset(graph, dataset, options.work_limit)
 }
 
@@ -347,15 +524,17 @@ pub fn append_into(
     options: &ParseOptions,
 ) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
-    let document = parse_dataset(text, format, options.base.as_deref())?;
+    let document = options.parse_dataset(text, format)?;
     append_dataset(graph, document, options.work_limit)
 }
 
-fn append_dataset(graph: &mut Graph, document: Dataset, work_limit: Option<u64>) -> Result<()> {
+/// Like [`append_into`] after parsing, so the caller can inspect omissions before importing.
+pub fn append_dataset(graph: &mut Graph, document: Dataset, work_limit: Option<u64>) -> Result<()> {
+    mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     if graph.node_count() == 0 {
         return replace_dataset(graph, document, work_limit);
     }
-    crate::sparql::append(graph, &document, work_limit)
+    graph.transaction(move |g| crate::sparql::append(g, &document, work_limit))
 }
 
 /// The dataset a snapshot holds (annotations unfolded into blank reifiers). See the

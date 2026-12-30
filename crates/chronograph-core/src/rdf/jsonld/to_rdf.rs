@@ -10,7 +10,9 @@ use super::super::{
 };
 use super::expand::{Item, Node, ValueObject};
 use super::json::{self, Value};
-use super::{I18N, Processor, RDF_DIRECTION, RDF_JSON, RDF_LANGUAGE, RDF_VALUE, RdfDirection};
+use super::{
+    DropReason, I18N, Processor, RDF_DIRECTION, RDF_JSON, RDF_LANGUAGE, RDF_VALUE, RdfDirection,
+};
 use crate::{Result, cancel};
 
 pub(super) fn convert(processor: &Processor<'_>, nodes: Vec<Item>) -> Result<Dataset> {
@@ -35,7 +37,7 @@ fn collect_labels<'a>(items: &'a [Item], labels: &mut BTreeSet<&'a str>) {
         cancel::poll();
         match item {
             Item::Node(node) => {
-                for id in node.id.iter().chain(&node.types) {
+                for (id, _) in node.id.iter().chain(&node.types) {
                     cancel::poll();
                     if let Some(label) = id.strip_prefix("_:") {
                         labels.insert(label);
@@ -49,7 +51,7 @@ fn collect_labels<'a>(items: &'a [Item], labels: &mut BTreeSet<&'a str>) {
                     collect_labels(&property.values, labels);
                 }
             }
-            Item::List(items) => collect_labels(items, labels),
+            Item::List(items, _) => collect_labels(items, labels),
             Item::Value(_) => {}
         }
     }
@@ -108,19 +110,34 @@ impl<'a> Builder<'a, '_> {
         iri::is_absolute(value).then(|| Iri::unchecked(self.iris.intern(value)))
     }
 
-    fn resource(&mut self, name: &'a str) -> Option<Term> {
+    fn rejected_iri(&self, at: usize, name: &str) -> Result<()> {
+        let reason = if name.starts_with("_:") {
+            DropReason::BlankPredicate
+        } else if iri::is_reference(name) {
+            DropReason::RelativeIri
+        } else {
+            DropReason::InvalidIri
+        };
+        self.processor.drop_statement(at, reason, name)
+    }
+
+    fn resource(&mut self, name: &'a str, at: usize) -> Result<Option<Term>> {
         let Some(label) = name.strip_prefix("_:") else {
-            return self.iri(name).map(Term::Iri);
+            let term = self.iri(name).map(Term::Iri);
+            if term.is_none() {
+                self.rejected_iri(at, name)?;
+            }
+            return Ok(term);
         };
         if is_blank_node_label(label) {
-            return Some(Term::blank_unchecked(label.into()));
+            return Ok(Some(Term::blank_unchecked(label.into())));
         }
         if let Some(term) = self.renamed.get(label) {
-            return Some(term.clone());
+            return Ok(Some(term.clone()));
         }
         let term = self.blank();
         self.renamed.insert(label, term.clone());
-        Some(term)
+        Ok(Some(term))
     }
 
     fn emit(
@@ -147,8 +164,10 @@ impl<'a> Builder<'a, '_> {
     /// The nodes of a graph. A list that belongs to nothing goes with everything in it.
     fn nodes(&mut self, items: &'a [Item], graph: Option<&Term>) -> Result<()> {
         for item in items {
-            if let Item::Node(node) = item {
-                self.node(node, graph)?;
+            match item {
+                Item::Node(node) => drop(self.node(node, graph)?),
+                Item::Value(value) => self.processor.free_floating(&value.value)?,
+                Item::List(..) => {}
             }
         }
         Ok(())
@@ -160,7 +179,7 @@ impl<'a> Builder<'a, '_> {
         for item in values {
             match item {
                 Item::Node(node) => drop(self.node(node, graph)?),
-                Item::List(items) => self.embedded(items, graph)?,
+                Item::List(items, _) => self.embedded(items, graph)?,
                 Item::Value(_) => {}
             }
         }
@@ -171,7 +190,7 @@ impl<'a> Builder<'a, '_> {
         cancel::poll();
         let subject = match &node.id {
             None => Some(self.blank()),
-            Some(id) => self.resource(id),
+            Some((id, at)) => self.resource(id, *at)?,
         };
         if let Some((s, index)) = subject.as_ref().zip(node.index.as_deref()) {
             self.processor.spend(key_size(graph, s))?;
@@ -186,16 +205,16 @@ impl<'a> Builder<'a, '_> {
         }
         if let Some(named) = &node.graph {
             let name = match (&subject, &node.id) {
-                (None, Some(id)) => Some(Term::iri_unchecked(id.as_str().into())),
+                (None, Some((id, _))) => Some(Term::iri_unchecked(id.as_str().into())),
                 _ => subject.clone(),
             };
             let outer = std::mem::replace(&mut self.is_left_out, subject.is_none());
             self.nodes(named, name.as_ref())?;
             self.is_left_out = outer;
         }
-        for ty in &node.types {
+        for (ty, at) in &node.types {
             cancel::poll();
-            if let Some((s, object)) = subject.as_ref().zip(self.resource(ty)) {
+            if let Some((s, object)) = subject.as_ref().zip(self.resource(ty, *at)?) {
                 let predicate = Iri::unchecked(self.iris.intern(RDF_TYPE));
                 self.emit(graph, s, predicate, object)?;
             }
@@ -204,6 +223,9 @@ impl<'a> Builder<'a, '_> {
         for property in &node.properties {
             cancel::poll();
             let Some((s, predicate)) = subject.as_ref().zip(self.iri(&property.name)) else {
+                if subject.is_some() && !property.values.is_empty() {
+                    self.rejected_iri(property.at, &property.name)?;
+                }
                 self.embedded(&property.values, graph)?;
                 continue;
             };
@@ -247,7 +269,7 @@ impl<'a> Builder<'a, '_> {
         match item {
             Item::Node(node) => self.node(node, graph),
             Item::Value(value) => self.value(value, graph),
-            Item::List(items) => {
+            Item::List(items, _) => {
                 let nil = Term::iri_unchecked(self.iris.intern(RDF_NIL));
                 if items.is_empty() {
                     return Ok(Some(nil));
@@ -281,7 +303,9 @@ impl<'a> Builder<'a, '_> {
                 .saturating_add(language.map_or(0, str::len))
                 .saturating_add(v.value.size),
         )?;
-        if language.is_some_and(|lang| !is_language_tag(lang)) {
+        if let Some(lang) = language.filter(|lang| !is_language_tag(lang)) {
+            self.processor
+                .drop_statement(v.language_at, DropReason::InvalidLanguage, lang)?;
             return Ok(None);
         }
         let raw;
@@ -345,6 +369,7 @@ impl<'a> Builder<'a, '_> {
             _ => {
                 let datatype = ty.unwrap_or(default);
                 if !iri::is_absolute(datatype) {
+                    self.rejected_iri(v.value.at, datatype)?;
                     return Ok(None);
                 }
                 Literal::typed(text, datatype)

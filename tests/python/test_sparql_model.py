@@ -19,6 +19,7 @@ from _sparql_model import Dataset, Generator, Model, TooMuch, position, write_da
 from chronograph import rdf, sparql
 
 Rows = collections.Counter[tuple[Any, ...]]
+TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 
 
 def stored(text: str) -> tuple[cg.Snapshot, Dataset]:
@@ -218,6 +219,92 @@ class AgainstTheRecommendation(unittest.TestCase):
             kinds["solutions" if want else "none"] += 1
         self.assertGreater(kinds["solutions"], sum(kinds.values()) // 5, kinds)
         self.assertLess(kinds["too much"], sum(kinds.values()) // 20, kinds)
+
+    def test_plans_count_what_the_model_counts(self) -> None:
+        compared = 0
+        for seed in seeds(300):
+            rng = random.Random(seed)
+            generator = Generator(rng)
+            snapshot, data = stored(write_dataset(generator.dataset()))
+            facts = [f for f in sorted(data.get(None, ())) if not any(t.startswith(("_:", '"', "<<")) for t in f)]
+            if facts:
+                # Patterns that some triples fit, with variables that they may share.
+                patterns: dict[str, Any] = {}
+                for _ in range(3):
+                    terms = [
+                        ("var", rng.choice("xyz")) if rng.random() < 0.6 else ("const", t) for t in rng.choice(facts)
+                    ]
+                    patterns[" ".join(f"?{t}" if kind == "var" else f"<{t}>" for kind, t in terms)] = terms
+                plan = sparql.explain(snapshot, f"SELECT * {{ {' . '.join(patterns)} }}", run=True)
+                steps = [step for step in plan.steps if step.kind == "triple"]
+                self.assertEqual({step.part.replace(" a ", f" <{TYPE}> ") for step in steps}, {*patterns})
+                model, ordered = Model(data), []
+                for step in steps:
+                    ordered.append(patterns[step.part.replace(" a ", f" <{TYPE}> ")])
+                    want = len(model.pattern(("triples", ordered), None))
+                    self.assertEqual(step.rows, want, f"seed {seed}\n{plan}")
+                    compared += want > 0
+                    if want == 0:
+                        break
+                if steps[0].access == "all triples":
+                    self.assertEqual(steps[0].tried, len(data[None]), f"seed {seed}\n{plan}")
+
+            text = write_query(generator.query())
+            before = answer(snapshot, text, {})
+            planned, counted = sparql.explain(snapshot, text), sparql.explain(snapshot, text, run=True)
+            self.assertEqual(counted.steps[-1].rows, len(before[1]), f"seed {seed}\n{text}\n{counted}")
+            # What explaining needed is not there for the queries after it.
+            self.assertEqual(answer(snapshot, text, {}), before, f"seed {seed}\n{text}")
+            self.assertEqual(sparql.explain(snapshot, text), planned, f"seed {seed}\n{text}")
+        self.assertGreater(compared, len(seeds(300)) // 2)
+
+    def test_update_parameters_reuse_workspace_blank_nodes_in_triple_terms(self) -> None:
+        snapshot = rdf.parse("_:b <urn:p> <urn:o> .", "turtle")
+        node = rdf.triples(snapshot)[0].subject
+        term = rdf.triple_term(node, "urn:p", "urn:o")
+        work = snapshot.branch()
+        result = sparql.update(
+            work,
+            """INSERT DATA { ?node <urn:says> ?term } ;
+               DELETE DATA { ?node <urn:p> <urn:o> } ;
+               INSERT { ?node <urn:also> ?term } WHERE { ?node <urn:says> ?term }""",
+            params={"node": node, "term": term},
+        )
+        self.assertEqual(result, sparql.UpdateResult(3, 1, 2))
+        expected = rdf.parse(
+            "_:b <urn:says> <<( _:b <urn:p> <urn:o> )>> ; <urn:also> <<( _:b <urn:p> <urn:o> )>> .", "turtle"
+        )
+        self.assertEqual(work.commit().content_digest(), expected.content_digest())
+
+    def test_update_parameters_against_written_terms(self) -> None:
+        operations = [
+            "INSERT DATA {{ GRAPH {g} {{ {s} {p} {o} }} }}",
+            "DELETE DATA {{ GRAPH {g} {{ {s} {p} {o} }} }}",
+            "INSERT DATA {{ {s} {p} {n} }}",
+            "DELETE WHERE {{ {s} {p} ?x }}",
+            "WITH {g} DELETE {{ {s} {p} ?x }} INSERT {{ {s} {p} {n} }} WHERE {{ {s} {p} ?x }}",
+            "INSERT {{ ?x {p} {o} }} USING {g} WHERE {{ ?x {p} ?y FILTER(?y != {n}) }}",
+            "COPY SILENT GRAPH {g} TO DEFAULT",
+            "CLEAR SILENT GRAPH {g}",
+        ]
+        for seed in seeds(250):
+            rng = random.Random(seed)
+            generator = Generator(rng)
+            snapshot = rdf.parse(write_dataset(generator.dataset()), "nquads")
+            params = {
+                "g": rng.choice(["http://ex/g1", "http://ex/g2"]),
+                "s": rng.choice(generator.nodes),
+                "p": rng.choice(generator.predicates),
+                "o": rng.choice([*generator.nodes, *generator.literals, rdf.literal('"; DROP ALL; #')]),
+            }
+            n = rng.randrange(10)
+            request = " ; ".join(rng.choices(operations, k=rng.randint(2, 6)))
+            variables = request.format(**{name: f"?{name}" for name in params}, n="?n")
+            terms = request.format(**{name: write_term(value) for name, value in params.items()}, n=str(n))
+            got, want = snapshot.branch(), snapshot.branch()
+            context = f"seed {seed}\n{variables}\n{terms}"
+            self.assertEqual(sparql.update(got, variables, {**params, "?n": n}), sparql.update(want, terms), context)
+            self.assertEqual(got.commit().content_digest(), want.commit().content_digest(), context)
 
     def test_standing_queries_follow_random_histories(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()

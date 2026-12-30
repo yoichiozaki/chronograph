@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use super::lists::contains;
 use super::syntax::{BinOp, MAX_DEPTH};
+use crate::algorithms::portable::{pow, times_pow2};
 use crate::attrs::{Attrs, Value};
-use crate::bigint::BigInt;
+use crate::bigint::{BigInt, ratio_to_f64};
 use crate::cancel::poll_by;
 use crate::error::{Error, Result};
 use crate::rational::Rational;
@@ -28,6 +29,28 @@ pub(crate) enum V {
     Map(Shared<BTreeMap<Arc<str>, V>>),
     Node(u32),
     Edge(u32, u32),
+    Path(Shared<Trail>),
+}
+
+/// A path: its nodes in the order of travel, and the edges between each and the next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Trail {
+    pub(crate) nodes: Vec<u32>,
+    pub(crate) edges: Vec<(u32, u32)>,
+}
+
+impl Trail {
+    /// The path from the node `start` along `edges`, each of which has the node before it as an end.
+    pub(crate) fn new(start: u32, edges: Vec<(u32, u32)>) -> Self {
+        let mut nodes = Vec::with_capacity(edges.len() + 1);
+        nodes.push(start);
+        let mut at = start;
+        for &(tail, head) in &edges {
+            at = if tail == at { head } else { tail };
+            nodes.push(at);
+        }
+        Trail { nodes, edges }
+    }
 }
 
 /// A list or a map, which a copy of the value does not copy: every row that a clause makes of one
@@ -157,6 +180,7 @@ impl V {
             V::Map(_) => "map",
             V::Node(_) => "node",
             V::Edge(..) => "relationship",
+            V::Path(_) => "path",
         }
     }
 
@@ -172,6 +196,7 @@ impl V {
     pub(crate) fn polls(&self) -> usize {
         match self {
             V::List(items) => items.len() / 8,
+            V::Path(path) => path.nodes.len() / 8,
             _ => 0,
         }
     }
@@ -186,11 +211,13 @@ impl V {
         }
     }
 
-    /// The levels of lists and maps in the value.
+    /// The levels of lists and maps in the value. (A path is returned as a map with a list of its
+    /// relationships.)
     pub(crate) fn depth(&self) -> usize {
         let deepest = match self {
             V::List(items) => items.iter().map(V::depth).max(),
             V::Map(map) => map.values().map(V::depth).max(),
+            V::Path(_) => return 2,
             _ => return 0,
         };
         1 + deepest.unwrap_or(0)
@@ -209,8 +236,8 @@ impl V {
         }
     }
 
-    /// The value as an attribute value: `None` for a node, a relationship or a list or map
-    /// holding one (they cannot be stored).
+    /// The value as an attribute value: `None` for a node, a relationship, a path or a list
+    /// or map holding one (they cannot be stored).
     pub(crate) fn to_attr(&self) -> Option<Value> {
         Some(match self {
             V::Null => Value::Null,
@@ -229,7 +256,7 @@ impl V {
                     .map(|(k, v)| Some((k.clone(), v.to_attr()?)))
                     .collect::<Option<Attrs>>()?,
             )),
-            V::Node(_) | V::Edge(..) => return None,
+            V::Node(_) | V::Edge(..) | V::Path(_) => return None,
         })
     }
 }
@@ -356,6 +383,55 @@ pub(crate) fn mean(values: &[V]) -> Option<f64> {
     Rational::new(total, count).ok().map(|mean| mean.to_f64())
 }
 
+/// The standard deviation of numbers around their mean, the sum of the squares divided by one
+/// less than their number for `freedom` 1 (a sample) and by their number for 0. Computed exactly
+/// and rounded at the end, so that it does not depend on the order. 0 for fewer than two values,
+/// NaN if one is not finite.
+pub(crate) fn deviation(values: &[V], freedom: usize) -> f64 {
+    // The sums of m and of both halves of m^2 for the values m * 2^e, by e, as in `mean`.
+    let mut sums: BTreeMap<i64, (i128, u128, u128)> = BTreeMap::new();
+    for v in values {
+        let (m, e) = match v {
+            V::Int(i) => (*i, 0),
+            V::Float(x) if x.is_finite() => scaled(*x),
+            V::Float(_) => return f64::NAN,
+            _ => unreachable!("numbers only"),
+        };
+        let square = u128::from(m.unsigned_abs()).pow(2);
+        let (sum, high, low) = sums.entry(e).or_default();
+        *sum += i128::from(m);
+        *high += square >> 64;
+        *low += square & u128::from(u64::MAX);
+    }
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let least = sums.keys().next().copied().unwrap_or(0);
+    let (mut sum, mut squares) = (BigInt::zero(), BigInt::zero());
+    for (e, (m, high, low)) in &sums {
+        let e = (e - least) as u64;
+        sum = &sum + &BigInt::from(*m).shl(e);
+        let square = &BigInt::from(*high).shl(64) + &BigInt::from(*low);
+        squares = &squares + &square.shl(2 * e);
+    }
+    // n * sum(x^2) - sum(x)^2 over n * (n - freedom), times 2^(2 * least).
+    let count = BigInt::from(values.len());
+    let above = &(&count * &squares) - &(&sum * &sum);
+    let below = &count * &BigInt::from(values.len() - freedom);
+    if above.is_zero() {
+        return 0.0;
+    }
+    // An even power of two keeps the quotient close to 1, whatever the values are.
+    let half = (above.bits() as i64 - below.bits() as i64).div_euclid(2);
+    let shift = 2 * half.unsigned_abs();
+    let quotient = if half < 0 {
+        ratio_to_f64(&above.shl(shift), &below)
+    } else {
+        ratio_to_f64(&above, &below.shl(shift))
+    };
+    times_pow2(quotient.sqrt(), half + least)
+}
+
 /// A finite float as `m * 2^e`, with an odd `m` or 0.
 fn scaled(x: f64) -> (i64, i64) {
     let bits = x.to_bits();
@@ -408,8 +484,9 @@ fn cmp_numbers(a: &V, b: &V) -> Ordering {
 }
 
 /// The total order of `ORDER BY`, `min`, `max`, grouping and `DISTINCT`: maps, nodes,
-/// relationships, lists, strings, booleans, numbers, then null; numbers by value (`1 = 1.0`),
-/// nodes by `nodes` (the ID order of the view), relationships by their ends.
+/// relationships, lists, paths, strings, booleans, numbers, then null; numbers by value (`1 = 1.0`),
+/// nodes by `nodes` (the ID order of the view), relationships by their ends, paths by their nodes and
+/// relationships in turn.
 pub(crate) fn cmp_with(a: &V, b: &V, nodes: &impl Fn(u32, u32) -> Ordering) -> Ordering {
     fn rank(v: &V) -> u8 {
         match v {
@@ -417,10 +494,11 @@ pub(crate) fn cmp_with(a: &V, b: &V, nodes: &impl Fn(u32, u32) -> Ordering) -> O
             V::Node(_) => 1,
             V::Edge(..) => 2,
             V::List(_) => 3,
-            V::Str(_) => 4,
-            V::Bool(_) => 5,
-            V::Int(_) | V::Float(_) => 6,
-            V::Null => 7,
+            V::Path(_) => 4,
+            V::Str(_) => 5,
+            V::Bool(_) => 6,
+            V::Int(_) | V::Float(_) => 7,
+            V::Null => 8,
         }
     }
     match (a, b) {
@@ -438,6 +516,17 @@ pub(crate) fn cmp_with(a: &V, b: &V, nodes: &impl Fn(u32, u32) -> Ordering) -> O
         }
         (V::Node(x), V::Node(y)) => nodes(*x, *y),
         (V::Edge(a1, b1), V::Edge(a2, b2)) => nodes(*a1, *a2).then_with(|| nodes(*b1, *b2)),
+        (V::Path(x), V::Path(y)) => {
+            let steps = x.edges.iter().zip(&x.nodes[1..]);
+            let others = y.edges.iter().zip(&y.nodes[1..]);
+            let mut pairs = steps.zip(others).map(|((e, n), (f, m))| {
+                let edges = nodes(e.0, f.0).then_with(|| nodes(e.1, f.1));
+                edges.then_with(|| nodes(*n, *m))
+            });
+            nodes(x.nodes[0], y.nodes[0])
+                .then_with(|| pairs.find(|o| o.is_ne()).unwrap_or(Ordering::Equal))
+                .then_with(|| x.edges.len().cmp(&y.edges.len()))
+        }
         (V::List(x), V::List(y)) => {
             for (p, q) in x.iter().zip(y) {
                 let o = cmp_with(p, q, nodes);
@@ -575,6 +664,7 @@ pub(crate) fn equal(a: &V, b: &V) -> Option<bool> {
         (V::Str(x), V::Str(y)) => Some(x == y),
         (V::Node(x), V::Node(y)) => Some(x == y),
         (V::Edge(a1, b1), V::Edge(a2, b2)) => Some((a1, b1) == (a2, b2)),
+        (V::Path(x), V::Path(y)) => Some(**x == **y),
         (V::List(x), V::List(y)) => {
             if x.len() != y.len() {
                 return Some(false);
@@ -774,7 +864,9 @@ pub(crate) fn combined(op: BinOp, x: V, y: V) -> Result<V> {
             })),
             _ => Ok(V::Null),
         },
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => arithmetic(op, x, y),
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
+            arithmetic(op, x, y)
+        }
     }
 }
 
@@ -825,6 +917,7 @@ fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
         (BinOp::Add, x @ (V::Int(_) | V::Float(_) | V::Bool(_)), V::Str(y)) => {
             V::Str(format!("{}{y}", scalar_text(&x)).into())
         }
+        (BinOp::Pow, V::Int(x), V::Int(y)) => V::Float(pow(x as f64, y as f64)),
         (op, V::Int(x), V::Int(y)) => V::Int(match op {
             BinOp::Add => x.checked_add(y).ok_or_else(overflow)?,
             BinOp::Sub => x.checked_sub(y).ok_or_else(overflow)?,
@@ -841,6 +934,7 @@ fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
                 BinOp::Sub => p - q,
                 BinOp::Mul => p * q,
                 BinOp::Div => p / q,
+                BinOp::Pow => pow(p, q),
                 _ => p % q,
             }),
             _ => {

@@ -30,6 +30,7 @@ impl Machine<'_, '_, '_> {
                 return self.join(&left, right, false);
             }
             Step::Minus(op) => (op, None, true),
+            Step::Service(_) => unreachable!("a standing query calls no service"),
             Step::LeftJoin(op, condition) => (op, condition.as_ref(), false),
         };
         let (mut matched, pattern_steps) = match op {

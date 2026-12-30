@@ -8,9 +8,10 @@ use core::algorithms as alg;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 
-use super::advanced::mapping;
-use super::{Out, ToPy, group_refs, groups, ids, pair_refs, pairs, refs, snapshot_result};
-use crate::cancel::{self, Compute, Objects};
+use super::{
+    Out, ToPy, group_refs, groups, ids, node_mapping, pair_refs, pairs, refs, snapshot_result,
+};
+use crate::cancel::{self, Compute};
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
 // ---------------------------------------------------------------------------------------------
@@ -63,8 +64,10 @@ fn partition_quality<'py>(
 }
 
 /// Louvain communities (seeded local moving and aggregation).
+/// ConvergenceError if more than ``max_moves`` local changes of community are needed
+/// across all levels (unlimited by default).
 #[pyfunction]
-#[pyo3(signature = (snapshot, *, resolution = 1.0, threshold = 1e-7, seed = 0, weighted = false))]
+#[pyo3(signature = (snapshot, *, resolution = 1.0, threshold = 1e-7, seed = 0, weighted = false, max_moves = None))]
 fn louvain_communities<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
@@ -72,11 +75,16 @@ fn louvain_communities<'py>(
     #[pyo3(from_py_with = arg::threshold)] threshold: f64,
     #[pyo3(from_py_with = arg::seed)] seed: u64,
     weighted: bool,
+    #[pyo3(from_py_with = arg::max_moves)] max_moves: Option<u32>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.compute(move || alg::louvain_communities(&g, resolution, threshold, seed, weighted))
-        .py()?
-        .to_py(py)
+    py.compute(move || {
+        alg::louvain_communities_with_max_moves(
+            &g, resolution, threshold, seed, weighted, max_moves,
+        )
+    })
+    .py()?
+    .to_py(py)
 }
 
 /// Greedy modularity communities (Clauset, Newman and Moore).
@@ -314,8 +322,8 @@ fn could_be_isomorphic<'py>(
 /// ``{node: str(label)}`` from a mapping of node labels.
 fn node_labels(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<HashMap<String, String>>> {
     let Some(obj) = obj else { return Ok(None) };
-    let labels = mapping(obj, "node_labels", |node, label| {
-        Ok((check_id(node, "node")?, label.str()?.to_str()?.to_owned()))
+    let labels = node_mapping(obj, "node_labels", |_, label| {
+        Ok(label.str()?.to_str()?.to_owned())
     })?;
     Ok(Some(labels.into_iter().collect()))
 }
@@ -419,57 +427,33 @@ spectral!(
     spectral_ordering
 );
 
-macro_rules! weighted_only {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        #[pyo3(signature = (snapshot, *, weighted = false))]
-        fn $name<'py>(
-            py: Python<'py>,
-            snapshot: PyRef<'_, PySnapshot>,
-            weighted: bool,
-        ) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g, weighted)).py()?.to_py(py)
-        }
-    };
-}
-
-weighted_only!(
+weighted!(
     /// Adjacency eigenvalues, ascending.
-    adjacency_spectrum
+    adjacency_spectrum,
+    false
 );
-weighted_only!(
+weighted!(
     /// Kirchhoff index: the sum of resistance distances over all node pairs.
-    effective_graph_resistance
+    effective_graph_resistance,
+    false
 );
-weighted_only!(
+weighted!(
     /// Kemeny's constant of the random walk on the graph: the mean number of steps to a node drawn
     /// from the stationary distribution, with a small relative error at any weight scale.
-    kemeny_constant
+    kemeny_constant,
+    false
 );
 
-macro_rules! unit_adjacency {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g)).py()?.to_py(py)
-        }
-    };
-}
-
-unit_adjacency!(
+plain!(
     /// Subgraph centrality ``{node: exp(A)[node][node]}``; LimitExceededError if a value is not
     /// a float.
     subgraph_centrality
 );
-unit_adjacency!(
+plain!(
     /// Estrada index: the trace of ``exp(A)``; LimitExceededError if it is not a float.
     estrada_index
 );
-unit_adjacency!(
+plain!(
     /// Communicability ``{u: {v: exp(A)[u][v]}}``.
     communicability
 );
@@ -739,13 +723,9 @@ fn relabel_nodes(
             map.insert(id.to_string(), check_id(&new, "new label")?);
         }
     } else {
-        let mut entries = cancel::entries(mapping)?
-            .ok_or_else(|| PyTypeError::new_err("mapping must be a mapping or a callable"))?;
-        let objects = Objects::default();
-        while let Some(entry) = objects.read(py, &mut entries)? {
-            let (old, new) = entry?;
-            map.insert(check_id(&old, "old label")?, check_id(&new, "new label")?);
-        }
+        map.extend(node_mapping(mapping, "mapping", |_, new| {
+            check_id(&new, "new label")
+        })?);
     }
     Ok(snapshot_result(
         py.compute(move || alg::relabel_nodes(&g, &map)).py()?,

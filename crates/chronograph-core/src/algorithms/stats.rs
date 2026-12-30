@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::clustering::{DegreeKind, parse_degree, strength_of};
 use super::frozen::Frozen;
 use super::operators::{complement_edges, missing_pairs};
+use super::portable::{exponent, pow2};
 use super::{NodeMap, check_memory, require_directed, require_nodes, to_ids, to_map};
 use crate::bigint::{BigInt, ratio_to_f64};
 use crate::cancel::Large;
@@ -75,12 +76,7 @@ fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
 /// The power of two `2^-e` that scales a finite `top > 0` with binary exponent `e` into
 /// `[1, 2)`, or as close as a normal power of two allows.
 pub(super) fn pow2_scale(top: f64) -> f64 {
-    let bits = top.to_bits();
-    let e = match ((bits >> 52) & 0x7ff) as i64 {
-        0 => -1011 - i64::from((bits & ((1 << 52) - 1)).leading_zeros()),
-        e => e - 1023,
-    };
-    f64::from_bits(((1023 - e.clamp(-1022, 1022)) as u64) << 52)
+    pow2(-exponent(top).clamp(-1022, 1022))
 }
 
 /// The arcs whose endpoint values an assortativity coefficient correlates: every arc of a
@@ -150,22 +146,19 @@ pub fn integer_assortativity_coefficient(
 ) -> f64 {
     let g = snapshot.frozen();
     let data: Vec<_> = g.ids.iter().map(|id| values.get(id.as_ref())).collect();
-    let mut pairs = arcs(&g).filter_map(|(u, v)| Some((data[u]?, data[v]?)));
-    let Some((x0, y0)) = pairs.next() else {
+    let pairs = || arcs(&g).filter_map(|(u, v)| Some((data[u]?, data[v]?)));
+    let Some((x0, y0)) = pairs().next() else {
         return f64::NAN;
     };
-    // Opposite measurements near the float limit can differ by twice that limit.
-    let scale = BigInt::one().shl(
-        values
-            .values()
-            .map(BigInt::bits)
-            .max()
-            .unwrap_or(0)
-            .saturating_sub(1022),
-    );
-    let difference = |x: &BigInt, first: &BigInt| ratio_to_f64(&(x - first), &scale);
-    let (xs, ys): (Vec<_>, Vec<_>) = std::iter::once((0.0, 0.0))
-        .chain(pairs.map(|(x, y)| (difference(x, x0), difference(y, y0))))
+    // A large offset or a much larger range on the other axis must not erase small differences.
+    let differences = || pairs().map(|(x, y)| (x - x0, y - y0));
+    let (bx, by) = differences().fold((0, 0), |(bx, by), (x, y)| {
+        (bx.max(x.bits()), by.max(y.bits()))
+    });
+    let scale = |bits: u64| BigInt::one().shl(bits.saturating_sub(1022));
+    let (sx, sy) = (scale(bx), scale(by));
+    let (xs, ys): (Vec<_>, Vec<_>) = differences()
+        .map(|(x, y)| (ratio_to_f64(&x, &sx), ratio_to_f64(&y, &sy)))
         .unzip();
     pearson(&xs, &ys)
 }
@@ -450,6 +443,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn integer_assortativity_scales_only_differences_on_the_same_axis() {
+        let edge = snapshot(false, &[("a", "b")]);
+        let arcs = snapshot(true, &[("a", "c"), ("b", "d")]);
+        let n = BigInt::one().shl(2200);
+        let values = HashMap::from([("a".into(), n.clone()), ("b".into(), &n + &BigInt::one())]);
+        assert_eq!(integer_assortativity_coefficient(&edge, &values), -1.0);
+        let values = HashMap::from([
+            ("a".into(), BigInt::from(0i64)),
+            ("b".into(), BigInt::one()),
+            ("c".into(), BigInt::from(0i64)),
+            ("d".into(), n),
+        ]);
+        assert_eq!(integer_assortativity_coefficient(&arcs, &values), 1.0);
+        assert_eq!(integer_assortativity_coefficient(&edge, &values), -1.0);
+    }
+
     /// Values with a large common offset were once rounded before they were centered: two adjacent
     /// floats at the ends of an edge gave 0 instead of -1.
     #[test]
@@ -584,6 +594,27 @@ mod tests {
         for (scale, shift) in [(1e150, 0.0), (1e-150, 0.0), (2.0, 1e3), (1e-300, 1e-300)] {
             let s = numeric_assortativity_coefficient(&path, |v| Some(base(v) * scale + shift));
             assert!((s - r).abs() <= 1e-9, "{scale} {shift}: {s} vs {r}");
+        }
+    }
+
+    /// Subnormal numbers and the largest ones get the nearest normal power of two.
+    #[test]
+    fn scales_are_exact_powers_of_two() {
+        for (top, want) in [
+            (f64::from_bits(1), 1022),
+            (f64::MIN_POSITIVE, 1022),
+            (2f64.powi(-1021), 1021),
+            (0.75, 1),
+            (1.0, 0),
+            (3.0, -1),
+            (2f64.powi(1022), -1022),
+            (f64::MAX, -1022),
+        ] {
+            assert_eq!(
+                pow2_scale(top).to_bits(),
+                2f64.powi(want).to_bits(),
+                "{top:e}"
+            );
         }
     }
 }

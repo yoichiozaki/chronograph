@@ -155,10 +155,11 @@ fn circulant_graph(
     #[pyo3(from_py_with = arg::n)] n: usize,
     offsets: &Bound<'_, PyAny>,
 ) -> PyResult<PySnapshot> {
-    let modulus = n.max(1) as i128;
+    // The remainder of Python has the sign of `n`.
     let offsets: Vec<usize> = collect(offsets, |x| {
-        let offset: i128 = arg::read(x, &"an item of offsets")?;
-        Ok(offset.rem_euclid(modulus) as usize)
+        arg::to_int(x, &"an item of offsets", "an int")?
+            .rem(n.max(1))?
+            .extract()
     })?;
     Ok(snapshot_result(
         py.compute(move || make::circulant_graph(n, &offsets))

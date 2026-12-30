@@ -4,16 +4,18 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::ontology::datatypes;
+use crate::slots::Numbers;
 use crate::symbols::{Handle, NamesView};
 
 use super::compile::{
-    Arg, Bind, Builtin, Col, Expr, Lit, Program, RelId, RelInfo, RelKind, Step, Stratum,
+    Arg, Bind, Builtin, Col, DeltaPlan, Expr, Lit, Program, RelId, RelInfo, RelKind, Step, Stratum,
     StratumKind,
 };
 use super::edb::{self, Cell, TermFact};
@@ -830,9 +832,9 @@ pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
                 charge(env.c, env.limits, n as u64)?;
                 store.rels[r] = Rel::from_sorted(info, &flat, vec![1; n]);
             }
-            StratumKind::Count => fresh_count(env, &mut store, stratum)?,
+            StratumKind::Count => fresh_count(env, &mut store, stratum, done)?,
             StratumKind::Recursive => fresh_recursive(env, &mut store, stratum, done)?,
-            StratumKind::Aggregate(a) => fresh_aggregate(env, &mut store, a)?,
+            StratumKind::Aggregate(a) => fresh_aggregate(env, &mut store, a, done)?,
         }
         done += stratum_size(&store, stratum);
         limit_facts(env.limits, done)?;
@@ -866,7 +868,7 @@ fn load(env: &mut Env<'_>, s: &Snapshot, store: &mut Store) -> R<()> {
             .expect("only the relations the program reads are produced")
     };
     let names = s.names();
-    let mut cache: Vec<Id> = vec![UNDEFINED; s.state().bound];
+    let mut cache = Numbers::new(s.state(), UNDEFINED);
     let mut flat: Vec<Vec<Id>> = vec![Vec::new(); prog.rels.len()];
     let mut failure: Option<Full> = None;
     let dict = &mut store.dict;
@@ -906,25 +908,75 @@ fn load(env: &mut Env<'_>, s: &Snapshot, store: &mut Store) -> R<()> {
 }
 
 fn node_id(
-    cache: &mut [Id],
+    cache: &mut Numbers,
     dict: &mut Dict,
     names: &NamesView,
     h: Handle,
     copies: &mut u64,
 ) -> std::result::Result<Id, Full> {
-    let slot = &mut cache[h as usize];
-    if *slot == UNDEFINED {
-        *slot = dict.intern(Term::Str(names.arc(h)), copies)?;
+    let mut id = cache.get(h);
+    if id == UNDEFINED {
+        id = dict.intern(Term::Str(names.arc(h)), copies)?;
+        cache.set(h, id);
     }
-    Ok(*slot)
+    Ok(id)
 }
 
-fn fresh_count(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum) -> R<()> {
+/// Distinct tuples of a stratum, checked before the next match, not at materialization.
+struct Collected<K, V> {
+    tuples: BTreeMap<K, V>,
+    limits: Limits,
+    count: u64,
+}
+
+impl<K: Ord, V> Collected<K, V> {
+    fn new(limits: Limits, done: u64) -> Self {
+        Self {
+            tuples: BTreeMap::new(),
+            limits,
+            count: done,
+        }
+    }
+
+    fn add(&mut self, key: K, init: impl FnOnce() -> V) -> R<&mut V> {
+        match self.tuples.entry(key) {
+            Entry::Occupied(e) => Ok(e.into_mut()),
+            Entry::Vacant(e) => {
+                self.count += 1;
+                limit_facts(self.limits, self.count)?;
+                Ok(e.insert(init()))
+            }
+        }
+    }
+}
+
+impl<V: Default> Collected<Vec<Id>, V> {
+    /// Old keys can disappear. A counting delta can even contain heads from mixed
+    /// old/new joins that cancel out, so let a fresh evaluation decide in that case.
+    fn change(&mut self, key: Vec<Id>, old: &Rel) -> R<&mut V> {
+        match self.tuples.entry(key) {
+            Entry::Occupied(e) => Ok(e.into_mut()),
+            Entry::Vacant(e) => {
+                if !old.facts.has_prefix(e.key()) {
+                    self.count += 1;
+                }
+                if self.count > self.limits.max_facts {
+                    return Err(Stop::Rebuild(
+                        "the update collected too many distinct changes".into(),
+                    ));
+                }
+                Ok(e.insert(V::default()))
+            }
+        }
+    }
+}
+
+fn fresh_count(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum, done: u64) -> R<()> {
     let prog = env.prog;
     let rel = stratum.rels[0];
-    let mut counts: BTreeMap<Vec<Id>, u64> = BTreeMap::new();
+    let mut counts = Collected::new(env.limits, done);
     for (vals, _) in &prog.facts[rel] {
-        *counts.entry(vals.clone()).or_default() += 1;
+        *counts.add(vals.clone(), || 0u64)? += 1;
     }
     {
         let Store { dict, rels, .. } = &mut *store;
@@ -933,12 +985,13 @@ fn fresh_count(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum) -> R<()>
             let rule = &prog.rules[ri];
             let mut b = vec![0; rule.nvars];
             ctx.run(&rule.full, 0, &mut b, &mut |_, b| {
-                *counts.entry(head_tuple(&rule.head_args, b)).or_default() += 1;
+                *counts.add(head_tuple(&rule.head_args, b), || 0)? += 1;
                 Ok(true)
             })?;
         }
     }
     let info = &prog.rels[rel];
+    let counts = counts.tuples;
     let mut flat = Vec::with_capacity(counts.len() * info.arity);
     let mut metas = Vec::with_capacity(counts.len());
     let ticker = Ticker::new();
@@ -952,9 +1005,9 @@ fn fresh_count(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum) -> R<()>
     Ok(())
 }
 
-type Fresh = BTreeMap<RelId, BTreeSet<Vec<Id>>>;
+type Fresh = Collected<(RelId, Vec<Id>), ()>;
 /// Receives the heads a round derives, with the current relations.
-type Sink<'a> = dyn FnMut(&[Rel], RelId, Vec<Id>) + 'a;
+type Sink<'a> = dyn FnMut(&[Rel], RelId, Vec<Id>) -> R<()> + 'a;
 type Frontier = BTreeMap<RelId, Vec<Vec<Id>>>;
 
 /// One semi-naive round: every match of the recursive rules' delta plans started from the
@@ -988,11 +1041,12 @@ fn round(
             let plan = rule.deltas[i].as_ref().expect("planned");
             let mut b = vec![0; rule.nvars];
             for t in delta {
+                ctx.ticker.tick();
                 if !bind(&plan.bind, t, &mut b) {
                     continue;
                 }
                 ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
-                    sink(rels, rule.head, head_tuple(&rule.head_args, b));
+                    sink(rels, rule.head, head_tuple(&rule.head_args, b))?;
                     Ok(true)
                 })?;
             }
@@ -1002,19 +1056,17 @@ fn round(
 }
 
 /// Inserts the facts of `fresh` with rank `rank`; returns those that were new.
-fn insert_round(env: &mut Env<'_>, store: &mut Store, fresh: Fresh, rank: u64) -> R<Frontier> {
+fn insert_round(env: &mut Env<'_>, store: &mut Store, fresh: &mut Fresh, rank: u64) -> R<Frontier> {
     let prog = env.prog;
     let mut frontier: Frontier = BTreeMap::new();
-    for (r, set) in fresh {
+    for ((r, t), ()) in std::mem::take(&mut fresh.tuples) {
         let info = &prog.rels[r];
-        for t in set {
-            charge(env.c, env.limits, 1)?;
-            if store.rels[r]
-                .insert(info, &t, rank, &mut env.c.copies)
-                .is_none()
-            {
-                frontier.entry(r).or_default().push(t);
-            }
+        charge(env.c, env.limits, 1)?;
+        if store.rels[r]
+            .insert(info, &t, rank, &mut env.c.copies)
+            .is_none()
+        {
+            frontier.entry(r).or_default().push(t);
         }
     }
     Ok(frontier)
@@ -1025,10 +1077,10 @@ fn insert_round(env: &mut Env<'_>, store: &mut Store, fresh: Fresh, rank: u64) -
 fn fresh_recursive(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum, done: u64) -> R<()> {
     let prog = env.prog;
     let base = store.next_rank;
-    let mut fresh: Fresh = BTreeMap::new();
+    let mut fresh = Fresh::new(env.limits, done);
     for &r in &stratum.rels {
         for (vals, _) in &prog.facts[r] {
-            fresh.entry(r).or_default().insert(vals.clone());
+            fresh.add((r, vals.clone()), || ())?;
         }
     }
     {
@@ -1041,17 +1093,14 @@ fn fresh_recursive(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum, done
             }
             let mut b = vec![0; rule.nvars];
             ctx.run(&rule.full, 0, &mut b, &mut |_, b| {
-                fresh
-                    .entry(rule.head)
-                    .or_default()
-                    .insert(head_tuple(&rule.head_args, b));
+                fresh.add((rule.head, head_tuple(&rule.head_args, b)), || ())?;
                 Ok(true)
             })?;
         }
     }
     let mut t = 0u64;
     loop {
-        let frontier = insert_round(env, store, std::mem::take(&mut fresh), base + t)?;
+        let frontier = insert_round(env, store, &mut fresh, base + t)?;
         limit_facts(env.limits, done + stratum_size(store, stratum))?;
         if frontier.is_empty() {
             break;
@@ -1067,8 +1116,9 @@ fn fresh_recursive(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum, done
             Split::New,
             &mut |rels, r, h| {
                 if !rels[r].facts.contains(&h) {
-                    fresh.entry(r).or_default().insert(h);
+                    fresh.add((r, h), || ())?;
                 }
+                Ok(())
             },
         )?;
     }
@@ -1076,10 +1126,10 @@ fn fresh_recursive(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum, done
     Ok(())
 }
 
-fn fresh_aggregate(env: &mut Env<'_>, store: &mut Store, a: usize) -> R<()> {
+fn fresh_aggregate(env: &mut Env<'_>, store: &mut Store, a: usize, done: u64) -> R<()> {
     let prog = env.prog;
     let agg = &prog.aggs[a];
-    let mut groups: BTreeMap<Vec<Id>, Acc> = BTreeMap::new();
+    let mut groups = Collected::new(env.limits, done);
     {
         let Store { dict, rels, .. } = &mut *store;
         let mut ctx = env.ctx(rels, rels, dict);
@@ -1087,14 +1137,12 @@ fn fresh_aggregate(env: &mut Env<'_>, store: &mut Store, a: usize) -> R<()> {
         ctx.run(&agg.full, 0, &mut b, &mut |dict, b| {
             let key: Vec<Id> = agg.key.iter().map(|v| b[*v as usize]).collect();
             let v = agg.expr.as_ref().and_then(|e| eval(dict, e, b));
-            groups
-                .entry(key)
-                .or_insert_with(|| Acc::new(agg.func))
-                .add(v);
+            groups.add(key, || Acc::new(agg.func))?.add(v);
             Ok(true)
         })?;
     }
     let info = &prog.rels[agg.rel];
+    let groups = groups.tuples;
     let n = groups.len();
     let mut flat = Vec::with_capacity(n * info.arity);
     let ticker = Ticker::new();
@@ -1162,11 +1210,13 @@ pub(crate) fn update(
         if touched {
             match stratum.kind {
                 StratumKind::Static => {}
-                StratumKind::Count => update_count(env, old, &mut new, &mut chg, stratum)?,
+                StratumKind::Count => update_count(env, old, &mut new, &mut chg, stratum, done)?,
                 StratumKind::Recursive => {
                     update_recursive(env, old, &mut new, &mut chg, stratum, done)?
                 }
-                StratumKind::Aggregate(a) => update_aggregate(env, old, &mut new, &mut chg, a)?,
+                StratumKind::Aggregate(a) => {
+                    update_aggregate(env, old, &mut new, &mut chg, a, done)?
+                }
             }
         }
         done += stratum_size(&new, stratum);
@@ -1185,6 +1235,60 @@ pub(crate) fn update(
     Ok(new)
 }
 
+fn changed_literals<'a>(
+    lits: &'a [Lit],
+    chg: &'a Changes,
+    exclude: &'a [RelId],
+) -> impl Iterator<Item = (usize, &'a Lit)> {
+    lits.iter().enumerate().filter(move |(_, lit)| {
+        lit.reads()
+            .is_some_and(|r| !exclude.contains(&r) && !chg[r].is_empty())
+    })
+}
+
+struct Change<'a> {
+    plan: &'a DeltaPlan,
+    vals: &'a [Id],
+    bindings: &'a mut [Id],
+}
+
+impl Change<'_> {
+    /// Whether the entry bound, even if the rest of the plan found no matches.
+    fn run(self, ctx: &mut Ctx<'_>, emit: &mut Emit<'_>) -> R<bool> {
+        if !bind(&self.plan.bind, self.vals, self.bindings) {
+            return Ok(false);
+        }
+        ctx.run(&self.plan.steps, 0, self.bindings, emit)?;
+        Ok(true)
+    }
+}
+
+impl Ctx<'_> {
+    fn walk(
+        &mut self,
+        plan: &Option<DeltaPlan>,
+        nvars: usize,
+        entries: &[(Vec<Id>, i8)],
+        mut visit: impl FnMut(&mut Self, i8, Change<'_>) -> R<()>,
+    ) -> R<()> {
+        let plan = plan.as_ref().expect("planned");
+        let mut bindings = vec![0; nvars];
+        for (vals, sign) in entries {
+            self.ticker.tick();
+            visit(
+                self,
+                *sign,
+                Change {
+                    plan,
+                    vals,
+                    bindings: &mut bindings,
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Counting: the change of every fact's number of derivations is the sum, over the literals
 /// whose relation changed, of the derivations through that literal's changes, with the
 /// literals before it read in the new version and those after it in the old one (the
@@ -1195,21 +1299,18 @@ fn update_count(
     new: &mut Store,
     chg: &mut Changes,
     stratum: &Stratum,
+    done: u64,
 ) -> R<()> {
     let prog = env.prog;
     let rel = stratum.rels[0];
-    let mut delta: BTreeMap<Vec<Id>, i64> = BTreeMap::new();
+    let mut delta = Collected::<_, i64>::new(env.limits, done);
     {
         let Store { dict, rels, .. } = &mut *new;
         let mut ctx = env.ctx(&old.rels, rels, dict);
         let mut changed = Vec::new();
         for &ri in &stratum.rules {
             let rule = &prog.rules[ri];
-            for (i, lit) in rule.lits.iter().enumerate() {
-                match lit.reads() {
-                    Some(r) if !chg[r].is_empty() => {}
-                    _ => continue,
-                }
+            for (i, lit) in changed_literals(&rule.lits, chg, &[]) {
                 changed.push((rule, i, ctx.entries(lit, chg)?));
             }
         }
@@ -1217,12 +1318,9 @@ fn update_count(
         let mut losses = Losses::new(forecast, changed.iter().map(|x| x.2.len() as u64).sum());
         let search = ctx.c.allowance;
         for (rule, i, entries) in &changed {
-            let plan = rule.deltas[*i].as_ref().expect("planned");
             ctx.split = Split::At(*i);
-            let mut b = vec![0; rule.nvars];
-            for (vals, sign) in entries {
-                ctx.ticker.tick();
-                let lost = *sign < 0;
+            ctx.walk(&rule.deltas[*i], rule.nvars, entries, |ctx, sign, entry| {
+                let lost = sign < 0;
                 // (For the last one it is that of the search in any case.)
                 let allowance = if lost {
                     losses.allowance(search, ctx.c)
@@ -1231,19 +1329,18 @@ fn update_count(
                 };
                 ctx.c.allow(allowance);
                 let before = ctx.c.work;
-                if bind(&plan.bind, vals, &mut b) {
-                    ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
-                        *delta.entry(head_tuple(&rule.head_args, b)).or_default() +=
-                            i64::from(*sign);
-                        Ok(true)
-                    })?;
-                }
+                entry.run(ctx, &mut |_, b| {
+                    *delta.change(head_tuple(&rule.head_args, b), &old.rels[rel])? +=
+                        i64::from(sign);
+                    Ok(true)
+                })?;
                 losses.go_on(if lost { ctx.c.work - before } else { 0 }, ctx.c)?;
-            }
+                Ok(())
+            })?;
         }
     }
     let info = &prog.rels[rel];
-    for (h, d) in delta {
+    for (h, d) in delta.tuples {
         if d == 0 {
             continue;
         }
@@ -1269,6 +1366,15 @@ fn update_count(
     Ok(())
 }
 
+struct RecursiveUpdate<'a> {
+    old: &'a Store,
+    new: &'a mut Store,
+    stratum: &'a Stratum,
+    deletions: Deletions,
+    inline: BTreeMap<RelId, BTreeSet<&'a Vec<Id>>>,
+    gone: BTreeMap<RelId, BTreeSet<Vec<Id>>>,
+}
+
 /// Delete and rederive, with deletion decided in rank order: a fact that lost a derivation is
 /// kept if it still has a derivation whose premises in the stratum have lower ranks and are
 /// kept (they are all decided first, since candidates are taken in rank order), and deleted
@@ -1285,121 +1391,133 @@ fn update_recursive(
     stratum: &Stratum,
     done: u64,
 ) -> R<()> {
-    let prog = env.prog;
-    let srels = &stratum.rels;
-    let lower = |r: RelId| !srels.contains(&r);
-    let rank_of = |r: RelId, h: &[Id]| old.rels[r].facts.get(h).copied();
     let forecast = env.limits.forecast.expect("an update has a forecast");
-    let mut deletions = Deletions::new(forecast, stratum_size(old, stratum));
-    // 1. Deletion. Candidates: the facts derived (in the old materialization) through a literal
-    //    that became false.
-    let mut queue: BTreeSet<(u64, RelId, Vec<Id>)> = BTreeSet::new();
-    {
-        let Store { dict, rels, .. } = &mut *new;
-        let mut ctx = env.ctx(&old.rels, rels, dict);
-        ctx.split = Split::Old;
-        for &ri in &stratum.rules {
-            let rule = &prog.rules[ri];
-            for (i, lit) in rule.lits.iter().enumerate() {
-                match lit.reads() {
-                    Some(r) if lower(r) && !chg[r].is_empty() => {}
-                    _ => continue,
-                }
-                let entries = ctx.entries(lit, chg)?;
-                let plan = rule.deltas[i].as_ref().expect("planned");
-                let mut b = vec![0; rule.nvars];
-                for (vals, sign) in &entries {
-                    ctx.ticker.tick();
-                    if *sign > 0 || !bind(&plan.bind, vals, &mut b) {
-                        continue;
-                    }
-                    ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
-                        let h = head_tuple(&rule.head_args, b);
-                        if let Some(rank) = rank_of(rule.head, &h) {
-                            queue.insert((rank, rule.head, h));
-                        }
-                        Ok(!deletions.hopeless(queue.len() as u64))
-                    })?;
-                    deletions.go_on(0, queue.len() as u64, ctx.c)?;
-                }
-            }
-        }
-    }
-    let in_s: Vec<bool> = (0..prog.rels.len()).map(|r| srels.contains(&r)).collect();
-    let inline: BTreeMap<RelId, BTreeSet<&Vec<Id>>> = srels
-        .iter()
-        .map(|&r| (r, prog.facts[r].iter().map(|(v, _)| v).collect()))
-        .collect();
-    let mut decided: BTreeSet<(RelId, Vec<Id>)> = BTreeSet::new();
-    let mut gone: Fresh = BTreeMap::new();
-    let ticker = Ticker::new();
-    // The losses have allowances of their own.
-    let (search, start) = (env.c.allowance, *env.c);
-    while let Some((rank, r, h)) = queue.pop_first() {
-        ticker.tick();
-        let allowance = deletions.go_on(decided.len() as u64, queue.len() as u64 + 1, env.c)?;
-        env.c.allow(allowance);
-        if !decided.insert((r, h.clone())) {
-            continue;
-        }
-        let mut alive = inline[&r].contains(&h);
+    let mut update = RecursiveUpdate {
+        old,
+        new,
+        stratum,
+        deletions: Deletions::new(forecast, stratum_size(old, stratum)),
+        inline: stratum
+            .rels
+            .iter()
+            .map(|&r| (r, env.prog.facts[r].iter().map(|(v, _)| v).collect()))
+            .collect(),
+        gone: BTreeMap::new(),
+    };
+    let (search, start) = update.delete(env, chg)?;
+    let mut fresh = Fresh::new(env.limits, done + stratum_size(update.new, stratum));
+    update.rederive(env, &mut fresh)?;
+    env.c.allow(search.without(&start, env.c));
+    update.gains(env, chg, &mut fresh)?;
+    update.insert(env, chg, fresh, done)
+}
+
+impl RecursiveUpdate<'_> {
+    fn delete(&mut self, env: &mut Env<'_>, chg: &Changes) -> R<(Allowance, Counters)> {
+        let prog = env.prog;
+        let (old, new, stratum) = (self.old, &mut *self.new, self.stratum);
+        let deletions = &mut self.deletions;
+        let srels = &stratum.rels;
+        let rank_of = |r: RelId, h: &[Id]| old.rels[r].facts.get(h).copied();
+        // Candidates: the facts derived in the old materialization through a literal that became false.
+        let mut queue: BTreeSet<(u64, RelId, Vec<Id>)> = BTreeSet::new();
         {
             let Store { dict, rels, .. } = &mut *new;
-            let rels: &[Rel] = rels;
             let mut ctx = env.ctx(&old.rels, rels, dict);
-            ctx.ranks = Some((&in_s, rank));
+            ctx.split = Split::Old;
             for &ri in &stratum.rules {
                 let rule = &prog.rules[ri];
-                if alive || rule.head != r {
-                    continue;
+                for (i, lit) in changed_literals(&rule.lits, chg, srels) {
+                    let entries = ctx.entries(lit, chg)?;
+                    ctx.walk(&rule.deltas[i], rule.nvars, &entries, |ctx, sign, entry| {
+                        if sign > 0 {
+                            return Ok(());
+                        }
+                        if entry.run(ctx, &mut |_, b| {
+                            let h = head_tuple(&rule.head_args, b);
+                            if let Some(rank) = rank_of(rule.head, &h) {
+                                queue.insert((rank, rule.head, h));
+                            }
+                            Ok(!deletions.hopeless(queue.len() as u64))
+                        })? {
+                            deletions.go_on(0, queue.len() as u64, ctx.c)?;
+                        }
+                        Ok(())
+                    })?;
                 }
-                let mut b = vec![0; rule.nvars];
-                if !bind(&rule.bound.bind, &h, &mut b) {
-                    continue;
-                }
-                ctx.run(&rule.bound.steps, 0, &mut b, &mut |_, _| {
-                    alive = true;
-                    Ok(false)
-                })?;
             }
         }
-        if alive {
-            continue;
-        }
-        charge(env.c, env.limits, 1)?;
-        new.rels[r].remove(&prog.rels[r], &h, &mut env.c.copies);
-        env.c.overdeleted += 1;
-        let frontier: Frontier = BTreeMap::from([(r, vec![h.clone()])]);
-        gone.entry(r).or_default().insert(h);
-        round(
-            env,
-            Some(&old.rels),
-            new,
-            stratum,
-            &frontier,
-            Split::Old,
-            &mut |_, rel, g| {
-                if !decided.contains(&(rel, g.clone()))
-                    && let Some(rank) = rank_of(rel, &g)
-                {
-                    queue.insert((rank, rel, g));
-                }
-            },
-        )?;
-    }
-    // 2. Rederivation: one step from what remains. 3. Facts gained through lower literals.
-    let mut fresh: Fresh = BTreeMap::new();
-    env.c
-        .allow(deletions.rederivation(decided.len() as u64, env.c));
-    {
-        let Store { dict, rels, .. } = &mut *new;
-        let rels: &[Rel] = rels;
-        let mut ctx = env.ctx(&old.rels, rels, dict);
-        for (r, set) in &gone {
-            let inline: BTreeSet<&Vec<Id>> = prog.facts[*r].iter().map(|(v, _)| v).collect();
-            for t in set {
-                let mut found = inline.contains(t);
+        let in_s: Vec<bool> = (0..prog.rels.len()).map(|r| srels.contains(&r)).collect();
+        let mut decided: BTreeSet<(RelId, Vec<Id>)> = BTreeSet::new();
+        let ticker = Ticker::new();
+        // The losses have allowances of their own.
+        let (search, start) = (env.c.allowance, *env.c);
+        while let Some((rank, r, h)) = queue.pop_first() {
+            ticker.tick();
+            let allowance = deletions.go_on(decided.len() as u64, queue.len() as u64 + 1, env.c)?;
+            env.c.allow(allowance);
+            if !decided.insert((r, h.clone())) {
+                continue;
+            }
+            let mut alive = self.inline[&r].contains(&h);
+            {
+                let Store { dict, rels, .. } = &mut *new;
+                let rels: &[Rel] = rels;
+                let mut ctx = env.ctx(&old.rels, rels, dict);
+                ctx.ranks = Some((&in_s, rank));
                 for &ri in &stratum.rules {
+                    let rule = &prog.rules[ri];
+                    if alive || rule.head != r {
+                        continue;
+                    }
+                    let mut b = vec![0; rule.nvars];
+                    if !bind(&rule.bound.bind, &h, &mut b) {
+                        continue;
+                    }
+                    ctx.run(&rule.bound.steps, 0, &mut b, &mut |_, _| {
+                        alive = true;
+                        Ok(false)
+                    })?;
+                }
+            }
+            if alive {
+                continue;
+            }
+            charge(env.c, env.limits, 1)?;
+            new.rels[r].remove(&prog.rels[r], &h, &mut env.c.copies);
+            env.c.overdeleted += 1;
+            let frontier: Frontier = BTreeMap::from([(r, vec![h.clone()])]);
+            self.gone.entry(r).or_default().insert(h);
+            round(
+                env,
+                Some(&old.rels),
+                new,
+                stratum,
+                &frontier,
+                Split::Old,
+                &mut |_, rel, g| {
+                    if !decided.contains(&(rel, g.clone()))
+                        && let Some(rank) = rank_of(rel, &g)
+                    {
+                        queue.insert((rank, rel, g));
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        env.c
+            .allow(deletions.rederivation(decided.len() as u64, env.c));
+        Ok((search, start))
+    }
+
+    fn rederive(&mut self, env: &mut Env<'_>, fresh: &mut Fresh) -> R<()> {
+        let prog = env.prog;
+        let Store { dict, rels, .. } = &mut *self.new;
+        let mut ctx = env.ctx(&self.old.rels, rels, dict);
+        for (r, set) in &self.gone {
+            for t in set {
+                let mut found = self.inline[r].contains(t);
+                for &ri in &self.stratum.rules {
                     let rule = &prog.rules[ri];
                     if found || rule.head != *r {
                         continue;
@@ -1414,91 +1532,103 @@ fn update_recursive(
                     })?;
                 }
                 if found {
-                    fresh.entry(*r).or_default().insert(t.clone());
+                    fresh.add((*r, t.clone()), || ())?;
                 }
             }
         }
-        ctx.c.allow(search.without(&start, ctx.c));
+        Ok(())
+    }
+
+    fn gains(&mut self, env: &mut Env<'_>, chg: &Changes, fresh: &mut Fresh) -> R<()> {
+        let prog = env.prog;
+        let stratum = self.stratum;
+        let Store { dict, rels, .. } = &mut *self.new;
+        let rels: &[Rel] = rels;
+        let mut ctx = env.ctx(&self.old.rels, rels, dict);
         for &ri in &stratum.rules {
             let rule = &prog.rules[ri];
-            for (i, lit) in rule.lits.iter().enumerate() {
-                match lit.reads() {
-                    Some(r) if lower(r) && !chg[r].is_empty() => {}
-                    _ => continue,
-                }
+            for (i, lit) in changed_literals(&rule.lits, chg, &stratum.rels) {
                 let entries = ctx.entries(lit, chg)?;
-                let plan = rule.deltas[i].as_ref().expect("planned");
-                let mut b = vec![0; rule.nvars];
-                for (vals, sign) in &entries {
-                    ctx.ticker.tick();
-                    if *sign < 0 || !bind(&plan.bind, vals, &mut b) {
-                        continue;
+                ctx.walk(&rule.deltas[i], rule.nvars, &entries, |ctx, sign, entry| {
+                    if sign < 0 {
+                        return Ok(());
                     }
-                    let fresh = &mut fresh;
-                    ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
+                    entry.run(ctx, &mut |_, b| {
                         let h = head_tuple(&rule.head_args, b);
                         if !rels[rule.head].facts.contains(&h) {
-                            fresh.entry(rule.head).or_default().insert(h);
+                            fresh.add((rule.head, h), || ())?;
                         }
                         Ok(true)
                     })?;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn insert(
+        &mut self,
+        env: &mut Env<'_>,
+        chg: &mut Changes,
+        mut fresh: Fresh,
+        done: u64,
+    ) -> R<()> {
+        let (old, new, stratum) = (self.old, &mut *self.new, self.stratum);
+        let base = new.next_rank;
+        let mut added: Frontier = BTreeMap::new();
+        let mut t = 0u64;
+        loop {
+            let frontier = insert_round(env, new, &mut fresh, base + t)?;
+            limit_facts(env.limits, done + stratum_size(new, stratum))?;
+            if frontier.is_empty() {
+                break;
+            }
+            for (r, ts) in &frontier {
+                added.entry(*r).or_default().extend(ts.iter().cloned());
+            }
+            env.c.iterations += 1;
+            t += 1;
+            round(
+                env,
+                None,
+                new,
+                stratum,
+                &frontier,
+                Split::New,
+                &mut |rels, r, h| {
+                    if !rels[r].facts.contains(&h) {
+                        fresh.add((r, h), || ())?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        new.next_rank = base + t + 1;
+        // Net changes.
+        let ticker = Ticker::new();
+        for (r, set) in &self.gone {
+            for h in set {
+                ticker.tick();
+                if new.rels[*r].facts.contains(h) {
+                    env.c.rederived += 1;
+                } else {
+                    chg[*r].push((h.clone(), -1));
+                    env.c.deleted += 1;
                 }
             }
         }
-    }
-    // 4. Semi-naive insertion.
-    let base = new.next_rank;
-    let mut added: Frontier = BTreeMap::new();
-    let mut t = 0u64;
-    loop {
-        let frontier = insert_round(env, new, std::mem::take(&mut fresh), base + t)?;
-        limit_facts(env.limits, done + stratum_size(new, stratum))?;
-        if frontier.is_empty() {
-            break;
-        }
-        for (r, ts) in &frontier {
-            added.entry(*r).or_default().extend(ts.iter().cloned());
-        }
-        env.c.iterations += 1;
-        t += 1;
-        round(
-            env,
-            None,
-            new,
-            stratum,
-            &frontier,
-            Split::New,
-            &mut |rels, r, h| {
-                if !rels[r].facts.contains(&h) {
-                    fresh.entry(r).or_default().insert(h);
+        for (r, ts) in added {
+            for h in ts {
+                ticker.tick();
+                if !old.rels[r].facts.contains(&h) {
+                    chg[r].push((h, 1));
+                    env.c.inserted += 1;
                 }
-            },
-        )?;
-    }
-    new.next_rank = base + t + 1;
-    // Net changes.
-    let ticker = Ticker::new();
-    for (r, set) in &gone {
-        for h in set {
-            ticker.tick();
-            if new.rels[*r].facts.contains(h) {
-                env.c.rederived += 1;
-            } else {
-                chg[*r].push((h.clone(), -1));
-                env.c.deleted += 1;
             }
         }
+        Ok(())
     }
-    for (r, ts) in added {
-        for h in ts {
-            ticker.tick();
-            if !old.rels[r].facts.contains(&h) {
-                chg[r].push((h, 1));
-                env.c.inserted += 1;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Aggregates: the groups whose matches changed (found from the changes of the body's
@@ -1510,6 +1640,7 @@ fn update_aggregate(
     new: &mut Store,
     chg: &mut Changes,
     a: usize,
+    done: u64,
 ) -> R<()> {
     let prog = env.prog;
     let agg = &prog.aggs[a];
@@ -1517,29 +1648,23 @@ fn update_aggregate(
     {
         let Store { dict, rels, .. } = &mut *new;
         let mut ctx = env.ctx(&old.rels, rels, dict);
-        let mut affected: BTreeSet<Vec<Id>> = BTreeSet::new();
-        for (i, lit) in agg.lits.iter().enumerate() {
-            match lit.reads() {
-                Some(r) if !chg[r].is_empty() => {}
-                _ => continue,
-            }
+        let mut affected = Collected::<_, ()>::new(ctx.limits, done);
+        for (i, lit) in changed_literals(&agg.lits, chg, &[]) {
             let entries = ctx.entries(lit, chg)?;
-            let plan = agg.deltas[i].as_ref().expect("planned");
-            let mut b = vec![0; agg.nvars];
-            for (vals, sign) in &entries {
-                ctx.ticker.tick();
-                ctx.split = if *sign < 0 { Split::Old } else { Split::New };
-                if !bind(&plan.bind, vals, &mut b) {
-                    continue;
-                }
-                ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
-                    affected.insert(agg.key.iter().map(|v| b[*v as usize]).collect());
+            ctx.walk(&agg.deltas[i], agg.nvars, &entries, |ctx, sign, entry| {
+                ctx.split = if sign < 0 { Split::Old } else { Split::New };
+                entry.run(ctx, &mut |_, b| {
+                    affected.change(
+                        agg.key.iter().map(|v| b[*v as usize]).collect(),
+                        &old.rels[agg.rel],
+                    )?;
                     Ok(true)
                 })?;
-            }
+                Ok(())
+            })?;
         }
         ctx.split = Split::New;
-        for g in affected {
+        for g in affected.tuples.into_keys() {
             let mut b = vec![0; agg.nvars];
             if !bind(&agg.group.bind, &g, &mut b) {
                 continue;
@@ -1561,12 +1686,13 @@ fn update_aggregate(
     }
     let info = &prog.rels[agg.rel];
     for (g, v) in values {
+        charge(env.c, env.limits, 1)?;
         let was = group_value(&old.rels[agg.rel], &g);
         if was == v {
             continue;
         }
-        charge(env.c, env.limits, 1)?;
         if let Some(w) = was {
+            charge(env.c, env.limits, 1)?;
             let mut t = g.clone();
             t.push(w);
             new.rels[agg.rel].remove(info, &t, &mut env.c.copies);
@@ -1574,6 +1700,7 @@ fn update_aggregate(
             env.c.deleted += 1;
         }
         if let Some(v) = v {
+            charge(env.c, env.limits, 1)?;
             let mut t = g;
             t.push(v);
             new.rels[agg.rel].insert(info, &t, 1, &mut env.c.copies);

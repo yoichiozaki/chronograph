@@ -2,15 +2,16 @@
 //! documented API is the Python module; these classes and functions are its native half.
 
 use chronograph_core as core;
-use core::rdf;
+use core::rdf::ParseOptions;
 use core::shacl::{Path, ShaclStats, Shapes, ValidationResult, Validator};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::cancel::{Compute, list};
 use crate::ontology::PyReasoner;
-use crate::rdf::{Document, GraphNames, graph_names, graphs_arg};
-use crate::{IntoPyResult, PySnapshot, cannot_pickle, parse_policy, to_py_err};
+use crate::rdf::{Document, GraphNames, JsonLdRead, graph_names, graphs_arg};
+use crate::standing::{History, history, snapshots};
+use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, parse_policy, to_py_err};
 
 mod exc {
     pyo3::import_exception!(chronograph._errors, RdfSyntaxError);
@@ -61,12 +62,14 @@ impl PyShapes {
 
 /// The shapes of the graphs `graphs` of a snapshot or a document read as by `rdf.parse`.
 #[pyfunction]
+#[pyo3(signature = (source, format, base, graphs, ld=None))]
 fn _shacl_shapes(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
     format: Option<&str>,
     base: Option<String>,
     graphs: GraphNames,
+    ld: Option<JsonLdRead>,
 ) -> PyResult<PyShapes> {
     let graphs = graphs_arg(&graphs)?;
     if let Ok(s) = source.cast::<PySnapshot>() {
@@ -79,9 +82,11 @@ fn _shacl_shapes(
     let document = Document::new(py, source, format.unwrap_or("turtle"))?;
     let inner = py
         .compute(move || {
-            let dataset =
-                document.read(|text, format| rdf::parse_dataset(text, format, base.as_deref()))?;
-            Shapes::from_dataset_graphs(&dataset, &graphs)
+            let options = ParseOptions {
+                base,
+                ..ParseOptions::default()
+            };
+            Shapes::from_dataset_graphs(&document.dataset(&options, ld)?, &graphs)
         })?
         .map_err(shacl_err)?;
     Ok(PyShapes { inner })
@@ -102,6 +107,15 @@ type ResultTuple = (
 
 /// `(version_id, added, removed)`.
 type Changes<'py> = (String, Bound<'py, PyList>, Bound<'py, PyList>);
+
+fn changes_tuple(py: Python<'_>, c: core::shacl::ValidationChanges) -> PyResult<Changes<'_>> {
+    let tuples = |results: &[ValidationResult]| list(py, results.iter().map(result_tuple));
+    Ok((
+        c.version_id.to_string(),
+        tuples(&c.added)?,
+        tuples(&c.removed)?,
+    ))
+}
 
 /// A predicate path is its IRI, any other path SPARQL property path syntax.
 fn path_text(p: &Path) -> String {
@@ -249,12 +263,18 @@ impl PyValidator {
     ) -> PyResult<Changes<'py>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let c = py.compute(move || a.changes(&b)).py()?;
-        let tuples = |results: &[ValidationResult]| list(py, results.iter().map(result_tuple));
-        Ok((
-            c.version_id.to_string(),
-            tuples(&c.added)?,
-            tuples(&c.removed)?,
-        ))
+        changes_tuple(py, c)
+    }
+
+    /// The changes at each snapshot in order.
+    fn timeline<'py>(
+        &self,
+        py: Python<'py>,
+        versions: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<Changes<'py>>> {
+        let (me, versions) = (self.inner.clone(), snapshots(versions)?);
+        let line = py.compute(move || me.timeline(&versions)).py()?;
+        line.into_iter().map(|c| changes_tuple(py, c)).collect()
     }
 
     fn with_policy(&self, policy: &str) -> PyResult<PyValidator> {
@@ -268,36 +288,64 @@ impl PyValidator {
     }
 }
 
-/// Validates the graphs `graphs` of a snapshot against compiled shapes.
+/// Validates the graphs `graphs` of a snapshot, optionally limiting each SPARQL query step.
 #[pyfunction]
+#[pyo3(signature = (snapshot, shapes, policy, graphs, max_solutions=None))]
 fn _shacl_validator(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     shapes: PyRef<'_, PyShapes>,
     policy: &str,
     graphs: GraphNames,
+    #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
 ) -> PyResult<PyValidator> {
     let policy = parse_policy(policy)?;
     let graphs = graphs_arg(&graphs)?;
     let (s, shapes) = (snapshot.inner.clone(), shapes.inner.clone());
     let inner = py
-        .compute(move || Validator::build_on(&s, &graphs, &shapes, policy))
+        .compute(move || {
+            Validator::build_on_with_limit(&s, &graphs, &shapes, policy, max_solutions)
+        })
         .py()?;
     Ok(PyValidator { inner })
 }
 
-/// Validates what a reasoner entails against compiled shapes.
+/// The versions in which each validation result appeared.
 #[pyfunction]
+#[pyo3(signature = (snapshot, shapes, policy, graphs, since, max_solutions=None))]
+fn _shacl_history<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    shapes: PyRef<'_, PyShapes>,
+    policy: &str,
+    graphs: GraphNames,
+    since: Option<&str>,
+    #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
+) -> PyResult<History<'py>> {
+    let policy = parse_policy(policy)?;
+    let graphs = graphs_arg(&graphs)?;
+    let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
+    let (s, shapes) = (snapshot.inner.clone(), shapes.inner.clone());
+    let found = py
+        .compute(move || core::shacl::history(&s, &graphs, &shapes, policy, max_solutions, since))
+        .py()?;
+    history(py, found, |rows| list(py, rows.iter().map(result_tuple)))
+}
+
+/// Validates what a reasoner entails, optionally limiting each SPARQL query step.
+#[pyfunction]
+#[pyo3(signature = (reasoner, shapes, policy, max_solutions=None))]
 fn _shacl_validator_of_reasoner(
     py: Python<'_>,
     reasoner: PyRef<'_, PyReasoner>,
     shapes: PyRef<'_, PyShapes>,
     policy: &str,
+    #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
 ) -> PyResult<PyValidator> {
     let policy = parse_policy(policy)?;
     let (r, shapes) = (reasoner.inner.clone(), shapes.inner.clone());
     let inner = py
-        .compute(move || Validator::from_reasoner(&r, &shapes, policy))
+        .compute(move || Validator::from_reasoner_with_limit(&r, &shapes, policy, max_solutions))
         .py()?;
     Ok(PyValidator { inner })
 }
@@ -307,6 +355,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyShapes>()?;
     m.add_class::<PyValidator>()?;
     m.add_function(wrap_pyfunction!(_shacl_shapes, m)?)?;
+    m.add_function(wrap_pyfunction!(_shacl_history, m)?)?;
     m.add_function(wrap_pyfunction!(_shacl_validator, m)?)?;
     m.add_function(wrap_pyfunction!(_shacl_validator_of_reasoner, m)?)?;
     Ok(())

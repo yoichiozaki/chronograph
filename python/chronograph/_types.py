@@ -31,6 +31,7 @@ __all__ = [
     "PathsStats",
     "Policy",
     "RelationKind",
+    "ShaclStats",
     "SpanningForestStats",
     "StandingSparqlStats",
     "StandingStats",
@@ -297,6 +298,23 @@ class HistoryStats(TypedDict):
     work: int
 
 
+class ShaclStats(TypedDict):
+    """The counters of :attr:`chronograph.shacl.Validator.stats`. ``inserted_results`` and ``removed_results`` are the
+    results that the version and the previous one do not have in common, as multisets."""
+
+    mode: Mode
+    reason: str | None
+    version_steps: int
+    changed_triples: int
+    affected_focus_nodes: int
+    validated_focus_nodes: int
+    inserted_results: int
+    removed_results: int
+    search_steps: int
+    work: int
+    copied_blocks: int
+
+
 class StandingSparqlStats(TypedDict):
     """The counters of :attr:`chronograph.sparql.StandingQuery.stats`."""
 
@@ -341,6 +359,8 @@ class LinearProgramStats(TypedDict):
     bland_pivots: int
     factorizations: int
     basis_repairs: int
+    refinements: int
+    exact_solves: int
 
 
 class MulticommodityStats(TypedDict):
@@ -349,6 +369,9 @@ class MulticommodityStats(TypedDict):
     rounds: int
     exact_rounds: int
     columns: int
+    start_columns: int
     rows: int
     float_pivots: int
     exact_pivots: int
+    refinements: int
+    exact_solves: int

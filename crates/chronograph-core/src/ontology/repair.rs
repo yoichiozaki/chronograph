@@ -7,7 +7,7 @@ use crate::cancel;
 use crate::datalog::DatalogOptions;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rdf::RdfView;
+use crate::rdf::{Graphs, RdfView};
 use crate::sssp::UpdatePolicy;
 
 use super::Profile;
@@ -226,7 +226,7 @@ impl Session {
 
     /// The reasoner of `from`'s snapshot plus the triples of `add` (an incremental update).
     fn extend(&mut self, from: &Reasoner, add: &[usize]) -> Result<Reasoner> {
-        let mut g = from.snapshot().branch();
+        let mut g = from.snapshot().branch().draft();
         for &i in add {
             cancel::poll_by(8);
             let (s, p, o) = &self.triples[i];
@@ -462,10 +462,24 @@ pub(crate) fn check_alignment(alignment: &[Correspondence]) -> Result<Vec<Corres
 /// `InvalidArgument` for confidences outside `[0, 1]`, ends that are not absolute IRIs, two
 /// correspondences with the same axiom, or a parallel edge of a default graph that is no triple
 /// ([`crate::rdf::RdfQuad::check`]); `LimitExceeded` when `method` is `Exact` and the exact search is
-/// out of reach, or when reasoning exceeds its limits.
+/// out of reach, or when reasoning exceeds its limits. The ontologies are the default graphs;
+/// [`repair_on`] reads others.
 pub fn repair(
     a: &Snapshot,
     b: &Snapshot,
+    alignment: &[Correspondence],
+    options: &RepairOptions,
+) -> Result<Repair> {
+    let default = Graphs::default();
+    repair_on((a, &default), (b, &default), alignment, options)
+}
+
+/// [`repair`] for ontologies that are other graphs of their snapshots, each a graph or the union of
+/// several. Both can be graphs of one snapshot, and then a blank node in both is one node. A graph
+/// that a snapshot does not hold is empty.
+pub fn repair_on(
+    a: (&Snapshot, &Graphs),
+    b: (&Snapshot, &Graphs),
     alignment: &[Correspondence],
     options: &RepairOptions,
 ) -> Result<Repair> {

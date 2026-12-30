@@ -925,7 +925,7 @@ impl From<i128> for BigInt {
 impl fmt::Display for BigInt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Repr::Small(x) = self.0 {
-            return write!(f, "{x}");
+            return fmt::Display::fmt(&x, f);
         }
         let (neg, text) = self.with_mag(|neg, mag| {
             let mut chunks = Vec::new();
@@ -1199,6 +1199,17 @@ mod tests {
             });
             let got = BigInt::from_digits(digits.iter().copied(), base);
             assert_eq!(got, expected, "{digits:?}");
+        }
+    }
+
+    #[test]
+    fn display_respects_numeric_formatting() {
+        for n in [5_i128, -5, 1 << 64] {
+            let x = BigInt::from(n);
+            assert_eq!(
+                format!("{x:>25} {x:+} {x:08}"),
+                format!("{n:>25} {n:+} {n:08}")
+            );
         }
     }
 

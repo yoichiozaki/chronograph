@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::cancel::{Compute, dict};
-use crate::{IntoPyResult, PySnapshot, cannot_pickle, changes_to_dict, check_id, parse_policy};
+use crate::{IntoPyResult, PySnapshot, changes_to_dict, check_id, parse_policy};
 
 fn dominator_stats<'py>(py: Python<'py>, s: &core::DominatorStats) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -31,48 +31,27 @@ pub(crate) struct PyDominators {
     inner: core::Dominators,
 }
 
-#[pymethods]
-impl PyDominators {
+crate::incremental::index_methods! {
+    PyDominators, dominator_stats;
+
+    /// The same index with another update policy for future at() calls. O(1).
+    with_policy;
+
+    /// Index for a descendant snapshot (or the same version). Insertions are incremental; with
+    /// the "dynamic" policy removals are repaired too (the dominated subtrees they touch are
+    /// recomputed). SourceMissingError if the root was removed.
+    at;
+
     /// Root node ID.
     #[getter]
     fn root(&self) -> String {
         self.inner.root().to_string()
     }
 
-    /// Version this index describes.
-    #[getter]
-    fn version_id(&self) -> String {
-        self.inner.version_id().to_string()
-    }
-
-    /// The snapshot this index describes.
-    #[getter]
-    fn snapshot(&self) -> PySnapshot {
-        PySnapshot::from(self.inner.snapshot().clone())
-    }
-
     /// Number of nodes reachable from the root, the root included.
     #[getter]
     fn reachable_count(&self) -> usize {
         self.inner.reachable_count()
-    }
-
-    /// "build", "incremental" or "rebuild".
-    #[getter]
-    fn mode(&self) -> &'static str {
-        self.inner.mode().as_str()
-    }
-
-    /// Update policy used by at(): "conservative" or "dynamic".
-    #[getter]
-    fn policy(&self) -> &'static str {
-        self.inner.policy().as_str()
-    }
-
-    /// Work counters of the operation that produced this index (a new dict on every access).
-    #[getter]
-    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        dominator_stats(py, self.inner.stats())
     }
 
     /// Immediate dominator of ``node``: None for the root and for nodes unreachable from it.
@@ -104,22 +83,6 @@ impl PyDominators {
         dict(py, pairs.iter().map(|(n, idom)| (&**n, &**idom)))
     }
 
-    /// The same index with another update policy for future at() calls. O(1).
-    fn with_policy(&self, policy: &str) -> PyResult<PyDominators> {
-        Ok(PyDominators {
-            inner: self.inner.with_policy(parse_policy(policy)?),
-        })
-    }
-
-    /// Index for a descendant snapshot (or the same version). Insertions are incremental; with
-    /// the "dynamic" policy removals are repaired too (the dominated subtrees they touch are
-    /// recomputed). SourceMissingError if the root was removed.
-    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyDominators> {
-        let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.compute(move || me.at(&snap)).py()?;
-        Ok(PyDominators { inner })
-    }
-
     /// Changed immediate dominators {node: (old, new)} versus another index with the same root
     /// and lineage (siblings allowed), as answered by idom() (None: unreachable), for nodes
     /// present in both versions, sorted by node ID.
@@ -131,18 +94,6 @@ impl PyDominators {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |idom| idom.map(|d| d.to_string()))
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
     }
 
     fn __repr__(&self) -> String {

@@ -9,9 +9,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use chronograph_core::lp::{
-    BasisState, Goal, LinearProgram, LpBasis, LpOptions, LpSolution, LpStatus, Relation,
+    BasisState, Goal, LinearProgram, LpBasis, LpOptions, LpParts, LpSolution, LpStatus, Relation,
 };
-use chronograph_core::{BigInt, Rational};
+use chronograph_core::{BigInt, Error, Rational};
 
 fn r(n: i64) -> Rational {
     Rational::from(n)
@@ -538,6 +538,146 @@ fn random_programs_match_vertex_enumeration() {
     assert!(seen.iter().all(|&k| k >= 20), "{seen:?}");
 }
 
+/// The basis is optimal exactly if a solve that may not pivot from it ends with the same one.
+fn stays_optimal(lp: &LinearProgram, basis: &LpBasis) -> Option<LpSolution> {
+    let options = LpOptions::new()
+        .with_float_guidance(false)
+        .with_max_pivots(Some(0));
+    match lp.solve_from(basis, options) {
+        Ok(s) => (s.status() == LpStatus::Optimal && s.basis() == basis).then_some(s),
+        Err(Error::NoConvergence { .. }) => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+fn ranges_end_where_the_basis_stops_being_optimal() {
+    let mut rng = Rng(905);
+    let tiny = Rational::new(1, 1_000_000).unwrap();
+    // Ends that were checked, sides without one, ends at the number as it is (degenerate bases), and
+    // beyond how many ends the optimum left the line that the price or the value gives.
+    let (mut ends, mut open, mut at_once, mut left) = (0, 0, 0, 0);
+    for case in 0..300 {
+        let lp = random_program(&mut rng);
+        let guided = LpOptions::new().with_float_guidance(case % 2 == 0);
+        let s = lp.solve_with(guided).unwrap();
+        if s.status() != LpStatus::Optimal {
+            let e = s.rhs_range(&lp, 0).or(s.cost_range(&lp, 0)).unwrap_err();
+            assert!(matches!(e, Error::InvalidArgument(_)));
+            continue;
+        }
+        let best = s.objective().unwrap();
+        let (n, m) = (lp.variable_count(), lp.constraint_count());
+        for k in 0..n + m {
+            let (now, rate, range) = if k < n {
+                (lp.cost(k), &s.values()[k], s.cost_range(&lp, k))
+            } else {
+                let i = k - n;
+                (lp.constraint(i).2, &s.duals()[i], s.rhs_range(&lp, i))
+            };
+            let with = |value: &Rational| {
+                let mut lp = lp.clone();
+                if k < n {
+                    lp.set_cost(k, value.clone()).unwrap();
+                } else {
+                    lp.set_rhs(k - n, value.clone()).unwrap();
+                }
+                lp
+            };
+            let line = |value: &Rational| best + &(rate * &(value - now));
+            let (lower, upper) = range.unwrap();
+            assert!(lower.as_ref().is_none_or(|l| l <= now), "case {case}: {k}");
+            assert!(upper.as_ref().is_none_or(|u| u >= now), "case {case}: {k}");
+            for (end, out) in [(lower, -&tiny), (upper, tiny.clone())] {
+                let Some(end) = end else {
+                    open += 1;
+                    let far = now + &(&out * &r(10i64.pow(15)));
+                    let t = stays_optimal(&with(&far), s.basis())
+                        .unwrap_or_else(|| panic!("case {case}: {k} at {far} of {lp:?}"));
+                    assert_eq!(t.objective(), Some(&line(&far)));
+                    continue;
+                };
+                ends += 1;
+                at_once += usize::from(end == *now);
+                let changed = with(&end);
+                let t = stays_optimal(&changed, s.basis())
+                    .unwrap_or_else(|| panic!("case {case}: {k} at {end} of {lp:?}"));
+                assert_eq!(t.objective(), Some(&line(&end)));
+                assert_eq!(enumerated(&changed), (LpStatus::Optimal, Some(line(&end))));
+                let beyond = &end + &out;
+                let changed = with(&beyond);
+                assert!(
+                    stays_optimal(&changed, s.basis()).is_none(),
+                    "case {case}: {k} at {beyond} of {lp:?}"
+                );
+                assert!(
+                    s.rhs_range(&changed, 0)
+                        .or(s.cost_range(&changed, 0))
+                        .is_err()
+                );
+                left += usize::from(enumerated(&changed).1 != Some(line(&beyond)));
+            }
+        }
+    }
+    let seen = [ends, open, at_once, left];
+    assert!(seen.iter().all(|&k| k >= 20), "{seen:?}");
+}
+
+#[test]
+fn ranges_of_programs_with_long_fractions() {
+    // Coefficients with denominators of their own, so that every row has a factor.
+    let mut rng = Rng(9050);
+    let mut number = |lo: i64, hi: i64| Rational::new(rng.int(lo, hi), rng.int(1, 97)).unwrap();
+    for case in 0..20 {
+        let mut lp = LinearProgram::maximize();
+        for _ in 0..12 {
+            lp.add_variable(number(1, 90), Some(r(0)), Some(number(100, 900)))
+                .unwrap();
+        }
+        for _ in 0..8 {
+            let row: Vec<_> = (0..12).map(|j| (j, number(0, 40))).collect();
+            lp.add_constraint(row, Relation::LessEqual, number(200, 9000))
+                .unwrap();
+        }
+        let s = lp.solve().unwrap();
+        for k in 0..20 {
+            let (lower, upper) = if k < 12 {
+                s.cost_range(&lp, k).unwrap()
+            } else {
+                s.rhs_range(&lp, k - 12).unwrap()
+            };
+            for (end, out) in [(lower, q("-1/1000000000")), (upper, q("1/1000000000"))] {
+                let Some(end) = end else { continue };
+                for (value, inside) in [(end.clone(), true), (&end + &out, false)] {
+                    let mut lp = lp.clone();
+                    if k < 12 {
+                        lp.set_cost(k, value).unwrap();
+                    } else {
+                        lp.set_rhs(k - 12, value).unwrap();
+                    }
+                    let there = stays_optimal(&lp, s.basis()).is_some();
+                    assert_eq!(there, inside, "case {case}: {k}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ranges_that_cannot_be_given_are_errors() {
+    let mut lp = beale();
+    let s = lp.solve().unwrap();
+    for (e, what) in [
+        (s.rhs_range(&lp, 3), "unknown constraint 3 (there are 3)"),
+        (s.cost_range(&lp, 4), "unknown variable 4 (there are 4)"),
+    ] {
+        assert!(e.unwrap_err().to_string().contains(what));
+    }
+    lp.add_variable(r(1), Some(r(0)), None).unwrap();
+    let e = s.cost_range(&lp, 0).unwrap_err().to_string();
+    assert!(e.contains("not optimal for this program"), "{e}");
+}
+
 /// `2^e` for any integer `e`.
 fn power_of_two(e: i64) -> Rational {
     let p = Rational::from_f64(2f64.powi((e % 1000) as i32)).unwrap();
@@ -556,6 +696,8 @@ fn exact_simplex_can_finish_without_a_pivot() {
     assert_eq!(s.values(), &[r(1)]);
     assert_eq!(pivots(&s), 0);
     assert_eq!(s.stats().factorizations, 1);
+    // Only this tells it from a proof of the basis from floating point.
+    assert_eq!((s.stats().refinements, s.stats().exact_solves), (0, 1));
 }
 
 #[test]
@@ -571,6 +713,13 @@ fn refinement_stops_after_twenty_floating_point_solves() {
     let s = lp.solve().unwrap();
     assert_eq!(s.objective(), Some(&total));
     assert_eq!((s.stats().float_pivots, s.stats().exact_pivots), (20, 1));
+    assert_eq!((s.stats().refinements, s.stats().exact_solves), (20, 1));
+    // The budget counts the pivots of both engines, those of the refinements too.
+    let within = |max| lp.solve_with(LpOptions::new().with_max_pivots(Some(max)));
+    assert_eq!(within(21).unwrap().stats(), s.stats());
+    for max in [20, 19, 1, 0] {
+        assert_eq!(within(max).unwrap_err(), Error::NoConvergence(max));
+    }
 }
 
 /// The status and the optimum do not depend on the units of the variables and the rows, however
@@ -781,6 +930,11 @@ fn larger_programs_agree_with_the_exact_simplex() {
             "case {case}"
         );
         assert_eq!(guided.stats().exact_pivots, 0, "case {case}");
+        assert_eq!(guided.stats().exact_solves, 0, "case {case}");
+        assert_eq!(
+            (exact.stats().refinements, exact.stats().exact_solves),
+            (0, 1)
+        );
         seen[guided.status() as usize] += 1;
     }
     assert!(seen.iter().all(|&k| k >= 5), "{seen:?}");
@@ -840,6 +994,88 @@ fn certificates_of_other_programs_are_rejected() {
         }
     }
     assert!(seen.iter().flatten().all(|&k| k >= 100), "{seen:?}");
+}
+
+/// A solution that was taken apart and put together is the same one, and one with other numbers is
+/// rejected with the condition that these violate.
+#[test]
+fn solutions_from_parts_are_checked_like_others() {
+    let mut rng = Rng(858);
+    for _ in 0..200 {
+        let lp = random_program(&mut rng);
+        let parts = lp.solve().unwrap().into_parts();
+        let again = LpSolution::from_parts(parts.clone()).unwrap();
+        again.verify(&lp).unwrap();
+        assert_eq!(again.into_parts(), parts);
+        // The parts of one status are not those of another.
+        for status in [LpStatus::Optimal, LpStatus::Infeasible, LpStatus::Unbounded] {
+            let other = LpSolution::from_parts(LpParts {
+                status,
+                ..parts.clone()
+            });
+            assert!(
+                status == parts.status
+                    || other.is_err_and(|e| { e.to_string().contains("are not the parts of an") })
+            );
+        }
+    }
+    let mut lp = LinearProgram::maximize();
+    let x = lp.add_variable(r(2), Some(r(0)), None).unwrap();
+    lp.add_constraint([(x, r(1))], Relation::LessEqual, r(3))
+        .unwrap();
+    let parts = lp.solve().unwrap().into_parts();
+    type Change = fn(&mut LpParts);
+    let changes: [(Change, &str); 5] = [
+        (|p| p.values.clear(), "wrong number of values"),
+        (
+            |p| p.values[0] = r(-1),
+            "variable 0 = -1 violates its bounds",
+        ),
+        (|p| p.values[0] = r(4), "constraint 0: 4 <= 3 fails"),
+        (
+            |p| p.duals[0] = r(1),
+            "reduced cost 0 does not match the duals",
+        ),
+        (
+            |p| p.objective = Some(r(7)),
+            "the objective value does not match the values",
+        ),
+    ];
+    for (change, what) in changes {
+        let mut parts = parts.clone();
+        change(&mut parts);
+        let error = LpSolution::from_parts(parts).unwrap().verify(&lp);
+        assert_eq!(
+            error.unwrap_err(),
+            Error::InvalidArgument(format!("linear program certificate rejected: {what}"))
+        );
+    }
+}
+
+/// A budget ends exactly the solves that take more pivots, and changes nothing about the others.
+#[test]
+fn a_budget_of_pivots_stops_only_what_needs_more() {
+    let mut rng = Rng(8580);
+    let mut stopped = 0;
+    for case in 0..200 {
+        let lp = random_program(&mut rng);
+        let options = LpOptions::new().with_float_guidance(case % 2 == 0);
+        let free = lp.solve_with(options).unwrap();
+        let used = pivots(&free) as u32;
+        let within = |max| lp.solve_with(options.with_max_pivots(Some(max)));
+        for max in [used, used + 1, u32::MAX] {
+            let same = within(max).unwrap();
+            assert_eq!(same.into_parts(), free.clone().into_parts(), "case {case}");
+        }
+        if used > 0 {
+            assert_eq!(
+                within(used - 1).unwrap_err(),
+                Error::NoConvergence(used - 1)
+            );
+            stopped += 1;
+        }
+    }
+    assert!(stopped >= 100, "{stopped}");
 }
 
 fn pivots(s: &LpSolution) -> u64 {
@@ -1091,4 +1327,62 @@ fn a_rejected_change_changes_nothing() {
         assert!(e.unwrap_err().to_string().contains(what));
     }
     assert_eq!(format!("{lp:?}"), before);
+}
+
+#[test]
+fn a_name_stands_for_one_variable_or_constraint() {
+    let mut lp = LinearProgram::maximize();
+    let x = lp
+        .add_named_variable("x", r(3), Some(r(0)), Some(r(3)))
+        .unwrap();
+    let plain = lp.add_variable(r(2), Some(r(0)), None).unwrap();
+    let row = [(x, r(1)), (plain, r(1))];
+    let limit = lp
+        .add_named_constraint("x", row, Relation::LessEqual, r(4))
+        .unwrap();
+    assert_eq!(
+        (lp.variable_named("x"), lp.constraint_named("x")),
+        (Some(x), Some(limit))
+    );
+    assert_eq!(
+        (lp.variable_name(x), lp.variable_name(plain)),
+        (Some("x"), None)
+    );
+    assert_eq!(
+        (lp.variable_named("y"), lp.constraint_name(7)),
+        (None, None)
+    );
+
+    // Whatever is refused leaves nothing behind, neither the variable nor its name.
+    let twice = lp.add_named_variable("x", r(1), None, None).unwrap_err();
+    assert_eq!(
+        twice.to_string(),
+        "invalid argument: the name \"x\" is that of variable 0 already"
+    );
+    let twice = lp
+        .add_named_constraint("x", [(x, r(1))], Relation::Equal, r(0))
+        .unwrap_err();
+    assert_eq!(
+        twice.to_string(),
+        "invalid argument: the name \"x\" is that of constraint 0 already"
+    );
+    assert!(
+        lp.add_named_variable("y", r(1), Some(r(2)), Some(r(1)))
+            .is_err()
+    );
+    assert!(
+        lp.add_named_constraint("y", [(9, r(1))], Relation::Equal, r(0))
+            .is_err()
+    );
+    assert_eq!((lp.variable_count(), lp.constraint_count()), (2, 1));
+
+    let mut other = lp.clone();
+    let y = other
+        .add_named_variable("y", r(1), Some(r(0)), None)
+        .unwrap();
+    assert_eq!(
+        (other.variable_named("y"), lp.variable_named("y")),
+        (Some(y), None)
+    );
+    assert_eq!(lp.solve().unwrap().objective(), Some(&r(11)));
 }

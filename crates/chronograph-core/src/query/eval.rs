@@ -9,9 +9,9 @@ use super::lists::{ListSet, Side};
 use super::matcher::Condition;
 use super::syntax::{BinOp, Expr, Nth, Quantifier};
 use super::value::{
-    Key, Shared, Slots, V, among, attrs_map, bool_or_null, cmp_with, combined, decides,
-    decimal_to_int, equal, err, float_to_int, has_label, labels, mean, negated, related, sum,
-    truth,
+    Key, Shared, Slots, Trail, V, among, attrs_map, bool_or_null, cmp_total, cmp_with, combined,
+    decides, decimal_to_int, deviation, equal, err, float_to_int, has_label, labels, mean, negated,
+    related, sum, truth,
 };
 use super::view::GraphView;
 use crate::algorithms::portable;
@@ -179,6 +179,19 @@ impl<'e> Operands<'e> {
     }
 }
 
+/// A path as a query returns it: `{"nodes": [...], "relationships": [[u, v], ...]}`, with the ID that
+/// `id` gives for each node.
+pub(crate) fn path_value(path: &Trail, id: impl Fn(u32) -> Arc<str>) -> Value {
+    let nodes: Vec<Value> = path.nodes.iter().map(|&n| Value::Str(id(n))).collect();
+    let edges = path.edges.iter();
+    let edges: Vec<Value> = edges
+        .map(|&(u, w)| Value::from(vec![Value::Str(id(u)), Value::Str(id(w))]))
+        .collect();
+    let entries = [("nodes", nodes), ("relationships", edges)];
+    let entries = entries.map(|(key, items)| (Arc::from(key), Value::from(items)));
+    Value::Map(Arc::new(entries.into_iter().collect()))
+}
+
 /// `x[from..to]` on values.
 #[inline(never)]
 fn sliced(x: V, from: Option<V>, to: Option<V>) -> Result<V> {
@@ -252,6 +265,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 Value::Str(self.view.id(*u).clone()),
                 Value::Str(self.view.id(*w).clone()),
             ]),
+            V::Path(path) => path_value(path, |n| self.view.id(n).clone()),
         }
     }
 
@@ -290,6 +304,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
             Expr::ListComp { .. } => self.comprehension(e, scope, group),
             Expr::Quantified { .. } => self.quantified(e, scope, group),
             Expr::Exists(k, _) => self.exists(k.0, scope),
+            Expr::Collect(k, _) => self.collect(k.0, scope),
         }
     }
 
@@ -543,8 +558,14 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 let attrs = self.view.node_attrs(n);
                 Ok(V::Bool(wanted.iter().all(|l| has_label(attrs, l))))
             }
+            V::Edge(u, v) => {
+                let attrs = self.view.edge_attrs(u, v);
+                let ty = attrs.and_then(|m| m.get("type"));
+                let is = |l: &String| matches!(ty, Some(Value::Str(t)) if **t == **l);
+                Ok(V::Bool(wanted.iter().all(is)))
+            }
             other => Err(err(format!(
-                "a label test needs a node, got a {}",
+                "a label or type test needs a node or a relationship, got a {}",
                 other.type_name()
             ))),
         }
@@ -718,6 +739,11 @@ impl<'a, G: GraphView> Cx<'a, G> {
     }
 
     #[inline(never)]
+    fn collect(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
+        super::exec::collect(self, k, scope)
+    }
+
+    #[inline(never)]
     fn function(&self, name: &str, args: Vec<V>) -> Result<V> {
         let arity = |n: usize| -> Result<()> {
             if args.len() == n {
@@ -789,6 +815,16 @@ impl<'a, G: GraphView> Cx<'a, G> {
             };
             return Ok(V::List((0..count).map(value).collect()));
         }
+        if let "pi" | "e" = name {
+            arity(0)?;
+            return Ok(V::Float(match name {
+                "pi" => std::f64::consts::PI,
+                _ => std::f64::consts::E,
+            }));
+        }
+        if let "substring" | "left" | "right" | "replace" | "split" | "atan2" = name {
+            return several(name, &args);
+        }
         arity(1)?;
         let x = &args[0];
         if matches!(x, V::Null) && name != "tostring" {
@@ -811,6 +847,18 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 let weight = g.weight(u, w);
                 V::Int(i64::try_from(weight).map_err(|_| err("weight() above 2**63 - 1"))?)
             }
+            "nodes" | "relationships" => match x {
+                V::Path(path) if name == "nodes" => {
+                    V::List(path.nodes.iter().map(|&n| V::Node(n)).collect())
+                }
+                V::Path(path) => V::List(path.edges.iter().map(|&(a, b)| V::Edge(a, b)).collect()),
+                other => {
+                    return Err(err(format!(
+                        "{name}() needs a path, got a {}",
+                        other.type_name()
+                    )));
+                }
+            },
             "startnode" => V::Node(edge(x)?.0),
             "endnode" => V::Node(edge(x)?.1),
             "type" => {
@@ -858,6 +906,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 V::List(items) => V::Int(items.len() as i64),
                 V::Str(s) => V::Int(s.chars().count() as i64),
                 V::Map(m) => V::Int(m.len() as i64),
+                V::Path(path) if name == "length" => V::Int(path.edges.len() as i64),
                 other => {
                     return Err(err(format!(
                         "{name}() needs a list, a string or a map, got a {}",
@@ -925,7 +974,8 @@ impl<'a, G: GraphView> Cx<'a, G> {
                     )));
                 }
             },
-            "ceil" | "floor" | "round" | "sqrt" | "exp" | "log" => {
+            "ceil" | "floor" | "round" | "sqrt" | "exp" | "log" | "log10" | "sin" | "cos"
+            | "tan" | "cot" | "asin" | "acos" | "atan" | "degrees" | "radians" | "haversin" => {
                 let f = x.number().ok_or_else(|| {
                     err(format!("{name}() needs a number, got a {}", x.type_name()))
                 })?;
@@ -935,7 +985,21 @@ impl<'a, G: GraphView> Cx<'a, G> {
                     "round" => portable::round(f),
                     "sqrt" => f.sqrt(),
                     "exp" => portable::exp(f),
-                    _ => portable::ln(f),
+                    "log" => portable::ln(f),
+                    "log10" => portable::log10(f),
+                    "sin" => portable::sin_cos(f).0,
+                    "cos" => portable::sin_cos(f).1,
+                    "tan" => portable::tan(f),
+                    "cot" => portable::cot(f),
+                    "asin" => portable::asin(f),
+                    "acos" => portable::acos(f),
+                    "atan" => portable::atan2(f, 1.0),
+                    "degrees" => f * (180.0 / std::f64::consts::PI),
+                    "radians" => f * (std::f64::consts::PI / 180.0),
+                    _ => {
+                        let sin = portable::sin_cos(f / 2.0).0;
+                        sin * sin
+                    }
                 })
             }
             "tointeger" => match x {
@@ -951,6 +1015,21 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 V::Str(s) => s.trim().parse::<f64>().map_or(V::Null, V::Float),
                 _ => V::Null,
             },
+            "toboolean" => match x {
+                V::Bool(_) => x.clone(),
+                V::Int(i) => V::Bool(*i != 0),
+                V::Str(s) => match s.trim() {
+                    s if s.eq_ignore_ascii_case("true") => V::Bool(true),
+                    s if s.eq_ignore_ascii_case("false") => V::Bool(false),
+                    _ => V::Null,
+                },
+                other => {
+                    return Err(err(format!(
+                        "toBoolean() cannot convert a {}",
+                        other.type_name()
+                    )));
+                }
+            },
             "tostring" => match x {
                 V::Null => V::Null,
                 V::Str(_) => x.clone(),
@@ -965,11 +1044,13 @@ impl<'a, G: GraphView> Cx<'a, G> {
                     )));
                 }
             },
-            "tolower" | "toupper" | "trim" => match x {
+            "tolower" | "toupper" | "trim" | "ltrim" | "rtrim" => match x {
                 V::Str(s) => V::Str(
                     match name {
                         "tolower" => s.to_lowercase(),
                         "toupper" => s.to_uppercase(),
+                        "ltrim" => s.trim_start().to_owned(),
+                        "rtrim" => s.trim_end().to_owned(),
                         _ => s.trim().to_owned(),
                     }
                     .into(),
@@ -1010,12 +1091,14 @@ impl<'a, G: GraphView> Cx<'a, G> {
             }
             return Ok(V::Int(rows.len() as i64));
         }
-        if args.len() != 1 {
+        let takes = 1 + usize::from(name.starts_with("percentile"));
+        if args.len() != takes {
             return Err(err(format!(
-                "{name}() takes 1 argument, got {}",
+                "{name}() takes {takes} argument(s), got {}",
                 args.len()
             )));
         }
+        let mut place = None;
         let mut values = Vec::with_capacity(rows.len());
         for row in *rows {
             ticker.tick();
@@ -1030,13 +1113,28 @@ impl<'a, G: GraphView> Cx<'a, G> {
             if !matches!(v, V::Null) {
                 values.push(v);
             }
+            if let Some(p) = args.get(1) {
+                let p = self.eval(p, &inner, None)?;
+                if cmp_total(place.get_or_insert_with(|| p.clone()), &p).is_ne() {
+                    return Err(err(format!(
+                        "{name}() needs the same percentile for every row of a group"
+                    )));
+                }
+            }
         }
-        self.aggregated(name, *distinct, values)
+        self.aggregated(name, *distinct, values, place)
     }
 
-    /// The aggregate `name` of `values`, none of which is null.
+    /// The aggregate `name` of `values`, none of which is null; `place` is the second argument of
+    /// a percentile over at least one row.
     #[inline(never)]
-    fn aggregated(&self, name: &str, distinct: bool, mut values: Vec<V>) -> Result<V> {
+    fn aggregated(
+        &self,
+        name: &str,
+        distinct: bool,
+        mut values: Vec<V>,
+        place: Option<V>,
+    ) -> Result<V> {
         let ticker = Ticker::new();
         if distinct {
             let mut seen = BTreeSet::new();
@@ -1056,7 +1154,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 .into_iter()
                 .max_by(|a, b| self.order(a, b))
                 .unwrap_or(V::Null),
-            "sum" | "avg" => {
+            _ => {
                 let number = |v: &V| matches!(v, V::Int(_) | V::Float(_));
                 if let Some(other) = values.iter().find(|v| !number(v)) {
                     return Err(err(format!(
@@ -1066,10 +1164,118 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 }
                 match name {
                     "sum" => sum(&values)?,
-                    _ => mean(&values).map_or(V::Null, V::Float),
+                    "avg" => mean(&values).map_or(V::Null, V::Float),
+                    "stdev" => V::Float(deviation(&values, 1)),
+                    "stdevp" => V::Float(deviation(&values, 0)),
+                    "percentiledisc" | "percentilecont" => percentile(name, values, place)?,
+                    _ => unreachable!("aggregate names are checked"),
                 }
             }
-            _ => unreachable!("aggregate names are checked"),
         })
     }
+}
+
+/// The functions of texts and numbers with several arguments; null if one of them is null.
+#[inline(never)]
+fn several(name: &str, args: &[V]) -> Result<V> {
+    if args.iter().any(|x| matches!(x, V::Null)) {
+        return Ok(V::Null);
+    }
+    let text = |x: &V| match x {
+        V::Str(s) => Ok(s.clone()),
+        other => Err(err(format!(
+            "{name}() needs a string, got a {}",
+            other.type_name()
+        ))),
+    };
+    // A number of characters. One that does not fit is more than any text has.
+    let count = |x: &V| match x {
+        V::Int(n) if *n < 0 => Err(err(format!("{name}() needs a number from 0, got {n}"))),
+        V::Int(n) => Ok(usize::try_from(*n).unwrap_or(usize::MAX)),
+        other => Err(err(format!(
+            "{name}() needs an integer, got a {}",
+            other.type_name()
+        ))),
+    };
+    let number = |x: &V| {
+        x.number()
+            .ok_or_else(|| err(format!("{name}() needs a number, got a {}", x.type_name())))
+    };
+    // The byte where character `n` starts, or the end.
+    let byte = |s: &str, n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+    Ok(match (name, args) {
+        ("atan2", [y, x]) => V::Float(portable::atan2(number(y)?, number(x)?)),
+        ("left", [s, n]) => {
+            let (s, n) = (text(s)?, count(n)?);
+            V::Str(s[..byte(&s, n)].into())
+        }
+        ("right", [s, n]) => {
+            let (s, n) = (text(s)?, count(n)?);
+            let skipped = s.chars().count().saturating_sub(n);
+            V::Str(s[byte(&s, skipped)..].into())
+        }
+        ("substring", [s, start, length @ ..]) if length.len() < 2 => {
+            let (s, start) = (text(s)?, count(start)?);
+            let rest = &s[byte(&s, start)..];
+            let end = match length {
+                [n] => byte(rest, count(n)?),
+                _ => rest.len(),
+            };
+            V::Str(rest[..end].into())
+        }
+        ("replace", [s, old, new]) => V::Str(text(s)?.replace(&*text(old)?, &text(new)?).into()),
+        ("split", [s, by]) => {
+            let (s, by) = (text(s)?, text(by)?);
+            let part = |part: &str| V::Str(part.into());
+            V::List(if by.is_empty() && !s.is_empty() {
+                s.chars().map(|c| V::Str(c.to_string().into())).collect()
+            } else if by.is_empty() {
+                vec![part("")].into()
+            } else {
+                s.split(&*by).map(part).collect()
+            })
+        }
+        _ => {
+            return Err(err(format!(
+                "{name}() does not take {} argument(s)",
+                args.len()
+            )));
+        }
+    })
+}
+
+/// The percentile `place` of numbers: for `percentileDisc` the first that at least this part of
+/// them does not exceed, for `percentileCont` interpolated between the two that are next to it.
+fn percentile(name: &str, mut values: Vec<V>, place: Option<V>) -> Result<V> {
+    let place = match place {
+        None | Some(V::Null) => return Ok(V::Null),
+        Some(p) => p.number().ok_or_else(|| {
+            err(format!(
+                "{name}() needs a percentile between 0 and 1, got a {}",
+                p.type_name()
+            ))
+        })?,
+    };
+    if !(0.0..=1.0).contains(&place) {
+        return Err(err(format!(
+            "{name}() needs a percentile between 0 and 1, got {place:?}"
+        )));
+    }
+    if values.is_empty() {
+        return Ok(V::Null);
+    }
+    values.sort_by(cmp_total);
+    if name == "percentiledisc" {
+        let rank = (place * values.len() as f64).ceil() as usize;
+        return Ok(values.swap_remove(rank.max(1) - 1));
+    }
+    let position = place * (values.len() - 1) as f64;
+    let (below, part) = (position.floor(), position.fract());
+    let at = |i: f64| values[i as usize].number().unwrap_or(f64::NAN);
+    let low = at(below);
+    Ok(V::Float(if part == 0.0 || low == at(below + 1.0) {
+        low
+    } else {
+        low * (1.0 - part) + at(below + 1.0) * part
+    }))
 }

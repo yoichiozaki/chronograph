@@ -27,12 +27,14 @@ Example::
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, NoReturn, TypedDict
+from typing import Literal, NamedTuple, NoReturn, SupportsIndex
 
 from chronograph._errors import InvalidValueError
 from chronograph._native import (
     Snapshot,
+    _shacl_history,
     _shacl_shapes,
     _shacl_validator,
     _shacl_validator_of_reasoner,
@@ -40,8 +42,21 @@ from chronograph._native import (
     _ShaclValidator,
     _watched,
 )
+from chronograph._standing import QueryHistory, _history
+from chronograph._types import ShaclStats
 from chronograph.ontology import Reasoner
-from chronograph.rdf import Format, GraphSelection, Source, _graph_names, _no_document, _read, _selection
+from chronograph.rdf import (
+    Format,
+    GraphSelection,
+    JsonLdContext,
+    RdfDirection,
+    Source,
+    _graph_names,
+    _jsonld_read,
+    _no_document,
+    _read,
+    _selection,
+)
 
 __all__ = [
     "INFO",
@@ -53,6 +68,7 @@ __all__ = [
     "ValidationChanges",
     "ValidationResult",
     "Validator",
+    "history",
     "validator",
 ]
 
@@ -107,30 +123,14 @@ class ValidationChanges:
     removed: tuple[ValidationResult, ...]
 
 
-class ShaclStats(TypedDict):
-    """The counters of :attr:`Validator.stats`. ``inserted_results`` and ``removed_results`` are the
-    results that the version and the previous one do not have in common, as multisets."""
-
-    mode: Literal["build", "incremental", "rebuild"]
-    reason: str | None
-    version_steps: int
-    changed_triples: int
-    affected_focus_nodes: int
-    validated_focus_nodes: int
-    inserted_results: int
-    removed_results: int
-    search_steps: int
-    work: int
-    copied_blocks: int
-
-
 class Shapes:
     """A compiled shapes graph: the default graph of a snapshot that holds RDF, or of a document
     (text, UTF-8 bytes or a path, read like :func:`chronograph.rdf.parse`; ``format`` defaults
     to Turtle except for paths, whose extension names it; a snapshot takes neither ``format`` nor
     ``base``). ``graph`` selects a named graph by its
-    node ID, or several graphs that are read as one (``None`` for the default graph). Shapes are
-    immutable and can be shared by any number of validators.
+    node ID, or several graphs that are read as one (``None`` for the default graph). ``contexts``,
+    ``expand_context`` and ``rdf_direction`` are for a document in JSON-LD, as for
+    :func:`chronograph.rdf.parse`. Shapes are immutable and can be shared by any number of validators.
 
     A blank node in a constraint (``sh:hasValue``, ``sh:in``, the parameters of a component) is a node
     of the data only if ``source`` is the snapshot that is validated, or a version of its lineage with
@@ -144,7 +144,7 @@ class Shapes:
     allow),
     :class:`~chronograph.RdfSyntaxError` for a malformed document."""
 
-    __slots__ = ("_native",)
+    __slots__ = ("__weakref__", "_native")
 
     _native: _ShaclShapes
 
@@ -155,16 +155,22 @@ class Shapes:
         *,
         base: str | None = None,
         graph: GraphSelection = None,
+        contexts: Mapping[str, JsonLdContext] | None = None,
+        expand_context: JsonLdContext | list[object] | None = None,
+        rdf_direction: RdfDirection | None = None,
     ) -> None:
         graphs = _graph_names(graph)
+        ld = _jsonld_read(contexts, expand_context, rdf_direction)
         if isinstance(source, Snapshot):
             _no_document(format, base)
+            if ld is not None:
+                raise InvalidValueError("JSON-LD options are for documents, and a snapshot is given")
             self._native = _shacl_shapes(source, None, None, graphs)
             return
         if format is None and not isinstance(source, os.PathLike):
             format = "turtle"
         data, fmt = _read(source, format)
-        self._native = _shacl_shapes(data, fmt, base, graphs)
+        self._native = _shacl_shapes(data, fmt, base, graphs, ld)
 
     @property
     def shape_count(self) -> int:
@@ -199,7 +205,7 @@ class Validator:
     """The SHACL validation of one version, kept current with :meth:`at` (see :func:`validator`).
     Immutable and thread-safe."""
 
-    __slots__ = ("_native",)
+    __slots__ = ("__weakref__", "_native")
 
     _native: _ShaclValidator
 
@@ -246,7 +252,8 @@ class Validator:
         ``"conservative"`` rebuilds when a commit on the way removes a triple the shapes read;
         ``"dynamic"`` maintains insertions and removals. Either way only the focus nodes whose
         targets or reads a changed triple touches are validated again; changes of
-        ``rdfs:subClassOf`` that alter the subclasses of a class the shapes use rebuild, and so does
+        ``rdfs:subClassOf`` that alter the subclasses of a class the shapes use, or that lead from a
+        class to an edge that is no triple, rebuild, and so does
         a search for those focus nodes that takes more than half the work of a full validation, or
         data on which a query can fail (``stats["reason"]`` says why). It raises what a new validation
         of ``target`` raises, and :class:`~chronograph.LineageError` for an ancestor, a sibling or
@@ -273,6 +280,14 @@ class Validator:
             raise TypeError(f"other must be a Validator, not {type(other).__name__}")
         version, added, removed = self._native.changes(other._native)
         return ValidationChanges(version, tuple(_results(added)), tuple(_results(removed)))
+
+    def timeline(self, versions: Iterable[Snapshot]) -> list[ValidationChanges]:
+        """One :meth:`changes` per snapshot, starting here. Each must be the preceding snapshot
+        or a descendant of it."""
+        return [
+            ValidationChanges(version, tuple(_results(added)), tuple(_results(removed)))
+            for version, added, removed in self._native.timeline(versions)
+        ]
 
     def with_policy(self, policy: Literal["conservative", "dynamic"]) -> Validator:
         """The same validator with another update policy for future :meth:`at` calls."""
@@ -346,6 +361,7 @@ def validator(
     *,
     policy: Literal["conservative", "dynamic"] = "conservative",
     graph: GraphSelection = None,
+    max_solutions: SupportsIndex | None = None,
 ) -> Validator:
     """Validates ``data`` (a snapshot that holds RDF) against ``shapes`` (:class:`Shapes`, or a
     snapshot whose default graph is the shapes graph) and returns a :class:`Validator` that
@@ -358,15 +374,39 @@ def validator(
     :meth:`~chronograph.ontology.Reasoner.materialize` makes, without making it. The reasoner reads
     the graphs it was made for, so ``graph`` is left out, and moves along under its own policy.
 
+    ``max_solutions`` bounds the solutions any step of each SPARQL query may produce, also on
+    updates. Beyond it :class:`~chronograph.LimitExceededError` names the shape. The previous
+    validator stays usable. By default there is no limit.
+
     :class:`~chronograph.GraphKindError` unless ``data`` is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown policy, a ``graph`` that is neither an
     IRI nor a blank node, no graph at all, a ``graph`` with a reasoner, an ill-formed shapes
-    graph, a SPARQL query that reports a failure, or a parallel edge that the shapes read and that is
+    graph, shapes that require entailments (``sh:entailment``) which ``data`` does not have, a
+    SPARQL query that reports a failure, or a parallel edge that the shapes read and that is
     no triple."""
     if not isinstance(shapes, Shapes):
         shapes = Shapes(shapes)
     if isinstance(data, Reasoner):
         if graph is not None:
             raise InvalidValueError("a reasoner has the graphs that it was made for: leave graph out")
-        return Validator(_shacl_validator_of_reasoner(data._native, shapes._native, policy))
-    return Validator(_shacl_validator(data, shapes._native, policy, _graph_names(graph)))
+        return Validator(_shacl_validator_of_reasoner(data._native, shapes._native, policy, max_solutions))
+    return Validator(_shacl_validator(data, shapes._native, policy, _graph_names(graph), max_solutions))
+
+
+def history(
+    snapshot: Snapshot,
+    shapes: Shapes | Snapshot,
+    *,
+    since: str | None = None,
+    policy: Literal["conservative", "dynamic"] = "conservative",
+    graph: GraphSelection = None,
+    max_solutions: SupportsIndex | None = None,
+) -> QueryHistory:
+    """When each validation result held, from version ``since`` or the root. Each row contains
+    one :class:`ValidationResult`. The shapes, policy, data graphs and limit are those of
+    :func:`validator` on a snapshot."""
+    if not isinstance(shapes, Shapes):
+        shapes = Shapes(shapes)
+    graphs = _graph_names(graph)
+    columns, results, spans, stats = _shacl_history(snapshot, shapes._native, policy, graphs, since, max_solutions)
+    return _history((columns, ((r,) for r in _results(results)), spans, stats))

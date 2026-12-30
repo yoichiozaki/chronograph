@@ -15,10 +15,7 @@ type Classes = (Vec<Option<usize>>, Vec<Arc<str>>);
 /// Class index of every labeled node and the class names, classes numbered in order of first
 /// appearance in node ID order (NetworkX numbers them in node order too).
 fn classes(g: &Frozen, labels: &[(&str, &str)]) -> Result<Classes> {
-    let mut given: Vec<Option<&str>> = vec![None; g.n()];
-    for &(node, label) in labels {
-        given[g.index(node)?] = Some(label);
-    }
+    let given = super::node_values(g, labels)?;
     let mut names: Vec<Arc<str>> = Vec::new();
     let mut number: HashMap<&str, usize> = HashMap::new();
     let mut class = vec![None; g.n()];

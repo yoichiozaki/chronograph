@@ -13,7 +13,7 @@ use chronograph_core::algorithms as alg;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyFloat, PyInt, PyTuple, PyType};
 
 use crate::cancel::items;
 use crate::lp::int_to_big;
@@ -98,7 +98,7 @@ pub(crate) fn is_index(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
 }
 
 /// [`index`] of an argument that must be `kind` (an int or a number), which ``True`` is not.
-fn to_int<'py>(
+pub(crate) fn to_int<'py>(
     obj: &Bound<'py, PyAny>,
     name: &dyn Display,
     kind: &str,
@@ -211,9 +211,8 @@ impl<T: Number> Number for Vec<T> {
     /// Each item is read before the next one is asked for: a sequence can make them in one object.
     fn read(obj: &Bound<'_, PyAny>, name: &dyn Display) -> PyResult<Self> {
         // As ``PySequence_Check`` tells a sequence. For ``collections.abc``, NumPy's arrays are none.
-        let sequence = !obj.is_instance_of::<PyDict>()
-            && !obj.is_instance_of::<PyString>()
-            && special(obj, "__getitem__")?.is_some();
+        let sequence =
+            crate::cancel::_sequence_allowed(obj)? && special(obj, "__getitem__")?.is_some();
         if !sequence {
             return Err(wrong_type(obj, name, "a sequence"));
         }
@@ -235,8 +234,9 @@ parameters! {
     alpha aspect_ratio best_n beta center classes constraint cost cutoff d damping depth_limit
     digest_size disjointness drop epsilon exact_limit extra h importance_factor iterations k
     keep_last l label_noise length_bound levels limit lock_timeout log2m m m1 m2 max_distance
-    max_facts max_iter max_iterations max_level max_nodes max_solutions max_tries max_work
-    min_age_seconds n n1 n2 niter nrand nswap number_of_nodes p p_in p_out port properties q r
-    radius resolution rotate scale seed sizes structure_noise synonyms theta threshold timeout
-    timestamp tol tolerance variable walk_length walks_per_node work_limit
+    max_facts max_iter max_iterations max_level max_moves max_nodes max_pivots max_rows
+    max_solutions max_tries max_work min_age_seconds n n1 n2 niter nrand nswap number_of_nodes p
+    p_in p_out port properties q r radius resolution rotate scale seed sizes structure_noise
+    synonyms theta threshold timeout timestamp tol tolerance variable walk_length walks_per_node
+    work_limit
 }

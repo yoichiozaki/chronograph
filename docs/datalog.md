@@ -241,9 +241,13 @@ Policies:
   program of your own every parallel edge has facts of its own.)
 - `"dynamic"` maintains every change incrementally.
 
+Moving straight to `snapshot.without_history()` shares the facts and costs no work under
+either policy. An empty commit, by contrast, is still a step and follows the policy above.
+
 Under both policies an update rebuilds, with the reason, once what the new version loses is
 expected to cost it more than a full evaluation ([when an update gives
-up](#when-an-update-gives-up)), or when its work exceeds `max_work`.
+up](#when-an-update-gives-up)), when its work exceeds `max_work`, or when it collects too
+many possible new facts (see [costs and limits](#costs-and-limits)).
 
 ```python
 c = cg.datalog(v1, program)                     # conservative, with negation and an aggregate
@@ -337,6 +341,20 @@ trees that hold the facts of the two versions and skips the nodes that they shar
 to one that `at` made from it, it costs the facts that changed and not the facts that there are. A
 version that was rebuilt shares nothing, and its facts are read.
 
+**Since when was there no way out?** `timeline` moves the index through the given descendants,
+returning one `DatalogChanges` per step. `cg.datalog_history` follows just one relation's facts
+through the [parent history](standing-queries.md#what-a-query-has-returned-query_history).
+It accepts the policy and limits of `cg.datalog` (limits apply at each version). The columns
+are numbered from `"0"`; `since` is an optional starting version ID.
+
+```python
+assert d.timeline([d2.snapshot])[0].added["stuck"] == [("a",), ("b",)]
+past = cg.datalog_history(d2.snapshot, program, "stuck", since=d.version_id)
+assert [(s.row, s.since, s.until) for s in past.spans] == [
+    (("a",), d2.version_id, None), (("b",), d2.version_id, None)
+]
+```
+
 ## Explanations
 
 `explain(name, fact)` returns `None` if the fact does not hold, and otherwise one derivation of
@@ -378,8 +396,11 @@ assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [
 - A fresh evaluation costs the derivations its join plans enumerate, as in any semi-naive
   engine; `max_facts` (derived facts, one per aggregate group included; 10,000,000 by default)
   and `max_work` (work units; 1,000,000,000 by default) bound it, and exceeding either raises
-  `LimitExceededError` (Rust `Error::LimitExceeded`). An update that would exceed `max_work`
-  rebuilds instead, and the rebuild may raise.
+  `LimitExceededError` (Rust `Error::LimitExceeded`). Distinct facts count as they are
+  collected, not just when a relation or a recursive round is complete. In an update,
+  changes can cancel out. If the new keys collected for counts or aggregate groups would
+  exceed the remaining fact limit, the index rebuilds to check the actual result. An update
+  that would exceed `max_work` also rebuilds, and the rebuild may raise.
 - An update costs the derivations it gains or loses, the checks of the facts that lost one, and
   the rederivation and insertion of facts, plus `O(log n)` tree nodes copied per fact written.
   It is cheap when a change touches few derivations, such as inserting or deleting a few arcs of
@@ -403,13 +424,15 @@ assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [
 
 ## WebAssembly
 
-The [WebAssembly protocol](wasm.md) has an index kind and three operations:
+The [WebAssembly protocol](wasm.md) has these operations:
 
 | `op` | Fields | Result |
 |---|---|---|
 | `index` with `kind: "datalog"` | `snapshot`, `program`, `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, facts, relations: {name: count}, stats}` |
 | `index_at`, `index_read` | `index_read`: `index`, `relation`, `fact` (optional) | `{facts: [...]}` (sorted), or `{contains}` for one fact |
 | `datalog_changes` | `index`, `other`: two versions of one program | `{version, added: {name: [facts]}, removed: {name: [facts]}}` |
+| `datalog_timeline` | `index`, `snapshots` | an array of `datalog_changes` feeds |
+| `datalog_history` | `snapshot`, `program`, `relation`, `since`, `policy`, `max_facts`, `max_work` | `{columns, spans, stats}` for the facts |
 | `explain` | `index`, `relation`, `fact` | the steps above, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}`: a one-shot evaluation |
 
@@ -429,4 +452,6 @@ let d = Datalog::build_with(&snapshot, program, options)?;   // or chronograph_c
 let reach: Vec<Vec<Term>> = d.relation("reach")?;
 let moved = d.at(&later)?;                                    // stats(), mode(), explain(), contains(), count()
 let change = d.changes(&moved)?;                              // DatalogChanges { version_id, added, removed }
+let feeds = d.timeline(std::slice::from_ref(&later))?;
+let past = chronograph_core::datalog_history_with(&later, program, "reach", options, None)?;
 ```
