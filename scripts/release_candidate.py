@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -26,6 +27,15 @@ IMAGES = {
     "musllinux_1_2_aarch64": "7181a1cba349a129528a5c38e6a5444c433817d136af19be11bd634b7a2fbdf6",
 }
 PLATFORMS = (*IMAGES, "macosx_11_0_arm64", "macosx_11_0_x86_64", "win_amd64", "win_arm64")
+UV = "ghcr.io/astral-sh/uv@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f"
+ALMA = "almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342"
+DEBIAN = "debian:bullseye-slim@sha256:e5b6442dd2e9684cf5e87d8338b5968f3b348636fc0be6d7850a381e3731a2bd"
+ALPINE = "alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
+SLIM = "python:3.13.18-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7"
+PIP = "pip==26.3.1"
+TWINE = "twine==7.0.0"
+ABI_AUDIT = "abi3audit==0.0.27"
+GIL_315 = "3.15.3"
 
 
 def run(*args: str | Path, cwd: Path = ROOT) -> None:
@@ -36,11 +46,16 @@ def output(*args: str | Path) -> str:
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def record(directory: Path, **details: object) -> None:
     tools = {"rustc": output("rustc", "-V"), "cargo": output("cargo", "-V"), "uv": output("uv", "-V")}
     if tools["rustc"].split()[1] != RUST or tools["uv"].split()[1] != "0.14.0":
         raise ValueError(tools)
-    data = {"commit": output("git", "rev-parse", "HEAD"), **tools, "backend": MATURIN, **details}
+    files = {p.name: digest(p) for p in directory.iterdir() if not p.name.startswith(".")}
+    data = {"commit": output("git", "rev-parse", "HEAD"), **tools, "backend": MATURIN, "files": files, **details}
     (directory / "build.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
@@ -144,22 +159,152 @@ def wheels(platform: str) -> None:
             if platform in IMAGES:
                 report = output("auditwheel", "show", wheel)
                 print(report)
-                if platform not in report.split("following platform tag:")[-1].split("The wheel")[0]:
+                if f'following platform tag: "{platform}"' not in " ".join(report.split()):
                     raise ValueError(f"unexpected auditwheel policy for {wheel}")
-    record(dest, python=versions, image=builder(platform) if platform in IMAGES else None)
+    record(dest, python=versions, sdist=digest(sdist), image=builder(platform) if platform in IMAGES else None)
+
+
+def check_source() -> None:
+    run(
+        "docker",
+        "run",
+        "--rm",
+        "-v",
+        f"{SOURCE}:/dist:ro",
+        "-v",
+        f"{rust_directory('source')}:/rust:ro",
+        "-v",
+        f"{ROOT / 'acceptance'}:/acceptance:ro",
+        "-v",
+        f"{ROOT / 'examples'}:/examples:ro",
+        SLIM,
+        "sh",
+        "-ec",
+        "apt-get update -qq && apt-get install -y --no-install-recommends gcc=4:12.2.0-3 libc6-dev; "
+        'export PATH="/rust/bin:$PATH"; '
+        f"python -m pip install --no-cache-dir {PIP}; python -m pip install --no-cache-dir /dist/*.tar.gz; "
+        "python -I /acceptance/test_public.py; python -I /examples/quickstart.py",
+    )
+
+
+def smoke(platform: str) -> None:
+    for version in (*PYTHONS.values(), GIL_315):
+        family = verify.wheel_family(version)
+        python, abi = verify.wheel_tags(family)
+        wheel = PARTS / platform / f"{verify.release_name()}-{python}-{abi}-{platform}.whl"
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = Path(tmp) / "venv"
+            run("uv", "venv", "--managed-python", "--python", verify.uv_python_request(version), venv)
+            py = verify.venv_python(venv)
+            ok, message = verify.check_interpreter(py, version)
+            if not ok:
+                raise ValueError(message)
+            run("uv", "pip", "install", "--python", py, PIP)
+            run(py, "-I", "-m", "pip", "install", "--no-cache-dir", "--no-index", wheel, cwd=Path(tmp))
+            for test in ("acceptance/test_public.py", "examples/quickstart.py"):
+                run(py, "-I", ROOT / test, cwd=Path(tmp))
+
+
+def check(platform: str) -> None:
+    if platform not in IMAGES:
+        smoke(platform)
+        return
+    # Bring just the static uv binary, not a compiler or any libraries from the build image.
+    with tempfile.TemporaryDirectory() as tmp:
+        container = output("docker", "create", UV, "/uv")
+        try:
+            run("docker", "cp", f"{container}:/uv", tmp)
+        finally:
+            run("docker", "rm", container)
+        for image in [ALPINE] if platform.startswith("musllinux") else [ALMA, DEBIAN]:
+            setup = "apk add --no-cache libgcc libstdc++; " if image == ALPINE else ""
+            run(
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{ROOT}:/src:ro",
+                "-v",
+                f"{tmp}/uv:/usr/local/bin/uv:ro",
+                image,
+                "sh",
+                "-ec",
+                setup + 'exec uv run --no-project --python 3.11.18 python /src/scripts/release_candidate.py smoke "$1"',
+                "sh",
+                platform,
+            )
+
+
+def collect() -> None:
+    from release_checks import PYPI_FILE_LIMIT, check_wheel
+
+    commit = output("git", "rev-parse", "HEAD")
+    release = verify.release_name()
+    sdist = SOURCE / f"{release}.tar.gz"
+    crate = SOURCE / f"chronograph-core-{verify.project_version()}.crate"
+    if sdist.stat().st_size > PYPI_FILE_LIMIT:
+        raise ValueError(f"{sdist.name} exceeds the PyPI limit")
+    files = [sdist, crate]
+    stable = []
+    builds = {}
+    for target in ("source", *PLATFORMS):
+        directory = PARTS / target
+        data = json.loads((directory / "build.json").read_text(encoding="utf-8"))
+        if data["commit"] != commit:
+            raise ValueError(f"{target}: another commit")
+        if target != "source":
+            if data["sdist"] != digest(sdist):
+                raise ValueError(f"{target}: another sdist")
+            for family in PYTHONS:
+                python, abi = verify.wheel_tags(family)
+                wheel = directory / f"{release}-{python}-{abi}-{target}.whl"
+                check_wheel(wheel, family, target, [])
+                files.append(wheel)
+                if abi.startswith("abi3"):
+                    stable.append(wheel)
+        if data["files"] != {p.name: digest(p) for p in files if p.parent == directory}:
+            raise ValueError(f"{target}: files differ from build")
+        builds[target] = data
+    run("uvx", "--from", ABI_AUDIT, "abi3audit", "--strict", "--summary", *stable)
+    run("uvx", "--from", TWINE, "twine", "check", "--strict", *(p for p in files if p != crate))
+    dest = ROOT / "build" / "release-candidate"
+    dest.mkdir()
+    for path in files:
+        shutil.copyfile(path, dest / path.name)
+    manifest = {
+        "commit": commit,
+        "builds": builds,
+        "checks": [PIP, ABI_AUDIT, TWINE, "auditwheel==6.8.2"],
+        "install_images": [ALMA, DEBIAN, ALPINE, UV, SLIM],
+        "install_python": [*PYTHONS.values(), GIL_315],
+        "sizes": {p.name: p.stat().st_size for p in files},
+    }
+    (dest / "provenance.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    sums = "".join(f"{digest(p)}  {p.name}\n" for p in sorted(dest.iterdir()))
+    (dest / "SHA256SUMS").write_text(sums, encoding="utf-8", newline="\n")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True, dest="command")
     commands.add_parser("source")
-    for name in ("build", "wheels"):
+    commands.add_parser("check-source")
+    commands.add_parser("collect")
+    for name in ("build", "wheels", "check", "smoke"):
         commands.add_parser(name).add_argument("platform", choices=PLATFORMS)
     args = parser.parse_args()
     if args.command == "source":
         source()
+    elif args.command == "check-source":
+        check_source()
+    elif args.command == "collect":
+        collect()
     elif args.command == "build":
         build(args.platform)
+    elif args.command == "check":
+        check(args.platform)
+    elif args.command == "smoke":
+        smoke(args.platform)
     else:
         wheels(args.platform)
 

@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import mutation_controls
+import release_candidate as candidate
 import verify
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -152,6 +153,51 @@ class Parts(unittest.TestCase):
         )
         assert listed, "the `macos` job lost its list of interpreters"
         self.assertLessEqual(set(macos(self.macos["macos"]).pythons), set(listed.group(1).split()))
+
+
+class ReleaseCandidate(unittest.TestCase):
+    def test_manual_read_only_build_and_install_on_every_release_platform(self) -> None:
+        workflow = "release-candidate.yml"
+        text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+        self.assertIn("\non:\n  workflow_dispatch:\n\npermissions:\n  contents: read\n\n", text)
+        self.assertNotRegex(text, r"secrets|: write|publish|twine upload|gh release")
+        for action in re.findall(r"uses: (\S+)", text):
+            self.assertRegex(action, r"@\w{40}$")
+        stages = jobs(workflow)
+        self.assertEqual(set(stages), {"source", "wheels", "install", "collect"})
+        expected = {
+            "manylinux_2_28_x86_64": ("ubuntu-24.04", "ubuntu-24.04"),
+            "manylinux_2_28_aarch64": ("ubuntu-24.04-arm", "ubuntu-24.04-arm"),
+            "musllinux_1_2_x86_64": ("ubuntu-24.04", "ubuntu-24.04"),
+            "musllinux_1_2_aarch64": ("ubuntu-24.04-arm", "ubuntu-24.04-arm"),
+            "macosx_11_0_arm64": ("macos-26", "macos-15"),
+            "macosx_11_0_x86_64": ("macos-26-intel", "macos-15-intel"),
+            "win_amd64": ("windows-2025", "windows-2022"),
+            "win_arm64": ("windows-11-arm", "windows-11-arm"),
+        }
+        legs = matrix(stages["wheels"])
+        self.assertCountEqual((leg.fields["platform"] for leg in legs), candidate.PLATFORMS)
+        self.assertEqual({leg.fields["platform"]: (leg.os, leg.fields["test"]) for leg in legs}, expected)
+        self.assertEqual(set(candidate.PYTHONS), FAMILIES)
+        for family, version in candidate.PYTHONS.items():
+            self.assertEqual(verify.wheel_family(version), family)
+        self.assertIn("strategy: &platforms", stages["wheels"])
+        self.assertIn("strategy: *platforms", stages["install"])
+        for stage, runner, command in (("wheels", "os", "build"), ("install", "test", "check")):
+            self.assertIn("runs-on: ${{ matrix." + runner + " }}", stages[stage])
+            self.assertTrue(
+                any(
+                    c.endswith(f"release_candidate.py {command} " + "${{ matrix.platform }}")
+                    for c in commands(stages[stage])
+                )
+            )
+        self.assertIn("needs: install", stages["collect"])
+        self.assertIn("name: release-candidate", stages["collect"])
+
+    def test_every_container_is_pinned(self) -> None:
+        images = [candidate.builder(name) for name in candidate.IMAGES]
+        for image in (*images, candidate.UV, candidate.SLIM, candidate.ALMA, candidate.DEBIAN, candidate.ALPINE):
+            self.assertRegex(image, r"@sha256:[a-f0-9]{64}$")
 
 
 class Limits(unittest.TestCase):
