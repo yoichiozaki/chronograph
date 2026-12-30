@@ -433,6 +433,36 @@ class Mapping(unittest.TestCase):
             with self.assertRaisesRegex(cg.InvalidValueError, "for documents, and a snapshot is given"):
                 rdf.canonicalize(rdf.parse(b, "nt"), **options)  # type: ignore[arg-type]
 
+    def test_snapshot_has_no_dropped_statements_to_report(self) -> None:
+        snapshot = rdf.parse("", "nt")
+        with self.assertRaisesRegex(cg.InvalidValueError, "dropped is for documents"):
+            rdf.canonicalize(snapshot, dropped="error")
+        with self.assertRaisesRegex(cg.InvalidValueError, "dropped is for documents"):
+            rdf.canonicalize(snapshot, dropped=lambda entry: None)
+        with self.assertRaises(TypeError):
+            rdf.canonicalize(snapshot, dropped=1)  # type: ignore[arg-type]
+
+    def test_write_selected_graphs_as_one(self) -> None:
+        doc = "PREFIX : <urn:> :s :p :o . :g { :s :p :o ; :q :o } :h { :s :r :o }"
+        s = rdf.parse(doc, "trig")
+        for graph, names in [
+            (None, {None}),
+            ("urn:g", {"urn:g"}),
+            ("urn:absent", set()),
+            ([None, "urn:g", "urn:g"], {None, "urn:g"}),
+            ("union", {None, "urn:g", "urn:h"}),
+        ]:
+            lines = {f"<{a}> <{p}> <{b}> .\n" for a, p, b, g in rdf.quads(s) if g in names}
+            expected = rdf.parse("".join(lines), "nt")
+            self.assertEqual(rdf.canonicalize(s, graph=graph), rdf.canonicalize(expected))
+            self.assertEqual(rdf.canonicalize(doc, "trig", graph=graph), rdf.canonicalize(expected))
+            for fmt in ("ttl", "xml", "nq", "jsonld"):
+                text = rdf.serialize(s, fmt, graph=graph)
+                self.assertEqual(rdf.quads(rdf.parse(text, fmt)), rdf.quads(expected))
+        for bad in ([], "relative"):
+            with self.assertRaises(cg.InvalidValueError):
+                rdf.serialize(s, graph=bad)
+
     def test_triples_reads_only_what_can_be_a_graph(self) -> None:
         s = rdf.parse(f"<{EX}a> <{EX}p> <{EX}b> <{EX}g> .\n<{EX}a> <{EX}p> <{EX}c> _:g .\n", "nquads")
         self.assertEqual([t.object for t in rdf.triples(s, EX + "g")], [EX + "b"])

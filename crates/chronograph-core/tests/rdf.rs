@@ -161,6 +161,85 @@ fn named_graphs_are_qualified_edge_keys_of_one_snapshot() {
     assert!(rdf::serialize(&s, Format::NTriples, &Prefixes::new()).is_err());
 }
 
+#[test]
+fn selected_graphs_write_each_triple_once_and_keep_their_reifiers() {
+    let s = parse(
+        r#"PREFIX : <urn:>
+           :s :p :o {| :source "A" |} .
+           :g { :s :p :o {| :source "B" |} . :s :q :o }
+           _:other { :s :r :o }"#,
+        Format::TriG,
+    );
+    let dataset = rdf::to_dataset(&s).unwrap();
+    let blank = dataset
+        .graph_names()
+        .into_iter()
+        .find(|g| g.as_iri().is_none())
+        .unwrap()
+        .to_node_id();
+    let options = CanonicalOptions::default();
+    let prefixes = Prefixes::new();
+    for names in [
+        vec![None],
+        vec![Some("urn:g")],
+        vec![Some(blank.as_str())],
+        vec![Some("urn:absent")],
+        vec![None, Some("urn:g")],
+    ] {
+        let selection = rdf::Graphs::union(names.iter().copied()).unwrap();
+        let graph = rdf::GraphSelection::Selected(&selection);
+        let expected = Dataset::from_quads(dataset.quads().iter().filter_map(|q| {
+            let name = q.graph().map(Term::to_node_id);
+            names.contains(&name.as_deref()).then(|| {
+                Quad::new(
+                    q.subject().clone(),
+                    q.predicate().clone(),
+                    q.object().clone(),
+                    None,
+                )
+                .unwrap()
+            })
+        }));
+        let canonical = expected.canonicalize(&options).unwrap();
+        assert_eq!(
+            rdf::canonicalize_graph(&s, &options, graph)
+                .unwrap()
+                .nquads(),
+            canonical.nquads()
+        );
+        assert_eq!(
+            dataset
+                .canonicalize_graph(&options, graph)
+                .unwrap()
+                .nquads(),
+            canonical.nquads()
+        );
+        for format in [
+            Format::NTriples,
+            Format::NQuads,
+            Format::Turtle,
+            Format::RdfXml,
+        ] {
+            for text in [
+                rdf::serialize_graph(&s, format, &prefixes, graph).unwrap(),
+                rdf::write_graph(&dataset, format, &prefixes, graph).unwrap(),
+            ] {
+                if matches!(format, Format::NTriples | Format::NQuads) {
+                    assert_eq!(text, expected.to_nquads());
+                }
+                assert!(iso(
+                    &rdf::parse_dataset(&text, format, None).unwrap(),
+                    &expected
+                ));
+            }
+        }
+    }
+    let union = rdf::to_dataset_graph(&s, rdf::GraphSelection::Union).unwrap();
+    assert_eq!(union.len(), 7);
+    assert!(union.graph_names().is_empty());
+    assert_eq!(union, *dataset.select_graph(rdf::GraphSelection::Union));
+}
+
 fn attrs_of(s: &Snapshot, u: &str, v: &str, key: &str) -> BTreeMap<String, Value> {
     let e = s.parallel_edge(u, v, key).unwrap();
     e.attrs

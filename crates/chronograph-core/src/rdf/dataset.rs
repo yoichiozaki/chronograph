@@ -1,9 +1,11 @@
 //! Datasets (sets of quads), canonical N-Quads, RDFC-1.0 canonicalization and the stable blank
 //! node labels of parsed snapshots.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::GraphSelection;
 use super::canon::{self, Budget, HashAlgorithm, default_work_limit};
 use super::term::{Quad, Term, write_quad};
 use crate::cancel;
@@ -111,6 +113,36 @@ impl Dataset {
         cancel::sort(&mut names);
         names.dedup();
         names
+    }
+
+    /// Keep this dataset or merge the selected graphs into one default graph.
+    pub fn select_graph(&self, graph: GraphSelection<'_>) -> Cow<'_, Dataset> {
+        if matches!(graph, GraphSelection::Dataset) {
+            return Cow::Borrowed(self);
+        }
+        // Graph name sorts last, so the projected triples stay sorted.
+        let mut quads: Vec<_> = self
+            .quads
+            .iter()
+            .filter_map(|q| {
+                cancel::poll();
+                graph.contains(q.graph()).then(|| Quad {
+                    graph: None,
+                    ..q.clone()
+                })
+            })
+            .collect();
+        quads.dedup();
+        Cow::Owned(Dataset { quads })
+    }
+
+    /// RDFC-1.0 canonicalization after [`Self::select_graph`].
+    pub fn canonicalize_graph(
+        &self,
+        options: &CanonicalOptions,
+        graph: GraphSelection<'_>,
+    ) -> Result<Canonical> {
+        self.select_graph(graph).canonicalize(options)
     }
 
     /// Number of distinct blank nodes (also inside triple terms and as graph names).

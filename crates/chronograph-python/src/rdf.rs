@@ -403,6 +403,11 @@ fn _rdf_canonicalize(
     })?;
     let options = CanonicalOptions { hash, work_limit };
     if let Ok(s) = source.cast::<PySnapshot>() {
+        if parse.dropped.is_some() {
+            return Err(invalid(
+                "dropped is for documents, and a snapshot is given".into(),
+            ));
+        }
         let s = s.get().inner.clone();
         return py
             .compute(move || rdf::canonicalize(&s, &options).map(|c| c.nquads().to_owned()))?

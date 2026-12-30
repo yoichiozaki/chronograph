@@ -327,7 +327,7 @@ fn preferences(p: &Processor, obj: &Object, reverse: bool) -> Result<(Vec<&'stat
     if !indexed {
         containers.extend(["@index", "@index@set"]);
     }
-    if obj.len() == 1 && obj.contains_key("@value") {
+    if obj.len() == 1 && obj.get("@value").and_then(Json::string).is_some() {
         containers.extend(["@language", "@language@set"]);
     }
     Ok((containers, mapping))

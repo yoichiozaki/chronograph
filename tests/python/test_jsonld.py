@@ -28,6 +28,33 @@ CONTEXTS: dict[str, rdf.JsonLdContext] = {
 
 
 class Documents(unittest.TestCase):
+    def test_expand_and_compact_without_rdf(self) -> None:
+        data = b'{"@id":"_:original","@index":"slot","score":1.5}'
+        expanded = [{"@id": "_:original", "@index": "slot", "urn:score": [{"@value": 1.5}]}]
+        self.assertEqual(json.loads(rdf.jsonld_expand(data, contexts=CONTEXTS, expand_context=REMOTE)), expanded)
+        ctx = {"score": {"@id": "urn:score", "@container": "@language"}}
+        compact = rdf.jsonld_compact(data, ctx, contexts=CONTEXTS, expand_context=REMOTE)
+        self.assertEqual(json.loads(compact)["urn:score"], 1.5)
+        self.assertEqual(json.loads(rdf.jsonld_expand(compact)), expanded)
+        with self.assertRaises(cg.RdfSyntaxError):
+            rdf.jsonld_expand(data, expand_context=REMOTE)
+
+    def test_language_maps_only_hold_strings(self) -> None:
+        snapshot = rdf.parse(f"<{EX}s> <{EX}p> 1.5E0, true, 42 .", "ttl")
+        for protected in (False, True):
+            ctx = {"@protected": protected, "p": {"@id": EX + "p", "@container": "@language"}}
+            text = rdf.serialize(snapshot, "jsonld", context=ctx, use_native_types=True)
+            doc = json.loads(text)
+            self.assertEqual(doc["@id"], EX + "s")
+            self.assertCountEqual(doc[EX + "p"], [1.5, True, 42])
+            self.assertEqual(rdf.canonicalize(text, "jsonld"), rdf.canonicalize(snapshot))
+
+    def test_protected_prefix_shadows_the_subject(self) -> None:
+        snapshot = rdf.parse(f'<urn:item:1> <{EX}p> "hello" .', "nt")
+        ctx = {"@protected": True, "urn": {"@id": EX, "@prefix": True}}
+        with self.assertRaisesRegex(cg.InvalidValueError, "@protected.*prefix.*IRI"):
+            rdf.serialize(snapshot, "jsonld", context=ctx)
+
     def test_dropped_statements(self) -> None:
         doc = '{\n  "@id":"urn:a", "urn:p":"é", "missing":1}'
         start = doc.index('"missing"')

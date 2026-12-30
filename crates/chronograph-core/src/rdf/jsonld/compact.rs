@@ -533,7 +533,18 @@ impl Processor<'_> {
                     write(&fallback, &mut out);
                     let mut reader = self.options.processor(&out, None, None)?;
                     reader.dropped = None;
-                    reader.expand_with(&json::parse(&out)?, &Context::default())?;
+                    if let Err(error) = reader.expand_with(&json::parse(&out)?, &Context::default())
+                    {
+                        return Err(match error {
+                            Error::RdfSyntax { .. } => Error::InvalidArgument(
+                                "cannot write this dataset under the supplied context: \
+                                 @protected terms prevent resetting it when a prefix shadows an IRI \
+                                 or a term changes its meaning"
+                                    .into(),
+                            ),
+                            other => other,
+                        });
+                    }
                 }
                 Err(error) => return Err(error),
             }
