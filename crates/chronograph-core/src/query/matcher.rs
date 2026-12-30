@@ -38,7 +38,18 @@ pub(crate) enum Step<'q> {
         /// Whether a relationship or an end that the row holds is looked up, instead of compared
         /// with every neighbor: no check of the others can fail.
         direct: bool,
+        /// How a shortest path to an end that does not fit is left alone, if that can be.
+        end_first: Option<EndFirst>,
     },
+}
+
+/// The end of a shortest path is checked before the path is put together.
+#[derive(Clone, Copy)]
+pub(crate) struct EndFirst {
+    /// How many of the conditions of the step are checked then: they read nothing of the path.
+    pub(crate) conditions: usize,
+    /// Whether the clause has no other relationship, with which the path could share an edge.
+    pub(crate) alone: bool,
 }
 
 /// The variable of a whole pattern: the slot of the path along the steps from `first` to `last`.
@@ -151,8 +162,13 @@ struct ShortestPaths {
     tried: usize,
     /// The way back from the current end to the start: each node, and which of its edges to take.
     back: Vec<(u32, usize)>,
-    /// The edges of the path given last, from the start. They are in `Matcher::used` too.
+    /// The edges of the path given last, from the start, if `needed`. They are in `Matcher::used`
+    /// too, unless the path is `alone`.
     path: Vec<(u32, u32)>,
+    needed: bool,
+    alone: bool,
+    /// How many conditions are checked, with the end itself, before a path to it is put together.
+    first: Option<usize>,
 }
 
 /// How the shortest paths reach a node.
@@ -179,6 +195,9 @@ impl ShortestPaths {
             tried: 0,
             back: Vec::new(),
             path: Vec::new(),
+            needed: true,
+            alone: false,
+            first: None,
         }
     }
 
@@ -371,6 +390,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 rel_slot,
                 node_slot,
                 shortest: Some(shortest),
+                end_first,
                 ..
             } => {
                 if rel.hops.is_none() {
@@ -382,7 +402,13 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                     Some(_) => None,
                 };
                 let hops = rel.hops.unwrap_or((1, Some(1)));
-                let paths = target.map(|end| ShortestPaths::new(from, hops, *shortest, end));
+                let paths = target.map(|end| {
+                    let mut paths = ShortestPaths::new(from, hops, *shortest, end);
+                    if let Some(end_first) = end_first {
+                        self.check_end_first(i, *end_first, *rel_slot, row, &mut paths);
+                    }
+                    paths
+                });
                 paths.map_or(Candidates::Node(None), Candidates::Shortest)
             }
             Step::Expand {
@@ -433,6 +459,36 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             edge: None,
         });
         Ok(())
+    }
+
+    /// Lets `paths` of step `i` ask for the end first, where that changes neither what is found nor
+    /// what `max_rows` counts.
+    fn check_end_first(
+        &self,
+        i: usize,
+        EndFirst { conditions, alone }: EndFirst,
+        rel_slot: Option<usize>,
+        row: &Row,
+        paths: &mut ShortestPaths,
+    ) {
+        #[cfg(test)]
+        if super::seek::probes::SCAN.get() {
+            return;
+        }
+        let limited = self
+            .cx
+            .program
+            .is_some_and(|p| p.options.max_rows.is_some());
+        // (Every path counts for `max_rows`, but not one that shares an edge.)
+        if rel_slot.is_some_and(|s| row[s].is_some())
+            || limited && !(alone && paths.which == Shortest::One)
+        {
+            return;
+        }
+        let named = |p: &NamedPath| (p.first..=p.last).contains(&i);
+        paths.first = Some(conditions);
+        paths.alone = alone;
+        paths.needed = !alone || rel_slot.is_some() || self.plan.paths.iter().any(named);
     }
 
     /// The nodes to try at step `i`, which `access` finds.
@@ -525,6 +581,8 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 ..
             } => (Some(*rel), *rel_slot, *node, *node_slot),
         };
+        // How many conditions the next node has passed, if it was checked before.
+        let mut checked = None;
         loop {
             self.ticker.tick();
             // The next node to try, and the edge to it (those of a trail are used already).
@@ -553,20 +611,14 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 (Candidates::Trails(_) | Candidates::Shortest(_), Some(rel)) => {
                     let end = match &mut frame.candidates {
                         Candidates::Trails(trails) => self.next_trail(i, trails, rel, row)?,
-                        Candidates::Shortest(paths) => self.next_shortest(i, paths, rel, row)?,
+                        Candidates::Shortest(s) => {
+                            checked = s.first;
+                            self.next_shortest(i, s, rel, row, paths)?
+                        }
                         _ => None,
                     };
-                    if end.is_some()
-                        && let Some(program) = self.cx.program
-                        && program.options.max_rows.is_some()
-                    {
-                        if paths.is_empty() {
-                            paths.resize(self.plan.steps.len(), 0);
-                        }
-                        paths[i] += 1;
-                        program
-                            .options
-                            .check(paths[i], "MATCH variable-length path")?;
+                    if end.is_some() && checked.is_none() {
+                        self.count_path(i, paths)?;
                     }
                     // Only a relationship variable needs the trail as a value.
                     if end.is_some() && rel_slot.is_some() {
@@ -593,7 +645,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             }
             #[cfg(test)]
             probes::count_tried();
-            if self.node_fits(pat, node, row)?
+            if (checked.is_some() || self.node_fits(pat, node, row)?)
                 && let Some(bound) = bind(row, slot, V::Node(node))
             {
                 frame.slots[1] = bound;
@@ -602,7 +654,8 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                     row[path.slot] = Some(path_along(&before[path.first..], frame, edge));
                     frame.slots[2] = Some(path.slot);
                 }
-                if self.cx.holds(&self.plan.after[i], row, self.slots)? {
+                let conditions = &self.plan.after[i][checked.unwrap_or(0)..];
+                if self.cx.holds(conditions, row, self.slots)? {
                     self.used.extend(edge);
                     frame.edge = edge;
                     if let Some(trace) = self.trace {
@@ -613,6 +666,45 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             }
             self.undo(frame, row);
         }
+    }
+
+    /// Counts a path of step `i` for `max_rows`.
+    fn count_path(&self, i: usize, paths: &mut Vec<u64>) -> Result<()> {
+        if let Some(program) = self.cx.program
+            && program.options.max_rows.is_some()
+        {
+            if paths.is_empty() {
+                paths.resize(self.plan.steps.len(), 0);
+            }
+            paths[i] += 1;
+            program
+                .options
+                .check(paths[i], "MATCH variable-length path")?;
+        }
+        Ok(())
+    }
+
+    /// Whether the node `end` fits step `i` and the first `conditions` of its conditions.
+    fn end_fits(&self, i: usize, end: u32, conditions: usize, row: &mut Row) -> Result<bool> {
+        let Step::Expand {
+            node, node_slot, ..
+        } = &self.plan.steps[i]
+        else {
+            return Ok(false);
+        };
+        if !self.node_fits(node, end, row)? {
+            return Ok(false);
+        }
+        let Some(bound) = bind(row, *node_slot, V::Node(end)) else {
+            return Ok(false);
+        };
+        let holds = self
+            .cx
+            .holds(&self.plan.after[i][..conditions], row, self.slots);
+        if let Some(slot) = bound {
+            row[slot] = None;
+        }
+        holds
     }
 
     /// Goes on to the next trail of step `i` and returns the node where it ends.
@@ -668,7 +760,8 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         i: usize,
         s: &mut ShortestPaths,
         rel: &RelPat,
-        row: &Row,
+        row: &mut Row,
+        paths: &mut Vec<u64>,
     ) -> Result<Option<u32>> {
         for edge in s.path.drain(..) {
             self.used.remove(&edge);
@@ -676,11 +769,19 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         let mut found = s.turn();
         loop {
             self.ticker.tick();
+            if found && !s.needed {
+                return Ok(Some(s.frontier[s.tried - 1]));
+            }
             if found {
                 let edges = s.back.iter().rev();
                 let edges = edges.map(|(node, choice)| s.reached[node].from[*choice].1);
                 s.path.extend(edges);
                 self.ticker.tick_by(s.path.len() / 8);
+                #[cfg(test)]
+                probes::count_materialized(s.path.len());
+                if s.alone {
+                    return Ok(Some(s.frontier[s.tried - 1]));
+                }
                 if !s.path.iter().any(|edge| self.used.contains(edge)) {
                     self.used.extend(&s.path);
                     return Ok(Some(s.frontier[s.tried - 1]));
@@ -703,7 +804,17 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             if s.level < s.min || s.target.is_some_and(|t| t != end) {
                 continue;
             }
-            if s.level > 0 {
+            if let Some(conditions) = s.first {
+                self.count_path(i, paths)?;
+                if !self.end_fits(i, end, conditions, row)? {
+                    self.count();
+                    #[cfg(test)]
+                    probes::count_tried();
+                    continue;
+                }
+            }
+            // (Of several paths to one node, each is found.)
+            if s.level > 0 && (s.needed || s.which == Shortest::All) {
                 s.back.push((end, 0));
                 s.complete();
             }

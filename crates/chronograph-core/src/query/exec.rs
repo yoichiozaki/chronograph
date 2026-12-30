@@ -966,6 +966,7 @@ impl<'q> Planner<'q, '_> {
                     node_slot,
                     shortest: p.shortest,
                     direct: false,
+                    end_first: None,
                 });
             }
             let slot = self.declare_path(plan, seg, p)?;
@@ -1961,5 +1962,52 @@ mod tests {
         // A relationship variable needs each trail: 1 + 2 + ... + n edges.
         let named = format!("MATCH (s)-[p*1..{n}]->(t) WHERE id(s) = 'v0000' RETURN t");
         assert_eq!(run(named), (n, n * (n + 1) / 2));
+    }
+
+    #[test]
+    fn a_shortest_path_is_put_together_only_for_an_end_that_fits() {
+        let mut g = Graph::directed();
+        let ids: Vec<String> = (0..=300).map(|i| format!("v{i:04}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            g.add_node_with_attrs(id, [("k", crate::Value::Int(i as i64))])
+                .unwrap();
+        }
+        for pair in ids.windows(2) {
+            g.add_edge(&pair[0], &pair[1], 1).unwrap();
+        }
+        let snap = g.commit("chain");
+        let run = |pattern: &str, rest: &str| {
+            MATERIALIZED.with(|m| m.set(0));
+            let text = format!("MATCH {pattern} WHERE id(a) = 'v0000' {rest}");
+            let out = crate::query::query(&snap, &text, &BTreeMap::new()).unwrap();
+            (out.rows.len(), MATERIALIZED.with(Cell::get))
+        };
+        for (pattern, rest, expected) in [
+            ("p = shortestPath((a)-[*]->(b:Nothing))", "RETURN p", (0, 0)),
+            (
+                "p = shortestPath((a)-[*]->(b {k: 301}))",
+                "RETURN p",
+                (0, 0),
+            ),
+            ("shortestPath((a)-[*]->(b))", "RETURN b", (300, 0)),
+            (
+                "p = shortestPath((a)-[*]->(b))",
+                "AND b.k = 7 RETURN p",
+                (1, 7),
+            ),
+            (
+                "p = allShortestPaths((a)-[*]->(b {k: 7}))",
+                "RETURN p",
+                (1, 7),
+            ),
+            // The other pattern could use the same edges.
+            (
+                "shortestPath((a)-[*]->(b {k: 7})), (a)-->(c)",
+                "RETURN b",
+                (0, 7),
+            ),
+        ] {
+            assert_eq!(run(pattern, rest), expected, "{pattern} {rest}");
+        }
     }
 }

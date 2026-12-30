@@ -26,7 +26,7 @@ use super::eval::{Cx, Scope};
 use super::exec::{Row, Segment};
 use super::explain::Words;
 use super::lists::{ListSet, Side};
-use super::matcher::{Condition, NamedPath, Step, type_fits};
+use super::matcher::{Condition, EndFirst, NamedPath, Step, type_fits};
 use super::syntax::{BinOp, Dir, Expr, NodePat, Nth, RelPat};
 use super::update::WEIGHT;
 use super::value::{Shared, Slots, V, cmp_values, same_type};
@@ -157,18 +157,27 @@ impl Planner<'_> {
         for (step, planned) in steps.iter_mut().zip(planned) {
             match step {
                 Step::Start { access, .. } => *access = planned.0,
-                Step::Expand { direct, .. } => *direct = planned.1,
+                Step::Expand {
+                    direct, end_first, ..
+                } => {
+                    *direct = planned.1;
+                    *end_first = planned.2;
+                }
             }
         }
     }
 
-    /// For each step the access of its node, and whether it is direct.
+    /// For each step the access of its node, whether it is direct, and whether the end of a shortest
+    /// path is checked first.
     fn accesses<'q>(
         &self,
         steps: &[Step<'q>],
         after: &[Vec<Condition<'q>>],
-    ) -> Vec<(Access<'q>, bool)> {
-        let mut out: Vec<(Access, bool)> = steps.iter().map(|_| Default::default()).collect();
+    ) -> Vec<(Access<'q>, bool, Option<EndFirst>)> {
+        let mut out: Vec<(Access, bool, Option<EndFirst>)> =
+            steps.iter().map(|_| Default::default()).collect();
+        let rels = steps.iter().filter(|s| matches!(s, Step::Expand { .. }));
+        let alone = rels.take(2).count() == 1;
         // The slots that the steps so far bind, without those bound before the clause: a statement
         // can have thousands of clauses, each with all variables of those before it.
         let mut own: HashSet<usize> = HashSet::new();
@@ -181,9 +190,13 @@ impl Planner<'_> {
                     node,
                     node_slot,
                     rel_slot,
+                    shortest,
                     ..
                 } => {
                     let known = |s: usize| s < self.bound || own.contains(&s);
+                    if shortest.is_some() {
+                        out[i].2 = self.end_first(node, *node_slot, &after[i], &known, alone);
+                    }
                     let sure = self.sure_rel(rel, &known);
                     own.extend(rel_slot);
                     let known = |s: usize| s < self.bound || own.contains(&s);
@@ -207,6 +220,34 @@ impl Planner<'_> {
             }
         }
         out
+    }
+
+    /// What of the end `node` of a shortest path can be checked before the path is known: all that
+    /// comes before the first check that reads the path. If the path is not `alone`, one that shares
+    /// an edge with another pattern is no candidate, so a check that may fail has to wait too.
+    fn end_first(
+        &self,
+        node: &NodePat,
+        slot: Option<usize>,
+        conditions: &[Condition<'_>],
+        known: Known<'_>,
+        alone: bool,
+    ) -> Option<EndFirst> {
+        let mut props = node.props.iter();
+        let ready =
+            props.all(|(_, e)| self.readable(e, known) && (alone || self.sure(e).is_some()));
+        let known = |s: usize| known(s) || Some(s) == slot;
+        let first = conditions.iter().take_while(|c| {
+            let readable = match c {
+                Condition::True(e) => self.readable(e, &known),
+                Condition::Related(a, _, b) => self.readable(a, &known) && self.readable(b, &known),
+            };
+            readable && (alone || self.sure_condition(c))
+        });
+        ready.then(|| EndFirst {
+            conditions: first.count(),
+            alone,
+        })
     }
 
     /// The ways to the start of the pattern at step `i` from its other nodes.

@@ -323,6 +323,28 @@ impl Writer {
         out
     }
 
+    /// A shortest path, with a name or without one.
+    fn shortest(&mut self) -> String {
+        let function = self.rng.pick(&["shortestPath", "allShortestPaths"]);
+        let (path, name) = (self.fresh(), self.fresh());
+        let (path, name) = match self.rng.below(4) {
+            0 => {
+                self.values.push(path.clone());
+                (format!("{path} = "), String::new())
+            }
+            1 => {
+                self.values.push(name.clone());
+                (String::new(), name)
+            }
+            _ => (String::new(), String::new()),
+        };
+        let types = self.rng.pick(&["", "", ":T", ":T|S"]);
+        let hops = self.rng.pick(&["*", "*", "*0..", "*..2"]);
+        let arrow = self.rng.pick(&["->", "-"]);
+        let (a, b) = (self.pattern_node(), self.pattern_node());
+        format!("{path}{function}({a}-[{name}{types}{hops}]{arrow}{b})")
+    }
+
     fn condition(&mut self, a: &str) -> String {
         let key = self.rng.pick(&KEYS);
         let (x, y) = (self.operand(), self.operand());
@@ -386,7 +408,10 @@ impl Writer {
             }
             i => {
                 let optional = if i == 2 { "OPTIONAL " } else { "" };
-                let mut patterns = self.pattern();
+                let mut patterns = match self.chance(8) {
+                    true => self.shortest(),
+                    false => self.pattern(),
+                };
                 if self.chance(4) {
                     patterns += &format!(", {}", self.pattern());
                 }

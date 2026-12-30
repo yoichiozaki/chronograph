@@ -416,6 +416,7 @@ impl Walk<'_, '_> {
                     node_slot,
                     shortest,
                     direct,
+                    ..
                 } => {
                     made.kind = "expand";
                     made.part = self.words.part(Span {
