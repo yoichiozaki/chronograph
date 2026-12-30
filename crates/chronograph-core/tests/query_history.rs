@@ -280,10 +280,12 @@ fn check_index<I, C: std::fmt::Debug + Eq, R: std::fmt::Debug>(
 
 #[test]
 fn rules_entailments_and_violations_follow_the_versions_including_merges() {
+    use chronograph_core::datalog::Term;
     use chronograph_core::ontology::{self, Profile, Reasoner};
     use chronograph_core::rdf::{Format, Graphs};
     use chronograph_core::shacl::{self, Shapes, Validator};
-    use chronograph_core::{Datalog, UpdatePolicy, datalog_history};
+    use chronograph_core::{Datalog, DatalogOptions, RowSpan, UpdatePolicy};
+    use chronograph_core::{datalog_history, datalog_history_with};
 
     let program = "reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z).";
     let shapes = Shapes::parse(
@@ -338,6 +340,18 @@ fn rules_entailments_and_violations_follow_the_versions_including_merges() {
             |d| d.relation("reach").unwrap(),
             |since| datalog_history(&tip, program, "reach", since),
         );
+        let whole = datalog_history(&tip, program, "reach", None).unwrap();
+        assert_eq!((whole.stats.evaluated, whole.stats.reason), (1, None));
+        for column in [0, 1] {
+            let mut pattern = vec![None, None];
+            pattern[column] = Some("urn:b".into());
+            let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+            let some = datalog_history_with(&tip, program, "reach", Some(&pattern), options, None)
+                .unwrap();
+            let fitting = |span: &&RowSpan<Vec<Term>>| span.row[column] == "urn:b".into();
+            let wanted: Vec<_> = whole.spans.iter().filter(fitting).cloned().collect();
+            assert_eq!(some.spans, wanted, "seed {seed}");
+        }
         check_index(
             &line,
             |v| Reasoner::build(v, Profile::Rdfs).unwrap(),

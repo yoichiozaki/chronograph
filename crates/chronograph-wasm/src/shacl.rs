@@ -10,6 +10,7 @@ use chronograph_core::shacl::{
 };
 use chronograph_core::{Snapshot, UpdatePolicy};
 
+use crate::api::{policy, policy_or};
 use crate::args::Args;
 use crate::convert::{ApiError, dict, uint};
 use crate::json::{Json, obj};
@@ -27,17 +28,6 @@ pub(crate) struct Handles<'a> {
     pub(crate) snapshot: ResolveSnapshot<'a>,
     /// Of an index of the kind `reasoner`.
     pub(crate) reasoner: Resolve<'a, Reasoner>,
-}
-
-fn policy(a: &Args<'_>) -> Result<UpdatePolicy, ApiError> {
-    match a.str_or("policy", "conservative")? {
-        "conservative" => Ok(UpdatePolicy::Conservative),
-        "dynamic" => Ok(UpdatePolicy::Dynamic),
-        other => Err(ApiError::request(format!(
-            "{} must be \"conservative\" or \"dynamic\", not {other:?}",
-            a.field("policy")
-        ))),
-    }
 }
 
 /// The shapes of a request: `shapes`, the handle of a snapshot, or `shapes_data`, a document in
@@ -277,7 +267,8 @@ pub(crate) fn read(v: &Validator, a: &Args<'_>) -> Result<Json, ApiError> {
 pub(crate) fn history(a: &Args<'_>, handles: &Handles<'_>) -> Result<Json, ApiError> {
     let reasoner = reasoner(a, "snapshot", handles)?;
     let shapes = shapes(a, handles.snapshot)?;
-    let (policy, limit, since) = (policy(a)?, crate::sparql::max_solutions(a)?, since(a)?);
+    let policy = policy_or(a, "dynamic")?;
+    let (limit, since) = (crate::sparql::max_solutions(a)?, since(a)?);
     let found = match reasoner {
         Some(reasoner) => shacl::history_of_reasoner(&reasoner, &shapes, policy, limit, since)?,
         None => {

@@ -442,7 +442,7 @@ The [WebAssembly protocol](wasm.md) has these operations:
 | `index_at`, `index_read` | `index_read`: `index`, `relation`, and `fact`, or `pattern` (`null` for any value) and `count` (false), all optional | `{facts: [...]}` (sorted; those that agree with `pattern`), `{count}` for their number, or `{contains}` for one fact |
 | `datalog_changes` | `index`, `other`: two versions of one program | `{version, added: {name: [facts]}, removed: {name: [facts]}}` |
 | `datalog_timeline` | `index`, `snapshots` | an array of `datalog_changes` feeds |
-| `datalog_history` | `snapshot`, `program`, `relation`, `since`, `policy`, `max_facts`, `max_work` | `{columns, spans, stats}` for the facts |
+| `datalog_history` | `snapshot`, `program`, `relation`, `pattern`, `since`, `policy` ("dynamic"), `max_facts`, `max_work` | `{columns, spans, stats}` for the facts |
 | `explain` | `index`, `relation`, `fact` | the steps above, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}`: a one-shot evaluation |
 
@@ -464,5 +464,5 @@ let from_a = d.relation_matching("reach", &[Some(Term::from("a")), None])?;   //
 let moved = d.at(&later)?;                                    // stats(), mode(), explain(), contains(), count()
 let change = d.changes(&moved)?;                              // DatalogChanges { version_id, added, removed }
 let feeds = d.timeline(std::slice::from_ref(&later))?;
-let past = chronograph_core::datalog_history_with(&later, program, "reach", options, None)?;
+let past = chronograph_core::datalog_history_with(&later, program, "reach", None, options, None)?;
 ```

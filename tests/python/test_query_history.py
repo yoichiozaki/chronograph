@@ -64,6 +64,13 @@ class QueryHistories(unittest.TestCase):
         facts = cg.datalog_history(last, program, "pairs", since=second.version_id)
         self.assertEqual(facts.columns, ("0", "1"))
         self.assertEqual([(s.row, s.since_time) for s in facts.spans], [(("urn:a", "urn:c"), 3)])
+        whole = cg.datalog_history(last, program, "pairs")
+        for pattern in [("urn:a", None), (None, "urn:c"), ("urn:c", None), (None, None)]:
+            fitting = [s for s in whole.spans if all(p in (None, v) for p, v in zip(pattern, s.row, strict=True))]
+            some = cg.datalog_history(last, program, "pairs", pattern)
+            self.assertEqual(list(some.spans), fitting)
+        with self.assertRaisesRegex(cg.InvalidValueError, "2"):
+            cg.datalog_history(last, program, "pairs", ("urn:a",))
         triples = ontology.history(last, "rdfs", predicate="urn:p", object="urn:b", graph="urn:g")
         self.assertEqual(triples.columns, ("subject", "predicate", "object"))
         self.assertEqual([(s.row, s.until_time) for s in triples.spans], [(("urn:a", "urn:p", "urn:b"), 2)])

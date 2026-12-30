@@ -480,7 +480,7 @@ def history(
     shapes: Shapes | Snapshot,
     *,
     since: str | None = None,
-    policy: Literal["conservative", "dynamic"] = "conservative",
+    policy: Literal["conservative", "dynamic"] = "dynamic",
     graph: GraphSelection = None,
     max_solutions: SupportsIndex | None = None,
 ) -> QueryHistory:

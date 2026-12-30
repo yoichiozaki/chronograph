@@ -108,7 +108,7 @@ use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::rdf::Graphs;
-use crate::spans::{Follow, QueryHistory, along};
+use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::VersionId;
 
@@ -763,7 +763,10 @@ impl Datalog {
         name: &str,
         pattern: &[Option<Term>],
     ) -> Result<Vec<Vec<Term>>> {
-        let rel = self.defined(name)?;
+        self.rows_matching(self.defined(name)?, pattern)
+    }
+
+    fn rows_matching(&self, rel: RelId, pattern: &[Option<Term>]) -> Result<Vec<Vec<Term>>> {
         let dict = &self.inner.store.dict;
         let mut out: Vec<Vec<Term>> = Vec::new();
         self.matching(rel, pattern, |t| {
@@ -888,7 +891,8 @@ pub fn datalog(snapshot: &Snapshot, program: &str) -> Result<Datalog> {
 }
 
 /// Spans of the facts of one defined relation, from `since` (or the root) through
-/// `snapshot` along its parent line. Columns are numbered from `"0"`.
+/// `snapshot` along its parent line. Columns are numbered from `"0"`. The index moves with the
+/// dynamic policy.
 pub fn datalog_history(
     snapshot: &Snapshot,
     program: &str,
@@ -899,29 +903,41 @@ pub fn datalog_history(
         snapshot,
         program,
         relation,
-        DatalogOptions::default(),
+        None,
+        DatalogOptions::default().with_policy(UpdatePolicy::Dynamic),
         since,
     )
 }
 
-/// Like [`datalog_history`], with the policy and per-version limits of [`Datalog::build_with`].
+/// Like [`datalog_history`], for the facts that agree with `pattern` (see
+/// [`Datalog::relation_matching`]; every fact without one), with the policy and per-version limits of
+/// [`Datalog::build_with`].
 pub fn datalog_history_with(
     snapshot: &Snapshot,
     program: &str,
     relation: &str,
+    pattern: Option<&[Option<Term>]>,
     options: DatalogOptions,
     since: Option<VersionId>,
 ) -> Result<QueryHistory<Vec<Term>>> {
     along(snapshot, since, |first| {
         let index = Datalog::build_with(first, program, options)?;
         let rel = index.defined(relation)?;
-        Ok(Relation { index, rel })
+        let any = || vec![None; index.inner.program.rels[rel].arity];
+        let pattern = pattern.map_or_else(any, <[_]>::to_vec);
+        index.check_arity(rel, pattern.len())?;
+        Ok(Relation {
+            index,
+            rel,
+            pattern: pattern.into(),
+        })
     })
 }
 
 struct Relation {
     index: Datalog,
     rel: RelId,
+    pattern: Arc<[Option<Term>]>,
 }
 
 impl Follow for Relation {
@@ -939,18 +955,28 @@ impl Follow for Relation {
     }
 
     fn rows(&self) -> Vec<Self::Row> {
-        self.index.rows_of(self.rel)
+        self.index
+            .rows_matching(self.rel, &self.pattern)
+            .expect("the arity is right")
     }
 
     fn at(&self, version: &Snapshot) -> Result<Self> {
         Ok(Self {
             index: self.index.at(version)?,
             rel: self.rel,
+            pattern: self.pattern.clone(),
         })
     }
 
-    fn changes(&self, next: &Self) -> Result<(Vec<Self::Row>, Vec<Self::Row>)> {
-        let [removed, added] = self.index.compared(&next.index)?.difference(self.rel);
+    fn changes(&self, next: &Self) -> Result<Moved<Self::Row>> {
+        let mut moved = self.index.compared(&next.index)?.difference(self.rel);
+        for facts in &mut moved {
+            facts.retain(|fact| {
+                let mut values = self.pattern.iter().zip(fact);
+                values.all(|(wanted, value)| wanted.as_ref().is_none_or(|wanted| wanted == value))
+            });
+        }
+        let [removed, added] = moved;
         Ok((added, removed))
     }
 

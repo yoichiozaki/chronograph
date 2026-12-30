@@ -1076,7 +1076,8 @@ identifies the failing target.
 `datalog_history`, `ontology.history` and `shacl.history` use the [same spans as a query](standing-queries.md#what-a-query-has-returned-query_history):
 from `since` (the root by default) through the snapshot along the parent line. A merge brings
 in the changes of the other branch at the merge, not at the dates of the other branch's commits.
-An error on a later version than the first one names it (`AtVersion` in Rust).
+An error on a later version than the first one names it (`AtVersion` in Rust). Nobody keeps the index that
+moves along, so the default policy of all of them is `"dynamic"`: the answer is the same.
 
 - Nodes that only one of the two versions has are not listed by `diff`; `diff` of the snapshots names
   them. The forest's edges are listed with the nodes that came or went.

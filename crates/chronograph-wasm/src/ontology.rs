@@ -3,6 +3,7 @@
 //! `ontology_changes`) and `ontology_materialize`, `ontology_rules`, `ontology_align`,
 //! `ontology_evaluate`, `ontology_repair`, `ontology_integrate` and `ontology_generate`.
 
+use chronograph_core::Snapshot;
 use chronograph_core::datalog::DatalogOptions;
 use chronograph_core::ontology::{
     AlignOptions, Correspondence, EntailmentChanges, Entailments, EntityKind, Explanation,
@@ -11,8 +12,8 @@ use chronograph_core::ontology::{
     repair_on, rule_table,
 };
 use chronograph_core::rdf::{self, Format, Prefixes};
-use chronograph_core::{Snapshot, UpdatePolicy};
 
+use crate::api::{policy, policy_or};
 use crate::args::Args;
 use crate::convert::{ApiError, float, uint, value_json};
 use crate::datalog::program_error;
@@ -45,17 +46,6 @@ fn profile(a: &Args) -> Result<Profile, ApiError> {
             a.field("profile")
         ))
     })
-}
-
-fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
-    match a.str_or("policy", "conservative")? {
-        "conservative" => Ok(UpdatePolicy::Conservative),
-        "dynamic" => Ok(UpdatePolicy::Dynamic),
-        other => Err(ApiError::request(format!(
-            "{} must be \"conservative\" or \"dynamic\", not {other:?}",
-            a.field("policy")
-        ))),
-    }
 }
 
 fn options(a: &Args) -> Result<DatalogOptions, ApiError> {
@@ -424,7 +414,7 @@ pub(crate) fn run(
                 &a.graphs("graph")?,
                 profile(a)?,
                 rules,
-                options(a)?,
+                options(a)?.with_policy(policy_or(a, "dynamic")?),
                 pattern,
                 since(a)?,
             )

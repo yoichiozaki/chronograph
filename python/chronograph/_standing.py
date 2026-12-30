@@ -6,7 +6,7 @@ See :func:`standing_query`, :func:`query_history` and ``docs/standing-queries.md
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, NoReturn, Self, SupportsIndex
 
@@ -16,7 +16,7 @@ from chronograph._query import QueryResult
 from chronograph._types import AttrInput, AttrValue, HistoryStats, StandingStats
 
 if TYPE_CHECKING:
-    from chronograph._native import _History
+    from chronograph._native import DatalogInput, _History
     from chronograph.shacl import ValidationResult
 else:
     # shacl imports QueryHistory from this module.
@@ -261,16 +261,18 @@ def datalog_history(
     snapshot: Snapshot,
     program: str,
     relation: str,
+    pattern: Sequence[DatalogInput | None] | None = None,
     *,
     since: str | None = None,
-    policy: Literal["conservative", "dynamic"] = "conservative",
+    policy: Literal["conservative", "dynamic"] = "dynamic",
     max_facts: SupportsIndex = 10_000_000,
     max_work: SupportsIndex = 1_000_000_000,
 ) -> QueryHistory:
     """The facts of a derived ``relation`` along the history of ``snapshot``, starting at version
     ``since`` or the root. Rows are facts as in :meth:`Datalog.relation`, with columns numbered
-    from ``"0"``. The policy and limits are those of :func:`datalog` at each version."""
-    return _history(_datalog_history(snapshot, program, relation, policy, max_facts, max_work, since))
+    from ``"0"``; a ``pattern`` (a value or ``None`` for any in each column) keeps those that agree with
+    it. The policy and limits are those of :func:`datalog` at each version."""
+    return _history(_datalog_history(snapshot, program, relation, pattern, policy, max_facts, max_work, since))
 
 
 def query_history(

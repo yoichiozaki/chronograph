@@ -1478,6 +1478,7 @@ def _datalog_history(
     snapshot: Snapshot,
     program: str,
     relation: str,
+    pattern: Sequence[DatalogInput | None] | None,
     policy: Policy,
     max_facts: SupportsIndex,
     max_work: SupportsIndex,

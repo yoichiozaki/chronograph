@@ -187,7 +187,7 @@ use crate::rdf::blank::{Labels, Origin, Shared};
 use crate::rdf::check::is_triple;
 use crate::rdf::graphs::first_loss;
 use crate::rdf::{self, Dataset, Format, Graphs, RDF_TYPE, RdfView};
-use crate::spans::{Follow, QueryHistory, along};
+use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::Handle;
 use crate::version::{VersionId, VersionMeta};
@@ -1687,7 +1687,7 @@ impl Follow for Validator {
         self.at(version)
     }
 
-    fn changes(&self, next: &Self) -> Result<(Vec<Self::Row>, Vec<Self::Row>)> {
+    fn changes(&self, next: &Self) -> Result<Moved<Self::Row>> {
         self.changes(next).map(|c| (c.added, c.removed))
     }
 

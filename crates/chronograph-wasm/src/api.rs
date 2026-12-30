@@ -494,7 +494,12 @@ fn version(a: &Args, key: &str) -> Result<VersionId, ApiError> {
 }
 
 pub(crate) fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
-    match a.str_or("policy", "conservative")? {
+    policy_or(a, "conservative")
+}
+
+/// `policy`, or `default` if it is left out.
+pub(crate) fn policy_or(a: &Args, default: &str) -> Result<UpdatePolicy, ApiError> {
+    match a.str_or("policy", default)? {
         "conservative" => Ok(UpdatePolicy::Conservative),
         "dynamic" => Ok(UpdatePolicy::Dynamic),
         other => Err(ApiError::request(format!(
