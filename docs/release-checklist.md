@@ -29,18 +29,52 @@ Chronograph is unreleased. Before any public package release:
    dated. The quick profile compares every manifest, the changelog and the places where the
    documentation names the current version. README.md, `SECURITY.md`, `docs/stability.md` and
    `docs/faq.md` also say that nothing is released yet.
-8. Wheels for every supported platform built by CI from the tagged commit — `cp311-abi3`,
-   `cp314-cp314t` and `cp315-abi3.abi3t` per OS/architecture (see
-   [stability](stability.md#supported-platforms)); the wheel matrix has a leg per family on each
-   OS/architecture (`tests/scripts/test_ci_matrix.py`), so check in the run that every such leg
-   built and installed its wheel; checksums published with the artifacts; the
-   sdist, from which CI builds the wheels. Document that the 3.15+ wheel needs pip 26.1+ or a
-   current uv. **Open:** the Linux wheels of CI have the platform tags `linux_x86_64` and
-   `linux_aarch64`, which PyPI refuses, and need the glibc of the runner. The ones to upload have to
-   be built for a `manylinux` tag, in a container of that policy.
+8. Start **Release candidate** by hand on the release commit. Download `release-candidate`,
+   check the commit in `provenance.json`, run `sha256sum -c SHA256SUMS` there and review the
+   [wheel matrix](stability.md#supported-platforms). Keep the checksums with the release.
+   Do not upload the ordinary CI wheels: PyPI rejects `linux_x86_64` and `linux_aarch64`.
 9. `mypy.stubtest` and `mypy --strict` green in the dist profile; every documentation example runs
    (`tests/python/test_docs.py`); the property campaign and the mutation controls green in the full profile.
 10. Snapshot format: if `codec.rs` changed, either the bytes are unchanged for every content (the
     serialization tests compare encodings) or `SNAPSHOT_FORMAT_VERSION` was raised and older
     versions remain readable; `docs/format.md` updated.
 11. Docs site rebuilt from the tagged commit; `docs/stability.md` support table matches CI.
+
+## Release candidate
+
+`.github/workflows/release-candidate.yml` has read access to the contents and needs no secret.
+It neither tags nor publishes anything. It packs `chronograph-core` and one sdist, then builds
+every wheel from that sdist. Linux uses the official PyPA policy images and checks the policy
+with `auditwheel show`. Each build uses the Rust version in `rust-toolchain.toml`.
+
+On fresh runners, pip installs each wheel into an empty environment. Linux tries AlmaLinux 8
+and Debian 11, or Alpine for musllinux. macOS and Windows x86_64 use older runner images;
+Windows arm64 uses a second Windows 11 runner. Both builds of CPython 3.15 try the dual ABI
+wheel. Every install runs `acceptance/test_public.py` and `examples/quickstart.py` in isolation.
+The sdist gets the same checks in a slim Python container with Rust and a C compiler.
+
+The final job checks the commit and file hashes, wheel tags, Python files and licenses against
+the checkout, sizes and build paths in extensions. It runs `abi3audit --strict` on the Stable
+ABI wheels and `twine check --strict` on the Python distributions. Only the combined artifact
+has the checksums and the record of tools, images and sizes; job transfers expire after a day.
+
+To try one platform locally, use a clean checkout with Python 3.11+, uv 0.14.0, rustup and
+Docker on Linux. Start without `build/candidate` or `build/release-candidate`:
+
+```sh
+rustup toolchain install
+python scripts/release_candidate.py source
+python scripts/release_candidate.py check-source
+python scripts/release_candidate.py build manylinux_2_28_x86_64
+python scripts/release_candidate.py check manylinux_2_28_x86_64
+```
+
+For another native runner copy `build/candidate/source` from the same commit and use the
+`platform` from the workflow for `build` and `check`. With all platform directories back
+under `build/candidate`, `python scripts/release_candidate.py collect` makes the bundle.
+
+**Owner only:** decide whether and when to release. Recheck both registry names (item 1),
+configure PyPI trusted publishing for a separate publishing workflow, and review the tag and
+release notes. After enabling publication of the core crate only, rerun the checks on the final
+commit. `cargo publish --locked -p chronograph-core`, uploading the checked Python distributions
+and creating a GitHub release are separate decisions, not steps of this workflow.
