@@ -1166,6 +1166,7 @@ with tempfile.TemporaryDirectory() as tmp:
     short = repo.compact_ref("main", keep_last=2)              # a root and the last two commits
     assert [c.message for c in repo.log(short.commit_id)] == ["toll", "close Kyoto", "Nara"]
     assert len(repo.gc(min_age_seconds=0).removed) == 6        # the trial and the old history
+    assert repo.pack(min_age_seconds=0).packed == 3            # one file instead of three
 
     work = short.branch()
     work.add_node("Uji")
@@ -1193,9 +1194,10 @@ with tempfile.TemporaryDirectory() as tmp:
 | `transaction(name, *, message="", timestamp=None, directed=None, multigraph=None, implied_nodes=False, resolve=None, check=None, times="keep")` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result), with `resolve`, `check` and `times` as for `publish`. `directed` and `multigraph` choose the graph for a ref that does not exist yet. |
 | `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)`, `Repository.clone_from(remote, path, *, lock_timeout=10.0)` | Replication with another `Repository` or a `RemoteRepository`, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). Cloning into a repository that exists checks every ref before it moves the first ([details](semantics.md#repositories)). |
 | `serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. The host must not be empty. `read_token` allows reading only; `GET /healthz` tells without a token whether the server is ready. |
-| `verify(*, commit_id=None, progress=None)` | Read and check every commit that a ref (or `commit_id`) reaches, and change nothing. Returns a `VerifyReport`: `ok`, `intact` (a number), `missing` (commit IDs), `damaged` (commit ID to what is wrong), `refs` (ref to the commits it lacks). `progress(n)` is told how many were looked at ([details](semantics.md#check-and-repair)). |
-| `repair(source)` | Put back what `verify` finds and `source` has intact: a `Repository`, a `RemoteRepository` or a `Snapshot`. Returns a `RepairReport`: `mended` (commit IDs) and `left`, the `VerifyReport` afterwards. |
-| `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` | Delete the commits that no ref reaches, while others go on reading and writing. Returns a `GcReport`: `removed` (commit IDs), `freed_bytes`, `reachable`, `recent`, `temporary_files`, `dry_run` ([what stays](semantics.md#garbage-collection)). |
+| `verify(*, commit_id=None, progress=None)` | Read and check every commit that a ref (or `commit_id`) reaches, and change nothing. Returns a `VerifyReport`: `ok`, `intact` (a number), `missing` (commit IDs), `damaged` (commit ID to what is wrong), `refs` (ref to the commits it lacks), `files` (damaged files from which no commit is lost, to what is wrong). `progress(n)` is told how many were looked at ([details](semantics.md#check-and-repair)). |
+| `repair(source)` | Put back what `verify` finds and `source` has intact: a `Repository`, a `RemoteRepository` or a `Snapshot`. Returns a `RepairReport`: `mended` (commit IDs), `files` (names of the damaged files that were replaced) and `left`, the `VerifyReport` afterwards. |
+| `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` | Delete the commits that no ref reaches, while others go on reading and writing. Returns a `GcReport`: `removed` (commit IDs), `freed_bytes`, `reachable`, `recent`, `left_in_packs`, `temporary_files`, `dry_run` ([what stays](semantics.md#garbage-collection)). |
+| `pack(*, min_age_seconds=3600.0)` | Move the commits that have files of their own into a pack, and join packs so that their number stays small, while others go on reading and writing. Returns a `PackReport`: `packed` (commits), `joined` and `packs` (packs) ([when and why](semantics.md#packs-for-long-histories)). |
 | `compact_ref(name, *, keep_last=0)` | Shorten the history of a ref to a root and the last `keep_last` commits, which get new commit IDs; returns the new tip. |
 | `forget()` | Drop the versions the handle remembers (it continues their lineages when loading). |
 
@@ -1245,6 +1247,7 @@ for example `python -m chronograph branch --delete graphs -- -trial`.
 | `pull REPO REMOTE REF` | Fetch and fast-forward one local ref. |
 | `serve REPO` | Serve over HTTP as described above; `--help` lists the options. |
 | `gc REPO [--dry-run]` | Report what was or would be deleted; `--keep COMMIT` and `--min-age SECONDS` protect histories and recent objects. |
+| `pack REPO` | Move commits into few files; print how many. `--min-age SECONDS` leaves recent ones as they are. |
 | `verify REPO [--commit COMMIT]` | Check every commit that a ref (or `COMMIT`) reaches; print what is `missing` or `damaged` and the refs concerned. |
 | `repair REPO REMOTE` | Put back what `verify` finds and `REMOTE` has; print what was `mended` and what is still wrong. |
 
@@ -1256,8 +1259,8 @@ successes stand if a later one fails.
 Output is UTF-8. Add `--json` to the commands above except `serve` for one object per line:
 `path` for init and clone, `name` and `commit_id` for refs and ref operations (`deleted` too for
 branch), `file` and `commit_id` for export, the five `CommitInfo` fields for log, `nodes` and
-`edges` for counts, `line` for each text or diff line, the `GcReport` fields for gc, or the `VerifyReport` fields
-for verify and repair (which has `mended`, too).
+`edges` for counts, `line` for each text or diff line, the `GcReport` fields for gc, the `PackReport` fields for pack, or the `VerifyReport` fields
+for verify and repair (which has `mended` and `mended_files`, too).
 Success exits with 0, an operation that failed with 1, invalid arguments with 2. `verify` and `repair` exit
 with 1 if something is wrong at the end. For `diff`,
 1 means different and 2 means an error.

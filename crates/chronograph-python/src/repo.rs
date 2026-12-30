@@ -139,6 +139,13 @@ impl PyGcReport {
         self.inner.recent
     }
 
+    /// The number of commits kept only because they are in packs with little garbage, which are not worth
+    /// being written anew, and of those that they need. Always 0 with a minimum age of 0.
+    #[getter]
+    fn left_in_packs(&self) -> usize {
+        self.inner.left_in_packs
+    }
+
     /// The IDs of the commits deleted, sorted.
     #[getter]
     fn removed(&self) -> Vec<String> {
@@ -178,14 +185,63 @@ impl PyGcReport {
     fn __repr__(&self) -> String {
         let r = &self.inner;
         format!(
-            "GcReport(reachable={}, recent={}, removed=<{} commits>, freed_bytes={}, \
+            "GcReport(reachable={}, recent={}, left_in_packs={}, removed=<{} commits>, freed_bytes={}, \
              temporary_files={}, dry_run={})",
             r.reachable,
             r.recent,
+            r.left_in_packs,
             r.removed.len(),
             r.freed_bytes,
             r.temporary_files,
             if r.dry_run { "True" } else { "False" },
+        )
+    }
+}
+
+/// What ``Repository.pack`` has done.
+#[pyclass(name = "PackReport", module = "chronograph", frozen, eq)]
+#[derive(PartialEq)]
+pub(crate) struct PyPackReport {
+    inner: core::PackReport,
+}
+
+#[pymethods]
+impl PyPackReport {
+    /// The number of commits that had a file of their own and are in a pack now.
+    #[getter]
+    fn packed(&self) -> usize {
+        self.inner.packed
+    }
+
+    /// The number of packs that were joined into the new one.
+    #[getter]
+    fn joined(&self) -> usize {
+        self.inner.joined
+    }
+
+    /// The number of packs that there are now.
+    #[getter]
+    fn packs(&self) -> usize {
+        self.inner.packs
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
+    fn __repr__(&self) -> String {
+        let r = &self.inner;
+        format!(
+            "PackReport(packed={}, joined={}, packs={})",
+            r.packed, r.joined, r.packs
         )
     }
 }
@@ -233,6 +289,15 @@ impl PyVerifyReport {
         cancel::dict(py, refs.map(|(name, broken)| (name.as_str(), ids(broken))))
     }
 
+    /// The damaged files from which no commit is lost, sorted, each with what is wrong with it: packs whose
+    /// index is damaged, for example, and second copies of commits that are intact elsewhere. A name is
+    /// relative to the directory of the repository and has ``/`` between its parts.
+    #[getter]
+    fn files<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let files = self.inner.files.iter();
+        cancel::dict(py, files.map(|(name, why)| (name.as_str(), why.as_str())))
+    }
+
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
         Err(cannot_pickle(slf))
     }
@@ -248,11 +313,13 @@ impl PyVerifyReport {
     fn __repr__(&self) -> String {
         let r = &self.inner;
         format!(
-            "VerifyReport(intact={}, missing=<{} commits>, damaged=<{} commits>, refs=<{} refs>)",
+            "VerifyReport(intact={}, missing=<{} commits>, damaged=<{} commits>, refs=<{} refs>, \
+             files=<{} files>)",
             r.intact,
             r.missing.len(),
             r.damaged.len(),
             r.refs.len(),
+            r.files.len(),
         )
     }
 }
@@ -270,6 +337,13 @@ impl PyRepairReport {
     #[getter]
     fn mended(&self) -> Vec<String> {
         self.inner.mended.iter().map(ToString::to_string).collect()
+    }
+
+    /// The names of the files among ``VerifyReport.files`` that were replaced, sorted. A pack is replaced by
+    /// one with another name.
+    #[getter]
+    fn files(&self) -> Vec<&str> {
+        self.inner.files.iter().map(String::as_str).collect()
     }
 
     /// What ``Repository.verify`` finds now: the commits that the source does not have intact, either.
@@ -294,8 +368,9 @@ impl PyRepairReport {
 
     fn __repr__(&self) -> String {
         format!(
-            "RepairReport(mended=<{} commits>, left={})",
+            "RepairReport(mended=<{} commits>, files=<{} files>, left={})",
             self.inner.mended.len(),
+            self.inner.files.len(),
             self.left().__repr__(),
         )
     }
@@ -789,6 +864,35 @@ impl PyRepository {
         let repo = &self.inner;
         let inner = py.compute(move || repo.gc(&options)).py()?;
         Ok(PyGcReport { inner })
+    }
+
+    /// Moves the commits that have files of their own into a pack, and joins packs so that their number
+    /// stays small. Nothing else changes, neither a commit ID nor what any other method returns, except that
+    /// reading, copying and collecting a long history take much less time. ``store`` and the transfers write
+    /// packs themselves when they store many commits at once, so this is for histories that grow by a few
+    /// commits at a time: call it now and then, like ``gc``. Returns a PackReport.
+    ///
+    /// Commits younger than ``min_age_seconds`` keep their files; the age is that of ``gc``, and a commit
+    /// keeps it in a pack. A damaged file stays, too, for ``repair``.
+    ///
+    /// Other threads and processes can read and write meanwhile. If this fails or is interrupted,
+    /// everything is still there. It waits for a ``gc`` or a ``repair``, and they for it
+    /// (RepositoryLockedError after ``lock_timeout``). From the first pack on, versions before 0.6 refuse
+    /// the repository.
+    #[pyo3(
+        signature = (*, min_age_seconds = 3600.0),
+        text_signature = "(self, *, min_age_seconds=3600.0)"
+    )]
+    fn pack(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = arg::min_age_seconds)] min_age_seconds: f64,
+    ) -> PyResult<PyPackReport> {
+        let min_age = seconds("min_age_seconds", min_age_seconds, false)?;
+        let options = core::PackOptions::new().with_min_age(min_age);
+        let repo = &self.inner;
+        let inner = py.compute(move || repo.pack(&options)).py()?;
+        Ok(PyPackReport { inner })
     }
 
     /// Reads every commit that a ref reaches, or ``commit_id`` if it is given, and checks it: its content

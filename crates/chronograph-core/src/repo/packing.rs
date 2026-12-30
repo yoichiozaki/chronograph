@@ -329,3 +329,178 @@ impl Repository {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::super::gc::tests::*;
+    use super::*;
+    use crate::error::Error;
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn pack(repo: &Repository) -> Result<PackReport> {
+        repo.pack(&PackOptions::new().with_min_age(Duration::ZERO))
+    }
+
+    /// Adds as many files as the pack of a packed scene has commits, so that it is joined. They are young.
+    fn add_files(repo: &Repository, scene: &Scene) {
+        let mut tip = scene.next.clone();
+        repo.store(&tip).unwrap();
+        for i in 0..3 {
+            tip = tip.branch().commit(&format!("file {i}"));
+            repo.store(&tip).unwrap();
+        }
+    }
+
+    fn intact(repo: &Repository, stored: &HashSet<CommitId>, context: &str) {
+        let repo = open(repo);
+        for &id in stored {
+            repo.load(id).unwrap_or_else(|e| panic!("{context}: {e}"));
+            let found = repo.verify_with(Some(id), |_| Ok::<_, Error>(())).unwrap();
+            assert!(found.is_ok(), "{context}: {id}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_packing_loses_nothing_and_the_next_one_ends_it() {
+        let mut scene = Scene::new("pack-crash");
+        for packed in [false, true] {
+            scene.packed = packed;
+            for at in 0.. {
+                let repo = scene.repository();
+                if packed {
+                    add_files(&repo, &scene);
+                }
+                let stored = outside(&repo);
+                let crashed = crash(at, || drop(pack(&open(&repo)).unwrap()));
+                let context = format!("step {at}, packed: {packed}");
+                intact(&repo, &stored, &context);
+                // (Each pack holds more than all smaller ones: 8, 4 and 3 commits.)
+                assert!(pack(&repo).unwrap().packs <= 3, "{context}");
+                assert_eq!(outside(&repo), stored, "{context}");
+                assert!(repo.stored(Repository::object_path).unwrap().is_empty());
+                intact(&repo, &stored, &context);
+                // Every commit has kept its age.
+                let report = collect(&repo, HOUR);
+                let (recent, removed) = if packed { (6, 0) } else { (0, 2) };
+                assert_eq!((report.recent, report.removed.len()), (recent, removed));
+                check(&repo, &context);
+                if !crashed {
+                    assert!(at > 10, "{at}");
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_repair_of_a_pack_loses_nothing_and_the_next_one_ends_it() {
+        let mut scene = Scene::new("pack-repair");
+        scene.packed = true;
+        let source = open(&scene.repository());
+        source
+            .update_ref("old", Some(scene.old.commit_id()), None)
+            .unwrap();
+        for at in 0.. {
+            let repo = scene.repository();
+            repo.update_ref("old", Some(scene.old.commit_id()), None)
+                .unwrap();
+            let packs = repo.current_packs().unwrap();
+            let entry = packs[0].oldest_first()[1];
+            let mut bytes = fs::read(&packs[0].path).unwrap();
+            let text = packs[0].read(entry).unwrap();
+            let place = bytes.windows(text.len()).position(|w| w == text).unwrap();
+            bytes[place + text.len() - 1] ^= 1;
+            fs::write(&packs[0].path, bytes).unwrap();
+            let verify = || {
+                open(&repo)
+                    .verify_with(None, |_| Ok::<_, Error>(()))
+                    .unwrap()
+            };
+            let found = verify();
+            assert_eq!(found.damaged.len(), 1, "{found:?}");
+            let crashed = crash(at, || drop(open(&repo).repair(&source).unwrap()));
+            let found = verify();
+            assert!(
+                found.missing.is_empty() && found.damaged.len() <= 1,
+                "step {at}: {found:?}"
+            );
+            let left = open(&repo).repair(&source).unwrap().left;
+            assert!(left.is_ok() && verify().is_ok(), "step {at}: {left:?}");
+            collect(&repo, Duration::ZERO); // The temporary file of the interrupted one.
+            check(&repo, &format!("step {at}"));
+            if !crashed {
+                assert!(at > 5, "{at}");
+                break;
+            }
+        }
+    }
+
+    /// Packs against `writer` in every order in which the turn passes at most twice, with files alone
+    /// and with a pack to be joined.
+    fn beside(
+        tag: &str,
+        writer: fn(&Repository, &Scene) -> Result<()>,
+        outcome: fn(&Repository, &Scene, Result<()>, &str),
+    ) {
+        let mut scene = Scene::new(tag);
+        for packed in [false, true] {
+            scene.packed = packed;
+            let prepare = if packed { add_files } else { |_: &_, _: &_| {} };
+            let packing = |repo: &Repository| pack(repo).map(drop);
+            in_every_order_with(&mut scene, &packing, prepare, writer, outcome);
+        }
+    }
+
+    #[test]
+    fn a_commit_that_is_stored_while_it_is_packed_counts_as_new() {
+        beside(
+            "pack-store",
+            |repo, scene| repo.store(&scene.old).map(drop),
+            |repo, scene, written, context| {
+                written.unwrap_or_else(|e| panic!("{context}: {e}"));
+                let repo = open(repo);
+                let young = if scene.packed { 6 } else { 2 };
+                assert_eq!(collect(&repo, HOUR).recent, young, "{context}");
+                repo.load(scene.old.commit_id()).unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn refs_get_commits_that_are_being_packed() {
+        beside(
+            "pack-fetch",
+            |repo, scene| repo.pull(&scene.other, "trial").map(drop),
+            |repo, scene, written, context| {
+                written.unwrap_or_else(|e| panic!("{context}: {e}"));
+                holds(repo, "trial", scene.next.commit_id(), context);
+            },
+        );
+        beside(
+            "pack-publish",
+            |repo, scene| {
+                let main = repo.get_ref("main")?;
+                repo.publish("main", &scene.joined, main).map(drop)
+            },
+            |repo, scene, written, context| {
+                written.unwrap_or_else(|e| panic!("{context}: {e}"));
+                holds(repo, "main", scene.joined.commit_id(), context);
+            },
+        );
+    }
+
+    #[test]
+    fn a_commit_is_read_while_it_is_packed() {
+        beside(
+            "pack-read",
+            |repo, scene| {
+                repo.log(scene.old.commit_id())?;
+                repo.load(scene.old.commit_id()).map(drop)
+            },
+            |_, _, read, context| read.unwrap_or_else(|e| panic!("{context}: {e}")),
+        );
+    }
+}

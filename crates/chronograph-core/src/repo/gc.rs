@@ -833,8 +833,8 @@ pub(super) mod tests {
         tmp: TempDir,
         pub(in crate::repo) old: Snapshot,
         pub(in crate::repo) next: Snapshot,
-        joined: Snapshot,
-        other: Repository,
+        pub(in crate::repo) joined: Snapshot,
+        pub(in crate::repo) other: Repository,
         runs: usize,
         /// Whether the commits are in a pack.
         pub(in crate::repo) packed: bool,
@@ -1433,7 +1433,7 @@ pub(super) mod tests {
     }
 
     /// Runs `f` and stops it with a panic at step `at`; `false` if it ends before.
-    fn crash(at: usize, f: impl FnOnce()) -> bool {
+    pub(in crate::repo) fn crash(at: usize, f: impl FnOnce()) -> bool {
         let mut left = at;
         let hook = move |_: &str| {
             if left == 0 {

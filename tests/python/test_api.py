@@ -759,6 +759,7 @@ class Interpreter(unittest.TestCase):
             lambda: cg.DatalogChanges(),  # type: ignore[call-arg]
             lambda: cg.CommitInfo(),  # type: ignore[call-arg]
             lambda: cg.GcReport(),  # type: ignore[call-arg]
+            lambda: cg.PackReport(),  # type: ignore[call-arg]
             lambda: cg.VerifyReport(),  # type: ignore[call-arg]
             lambda: cg.RepairReport(),  # type: ignore[call-arg]
             lambda: cg.RepositoryServer(),  # type: ignore[call-arg]

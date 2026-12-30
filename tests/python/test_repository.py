@@ -1858,7 +1858,8 @@ class Repairs(RepoTest):
         self.assertEqual(report.refs, {"main": [side.commit_id], "side": [side.commit_id]})
         self.assertEqual(report, repo.verify(commit_id=tip.commit_id))
         self.assertEqual(
-            repr(report), "VerifyReport(intact=3, missing=<0 commits>, damaged=<1 commits>, refs=<2 refs>)"
+            repr(report),
+            "VerifyReport(intact=3, missing=<0 commits>, damaged=<1 commits>, refs=<2 refs>, files=<0 files>)",
         )
         for source in (tip, copy):
             with self.subTest(source=type(source)):
@@ -1915,6 +1916,132 @@ class Repairs(RepoTest):
                 repo.verify(progress=cancel)
 
 
+def pack_entries(pack: pathlib.Path) -> dict[str, tuple[int, bytes]]:
+    """The time and the bytes of every object in a pack, read as docs/format.md describes it."""
+    data = pack.read_bytes()
+    assert (data[:8], data[8:10], data[-8:]) == (b"CHRPACK\0", b"\1\0", b"CHRPKEND")
+    begin, count = struct.unpack("<QQ", data[-56:-40])
+    assert begin + 56 * count == len(data) - 56
+    assert hashlib.sha256(data[:10] + data[begin:-40]).digest() == data[-40:-8]
+    found = {}
+    for at in range(begin, len(data) - 56, 56):
+        place, length, stored = struct.unpack("<QQQ", data[at + 32 : at + 56])
+        found[data[at : at + 32].hex()] = (stored, data[place : place + length])
+    assert all(hashlib.sha256(content).hexdigest() == commit for commit, (_, content) in found.items())
+    return found
+
+
+class Packs(RepoTest):
+    def packs(self, repo: cg.Repository) -> list[pathlib.Path]:
+        return sorted((repo.path / "packs").glob("*.pack"))
+
+    def test_commits_move_into_a_pack(self) -> None:
+        repo = self.repo()
+        line = history(5, 20)
+        for version in line:
+            repo.store(version)
+        repo.update_ref("main", line[-1].commit_id, expected=None)
+        files = {commit: object_file(repo, commit) for commit in stored(repo)}
+        before = {commit: (file.stat().st_mtime_ns, file.read_bytes()) for commit, file in files.items()}
+        young = repo.pack()
+        self.assertEqual((young.packed, young.joined, young.packs), (0, 0, 0))
+        report = repo.pack(min_age_seconds=0)
+        self.assertEqual(repr(report), f"PackReport(packed={len(before)}, joined=0, packs=1)")
+        self.assertNotEqual(report, young)
+        self.assertEqual(repo.pack(min_age_seconds=0), repo.pack(min_age_seconds=0))
+        self.assertEqual(stored(repo), set())
+        self.assertEqual(pack_entries(self.packs(repo)[0]), before)
+        for handle in (repo, cg.Repository(repo.path)):
+            self.assertEqual(handle.checkout("main").to_bytes(), line[-1].to_bytes())
+            self.assertEqual(len(handle.log(line[-1].commit_id)), len(before))
+        self.assertEqual(repo.verify().intact, len(before))
+        # What no ref reaches is deleted from a pack, too, and the space is free.
+        repo.compact_ref("main")
+        removed = repo.gc(min_age_seconds=0)
+        self.assertEqual(removed.removed, sorted(before))
+        self.assertEqual(removed.freed_bytes, sum(len(content) for _, content in before.values()))
+        self.assertEqual(self.packs(repo), [])
+
+    def test_a_little_garbage_stays_in_a_pack(self) -> None:
+        repo = self.repo()
+        line = history(5, 20)
+        repo.publish("main", line[-1], base=None)
+        lost = repo.store(line[-1].branch().commit("lost"))
+        repo.pack(min_age_seconds=0)
+        time.sleep(0.01)
+        report = repo.gc(min_age_seconds=0.001)
+        self.assertEqual((report.left_in_packs, report.removed), (1, []))
+        self.assertIn("left_in_packs=1", repr(report))
+        report = repo.gc(min_age_seconds=0)
+        self.assertEqual((report.left_in_packs, report.removed), (0, [lost]))
+
+    def test_a_pack_with_a_damaged_index_is_replaced(self) -> None:
+        repo = self.repo()
+        line = history(5, 20)
+        repo.publish("main", line[-1], base=None)
+        copy = repo.clone_to(self.root / "copy")
+        repo.pack(min_age_seconds=0)
+        (pack,) = self.packs(repo)
+        entries = pack_entries(pack)
+        data = pack.read_bytes()
+        pack.write_bytes(data[:-1] + b"?")
+        report = repo.verify()
+        name = f"packs/{pack.name}"
+        self.assertEqual((report.ok, report.missing, report.damaged, list(report.files)), (False, [], {}, [name]))
+        self.assertEqual(report.intact, len(entries))
+        self.assertEqual(cg.Repository(repo.path).checkout("main").to_bytes(), line[-1].to_bytes())
+        done = repo.repair(copy)
+        self.assertEqual((done.mended, done.files, done.left.ok, done.left.files), ([], [name], True, {}))
+        self.assertIn("files=<1 files>", repr(done))
+        (new,) = self.packs(repo)
+        self.assertNotEqual(new.name, pack.name)
+        self.assertEqual(pack_entries(new), entries)
+
+    def test_arguments_and_errors(self) -> None:
+        repo = self.repo(lock_timeout=0.05)
+        commit = repo.publish("main", cg.Graph().commit(), base=None).commit_id
+        for wrong in (-1.0, math.nan, math.inf):
+            with self.subTest(wrong), self.assertRaisesRegex(cg.InvalidValueError, "min_age_seconds"):
+                repo.pack(min_age_seconds=wrong)
+        with self.assertRaises(TypeError):
+            repo.pack(0)  # type: ignore[misc]
+        lock = repo.path / "gc.lock"
+        lock.write_text("1")
+        with self.assertRaisesRegex(cg.RepositoryLockedError, "gc.lock"):
+            repo.pack(min_age_seconds=0)
+        self.assertEqual(stored(repo), {commit})
+
+    def test_command_line(self) -> None:
+        repo = self.repo()
+        line = history(5, 6)
+        repo.publish("main", line[-1], base=None)
+        copy = repo.clone_to(self.root / "copy")
+        count = len(stored(repo))
+        path = str(repo.path)
+
+        def run(*args: str, status: int = 0) -> str:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(command_line.main(args), status, err.getvalue())
+            return out.getvalue() + err.getvalue()
+
+        self.assertEqual(run("pack", path), "packed 0 commits and joined 0 packs; 0 packs now\n")
+        self.assertEqual(
+            run("pack", path, "--min-age", "0"), f"packed {count} commits and joined 0 packs; 1 pack now\n"
+        )
+        self.assertEqual(json.loads(run("pack", path, "--json")), {"packed": 0, "joined": 0, "packs": 1})
+        self.assertIn("min_age_seconds", run("pack", path, "--min-age", "-1", status=2))
+        self.assertIn("error", run("pack", str(self.root / "gone"), status=1))
+        (pack,) = self.packs(repo)
+        pack.write_bytes(pack.read_bytes()[:-1])
+        out = run("verify", path, status=1).splitlines()
+        self.assertRegex(out[0], f"^damaged packs/{pack.name} .")
+        self.assertEqual(out[1:], [f"{count} intact commits, 0 missing, 0 damaged, 1 damaged file besides"])
+        done = json.loads(run("repair", path, str(copy.path), "--json"))
+        self.assertEqual((done["mended"], done["mended_files"]), ([], [f"packs/{pack.name}"]))
+        self.assertEqual((done["ok"], done["files"], done["intact"]), (True, {}, count))
+
+
 class GarbageCollection(RepoTest):
     def test_the_commits_of_a_deleted_ref_are_deleted(self) -> None:
         repo = self.repo()
@@ -1945,8 +2072,8 @@ class GarbageCollection(RepoTest):
             self.assertEqual((result.freed_bytes, result.temporary_files), (size, 0))
         self.assertEqual(
             repr(report),
-            f"GcReport(reachable=2, recent=0, removed=<2 commits>, freed_bytes={size}, temporary_files=0, "
-            "dry_run=False)",
+            f"GcReport(reachable=2, recent=0, left_in_packs=0, removed=<2 commits>, freed_bytes={size}, "
+            "temporary_files=0, dry_run=False)",
         )
         self.assertNotEqual(preview, report)
         self.assertEqual(repo.gc(min_age_seconds=0), repo.gc(min_age_seconds=0))
@@ -2149,6 +2276,7 @@ class GarbageCollection(RepoTest):
             {
                 "reachable": 2,
                 "recent": 0,
+                "left_in_packs": 0,
                 "removed": [second],
                 "freed_bytes": sizes[second],
                 "temporary_files": 0,
