@@ -16,7 +16,7 @@ use crate::slots::Numbers;
 use crate::symbols::{Handle, NamesView};
 
 use super::compile::{
-    Arg, Bind, Builtin, Col, DeltaPlan, Expr, Lit, Program, RelId, RelInfo, RelKind, Step, Stratum,
+    Arg, Bind, Col, DeltaPlan, Expr, Lit, Program, RelId, RelInfo, RelKind, Step, Stratum,
     StratumKind,
 };
 use super::edb::{self, Cell, TermFact};
@@ -862,13 +862,6 @@ fn load(env: &mut Env<'_>, s: &Snapshot, store: &mut Store) -> R<()> {
         return Ok(());
     }
     let used = prog.used();
-    let rel_of = |b: Builtin| {
-        prog.builtins
-            .iter()
-            .find(|(x, _)| *x == b)
-            .map(|(_, r)| *r)
-            .expect("only the relations the program reads are produced")
-    };
     let names = s.names();
     let mut cache = Numbers::new(s.state(), UNDEFINED);
     let mut flat: Vec<Vec<Id>> = vec![Vec::new(); prog.rels.len()];
@@ -880,7 +873,9 @@ fn load(env: &mut Env<'_>, s: &Snapshot, store: &mut Store) -> R<()> {
             return;
         }
         for (b, cells) in facts.drain(..) {
-            let r = rel_of(b);
+            let r = prog
+                .rel_of(b)
+                .expect("only the relations the program reads are produced");
             for cell in cells {
                 let id = match cell {
                     Cell::Node(h) => node_id(&mut cache, dict, &names, h, copies),
@@ -1171,15 +1166,10 @@ pub(crate) fn update(
     let prog = env.prog;
     let mut new = old.clone();
     let mut chg: Changes = vec![Vec::new(); prog.rels.len()];
-    let rel_of = |b: Builtin| {
-        prog.builtins
-            .iter()
-            .find(|(x, _)| *x == b)
-            .map(|(_, r)| *r)
-            .expect("only the relations the program reads change")
-    };
     for (b, terms) in deleted {
-        let r = rel_of(*b);
+        let r = prog
+            .rel_of(*b)
+            .expect("only the relations the program reads change");
         let ids: Option<Vec<Id>> = terms.iter().map(|t| new.dict.lookup(t)).collect();
         let Some(ids) = ids else { continue };
         charge(env.c, env.limits, 1)?;
@@ -1191,7 +1181,9 @@ pub(crate) fn update(
         }
     }
     for (b, terms) in inserted {
-        let r = rel_of(*b);
+        let r = prog
+            .rel_of(*b)
+            .expect("only the relations the program reads change");
         let mut ids = Vec::with_capacity(terms.len());
         for t in terms {
             ids.push(new.dict.intern(t.clone(), &mut env.c.copies)?);

@@ -290,7 +290,7 @@ impl Handles {
 
 /// Neighbors of `v` along a direction, given its lists in that order (see
 /// [`GraphView::neighbors`]).
-fn merged<'l>(
+pub(super) fn merged<'l>(
     v: u32,
     outs: impl ExactSizeIterator<Item = u32> + 'l,
     ins: impl ExactSizeIterator<Item = u32> + 'l,

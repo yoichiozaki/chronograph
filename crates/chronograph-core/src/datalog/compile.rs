@@ -332,6 +332,13 @@ impl Program {
         Used::new(self.builtins.iter().map(|(b, _)| *b), self.graphs.as_ref())
     }
 
+    pub(crate) fn rel_of(&self, builtin: Builtin) -> Option<RelId> {
+        self.builtins
+            .iter()
+            .find(|(b, _)| *b == builtin)
+            .map(|(_, r)| *r)
+    }
+
     pub(crate) fn clause_text(&self, clause: usize) -> &str {
         let (a, b) = self.clauses[clause];
         &self.text[a..b]
@@ -717,7 +724,7 @@ impl Compiler {
         for i in 0..lits.len() {
             deltas.push(lits[i].reads().map(|_| self.delta_plan(&lits, i, nvars)));
         }
-        let bound_plan = self.bound_plan(&lits, &head_args, nvars);
+        let bound_plan = self.bound_plan(&lits, nvars, None, head_args.iter().copied());
         self.rules.push(Rule {
             clause: index,
             head: head_rel,
@@ -923,7 +930,7 @@ impl Compiler {
             deltas.push(lits[i].reads().map(|_| self.delta_plan(&lits, i, nvars)));
         }
         let key_args: Vec<Arg> = key.iter().map(|v| Arg::Var(*v)).collect();
-        let group = self.bound_plan(&lits, &key_args, nvars);
+        let group = self.bound_plan(&lits, nvars, None, key_args.iter().copied());
         let default =
             matches!(func, AggFn::Count | AggFn::Sum).then(|| self.constant(Term::Int(0)));
         self.rels[rel].arity = key.len() + 1;
@@ -1103,47 +1110,40 @@ impl Compiler {
 
     /// The plan started from the changes of literal `i`.
     fn delta_plan(&mut self, lits: &[Lit], i: usize, nvars: usize) -> DeltaPlan {
-        let mut bound = vec![false; nvars];
-        let mut bind = Vec::new();
-        let mut push = |a: &Arg, bound: &mut Vec<bool>| match a {
-            Arg::Const(c) => bind.push(Bind::Const(*c)),
-            Arg::Var(v) if bound[*v as usize] => bind.push(Bind::Check(*v)),
-            Arg::Var(v) => {
-                bound[*v as usize] = true;
-                bind.push(Bind::Var(*v));
-            }
-        };
         match &lits[i] {
-            Lit::Pos { args, .. } => args.iter().for_each(|a| push(a, &mut bound)),
-            Lit::Neg { args, .. } => args.iter().flatten().for_each(|a| push(a, &mut bound)),
+            Lit::Pos { args, .. } => self.bound_plan(lits, nvars, Some(i), args.iter().copied()),
+            Lit::Neg { args, .. } => {
+                self.bound_plan(lits, nvars, Some(i), args.iter().flatten().copied())
+            }
             Lit::Agg { key, out, .. } => {
-                key.iter().for_each(|v| push(&Arg::Var(*v), &mut bound));
-                push(&Arg::Var(*out), &mut bound);
+                let args = key.iter().chain([out]).copied().map(Arg::Var);
+                self.bound_plan(lits, nvars, Some(i), args)
             }
             _ => unreachable!("only literals that read a relation have changes"),
         }
-        let steps = self
-            .plan(lits, &mut bound, Some(i))
-            .expect("a range-restricted body stays plannable with more bound variables");
-        DeltaPlan { bind, steps }
     }
 
     /// The plan with the variables of `args` bound from a tuple.
-    fn bound_plan(&mut self, lits: &[Lit], args: &[Arg], nvars: usize) -> DeltaPlan {
+    fn bound_plan(
+        &mut self,
+        lits: &[Lit],
+        nvars: usize,
+        skip: Option<usize>,
+        args: impl Iterator<Item = Arg>,
+    ) -> DeltaPlan {
         let mut bound = vec![false; nvars];
-        let mut bind = Vec::with_capacity(args.len());
-        for a in args {
-            match a {
-                Arg::Const(c) => bind.push(Bind::Const(*c)),
-                Arg::Var(v) if bound[*v as usize] => bind.push(Bind::Check(*v)),
+        let bind = args
+            .map(|a| match a {
+                Arg::Const(c) => Bind::Const(c),
+                Arg::Var(v) if bound[v as usize] => Bind::Check(v),
                 Arg::Var(v) => {
-                    bound[*v as usize] = true;
-                    bind.push(Bind::Var(*v));
+                    bound[v as usize] = true;
+                    Bind::Var(v)
                 }
-            }
-        }
+            })
+            .collect();
         let steps = self
-            .plan(lits, &mut bound, None)
+            .plan(lits, &mut bound, skip)
             .expect("a range-restricted body stays plannable with more bound variables");
         DeltaPlan { bind, steps }
     }

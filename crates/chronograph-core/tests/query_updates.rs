@@ -1206,6 +1206,26 @@ fn update_errors_follow_the_first_row() {
 }
 
 #[test]
+fn label_changes_count_each_name_once_and_name_the_failing_clause() {
+    let mut g = Graph::directed();
+    let r = x(
+        &mut g,
+        "CREATE (a)-[:T]->() SET a:B:A:B, a:C REMOVE a:A, a:A RETURN labels(a)",
+    );
+    assert_eq!(r.rows, [[list(vec![s("B"), s("C")])]]);
+    assert_eq!((r.counters.labels_added, r.counters.labels_removed), (3, 1));
+    for clause in ["SET", "REMOVE"] {
+        let text = format!("MATCH ()-[r]->() {clause} r:L");
+        let expected =
+            format!("query: {clause} r:...: labels belong to nodes, and `r` is a relationship");
+        assert!(matches!(
+            execute(&mut g, &text, &BTreeMap::new()),
+            Err(Error::InvalidArgument(m)) if m == expected
+        ));
+    }
+}
+
+#[test]
 fn remove_and_delete() {
     let mut g = Graph::directed();
     x(
@@ -1817,6 +1837,17 @@ fn multigraph_set_checks_the_target_even_for_empty_maps() {
             );
         }
     }
+}
+
+#[test]
+fn both_directions_in_a_statement_take_outgoing_first_and_loops_once() {
+    let mut g = Graph::directed();
+    let result = x(
+        &mut g,
+        "CREATE (a)-[:INCOMING]->(b), (b)-[:OUTGOING]->(a), (b)-[:LOOP]->(b) \
+         WITH b MATCH (b)-[r]-() RETURN type(r)",
+    );
+    assert_eq!(result.rows, [[s("OUTGOING")], [s("INCOMING")], [s("LOOP")]]);
 }
 
 #[test]

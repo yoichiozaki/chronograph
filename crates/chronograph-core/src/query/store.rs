@@ -17,7 +17,7 @@ use std::sync::Arc;
 use super::UpdateCounters;
 use super::syntax::Dir;
 use super::value::NameHasher;
-use super::view::{GraphView, StateView};
+use super::view::{GraphView, StateView, merged};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Ticker, poll_by};
 use crate::error::{Error, Result};
@@ -626,25 +626,12 @@ impl GraphView for Store {
                 .into_iter()
                 .map(|n| (n, (n, v)))
                 .collect(),
-            Dir::Both => {
-                let (outs, ins) = (self.adjacency(v, false), self.adjacency(v, true));
-                let mut out = Vec::with_capacity(outs.len() + ins.len());
-                let (mut i, mut j) = (0, 0);
-                while i < outs.len() || j < ins.len() {
-                    if j == ins.len()
-                        || (i < outs.len() && self.node_order(outs[i], ins[j]) != Ordering::Greater)
-                    {
-                        out.push((outs[i], (v, outs[i])));
-                        i += 1;
-                    } else {
-                        if ins[j] != v {
-                            out.push((ins[j], (ins[j], v)));
-                        }
-                        j += 1;
-                    }
-                }
-                out
-            }
+            Dir::Both => merged(
+                v,
+                self.adjacency(v, false).into_iter(),
+                self.adjacency(v, true).into_iter(),
+                |a, b| self.node_order(a, b),
+            ),
         }
     }
 

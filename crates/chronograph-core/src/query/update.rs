@@ -692,6 +692,31 @@ pub(super) fn weight_of(value: &Option<Value>) -> Result<u64> {
     }
 }
 
+fn record_labels<'a>(
+    scope: &Scope<'_>,
+    clause: &str,
+    var: &str,
+    labels: &[String],
+    record: impl FnOnce(u32) -> &'a mut Vec<Arc<str>>,
+) -> Result<()> {
+    let node = match element(scope.value(var)?.clone(), clause)? {
+        None => return Ok(()),
+        Some(Elem::Node(n)) => n,
+        Some(Elem::Edge(..)) => {
+            return Err(err(format!(
+                "{clause} {var}:...: labels belong to nodes, and `{var}` is a relationship"
+            )));
+        }
+    };
+    let list = record(node);
+    for label in labels {
+        if !list.iter().any(|x| **x == **label) {
+            list.push(Arc::from(label.as_str()));
+        }
+    }
+    Ok(())
+}
+
 impl Changes {
     /// Records `key := value`, refusing a different value for the same property.
     fn assign(&mut self, store: &Store, e: Elem, key: &str, value: Option<Value>) -> Result<()> {
@@ -801,23 +826,7 @@ impl Changes {
                 Ok(())
             }
             SetPlan::Labels { var, labels } => {
-                match element(scope.value(var)?.clone(), "SET")? {
-                    None => {}
-                    Some(Elem::Node(n)) => {
-                        let list = self.add.record(n);
-                        for l in labels.iter() {
-                            if !list.iter().any(|x| **x == **l) {
-                                list.push(Arc::from(l.as_str()));
-                            }
-                        }
-                    }
-                    Some(Elem::Edge(..)) => {
-                        return Err(err(format!(
-                            "SET {var}:...: labels belong to nodes, and `{var}` is a relationship"
-                        )));
-                    }
-                }
-                Ok(())
+                record_labels(scope, "SET", var, labels, |n| self.add.record(n))
             }
         }
     }
@@ -838,24 +847,9 @@ impl Changes {
                 self.assign(cx.view, e, key, None)
             }
             RemovePlan::Labels { var, labels } => {
-                match element(scope.value(var)?.clone(), "REMOVE")? {
-                    None => {}
-                    Some(Elem::Node(n)) => {
-                        let list = self.remove.entry(n).or_default();
-                        for l in labels.iter() {
-                            if !list.iter().any(|x| **x == **l) {
-                                list.push(Arc::from(l.as_str()));
-                            }
-                        }
-                    }
-                    Some(Elem::Edge(..)) => {
-                        return Err(err(format!(
-                            "REMOVE {var}:...: labels belong to nodes, and `{var}` is a \
-                             relationship"
-                        )));
-                    }
-                }
-                Ok(())
+                record_labels(scope, "REMOVE", var, labels, |n| {
+                    self.remove.entry(n).or_default()
+                })
             }
         }
     }

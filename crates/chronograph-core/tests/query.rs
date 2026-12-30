@@ -1578,6 +1578,23 @@ fn counts_and_length_bounds_are_64_bit() {
 }
 
 #[test]
+fn labels_keep_the_first_occurrence_of_each_string() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a"]).unwrap();
+    g.set_node_attr("a", "label", "Z").unwrap();
+    g.set_node_attr(
+        "a",
+        "labels",
+        Value::from(vec![s("B"), Value::Int(1), s("Z"), s("A"), s("B")]),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&g.commit(""), "MATCH (n) RETURN labels(n)").rows,
+        [[Value::from(vec![s("Z"), s("B"), s("A")])]]
+    );
+}
+
+#[test]
 fn labels_types_properties_ordering_and_paging() {
     let mut g = Graph::directed();
     g.add_node_with_attrs("tokyo", [("label", s("City")), ("pop", Value::Int(37))])
