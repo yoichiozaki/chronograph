@@ -922,8 +922,9 @@ class Plans(unittest.TestCase):
         step = sparql.explain(near, text, service=service).steps[1]
         self.assertEqual(asked, [])
         self.assertEqual((step.kind, step.access, step.binds, step.tried), ("service", "service", ("x",), None))
-        self.assertEqual(step.lookup, "asked for ?o ?x, with the values of ?o")
+        self.assertEqual(step.lookup, "asked for ?o ?x, with the values of ?o where they can be sent")
         step = sparql.explain(near, text, run=True, service=service).steps[1]
+        self.assertEqual(step.lookup, "asked for ?o ?x, with the values of ?o")
         self.assertEqual((asked, step.rows, step.tried), (["urn:far"], 2, 1))
         with self.assertRaisesRegex(cg.InvalidValueError, "SERVICE <urn:far>"):
             sparql.explain(near, text)

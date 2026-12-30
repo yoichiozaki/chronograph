@@ -283,7 +283,7 @@ impl<'q> Calls<'q> {
         ev: &mut Eval<'_>,
     ) -> Boxed<Vec<Vec<Tid>>> {
         let vars = &self.call.vars;
-        let solutions = match self.solutions(request, text, ev) {
+        let solutions = match self.solutions(request, text, given, ev) {
             Ok(solutions) => solutions,
             Err(e) if self.call.silent && !matches!(*e, Error::Cancelled { .. }) => {
                 return Ok(vec![vec![UNBOUND; vars.len()]]);
@@ -315,7 +315,13 @@ impl<'q> Calls<'q> {
         Ok(answers)
     }
 
-    fn solutions(&self, request: &Request, text: &str, ev: &mut Eval<'_>) -> Boxed<Solutions> {
+    fn solutions(
+        &self,
+        request: &Request,
+        text: &str,
+        given: &HashMap<Var, Term>,
+        ev: &mut Eval<'_>,
+    ) -> Boxed<Solutions> {
         let name = request.service.is_bound();
         let name = name.then(|| ev.store.term(request.service)).transpose()?;
         let Some(Term::Iri(service)) = name else {
@@ -347,6 +353,10 @@ impl<'q> Calls<'q> {
         };
         if let Some(trace) = &mut ev.store.trace {
             trace.count(self.call, 0, 1);
+            let sent = request.bound.iter().map(|&i| self.call.vars[i].1);
+            let names = self.call.inside.iter().flat_map(|inside| &inside.names);
+            let replaced = names.filter(|(v, _)| given.contains_key(v));
+            trace.asked(self.call, sent, replaced.map(|&(_, slot)| slot));
         }
         let solutions = ask(&service, &text);
         cancel::poll();
@@ -388,10 +398,14 @@ impl<'q> Calls<'q> {
                     joined[slot] = value;
                 }
             }
-            if let Some(f) = &self.call.condition
-                && !ev.ebv_of(f, &mut joined)?
-            {
-                continue;
+            if let Some(f) = &self.call.condition {
+                let holds = ev.ebv_of(f, &mut joined)?;
+                if let Some(trace) = &mut ev.store.trace {
+                    trace.count(f, u64::from(holds), 0);
+                }
+                if !holds {
+                    continue;
+                }
             }
             self.matched = true;
             out.push(joined);

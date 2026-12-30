@@ -7271,7 +7271,7 @@ fn plans_say_how_triples_are_found() {
 ?x :age ?a  <- predicate :age, 2 candidates
 OPTIONAL
   ?x :name ?n  <- subject ?x
-?z :name ?n  <- object ?n where it is bound
+?z :name ?n  <- object ?n where it is bound, or a join with all matches if the first solution has no value of ?n
 MINUS on ?x ?z
   ?z :knows ?x  <- predicate :knows, 3 candidates
 SELECT ?n
@@ -7788,6 +7788,100 @@ fn a_service_gives_what_one_query_over_both_graphs_gives() {
 }
 
 #[test]
+fn plans_say_how_a_join_with_unbound_values_is_done() {
+    let s = parse("<urn:a> <urn:p> <urn:b> .", Format::NTriples);
+    let steps = |values: &str, run| {
+        let text = format!("SELECT * {{ VALUES ?s {{ {values} }} ?s <urn:p> ?o }}");
+        let plan = sparql::explain(&s, &text, &QueryOptions::default(), run).unwrap();
+        let plan = plan.to_string();
+        let lines: Vec<&str> = plan.lines().skip(1).collect();
+        lines[..lines.len() - 2].join("\n")
+    };
+    // The first solution decides.
+    assert_eq!(
+        steps("UNDEF <urn:a>", true),
+        "join on ?s  [2 rows]\n  ?s <urn:p> ?o  <- predicate <urn:p>, 1 candidate  [1 row from 1]"
+    );
+    assert_eq!(
+        steps("<urn:a> UNDEF", true),
+        "?s <urn:p> ?o  <- subject ?s where it is bound  [2 rows from 2]"
+    );
+    for values in ["UNDEF <urn:a>", "<urn:a> UNDEF"] {
+        assert_eq!(
+            steps(values, false),
+            "?s <urn:p> ?o  <- subject ?s where it is bound, \
+             or a join with all matches if the first solution has no value of ?s"
+        );
+    }
+}
+
+#[test]
+fn plans_count_what_the_condition_of_an_optional_accepts() {
+    let s = parse("", Format::NTriples);
+    let (options, _) = remote(&s);
+    for (condition, accepted) in [("?x = 1", 1), ("?x > 0", 2), ("?x > 5", 0)] {
+        for group in ["VALUES ?x {1 2}", "SERVICE <urn:f> { VALUES ?x {1 2} }"] {
+            let text = format!("SELECT * {{ OPTIONAL {{ {group} FILTER({condition}) }} }}");
+            let plan = sparql::explain(&s, &text, &options, true).unwrap();
+            let filter = plan.steps[0].steps.last().unwrap();
+            assert_eq!(
+                (filter.kind, filter.rows),
+                ("filter", Some(accepted)),
+                "{text}"
+            );
+            assert_eq!(plan.steps[0].rows, Some(accepted.max(1)), "{text}");
+        }
+    }
+}
+
+#[test]
+fn plans_say_which_values_a_service_was_sent() {
+    let s = parse(
+        "<urn:a> <urn:p> [] . <urn:b> <urn:p> <urn:c> . <urn:c> <urn:q> 1 .",
+        Format::Turtle,
+    );
+    let (options, asked) = remote(&s);
+    let everywhere = ", with the values of ?o";
+    let somewhere = ", with the values of ?o where they can be sent";
+    for (before, expected) in [
+        ("<urn:a> <urn:p> ?o", ""),
+        ("BIND(1/0 AS ?o)", ""),
+        ("<urn:b> <urn:p> ?o", everywhere),
+        ("?s <urn:p> ?o", somewhere),
+        ("VALUES ?o { UNDEF <urn:c> }", somewhere),
+    ] {
+        let text = format!("SELECT * {{ {before} SERVICE <urn:f> {{ ?o <urn:q> ?x }} }}");
+        let plan = |run| sparql::explain(&s, &text, &options, run).unwrap().steps[1].clone();
+        assert_eq!(
+            plan(false).lookup,
+            format!("asked for ?o ?x{somewhere}"),
+            "{text}"
+        );
+        asked.lock().unwrap().clear();
+        assert_eq!(
+            plan(true).lookup,
+            format!("asked for ?o ?x{expected}"),
+            "{text}"
+        );
+        let asked = asked.lock().unwrap();
+        let sent = asked
+            .iter()
+            .filter(|request| format!("{request:?}").contains("VALUES"));
+        let sent = sent.count();
+        assert_eq!(sent == asked.len(), expected == everywhere, "{text}");
+        assert_eq!(sent == 0, expected.is_empty(), "{text}");
+    }
+    // `EXISTS` puts them into the pattern.
+    let text =
+        "SELECT * { <urn:b> <urn:p> ?o FILTER EXISTS { SERVICE <urn:f> { ?o <urn:q> ?x } } }";
+    let plan = sparql::explain(&s, text, &options, true)
+        .unwrap()
+        .to_string();
+    let lookup = "<- asked for ?x, with the values of ?o in the pattern  [1 row from 1 request]";
+    assert!(plan.contains(lookup), "{plan}");
+}
+
+#[test]
 fn plans_say_what_a_service_is_asked_for() {
     let near = parse(
         "PREFIX : <http://example.org/> :a :p :b, :c . :b :p :d . :far :is <urn:far> .",
@@ -7815,7 +7909,7 @@ standing query: not maintained, WHY",
             "\
 ?s :p ?o  <- predicate :p, 3 candidates  [3 rows from 3]
 OPTIONAL SERVICE SILENT <urn:far>  <- asked for ?o ?x, with the values of ?o  [3 rows from 1 request]
-  FILTER (?x > 1)
+  FILTER (?x > 1)  [1 row]
 SELECT ?s ?o ?x  [3 rows]
 standing query: maintained",
         ),
