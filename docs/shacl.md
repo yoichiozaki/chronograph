@@ -375,7 +375,9 @@ assert "recursive through <http://www.w3.org/ns/shacl#not> (http://example.org/L
 - **An explanation** goes one step at a time, as [for other nested shapes](#why-a-value-does-not-conform-to-a-nested-shape):
   `reached.explain` says for Bob that Carol does not conform, and for that result that Carol has no
   address. If the data has a cycle, such steps can lead back to where they began. The details of a
-  report do not: a result that would explain itself is left out.
+  report do not. Where results explain each other, `sh:detail` leads only to those that are as near to
+  a result without details or nearer. So no result is a detail of itself, and each leads to
+  what is wrong in the end, but it need not have every reason that `explain` gives for it.
 
 ## The data graph
 
@@ -537,7 +539,7 @@ assert detailed.count("sh:detail") == 2
 - **Results do not name the constraint**, only its shape and component. If a shape has several constraints of the
   component, such as two `sh:node`, the answer has the results for all of them that fail, each once.
 - **The version** is the one of the validator. A result of another version is explained by what holds here, so
-  the answer can be empty.
+  the answer can be empty: if the value conforms now, or if the focus node does not have it any more.
 - **`report(details=True)`** has the explanation of every result as `sh:detail` (section 3.6.2.4), and those of
   the details too. Equal details are one node. The details are no `sh:result` of the report. A report with details can be much larger.
 

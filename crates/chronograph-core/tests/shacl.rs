@@ -5109,6 +5109,47 @@ fn explanations_follow_the_meaning_of_each_component() {
 }
 
 #[test]
+fn a_value_that_is_gone_is_not_explained() {
+    // `ex:b` never has what the shapes inside want, but `ex:a` does not always lead to it.
+    let shapes = shapes(
+        "ex:P sh:path ex:p ; sh:minCount 1 . ex:Q sh:path ex:q ; sh:minCount 1 .
+         ex:In sh:property ex:P , ex:Q .
+         ex:Node sh:targetNode ex:a ; sh:path ex:p ; sh:node ex:In .
+         ex:And sh:targetNode ex:a ; sh:path ( ex:p ex:p ) ; sh:and ( ex:P ex:Q ) .
+         ex:Or sh:targetNode ex:a ; sh:path [ sh:alternativePath ( ex:p ex:q ) ] ; sh:or ( ex:P ex:Q ) .
+         ex:Xone sh:targetNode ex:a ; sh:path ex:p ; sh:xone ( ex:P ex:Q ) .
+         ex:Itself sh:targetNode ex:b ; sh:node ex:In .",
+    );
+    let mut g = Graph::new_multi(true);
+    toggle_all(
+        &mut g,
+        "ex:a ex:p ex:b , ex:m . ex:m ex:p ex:b . ex:b ex:r 1 .",
+    );
+    let before = Validator::build(&g.commit(""), &shapes).unwrap();
+    toggle_all(
+        &mut g,
+        "ex:a ex:p ex:b , ex:m . ex:a ex:p ex:d . ex:d ex:p 1 ; ex:q 1 .",
+    );
+    let after = before.at(&g.commit("")).unwrap();
+    let results = before.results();
+    let results = results.iter().filter(|r| r.value() == Some(&ex("b")));
+    let mut asked = BTreeSet::new();
+    for r in results {
+        let shape = r.source_shape().replace(EX, "");
+        assert!(!before.explain(r).unwrap().is_empty(), "{shape}");
+        let still = shape == "Itself";
+        assert_eq!(!after.explain(r).unwrap().is_empty(), still, "{shape}");
+        asked.insert(shape);
+    }
+    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+    assert_eq!(asked, ["And", "Itself", "Node", "Or", "Xone"]);
+    // The value of a node shape is the focus node and no other.
+    let component = sh("NodeConstraintComponent");
+    let other = after.explain_failure(&ex("a"), &ex("Itself"), &component, Some(&ex("b")));
+    assert_eq!(other.unwrap(), []);
+}
+
+#[test]
 fn details_of_recursive_shapes_end() {
     // Each of the three knows the next one and none has a name.
     let shapes = shapes(
@@ -5146,6 +5187,100 @@ fn details_of_recursive_shapes_end() {
         (count("result"), count("focusNode"), count("detail")),
         (2, 7, 5)
     );
+}
+
+#[test]
+fn details_lead_from_every_result_to_a_reason_and_never_back() {
+    let recursive = [
+        "ex:S sh:property [ sh:path ex:p ; sh:node ex:S ] , [ sh:path ex:q ; sh:minCount 1 ] .",
+        "ex:S sh:and ( [ sh:path ex:q ; sh:minCount 1 ] [ sh:path ex:p ; sh:node ex:S ] ) .",
+        "ex:S sh:or ( [ sh:path ex:q ; sh:minCount 1 ] [ sh:path ex:p ; sh:node ex:S ; sh:minCount 1 ] ) .",
+        "ex:S sh:property [ sh:path ex:p ; sh:qualifiedValueShape ex:S ; sh:qualifiedMinCount 1 ] ,
+            [ sh:path ex:p ; sh:node ex:S ] .",
+    ];
+    let mut rng = Rng(0x0947_C1C1);
+    let mut inside = 0;
+    for round in 0..200 / ONE_IN {
+        let shapes = shapes(&format!(
+            "{} ex:S sh:targetNode ex:n0 , ex:n1 , ex:n2 , ex:n3 , ex:n4 .",
+            recursive[round % recursive.len()]
+        ));
+        let mut g = Graph::new_multi(true);
+        for i in 0..9 {
+            let [s, o] = [0, 0].map(|_| ex(&format!("n{}", rng.below(5))));
+            toggle(&mut g, [&s, &o, &ex(if i < 7 { "p" } else { "q" })]);
+        }
+        let v = Validator::build(&g.commit(""), &shapes).unwrap();
+        let graph = v.report_with_details().unwrap().to_dataset().unwrap();
+        // Every description of a result with what it says, and its details.
+        let mut says: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+        let mut details: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut tops = Vec::new();
+        for q in graph.quads().iter() {
+            let [s, o] = [q.subject().to_node_id(), q.object().to_node_id()];
+            match q.predicate().as_str() {
+                p if p == sh("detail") => details.entry(s).or_default().push(o),
+                p if p == sh("result") => tops.push(o),
+                p => {
+                    says.entry(s).or_default().insert((p.to_string(), o));
+                }
+            }
+        }
+        assert_eq!(tops.len(), v.results().len());
+        for top in says
+            .keys()
+            .filter(|n| says[*n].iter().any(|(p, _)| *p == sh("focusNode")))
+        {
+            let mut seen = BTreeSet::new();
+            let mut open: Vec<&String> = details.get(top).into_iter().flatten().collect();
+            while let Some(n) = open.pop() {
+                assert_ne!(says[n], says[top], "{round}");
+                if seen.insert(n) {
+                    open.extend(details.get(n).into_iter().flatten());
+                }
+            }
+            let end = |n: &String| {
+                let mut said = says[n].iter();
+                !details.contains_key(n)
+                    && said.any(|(_, o)| o.ends_with("MinCountConstraintComponent"))
+            };
+            assert!(end(top) || seen.iter().any(|n| end(n)), "{round}");
+            inside += seen.len();
+        }
+    }
+    assert!(inside > 200, "{inside}");
+
+    // Whatever the node is called from which one comes to the cycle.
+    let both = shapes(&format!(
+        "{} ex:S sh:targetNode ex:a , ex:d , ex:0d .",
+        recursive[1]
+    ));
+    let mut g = Graph::new_multi(true);
+    load(
+        &mut g,
+        "ex:a ex:p ex:b . ex:b ex:q 1 ; ex:p ex:a . ex:d ex:q 1 ; ex:p ex:b . ex:0d ex:q 1 ; ex:p ex:b .",
+    );
+    let v = Validator::build(&g.commit(""), &both).unwrap();
+    let graph = v.report_with_details().unwrap().to_dataset().unwrap();
+    let top = graph
+        .quads()
+        .iter()
+        .find(|q| q.predicate().as_str() == sh("result"));
+    let mut found = Vec::new();
+    let mut open = why_in_graph(&graph, &top.unwrap().subject().to_node_id(), "result");
+    assert_eq!(open.len(), 3);
+    for why in &mut open {
+        let mut inside = vec![&*why];
+        while let Some(w) = inside.pop() {
+            if w.0.contains(&sh("MinCountConstraintComponent")) {
+                found.push([&why.0[0], &w.0[0]].map(|n| n.replace(EX, "")).join(" "));
+            }
+            inside.extend(&w.1);
+        }
+    }
+    found.sort();
+    found.dedup();
+    assert_eq!(found, ["0d a", "a a", "d a"]);
 }
 
 /// The parts of a shapes graph, none of which has a blank node of another one.
