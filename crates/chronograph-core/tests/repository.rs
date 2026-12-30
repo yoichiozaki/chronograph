@@ -2210,7 +2210,7 @@ fn garbage_collection_deletes_what_no_ref_reaches() {
     // They are gone, for the handle that remembered them, too; everything else is there.
     for repo in [&repo, &Repository::open(repo.path()).unwrap()] {
         for id in [first, second] {
-            assert!(!fresh(&repo).contains(id));
+            assert!(!repo.contains(id));
             assert!(matches!(repo.load(id), Err(Error::CommitNotFound(_))));
             assert!(matches!(repo.log(id), Err(Error::CommitNotFound(_))));
         }
