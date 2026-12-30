@@ -1637,6 +1637,39 @@ class Integrations(unittest.TestCase):
         with self.assertRaises(TypeError):
             ontology.reasoner(s, rules=["t(X, X, X) :- t(X, _, _)."])  # type: ignore[arg-type]
 
+    def test_rules_of_ones_own_read_types_and_differences_of_literals(self) -> None:
+        prefixes = f"PREFIX owl: <{OWL}> PREFIX xsd: <{rdf.XSD}> "
+        number = "t(X, <urn:is>, <urn:num>) :- triple(X, <urn:p>, V), t(V, rdf:type, xsd:integer)."
+        two = """t(X, <urn:is>, <urn:two>) :- triple(X, <urn:p>, V), triple(X, <urn:p>, W),
+            t(V, owl:differentFrom, W)."""
+        # Data, the rule, what it derives, and a triple that does not matter.
+        note = "xsd:integer <urn:note> <urn:x>"
+        inverse = "owl:differentFrom owl:inverseOf <urn:r>"
+        for values, rule, made, expected, unrelated in (
+            ("1", number, "urn:num", True, note),
+            ('"1"^^xsd:byte', number, "urn:num", True, note),
+            ("1.5", number, "urn:num", False, note),
+            ("1, 2", two, "urn:two", True, inverse),
+            ("1, 1.0", two, "urn:two", False, inverse),
+        ):
+            s = rdf.parse(f"{prefixes} <urn:a> <urn:p> {values} .", "turtle")
+            for policy in ("dynamic", "conservative"):
+                with self.subTest(values=values, policy=policy):
+                    r = ontology.reasoner(s, rules=rule, policy=policy)
+                    self.assertEqual(("urn:a", "urn:is", made) in r, expected)
+                    g = s.branch()
+                    for edit in ("INSERT", "DELETE"):
+                        sparql.update(g, f"{prefixes} {edit} DATA {{ {unrelated} }}")
+                        r = r.at(g.commit())
+                        self.assertEqual(("urn:a", "urn:is", made) in r, expected)
+        # From one value to two, and back.
+        g = rdf.parse("<urn:a> <urn:p> 1, 1.0 .", "turtle").branch()
+        r = ontology.reasoner(g.commit(), rules=two, policy="dynamic")
+        for old, new, expected in (("1.0", "2.0", True), ("2.0", "1.0", False)):
+            sparql.update(g, f"DELETE DATA {{ <urn:a> <urn:p> {old} }}; INSERT DATA {{ <urn:a> <urn:p> {new} }}")
+            r = r.at(g.commit())
+            self.assertEqual((r.mode, ("urn:a", "urn:is", "urn:two") in r), ("incremental", expected))
+
 
 if __name__ == "__main__":
     unittest.main()

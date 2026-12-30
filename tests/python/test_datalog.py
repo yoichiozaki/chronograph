@@ -182,6 +182,13 @@ class DatalogTest(unittest.TestCase):
                 d = cg.datalog(empty, p, policy="dynamic", max_facts=100, max_work=10_000)
                 with self.assertRaisesRegex(cg.LimitExceededError, "max_facts"):
                     d.at(s)
+        # Facts of the program count in the same way, each once.
+        for p in ("p(1). p(2). p(2).", "p(1). p(2). p(2) :- p(1).", "p(1). p(2). p(2) :- node(_)."):
+            with self.subTest(program=p):
+                for limit in (0, 1):
+                    with self.assertRaisesRegex(cg.LimitExceededError, "max_facts"):
+                        cg.datalog(empty, p, max_facts=limit, max_work=limit)
+                self.assertEqual(cg.datalog(empty, p, max_facts=2).relation("p"), [(1,), (2,)])
 
     def test_history_cut_is_not_an_empty_commit(self) -> None:
         g = cg.Graph()

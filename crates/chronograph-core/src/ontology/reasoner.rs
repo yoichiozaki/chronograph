@@ -359,7 +359,7 @@ impl Reasoner {
     /// `QuerySyntax`, with a position in `rules`, for a malformed or unsafe text, for a relation or
     /// a name that belongs to the rule sets, and for negation or an aggregate within a recursive
     /// cycle: over `t` in a rule that derives `t`. A fact `t(S, P, O)` whose values are not RDF terms
-    /// does not hold.
+    /// does not hold, and a constant of `t` or `triple` that is none is an error too.
     ///
     /// ```
     /// use chronograph_core::datalog::DatalogOptions;
@@ -404,10 +404,11 @@ impl Reasoner {
         let compiled = match own {
             None => compile_rules(&program.text)?,
             Some(own) => {
-                let (compiled, labels) = compile_with_own(&program.text, own, RELATIONS)?;
+                let (compiled, labels, names) = compile_with_own(&program.text, own, RELATIONS)?;
                 for name in own_names(labels) {
                     clause_rules.push(name?);
                 }
+                clause_rules.extend(names.into_iter().map(Cow::from));
                 compiled
             }
         };
@@ -815,12 +816,23 @@ impl Reasoner {
                 premises.iter().for_each(|p| read[*p] = true);
             }
         }
+        // An asserted triple that rules read as `t` and as `triple` is one step as well: that of
+        // `triple`, which comes after all that read either.
+        let twin = |i: usize| match &raw[i].kind {
+            StepKind::Rule {
+                clause, premises, ..
+            } if rules[*clause] == ASSERTED => premises.first().copied().filter(|p| read[*p]),
+            _ => None,
+        };
         let mut keep = Vec::with_capacity(raw.len());
         let mut index = vec![usize::MAX; raw.len()];
+        for i in (0..raw.len()).filter(|i| read[*i] && twin(*i).is_none()) {
+            index[i] = keep.len();
+            keep.push(i);
+        }
         for i in 0..raw.len() {
-            if read[i] {
-                index[i] = keep.len();
-                keep.push(i);
+            if let Some(p) = twin(i) {
+                index[i] = index[p];
             }
         }
         keep.iter()
