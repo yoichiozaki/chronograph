@@ -4,14 +4,82 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chronograph_core as core;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
-use pyo3::types::{PyWeakrefMethods, PyWeakrefReference};
+use pyo3::types::{PyString, PyWeakrefMethods, PyWeakrefReference};
 
-use super::seconds;
+use super::{accepts, seconds};
 use crate::cancel::{self, Compute};
-use crate::{PySnapshot, arg, cannot_pickle, exc, type_name};
+use crate::ending;
+use crate::{PySnapshot, arg, cannot_pickle, exc};
+
+/// What a client pushes to a server: the argument of the ``check`` of ``Repository.serve``.
+#[pyclass(name = "Push", module = "chronograph", frozen)]
+pub(crate) struct PyPush {
+    /// The name of the ref.
+    #[pyo3(get)]
+    name: String,
+    /// The Snapshot that the ref holds, or None for a new ref.
+    #[pyo3(get)]
+    held: Option<Py<PySnapshot>>,
+    /// The Snapshot that the ref would hold.
+    #[pyo3(get)]
+    pushed: Py<PySnapshot>,
+    /// Whose token the client has used: a name in ``tokens``, or None for one that has no name.
+    #[pyo3(get)]
+    user: Option<String>,
+}
+
+impl PyPush {
+    fn new(py: Python<'_>, push: &core::Push<'_>) -> PyResult<PyPush> {
+        let snapshot = |of: &core::Snapshot| Py::new(py, PySnapshot::from(of.clone()));
+        Ok(PyPush {
+            name: push.name.to_owned(),
+            held: push.held.map(snapshot).transpose()?,
+            pushed: snapshot(push.pushed)?,
+            user: push.user.map(str::to_owned),
+        })
+    }
+}
+
+#[pymethods]
+impl PyPush {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.held)?;
+        visit.call(&self.pushed)
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
+    /// With the commit IDs in place of the graphs.
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let quoted = |text: &String| Ok::<_, PyErr>(PyString::new(py, text).repr()?.to_string());
+        let id = |of: &Py<PySnapshot>| format!("<commit {}>", of.get().inner.commit_id());
+        let none = || "None".to_owned();
+        Ok(format!(
+            "Push(name={}, held={}, pushed={}, user={})",
+            quoted(&self.name)?,
+            self.held.as_ref().map_or_else(none, id),
+            id(&self.pushed),
+            self.user
+                .as_ref()
+                .map(quoted)
+                .transpose()?
+                .unwrap_or_else(none),
+        ))
+    }
+}
 
 /// The function that a server asks. The `PyRepositoryServer` owns it, and the garbage collector sees that: so a
 /// server that only its own check refers to is garbage.
@@ -56,18 +124,13 @@ impl CheckLink {
         Some(check.get().function.bind(py).clone())
     }
 
-    /// Asks the check whether ref `name` may move from `held` to `next`: `Err` with its reason if not. If it
-    /// fails instead, the interpreter reports that, and the server learns of it by a panic.
-    pub(super) fn ask(
-        &self,
-        name: &str,
-        held: Option<&core::Snapshot>,
-        next: &core::Snapshot,
-    ) -> Result<(), String> {
+    /// Asks the check whether a ref may move as `push` says: `Err` with its reason if not. If it fails
+    /// instead, the interpreter reports that, and the server learns of it by a panic.
+    pub(super) fn ask(&self, push: &core::Push<'_>) -> Result<(), String> {
         // (A server thread can outlive the interpreter, and the server object.)
-        let answer = Python::try_attach(|py| {
+        let answer = ending::visit(|py| {
             let check = self.function(py).ok_or(())?;
-            judge(&check, name, held, next).map_err(|e| e.write_unraisable(py, Some(&check)))
+            judge(&check, push).map_err(|e| e.write_unraisable(py, Some(&check)))
         });
         match answer {
             Some(Ok(judgment)) => judgment,
@@ -77,25 +140,12 @@ impl CheckLink {
     }
 }
 
-fn judge(
-    check: &Bound<'_, PyAny>,
-    name: &str,
-    held: Option<&core::Snapshot>,
-    next: &core::Snapshot,
-) -> PyResult<Result<(), String>> {
+fn judge(check: &Bound<'_, PyAny>, push: &core::Push<'_>) -> PyResult<Result<(), String>> {
     let py = check.py();
-    let snapshot = |of: &core::Snapshot| PySnapshot::from(of.clone());
     let silent = || Err("the check of the server gives no reason".to_string());
-    match check.call1((name, held.map(snapshot), snapshot(next))) {
-        Ok(answer) if answer.is_none() => Ok(Ok(())),
-        Ok(answer) => match answer.extract::<bool>() {
-            Ok(true) => Ok(Ok(())),
-            Ok(false) => Ok(silent()),
-            Err(_) => Err(PyTypeError::new_err(format!(
-                "the check must raise, or return a bool or None, not {}",
-                type_name(&answer)
-            ))),
-        },
+    match accepts(check, PyPush::new(py, push)?) {
+        Ok(true) => Ok(Ok(())),
+        Ok(false) => Ok(silent()),
         Err(e) if rejects(py, &e) => {
             let reason = e.value(py).str()?.to_string_lossy().into_owned();
             Ok(if reason.trim().is_empty() {
@@ -132,6 +182,38 @@ pub(crate) struct PyRepositoryServer {
     url: String,
     address: (String, u16),
     check: Option<Py<ServerCheck>>,
+}
+
+/// The servers with a check, for the end of the process.
+static CHECKED: Mutex<Vec<Py<PyWeakrefReference>>> = Mutex::new(Vec::new());
+/// How long the end of the process waits for the replies of a server, once no check is running.
+const LAST_REPLIES: f64 = 5.0;
+
+/// Remembers a server with a check for [`end_servers`].
+pub(super) fn remember(server: &Bound<'_, PyRepositoryServer>) -> PyResult<()> {
+    let py = server.py();
+    let new = PyWeakrefReference::new(server)?.unbind();
+    let mut checked = CHECKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    checked.retain(|server| server.bind(py).upgrade().is_some());
+    checked.push(new);
+    Ok(())
+}
+
+/// Stops the servers with a check, and lets them complete what they are executing.
+pub(crate) fn end_servers(py: Python<'_>) -> PyResult<()> {
+    let checked = std::mem::take(
+        &mut *CHECKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for server in checked {
+        if let Some(server) = server.bind(py).upgrade_as::<PyRepositoryServer>()? {
+            server.get().drain(py, LAST_REPLIES)?;
+        }
+    }
+    Ok(())
 }
 
 struct Running {

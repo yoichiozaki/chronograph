@@ -26,6 +26,7 @@ mod csr;
 mod datalog;
 mod diff;
 mod dominators;
+mod ending;
 mod flow;
 mod incremental;
 mod lp;
@@ -737,6 +738,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<repo::PyRepairReport>()?;
     m.add_class::<repo::PyRemoteRepository>()?;
     m.add_class::<repo::PyRepositoryServer>()?;
+    m.add_class::<repo::PyPush>()?;
     m.add_class::<cancel::PyCancellationToken>()?;
     m.add_class::<cancel::PyCancellation>()?;
     m.add_function(wrap_pyfunction!(repo::_open_repository, m)?)?;
@@ -752,6 +754,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<spanning::PySpanningForest>()?;
     m.add_function(wrap_pyfunction!(spanning::spanning_forest, m)?)?;
     dominators::register(m)?;
+    ending::register(m)?;
     datalog::register(m)?;
     query::register(m)?;
     standing::register(m)?;

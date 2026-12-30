@@ -4,6 +4,7 @@
 //! HTTP (``RemoteRepository``, ``RepositoryServer``). File-system and network work runs with the
 //! interpreter detached.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,6 +16,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 
 use crate::arg::{self, Items};
+use crate::attrs::{entries_of, key_of};
 use crate::cancel::{self, Compute, Failure, list, program};
 use crate::resolve::{self, Resolve};
 use crate::{IntoPyResult, PySnapshot, exc, type_name};
@@ -28,7 +30,7 @@ mod transaction;
 pub(crate) use remote::{_open_remote_repository, PyRemoteRepository};
 pub(crate) use reports::{PyCommitInfo, PyGcReport, PyPackReport, PyRepairReport, PyVerifyReport};
 use server::CheckLink;
-pub(crate) use server::PyRepositoryServer;
+pub(crate) use server::{PyPush, PyRepositoryServer, end_servers};
 pub(crate) use transaction::PyTransaction;
 use transaction::TxState;
 
@@ -493,9 +495,13 @@ impl PyRepository {
     /// has no TLS: across untrusted networks, put a proxy that terminates TLS in front, which clients
     /// reach by its https:// URL, or use an SSH tunnel.
     ///
-    /// ``check(name, held, next)`` is asked before a client moves a ref: ``held`` is the Snapshot
-    /// that ref ``name`` holds, or None, and ``next`` the one that it would get. The push is accepted
-    /// if it returns None or True. If it raises a ValueError or a ChronographError, the ref stays
+    /// ``tokens`` maps names to further tokens that allow reading and writing, one for each user: a
+    /// client sends only its token, and the check gets the name. All tokens have to be different.
+    ///
+    /// ``check(push)`` is asked before a client moves a ref. The Push has the ``name`` of the ref, the
+    /// Snapshot that it holds (``held``, or None), the one that it would get (``pushed``), and the name
+    /// of who pushes (``user``: None without a token from ``tokens``). The push is accepted if the check
+    /// returns None or True. If it raises a ValueError or a ChronographError, the ref stays
     /// and the client gets a PushRejectedError with the text; False does the same without a
     /// reason. Every other exception, and RepositoryError, CommitNotFoundError, RefNotFoundError,
     /// SnapshotFormatError, LimitExceededError and ComputationCancelledError, which say nothing
@@ -507,8 +513,10 @@ impl PyRepository {
     /// server is checked: other handles of this repository have the files.
     ///
     /// Returns the running RepositoryServer (a context manager; ``stop()`` ends it).
-    /// InvalidValueError for an empty host, RepositoryError if the address cannot be bound.
-    #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None, read_token = None, check = None))]
+    /// InvalidValueError for an empty host, for tokens or names that are not allowed, and for empty
+    /// ``tokens`` without another token (everybody could write); RepositoryError if the address cannot
+    /// be bound.
+    #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None, read_token = None, tokens = None, check = None))]
     #[allow(clippy::too_many_arguments)]
     fn serve(
         &self,
@@ -517,8 +525,9 @@ impl PyRepository {
         #[pyo3(from_py_with = arg::port)] port: u16,
         token: Option<String>,
         read_token: Option<String>,
+        tokens: Option<&Bound<'_, PyAny>>,
         check: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<PyRepositoryServer> {
+    ) -> PyResult<Py<PyRepositoryServer>> {
         cancel::check(py)?;
         let check = function("check", check)?;
         if host.is_empty() {
@@ -532,11 +541,23 @@ impl PyRepository {
         let mut options = core::ServerOptions::new();
         options.token = token;
         options.read_token = read_token;
+        if let Some(tokens) = tokens {
+            let tokens = named_tokens(tokens)?;
+            if tokens.is_empty() && options.token.is_none() && options.read_token.is_none() {
+                return Err(core::Error::InvalidArgument(
+                    "tokens must not be empty without another token: everybody could write".into(),
+                ))
+                .py();
+            }
+            for (name, token) in tokens {
+                options = options.with_user(name, token);
+            }
+        }
         let check = match check {
             Some(check) => {
                 let (check, link) = CheckLink::new(py, check)?;
                 let asked = Arc::clone(&link);
-                options = options.with_check(move |name, held, next| asked.ask(name, held, next));
+                options = options.with_check(move |push| asked.ask(push));
                 Some((check, link))
             }
             None => None,
@@ -547,7 +568,12 @@ impl PyRepository {
                 core::RepositoryServer::start_with(repo, (host, port), options)
             })
             .py()?;
-        Ok(PyRepositoryServer::new(server, check))
+        let checks = check.is_some();
+        let server = Bound::new(py, PyRepositoryServer::new(server, check))?;
+        if checks {
+            server::remember(&server)?;
+        }
+        Ok(server.unbind())
     }
 
     /// Deletes the stored commits that no ref reaches, and the temporary files that interrupted
@@ -761,6 +787,24 @@ fn function(name: &str, value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Py<
     }
 }
 
+/// The argument ``tokens`` of ``serve``. No error shows a token.
+fn named_tokens(tokens: &Bound<'_, PyAny>) -> PyResult<BTreeMap<String, String>> {
+    let mut named = BTreeMap::new();
+    for entry in entries_of(tokens, "tokens must be a mapping of names to tokens")? {
+        let (name, token) = entry?;
+        let name = key_of(&name, "the names in tokens")?;
+        let token = key_of(&token, "the values in tokens")?;
+        // (Different keys can have the same characters.)
+        if named.insert(name.clone(), token).is_some() {
+            return Err(core::Error::InvalidArgument(format!(
+                "the name {name:?} occurs twice in tokens"
+            )))
+            .py();
+        }
+    }
+    Ok(named)
+}
+
 /// The argument ``check`` of a function that publishes: a function that sees each version before the ref
 /// moves to it.
 struct Check {
@@ -782,19 +826,28 @@ impl Check {
         };
         program(|py| {
             let version = PySnapshot::from(version.clone());
-            let answer = function.bind(py).call1((version,))?;
-            match answer.extract::<bool>() {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(exc::InvalidValueError::new_err((format!(
-                    "the check refuses the version for ref {:?}",
-                    self.name
-                ),))),
-                Err(_) if answer.is_none() => Ok(()),
-                Err(_) => Err(PyTypeError::new_err(format!(
-                    "the check must raise, or return a bool or None, not {}",
-                    type_name(&answer)
-                ))),
+            if accepts(function.bind(py), version)? {
+                return Ok(());
             }
+            Err(exc::InvalidValueError::new_err((format!(
+                "the check refuses the version for ref {:?}",
+                self.name
+            ),)))
         })
     }
+}
+
+/// Whether `check` accepts `argument`: it returns None or True, or False if not. The exception is its own, or
+/// says that its answer is none of these.
+fn accepts<'py>(check: &Bound<'py, PyAny>, argument: impl IntoPyObject<'py>) -> PyResult<bool> {
+    let answer = check.call1((argument,))?;
+    if answer.is_none() {
+        return Ok(true);
+    }
+    answer.extract::<bool>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "the check must raise, or return a bool or None, not {}",
+            type_name(&answer)
+        ))
+    })
 }

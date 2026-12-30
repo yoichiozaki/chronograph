@@ -1518,7 +1518,7 @@ success, and the hole stays until somebody reads that commit.
 
 ### Replication over HTTP
 
-- `repo.serve(host="127.0.0.1", port=0, *, token=None, read_token=None, check=None)` serves a repository
+- `repo.serve(host="127.0.0.1", port=0, *, token=None, read_token=None, tokens=None, check=None)` serves a repository
   from background threads and returns a `RepositoryServer` (`.url`, `.address`, `.running`, `stop()`,
   `drain(timeout=30.0)`, `wait(timeout=None)`, a context manager that stops it on exit). Port 0
   picks a free port; the default host accepts local connections only. An empty host raises
@@ -1526,7 +1526,12 @@ success, and the hole stays until somebody reads that commit.
   without spaces), every request must send it as `Authorization: Bearer <token>`. A `read_token`
   allows reading only, for replicas, fetchers and analysts: with it a client can `fetch`, `pull`,
   `clone_from` and read refs, while a `push` raises `RepositoryError` and changes nothing; without
-  a `token` beside it nobody can write. `GET /healthz` needs no token and says only whether the
+  a `token` beside it nobody can write. `tokens={"ann": ..., "build": ...}` gives each user a token of their own that
+  allows reading and writing (Rust: `ServerOptions::with_user`). A client sends only its token, as before, and the
+  server knows the name that belongs to it, which a `check` can ask for. To lock somebody out, start the server
+  again without that token; the others keep theirs. Whoever uses `token` or `read_token` has no name. All tokens
+  have to be different, a name is any text that is not empty, and `tokens` without an entry is refused if there is
+  no other token, because everybody could write then. `GET /healthz` needs no token and says only whether the
   server is ready (`200` and `ok`, else `503`), for load balancers and orchestrators. `stop()` only
   stops accepting connections (requests in progress complete on their own threads); `drain()` also
   refuses the requests not executing yet (clients retry them), closes idle connections, and waits
@@ -1652,9 +1657,11 @@ graphs.example.org {
 
 #### A server that checks what is pushed
 
-`repo.serve(check=check)` calls `check(name, held, pushed)` before a client moves a ref: with the name of the
-ref, the snapshot that it holds (`None` for a new ref) and the one that it would get. If the check returns
-`None` or `True`, the ref moves. Rust: `ServerOptions::with_check`.
+`repo.serve(check=check)` calls `check(push)` before a client moves a ref. The `Push` says what is asked for: `name`
+is that of the ref, `held` the snapshot that it holds (`None` for a new ref), `pushed` the one that it would get,
+and `user` the name in [`tokens`](#replication-over-http) of the token that the client has used (`None` if that
+token has no name, or if there is none). If the check returns `None` or `True`, the ref moves. A later version may
+add to the `Push`. Rust: `ServerOptions::with_check`, with a `&Push`.
 
 - **To refuse**, raise `ValueError` or a `ChronographError`. The client gets a `PushRejectedError` with `name`
   and the text of the exception as `reason` (at most 32 KiB of it), and the ref stays where it was. `False`
@@ -1669,6 +1676,8 @@ ref, the snapshot that it holds (`None` for a new ref) and the one that it would
   from pushing to other refs. Several can run at the same time, on several threads.
 - It sees the version that is pushed, not each commit on the way to it. It is not asked if the ref already
   holds the commit.
+- **Only moving a ref is checked.** Whoever has a token that allows writing can store commits, and everybody with a
+  token can read every ref: names decide who may push where, not who may see what.
 - **The client waits for the check**, and its `timeout` (and that of a proxy) must be longer than the check
   takes: nothing is sent in between to keep the connection alive. A `with cg.cancellation(timeout=...)` in the
   check limits its time; then it has failed, and the ref stays. A client that gives up earlier raises

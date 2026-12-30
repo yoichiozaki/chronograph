@@ -1276,6 +1276,7 @@ class Arguments(unittest.TestCase):
             ("sparql.update", "params"),
         }
         fixed |= {("algorithms.relabel_nodes", "mapping"), ("shacl.Shapes", "imports")}
+        fixed |= {("Repository.serve", "tokens")}
         fixed |= {
             (f"algorithms.{f}", "matching")
             for f in ("is_matching", "is_maximal_matching", "is_perfect_matching", "bipartite_vertex_cover")

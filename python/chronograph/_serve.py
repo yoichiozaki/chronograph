@@ -17,7 +17,7 @@ import chronograph as cg
 from chronograph import _files, rdf, shacl
 from chronograph._native import _rdf_check, _rdf_format
 
-Check = Callable[[str, cg.Snapshot | None, cg.Snapshot], None]
+Check = Callable[[cg.Push], None]
 
 #: Seconds an interrupted server waits for the requests it is executing (ref updates included).
 DRAIN_SECONDS = 30.0
@@ -87,8 +87,9 @@ def conformity(shapes: shacl.Shapes) -> Check:
     kept: dict[str, tuple[shacl.Validator, int]] = {}  # the ref that was pushed to last at the end
     total = 0
 
-    def check(name: str, held: cg.Snapshot | None, graph: cg.Snapshot) -> None:
+    def check(push: cg.Push) -> None:
         nonlocal total
+        name, held, graph = push.name, push.held, push.pushed
         with lock:
             last = kept.get(name)
         valid = None if last is None or held is None or last[0].version_id != held.version_id else last[0]
@@ -118,14 +119,14 @@ def conformity(shapes: shacl.Shapes) -> Check:
 def _told(check: Check) -> Check:
     """The same check, which also tells the owner of the server what it refuses."""
 
-    def telling(name: str, held: cg.Snapshot | None, graph: cg.Snapshot) -> None:
+    def telling(push: cg.Push) -> None:
         try:
-            check(name, held, graph)
+            check(push)
         except cg.SnapshotFormatError:  # a failure of the check, which the server tells
             raise
         except ValueError as exc:
             reason = " ".join(line.strip() for line in str(exc).splitlines()[:2])
-            line = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in f"refused a push to {name}: {reason}")
+            line = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in f"refused a push to {push.name}: {reason}")
             with suppress(Exception):  # the client gets its answer even if nobody reads this
                 sys.stderr.write(line + "\n")
                 sys.stderr.flush()

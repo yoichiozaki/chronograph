@@ -649,6 +649,7 @@ class Ownership(unittest.TestCase):
         covered |= {cg.ReplayConflictError}  # a MergeConflictError
         # Not values: a workspace, repositories and what belongs to them.
         covered |= {cg.Graph, cg.Repository, cg.RemoteRepository, cg.RepositoryServer, cg.Transaction, cg.CommitInfo}
+        covered |= {cg.Push}
         for module in (cg, algorithms, rdf, sparql, shacl, ontology):
             for name in module.__all__:
                 cls = getattr(module, name)
@@ -764,6 +765,7 @@ class Interpreter(unittest.TestCase):
             lambda: cg.VerifyReport(),  # type: ignore[call-arg]
             lambda: cg.RepairReport(),  # type: ignore[call-arg]
             lambda: cg.RepositoryServer(),  # type: ignore[call-arg]
+            lambda: cg.Push(),  # type: ignore[call-arg]
             lambda: cg.Transaction(),  # type: ignore[call-arg]
         ]
         for call in calls:

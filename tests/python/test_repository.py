@@ -31,6 +31,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -1814,6 +1815,27 @@ class Https(RepoTest):
                         end(self.remote(proxy, timeout=timeout), proxy)
                     self.assertLess(time.monotonic() - begin, 30)
 
+    def test_the_end_of_a_process_gives_up_requests(self) -> None:
+        code = """
+            import ssl, sys, threading, chronograph
+            context = ssl._create_unverified_context()
+            remote = chronograph.RemoteRepository(sys.argv[1], context=context, timeout=600)
+            threading.Thread(target=remote.refs, daemon=True).start()
+        """
+        for silent, (end, status) in itertools.product(("handshake", "answer"), ENDS):
+            with self.subTest(silent=silent, end=end):
+                proxy = self.proxy()
+                proxy.silent = silent
+                argv = [sys.executable, "-c", textwrap.dedent(code) + SLOW_END + end, proxy.url]
+                pipe = subprocess.PIPE
+                with subprocess.Popen(argv, stdin=pipe, stdout=pipe, stderr=pipe, text=True) as child:
+                    try:
+                        self.assertTrue(proxy.reached.wait(60))
+                        _, err = child.communicate("now\n", timeout=60)
+                        self.assertEqual(child.returncode, status, err)
+                    finally:
+                        child.kill()
+
     def test_a_signal_ends_the_silence(self) -> None:
         code = """
             import signal, sys, threading, chronograph
@@ -1934,6 +1956,20 @@ class Https(RepoTest):
                 child.kill()
 
 
+# How a program can end, and with which status. Before 3.14, a thread that takes the interpreter again after the end has
+# begun is unwound by force. So that there is time for this, something is slow to go.
+ENDS = [("", 0), ("sys.exit(3)", 3), ("raise KeyError('the end')", 1)]
+SLOW_END = """
+import sys, time, types
+class Late:
+    def __del__(self, sleep=time.sleep): sleep(2)
+sys.modules["late"] = types.ModuleType("late")
+sys.modules["late"].late = Late()
+del Late
+sys.stdin.readline()
+"""
+
+
 class CheckedPushes(RepoTest):
     def served(self, check: Any) -> tuple[cg.Repository, cg.Repository, cg.RepositoryServer]:
         """A server with a check, and a clone with a commit that it does not have."""
@@ -1946,12 +1982,54 @@ class CheckedPushes(RepoTest):
             g.add_node("a")
         return origin, clone, server
 
+    def test_the_end_of_a_process_waits_for_a_check(self) -> None:
+        code = """
+            import sys, time, chronograph as cg
+            def check(push):
+                print("asked", flush=True)
+                end = time.monotonic() + 1
+                while time.monotonic() < end:
+                    time.sleep(PAUSE)
+            server = cg.Repository(sys.argv[1]).serve(check=check)
+            print(server.url, flush=True)
+        """
+        for pause, (end, status) in itertools.product(("1", "0"), ENDS):
+            with self.subTest(pause=pause, end=end), tempfile.TemporaryDirectory() as folder:
+                origin = cg.Repository.init(pathlib.Path(folder) / "origin")
+                origin.publish("main", cg.Graph().commit("base"), base=None)
+                clone = cg.Repository.clone_from(origin, pathlib.Path(folder) / "clone")
+                with clone.transaction("main", message="next") as g:
+                    g.add_node("a")
+                program = textwrap.dedent(code).replace("PAUSE", pause) + SLOW_END + end
+                with (
+                    subprocess.Popen(
+                        [sys.executable, "-c", program, str(origin.path)],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    ) as child,
+                    ThreadPoolExecutor(1) as pool,
+                ):
+                    try:
+                        assert child.stdout is not None
+                        remote = cg.RemoteRepository(child.stdout.readline().strip())
+                        push = pool.submit(clone.push, remote, "main")
+                        self.assertEqual(child.stdout.readline(), "asked\n")
+                        _, err = child.communicate("now\n", timeout=60)
+                        self.assertEqual(child.returncode, status, err)
+                        push.result()
+                        self.assertEqual(origin.get_ref("main"), clone.get_ref("main"))
+                    finally:
+                        child.kill()
+
     def test_a_check_accepts_or_rejects(self) -> None:
         calls: list[tuple[str, list[str] | None, list[str]]] = []
         answer: Any = None
 
-        def check(name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> Any:
-            calls.append((name, None if held is None else held.nodes(), pushed.nodes()))
+        def check(push: cg.Push) -> Any:
+            held = push.held
+            calls.append((push.name, None if held is None else held.nodes(), push.pushed.nodes()))
             if isinstance(answer, BaseException):
                 raise answer
             return answer
@@ -2007,12 +2085,76 @@ class CheckedPushes(RepoTest):
         with self.assertRaisesRegex(TypeError, "check"):
             origin.serve(check="shapes")  # type: ignore[arg-type]
 
+    def test_a_check_knows_who_pushes(self) -> None:
+        pushes: list[cg.Push] = []
+
+        def check(push: cg.Push) -> None:
+            pushes.append(push)
+            if push.name.startswith("releases/") and push.user != "build":
+                raise ValueError(f"only the build pushes releases, not {push.user}")
+
+        origin = self.repo("origin")
+        # Any mapping will do.
+        tokens = types.MappingProxyType({"ann": "anns-token", "build": "builds-token"})
+        clone = self.repo("clone")
+        tip = clone.publish("releases/1", cg.Graph().commit("one"), base=None)
+        clone.update_ref("main", tip.commit_id, expected=None)
+        with origin.serve(token="shared", read_token="reader", tokens=tokens, check=check) as server:
+            for token, user in [("anns-token", "ann"), ("shared", None)]:
+                remote = cg.RemoteRepository(server.url, token=token)
+                with self.assertRaises(cg.PushRejectedError) as refused:
+                    clone.push(remote, "releases/1")
+                self.assertEqual(refused.exception.reason, f"only the build pushes releases, not {user}")
+            for token in ("reader", "other"):
+                with self.assertRaises(cg.RepositoryError):
+                    clone.push(cg.RemoteRepository(server.url, token=token), "releases/1")
+            clone.push(cg.RemoteRepository(server.url, token="builds-token"), "releases/1")
+            clone.push(cg.RemoteRepository(server.url, token="anns-token"), "main")
+            self.assertNotIn("token", repr(server))
+        self.assertEqual(origin.refs(), clone.refs())
+        self.assertEqual([push.user for push in pushes], ["ann", None, "build", "ann"])
+        push = pushes[-1]
+        self.assertEqual((push.name, push.held, push.pushed.commit_id), ("main", None, tip.commit_id))
+        self.assertIs(push.pushed, push.pushed)
+        self.assertEqual(repr(push), f"Push(name='main', held=None, pushed=<commit {tip.commit_id}>, user='ann')")
+        with self.assertRaises(AttributeError):
+            push.user = "build"  # type: ignore[misc]
+
+    def test_tokens_with_names_that_a_server_refuses(self) -> None:
+        origin = self.repo("origin")
+
+        class Name(str):
+            __hash__ = object.__hash__
+
+            def __eq__(self, other: object) -> bool:
+                return self is other
+
+        secret = "a-secret-token"
+        refused: list[tuple[dict[str, Any], str]] = [
+            ({"tokens": {}}, "must not be empty"),
+            ({"tokens": {"": secret}}, "empty"),
+            ({"tokens": {"ann": secret, "ben": secret}}, "different"),
+            ({"tokens": {"ann": secret}, "token": secret}, "different"),
+            ({"tokens": {"ann": secret}, "read_token": secret}, "different"),
+            ({"tokens": {"ann": secret + " "}}, "token"),
+            ({"tokens": {"ann": ""}}, "token"),
+            ({"tokens": {Name("ann"): secret, Name("ann"): "another"}}, "twice"),
+        ]
+        for arguments, text in refused:
+            with self.subTest(text=text), self.assertRaisesRegex(cg.InvalidValueError, text) as caught:
+                origin.serve(**arguments)
+            self.assertNotIn(secret, str(caught.exception))
+        for tokens in ([("ann", secret)], secret, {1: secret}, {"ann": secret.encode()}):
+            with self.subTest(kind=type(tokens)), self.assertRaisesRegex(TypeError, "tokens") as wrong:
+                origin.serve(tokens=tokens)  # type: ignore[arg-type]
+            self.assertNotIn(secret, str(wrong.exception))
+
     def test_a_check_may_take_longer_than_the_client_waits(self) -> None:
         go = threading.Event()
         self.addCleanup(go.set)
 
-        def check(name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> None:
-            if name == "main":
+        def check(push: cg.Push) -> None:
+            if push.name == "main":
                 go.wait(60)
 
         origin, clone, server = self.served(check)
@@ -2032,8 +2174,8 @@ class CheckedPushes(RepoTest):
     def test_a_server_that_has_lost_a_commit_says_so(self) -> None:
         asked: list[str] = []
 
-        def check(name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> None:
-            asked.append(name)
+        def check(push: cg.Push) -> None:
+            asked.append(push.name)
 
         origin = self.repo("origin")
         root = origin.publish("main", cg.Graph().commit("root"), base=None).commit_id
@@ -2057,7 +2199,7 @@ class CheckedPushes(RepoTest):
             def __init__(self, repo: cg.Repository) -> None:
                 self.server = repo.serve(check=self.check)
 
-            def check(self, name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> bool:
+            def check(self, _push: cg.Push) -> bool:
                 return self.server.running
 
         catalog = Catalog(self.repo("origin"))
@@ -2073,9 +2215,9 @@ class CheckedPushes(RepoTest):
         base = origin.publish("main", cg.Graph().commit("base"), base=None)
         asked: list[str | None] = []
 
-        def check(name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> None:
-            assert held is not None
-            asked.append(held.message)
+        def check(push: cg.Push) -> None:
+            assert push.held is not None
+            asked.append(push.held.message)
             if len(asked) == 1:
                 # The ref moves, so the server asks again.
                 origin.update_ref("main", between.commit_id, expected=base.commit_id)
@@ -2231,7 +2373,7 @@ class CheckedPushes(RepoTest):
         self.assertEqual((status, err), (1, "error: would listen\n"))
         bad = rdf.parse("PREFIX ex: <http://example.org/> ex:a a ex:Item .", "turtle")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "does not conform"):
-            call.kwargs["check"]("main", None, bad)
+            call.kwargs["check"](types.SimpleNamespace(name="main", held=None, pushed=bad))
         # JSON-LD with a context of its own, and options without anything to read.
         context, document = self.root / "context.json", self.root / "shapes.jsonld"
         context.write_text(

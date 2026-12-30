@@ -44,10 +44,11 @@
 //! clients turn them back into the [`Error`] the server saw (`NotFastForward`, `RefConflict`, `PushRejected`,
 //! `CommitNotFound`, `RefNotFound`, `InvalidFormat`, `InvalidArgument`, `Locked`, and `NestedRef`,
 //! the `Io` of a ref that cannot be created beside another one: `a/b` beside `a`). With a
-//! token, every request needs `Authorization: Bearer <token>` (`401` otherwise); a second token
-//! may allow reading only (`403` for `POST /refs/<name>`, `POST /objects` and
-//! `PUT /objects/<id>`; see [`ServerOptions`]). The server checks the token, the path and the declared size before it reads a body (uploads of 1 MiB or
-//! more wait for `100 Continue`), and accepts at most 64 connections at a time (`503`; clients
+//! token, every request needs `Authorization: Bearer <token>` (`401` otherwise). There may be several, one
+//! for each user (the client sends no name: the server knows whose token it is), and one more may
+//! allow reading only (`403` for `POST /refs/<name>`, `POST /objects` and `PUT /objects/<id>`; see
+//! [`ServerOptions`]). The server checks the token, the path and the declared size before it reads a body
+//! (uploads of 1 MiB or more wait for `100 Continue`), and accepts at most 64 connections at a time (`503`; clients
 //! retry it, and connections that break before the response is complete, up to five attempts), 16 KiB of request headers sent within 30 seconds, bodies of 4 GiB for
 //! uploads, 4096 IDs for the lists and 1 KiB otherwise. Both sides give up on a peer that stalls:
 //! the server waits 60 seconds for data in all, the client its timeout, and every KiB moved earns
@@ -89,4 +90,4 @@ use crate::{
 };
 pub use client::RemoteRepository;
 pub use connect::{Connection, Connector, TcpConnector};
-pub use server::{RepositoryServer, ServerOptions};
+pub use server::{Push, RepositoryServer, ServerOptions};
