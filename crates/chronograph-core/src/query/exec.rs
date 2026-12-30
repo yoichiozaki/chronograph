@@ -5,7 +5,8 @@
 //! depend on the data. Rows then flow through the operators of each part: reading operators
 //! (`MATCH`, `OPTIONAL MATCH`, `UNWIND` and projections that need no other row) stream rows to
 //! the next operator one at a time, and a `LIMIT` that is reached stops the operators before it;
-//! the other projections and the clauses that change the graph collect every row first.
+//! the other projections and the clauses that change the graph collect every row first. (`RETURN DISTINCT`
+//! streams too where a subquery needs only some of its rows.)
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
@@ -2352,7 +2353,7 @@ mod tests {
 
     use super::super::links;
     use super::super::matcher::probes::{KEPT, MATERIALIZED, TRIED};
-    use super::super::seek::probes::LIMIT;
+    use super::super::seek::probes::{DENSE, LIMIT};
     use crate::graph::Graph;
 
     #[test]
@@ -2415,7 +2416,9 @@ mod tests {
             // (The nodes come in another order than that of their IDs.)
             let ids: Vec<String> = (0..n).rev().map(|i| format!("v{i:03}")).collect();
             let mut g = Graph::directed();
-            g.add_nodes(&ids).unwrap();
+            for id in &ids {
+                g.add_nodes([id]).unwrap();
+            }
             for pair in ids.windows(2) {
                 g.add_edge(&pair[0], &pair[1], 1).unwrap();
             }
@@ -2448,9 +2451,11 @@ mod tests {
             let one = [(ids[1].as_str(), "x", crate::attrs::Value::Int(1))];
             g.set_node_attrs(one).unwrap();
             let snap = g.commit("one");
+            DENSE.set(Some(false));
             LIMIT.set(Some(3));
             let rows = crate::query::query(&snap, text, &none).unwrap().rows;
             LIMIT.set(None);
+            DENSE.set(None);
             let next = crate::attrs::Value::from(vec![ids[2].as_str().into()]);
             assert_eq!(rows, vec![vec![next]; n - 1]);
         }

@@ -23,6 +23,7 @@ The dictionary of the first node of a pattern can also have the name of its ``pa
 
 from __future__ import annotations
 
+import collections
 import functools
 import math
 import random
@@ -250,6 +251,7 @@ class Model:
     def __init__(self, graph: PropertyGraph) -> None:
         self.graph = graph
         self.peak_rows = 0
+        self.trails_of: collections.Counter[int] = collections.Counter()
 
     def attributes(self, x: Any) -> dict[str, Any]:
         if isinstance(x, Node):
@@ -446,6 +448,10 @@ class Model:
         else:
             ways = self.trails(relationship, at, row, used, [])
         for node, trail in ways:
+            if relationship["hops"]:
+                # A row limit counts the trails of each relationship, whatever they lead to.
+                self.trails_of[id(relationship)] += 1
+                self.peak_rows = max(self.peak_rows, self.trails_of[id(relationship)])
             edges = [Edge(*key) for key in trail]
             joined = self.bound(row, relationship["name"], edges if relationship["hops"] else edges[0])
             joined = None if joined is None else self.node(end, node, joined)
@@ -498,6 +504,7 @@ class Model:
         for clause in clauses:
             match clause:
                 case ("match", optional, patterns, condition):
+                    self.trails_of.clear()
                     out = []
                     for row in rows:
                         found = [
@@ -742,8 +749,8 @@ class Generator:
 
     With ``failing``, expressions can divide by zero, most often in the properties of patterns. Which of the rows are
     looked at before an error is up to the engine, so such queries are compared with the engine, not with the model.
-    With ``exhaustive``, every clause runs to completion, without subqueries or variable-length paths, so the lengths
-    of the intermediate tables give the exact row limit.
+    With ``exhaustive``, every clause runs to completion, without subqueries or shortest paths, so the lengths of the
+    intermediate tables and the numbers of trails give the exact row limit.
     With ``maintained``, there is nothing that a standing query can evaluate from scratch: no subqueries (some of
     them are) and no named or shortest paths.
     """
@@ -1100,9 +1107,7 @@ class Generator:
                 lengths += [(2, 2), (2, 3), (3, 3)]
             if shortest:
                 lengths = [(1, None), (1, None), (0, None), (1, 2), (0, 2), (1, 3), (0, 0)]
-            variable = (
-                self.chance(0.9) if shortest else not self.exhaustive and self.chance(0.4 if self.failing else 0.2)
-            )
+            variable = self.chance(0.9 if shortest else 0.4 if self.failing else 0.2)
             hops = rng.choice(lengths) if variable else None
             kind = "trail" if hops else "edge"
             # An edge of another type can make a graph large enough for a trail that fails at the edges before it.
@@ -1314,7 +1319,9 @@ class Generator:
                     else self.pattern(scope)
                     for _ in range(1 if self.chance(0.75) else 2)
                 ]
-                condition = self.boolean(scope, where=True) if self.chance(0.5) else None
+                # (Where a condition is checked says from which nodes trails are looked for, and how many count.)
+                plain = not self.exhaustive or not any(r["hops"] for _, steps in patterns for r, _ in steps)
+                condition = self.boolean(scope, where=True) if plain and self.chance(0.5) else None
                 clauses.append(("match", optional, patterns, condition))
             elif what == "unwind":
                 items = self.known(scope, "nodes", "trail", "ints") if self.chance(0.7) else None

@@ -43,7 +43,8 @@ in the way.
 
 The query does not run for this. With `run=True` it does, and each step also says how many rows it gave and
 how many candidates it looked at, as `[15 rows from 30]`. A subquery (`EXISTS`, `COUNT` or a pattern comprehension) and a
-`SERVICE` say how often they were asked instead. The filter of an `OPTIONAL` in SPARQL counts the matches that it
+`SERVICE` say how often they were asked instead. A subquery that takes nothing from outside is searched once and its answer kept,
+so the steps inside it count one search. The filter of an `OPTIONAL` in SPARQL counts the matches that it
 accepts, not the rows that stay without one. **A step that looks at many candidates and gives few
 rows is where the time goes.** So is one that gives many rows of which a later step keeps few.
 
@@ -76,7 +77,7 @@ a triple term), `"filter"`, `"join"`, `"optional"`, `"minus"`, `"union"` and its
 | `"ends"` | the relationships between two nodes that are both bound, or the ends of a relationship that is |
 | `"bound"` | the node or the relationship that an earlier step has bound |
 | `"per row"` | decided for each row, because the value comes from the row |
-| `"at most"` | of a `"count"`: `at most 3 rows` are counted, because the number that it is compared with needs no more (not if it ends with `RETURN DISTINCT`, `ORDER BY` or an aggregate, which need all rows) |
+| `"at most"` | of a `"count"`: `at most 3 rows` are counted, because the number that it is compared with needs no more (not if it ends with `ORDER BY` or an aggregate, which need all rows) |
 
 `shortestPath` and `allShortestPaths` have the access `"neighbors"` too, and say `a shortest path from a to b`, or
 `to every node` if nothing before them has bound the end. A search to one node stops when it is there, a search to
