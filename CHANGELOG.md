@@ -1354,6 +1354,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `weisfeiler_lehman_subgraph_hashes`, `biconnected_components` and the first question about a whole version, which puts its nodes in
   order, stop soon after their time is up. `find_cliques` with a limit that is not reached is no longer exponentially slower than without
   one. When `max_moves` ends Louvain or Leiden, the `ConvergenceError` has the communities so far as `best_communities` (#953).
+- **A server ends each connection itself**: on Windows, a child process that was started during a request inherited its connection, and a client
+  that reads to the end waited until that process ended.
 - **Louvain and Leiden always come to an end**: with some small graphs, two moves that were equally good undid each other for ever, also with
   the default arguments. Louvain now compares gains as NetworkX 3.7 does, and where rounding is left, a level goes on only while its
   quality grows.

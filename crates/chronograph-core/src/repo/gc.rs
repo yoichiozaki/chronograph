@@ -1594,6 +1594,25 @@ pub(super) mod tests {
         }
     }
 
+    /// The same for one that does little but take a lock and let it go, stopped at each of its polls.
+    #[test]
+    fn a_cancelled_operation_leaves_no_lock() {
+        let mut scene = Scene::new("gc-locks");
+        let repo = scene.repository();
+        let id = scene.old.commit_id();
+        let mut at = 0;
+        while run_until(at, || repo.update_ref("new", Some(id), None).unwrap()).is_none() {
+            let left = fs::read_dir(repo.path().join("refs")).unwrap();
+            let mut names = left.map(|entry| entry.unwrap().file_name());
+            let lock = names.find(|name| name.to_string_lossy().ends_with(".lock"));
+            assert_eq!(lock, None, "stopped at poll {at}");
+            repo.update_ref("new", None, repo.get_ref("new").unwrap())
+                .unwrap();
+            at += 1;
+        }
+        assert!(at > 3, "{at}");
+    }
+
     /// Somebody else holds the lock of a ref. Whoever waits for it can be called off, also when the
     /// lock is free by the time that they notice.
     #[test]

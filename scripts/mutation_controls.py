@@ -2629,7 +2629,7 @@ MUTATIONS = [
         FILES,
         "        let _finish = Aside::new();\n        // Windows deletes it when it is closed.",
         "        // Windows deletes it when it is closed.",
-        "repo::gc::tests::a_cancelled_operation_leaves_a_whole_repository",
+        "repo::gc::tests::a_cancelled_operation_leaves_no_lock",
         target="lib",
     ),
     Mutation(

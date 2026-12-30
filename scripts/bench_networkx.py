@@ -50,6 +50,9 @@ from typing import Any
 import chronograph as cg
 import networkx as nx
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify
+
 ROOT = Path(__file__).resolve().parents[1]
 
 Call = Callable[[Any, Any], tuple[tuple[Any, ...], dict[str, Any]]]
@@ -366,15 +369,6 @@ def summary(results: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def processor() -> str:
-    with_name = Path("/proc/cpuinfo")
-    if with_name.is_file():
-        for line in with_name.read_text(encoding="utf-8").splitlines():
-            if line.startswith("model name"):
-                return line.partition(":")[2].strip()
-    return platform.processor()
-
-
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--edges", type=int, nargs="+", default=[1_000, 10_000, 100_000])
@@ -420,7 +414,7 @@ def main(arguments: list[str]) -> int:
         "reps": options.reps,
         "edges": options.edges,
         "machine": {
-            "processor": processor(),
+            "processor": verify.processor(),
             "cores": os.cpu_count(),
             "system": platform.platform(terse=True),
             "python": platform.python_version(),

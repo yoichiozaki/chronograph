@@ -424,6 +424,42 @@ fn try_raw(addr: SocketAddr, request: &[u8]) -> std::io::Result<(u16, String)> {
     Ok((status, body))
 }
 
+/// A process that starts during a request, as a child of the server's, does not keep the client waiting. (On
+/// Windows it inherits what `accept` returns.)
+#[test]
+fn a_child_process_does_not_keep_a_connection_open() {
+    const CHILD: &str = "CHRONOGRAPH_TEST_CHILD_THAT_WAITS";
+    if std::env::var_os(CHILD).is_some() {
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let tmp = TempDir::new();
+    let (server, _, _) = serve(&tmp, None);
+    let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+    let head = "POST /objects/has HTTP/1.1\r\nContent-Length: 65\r\nExpect: 100-continue\r\n\r\n";
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut go_ahead = [0; "HTTP/1.1 100 Continue\r\n\r\n".len()];
+    stream.read_exact(&mut go_ahead).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_child_process_does_not_keep_a_connection_open"])
+        .env(CHILD, "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let body = format!("{}\n", "ab".repeat(32));
+    stream.write_all(body.as_bytes()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut answer = String::new();
+    let read = stream.read_to_string(&mut answer);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(read.is_ok(), "{read:?} after {answer:?}");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+    server.stop();
+}
+
 #[test]
 fn malformed_and_hostile_requests_are_rejected() {
     let tmp = TempDir::new();

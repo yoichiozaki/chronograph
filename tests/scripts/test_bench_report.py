@@ -268,6 +268,43 @@ class Verification(ReportTestCase):
         self.assertRefused(run, "not compared with the oracle on 2000 vertices")
 
 
+class Parts(ReportTestCase):
+    """A run whose kinds or workloads were measured on several machines."""
+
+    def parts(self, **changes: Any) -> list[Path]:
+        runs = [Run(kinds=("sssp",)), Run(kinds=("conn",))]
+        runs[1].manifest |= {"processor": "another CPU"} | changes
+        kinds = [run.manifest["kinds"][0] for run in runs]
+        return [
+            run.write(self.root / f"fixture-{i}-{kind}") for i, (run, kind) in enumerate(zip(runs, kinds, strict=True))
+        ]
+
+    def test_the_parts_make_one_report(self) -> None:
+        parts = self.parts()
+        status, _ = run_script(bench_report.main, *map(str, parts))
+        self.assertEqual(status, 0)
+        text = (self.root / "fixture-report" / "report.md").read_text(encoding="utf-8")
+        self.assertIn("### Run `fixture`", text)
+        self.assertIn("fixture CPU, 1 logical CPUs (1 of 2 parts); fixture, another CPU, 1 logical CPUs (1 of 2", text)
+        self.assertIn("- Processes: 6 (", text)
+        self.assertIn("#### Shortest paths (directed)", text)
+        self.assertIn("#### Connectivity (undirected)", text)
+        self.assertEqual(text.count("| ring | delete |"), 2)
+
+    def test_parts_that_do_not_belong_together_are_refused(self) -> None:
+        def problems(runs: list[Path]) -> list[str]:
+            self.assertEqual(run_script(bench_report.main, *map(str, runs))[0], 1)
+            return bench_report.load_parts(runs)[2]
+
+        parts = self.parts(seed=1)
+        found = problems(parts)
+        self.assertIn("fixture-1-conn: seed 1, but 20261220 in fixture-0-sssp", found)
+        parts = self.parts()
+        self.assertEqual(len(problems([parts[0], parts[0]])), 1)
+        (parts[1] / "raw" / "smoke-conn-ring-stream-C-rep0.json").unlink()
+        self.assertEqual(problems(parts), ["fixture-1-conn: missing smoke-conn-ring-stream-C-rep0"])
+
+
 C_DOC = "smoke-sssp-ring-stream-C-rep0"
 
 
