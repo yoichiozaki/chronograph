@@ -30,11 +30,14 @@ from _cypher_model import (
 
 
 def stored(graph: PropertyGraph) -> cg.Graph:
-    g = cg.Graph(directed=graph.directed)
+    g = cg.Graph(directed=graph.directed, multigraph=graph.multigraph)
     for node, attributes in graph.nodes.items():
         g.add_node(node, attributes)
     for (u, v), (weight, attributes) in graph.edges.items():
-        g.add_edge(u, v, weight, attributes)
+        if graph.multigraph:
+            g.add_parallel_edges([(u, v, key, edge["weight"], edge["attrs"]) for key, edge in attributes.items()])
+        else:
+            g.add_edge(u, v, weight, attributes)
     return g
 
 
@@ -140,26 +143,29 @@ class AgainstTheGuide(unittest.TestCase):
         kinds: collections.Counter[str] = collections.Counter()
         for seed in seeds(4000):
             generator = Generator(random.Random(seed))
-            graph = generator.graph()
+            graph = generator.graph(multigraph=seed % 5 == 0)
             snapshot = stored(graph).commit()
             for _ in range(2):
                 width = generator.rng.randint(1, 2) if generator.chance(0.12) else None
                 parts = [generator.query(width) for _ in range(2 if width else 1)]
                 union = generator.rng.choice(["UNION", "UNION ALL"])
                 text = f" {union} ".join(map(write_query, parts))
-                context = f"seed {seed}, directed={graph.directed}\n{graph.nodes}\n{graph.edges}\n{text}"
+                kind = f"directed={graph.directed}, multigraph={graph.multigraph}"
+                context = f"seed {seed}, {kind}\n{graph.nodes}\n{graph.edges}\n{text}"
                 try:
                     rows = [row for part in parts for row in Model(graph).rows(part, [{}])]
                 except QueryError:
                     self.assertIsInstance(answer(snapshot, text), tuple, context)
                     kinds["error"] += 1
                     continue
+                kinds["multigraph"] += graph.multigraph and bool(rows)
                 if width and union == "UNION":
                     rows = distinct(rows)
                 want = exact([[returned(x) for x in row] for row in rows])
                 self.assertEqual(answer(snapshot, text), want, context)
                 kinds["rows" if rows else "none"] += 1
         self.assertGreater(kinds["rows"], kinds["none"] // 3, kinds)
+        self.assertTrue(kinds["multigraph"], kinds)
 
     def test_plans_count_what_the_model_counts(self) -> None:
         for seed in seeds(300):

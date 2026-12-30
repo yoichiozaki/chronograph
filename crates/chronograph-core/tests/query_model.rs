@@ -221,6 +221,25 @@ enum Clause {
     Delete(bool, Vec<&'static str>, bool),
     Return(Vec<Ex>),
     Count,
+    /// `MATCH p = (a)-[:T*low..high]->(b)` and `RETURN p, length(p)`; the pattern may stand in
+    /// `shortestPath` or `allShortestPaths`.
+    Paths {
+        shortest: Option<&'static str>,
+        a: &'static str,
+        ty: Option<&'static str>,
+        /// Without a maximum, the way may have any length.
+        hops: (usize, Option<usize>),
+        b: &'static str,
+        /// A property of `b`.
+        prop: Option<(&'static str, i64)>,
+    },
+    /// `RETURN [(a)-[:T]->(y) WHERE y.key > k | item]`.
+    Gather {
+        a: &'static str,
+        ty: Option<&'static str>,
+        more: Option<(&'static str, i64)>,
+        item: Ex,
+    },
 }
 
 fn ex_text(e: &Ex) -> String {
@@ -428,6 +447,31 @@ fn text(clauses: &[Clause]) -> String {
                     .join(", ")
             ),
             Clause::Count => "RETURN count(*) AS c".into(),
+            Clause::Paths {
+                shortest,
+                a,
+                ty,
+                hops: (low, high),
+                b,
+                prop,
+            } => {
+                let ty = ty.map(|t| format!(":{t}")).unwrap_or_default();
+                let high = high.map(|n| n.to_string()).unwrap_or_default();
+                let prop = prop.map(|(k, v)| format!(" {{{k}: {v}}}"));
+                let prop = prop.unwrap_or_default();
+                let pattern = format!("({a})-[{ty}*{low}..{high}]->({b}{prop})");
+                let pattern = shortest.map_or(pattern.clone(), |f| format!("{f}({pattern})"));
+                format!("MATCH p = {pattern} RETURN p, length(p) AS hops")
+            }
+            Clause::Gather { a, ty, more, item } => {
+                let ty = ty.map(|t| format!(":{t}")).unwrap_or_default();
+                let more = more.map(|(k, v)| format!(" WHERE y.{k} > {v}"));
+                format!(
+                    "RETURN [({a})-[{ty}]->(y){} | {}] AS c",
+                    more.unwrap_or_default(),
+                    ex_text(item)
+                )
+            }
         });
     }
     out.join(" ")
@@ -438,6 +482,26 @@ fn text(clauses: &[Clause]) -> String {
 struct Fail(String);
 
 type Row = BTreeMap<&'static str, Mv>;
+
+/// The nodes and the edges of a path.
+type Way = (Vec<String>, Vec<(String, String)>);
+
+fn longer((nodes, edges): &Way, node: String, edge: (String, String)) -> Way {
+    let (mut nodes, mut edges) = (nodes.clone(), edges.clone());
+    nodes.push(node);
+    edges.push(edge);
+    (nodes, edges)
+}
+
+/// A value as a row has it.
+fn returned(value: Mv) -> Value {
+    match value {
+        Mv::Null => Value::Null,
+        Mv::Int(k) => Value::Int(k),
+        Mv::Node(id) => Value::from(id.as_str()),
+        Mv::Edge(a, b, _) => Value::from(vec![Value::from(a.as_str()), Value::from(b.as_str())]),
+    }
+}
 
 /// The reference interpreter: one statement on a model.
 struct Interp {
@@ -849,18 +913,31 @@ impl Interp {
         for c in clauses {
             rows = match c {
                 Clause::Return(items) => {
-                    let value = |e: &Ex, row: &Row| match self.eval(e, row) {
-                        Mv::Null => Value::Null,
-                        Mv::Int(k) => Value::Int(k),
-                        Mv::Node(id) => Value::from(id.as_str()),
-                        Mv::Edge(a, b, _) => {
-                            Value::from(vec![Value::from(a.as_str()), Value::from(b.as_str())])
-                        }
-                    };
                     return Ok(rows
                         .iter()
-                        .map(|row| items.iter().map(|e| value(e, row)).collect())
+                        .map(|row| items.iter().map(|e| returned(self.eval(e, row))).collect())
                         .collect());
+                }
+                Clause::Paths { .. } => return Ok(self.paths(c, &rows)),
+                Clause::Gather { a, ty, more, item } => {
+                    let list = |row: &Row| {
+                        let Mv::Node(start) = self.look(row, a) else {
+                            return Value::from(Vec::<Value>::new());
+                        };
+                        let mut found = Vec::new();
+                        for (n, _) in self.typed(&start, *ty) {
+                            let mut inner = row.clone();
+                            inner.insert("y", Mv::Node(n));
+                            let fits = more.is_none_or(|(k, least)| {
+                                matches!(self.eval(&Ex::Prop("y", k), &inner), Mv::Int(x) if x > least)
+                            });
+                            if fits {
+                                found.push(returned(self.eval(item, &inner)));
+                            }
+                        }
+                        Value::from(found)
+                    };
+                    return Ok(rows.iter().map(|row| vec![list(row)]).collect());
                 }
                 Clause::Count => return Ok(vec![vec![Value::Int(rows.len() as i64)]]),
                 _ => self.step(c, rows)?,
@@ -869,10 +946,116 @@ impl Interp {
         Ok(Vec::new())
     }
 
+    /// The neighbors of a node over the edges of a type.
+    fn typed(&self, a: &str, ty: Option<&str>) -> Vec<(String, (String, String))> {
+        let mut out = self.m.out(a);
+        out.retain(|(_, key)| {
+            ty.is_none_or(|t| self.m.edges[key].1.get("type") == Some(&Value::from(t)))
+        });
+        out
+    }
+
+    /// All ways from the end of `way` on that use no edge twice, a shorter one before those that
+    /// go on from it.
+    fn trails(&self, way: &Way, ty: Option<&str>, most: usize, out: &mut Vec<Way>) {
+        out.push(way.clone());
+        if way.1.len() == most {
+            return;
+        }
+        for (n, key) in self.typed(&way.0[way.0.len() - 1], ty) {
+            if !way.1.contains(&key) {
+                self.trails(&longer(way, n, key), ty, most, out);
+            }
+        }
+    }
+
+    /// The shortest ways to every node, level by level: of a level, the nodes and the ways to
+    /// each of them come in the order in which the level before leads to them.
+    fn shortest(&self, start: &str, ty: Option<&str>) -> Vec<Vec<Way>> {
+        let mut found: Vec<(String, Vec<Way>)> =
+            vec![(start.into(), vec![(vec![start.into()], Vec::new())])];
+        let mut level = 0..1;
+        while !level.is_empty() {
+            for i in level.clone() {
+                let (from, ways) = found[i].clone();
+                for (n, key) in self.typed(&from, ty) {
+                    let more = ways.iter().map(|way| longer(way, n.clone(), key.clone()));
+                    match found.iter().position(|(id, _)| *id == n) {
+                        Some(known) if known < level.end => {}
+                        Some(known) => found[known].1.extend(more),
+                        None => {
+                            let more = more.collect();
+                            found.push((n, more));
+                        }
+                    }
+                }
+            }
+            level = level.end..found.len();
+        }
+        found.into_iter().map(|(_, ways)| ways).collect()
+    }
+
+    /// The rows of `Clause::Paths`.
+    fn paths(&self, c: &Clause, rows: &[Row]) -> Vec<Vec<Value>> {
+        let Clause::Paths {
+            shortest,
+            a,
+            ty,
+            hops: (low, high),
+            b,
+            prop,
+        } = c
+        else {
+            unreachable!()
+        };
+        let most = high.unwrap_or(usize::MAX);
+        let mut out = Vec::new();
+        for row in rows {
+            let Mv::Node(start) = self.look(row, a) else {
+                continue;
+            };
+            let mut ways = Vec::new();
+            match shortest {
+                None => self.trails(&(vec![start], Vec::new()), *ty, most, &mut ways),
+                Some(which) => {
+                    for mut to_node in self.shortest(&start, *ty) {
+                        if *which == "shortestPath" {
+                            to_node.truncate(1);
+                        }
+                        ways.extend(to_node);
+                    }
+                }
+            }
+            for (nodes, edges) in ways {
+                let end = &nodes[nodes.len() - 1];
+                let bound = row.get(b).map(|_| self.look(row, b));
+                if (*low..=most).contains(&edges.len())
+                    && bound.is_none_or(|b| b == Mv::Node(end.clone()))
+                    && self.node_fits(end, None, *prop)
+                {
+                    let hops = Value::Int(edges.len() as i64);
+                    let nodes = nodes.into_iter().map(|id| returned(Mv::Node(id)));
+                    let edges = edges.into_iter().map(|(u, v)| returned(Mv::Edge(u, v, 0)));
+                    let path = BTreeMap::from([
+                        ("nodes".into(), Value::from(nodes.collect::<Vec<_>>())),
+                        (
+                            "relationships".into(),
+                            Value::from(edges.collect::<Vec<_>>()),
+                        ),
+                    ]);
+                    out.push(vec![Value::from(path), hops]);
+                }
+            }
+        }
+        out
+    }
+
     /// The rows after one clause.
     fn step(&mut self, c: &Clause, rows: Vec<Row>) -> Result<Vec<Row>, Fail> {
         Ok(match c {
-            Clause::Return(_) | Clause::Count => unreachable!("the last clause"),
+            Clause::Return(_) | Clause::Count | Clause::Paths { .. } | Clause::Gather { .. } => {
+                unreachable!("the last clause")
+            }
             Clause::With(vars) => rows
                 .iter()
                 .map(|row| vars.iter().map(|v| (*v, self.look(row, v))).collect())
@@ -1494,6 +1677,41 @@ fn random_projection(rng: &mut Rng, before: [&Vars; 3]) -> (Projection, [Vars; 3
     (p, after)
 }
 
+/// A last clause that reads paths or a pattern comprehension from one of the nodes.
+fn random_reading(rng: &mut Rng, nodes: &[&'static str]) -> Clause {
+    let a = *rng.pick(nodes);
+    let ty = (rng.below(3) == 0).then_some("T");
+    let number = (rng.below(3) == 0).then(|| (*rng.pick(&KEYS), rng.below(4) as i64));
+    if rng.below(3) == 0 {
+        let item = match rng.below(3) {
+            0 => Ex::Var("y"),
+            1 => Ex::Prop(a, "p"),
+            _ => Ex::Prop("y", rng.pick::<&str>(&KEYS)),
+        };
+        return Clause::Gather {
+            a,
+            ty,
+            more: number,
+            item,
+        };
+    }
+    let shortest = *rng.pick(&[None, Some("shortestPath"), Some("allShortestPaths")]);
+    let low = rng.below(2) as usize;
+    let any = shortest.is_some() && rng.below(2) == 0;
+    Clause::Paths {
+        shortest,
+        a,
+        ty,
+        hops: (low, (!any).then(|| low + rng.below(3) as usize)),
+        b: if rng.below(3) == 0 {
+            rng.pick(nodes)
+        } else {
+            "z"
+        },
+        prop: number,
+    }
+}
+
 /// A random statement whose variables are always in scope.
 fn random_statement(rng: &mut Rng) -> Vec<Clause> {
     let mut nodes: Vec<&'static str> = Vec::new();
@@ -1692,8 +1910,9 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                 | Clause::Project(_)
         )
     );
-    match rng.below(3) {
+    match rng.below(4) {
         0 => clauses.push(Clause::Count),
+        3 if !nodes.is_empty() => clauses.push(random_reading(rng, &nodes)),
         1 => {
             let mut items = Vec::new();
             for v in nodes.iter().chain(&rels).chain(&ints) {
@@ -1865,4 +2084,41 @@ fn random_projections_match_the_reference_interpreter() {
         rows_seen += expected.len();
     }
     assert!(rows_seen > cases as usize, "too few rows: {rows_seen}");
+}
+
+#[test]
+fn random_paths_match_the_reference_interpreter() {
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok());
+    let cases: u64 = number("CHRONOGRAPH_PROPTEST_CASES").unwrap_or(1_000);
+    let seed: u64 = number("CHRONOGRAPH_PROPTEST_SEED").unwrap_or(20261222);
+    let (mut long, mut gathered) = (0, 0);
+    for case in 0..cases {
+        let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(case));
+        let (model, mut g) = random_graph(&mut rng);
+        let node = |var| Clause::MatchNode {
+            optional: false,
+            var,
+            label: None,
+            prop: None,
+            cond: None,
+        };
+        let clauses = [node("a"), node("b"), random_reading(&mut rng, &["a", "b"])];
+        let statement = text(&clauses);
+        let expected = Interp::new(&model).run(&clauses).unwrap();
+        match execute(&mut g, &statement, &BTreeMap::new()) {
+            Ok(r) => assert_eq!(r.rows, expected, "case {case}: rows of {statement}"),
+            Err(e) => panic!("case {case}: {statement} failed with {e}, expected {expected:?}"),
+        }
+        for row in &expected {
+            match row.as_slice() {
+                [_, Value::Int(hops)] => long += usize::from(*hops > 1),
+                [Value::List(items)] => gathered += items.len(),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        long > cases as usize && gathered > cases as usize,
+        "too few: {long} paths of several relationships, {gathered} elements"
+    );
 }

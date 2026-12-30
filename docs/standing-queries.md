@@ -89,7 +89,7 @@ Aggregates are evaluated only where `query` evaluates them (inside a `CASE`, onl
 taken), so an update raises an aggregate's error exactly when `query` does. `SKIP` and `LIMIT`
 are applied when the rows are read, by the caller or by what follows a `WITH`.
 
-**Recomputed.** Pattern predicates, `EXISTS` subqueries, `shortestPath`,
+**Recomputed.** Pattern predicates, `EXISTS` and `COUNT` subqueries, `shortestPath`,
 `allShortestPaths` and pattern comprehensions make a query that standing queries do
 not maintain: it is evaluated from scratch on every version that has changed in something that it reads,
 `maintained` is `False`, and such an `at` reports `mode == "rebuild"` with the construct in

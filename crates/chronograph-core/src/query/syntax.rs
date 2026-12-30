@@ -25,7 +25,8 @@ pub(crate) struct Statement {
     /// Whether the parts are combined with `UNION ALL` (duplicates kept); `false` for `UNION`
     /// and for a single part.
     pub(crate) union_all: bool,
-    /// The subqueries of the expressions, referenced by [`Expr::Exists`] and [`Expr::Collect`].
+    /// The subqueries of the expressions, referenced by [`Expr::Exists`], [`Expr::Count`]
+    /// and [`Expr::Collect`].
     pub(crate) subqueries: Vec<Arc<SingleQuery>>,
     /// What each subquery is.
     pub(crate) kinds: Vec<SubqueryKind>,
@@ -136,6 +137,8 @@ pub(crate) enum Shortest {
 pub(crate) enum SubqueryKind {
     /// `EXISTS { ... }`.
     Exists,
+    /// `COUNT { ... }`.
+    Count,
     /// A pattern as a condition, which cannot introduce variables.
     Predicate,
     /// `[(a)-->(b) WHERE ... | b.name]`: a `MATCH` and a `RETURN` of one value.
@@ -310,6 +313,8 @@ pub(crate) enum Expr {
     /// Whether subquery `n` of the statement has a result (`EXISTS { ... }`, a pattern
     /// predicate or `exists(pattern)`).
     Exists(Nth, Arc<SingleQuery>),
+    /// How many results subquery `n` of the statement has (`COUNT { ... }`).
+    Count(Nth, Arc<SingleQuery>),
     /// The list of what subquery `n` of the statement returns (a pattern comprehension).
     Collect(Nth, Arc<SingleQuery>),
 }
@@ -669,11 +674,11 @@ const WRITE_CLAUSES: [&str; 7] = [
 ];
 
 /// Where a single query appears: on its own (`Top`), as a part of a `UNION`, or as the body of
-/// an `EXISTS` subquery.
+/// an `EXISTS` or `COUNT` subquery.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Context {
     Top,
-    Subquery,
+    Subquery(&'static str),
 }
 
 impl Parser<'_> {
@@ -890,7 +895,7 @@ impl Parser<'_> {
             None => false,
             Some(ClauseKind::Return(_)) => true,
             Some(kind) if kind.writes() => true,
-            Some(_) => context == Context::Subquery,
+            Some(_) => matches!(context, Context::Subquery(_)),
         };
         if complete {
             return Ok(());
@@ -921,9 +926,9 @@ impl Parser<'_> {
 
     /// Refuses the clause `word`, which changes the graph, where it cannot stand.
     fn check_write(&self, word: &str, context: Context) -> Result<()> {
-        let message = if context == Context::Subquery {
+        let message = if let Context::Subquery(what) = context {
             format!(
-                "{} cannot appear in an EXISTS subquery, which only reads the graph",
+                "{} cannot appear in {what} subquery, which only reads the graph",
                 word.to_ascii_uppercase()
             )
         } else if self.read_only {
@@ -1569,30 +1574,43 @@ impl Parser<'_> {
         let n = Nth(self.subqueries.len() - 1);
         match kind {
             SubqueryKind::Comprehension => Expr::Collect(n, query),
-            _ => Expr::Exists(n, query),
+            SubqueryKind::Count => Expr::Count(n, query),
+            SubqueryKind::Exists | SubqueryKind::Predicate => Expr::Exists(n, query),
         }
     }
 
-    /// The pattern comprehension after the opening bracket, or `None` (consuming nothing) if there
-    /// is none: a pattern is only one before `WHERE` or `|`, as a list may also start with a
-    /// pattern predicate.
-    #[inline(never)]
-    fn pattern_comprehension(&mut self) -> Result<Option<Expr>> {
+    /// Whether a pattern comprehension follows the opening bracket: a pattern is only one before
+    /// `WHERE` or `|`, as a list may also start with a pattern predicate.
+    fn pattern_comprehension_follows(&self) -> bool {
         let name = if self.name_then(&["="]) { 2 } else { 0 };
         let end = self.after_relationship_pattern(self.i + name);
-        let follows = |end| self.sym_at(end, "|") || self.keyword_at(end - self.i, "where");
-        if !end.is_some_and(follows) {
-            return Ok(None);
-        }
+        end.is_some_and(|end| self.sym_at(end, "|") || self.keyword_at(end - self.i, "where"))
+    }
+
+    /// The pattern comprehension after its opening bracket. (Its parts are put together in a
+    /// function of its own, so that their copies are not on the stack at every level.)
+    #[inline(never)]
+    fn pattern_comprehension(&mut self) -> Result<Expr> {
         let at = self.pos();
         let pattern = self.pattern()?;
         let filter = self.where_condition()?;
         let matched = self.since(at);
         self.expect("|")?;
         let start = self.pos();
-        let item = (self.expr()?, "value".to_owned());
+        let item = self.expr()?;
         let returned = self.since(start);
         self.expect("]")?;
+        Ok(self.collected(at, (pattern, filter, matched), (item, returned)))
+    }
+
+    /// `[pattern WHERE filter | item]` at `at` as the subquery whose rows are its elements.
+    #[inline(never)]
+    fn collected(
+        &mut self,
+        at: usize,
+        (pattern, filter, matched): (Pattern, Option<Expr>, Span),
+        (item, returned): (Expr, Span),
+    ) -> Expr {
         let clauses = [
             (
                 matched,
@@ -1607,7 +1625,7 @@ impl Parser<'_> {
                 ClauseKind::Return(Box::new(Projection {
                     distinct: false,
                     star: false,
-                    items: vec![item],
+                    items: vec![(item, "value".to_owned())],
                     order: Vec::new(),
                     skip: None,
                     limit: None,
@@ -1619,8 +1637,7 @@ impl Parser<'_> {
             .into_iter()
             .map(|(span, kind)| Clause { at, span, kind })
             .collect();
-        let query = SingleQuery { clauses };
-        Ok(Some(self.subquery(query, SubqueryKind::Comprehension)))
+        self.subquery(SingleQuery { clauses }, SubqueryKind::Comprehension)
     }
 
     /// The predicate that tests `pattern`.
@@ -1639,26 +1656,30 @@ impl Parser<'_> {
         self.subquery(query, SubqueryKind::Predicate)
     }
 
-    /// The body of `EXISTS { ... }` after the opening brace, up to and including the closing
-    /// one: clauses, or patterns with an optional `WHERE`.
-    fn exists_body(&mut self) -> Result<Expr> {
+    /// The body of `EXISTS { ... }` or `COUNT { ... }` after the opening brace, up to and including
+    /// the closing one: clauses, or patterns with an optional `WHERE`.
+    fn subquery_body(&mut self, kind: SubqueryKind) -> Result<Expr> {
         let outer = std::mem::replace(&mut self.in_where, false);
         let query = if self.clause_word().is_some() {
-            self.single_query(Context::Subquery)?
+            let what = match kind {
+                SubqueryKind::Count => "a COUNT",
+                _ => "an EXISTS",
+            };
+            self.single_query(Context::Subquery(what))?
         } else {
             let at = self.pos();
-            let kind = self.match_clause(false)?;
+            let matched = self.match_clause(false)?;
             SingleQuery {
                 clauses: vec![Clause {
                     at,
                     span: self.since(at),
-                    kind,
+                    kind: matched,
                 }],
             }
         };
         self.expect("}")?;
         self.in_where = outer;
-        Ok(self.subquery(query, SubqueryKind::Exists))
+        Ok(self.subquery(query, kind))
     }
 
     /// An expression, one level of nesting deeper than what surrounds it.
@@ -1919,7 +1940,11 @@ impl Parser<'_> {
             Tok::Ident(s) if s.eq_ignore_ascii_case("case") => return self.case_expr(),
             Tok::Ident(s) if s.eq_ignore_ascii_case("exists") && self.sym_at(self.i + 1, "{") => {
                 self.i += 2;
-                return self.exists_body();
+                return self.subquery_body(SubqueryKind::Exists);
+            }
+            Tok::Ident(s) if s.eq_ignore_ascii_case("count") && self.sym_at(self.i + 1, "{") => {
+                self.i += 2;
+                return self.subquery_body(SubqueryKind::Count);
             }
             Tok::Ident(_) if self.sym_at(self.i + 1, "(") => return self.call(),
             Tok::Ident(_) | Tok::Quoted(_) => {
@@ -1957,24 +1982,36 @@ impl Parser<'_> {
         let end = self.closing[self.i];
         self.i += 1;
         if self.name_at(self.i) && self.keyword_at(1, "in") && !self.has_comma(self.i + 2, end) {
-            let (var, list) = self.binding_in()?;
-            let filter = self.where_condition()?.map(Box::new);
-            let map = if self.eat("|") {
-                Some(Box::new(self.expr()?))
-            } else {
-                None
-            };
-            self.expect("]")?;
-            return Ok(Expr::ListComp {
-                var,
-                list: Box::new(list),
-                filter,
-                map,
-            });
+            return self.list_comprehension();
         }
-        if let Some(comprehension) = self.pattern_comprehension()? {
-            return Ok(comprehension);
+        if self.pattern_comprehension_follows() {
+            return self.pattern_comprehension();
         }
+        self.list_items()
+    }
+
+    /// The list comprehension after its opening bracket.
+    #[inline(never)]
+    fn list_comprehension(&mut self) -> Result<Expr> {
+        let (var, list) = self.binding_in()?;
+        let filter = self.where_condition()?.map(Box::new);
+        let map = if self.eat("|") {
+            Some(Box::new(self.expr()?))
+        } else {
+            None
+        };
+        self.expect("]")?;
+        Ok(Expr::ListComp {
+            var,
+            list: Box::new(list),
+            filter,
+            map,
+        })
+    }
+
+    /// The items of a list after its opening bracket.
+    #[inline(never)]
+    fn list_items(&mut self) -> Result<Expr> {
         let mut items = Vec::new();
         if self.eat("]") {
             return Ok(Expr::List(items));

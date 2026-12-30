@@ -10,10 +10,17 @@ use std::sync::Arc;
 use super::syntax::Dir;
 use crate::algorithms::frozen::{Frozen, Rows};
 use crate::attrs::Attrs;
+use crate::cancel::Ticker;
 use crate::graph::{Graph, GraphState, Snapshot};
 use crate::lookup::{Index, Kind};
 use crate::symbols::NamesView;
 use crate::version::Lineage;
+
+/// A neighbor of a node, and the edge to it.
+pub(crate) type Neighbor = (u32, (u32, u32));
+
+/// Neighbors of a node in ID order.
+pub(crate) type Walk<'a> = Box<dyn Iterator<Item = Neighbor> + 'a>;
 
 /// A graph as the evaluator reads it. Nodes are numbered (`u32`); an edge is `(tail, head)`,
 /// an undirected edge with the endpoint first in ID order. Every enumeration follows the ID
@@ -42,7 +49,24 @@ pub(crate) trait GraphView {
     /// Neighbors of `v` along `dir` as `(next node, edge)`, in neighbor ID order (on a directed
     /// graph, `Both` merges the outgoing and incoming arcs, the outgoing one first for
     /// antiparallel arcs, and lists a self-loop once).
-    fn neighbors(&self, v: u32, dir: Dir) -> Vec<(u32, (u32, u32))>;
+    fn neighbors(&self, v: u32, dir: Dir) -> Vec<Neighbor> {
+        self.walk(v, dir).collect()
+    }
+    /// [`GraphView::neighbors`] one by one: what is not asked for costs nothing.
+    fn walk(&self, v: u32, dir: Dir) -> Walk<'_>;
+    /// The edge from `tail` to `head` (undirected: between them), if there is one.
+    fn edge_between(&self, tail: u32, head: u32) -> Option<(u32, u32)>;
+    /// The edges by which [`GraphView::neighbors`] reaches `b` from `a`, in the same order.
+    fn between(&self, a: u32, b: u32, dir: Dir) -> [Option<(u32, u32)>; 2] {
+        match dir {
+            Dir::Out => [self.edge_between(a, b), None],
+            Dir::In => [self.edge_between(b, a), None],
+            Dir::Both => {
+                let out = self.edge_between(a, b);
+                [out, self.edge_between(b, a).filter(|e| out != Some(*e))]
+            }
+        }
+    }
     fn node_attrs(&self, v: u32) -> Option<&Attrs>;
     fn edge_attrs(&self, tail: u32, head: u32) -> Option<&Attrs>;
     /// The weight of an existing edge.
@@ -89,12 +113,12 @@ enum Way {
 struct Handles {
     /// The places of the handles in ID order, if the lineage knows them.
     ranks: Option<Arc<[u32]>>,
-    /// The nodes in ID order, once a statement goes through all of them.
+    /// The nodes in ID order, if the lineage does not keep the order for them.
     order: OnceCell<Vec<u32>>,
     /// How many adjacency lists have been read, and how many may be.
     read: Cell<u64>,
     limit: u64,
-    /// Whether the order of the nodes may stay with the lineage.
+    /// Whether the order of the nodes comes from the lineage, and may stay there.
     keep: bool,
 }
 
@@ -230,6 +254,8 @@ impl StateView {
             Way::Dense(g) => g.out(v as usize).to_vec(),
             Way::Handles(h) => {
                 h.count(1);
+                #[cfg(test)]
+                super::seek::probes::count_read(self.length(v, incoming));
                 let list = if incoming && self.lineage.directed {
                     self.state.inc(v)
                 } else {
@@ -292,33 +318,56 @@ impl Handles {
 /// [`GraphView::neighbors`]).
 pub(super) fn merged<'l>(
     v: u32,
-    outs: impl ExactSizeIterator<Item = u32> + 'l,
-    ins: impl ExactSizeIterator<Item = u32> + 'l,
-    order: impl Fn(u32, u32) -> Ordering,
-) -> Vec<(u32, (u32, u32))> {
-    let mut out = Vec::with_capacity(outs.len() + ins.len());
-    let (mut outs, mut ins) = (outs.peekable(), ins.peekable());
-    loop {
-        match (outs.peek(), ins.peek()) {
-            (Some(&o), next) if next.is_none_or(|&i| order(o, i) != Ordering::Greater) => {
-                out.push((o, (v, o)));
-                outs.next();
-            }
-            (_, Some(&i)) => {
-                if i != v {
-                    out.push((i, (i, v)));
-                }
-                ins.next();
-            }
-            _ => return out,
+    outs: impl Iterator<Item = u32> + 'l,
+    ins: impl Iterator<Item = u32> + 'l,
+    order: impl Fn(u32, u32) -> Ordering + 'l,
+) -> impl Iterator<Item = Neighbor> + 'l {
+    let (mut outs, mut ins) = (outs.peekable(), ins.filter(move |&i| i != v).peekable());
+    std::iter::from_fn(move || match (outs.peek(), ins.peek()) {
+        (Some(&o), next) if next.is_none_or(|&i| order(o, i) != Ordering::Greater) => {
+            outs.next();
+            Some((o, (v, o)))
         }
-    }
+        _ => ins.next().map(|i| (i, (i, v))),
+    })
 }
 
 /// The nodes of a [`StateView`] in ID order.
 pub(crate) enum Nodes<'a> {
     Numbers(Range<u32>),
     Handles(std::iter::Copied<std::slice::Iter<'a, u32>>),
+    Ordered(Ordered<'a>),
+}
+
+/// The nodes of a version among the handles that its lineage has in ID order.
+pub(crate) struct Ordered<'a> {
+    state: &'a GraphState,
+    order: Arc<[u32]>,
+    at: usize,
+    /// The handles that `order` lacks, with their places in it.
+    late: std::iter::Peekable<std::vec::IntoIter<(usize, u32)>>,
+    ticker: Ticker,
+}
+
+impl Iterator for Ordered<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        loop {
+            self.ticker.tick();
+            let v = match self.late.next_if(|&(place, _)| place <= self.at) {
+                Some((_, v)) => v,
+                None => {
+                    let v = *self.order.get(self.at)?;
+                    self.at += 1;
+                    v
+                }
+            };
+            if self.state.contains(v) {
+                return Some(v);
+            }
+        }
+    }
 }
 
 impl Iterator for Nodes<'_> {
@@ -329,6 +378,7 @@ impl Iterator for Nodes<'_> {
         match self {
             Nodes::Numbers(nodes) => nodes.next(),
             Nodes::Handles(nodes) => nodes.next(),
+            Nodes::Ordered(nodes) => nodes.next(),
         }
     }
 }
@@ -342,11 +392,22 @@ impl GraphView for StateView {
     fn nodes(&self) -> Nodes<'_> {
         match &self.way {
             Way::Dense(g) => Nodes::Numbers(0..g.n() as u32),
+            // (Whoever leaves nothing behind sorts for itself.)
+            Way::Handles(h) if h.keep && self.state.is_dense() => {
+                let (order, late) = self.lineage.symbols.ordered(self.state.bound);
+                Nodes::Ordered(Ordered {
+                    state: &self.state,
+                    order,
+                    at: 0,
+                    late: late.into_iter().peekable(),
+                    ticker: Ticker::new(),
+                })
+            }
             Way::Handles(h) => {
                 let order = h.order.get_or_init(|| {
                     // Sorting costs less than the dense adjacency, but not nothing.
                     h.count((self.state.node_count() / 4 / ELEMENTS_PER_LIST) as u64);
-                    let ranks = self.state.ranks(&self.lineage.symbols, h.keep);
+                    let ranks = self.state.ranks(&self.lineage.symbols, false);
                     self.state.sorted_by(ranks, &self.names)
                 });
                 Nodes::Handles(order.iter().copied())
@@ -383,49 +444,54 @@ impl GraphView for StateView {
         self.state.edge_count
     }
 
-    fn neighbors(&self, v: u32, dir: Dir) -> Vec<(u32, (u32, u32))> {
-        match &self.way {
+    fn walk(&self, v: u32, dir: Dir) -> Walk<'_> {
+        let walk: Walk<'_> = match &self.way {
             Way::Dense(g) => {
-                let v = v as usize;
-                if !g.directed {
-                    let v = v as u32;
-                    let list = g.out(v as usize).iter();
-                    return list.map(|&n| (n, (v.min(n), v.max(n)))).collect();
-                }
-                let (tail, head) = (v as u32, v as u32);
+                let (outs, ins) = (g.out(v as usize).iter(), g.inc(v as usize).iter());
                 match dir {
-                    Dir::Out => g.out(v).iter().map(|&n| (n, (tail, n))).collect(),
-                    Dir::In => g.inc(v).iter().map(|&n| (n, (n, head))).collect(),
+                    _ if !g.directed => Box::new(outs.map(move |&n| (n, (v.min(n), v.max(n))))),
+                    Dir::Out => Box::new(outs.map(move |&n| (n, (v, n)))),
+                    Dir::In => Box::new(ins.map(move |&n| (n, (n, v)))),
                     Dir::Both => {
-                        let (outs, ins) = (g.out(v).iter().copied(), g.inc(v).iter().copied());
-                        merged(tail, outs, ins, |a, b| a.cmp(&b))
+                        let (outs, ins) = (outs.copied(), ins.copied());
+                        Box::new(merged(v, outs, ins, |a, b| a.cmp(&b)))
                     }
                 }
             }
             Way::Handles(h) => {
                 h.count(1);
-                let outs = self.state.out(v);
-                if !self.lineage.directed {
-                    let list = outs.iter();
-                    return list.map(|a| (a.node, self.undirected(v, a.node))).collect();
-                }
+                let outs = self.state.out(v).iter().map(|a| a.node);
                 match dir {
-                    Dir::Out => outs.iter().map(|a| (a.node, (v, a.node))).collect(),
+                    _ if !self.lineage.directed => {
+                        Box::new(outs.map(move |n| (n, self.undirected(v, n))))
+                    }
+                    Dir::Out => Box::new(outs.map(move |n| (n, (v, n)))),
                     Dir::In => {
-                        let ins = self.state.inc(v);
-                        ins.iter().map(|a| (a.node, (a.node, v))).collect()
+                        let ins = self.state.inc(v).iter();
+                        Box::new(ins.map(move |a| (a.node, (a.node, v))))
                     }
                     Dir::Both => {
                         h.count(1);
-                        let (outs, ins) = (outs.iter(), self.state.inc(v).iter());
-                        let node = |a: &crate::graph::Adj| a.node;
-                        merged(v, outs.map(node), ins.map(node), |a, b| {
-                            self.node_order(a, b)
-                        })
+                        let ins = self.state.inc(v).iter().map(|a| a.node);
+                        Box::new(merged(v, outs, ins, |a, b| self.node_order(a, b)))
                     }
                 }
             }
+        };
+        #[cfg(test)]
+        let walk = Box::new(walk.inspect(|_| super::seek::probes::count_read(1)));
+        walk
+    }
+
+    fn edge_between(&self, tail: u32, head: u32) -> Option<(u32, u32)> {
+        if let Way::Handles(h) = &self.way {
+            h.count(1);
         }
+        self.edge_weight(tail, head)?;
+        Some(match self.lineage.directed {
+            true => (tail, head),
+            false => self.undirected(tail, head),
+        })
     }
 
     #[inline]

@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::super::syntax::Dir;
-use super::super::view::GraphView;
+use super::super::view::{GraphView, Walk};
 use crate::attrs::Attrs;
 use crate::graph::{GraphState, NODE_LEAF, NodeEntry, Snapshot};
 use crate::lookup::{Index, Kind};
@@ -151,6 +151,14 @@ impl GraphView for HandleView<'_> {
                 all
             }
         }
+    }
+
+    fn walk(&self, v: u32, dir: Dir) -> Walk<'_> {
+        Box::new(self.neighbors(v, dir).into_iter())
+    }
+
+    fn edge_between(&self, tail: u32, head: u32) -> Option<(u32, u32)> {
+        self.edge_weight(tail, head).map(|_| self.key(tail, head))
     }
 
     #[inline]

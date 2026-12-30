@@ -11,7 +11,7 @@ use chronograph_core::query::{
 use chronograph_core::{
     BigInt, Error, Graph, QueryResult, Rational, Snapshot, Value, execute, query,
 };
-use common::{Rng, small_stack};
+use common::{Rng, grows_linearly, small_stack};
 
 #[test]
 fn row_limits_bound_steps_not_the_sum_of_the_pipeline() {
@@ -2607,6 +2607,16 @@ fn statements_nest_at_most_128_levels() {
                 None,
             ),
             (
+                "RETURN ",
+                "false OR false XOR true AND true = 1 IN [1, 2] + 1 * [()-[{k: ",
+                "1",
+                "}]->() | 1]",
+                128,
+                None,
+            ),
+            ("RETURN ", "[()-[{k: ", "1", "}]->() | 1]", 128, None),
+            ("RETURN ", "[()-->() | ", "1", "]", 128, None),
+            (
                 "WITH $one AS m RETURN 1 IN [m] AND ",
                 "(true = ",
                 "true",
@@ -2691,6 +2701,8 @@ fn statements_nest_at_most_128_levels() {
             let done = execute(&mut g, &text, &BTreeMap::new());
             assert_eq!(done.is_ok(), ok, "{levels}: {done:?}");
             assert_eq!(g.node_count(), if ok { 3 } else { 2 });
+            let plan = explain(&snap, &text, &BTreeMap::new());
+            assert_eq!(plan.is_ok(), ok, "{levels}");
         }
         // The targets of DELETE, whose form is looked at before the statement runs.
         for (open, inner, close, levels) in [
@@ -2861,6 +2873,22 @@ fn chains_of_any_length_run_on_a_small_stack() {
 }
 
 #[test]
+fn clauses_that_name_their_nodes_are_planned_in_linear_time() {
+    on_a_small_stack(|| {
+        assert!(grows_linearly(2_500, &|n| {
+            let merges: String = (0..n)
+                .map(|i| format!("MERGE (n{i}:N {{k: {i}}}) "))
+                .collect();
+            let start = std::time::Instant::now();
+            let r = execute(&mut Graph::directed(), &merges, &BTreeMap::new()).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(r.counters.nodes_created, n as u64);
+            elapsed
+        }));
+    });
+}
+
+#[test]
 fn values_nest_at_most_128_levels() {
     on_a_small_stack(|| {
         let snap = Graph::directed().commit("");
@@ -2896,6 +2924,37 @@ fn values_nest_at_most_128_levels() {
         ));
         assert!(execute(&mut snap.branch(), "RETURN 1", &params).is_err());
     });
+}
+
+/// A parameter may be given by the name that the statement writes, as in SPARQL.
+#[test]
+fn a_parameter_is_named_with_its_sign_or_without() {
+    let snap = one_edge();
+    let text = "RETURN $a + $b AS sum";
+    let of = |names: &[&str]| -> BTreeMap<String, Value> {
+        let named = names.iter().map(|n| (n.to_string(), Value::Int(2)));
+        named.collect()
+    };
+    let expected = run(&snap, "RETURN 4 AS sum");
+    let (bare, signed, twice) = (of(&["a", "b"]), of(&["$a", "b"]), of(&["$a", "a", "b"]));
+    assert_eq!(query(&snap, text, &signed).unwrap(), expected);
+    let done = execute(&mut snap.branch(), text, &signed).unwrap();
+    assert_eq!(done.rows, expected.rows);
+    assert_eq!(explain(&snap, text, &signed).unwrap().steps.len(), 1);
+    assert_eq!(column_kinds(text, &signed).unwrap().len(), 1);
+    let build = |params| StandingQuery::build(&snap, text, params).unwrap();
+    let standing = build(&signed);
+    assert_eq!(standing.params(), &bare);
+    assert!(standing.changes(&build(&bare)).unwrap().added.is_empty());
+    let message = "parameter $a is bound twice";
+    for e in [
+        query(&snap, text, &twice).unwrap_err(),
+        execute(&mut snap.branch(), text, &twice).unwrap_err(),
+        explain(&snap, text, &twice).unwrap_err(),
+        StandingQuery::build(&snap, text, &twice).unwrap_err(),
+    ] {
+        assert!(e.to_string().contains(message), "{e}");
+    }
 }
 
 /// These took twice as long with every level: an operand between two comparisons was copied and
@@ -3477,7 +3536,7 @@ standing queries evaluate from scratch"
         }
     }
     // It fails where the query fails.
-    for text in ["MATCH (a", "CREATE (a)", "RETURN x", "RETURN $x"] {
+    for text in ["MATCH (a", "RETURN x", "RETURN $x"] {
         let expected = query(&snap, text, &none).unwrap_err().to_string();
         assert_eq!(
             explain(&snap, text, &none).unwrap_err().to_string(),
@@ -3490,6 +3549,80 @@ standing queries evaluate from scratch"
     };
     let e = explain_with(&snap, "MATCH (a) RETURN a", &none, &few).unwrap_err();
     assert!(matches!(e, Error::LimitExceeded(_)));
+}
+
+#[test]
+fn the_plan_of_a_statement_that_changes_the_graph() {
+    let snap = cities();
+    let params = BTreeMap::from([("pop".to_owned(), Value::Int(5))]);
+    let text = "MATCH (a:Port) MERGE (b:Port {pop: $pop}) ON CREATE SET b.n = COUNT { (b)-->() } \
+                MERGE (a)-[r:R]->(b) CREATE p = (a)-[:S]->(c:New) \
+                FOREACH (x IN [(a)-->(d) | d] | SET x.k = 1 MERGE (:Port {pop: x.k})) \
+                REMOVE a.k WITH c DETACH DELETE c";
+    let plan = explain(&snap, text, &params).unwrap();
+    assert_eq!(
+        plan.to_string(),
+        "\
+MATCH (a:Port)
+  (a:Port)  <- label Port, 10 candidates
+MERGE (b:Port {pop: $pop}) ON CREATE SET b.n = COUNT { (b)-->() }
+  (b:Port {pop: $pop})  <- attribute pop = 5, 1 candidate
+  COUNT { (b)-->() }
+    (b)  <- b, bound before
+    -->()  <- neighbors of b
+MERGE (a)-[r:R]->(b)
+  (a)  <- a, bound before
+  -[r:R]->(b)  <- between a and b
+CREATE p = (a)-[:S]->(c:New)
+FOREACH (x IN [(a)-->(d) | d] | SET x.k = 1 MERGE (:Port {pop: x.k}))
+  [(a)-->(d) | d]
+    (a)  <- a, bound before
+    -->(d)  <- neighbors of a
+  SET x.k = 1
+  MERGE (:Port {pop: x.k})
+    (:Port {pop: x.k})  <- label Port or attribute pop = x.k or all nodes, chosen for each row
+REMOVE a.k
+WITH c
+DETACH DELETE c
+standing query: not maintained, the statement changes the graph, and standing queries only read"
+    );
+    let of = plan.steps.iter().map(|s| (s.kind, s.binds.join(" ")));
+    let expected = [
+        ("match", "a"),
+        ("merge", "b"),
+        ("merge", "r"),
+        ("create", "c p"),
+        ("foreach", ""),
+        ("remove", ""),
+        ("with", "c"),
+        ("delete", ""),
+    ];
+    assert_eq!(of.collect::<Vec<_>>(), expected.map(|(k, b)| (k, b.into())));
+    // The changes are only shown, and what `execute` refuses is refused.
+    let run = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let error = explain_with(&snap, text, &params, &run).unwrap_err();
+    assert!(
+        matches!(&error, Error::InvalidArgument(m) if m.contains("changes nothing")),
+        "{error}"
+    );
+    let mut multi = Graph::new_multi(true);
+    multi.add_nodes(["a"]).unwrap();
+    let multi = multi.commit("");
+    for (snap, text) in [
+        (&snap, "MATCH (a"),
+        (&snap, "CREATE (a)-->(b)"),
+        (&snap, "MATCH (a) MERGE (a)"),
+        (&snap, "CREATE (a {k: $x})"),
+        (&multi, "MERGE (a)-[:R]->(b)"),
+        (&multi, "FOREACH (x IN [] | MERGE (a)-[:R]->(b))"),
+    ] {
+        let expected = chronograph_core::execute(&mut snap.branch(), text, &params).unwrap_err();
+        let error = explain(snap, text, &params).unwrap_err();
+        assert_eq!(error.to_string(), expected.to_string(), "{text}");
+    }
 }
 
 #[test]
@@ -3722,6 +3855,84 @@ fn paths_are_values_with_nodes_and_relationships() {
 }
 
 #[test]
+fn count_subqueries_count_what_a_comprehension_lists() {
+    let none = BTreeMap::new();
+    for seed in 0..40 {
+        let snap = random_graph(seed);
+        for (count, list) in [
+            ("COUNT { (a)-->() }", "[(a)-->(b) | b]"),
+            (
+                "count{ MATCH (a)-->(b) WHERE b <> a }",
+                "[(a)-->(b) WHERE b <> a | b]",
+            ),
+            (
+                "COUNT { (a)-->(b)-->(c) WHERE COUNT { (c)-->() } > 1 }",
+                "[(a)-->(b)-->(c) WHERE size([(c)-->(d) | d]) > 1 | c]",
+            ),
+            (
+                "COUNT { MATCH (a)-->(b) RETURN id(b) AS b }",
+                "[(a)-->(b) | b]",
+            ),
+        ] {
+            let text = format!("MATCH (a) RETURN {count} AS n, size({list}) AS m");
+            for row in run(&snap, &text).rows {
+                assert_eq!(row[0], row[1], "seed {seed}: {text}");
+            }
+        }
+        // What the clauses of the subquery leave over is counted, and `count(*)` is as before.
+        let row = &run(
+            &snap,
+            "RETURN COUNT { MATCH (a)-->(b) RETURN DISTINCT b } AS last, \
+             COUNT { MATCH (a) RETURN a ORDER BY id(a) SKIP 1 LIMIT 2 } AS page, \
+             COUNT { MATCH (a) RETURN count(*) AS n } AS one, COUNT { MATCH (a) RETURN a LIMIT 2 } AS two, \
+             count(*) AS rows",
+        )
+        .rows[0];
+        let ends: BTreeSet<_> = arcs(&snap).into_iter().map(|(_, v, _)| v).collect();
+        let nodes = snap.node_count() as i64;
+        let counts = [
+            ends.len() as i64,
+            (nodes - 1).clamp(0, 2),
+            1,
+            nodes.min(2),
+            1,
+        ];
+        assert_eq!(*row, counts.map(Value::Int), "seed {seed}");
+    }
+    let snap = diamond();
+    let text = "MATCH (a) WHERE COUNT { (a)-->() } = 2 RETURN a";
+    assert_eq!(run(&snap, text).rows, [[s("a")]]);
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let plan = explain_with(&snap, text, &none, &options).unwrap();
+    let count = &plan.steps[0].steps[1];
+    assert_eq!(
+        (count.kind, &*count.part, count.rows, count.tried),
+        ("count", "COUNT { (a)-->() }", Some(5), Some(4))
+    );
+    assert!(plan.reason.unwrap().contains("a COUNT subquery"));
+
+    for (text, message) in [
+        ("RETURN COUNT { }", "expected"),
+        (
+            "RETURN COUNT { CREATE (a) }",
+            "cannot appear in a COUNT subquery",
+        ),
+        (
+            "MATCH (a) MERGE (b {k: COUNT { (a)-->() }})",
+            "COUNT { ... }",
+        ),
+        ("RETURN COUNT { (a) WHERE 1 }", "WHERE"),
+        ("RETURN COUNT { MATCH (a) RETURN 1 / 0 }", "zero"),
+    ] {
+        let error = chronograph_core::execute(&mut snap.branch(), text, &none).unwrap_err();
+        assert!(error.to_string().contains(message), "{text}: {error}");
+    }
+}
+
+#[test]
 fn paths_and_comprehensions_refuse_what_they_cannot_be() {
     let (snap, empty) = (diamond(), Graph::directed().commit(""));
     let result = |snap: &Snapshot, text: &str| query(snap, text, &BTreeMap::new());
@@ -3791,6 +4002,8 @@ fn row_limits_count_shortest_paths_and_what_comprehensions_collect() {
             3,
         ),
         ("RETURN [(a)-->(b) | [(c)-[*]->(d) | d]]", 11),
+        ("RETURN COUNT { (a)-->(b) }", 5),
+        ("RETURN COUNT { UNWIND [1, 2, 3] AS x RETURN x }", 3),
         // b, c, d from a; d from b and c.
         ("MATCH shortestPath((a)-[*]->(b)) RETURN 1", 5),
         // Two of them lead from a to d.

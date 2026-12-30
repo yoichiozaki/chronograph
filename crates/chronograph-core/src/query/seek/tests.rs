@@ -7,8 +7,9 @@ use std::sync::Arc;
 use super::super::lists::probes::{WALK, WALKED};
 use super::super::matcher::probes::TRIED;
 use super::super::{StandingQuery, execute, query};
-use super::probes::{DENSE, EAGER, FOUND, LIMIT, SCAN};
+use super::probes::{DENSE, EAGER, FOUND, LIMIT, READ, SCAN};
 use crate::attrs::Value;
+use crate::graph::work::{HANDLES_ORDERED, take};
 use crate::graph::{Graph, Snapshot};
 use crate::tests::ONE_IN;
 
@@ -302,6 +303,9 @@ impl Writer {
         for _ in 0..[0, 0, 1, 1, 1, 2][self.rng.below(6)] {
             let name = if self.chance(4) {
                 self.fresh()
+            } else if self.chance(8) {
+                // One that is bound already, maybe in this pattern.
+                self.rels.last().cloned().unwrap_or_default()
             } else {
                 String::new()
             };
@@ -320,11 +324,38 @@ impl Writer {
         out
     }
 
+    /// A shortest path, with a name or without one.
+    fn shortest(&mut self) -> String {
+        let function = self.rng.pick(&["shortestPath", "allShortestPaths"]);
+        let (path, name) = (self.fresh(), self.fresh());
+        let (path, name) = match self.rng.below(4) {
+            0 => {
+                self.values.push(path.clone());
+                (format!("{path} = "), String::new())
+            }
+            1 => {
+                self.values.push(name.clone());
+                (String::new(), name)
+            }
+            _ => (String::new(), String::new()),
+        };
+        let types = self.rng.pick(&["", "", ":T", ":T|S"]);
+        let hops = self.rng.pick(&["*", "*", "*0..", "*..2"]);
+        let arrow = self.rng.pick(&["->", "-"]);
+        let (a, b) = (self.pattern_node(), self.pattern_node());
+        format!("{path}{function}({a}-[{name}{types}{hops}]{arrow}{b})")
+    }
+
     fn condition(&mut self, a: &str) -> String {
         let key = self.rng.pick(&KEYS);
         let (x, y) = (self.operand(), self.operand());
         let label = self.rng.pick(&LABELS);
-        match self.rng.below(30) {
+        match self.rng.below(35) {
+            30 => format!("({a}.{key} = {x} OR {a}.{key} = {y})"),
+            31 => format!("({a}.{key} IN $list OR ({x} = {a}.{key} OR {a}.{key} IN [{y}]))"),
+            32 => format!("(id({a}) = 'n1' OR id({a}) IN ['n5', {x}])"),
+            33 => format!("({a}:{label} OR {a}:M:L)"),
+            34 => format!("({a}.{key} = {x} OR {a}.{key} IN {y})"),
             24 => format!("NOT {a}.{key} IN $list"),
             25 => format!("({a}.{key} IN $many) IS NULL"),
             26 => format!("NOT {a}.{key} IN [{y}, [1, 2], [1, null], {{k: 1}}, 'ab']"),
@@ -378,7 +409,10 @@ impl Writer {
             }
             i => {
                 let optional = if i == 2 { "OPTIONAL " } else { "" };
-                let mut patterns = self.pattern();
+                let mut patterns = match self.chance(8) {
+                    true => self.shortest(),
+                    false => self.pattern(),
+                };
                 if self.chance(4) {
                     patterns += &format!(", {}", self.pattern());
                 }
@@ -817,6 +851,22 @@ fn lookups_try_only_what_they_find() {
             "MATCH (a {x: 7}) WHERE EXISTS { MATCH (b:Rare) } RETURN a",
             (1, 2),
         ),
+        // The sides of an `OR` are one list.
+        ("MATCH (a) WHERE a.x = 7 OR 8 = a.x RETURN a", (2, 2)),
+        (
+            "MATCH (a) WHERE a.x = 7 OR (a.x IN [8, 9] OR a.x = 8) OR a.x = 7 RETURN a",
+            (3, 3),
+        ),
+        (
+            "MATCH (a) WHERE id(a) = 'n7' OR id(a) IN ['n8', 'n9'] RETURN a",
+            (3, 3),
+        ),
+        ("MATCH (a) WHERE a:Rare OR a:None:Common RETURN a", (10, 10)),
+        (
+            "MATCH (a) WHERE a.x = 7 OR a.name = 'name007' RETURN a",
+            (1, 1000),
+        ),
+        ("MATCH (a) WHERE a.x = 7 OR a.x > 998 RETURN a", (2, 1000)),
         // Not a lookup, and one that would leave most nodes.
         ("MATCH (a) WHERE a.x + 0 = 7 RETURN a", (1, 1000)),
         ("MATCH (a) WHERE a.x >= 100 RETURN a", (900, 1000)),
@@ -825,7 +875,157 @@ fn lookups_try_only_what_they_find() {
     }
 }
 
+/// The nodes of a range or a prefix have to be sorted, those of one label or value do not.
+#[test]
+fn a_lookup_counts_by_what_it_takes() {
+    let mut g = Graph::directed();
+    for i in 0..100 {
+        let some = i % 10 < 3;
+        let attrs = [
+            ("label", if some { "B" } else { "A" }.into()),
+            ("k", some.into()),
+            ("x", Value::Int(i)),
+            (
+                "s",
+                Value::from(format!("{}{i}", if i < 26 { "p" } else { "q" })),
+            ),
+        ];
+        g.add_node_with_attrs(&format!("n{i:02}"), attrs).unwrap();
+    }
+    for i in 0..3 {
+        let labels = Value::from(vec!["C".into(), "D".into()]);
+        g.add_node_with_attrs(&format!("two{i}"), [("labels", labels)])
+            .unwrap();
+    }
+    let s = g.commit("graph");
+    for (text, expected) in [
+        ("MATCH (n) WHERE n:C OR n:D RETURN n", (3, 3)),
+        ("MATCH (n:B) WHERE n.x >= 74 RETURN n", (6, 30)),
+        ("MATCH (n:B) WHERE n.s STARTS WITH 'p' RETURN n", (9, 30)),
+        ("MATCH (n {k: true}) WHERE n.x >= 74 RETURN n", (6, 30)),
+        ("MATCH (n:B) WHERE n.x IN range(0, 25) RETURN n", (9, 30)),
+        ("MATCH (n:B) WHERE n.x >= 93 RETURN n", (0, 7)),
+        ("MATCH (n) WHERE n.x >= 75 RETURN n", (25, 25)),
+        ("MATCH (n) WHERE n.x >= 74 RETURN n", (26, 103)),
+    ] {
+        assert_eq!(tried(&s, text), expected, "{text}");
+    }
+}
+
+/// A relationship between nodes that are found already, or one that is bound itself, is looked up.
+#[test]
+fn a_relationship_between_bound_nodes_is_not_searched_for() {
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("h", [("label", "Hub".into())])
+        .unwrap();
+    for k in 0..100 {
+        let attrs = [("label", "N".into()), ("k", Value::Int(k))];
+        g.add_node_with_attrs(&format!("n{k}"), attrs).unwrap();
+        g.add_edge_with_attrs("h", &format!("n{k}"), 1, [("type", "R".into())])
+            .unwrap();
+    }
+    let s = g.commit("graph");
+    let ends = "MATCH (h:Hub), (n:N {k: 5})";
+    for (text, expected) in [
+        (format!("{ends} MATCH (h)-[:R]->(n) RETURN n"), (1, 4)),
+        (format!("{ends} MATCH (n)<-[:R]-(h) RETURN n"), (1, 4)),
+        (format!("{ends} MATCH (h)-[:R]-(n) RETURN n"), (1, 4)),
+        (format!("{ends} MATCH (n)-[:R]->(h) RETURN n"), (0, 3)),
+        (
+            format!("{ends} WHERE EXISTS {{ (h)-[:R]->(n) }} RETURN n"),
+            (1, 4),
+        ),
+        (
+            format!("{ends} MATCH (h)-[r:R]->(n) WITH r MATCH (a)-[r]->(b) RETURN b"),
+            (1, 6),
+        ),
+        (
+            format!("{ends} MATCH (h)-[r:R]->(n) WITH r MATCH (a)-[r]-(b) RETURN b"),
+            (2, 8),
+        ),
+    ] {
+        assert_eq!(tried(&s, &text), expected, "{text}");
+    }
+    TRIED.set(0);
+    let merge = format!("{ends} MERGE (h)-[:R]->(n) RETURN n");
+    let out = execute(&mut s.branch(), &merge, &Params::new()).unwrap();
+    assert_eq!((out.rows.len(), TRIED.get()), (1, 4));
+    // Every relationship is still compared if that can fail.
+    let fails = format!("{ends} MATCH (n)<-[:R]-(h) MATCH (h)-[:R {{x: 1 / 0}}]->(n) RETURN n");
+    assert!(query(&s, &fails, &Params::new()).is_err());
+}
+
 /// `IN` against what defines it, a comparison with each item: as a row for each, and as a quantifier.
+#[test]
+fn the_first_rows_of_a_new_version_do_not_wait_for_the_others() {
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("hub", [("hub", Value::Bool(true))])
+        .unwrap();
+    for i in 0..1000 {
+        let id = format!("n{i:03}");
+        g.add_node(&id).unwrap();
+        g.add_edge("hub", &id, 1).unwrap();
+    }
+    let first = |s: &Snapshot, text: &str| {
+        take(&HANDLES_ORDERED);
+        READ.set(0);
+        let rows = query(s, text, &Params::new()).unwrap().rows;
+        let row: Vec<_> = rows[0].iter().map(|x| format!("{x:?}")).collect();
+        (row.join(" "), take(&HANDLES_ORDERED), READ.get())
+    };
+    let s = g.commit("hub");
+    assert_eq!(first(&s, "MATCH (n) RETURN id(n) LIMIT 1").1, 1001);
+    g.add_node("a").unwrap();
+    g.add_edge("hub", "a", 1).unwrap();
+    g.remove_node("n000").unwrap();
+    let s = g.commit("one more, one less");
+    let page = |text: &str| first(&s, text);
+    let id = |id: &str| {
+        format!(
+            "{:?}",
+            query(&s, &format!("RETURN '{id}'"), &Params::new())
+                .unwrap()
+                .rows[0][0]
+        )
+    };
+    assert_eq!(page("MATCH (n) RETURN id(n) LIMIT 1"), (id("a"), 1, 0));
+    assert_eq!(
+        page("MATCH (n) RETURN id(n) SKIP 2 LIMIT 1"),
+        (id("n001"), 1, 0)
+    );
+    let hub = "MATCH (h {hub: true})";
+    assert_eq!(page(&format!("{hub}-->(n) RETURN id(n) LIMIT 1")).2, 1);
+    let exists = format!("{hub} WHERE EXISTS {{ (h)-->() }} RETURN id(h)");
+    assert_eq!(page(&exists).2, 1);
+
+    // A degree is counted without the list, also after changes.
+    READ.set(0);
+    let text = "MATCH (h {hub: true}) MATCH (h)-[r]->(a {x: 1}) DELETE r \
+                CREATE (h)-[:R]->(), (h)-[:R]->(h) CREATE (h)-[:R]->(a) \
+                RETURN [out_degree(h), in_degree(h), degree(h), in_degree(a), degree(a)]";
+    let at = |g: &mut Graph| {
+        let rows = execute(g, text, &Params::new()).unwrap().rows;
+        format!("{:?}", rows[0][0])
+    };
+    g.set_node_attr("n001", "x", Value::Int(1)).unwrap();
+    let mut back = Graph::undirected();
+    back.add_node("h").unwrap();
+    for id in ["a", "b", "c"] {
+        back.add_node(id).unwrap();
+        back.add_edge("h", id, 1).unwrap();
+    }
+    back.set_node_attr("h", "hub", Value::Bool(true)).unwrap();
+    back.set_node_attr("a", "x", Value::Int(1)).unwrap();
+    let numbers = |of: [i64; 5]| {
+        let rows = query(&s, &format!("RETURN {of:?}"), &Params::new())
+            .unwrap()
+            .rows;
+        format!("{:?}", rows[0][0])
+    };
+    assert_eq!(at(&mut g), numbers([1002, 1, 1003, 1, 1]));
+    assert_eq!(at(&mut back), numbers([5, 5, 5, 1, 1]));
+}
+
 #[test]
 fn a_list_finds_what_its_items_find() {
     let values = stored();

@@ -28,7 +28,7 @@ use super::syntax::{
 };
 use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
-use super::view::{GraphView, StateView};
+use super::view::{GraphView, StateView, Walk};
 use super::{ColumnKind, QueryOptions, QueryResult};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Large, Ticker};
@@ -476,8 +476,12 @@ impl GraphView for EmptyView {
         0
     }
 
-    fn neighbors(&self, _: u32, _: Dir) -> Vec<(u32, (u32, u32))> {
-        Vec::new()
+    fn walk(&self, _: u32, _: Dir) -> Walk<'_> {
+        Box::new(std::iter::empty())
+    }
+
+    fn edge_between(&self, _: u32, _: u32) -> Option<(u32, u32)> {
+        None
     }
 
     fn node_attrs(&self, _: u32) -> Option<&Attrs> {
@@ -678,7 +682,11 @@ pub(crate) fn plan<'q>(
     let mut subs: Vec<Option<SubPlan>> = stmt.subqueries.iter().map(|_| None).collect();
     while let Some((k, names)) = planner.pending.pop_front() {
         let (mut plan, _) = planner.query(&stmt.subqueries[k], names)?;
-        plan.note_wanted((stmt.kinds[k] != SubqueryKind::Comprehension).then_some(1));
+        let first = matches!(
+            stmt.kinds[k],
+            SubqueryKind::Exists | SubqueryKind::Predicate
+        );
+        plan.note_wanted(first.then_some(1));
         let imports = planner.imports[k].iter().cloned().zip(0..);
         subs[k] = Some(SubPlan {
             imports: imports.collect(),
@@ -738,6 +746,7 @@ impl<'q> Planner<'q, '_> {
         };
         let mut columns = None;
         for clause in clauses {
+            cancel::poll();
             match &clause.kind {
                 ClauseKind::Match {
                     optional,
@@ -869,7 +878,9 @@ impl<'q> Planner<'q, '_> {
         let known = |v: &str| locals.contains(&v) || visible.has(v);
         match e {
             Expr::Var(v) if !known(v) => Err(visible.unknown(v)),
-            Expr::Exists(k, _) | Expr::Collect(k, _) => self.note_subquery(k.0, visible, locals),
+            Expr::Exists(k, _) | Expr::Count(k, _) | Expr::Collect(k, _) => {
+                self.note_subquery(k.0, visible, locals)
+            }
             _ => {
                 let aggregate = matches!(e, Expr::Call { name, .. } if is_aggregate(name));
                 let visible = Names {
@@ -891,7 +902,7 @@ impl<'q> Planner<'q, '_> {
     #[inline(never)]
     fn note_subquery(&mut self, k: usize, visible: Names<'_>, locals: &[&str]) -> Result<()> {
         let clauses = &self.stmt.subqueries[k].clauses;
-        // Nested EXISTS can introduce names of their own, but still need outer imports.
+        // Nested subqueries can introduce names of their own, but still need outer imports.
         if self.stmt.kinds[k] == SubqueryKind::Predicate
             && let Some(v) = mentioned_in(clauses, false)
                 .into_iter()
@@ -962,6 +973,8 @@ impl<'q> Planner<'q, '_> {
                     rel_slot,
                     node_slot,
                     shortest: p.shortest,
+                    direct: false,
+                    end_first: None,
                 });
             }
             let slot = self.declare_path(plan, seg, p)?;
@@ -1260,6 +1273,25 @@ struct Page {
 
 /// Moves rows of one segment through the streaming operators `start..end` of a plan (`end` is
 /// the first operator that needs every row, or the end of the plan).
+/// What is wanted of the rows that a plan gives.
+#[derive(Clone, Copy)]
+pub(crate) enum Wanted<'c> {
+    All,
+    /// Whether there is one (for `EXISTS`).
+    First,
+    /// How many there are, which is added here (for `COUNT { ... }`).
+    Count(&'c Cell<u64>),
+}
+
+impl Wanted<'_> {
+    fn flow(self) -> Flow {
+        match self {
+            Wanted::First => Flow::Stop,
+            Wanted::All | Wanted::Count(_) => Flow::Continue,
+        }
+    }
+}
+
 struct Stream<'s, 'a, 'q, G> {
     cx: &'s Cx<'a, G>,
     plan: &'s Plan<'q>,
@@ -1272,8 +1304,7 @@ struct Stream<'s, 'a, 'q, G> {
     out: Large<Vec<Row>>,
     /// The values of a streamed final `RETURN`.
     results: &'s mut Vec<Vec<V>>,
-    /// Stop at the first row that reaches the end of the plan (for `EXISTS`).
-    first_only: bool,
+    wanted: Wanted<'s>,
     ticker: Ticker,
     trace: Option<&'s Trace>,
 }
@@ -1341,9 +1372,14 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
         if matches!(self.plan.ops.get(self.end), Some(Op::Project(p)) if p.next.is_none()) {
             super::matcher::probes::count_kept();
         }
+        let last = self.end == self.plan.ops.len();
+        if let (true, Wanted::Count(n)) = (last, self.wanted) {
+            n.set(n.get() + 1);
+            return Flow::Continue;
+        }
         self.out.push(row);
-        if self.end == self.plan.ops.len() && self.first_only {
-            Flow::Stop
+        if last {
+            self.wanted.flow()
         } else {
             Flow::Continue
         }
@@ -1415,10 +1451,18 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
             trace.note_row(self.plan, i);
         }
         let Some(next) = p.next else {
+            if let Wanted::Count(n) = self.wanted {
+                n.set(n.get() + 1);
+                self.options.check(n.get(), self.result_clause)?;
+                return Ok(done);
+            }
             self.options
                 .check(self.results.len() as u64 + 1, self.result_clause)?;
             self.results.push(values);
-            return Ok(if self.first_only { Flow::Stop } else { done });
+            return Ok(match self.wanted.flow() {
+                Flow::Stop => Flow::Stop,
+                Flow::Continue => done,
+            });
         };
         self.options.check(*taken, "WITH")?;
         stages.push(Stage::Project {
@@ -1472,15 +1516,14 @@ pub(crate) fn into_row(values: Vec<V>, width: usize) -> Row {
 
 /// Runs the operators of `plan` from `start` on `rows` up to the first operator that changes
 /// the graph (or the end of the plan): returns its index and the rows that reached it. The
-/// values of `RETURN` are appended to `results`. With `first_only` it stops once a row reaches
-/// the end of the plan.
+/// values of `RETURN` are appended to `results`, except for those that are only counted.
 pub(crate) fn run_reads<G: GraphView>(
     cx: &Cx<'_, G>,
     plan: &Plan<'_>,
     mut start: usize,
     mut rows: Vec<Row>,
     results: &mut Vec<Vec<V>>,
-    first_only: bool,
+    wanted: Wanted<'_>,
 ) -> Result<(usize, Vec<Row>)> {
     let ticker = Ticker::new();
     let program = cx.program.expect("planned statement");
@@ -1519,7 +1562,7 @@ pub(crate) fn run_reads<G: GraphView>(
             pages,
             out: Large::new(Vec::new()),
             results,
-            first_only,
+            wanted,
             ticker: Ticker::new(),
             trace,
         };
@@ -1558,7 +1601,10 @@ pub(crate) fn run_reads<G: GraphView>(
                 match p.next {
                     None => {
                         options.check((results.len() + values.len()) as u64, result_clause)?;
-                        results.extend(values);
+                        match wanted {
+                            Wanted::Count(n) => n.set(values.len() as u64),
+                            _ => results.extend(values),
+                        }
                         return Ok((plan.ops.len(), Vec::new()));
                     }
                     Some(next) => {
@@ -1769,20 +1815,36 @@ impl<G: GraphView> Projection<'_, '_, G> {
 #[inline(never)]
 pub(crate) fn exists<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<bool> {
     let mut results = Vec::new();
-    let reached = run_subquery(cx, k, scope, "EXISTS", &mut results, true)?;
+    let reached = run_subquery(cx, k, scope, "EXISTS", &mut results, Wanted::First)?;
     Ok(!results.is_empty() || !reached.is_empty())
+}
+
+/// How many results subquery `k` has on the row of `scope`.
+#[inline(never)]
+pub(crate) fn count<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<i64> {
+    let (counted, mut results) = (Cell::new(0), Vec::new());
+    let wanted = Wanted::Count(&counted);
+    run_subquery(cx, k, scope, "COUNT", &mut results, wanted)?;
+    Ok(counted.get() as i64)
 }
 
 /// The list of what subquery `k`, a pattern comprehension, returns on the row of `scope`.
 #[inline(never)]
 pub(crate) fn collect<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<V> {
     let mut results = Vec::new();
-    run_subquery(cx, k, scope, "a pattern comprehension", &mut results, false)?;
+    run_subquery(
+        cx,
+        k,
+        scope,
+        "a pattern comprehension",
+        &mut results,
+        Wanted::All,
+    )?;
     let values = results.into_iter().flatten().map(V::inner);
     Ok(V::List(values.collect::<Result<Vec<V>>>()?.into()))
 }
 
-/// Runs subquery `k`, called `what`, on the row of `scope`: only up to its first result if `first`.
+/// Runs subquery `k`, called `what`, on the row of `scope`.
 /// Returns the rows that reached its end without a `RETURN`.
 fn run_subquery<G: GraphView>(
     cx: &Cx<'_, G>,
@@ -1790,7 +1852,7 @@ fn run_subquery<G: GraphView>(
     scope: &Scope<'_>,
     what: &str,
     results: &mut Vec<Vec<V>>,
-    first: bool,
+    wanted: Wanted<'_>,
 ) -> Result<Vec<Row>> {
     let program = cx
         .program
@@ -1802,11 +1864,15 @@ fn run_subquery<G: GraphView>(
     for (name, slot) in &sub.imports {
         row[*slot] = Some(scope.value(name)?.clone());
     }
-    let (_, reached) = run_reads(cx, &sub.plan, 0, vec![row], results, first)?;
+    let (_, reached) = run_reads(cx, &sub.plan, 0, vec![row], results, wanted)?;
     if let Some(trace) = &program.trace {
-        let found = results.len() + reached.len();
-        let found = if first { found.min(1) } else { found };
-        trace.note_asked(&sub.plan, found as u64);
+        let found = (results.len() + reached.len()) as u64;
+        let found = match wanted {
+            Wanted::All => found,
+            Wanted::First => found.min(1),
+            Wanted::Count(n) => n.get(),
+        };
+        trace.note_asked(&sub.plan, found);
     }
     Ok(reached)
 }
@@ -1891,7 +1957,14 @@ pub(crate) fn read(
     };
     let mut results = Large::new(Vec::new());
     for part in &program.parts {
-        run_reads(&cx, part, 0, vec![unit_row(part)], &mut results, false)?;
+        run_reads(
+            &cx,
+            part,
+            0,
+            vec![unit_row(part)],
+            &mut results,
+            Wanted::All,
+        )?;
     }
     let rows = Large::new(combine(program, results.into_inner()));
     let row = |values: &Vec<V>| {
@@ -1985,5 +2058,52 @@ mod tests {
         // A relationship variable needs each trail: 1 + 2 + ... + n edges.
         let named = format!("MATCH (s)-[p*1..{n}]->(t) WHERE id(s) = 'v0000' RETURN t");
         assert_eq!(run(named), (n, n * (n + 1) / 2));
+    }
+
+    #[test]
+    fn a_shortest_path_is_put_together_only_for_an_end_that_fits() {
+        let mut g = Graph::directed();
+        let ids: Vec<String> = (0..=300).map(|i| format!("v{i:04}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            g.add_node_with_attrs(id, [("k", crate::Value::Int(i as i64))])
+                .unwrap();
+        }
+        for pair in ids.windows(2) {
+            g.add_edge(&pair[0], &pair[1], 1).unwrap();
+        }
+        let snap = g.commit("chain");
+        let run = |pattern: &str, rest: &str| {
+            MATERIALIZED.with(|m| m.set(0));
+            let text = format!("MATCH {pattern} WHERE id(a) = 'v0000' {rest}");
+            let out = crate::query::query(&snap, &text, &BTreeMap::new()).unwrap();
+            (out.rows.len(), MATERIALIZED.with(Cell::get))
+        };
+        for (pattern, rest, expected) in [
+            ("p = shortestPath((a)-[*]->(b:Nothing))", "RETURN p", (0, 0)),
+            (
+                "p = shortestPath((a)-[*]->(b {k: 301}))",
+                "RETURN p",
+                (0, 0),
+            ),
+            ("shortestPath((a)-[*]->(b))", "RETURN b", (300, 0)),
+            (
+                "p = shortestPath((a)-[*]->(b))",
+                "AND b.k = 7 RETURN p",
+                (1, 7),
+            ),
+            (
+                "p = allShortestPaths((a)-[*]->(b {k: 7}))",
+                "RETURN p",
+                (1, 7),
+            ),
+            // The other pattern could use the same edges.
+            (
+                "shortestPath((a)-[*]->(b {k: 7})), (a)-->(c)",
+                "RETURN b",
+                (0, 7),
+            ),
+        ] {
+            assert_eq!(run(pattern, rest), expected, "{pattern} {rest}");
+        }
     }
 }

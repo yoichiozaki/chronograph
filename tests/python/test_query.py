@@ -248,6 +248,10 @@ class Plans(unittest.TestCase):
         with self.assertRaises(cg.QuerySyntaxError) as caught:
             cg.explain(s, "MATCH (n) RETURN 'é' +")
         self.assertEqual(caught.exception.position, 22)
+        merge = "MERGE (n {k: $k}) RETURN n"
+        self.assertEqual([step.kind for step in cg.explain(s, merge, {"$k": 1}).steps], ["merge", "return"])
+        with self.assertRaisesRegex(cg.InvalidValueError, "changes nothing"):
+            cg.explain(s, merge, {"k": 1}, run=True)
 
 
 class Semantics(unittest.TestCase):

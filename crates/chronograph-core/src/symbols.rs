@@ -81,6 +81,8 @@ struct RankCache {
     table: Option<Arc<[u32]>>,
     /// The table is right for the handles below this one.
     valid: usize,
+    /// Those of them that have an identifier, by rank, once somebody asked for them.
+    order: Option<Arc<[Handle]>>,
     /// How often handles lost their identifier or got another one.
     changes: u64,
 }
@@ -88,7 +90,10 @@ struct RankCache {
 impl RankCache {
     /// Notes that `h` changes its identifier.
     fn change(&mut self, h: Handle) {
-        self.valid = self.valid.min(h as usize);
+        if (h as usize) < self.valid {
+            self.valid = h as usize;
+            self.order = None;
+        }
         self.changes += 1;
     }
 }
@@ -194,8 +199,45 @@ impl SymbolTable {
         if cache.changes == changes && cache.valid < needed {
             cache.table = Some(ranks.clone());
             cache.valid = needed;
+            cache.order = None;
         }
         Some(ranks)
+    }
+
+    /// The handles below `needed` in the order of their identifiers, to be walked by whoever may
+    /// stop early: those that the rank table has, and the later ones, each with its place among the
+    /// former. (The former can have others too, from `needed` on.) The table is extended only if it
+    /// lacks many, so a version with `k` new identifiers costs `O(k log needed)`.
+    pub(crate) fn ordered(&self, needed: usize) -> (Arc<[Handle]>, Vec<(usize, Handle)>) {
+        let valid = read(&self.ranks).valid;
+        if needed.saturating_sub(valid) > valid / 16 + 64 {
+            self.ranks(needed, true);
+        }
+        let (table, valid, changes, order, names) = {
+            let cache = read(&self.ranks);
+            let table = cache.table.clone().unwrap_or_default();
+            let order = cache.order.clone();
+            (table, cache.valid, cache.changes, order, self.view())
+        };
+        let order = order.unwrap_or_else(|| {
+            cancel::poll_by(valid / 16);
+            #[cfg(test)]
+            crate::graph::work::add(&crate::graph::work::HANDLES_ORDERED, valid);
+            let order: Arc<[Handle]> = by_rank(&table[..valid]).into();
+            let mut cache = write(&self.ranks);
+            if cache.changes == changes && cache.valid == valid {
+                cache.order = Some(order.clone());
+            }
+            order
+        });
+        let late = valid as Handle..needed.max(valid) as Handle;
+        let mut late: Vec<Handle> = late.filter(|&h| names.is_named(h)).collect();
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::HANDLES_ORDERED, late.len());
+        cancel::sort_by(&mut late, |&a, &b| names.get(a).cmp(names.get(b)));
+        let place = |h: Handle| order.partition_point(|&k| names.get(k) < names.get(h));
+        let late = late.into_iter().map(|h| (place(h), h)).collect();
+        (order, late)
     }
 
     /// Interns `names`, all different and in order, as the handles `0..names.len()` of a table that
@@ -231,6 +273,7 @@ impl SymbolTable {
         *write(&self.ranks) = RankCache {
             table: Some((0..names.len() as u32).collect()),
             valid: names.len(),
+            order: None,
             changes: 0,
         };
         let slot =
@@ -266,6 +309,7 @@ impl SymbolTable {
         debug_assert_eq!((index.next, &index.vacant), (mark.next, &mark.vacant));
         // The identifiers that the table ranked at the time of the mark are the same again.
         (ranks.table, ranks.valid) = mark.ranks;
+        ranks.order = None;
     }
 
     /// Interns all names (existing names keep their handle); with `claims`, for a transaction that
@@ -455,10 +499,9 @@ impl Index {
     }
 }
 
-/// The rank table of the handles `0..needed`, given the ranks of the first of them.
-fn extended_ranks(ranks: &[u32], needed: usize, names: &NamesView) -> Arc<[u32]> {
-    let ticker = Ticker::new();
-    // The handles by rank. Ranks may have gaps, where a longer table was cut.
+/// The handles `0..ranks.len()` that have an identifier, by rank. Ranks may have gaps, where a longer
+/// table was cut.
+fn by_rank(ranks: &[u32]) -> Vec<Handle> {
     let ranked = ranks.iter().filter(|&&rank| rank != UNRANKED);
     let mut known = vec![NO_HANDLE; ranked.max().map_or(0, |&rank| rank as usize + 1)];
     for (h, &rank) in ranks.iter().enumerate() {
@@ -467,6 +510,13 @@ fn extended_ranks(ranks: &[u32], needed: usize, names: &NamesView) -> Arc<[u32]>
         }
     }
     known.retain(|&h| h != NO_HANDLE);
+    known
+}
+
+/// The rank table of the handles `0..needed`, given the ranks of the first of them.
+fn extended_ranks(ranks: &[u32], needed: usize, names: &NamesView) -> Arc<[u32]> {
+    let ticker = Ticker::new();
+    let known = by_rank(ranks);
     let mut added: Vec<Handle> = (ranks.len() as Handle..needed as Handle)
         .filter(|&h| names.is_named(h))
         .collect();

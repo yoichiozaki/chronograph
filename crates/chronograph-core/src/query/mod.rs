@@ -45,7 +45,7 @@
 //!   `[x IN list WHERE p | e]`, the quantifiers `all`, `any`, `none` and `single`, and pattern
 //!   predicates, true when the pattern (or query) has a result for the row: `(a)-->(b)` in
 //!   `WHERE` (of a clause, a comprehension or a quantifier) and `exists((a)-->(b))` anywhere
-//!   (both over bound variables only), and `EXISTS { MATCH ... }` subqueries. A pattern
+//!   (both over bound variables only), and `EXISTS { MATCH ... }` and `COUNT { MATCH ... }` subqueries. A pattern
 //!   comprehension `[(a)-->(b) WHERE p | e]` lists `e` for every match. They read the
 //!   variables of the row and of the comprehensions around them.
 //! * **Functions.** `id`, `weight`, `startNode`, `endNode`, `type`, `labels`, `properties`, `keys`,
@@ -96,7 +96,7 @@
 //!   would create what its pattern cannot match, it is an error: a property that is null or NaN or
 //!   holds one of them (they equal nothing, not even themselves), one with two different values, or a
 //!   list `labels` without a label of the pattern. A property of the pattern that uses a degree
-//!   function, a pattern or `EXISTS` is an error whatever the graph, because creating the pattern
+//!   function, a pattern, `EXISTS` or `COUNT { ... }` is an error whatever the graph, because creating the pattern
 //!   can change its value; compute it before the clause or set it with `ON CREATE SET`.
 //! * `SET` (`x.key = v`, `x = map`, `x += map`, `n:Label`) is atomic: every item is evaluated
 //!   for every row on the graph before the clause, then all changes apply at once, so
@@ -223,6 +223,7 @@ pub(crate) fn cmp_total_of(a: &Value, b: &Value) -> std::cmp::Ordering {
     value::cmp_total(&value::V::from_value(a), &value::V::from_value(b))
 }
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::attrs::Value;
@@ -283,16 +284,30 @@ pub struct ExecuteResult {
     pub counters: UpdateCounters,
 }
 
-/// Refuses parameters that nest deeper than the lists and maps a statement can build, so that
-/// everything that walks a value has a bounded depth.
-fn check_params(params: &BTreeMap<String, Value>) -> Result<()> {
+/// `params` by their names in a statement, where a name may be given with its sign (`$a`). Refuses
+/// parameters that nest deeper than the lists and maps a statement can build, so that everything that
+/// walks a value has a bounded depth.
+fn named_params(params: &BTreeMap<String, Value>) -> Result<Cow<'_, BTreeMap<String, Value>>> {
     let limit = syntax::MAX_DEPTH;
-    match params.iter().find(|(_, value)| value.depth() > limit) {
-        None => Ok(()),
-        Some((name, _)) => Err(value::err(format!(
-            "parameter ${name} is nested more than {limit} levels deep"
-        ))),
+    let bare = |name: &String| name.strip_prefix('$').unwrap_or(name).to_owned();
+    if let Some((name, _)) = params.iter().find(|(_, value)| value.depth() > limit) {
+        return Err(value::err(format!(
+            "parameter ${} is nested more than {limit} levels deep",
+            bare(name)
+        )));
     }
+    if !params.keys().any(|name| name.starts_with('$')) {
+        return Ok(Cow::Borrowed(params));
+    }
+    let mut named = BTreeMap::new();
+    for (name, value) in params {
+        let name = bare(name);
+        if named.contains_key(&name) {
+            return Err(value::err(format!("parameter ${name} is bound twice")));
+        }
+        named.insert(name, value.clone());
+    }
+    Ok(Cow::Owned(named))
 }
 
 /// Limits for a Cypher query or statement.
@@ -318,7 +333,7 @@ impl QueryOptions {
 }
 
 /// Runs a query (see the [module documentation](self)) on `snapshot` with `params` for
-/// `$name` references. `QuerySyntax` for malformed text, and for clauses that change the graph
+/// `$name` references (by `name` or `$name`). `QuerySyntax` for malformed text, and for clauses that change the graph
 /// (run those with [`execute`]); `InvalidArgument` for errors while running. Reads only
 /// `snapshot`, so the same query on another version is time travel.
 pub fn query(
@@ -336,9 +351,9 @@ pub fn query_with(
     params: &BTreeMap<String, Value>,
     options: &QueryOptions,
 ) -> Result<QueryResult> {
-    check_params(params)?;
+    let params = named_params(params)?;
     let parsed = syntax::parse(text, true)?;
-    Ok(exec::run_counted_with(snapshot, &parsed, params, options)?.0)
+    Ok(exec::run_counted_with(snapshot, &parsed, &params, options)?.0)
 }
 
 /// What each column of the result of a statement holds, as far as the statement says so. (In the
@@ -350,7 +365,8 @@ pub fn column_kinds(
     params: &BTreeMap<String, Value>,
 ) -> Result<Vec<Option<ColumnKind>>> {
     let parsed = syntax::parse(text, false)?;
-    Ok(exec::plan(&parsed, params)?.column_kinds)
+    let params = named_params(params)?;
+    Ok(exec::plan(&parsed, &params)?.column_kinds)
 }
 
 /// Runs a statement (see [Changing a workspace](self#changing-a-workspace)) on the workspace
@@ -400,7 +416,7 @@ pub fn execute_after_with<T, E: From<Error>>(
     options: &QueryOptions,
     prepare: impl FnOnce(ExecuteResult) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
-    check_params(params)?;
+    let params = &*named_params(params)?;
     let parsed = syntax::parse(text, false)?;
     let mut program = exec::plan(&parsed, params)?;
     program.options = *options;

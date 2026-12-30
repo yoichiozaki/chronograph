@@ -27,6 +27,9 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
     if stmt.kinds.contains(&SubqueryKind::Comprehension) {
         return Some("a pattern comprehension");
     }
+    if stmt.kinds.contains(&SubqueryKind::Count) {
+        return Some("a COUNT subquery");
+    }
     if !stmt.subqueries.is_empty() {
         return Some("a pattern predicate or an EXISTS subquery");
     }
@@ -275,7 +278,9 @@ impl Reads {
                 name if is_aggregate(name) => scope = rows,
                 _ => {}
             },
-            Expr::Exists(_, query) | Expr::Collect(_, query) => self.query(query, scope.clone()),
+            Expr::Exists(_, query) | Expr::Count(_, query) | Expr::Collect(_, query) => {
+                self.query(query, scope.clone());
+            }
             _ => {}
         }
         for (var, x) in parts(e) {

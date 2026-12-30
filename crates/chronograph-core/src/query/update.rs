@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::analysis::{connections_in, mentioned};
 use super::eval::{Cx, Scope};
-use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment};
+use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment, Wanted};
 use super::matcher::{ClausePlan, Matcher, NamedPath, Step};
 use super::seek;
 use super::store::{EdgeState, Store};
@@ -65,7 +65,7 @@ pub(crate) enum WriteOp<'q> {
 }
 
 impl WriteOp<'_> {
-    fn layout(&self) -> usize {
+    pub(crate) fn layout(&self) -> usize {
         match self {
             WriteOp::Create { layout, .. }
             | WriteOp::Merge { layout, .. }
@@ -74,6 +74,24 @@ impl WriteOp<'_> {
             | WriteOp::Delete { layout, .. }
             | WriteOp::Foreach { layout, .. } => *layout,
         }
+    }
+
+    /// The slots of the variables that the clause binds, in order.
+    pub(crate) fn binds(&self) -> Vec<usize> {
+        let patterns = match self {
+            WriteOp::Create { patterns, .. } => &patterns[..],
+            WriteOp::Merge { pattern, .. } => std::slice::from_ref(pattern),
+            _ => &[],
+        };
+        let mut binds = Vec::new();
+        for p in patterns {
+            let nodes = p.nodes.iter().filter(|node| node.create);
+            binds.extend(nodes.filter_map(|node| node.slot));
+            binds.extend(p.rels.iter().filter_map(|rel| rel.slot));
+            binds.extend(p.path);
+        }
+        binds.sort_unstable();
+        binds
     }
 
     /// Adds the indexes that the lookups of the clause can use.
@@ -371,6 +389,8 @@ fn plan_merge<'q>(
             rel_slot: slot(&rel.var),
             node_slot: slot(&node.var),
             shortest: None,
+            direct: false,
+            end_first: None,
         });
     }
     let after: Vec<Vec<_>> = (0..steps.len()).map(|_| Vec::new()).collect();
@@ -510,7 +530,8 @@ fn deletable(e: &Expr) -> Deletable {
         | Expr::IsNull(..)
         | Expr::HasLabels(..)
         | Expr::Quantified { .. }
-        | Expr::Exists(..) => Nothing,
+        | Expr::Exists(..)
+        | Expr::Count(..) => Nothing,
         Expr::Collect(_, query) => match query.clauses.last().map(|c| &c.kind) {
             Some(ClauseKind::Return(p)) => deletable(&p.items[0].0),
             _ => Nothing,
@@ -1504,7 +1525,7 @@ pub(crate) fn run(
                 program: Some(program),
             };
             let (end, reached) =
-                super::exec::run_reads(&cx, part, start, rows, &mut results, false)?;
+                super::exec::run_reads(&cx, part, start, rows, &mut results, Wanted::All)?;
             let Some(Op::Write(op)) = part.ops.get(end) else {
                 break;
             };

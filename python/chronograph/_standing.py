@@ -113,7 +113,7 @@ class StandingQuery(_Standing):
     def maintained(self) -> bool:
         """Whether :meth:`at` maintains the result incrementally: ``False`` for a query that
         standing queries evaluate from scratch on every version that has changed in what it reads (one with
-        a pattern predicate, ``EXISTS``, a shortest path or a pattern comprehension, or with more than
+        a pattern predicate, ``EXISTS``, ``COUNT``, a shortest path or a pattern comprehension, or with more than
         128 steps in a part: the start of each pattern, each hop, each ``UNWIND`` and each ``WITH``),
         while a step has more than ``max_rows`` complete rows, while going through every match takes
         more than ``max(1,000,000, 64 * edges)`` units of work, and while a full evaluation raises an error that
@@ -209,7 +209,7 @@ def standing_query(
     the matches that involve changed elements. Its :attr:`~StandingQuery.result` always equals
     :func:`~chronograph.query` on the version, and :meth:`~StandingQuery.changes` and
     :meth:`~StandingQuery.timeline` list the rows that appeared and disappeared. Every clause that
-    reads is maintained; a query with a pattern predicate, an ``EXISTS`` subquery, a shortest
+    reads is maintained; a query with a pattern predicate, an ``EXISTS`` or ``COUNT`` subquery, a shortest
     path or a pattern comprehension is evaluated from scratch on every version that has changed in what
     it reads (:attr:`~StandingQuery.maintained` is ``False``), and so are the versions on which a step has more
     than ``max_rows`` complete rows. Errors like
@@ -293,7 +293,7 @@ def query_history(
     matter, and with ``SKIP`` and ``LIMIT`` the rows are those of the page.
 
     One standing query moves along the history, so the cost follows what the commits have changed. A query
-    that standing queries evaluate from scratch (with a pattern predicate, ``EXISTS``, a shortest
+    that standing queries evaluate from scratch (with a pattern predicate, ``EXISTS``, ``COUNT``, a shortest
     path or a pattern comprehension) is run on every version that has changed in what it reads, and with
     ``max_rows`` any query on those where a step has more complete rows; ``stats["evaluated"]`` counts these.
 

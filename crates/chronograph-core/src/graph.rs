@@ -291,13 +291,18 @@ impl GraphState {
         nodes
     }
 
+    /// Whether so many of the handles below `bound` are nodes of this version that it pays to go
+    /// through all of them.
+    pub(crate) fn is_dense(&self) -> bool {
+        self.bound <= self.node_count().saturating_mul(DENSE_BUILD_FACTOR)
+    }
+
     /// The lineage's ID-rank table ([`SymbolTable::ranks`]) if it covers this version. If not and
     /// `compute` is set, the table is extended, unless most handles it would rank are no nodes of
     /// this version (as on a small branch after a sibling interned many IDs): then the caller
     /// orders the nodes by comparing their IDs.
     pub(crate) fn ranks(&self, symbols: &SymbolTable, compute: bool) -> Option<Arc<[u32]>> {
-        let dense = self.bound <= self.node_count().saturating_mul(DENSE_BUILD_FACTOR);
-        symbols.ranks(self.bound, compute && dense)
+        symbols.ranks(self.bound, compute && self.is_dense())
     }
 }
 
@@ -3488,6 +3493,8 @@ mod tests {
             pub(crate) static ATTRIBUTE_MAPS_COMPARED: Cell<usize> = const { Cell::new(0) };
             /// Slots of the ID-rank tables computed for a lineage.
             pub(crate) static RANK_SLOTS: Cell<usize> = const { Cell::new(0) };
+            /// Handles put in the order of their IDs for a walk that may stop early.
+            pub(crate) static HANDLES_ORDERED: Cell<usize> = const { Cell::new(0) };
             pub(crate) static RANK_COMPARISONS: Cell<usize> = const { Cell::new(0) };
             pub(crate) static ENDPOINT_SEARCHES: Cell<usize> = const { Cell::new(0) };
             /// Slots of the maps from handles to the node indexes of dense views.

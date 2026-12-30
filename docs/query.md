@@ -171,7 +171,8 @@ assert every.rows == ((["a", "b", "d"], 2), (["a", "c", "d"], 2))
 - **Literals**: integers (`31`, `0x1F`, `0o37`), finite floats (`0.5`, `.5`, `1e3`), strings in single or
   double quotes (with `\n`, `\t`, `\\`, `\'`, `\"`, `\uXXXX` escapes), `true`, `false`, `null`, lists
   `[1, 2]` and maps `{k: 1}`.
-  `$name` is a parameter from `params` (any attribute value, or `None`).
+  `$name` is a parameter from `params` (any attribute value, or `None`); its key there is `name` or
+  `$name`, and giving both is an error.
 - **Names** of variables, columns, properties, labels and types are identifiers, or any characters
   between backquotes: `` n.`zip code` AS `Zip code` ``. Double a backquote inside a name.
 - **Access**: `n.key` and `r.key` read attributes (`null` if absent), `m.key` reads a map,
@@ -220,11 +221,15 @@ assert every.rows == ((["a", "b", "d"], 2), (["a", "c", "d"], 2))
   variables that are items; the name of any other variable before it is a new variable there.
   Both see the variables of the comprehensions and quantifiers around them:
   `[x IN ns WHERE (x)-->()]`.
+- **Counting**: `COUNT { (a)-->(b) WHERE b.x > 1 }` is how many matches the pattern has for the row, and
+  `COUNT { MATCH ... RETURN ... }` how many rows the clauses give (with `RETURN DISTINCT` the different ones). It is written, reads
+  the variables of the row and may stand like `EXISTS { ... }`. It says the same as `size([(a)-->(b) WHERE b.x > 1 | 1])` without
+  making the list. (`count(...)` with parentheses is the aggregate.)
 - **Pattern comprehensions**: `[(a)-->(b) WHERE b.x > 1 | b.name]` evaluates the pattern for the row, as a subquery does, and
   lists the expression after `|` for its matches, in their order (`[]` without a match). `WHERE` is optional and `|` is not. The
   pattern has at least one relationship, may bring new variables, which exist only between the brackets, and may have a name
   (`[p = (a)-[*]->() | length(p)]`). It may stand wherever an expression may, in another comprehension too. It has no
-  aggregates: aggregate over its list instead (`size([(a)-->(b) | b])`).
+  aggregates: aggregate over its list instead, or count with `COUNT { (a)-->(b) }`.
 
 | Functions | |
 |---|---|
@@ -368,7 +373,9 @@ only the rows of the page reach `RETURN` (or `WITH`) and the search stops once t
 complete: the skipped rows are found (their `WHERE` conditions are checked) but not kept or
 evaluated by `RETURN`, and the rows after the page are not looked for. So
 `MATCH (n) RETURN 1 / n.d LIMIT 1` returns the first node's value even if a later node has
-`d = 0`, and its cost does not grow with the number of matches after the page. `ORDER BY`,
+`d = 0`, and its cost does not grow with the number of matches after the page. (The nodes of a
+graph are put in the order of their IDs once, by the first query that asks for it; later
+versions use that order.) `ORDER BY`,
 `DISTINCT` and aggregates need every row, so with them every row is found and evaluated before
 the page is taken.
 
@@ -406,7 +413,10 @@ conditions on early variables, and bound variable-length patterns. Each row that
 `MATCH` continues straight into the next one, so only complete rows are kept, and without
 `ORDER BY`, `DISTINCT` or aggregates only those of the page. Extending a variable-length trail by
 one edge takes constant time; a relationship variable on it (`[p*1..5]`) also copies the trail
-into `p` at every match, so leave it out when only the end nodes matter.
+into `p` at every match, so leave it out when only the end nodes matter. A single relationship
+between two nodes that are both bound is looked up, however many others they have, and one that is
+bound itself is taken as it is: `MATCH (a)-[r]->(b)` after `WITH r` starts at its ends. (If its
+properties may raise an error, as `{x: 1 / $d}` does, all relationships are compared.)
 
 **Lookups.** The start of a pattern is looked up instead of tried on every node when the
 pattern or a condition of the `WHERE` (one of those joined by `AND`) asks for one of these:
@@ -416,17 +426,20 @@ pattern or a condition of the `WHERE` (one of those joined by `AND`) asks for on
 | its ID | `id(n) = 'Tokyo'`, `id(n) IN $ids` |
 | a label | `(n:City)`, `n:City` |
 | the value of a property | `(n {name: 'Tokyo'})`, `n.name = $name`, `n.pop IN [2, 3]` |
-| a range or a prefix | `n.pop > 10`, `10 <= n.pop < 20`, `n.name STARTS WITH 'T'` |
+| a range or a prefix, if at most a quarter of the nodes are in it | `n.pop > 10`, `10 <= n.pop < 20`, `n.name STARTS WITH 'T'` |
 
-The other side of a comparison may be any expression on what is bound by then, like
-`row.name` after `UNWIND $rows AS row`. Of several checks, the one that leaves the fewest nodes
-counts. A pattern that asks nothing of its first node, or little, but leads to a node that is
-bound or can be looked up is searched from there: `MATCH (a)-[:ROAD]->(b {name: 'Osaka'})` takes
-the nodes with a road to Osaka. Lookups change what a statement costs and nothing else: each node
-found passes all checks in their order, and the rows, their order and the errors are those of
-trying every node. To that end, a condition that may raise an error, such as `n.pop + 1 > 3`,
-keeps the conditions after it from being used, so write selective ones first.
-[`cg.explain`](slow-queries.md) shows which lookup a query uses, and how many nodes it leaves.
+The other side of a comparison may be any expression on what is bound by then, like `row.name` after
+`UNWIND $rows AS row`. An `OR` whose sides all are `=` or `IN` for the same property or for the ID,
+or all are labels, is looked up like one list: `n.pop = 2 OR n.pop = 3`. Of several checks, the one
+that takes the least counts: the nodes with one label or one value come in the order of their IDs,
+while those of a range, a prefix or a list have to be sorted, which takes about as long as trying
+four times as many nodes. A pattern that asks nothing of its first node, or little, but leads to a
+node that is bound or can be looked up is searched from there: `MATCH (a)-[:ROAD]->(b {name:
+'Osaka'})` takes the nodes with a road to Osaka. Lookups change what a statement costs and nothing
+else: each node found passes all checks in their order, and the rows, their order and the errors are
+those of trying every node. To that end, a condition that may raise an error, such as `n.pop + 1 >
+3`, keeps the conditions after it from being used, so write selective ones first.
+[`cg.explain`](slow-queries.md) shows which lookup a query or a `MERGE` uses, and how many nodes it leaves.
 
 The indexes behind this need no care: there is nothing to create, name or drop. The first
 statement that can use an index builds it, by sorting the values of the attribute (or the labels)
@@ -492,7 +505,7 @@ order.
   something leaves these alone. But it changes how nodes are connected:
   `MERGE (a:A)-[:R {d: out_degree(a)}]->(:B)` would ask for 0, create the relationship, and ask for
   1 the next time. So a property that uses `degree`, `in_degree`, `out_degree`, a pattern predicate,
-  an `EXISTS` subquery or a pattern comprehension is an error before the statement runs, whatever the graph. Compute the
+  an `EXISTS` or `COUNT` subquery or a pattern comprehension is an error before the statement runs, whatever the graph. Compute the
   value before the clause if the statement does not change it, as in
   `MATCH (h:Hub) WITH h, degree(h) AS d MERGE (:Report {hub: id(h), roads: d})`, or set it
   afterwards: `MERGE (a:A)-[r:R]->(:B) ON CREATE SET r.d = out_degree(a)`. A `SET` may change what
@@ -633,7 +646,7 @@ A query that is asked again on every version can be registered once:
 `StandingQuery` whose `at(target)` evaluates only the matches that involve changed elements and
 whose `result` always equals `query` on the version; `changes(other)` and `timeline(versions)`
 list the rows that appeared and disappeared. Every clause that reads is maintained; queries with a
-pattern predicate, an `EXISTS` subquery, `shortestPath`, `allShortestPaths` or a pattern
+pattern predicate, an `EXISTS` or `COUNT` subquery, `shortestPath`, `allShortestPaths` or a pattern
 comprehension are evaluated from scratch on every version that has changed in what they read. See
 [standing queries](standing-queries.md).
 

@@ -153,8 +153,12 @@ def explain(
     run, unless ``run`` is true: then every step also has the number of rows that it gave and of
     candidates that it looked at. Neither way changes or keeps anything that a later query sees.
 
-    The errors are those of :func:`query`; without ``run`` only those for a query that is refused
-    before it runs. ``max_rows`` is that of :func:`query`. See ``docs/slow-queries.md``.
+    A statement for :func:`execute` has a plan too: that of the parts that read, with the clauses that
+    change the graph as steps between them. The lookups are those on ``snapshot``, before any change.
+    Nothing is changed, so ``run=True`` is an ``InvalidValueError`` for such a statement.
+
+    The errors are those of :func:`query` and :func:`execute`; without ``run`` only those for a text
+    that is refused before it runs. ``max_rows`` is that of :func:`query`. See ``docs/slow-queries.md``.
 
     Example::
 

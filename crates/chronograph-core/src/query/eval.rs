@@ -304,6 +304,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
             Expr::ListComp { .. } => self.comprehension(e, scope, group),
             Expr::Quantified { .. } => self.quantified(e, scope, group),
             Expr::Exists(k, _) => self.exists(k.0, scope),
+            Expr::Count(k, _) => self.count(k.0, scope),
             Expr::Collect(k, _) => self.collect(k.0, scope),
         }
     }
@@ -736,6 +737,11 @@ impl<'a, G: GraphView> Cx<'a, G> {
     #[inline(never)]
     fn exists(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
         super::exec::exists(self, k, scope).map(V::Bool)
+    }
+
+    #[inline(never)]
+    fn count(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
+        super::exec::count(self, k, scope).map(V::Int)
     }
 
     #[inline(never)]

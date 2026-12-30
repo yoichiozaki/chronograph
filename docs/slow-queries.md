@@ -42,7 +42,7 @@ whether a [standing query](standing-queries.md#what-is-maintained) of this text 
 in the way.
 
 The query does not run for this. With `run=True` it does, and each step also says how many rows it gave and
-how many candidates it looked at, as `[15 rows from 30]`. A subquery (`EXISTS` or a pattern comprehension) and a
+how many candidates it looked at, as `[15 rows from 30]`. A subquery (`EXISTS`, `COUNT` or a pattern comprehension) and a
 `SERVICE` say how often they were asked instead. The filter of an `OPTIONAL` in SPARQL counts the matches that it
 accepts, not the rows that stay without one. **A step that looks at many candidates and gives few
 rows is where the time goes.** So is one that gives many rows of which a later step keeps few.
@@ -60,7 +60,8 @@ assert plan.maintained and plan.reason is None
 
 The kinds of steps in Cypher are the clauses `"match"`, `"optional match"`, `"unwind"`, `"with"`, `"return"` and
 `"union"`, and inside them `"start"` and `"expand"` (a node of a pattern, and a relationship with the node behind it),
-`"exists"` and `"collect"` (a pattern comprehension). In SPARQL they are `"triple"`, `"path"` and `"term"` (the parts of
+`"exists"`, `"count"` and `"collect"` (a pattern comprehension). The clauses that [change a graph](#statements-that-change-a-graph) are
+`"create"`, `"merge"`, `"set"`, `"remove"`, `"delete"` and `"foreach"`. In SPARQL they are `"triple"`, `"path"` and `"term"` (the parts of
 a triple term), `"filter"`, `"join"`, `"optional"`, `"minus"`, `"union"` and its `"branch"`, `"graph"`, `"service"`,
 `"bind"`, `"values"`, `"exists"`, `"group"`, `"order"`, `"distinct"`, `"limit"`, and the form of the query: `"select"`,
 `"ask"`, `"construct"` or `"describe"`.
@@ -70,7 +71,8 @@ a triple term), `"filter"`, `"join"`, `"optional"`, `"minus"`, `"union"` and its
 | `"all nodes"` | every node |
 | `"id"`, `"label"`, `"attribute"` | the nodes with this ID, label or value of a property ([lookups](query.md#results-and-errors)) |
 | `"neighbors"` | the neighbors of a node that is bound or was looked up |
-| `"bound"` | the node that an earlier step has bound |
+| `"ends"` | the relationships between two nodes that are both bound, or the ends of a relationship that is |
+| `"bound"` | the node or the relationship that an earlier step has bound |
 | `"per row"` | decided for each row, because the value comes from the row |
 
 `shortestPath` and `allShortestPaths` have the access `"neighbors"` too, and say `a shortest path from a to b`, or
@@ -306,6 +308,28 @@ found(Z) :- found(Y), edge(Y, Z).  [600 matches, found: 320, work 600, 300 round
 The order follows the sizes of the relations, those that other rules derive included. Without `run=True` no rule is
 evaluated, so these are not known and the plan may show another order than an evaluation uses. An index
 that follows the versions keeps the plans of its last full evaluation.
+
+## Statements that change a graph
+
+Whether `MERGE` looks its node up or tries every node decides how long a load takes. `cg.explain` takes the statements of
+[`cg.execute`](query.md#changing-a-workspace) too:
+
+```python
+plan = cg.explain(people, "MERGE (p:Person {name: $name}) SET p.seen = true", {"name": "Person 7"})
+print(plan)
+assert plan.steps[0].steps[0].estimate == 1
+```
+
+```text
+MERGE (p:Person {name: $name})
+  (p:Person {name: $name})  <- attribute name = "Person 7", 1 candidate
+SET p.seen = true
+standing query: not maintained, the statement changes the graph, and standing queries only read
+```
+
+The parts that read have the steps of a query, the pattern of a `MERGE` too, and the other clauses are named. The lookups
+are those on the snapshot: what the clauses before would have changed is not in the numbers of candidates. `explain`
+changes nothing, so `run=True` is an `InvalidValueError` for such a statement.
 
 ## What a plan does not say
 
