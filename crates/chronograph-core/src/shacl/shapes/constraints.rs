@@ -57,6 +57,95 @@ fn string(node: &str, param: &str, value: &str) -> Result<String> {
     }
 }
 
+/// The node kind `value` as bits.
+fn node_kind(node: &str, value: &str) -> Result<u8> {
+    Ok(match value {
+        IRI => KIND_IRI,
+        BLANK_NODE => KIND_BLANK,
+        LITERAL => KIND_LITERAL,
+        BLANK_NODE_OR_IRI => KIND_BLANK | KIND_IRI,
+        BLANK_NODE_OR_LITERAL => KIND_BLANK | KIND_LITERAL,
+        IRI_OR_LITERAL => KIND_IRI | KIND_LITERAL,
+        _ => return Err(invalid(node, format!("{value} is not a node kind"))),
+    })
+}
+
+fn bound(node: &str, param: &str, literal: Arc<str>) -> Result<Bound> {
+    let Some((lexical, datatype)) = literal_parts(&literal) else {
+        return Err(invalid(
+            node,
+            format!("the value {literal} of <{param}> is not a literal"),
+        ));
+    };
+    let value = xsd::parse(&lexical, &datatype).and_then(|r| r.ok());
+    Ok(Bound { literal, value })
+}
+
+/// What the values of a parameter must be, and the constraint that each of them makes.
+enum Values {
+    Class,
+    Iri(fn(Arc<str>) -> Constraint),
+    NodeKind,
+    Count(fn(u64) -> Constraint),
+    Bound(fn(Bound) -> Constraint),
+    /// A list of language ranges.
+    Languages,
+    /// A boolean, which makes a constraint only if it is true.
+    UniqueLang,
+    /// A property whose values are compared with the value nodes.
+    Pair(fn(Arc<str>) -> Constraint),
+    Shape(fn(ShapeId) -> Constraint),
+    /// A list of shapes.
+    Shapes(fn(Vec<ShapeId>) -> Constraint),
+    Term,
+    /// A list of terms.
+    Terms,
+}
+
+enum Row {
+    /// A parameter whose values are constraints of their own.
+    Each(&'static str, Values),
+    Patterns,
+    Qualified,
+    Closed,
+}
+
+/// The parameters of SHACL Core. Their order is that of the constraints, and it decides which of
+/// several mistakes in a shape is reported.
+const CORE: &[Row] = &[
+    Row::Each(CLASS, Values::Class),
+    Row::Each(DATATYPE, Values::Iri(Constraint::Datatype)),
+    Row::Each(NODE_KIND, Values::NodeKind),
+    Row::Each(MIN_COUNT, Values::Count(Constraint::MinCount)),
+    Row::Each(MAX_COUNT, Values::Count(Constraint::MaxCount)),
+    Row::Each(MIN_LENGTH, Values::Count(Constraint::MinLength)),
+    Row::Each(MAX_LENGTH, Values::Count(Constraint::MaxLength)),
+    Row::Each(MIN_EXCLUSIVE, Values::Bound(Constraint::MinExclusive)),
+    Row::Each(MIN_INCLUSIVE, Values::Bound(Constraint::MinInclusive)),
+    Row::Each(MAX_EXCLUSIVE, Values::Bound(Constraint::MaxExclusive)),
+    Row::Each(MAX_INCLUSIVE, Values::Bound(Constraint::MaxInclusive)),
+    Row::Patterns,
+    Row::Each(LANGUAGE_IN, Values::Languages),
+    Row::Each(UNIQUE_LANG, Values::UniqueLang),
+    Row::Each(EQUALS, Values::Pair(Constraint::Equals)),
+    Row::Each(DISJOINT, Values::Pair(Constraint::Disjoint)),
+    Row::Each(LESS_THAN, Values::Pair(Constraint::LessThan)),
+    Row::Each(
+        LESS_THAN_OR_EQUALS,
+        Values::Pair(Constraint::LessThanOrEquals),
+    ),
+    Row::Each(NOT, Values::Shape(Constraint::Not)),
+    Row::Each(AND, Values::Shapes(Constraint::And)),
+    Row::Each(OR, Values::Shapes(Constraint::Or)),
+    Row::Each(XONE, Values::Shapes(Constraint::Xone)),
+    Row::Each(NODE, Values::Shape(Constraint::Node)),
+    Row::Each(PROPERTY, Values::Shape(Constraint::Property)),
+    Row::Qualified,
+    Row::Closed,
+    Row::Each(HAS_VALUE, Values::Term),
+    Row::Each(IN, Values::Terms),
+];
+
 impl Compiler<'_> {
     fn list(&self, node: &str, head: &Arc<str>) -> Result<Vec<Arc<str>>> {
         read_list(self.g, head).map_err(|e| invalid(node, e))
@@ -105,60 +194,72 @@ impl Compiler<'_> {
         entry: u32,
         value: u32,
     ) -> Result<Vec<Constraint>> {
-        let g = self.g;
         let mut out = Vec::new();
-        for c in g.objects(node, CLASS) {
-            let c = iri(node, CLASS, &c)?;
-            self.classes.insert(c.clone());
-            self.reads_at(value).types = true;
-            out.push(Constraint::Class(c));
-        }
-        let datatypes = g.objects(node, DATATYPE);
-        for d in datatypes {
-            out.push(Constraint::Datatype(iri(node, DATATYPE, &d)?));
-        }
-        for k in g.objects(node, NODE_KIND) {
-            let bits = match &*k {
-                IRI => KIND_IRI,
-                BLANK_NODE => KIND_BLANK,
-                LITERAL => KIND_LITERAL,
-                BLANK_NODE_OR_IRI => KIND_BLANK | KIND_IRI,
-                BLANK_NODE_OR_LITERAL => KIND_BLANK | KIND_LITERAL,
-                IRI_OR_LITERAL => KIND_IRI | KIND_LITERAL,
-                _ => return Err(invalid(node, format!("{k} is not a node kind"))),
+        for row in CORE {
+            let (param, values) = match row {
+                Row::Each(param, values) => (*param, values),
+                Row::Patterns => {
+                    self.patterns(node, &mut out)?;
+                    continue;
+                }
+                Row::Qualified => {
+                    self.qualified(node, siblings, value, &mut out)?;
+                    continue;
+                }
+                Row::Closed => {
+                    self.closed(node, value, &mut out)?;
+                    continue;
+                }
             };
-            out.push(Constraint::NodeKind(bits));
-        }
-        for (param, make) in [
-            (MIN_COUNT, Constraint::MinCount as fn(u64) -> Constraint),
-            (MAX_COUNT, Constraint::MaxCount),
-            (MIN_LENGTH, Constraint::MinLength),
-            (MAX_LENGTH, Constraint::MaxLength),
-        ] {
-            for v in g.objects(node, param) {
-                out.push(make(count(node, param, &v)?));
+            for v in self.g.objects(node, param) {
+                out.push(match values {
+                    Values::Class => {
+                        let class = iri(node, param, &v)?;
+                        self.classes.insert(class.clone());
+                        self.reads_at(value).types = true;
+                        Constraint::Class(class)
+                    }
+                    Values::Iri(make) => make(iri(node, param, &v)?),
+                    Values::NodeKind => Constraint::NodeKind(node_kind(node, &v)?),
+                    Values::Count(make) => make(count(node, param, &v)?),
+                    Values::Bound(make) => make(bound(node, param, v)?),
+                    Values::Languages => {
+                        let mut ranges = Vec::new();
+                        for item in self.list(node, &v)? {
+                            ranges.push(string(node, param, &item)?.to_ascii_lowercase());
+                        }
+                        Constraint::LanguageIn(ranges)
+                    }
+                    Values::UniqueLang => {
+                        if !boolean(node, param, &v)? {
+                            continue;
+                        }
+                        Constraint::UniqueLang
+                    }
+                    Values::Pair(make) => {
+                        let p = iri(node, param, &v)?;
+                        self.reads_at(entry).out.push(p.clone());
+                        make(p)
+                    }
+                    Values::Shape(make) => make(self.refer(node, param, &v, value)?),
+                    Values::Shapes(make) => {
+                        let mut ids = Vec::new();
+                        for member in self.list(node, &v)? {
+                            ids.push(self.refer(node, param, &member, value)?);
+                        }
+                        make(ids)
+                    }
+                    Values::Term => Constraint::HasValue(v),
+                    Values::Terms => Constraint::In(self.list(node, &v)?.into_iter().collect()),
+                });
             }
         }
-        for (param, make) in [
-            (
-                MIN_EXCLUSIVE,
-                Constraint::MinExclusive as fn(Bound) -> Constraint,
-            ),
-            (MIN_INCLUSIVE, Constraint::MinInclusive),
-            (MAX_EXCLUSIVE, Constraint::MaxExclusive),
-            (MAX_INCLUSIVE, Constraint::MaxInclusive),
-        ] {
-            for v in g.objects(node, param) {
-                let Some((lexical, datatype)) = literal_parts(&v) else {
-                    return Err(invalid(
-                        node,
-                        format!("the value {v} of <{param}> is not a literal"),
-                    ));
-                };
-                let value = xsd::parse(&lexical, &datatype).and_then(|r| r.ok());
-                out.push(make(Bound { literal: v, value }));
-            }
-        }
+        Ok(out)
+    }
+
+    /// `sh:pattern` with `sh:flags`, which are checked also without a pattern.
+    fn patterns(&self, node: &Arc<str>, out: &mut Vec<Constraint>) -> Result<()> {
+        let g = self.g;
         let flags = match self.one(node, FLAGS)? {
             Some(f) => string(node, FLAGS, &f)?,
             None => String::new(),
@@ -177,53 +278,12 @@ impl Compiler<'_> {
             let re = compile(&string(node, PATTERN, &p)?)?;
             out.push(Constraint::Pattern(Arc::new(re)));
         }
-        for list in g.objects(node, LANGUAGE_IN) {
-            let mut ranges = Vec::new();
-            for item in self.list(node, &list)? {
-                ranges.push(string(node, LANGUAGE_IN, &item)?.to_ascii_lowercase());
-            }
-            out.push(Constraint::LanguageIn(ranges));
-        }
-        for v in g.objects(node, UNIQUE_LANG) {
-            if boolean(node, UNIQUE_LANG, &v)? {
-                out.push(Constraint::UniqueLang);
-            }
-        }
-        for (param, make) in [
-            (EQUALS, Constraint::Equals as fn(Arc<str>) -> Constraint),
-            (DISJOINT, Constraint::Disjoint),
-            (LESS_THAN, Constraint::LessThan),
-            (LESS_THAN_OR_EQUALS, Constraint::LessThanOrEquals),
-        ] {
-            for p in g.objects(node, param) {
-                let p = iri(node, param, &p)?;
-                self.reads_at(entry).out.push(p.clone());
-                out.push(make(p));
-            }
-        }
-        for s in g.objects(node, NOT) {
-            out.push(Constraint::Not(self.refer(node, NOT, &s, value)?));
-        }
-        for (param, make) in [
-            (AND, Constraint::And as fn(Vec<ShapeId>) -> Constraint),
-            (OR, Constraint::Or),
-            (XONE, Constraint::Xone),
-        ] {
-            for list in g.objects(node, param) {
-                let mut ids = Vec::new();
-                for member in self.list(node, &list)? {
-                    ids.push(self.refer(node, param, &member, value)?);
-                }
-                out.push(make(ids));
-            }
-        }
-        for s in g.objects(node, NODE) {
-            out.push(Constraint::Node(self.refer(node, NODE, &s, value)?));
-        }
-        for s in g.objects(node, PROPERTY) {
-            out.push(Constraint::Property(self.refer(node, PROPERTY, &s, value)?));
-        }
-        self.qualified(node, siblings, value, &mut out)?;
+        Ok(())
+    }
+
+    /// `sh:closed` with `sh:ignoredProperties`, which are checked also for an open shape.
+    fn closed(&mut self, node: &Arc<str>, value: u32, out: &mut Vec<Constraint>) -> Result<()> {
+        let g = self.g;
         let mut ignored = Vec::new();
         if let Some(list) = self.one(node, IGNORED_PROPERTIES)? {
             for p in self.list(node, &list)? {
@@ -245,14 +305,7 @@ impl Compiler<'_> {
             self.reads_at(value).all_out = true;
             out.push(Constraint::Closed(allowed));
         }
-        for v in g.objects(node, HAS_VALUE) {
-            out.push(Constraint::HasValue(v));
-        }
-        for list in g.objects(node, IN) {
-            let list = self.list(node, &list)?;
-            out.push(Constraint::In(list.into_iter().collect()));
-        }
-        Ok(out)
+        Ok(())
     }
 
     /// `sh:qualifiedValueShape` with `sh:qualifiedMinCount` and/or `sh:qualifiedMaxCount`.
