@@ -197,8 +197,16 @@ impl Write for Secure {
 impl Drop for Secure {
     fn drop(&mut self) {
         if let Some(socket) = self.socket.take() {
-            // The answer has been read, or nobody wants it any more.
-            let _ = attached(|py| socket.bind(py).call_method0("close").map(drop));
+            // The answer has been read, or nobody wants it any more. (The last reference to a connection that is
+            // kept may go while an exception is on its way, which this call must not touch.)
+            let _ = attached(|py| {
+                let raised = PyErr::take(py);
+                let closed = socket.bind(py).call_method0("close").map(drop);
+                if let Some(raised) = raised {
+                    raised.restore(py);
+                }
+                closed
+            });
         }
     }
 }

@@ -303,6 +303,27 @@ fn an_idle_connection_ends() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A connection that has been idle for long (0.1 s in these tests) is not used again, open or not.
+#[test]
+fn an_old_connection_is_not_used_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = RemoteRepository::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        [(); 2].map(|()| {
+            let mut stream = listener.accept().unwrap().0;
+            assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+            let answer = b"HTTP/1.1 404 No\r\nContent-Length: 11\r\n\r\nRefNotFound";
+            stream.write_all(answer).unwrap();
+            stream
+        })
+    });
+    let remote = remote.unwrap();
+    assert_eq!(remote.remote_ref("main").unwrap(), None);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(remote.remote_ref("main").unwrap(), None);
+    server.join().unwrap();
+}
+
 /// A server keeps in memory what its refs hold, for the next checks, but nothing that was refused, and not more
 /// and more refs.
 #[test]
