@@ -37,6 +37,7 @@ from chronograph._native import (
     Snapshot,
     _rdf_format,
     _shacl_history,
+    _shacl_history_of_reasoner,
     _shacl_shapes,
     _shacl_shapes_graph,
     _shacl_validator,
@@ -432,6 +433,11 @@ class Validator:
         )
 
 
+def _no_graph(graph: GraphSelection) -> None:
+    if graph is not None:
+        raise InvalidValueError("a reasoner has the graphs that it was made for: leave graph out")
+
+
 def validator(
     data: Snapshot | Reasoner,
     shapes: Shapes | Snapshot,
@@ -464,14 +470,13 @@ def validator(
     if not isinstance(shapes, Shapes):
         shapes = Shapes(shapes)
     if isinstance(data, Reasoner):
-        if graph is not None:
-            raise InvalidValueError("a reasoner has the graphs that it was made for: leave graph out")
+        _no_graph(graph)
         return Validator(_shacl_validator_of_reasoner(data._native, shapes._native, policy, max_solutions))
     return Validator(_shacl_validator(data, shapes._native, policy, _graph_names(graph), max_solutions))
 
 
 def history(
-    snapshot: Snapshot,
+    snapshot: Snapshot | Reasoner,
     shapes: Shapes | Snapshot,
     *,
     since: str | None = None,
@@ -481,9 +486,17 @@ def history(
 ) -> QueryHistory:
     """When each validation result held, from version ``since`` or the root. Each row contains
     one :class:`ValidationResult`. The shapes, policy, data graphs and limit are those of
-    :func:`validator` on a snapshot."""
+    :func:`validator`.
+
+    ``snapshot`` can also be a :class:`~chronograph.ontology.Reasoner`: then the versions are those
+    of its snapshot, and each is validated with everything that the profile, the rules and the graphs
+    of the reasoner entail there. ``graph`` is left out."""
     if not isinstance(shapes, Shapes):
         shapes = Shapes(shapes)
-    graphs = _graph_names(graph)
-    columns, results, spans, stats = _shacl_history(snapshot, shapes._native, policy, graphs, since, max_solutions)
+    if isinstance(snapshot, Reasoner):
+        _no_graph(graph)
+        found = _shacl_history_of_reasoner(snapshot._native, shapes._native, policy, since, max_solutions)
+    else:
+        found = _shacl_history(snapshot, shapes._native, policy, _graph_names(graph), since, max_solutions)
+    columns, results, spans, stats = found
     return _history((columns, ((r,) for r in _results(results)), spans, stats))

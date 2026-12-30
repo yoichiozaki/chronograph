@@ -923,6 +923,9 @@ check("SHACL indexes validate what a reasoner entails and follow it", () => {
   const { results } = cg.call("index_read", { index: moved.index });
   assert.deepEqual(results.map((r) => r.focus_node), ["http://ex/bob"]);
   assert.deepEqual(cg.call("shacl_validate", { reasoner: ahead.index, shapes_data: shapes }).results, results);
+  const { spans } = cg.call("shacl_history", { reasoner: ahead.index, shapes_data: shapes });
+  assert.deepEqual(spans.map((s) => [s.row.focus_node, s.since, s.until]),
+    [["http://ex/ann", v1.version, v2.version], ["http://ex/bob", v2.version, null]]);
   const closure = cg.call("ontology_materialize", { index: ahead.index });
   assert.deepEqual(cg.call("shacl_validate", { data: closure.snapshot, shapes_data: shapes }).results, results);
   cg.release([v1.snapshot, v2.snapshot, closure.snapshot], [reasoner.index, index.index, ahead.index, moved.index]);

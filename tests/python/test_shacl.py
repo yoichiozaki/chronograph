@@ -1048,6 +1048,23 @@ class EntailmentTests(unittest.TestCase):
         followed = v.at(ahead)
         self.assertEqual((followed.results, followed.stats), (moved.results, moved.stats))
         self.assertEqual([x.focus_node for x in v.changes(followed).removed], [EX + "ann"])
+        # So does a history, from the first version of the reasoner's snapshot.
+        past = shacl.history(ahead, shapes, policy="dynamic")
+        self.assertEqual(
+            [(s.row, s.since, s.until) for s in past.spans],
+            [
+                (tuple(v.results), first.version_id, second.version_id),
+                (tuple(moved.results), second.version_id, None),
+            ],
+        )
+        self.assertEqual((past.stats["versions"], past.stats["incremental"]), (2, 1))
+        self.assertEqual(shacl.history(second, shapes).spans, ())
+        (late,) = shacl.history(ahead, shapes, since=second.version_id).spans
+        self.assertEqual(late.row, tuple(moved.results))
+        needy = shacl.Shapes(PREFIXES + "ex:shapes sh:entailment <http://www.w3.org/ns/entailment/RDFS> .")
+        self.assertEqual(shacl.history(ahead, needy).spans, ())
+        with self.assertRaisesRegex(cg.InvalidValueError, "entailment"):
+            shacl.history(second, needy)
         # With another policy the reasoner of the same version takes the place of the first one.
         kept = v.at(r.with_policy("conservative")).reasoner
         assert kept is not None
@@ -1069,6 +1086,8 @@ class EntailmentTests(unittest.TestCase):
             v.at(ontology.reasoner(rdf.parse(doc, "turtle"), "rdfs"))
         with self.assertRaisesRegex(cg.InvalidValueError, "leave graph out"):
             shacl.validator(r, shapes, graph="urn:g")
+        with self.assertRaisesRegex(cg.InvalidValueError, "leave graph out"):
+            shacl.history(r, shapes, graph="urn:g")
         with self.assertRaises(cg.InvalidValueError):
             shacl.validator(r, shapes, policy="eager")  # type: ignore[arg-type]
         for wrong in (v, shapes, None):

@@ -424,6 +424,18 @@ impl Reasoner {
         })
     }
 
+    /// A reasoner with the graphs, profile, rules and options of this one, made anew on `snapshot`.
+    pub(crate) fn build_like(&self, snapshot: &Snapshot) -> Result<Self> {
+        let Shared {
+            profile,
+            graphs,
+            own_rules,
+            ..
+        } = &*self.shared;
+        let options = self.index.options();
+        Self::build_rules(snapshot, graphs, *profile, own_rules.as_deref(), options)
+    }
+
     /// The reasoner for `target`, a descendant of this version (or the same version), updated
     /// incrementally when the policy allows it and rebuilt otherwise (see [`Datalog::at`]).
     /// `UnrelatedLineage` / `NotDescendant` for other snapshots; this reasoner is unchanged.

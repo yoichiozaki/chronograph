@@ -1044,7 +1044,7 @@ assert any(t.object == shacl.SH + "ValidationReport" for t in rdf.triples(check.
 | `Validator.report(*, details=False)` | The report graph (`sh:ValidationReport`) as the root snapshot of a new lineage, with the explanations as `sh:detail` if `details`. |
 | `Validator.changes(other)` | The results that appear and disappear from this version to `other`'s (`IndexMismatchError` for other shapes or another data graph): `ValidationChanges` (frozen dataclass) with `version_id`, `added` and `removed`. |
 | `Validator.timeline(versions)` | One `ValidationChanges` per snapshot. |
-| `shacl.history(snapshot, shapes, *, since=None, policy="conservative", graph=None, max_solutions=None)` | A `QueryHistory` of validation results on the selected graphs from version ID `since` (the root by default). Its one column, `result`, holds a `ValidationResult`. |
+| `shacl.history(snapshot, shapes, *, since=None, policy="conservative", graph=None, max_solutions=None)` | A `QueryHistory` of validation results on the selected graphs from version ID `since` (the root by default). `snapshot` can also be an `ontology.Reasoner`: then each version of its snapshot is validated with what follows there. Its one column, `result`, holds a `ValidationResult`. |
 | `Validator.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.shapes`, `.graph`, `.reasoner` | As for the other indexes (a validator of entailments moves its `reasoner` along, or takes the moved one as `target`); `stats` adds `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps` and `work`. |
 | `shacl.SH`, `shacl.VIOLATION`, `shacl.WARNING`, `shacl.INFO` | The SHACL namespace and the three severities. |
 

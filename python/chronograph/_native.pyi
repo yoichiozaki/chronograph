@@ -153,6 +153,7 @@ __all__ = [
     "_rdf_xsd",
     "_sequence_allowed",
     "_shacl_history",
+    "_shacl_history_of_reasoner",
     "_shacl_shapes",
     "_shacl_shapes_graph",
     "_shacl_validator",
@@ -2062,6 +2063,13 @@ def _shacl_history(
     shapes: _ShaclShapes,
     policy: Policy,
     graphs: Sequence[str | None],
+    since: str | None,
+    max_solutions: SupportsIndex | None = None,
+) -> _History[list[_ShaclResult]]: ...
+def _shacl_history_of_reasoner(
+    reasoner: _Reasoner,
+    shapes: _ShaclShapes,
+    policy: Policy,
     since: str | None,
     max_solutions: SupportsIndex | None = None,
 ) -> _History[list[_ShaclResult]]: ...
