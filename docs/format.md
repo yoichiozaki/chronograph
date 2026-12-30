@@ -485,7 +485,7 @@ which a proxy may use, or with the connection; both of the first two together, a
 coding and one in an HTTP/1.0 response are errors. Replies that hold commit IDs or presence flags
 may have at most 1 MiB, the list of refs 256 MiB and object batches 4 GiB; of an error at most
 64 KiB are read. A longer reply is an error, never cut off. An answer with a `Content-Encoding` other than
-`identity` is an error that names it. So is a redirection (`301`, `302`, `307` or `308`), with its `Location`: a
+`identity` is an error that names it. So is a redirection (`301`, `302`, `303`, `307` or `308`), with its `Location`: a
 client does not follow it, because it would send the token somewhere else.
 
 **Peers that stall.** A server grants a client 60 seconds of waiting time for a body, and as much
@@ -500,11 +500,13 @@ The server answers further requests on a connection if the client speaks HTTP/1.
 close`, and if it has read the request completely. Every answer says `Connection: keep-alive`, or `close` if it is
 the last one. A connection that waits for its next request is idle. It is closed after 15 seconds, and at once when
 the server stops. If all 64 places are taken, the one that has been idle for longest is closed for a new client.
+If none is idle, it is the one that has sent nothing for longest since it came, if that is more than a second.
 
-A client keeps one connection after an answer that it has read to its end, and uses it for the next request
-within 10 seconds. It does not keep one if the answer says `close`, comes from HTTP/1.0 or has no length, if
-something is left unread or unsent, or if the request was stopped. Servers and clients of version 0.4 say `Connection: close`,
-and so each request has a connection of its own with them.
+A client keeps a connection after an answer that it has read to its end, and uses it for the next request
+within 10 seconds. It keeps up to four, for requests at the same time, and uses the newest one first. It does not
+keep one if the answer says `close`, comes from HTTP/1.0 or has no length, if something is left unread or unsent, or
+if the request was stopped. Servers and clients of version 0.4 say `Connection: close`, and so each request has a
+connection of its own with them.
 
 ## Content digest
 

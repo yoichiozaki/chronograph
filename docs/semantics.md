@@ -1570,9 +1570,10 @@ success, and the hole stays until somebody reads that commit.
   or, on Windows, Ctrl+Break or console close. It waits at most 30 seconds before it exits
   (exit status 1 if requests had to be abandoned; Windows may end the process earlier on
   console close). It prints the URL as its first line, and takes the token from the environment variable
-  `CHRONOGRAPH_TOKEN` (`--token-env` names another, `--read-token-env` that of the read token), so
+  `CHRONOGRAPH_TOKEN` (`--token-env` names another, `--read-token-env` that of the read token, and
+  `--user-token-env ann=VARIABLE`, once for each user, that of a user), so
   none appears in process listings. A token that is missing never turns the protection off: a
-  variable named with `--token-env` or `--read-token-env` that is not set, or any of them when it
+  variable named with one of these options that is not set, or any of them when it
   is empty, ends the command with status 2 before it opens a port, and so does a `--host` that
   other machines can reach when there is no token, unless `--allow-no-token` says that this is
   meant.
@@ -1586,15 +1587,17 @@ success, and the hole stays until somebody reads that commit.
   token and unexpected replies raise `RepositoryError`; errors the server reports
   (`NotFastForwardError`, `PushRejectedError`, `CommitNotFoundError`, `RefNotFoundError`, `RepositoryLockedError`, ...)
   arrive as themselves. A push checks that the ID acknowledged is the one sent. If the
-  connection broke and a retry reports `NotFastForward`, the push still succeeds if the
-  reported tip's history includes the commit pushed. `timeout` is how long a request waits
+  connection broke after the client had begun to send the request, and a retry reports `NotFastForward`, the push
+  still succeeds if the reported tip's history includes the commit pushed. (If no connection came about, the
+  server cannot have moved the ref, and the error is raised.) `timeout` is how long a request waits
   for the server: to connect, and then
   for all pauses together. Every KiB moved earns one second of it back, so a large transfer may
   take longer than the timeout, but a server that sends a byte (or an interim response) now and
   then cannot hold a client. After an answer the connection stays open: the next request uses it if it comes within
-  10 seconds, and saves the time for a new one and its handshake. There is one such connection for each
-  `RemoteRepository` (Rust: with its clones). It is closed when the object goes or, if it has become too old, with
-  the next request. Requests at the same time, other processes and pickled copies have
+  10 seconds, and saves the time for a new one and its handshake. A
+  `RemoteRepository` (Rust: with its clones) keeps up to four of them, for threads that share it, and uses the newest
+  one first. They are closed when the object goes or, if they have become too old, with
+  the next request. Copies, other processes and pickled copies have
   connections of their own. Answers may be chunked, as proxies do; contradictory lengths,
   oversized answers and unknown transfer codings raise `RepositoryError` ([what a client
   accepts](format.md#replication-protocol)). A redirection does, too, and names the other address: use that one as the
@@ -1622,7 +1625,8 @@ success, and the hole stays until somebody reads that commit.
   untrusted networks, serve on the loopback behind a proxy with TLS (below) or an SSH tunnel; the
   client accepts a path prefix for proxies that route by path. The server bounds what clients can
   make it hold: at most 64 connections at a time (a further one takes the place of the one that has waited
-  longest for its next request, or gets `503` if all of them are busy; clients retry it, and
+  longest for its next request, else of the one that has sent nothing for longest since it came, if that is more than a
+  second, or gets `503` if there is none; clients retry it, and
   connections that break before the response is complete, up to five attempts with doubling pauses,
   which is safe because every request of the protocol is idempotent), 16 KiB of headers sent within
   30 seconds, 4096 IDs per list, 4 GiB per upload, and connections that stall for 60 seconds, or
