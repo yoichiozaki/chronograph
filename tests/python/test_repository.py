@@ -2652,18 +2652,24 @@ class CheckedPushes(RepoTest):
             self.assertNotIn(secret, str(wrong.exception))
 
     def test_a_check_may_take_longer_than_the_client_waits(self) -> None:
-        go = threading.Event()
+        begun, go = threading.Event(), threading.Event()
         self.addCleanup(go.set)
 
         def check(push: cg.Push) -> None:
             if push.name == "main":
+                begun.set()
                 go.wait(60)
 
         origin, clone, server = self.served(check)
         tip = clone.get_ref("main")
         assert tip is not None
-        with self.assertRaisesRegex(cg.RepositoryError, 'timed out: .*; it may still move ref "main"'):
-            clone.push(cg.RemoteRepository(server.url, timeout=1), "main")
+        for patience in (1, 4, 16):
+            with self.assertRaisesRegex(cg.RepositoryError, "timed out: ") as stopped:
+                clone.push(cg.RemoteRepository(server.url, timeout=patience), "main")
+            # (On a busy machine it gives up before the check has begun.)
+            if begun.wait(patience):
+                break
+        self.assertIn('; it may still move ref "main"', str(stopped.exception))
         self.assertNotEqual(origin.get_ref("main"), tip)
         # Others can push to other refs meanwhile, and the check goes on without its client.
         clone.update_ref("other", tip, expected=None)
