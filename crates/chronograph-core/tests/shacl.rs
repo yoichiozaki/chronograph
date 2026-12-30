@@ -5224,6 +5224,63 @@ fn imports_are_what_one_document_with_all_of_them_is() {
 }
 
 #[test]
+fn only_what_was_read_counts_as_read() {
+    let graph = |ttl: &str, base: Option<&str>| {
+        ShapesGraph::parse(&format!("{PREFIXES}{ttl}"), Format::Turtle, base).unwrap()
+    };
+    let given = |docs: &[(&str, &str)]| -> Vec<(String, ShapesGraph)> {
+        let docs = docs.iter();
+        docs.map(|(n, ttl)| (ex(n), graph(ttl, None))).collect()
+    };
+    let of = |g: &ShapesGraph, docs: &[(&str, &str)]| {
+        let shapes = Shapes::compile(&g.with_imports(given(docs)).unwrap()).unwrap();
+        let missing = shapes.missing_imports().iter();
+        let missing: Vec<String> = missing.map(|m| m.replace(EX, "")).collect();
+        (shapes.shape_count(), missing.join(" "))
+    };
+    // What a graph says about the imports of another one does not read that one.
+    let b = ("b", "ex:b owl:imports ex:c .");
+    let c = (
+        "c",
+        "ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:minCount 1 .",
+    );
+    for (a, base) in [
+        ("ex:a owl:imports ex:b . ex:c owl:imports ex:d .", None),
+        ("[] owl:imports ex:b . ex:c owl:imports ex:d .", None),
+        ("ex:a owl:imports ex:b . ex:c owl:imports ex:d .", Some("a")),
+    ] {
+        let a = graph(a, base.map(ex).as_deref());
+        assert_eq!(of(&a, &[b, c, ("d", "")]), (1, String::new()));
+        assert_eq!(of(&a, &[b]), (0, "c d".into()));
+    }
+    let repeats = (
+        "b",
+        "ex:b owl:imports ex:c , ex:e . ex:c owl:imports ex:d .",
+    );
+    let e = ("e", "ex:e owl:imports ex:c .");
+    let a = graph("ex:a owl:imports ex:b .", None);
+    assert_eq!(of(&a, &[repeats, e, c]), (1, "d".into()));
+
+    // A graph that its imports import is not read again: with two lists `ex:P` would be ill-formed.
+    let p = "ex:P sh:targetNode ex:x ; sh:path ( ex:p ex:q ) ; sh:minCount 1 .";
+    let blank = format!("[] a owl:Ontology ; owl:imports ex:b . {p}");
+    let named = format!("ex:a owl:imports ex:b . ex:b owl:imports ex:a . {p}");
+    let back = ("b", "ex:b owl:imports ex:a .");
+    let data = labelled(&format!("GRAPH ex:a {{ {blank} }}"));
+    let selected = Graphs::named(&ex("a")).unwrap();
+    for a in [
+        graph(&blank, Some(&ex("a"))),
+        graph(&blank, Some(&ex("a#top"))),
+        graph(&named, Some(&ex("a"))),
+        graph(&format!("ex:a owl:imports ex:b . {p}"), None),
+        ShapesGraph::from_snapshot(&data, &selected).unwrap(),
+    ] {
+        assert_eq!(of(&a, &[("a", &blank), back]), (1, String::new()));
+        assert_eq!(of(&a, &[back]), (1, String::new()));
+    }
+}
+
+#[test]
 fn imports_have_imports_and_blank_nodes_of_their_own() {
     let graph =
         |ttl: &str| ShapesGraph::parse(&format!("{PREFIXES}{ttl}"), Format::Turtle, None).unwrap();

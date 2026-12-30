@@ -92,11 +92,15 @@ fn _shacl_shapes_graph(
     let inner = py
         .compute(move || {
             let options = ParseOptions {
-                base,
+                base: base.clone(),
                 ..ParseOptions::default()
             };
             let dataset = document.dataset(&options, ld)?;
-            Ok(ShapesGraph::from_dataset(&dataset, &graphs))
+            Ok(ShapesGraph::from_document(
+                &dataset,
+                &graphs,
+                base.as_deref(),
+            ))
         })?
         .py()?;
     Ok(PyShapesGraph { inner })

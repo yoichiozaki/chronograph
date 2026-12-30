@@ -473,6 +473,12 @@ class ShaclApiTests(unittest.TestCase):
         self.assertEqual(shacl.Shapes(prefixes + b).missing_imports, ["urn:d"])
         with self.assertRaisesRegex(cg.InvalidValueError, r"imports that were not given: urn:b, urn:c"):
             shacl.Shapes(prefixes + a)
+        # With a base the document is the graph that its imports import back, whatever it says of itself.
+        listed = prefixes + "[] owl:imports <urn:b> . ex:A sh:targetNode ex:x ; sh:path (ex:b ex:c) ; sh:minCount 1 ."
+        back = prefixes + "<urn:b> owl:imports <urn:a> ."
+        for given in ({"urn:b": back}, {"urn:a": listed, "urn:b": back}):
+            shapes = shacl.Shapes(listed, base="urn:a", imports=given)
+            self.assertEqual((shapes.missing_imports, shapes.shape_count), ([], 1))
         with self.assertRaisesRegex(cg.InvalidValueError, "not an absolute IRI"):
             shacl.Shapes(prefixes + d, imports={"b": prefixes + b})
         with self.assertRaises(cg.RdfSyntaxError):
@@ -718,6 +724,10 @@ class ShaclApiTests(unittest.TestCase):
                 self.assertEqual(shacl.validator(data, shapes).results, expected)
             with self.assertRaisesRegex(cg.RdfSyntaxError, "loading remote context failed"):
                 shacl.Shapes(path, base=base)
+            # The options are for the import if the shapes graph is a snapshot.
+            importing = rdf.parse(f"<urn:a> <{rdf.OWL}imports> <{base}> .", "turtle")
+            shapes = shacl.Shapes(importing, contexts={url: {"@context": terms}}, imports={base: path})
+            self.assertEqual(shacl.validator(data, shapes).results, expected)
 
         # The direction of a text is lost, or a part of its datatype.
         directed = json.dumps(body).replace('"@language": "ar"', '"@language": "ar", "@direction": "rtl"')

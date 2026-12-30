@@ -203,7 +203,10 @@ assert joined.missing_imports == [EX + "shapes/contact"]
 assert joined.shape_count == 3
 ```
 
-- **Imports of imports** are followed, each IRI once, so graphs may import each other. `Shapes` that are
+- **Imports of imports** are followed, each IRI once, so graphs may import each other. The shapes graph itself
+  counts as read under its own IRIs: the `base` of its document, the name of the graph that `graph` selects,
+  and the IRI of which it says what that imports (`staff` above), if there is just one that it does not
+  import itself. If it says that of several, give the `base`. `Shapes` that are
   imported bring along what they were given themselves; `imports` comes first if both have an IRI.
   An entry that nothing imports is not used.
 - **A missing import is no error**, because the rest can often be used without it. It means less validation than the author

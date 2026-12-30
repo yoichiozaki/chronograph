@@ -79,7 +79,7 @@ fn shapes_graph(a: &Args<'_>, snapshot: ResolveSnapshot<'_>) -> Result<ShapesGra
                 _ => rdf::parse_dataset(text, format, base),
             };
             dataset
-                .map(|dataset| ShapesGraph::from_dataset(&dataset, &graphs))
+                .map(|dataset| ShapesGraph::from_document(&dataset, &graphs, base))
                 .map_err(|e| crate::rdf::rdf_error(text, e))
         }
         (true, true) => Err(ApiError::request(format!(
