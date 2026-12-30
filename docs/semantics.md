@@ -1391,7 +1391,7 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   because they are in packs with little garbage (`left_in_packs`), and how many `temporary_files` were deleted.
   With `dry_run=True` it changes nothing and reports what it would delete; both wait for writers that are at work, for at most `lock_timeout` after a temporary file
   has last changed. The same from a shell:
-  `python -m chronograph gc PATH [--min-age SECONDS] [--keep COMMIT] [--dry-run] [--json]`.
+  `python -m chronograph gc PATH [--min-age SECONDS] [--keep REF-or-COMMIT] [--dry-run] [--json]`.
 - **Pack, too.** Every commit that was stored alone is a file, and thousands of them make copies and collections
   slow. Run [`pack`](#packs-for-long-histories) from time to time, for example with `gc`: nothing else does it
   for a history that grows by a few commits at a time.
@@ -1637,7 +1637,8 @@ graphs.example.org {
   used. `context` is an `ssl.SSLContext`. The default is `ssl.create_default_context()`, which checks the
   certificate and the name of the host against the authorities that the system trusts.
 - For an authority of your own, use `context=ssl.create_default_context(cafile="authority.pem")`, or
-  `--ca-file FILE` for the commands; then no other authority is trusted. The commands have no option that turns
+  `--ca-file FILE` for the commands; then no other authority is trusted. For a server that asks for the certificate of
+  the client, call `load_cert_chain` of the context, or give the commands `--cert FILE` and `--key FILE`. The commands have no option that turns
   the check off.
 - The check comes before the request. A certificate that fails it is a `RepositoryError` with the reason of
   OpenSSL, after one attempt, and neither the token nor anything else has been sent.
@@ -1688,7 +1689,17 @@ ref, the snapshot that it holds (`None` for a new ref) and the one that it would
 `python -m chronograph serve REPO --shapes FILE` is this for [SHACL](shacl.md): a push to any ref is refused
 unless the default graph of the version conforms to the shapes in the file (an RDF document, read once at
 the start). The reason names the first three results. Named graphs are not validated, and a graph that is
-not RDF is refused. The [recipes](recipes.md#a-server-that-refuses-what-breaks-the-rules) have an example.
+not RDF is refused, also one with weights, attributes of nodes, or nodes without a triple. The
+[recipes](recipes.md#a-server-that-refuses-what-breaks-the-rules) have an example.
+
+- The validation of the version accepted last [follows](shacl.md#incremental-validation) to the next one, as described above, so a push takes the
+  time of its change. The first check of a ref looks at the whole graph, and so does one after somebody else has
+  moved the ref.
+- `--shapes-import IRI=FILE` gives a file that the shapes [import](shacl.md#shapes-graphs-that-import-others). An import that is
+  missing is an error (exit status 2, before the server listens), because the check would let more pass than its
+  author wanted. `--format`, `--base`, `--contexts` and `--expand-context` say how to read the shapes.
+- For each refusal the server writes a line to its standard error: `refused a push to main: ` and the first two lines of
+  the reason.
 
 ## Interoperability
 

@@ -102,8 +102,8 @@ lines, and JSON has none.) The options `--ours`, `--theirs` and
 
 **Shapes.** What two branches do can also be wrong together only: two addresses where one is allowed, or a link to
 something whose type has changed. With `--shapes`, the command validates the merge with [SHACL](shacl.md), and a
-violation that neither side had is a conflict as well (for snapshot files too, if the merged graph holds RDF;
-if it does not, the option is an error):
+violation that neither side had is a conflict as well. Snapshot files must hold RDF then, without weights or attributes
+of nodes, or the option is an error:
 
 ```sh
 git config merge.chronograph.driver "python -m chronograph merge --shapes shapes.ttl --path=%P %A %O %B"
