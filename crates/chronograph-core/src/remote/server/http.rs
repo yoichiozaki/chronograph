@@ -5,7 +5,9 @@ use std::io::{self, BufRead, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use super::super::framing::{FORMAT_HEADER, MAX_LINE, parse_length, read_headers, read_line, wire};
+use super::super::framing::{
+    FORMAT_HEADER, MAX_LINE, parse_length, read_line, read_request_headers, wire,
+};
 use super::super::paced::Paced;
 use crate::error::Error;
 use crate::repo::MERGE_FORMAT;
@@ -45,9 +47,8 @@ pub(super) fn read_head(reader: &mut impl BufRead) -> std::result::Result<Head, 
     let mut authorization = None;
     let mut expect_continue = false;
     let mut knows_merges = false;
-    let length = read_headers(
+    let length = read_request_headers(
         reader,
-        true,
         |_| bad("unreadable header"),
         bad,
         |name, value| {
