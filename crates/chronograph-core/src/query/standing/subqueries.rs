@@ -391,6 +391,36 @@ impl Walk<'_, '_> {
     }
 }
 
+/// Nodes, and edges by their storage keys.
+#[derive(Default)]
+struct Elements {
+    nodes: HashSet<u32>,
+    edges: HashSet<(u32, u32)>,
+}
+
+impl Elements {
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.edges.is_empty()
+    }
+
+    fn insert(&mut self, value: &V, view: &HandleView<'_>) {
+        match value {
+            V::Node(v) => self.nodes.insert(*v),
+            V::Edge(a, b) => self.edges.insert(view.key(*a, *b)),
+            _ => false,
+        };
+    }
+
+    fn extend(&mut self, more: &Elements) {
+        self.nodes.extend(&more.nodes);
+        self.edges.extend(&more.edges);
+    }
+
+    fn into_changed(self, target: &Snapshot) -> Changed {
+        Changed::new(self.nodes, self.edges, target)
+    }
+}
+
 /// The subqueries of a query while an update looks for the rows that have to ask them again.
 struct Marks<'s, 'v> {
     cx: [&'s View<'v>; 2],
@@ -399,11 +429,10 @@ struct Marks<'s, 'v> {
     changed: &'s Changed,
     /// The most that an evaluation of the second version from scratch does in subqueries.
     most: u64,
-    nodes: HashSet<u32>,
-    edges: HashSet<(u32, u32)>,
+    found: Elements,
     /// Those of them that an expression can have taken from the list of another subquery, by the number of the
     /// subquery that asks about them.
-    loose: BTreeMap<usize, (HashSet<u32>, HashSet<(u32, u32)>)>,
+    loose: BTreeMap<usize, Elements>,
 }
 
 /// The elements that count as changed besides `changed` in an update to `target` from the version of
@@ -433,8 +462,7 @@ pub(crate) fn mark(
         work,
         changed,
         most,
-        nodes: HashSet::new(),
-        edges: HashSet::new(),
+        found: Elements::default(),
         loose: BTreeMap::new(),
     };
     for asked in &asked {
@@ -445,23 +473,15 @@ pub(crate) fn mark(
     // it matches alone.)
     let lists = asked.iter().rev();
     for asked in lists.filter(|asked| asked.kind == SubqueryKind::Comprehension) {
-        let (mut nodes, mut edges) = (HashSet::new(), HashSet::new());
-        for (more_nodes, more_edges) in marks.loose.range(asked.k + 1..).map(|(_, found)| found) {
-            nodes.extend(more_nodes);
-            edges.extend(more_edges);
-        }
-        if !nodes.is_empty() || !edges.is_empty() {
-            let seeds = Changed::new(nodes, edges, target);
-            marks.ask(asked, &seeds)?;
+        let mut seeds = Elements::default();
+        let behind = marks.loose.range(asked.k + 1..);
+        behind.for_each(|(_, found)| seeds.extend(found));
+        if !seeds.is_empty() {
+            marks.ask(asked, &seeds.into_changed(target))?;
         }
     }
-    let Marks { nodes, edges, .. } = marks;
-    if nodes.is_empty() && edges.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(
-        changed.with(&Changed::new(nodes, edges, target), target),
-    ))
+    let found = marks.found;
+    Ok((!found.is_empty()).then(|| changed.with(&found.into_changed(target), target)))
 }
 
 impl Marks<'_, '_> {
@@ -591,18 +611,14 @@ impl Marks<'_, '_> {
                 continue;
             }
             if let [(name, _)] = &asked.sub.imports[..] {
-                let row = HashMap::from([(name.clone(), value)]);
+                let row = HashMap::from([(name.clone(), value.clone())]);
                 if !self.differs(asked, &row, seeds)? {
                     continue;
                 }
             }
-            let loose = asked.loose.then(|| self.loose.entry(asked.k).or_default());
-            if edge {
-                self.edges.insert(key);
-                loose.map(|(_, edges)| edges.insert(key));
-            } else {
-                self.nodes.insert(key.0);
-                loose.map(|(nodes, _)| nodes.insert(key.0));
+            self.found.insert(&value, view);
+            if asked.loose {
+                self.loose.entry(asked.k).or_default().insert(&value, view);
             }
         }
         Ok(())

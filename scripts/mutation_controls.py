@@ -659,7 +659,7 @@ MUTATIONS = [
         "an update does not follow a change through the list of a comprehension if another subquery has the element, too",
         STANDING_SUBQUERIES,
         "                self.changed.node(key.0)\n",
-        "                self.changed.node(key.0) || self.nodes.contains(&key.0)\n",
+        "                self.changed.node(key.0) || self.found.nodes.contains(&key.0)\n",
         "a_change_leads_back_through_the_lists_that_it_is_in",
         target="standing_queries",
     ),
