@@ -114,21 +114,24 @@ class PlanStep:
 class QueryPlan:
     """How a query is answered, from :func:`explain` or :func:`chronograph.sparql.explain`: the
     ``steps`` in the order in which they run, whether a standing query of it is ``maintained``, and
-    the ``reason`` if it is not. ``str(plan)`` is the plan as text, one line for each step; the
+    the ``reason`` if it is not. ``rebuilds`` are the steps of subqueries, such as
+    ``(x) in EXISTS { MATCH (x), (y) WHERE y.k = a.k }``, from which no relationship leads to a variable from outside:
+    a change that one of them can bind makes a maintained query evaluate the version from scratch. ``str(plan)`` is the plan as text, one line for each step; the
     wording can change with any release."""
 
     steps: tuple[PlanStep, ...]
     maintained: bool
     reason: str | None
+    rebuilds: tuple[str, ...]
     _text: str = field(repr=False, compare=False)
 
     def __str__(self) -> str:
         return self._text
 
 
-def _plan(found: tuple[tuple[tuple[Any, ...], ...], bool, str | None, str]) -> QueryPlan:
-    steps, maintained, reason, text = found
-    return QueryPlan(_steps(steps), maintained, reason, text)
+def _plan(found: tuple[tuple[tuple[Any, ...], ...], bool, str | None, list[str], str]) -> QueryPlan:
+    steps, maintained, reason, rebuilds, text = found
+    return QueryPlan(_steps(steps), maintained, reason, tuple(rebuilds), text)
 
 
 def _steps(found: tuple[tuple[Any, ...], ...]) -> tuple[PlanStep, ...]:

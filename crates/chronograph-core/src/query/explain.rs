@@ -117,6 +117,7 @@ pub fn explain_with(
     let walk = Walk {
         words: Words { text, cx: &cx },
         program: &program,
+        asked: RefCell::default(),
     };
     let steps = walk.union(&stmt.parts, &program.parts, stmt.union_all, rows);
     let reason = if writes {
@@ -124,10 +125,17 @@ pub fn explain_with(
     } else {
         standing::why_recomputed(&stmt)
     };
+    let rebuilds = match reason {
+        Some(_) => Vec::new(),
+        None => standing::steps_that_rebuild(&stmt, &program),
+    };
+    let asked = walk.asked.borrow();
+    let in_words = |(k, span)| format!("{} in {}", walk.words.part(span), asked[&k]);
     Ok(QueryPlan {
         steps,
         maintained: reason.is_none(),
         reason,
+        rebuilds: rebuilds.into_iter().map(in_words).collect(),
     })
 }
 
@@ -318,6 +326,8 @@ fn arithmetic(op: BinOp) -> Option<char> {
 struct Walk<'a, 'q> {
     words: Words<'a>,
     program: &'a Program<'q>,
+    /// The text of every subquery so far, by its number.
+    asked: RefCell<HashMap<usize, String>>,
 }
 
 impl Walk<'_, '_> {
@@ -450,6 +460,7 @@ impl Walk<'_, '_> {
                     _ => ("exists", format!("EXISTS {{ {part} }}")),
                 }
             };
+            self.asked.borrow_mut().insert(k.0, part.clone());
             // (Without a projection at the end that needs all rows first.)
             let mut parts = sub.parts.iter();
             let ends = parts.all(|plan| plan.ops.last().is_none_or(|op| !op.blocking()));

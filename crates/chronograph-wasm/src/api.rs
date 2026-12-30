@@ -515,12 +515,16 @@ pub(crate) fn query_options(a: &Args<'_>) -> Result<QueryOptions, ApiError> {
     })
 }
 
-/// `{steps, maintained, reason, text}` of a plan.
+/// `{steps, maintained, reason, rebuilds, text}` of a plan.
 fn plan_json(plan: &QueryPlan) -> Json {
     json::obj([
         ("steps", steps_json(&plan.steps)),
         ("maintained", Json::Bool(plan.maintained)),
         ("reason", plan.reason.clone().map_or(Json::Null, Json::Str)),
+        (
+            "rebuilds",
+            Json::Arr(plan.rebuilds.iter().cloned().map(Json::Str).collect()),
+        ),
         ("text", Json::Str(plan.to_string())),
     ])
 }

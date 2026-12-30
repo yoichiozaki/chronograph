@@ -286,7 +286,7 @@ export class Chronograph {
     return this.call("query", { snapshot, query, params, max_rows });
   }
   /** How `query` is answered: its `steps`, whether a standing query of it is `maintained`, the `reason` if
-   * not, and the plan as `text`. The query does not run, unless `run` is true: then the steps have counts. */
+   * not, the steps whose changes `rebuilds` it, and the plan as `text`. The query does not run, unless `run` is true: then the steps have counts. */
   explain(snapshot, query, params = {}, run = false, max_rows) {
     return this.call("query_explain", { snapshot, query, params, run, max_rows });
   }

@@ -11,6 +11,10 @@
 //! the answers of both versions are compared, and an element with the same answer is left out: a
 //! second match of an `EXISTS` changes no row.
 //!
+//! **Subqueries in subqueries** take variables of the outer one, or of what is around both. An element that is found for
+//! an inner one is a seed for the outer one if a pattern of that binds it. If it is an import of both, it is one that
+//! the outer one is asked again for. Each is only concerned by changes of what it reads itself ([`Reads`]).
+//!
 //! **Errors.** A query raises an error of a subquery also where the match would fail later. So what
 //! leads from the seed to the import has to be checked before anything can raise an error,
 //! or the change can concern rows that the relationships do not lead to.
@@ -24,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::super::eval::{Cx, Scope};
 use super::super::exec::{self, Given, MatchOp, Op, Plan, Program, SubPlan};
 use super::super::matcher::{Step, type_fits};
-use super::super::syntax::{Dir, Expr, RelPat, SubqueryKind};
+use super::super::syntax::{Dir, Expr, RelPat, Span, Statement, SubqueryKind};
 use super::super::value::{Slots, V, has_label};
 use super::super::view::GraphView;
 use super::search::{Changed, Res, Stop, Work};
@@ -59,6 +63,7 @@ struct Link<'q> {
 
 /// A step of the patterns of a subquery, and where an error can come from.
 struct AskedStep<'q> {
+    span: Span,
     at: Point,
     labels: &'q [String],
     link: Option<Link<'q>>,
@@ -146,6 +151,7 @@ impl<'p, 'q> Asked<'p, 'q> {
                     Step::Start {
                         pat, slot, sure, ..
                     } => AskedStep {
+                        span: pat.span,
                         at: slot.unwrap_or(own),
                         labels: &pat.labels,
                         link: None,
@@ -165,6 +171,10 @@ impl<'p, 'q> Asked<'p, 'q> {
                     } => {
                         let named = plan.path_at(i).is_some();
                         AskedStep {
+                            span: Span {
+                                start: rel.span.start,
+                                end: node.span.end,
+                            },
                             at: node_slot.unwrap_or(own),
                             labels: &node.labels,
                             enter,
@@ -202,6 +212,34 @@ impl<'p, 'q> Asked<'p, 'q> {
 
     fn imported(&self, slot: usize) -> bool {
         slot < self.sub.imports.len()
+    }
+
+    /// Whether something before the node of step `s` is matched has bound it.
+    fn binds_before(&self, s: usize) -> bool {
+        let step = &self.steps[s];
+        self.imported(step.at)
+            || self.steps[..s].iter().any(|p| p.at == step.at)
+            || step.link.as_ref().is_some_and(|l| l.from == step.at)
+    }
+
+    /// What a changed element can be for step `s`.
+    fn roles(&self, s: usize) -> impl Iterator<Item = Role> {
+        let step = &self.steps[s];
+        let bound = self.binds_before(s);
+        let link = step.link.as_ref();
+        let long = |link: &Link<'_>| link.rel.hops.is_some();
+        // (A row with this very relationship is evaluated anew in any case.)
+        let edge = |link: &Link<'_>| {
+            long(link) || step.early || !link.slot.is_some_and(|r| self.imported(r))
+        };
+        [
+            (Role::Edge, link.is_some_and(edge)),
+            (Role::Node, !bound),
+            (Role::Checked, bound && step.node_fails && link.is_some()),
+            (Role::Within, link.is_some_and(|l| l.held && long(l))),
+        ]
+        .into_iter()
+        .filter_map(|(role, can)| can.then_some(role))
     }
 
     /// The last step before anything but step `s` itself can have raised an error, given that `s`
@@ -494,7 +532,7 @@ pub(crate) fn mark(
     }
     let stmt = &query.stmt;
     let asked = all_asked(program, &stmt.kinds);
-    let within: Vec<Vec<usize>> = stmt.subqueries.iter().map(|q| asked_in(&q.parts)).collect();
+    let within = within(stmt);
     let mut marks = Marks {
         cx,
         work,
@@ -507,6 +545,36 @@ pub(crate) fn mark(
     };
     let found = marks.level(None, &asked_in(&stmt.parts), changed)?;
     Ok(found.all.with(changed, versions[1]))
+}
+
+/// The steps of subqueries that no relationships lead from to a variable from outside, each with the number of its
+/// subquery: [`mark`] gives up for whatever changes there. (What is within a subquery that is the same for all rows
+/// matters only if the answer of that changes.)
+pub(crate) fn steps_that_rebuild(stmt: &Statement, program: &Program<'_>) -> Vec<(usize, Span)> {
+    let asked = all_asked(program, &stmt.kinds);
+    let parents = parents(&within(stmt));
+    let alone = |k: usize| asked[k].iter().any(|part| part.sub.imports.is_empty());
+    let mut out = Vec::new();
+    for (k, parts) in asked.iter().enumerate() {
+        if std::iter::successors(Some(k), |&k| parents[k]).any(alone) {
+            continue;
+        }
+        for part in parts {
+            let leads_nowhere = |s: &usize| {
+                part.roles(*s)
+                    .any(|role| part.ways(*s, role).routes.is_empty())
+            };
+            let steps = (0..part.steps.len()).filter(leads_nowhere);
+            out.extend(steps.map(|s| (k, part.steps[s].span)));
+        }
+    }
+    out
+}
+
+/// The numbers of the subqueries within each one.
+fn within(stmt: &Statement) -> Vec<Vec<usize>> {
+    let each = stmt.subqueries.iter();
+    each.map(|q| asked_in(&q.parts)).collect()
 }
 
 /// The parts of every subquery of `program`, by its number.
@@ -645,11 +713,12 @@ impl Marks<'_, '_> {
             let cx = self.cx[i];
             let view = cx.view;
             for (s, step) in asked.steps.iter().enumerate() {
-                let bound = asked.imported(step.at)
-                    || asked.steps[..s].iter().any(|p| p.at == step.at)
-                    || step.link.as_ref().is_some_and(|l| l.from == step.at);
+                let roles: Vec<Role> = asked.roles(s).collect();
                 for &(a, b) in &seeds.edges {
-                    let Some(link) = &step.link else { break };
+                    let link = step.link.as_ref();
+                    let Some(link) = link.filter(|_| roles.contains(&Role::Edge)) else {
+                        break;
+                    };
                     if view.edge_weight(a, b).is_none() {
                         continue;
                     }
@@ -658,10 +727,6 @@ impl Marks<'_, '_> {
                         continue;
                     }
                     let single = link.rel.hops.is_none();
-                    // (A row with this very relationship is evaluated anew in any case.)
-                    if single && !step.early && link.slot.is_some_and(|r| asked.imported(r)) {
-                        continue;
-                    }
                     let ways = ways
                         .entry((s, Role::Edge))
                         .or_insert_with(|| asked.ways(s, Role::Edge));
@@ -693,7 +758,7 @@ impl Marks<'_, '_> {
                         let attrs = view.node_attrs(v);
                         step.labels.iter().all(|l| has_label(attrs, l))
                     };
-                    if has_labels && !bound {
+                    if has_labels && roles.contains(&Role::Node) {
                         let ways = ways
                             .entry((s, Role::Node))
                             .or_insert_with(|| asked.ways(s, Role::Node));
@@ -702,7 +767,7 @@ impl Marks<'_, '_> {
                     }
                     let Some(link) = &step.link else { continue };
                     let back = link.rel.dir.reverse();
-                    if has_labels && bound && step.node_fails {
+                    if has_labels && roles.contains(&Role::Checked) {
                         let ways = ways
                             .entry((s, Role::Checked))
                             .or_insert_with(|| asked.ways(s, Role::Checked));
@@ -716,7 +781,7 @@ impl Marks<'_, '_> {
                             self.follow(asked, ways, Seed { s, i, starts, ends }, turn)?;
                         }
                     }
-                    if link.held && link.rel.hops.is_some() {
+                    if roles.contains(&Role::Within) {
                         let ways = ways
                             .entry((s, Role::Within))
                             .or_insert_with(|| asked.ways(s, Role::Within));

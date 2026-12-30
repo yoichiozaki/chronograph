@@ -37,9 +37,10 @@ standing query: maintained
 
 Each line is a step: the part of the query, and after `<-` how the step finds its candidates. The number of
 candidates is the one that the choice was based on. It is missing where it is known only for each row, such as
-the neighbors of a node that the step before has bound. Steps that are inside another one are indented. The last line says
+the neighbors of a node that the step before has bound. Steps that are inside another one are indented. The line that
+begins with `standing query:` says
 whether a [standing query](standing-queries.md#what-is-maintained) of this text is maintained, and if not, what is
-in the way.
+in the way. Of a maintained one it says which changes nevertheless need an evaluation from scratch, if there are any.
 
 The query does not run for this. With `run=True` it does, and each step also says how many rows it gave and
 how many candidates it looked at, as `[15 rows from 30]`. A subquery (`EXISTS`, `COUNT` or a pattern comprehension) and a
@@ -47,7 +48,7 @@ how many candidates it looked at, as `[15 rows from 30]`. A subquery (`EXISTS`, 
 accepts, not the rows that stay without one. **A step that looks at many candidates and gives few
 rows is where the time goes.** So is one that gives many rows of which a later step keeps few.
 
-The plan is a frozen dataclass, `cg.QueryPlan`, with `steps`, `maintained` and `reason`. Each `cg.PlanStep` has
+The plan is a frozen dataclass, `cg.QueryPlan`, with `steps`, `maintained`, `reason` and `rebuilds`. Each `cg.PlanStep` has
 `kind`, `part`, `binds` (the variables that it binds), `access`, `lookup`, `estimate`, `rows`, `tried` and the `steps`
 inside it:
 
@@ -55,8 +56,20 @@ inside it:
 start = plan.steps[0].steps[0]
 assert (start.kind, start.part, start.binds) == ("start", "(p:Person)", ("p",))
 assert (start.access, start.estimate, start.rows, start.tried) == ("neighbors", 15, None, None)
-assert plan.maintained and plan.reason is None
+assert plan.maintained and plan.reason is None and plan.rebuilds == ()
 ```
+
+`rebuilds` has the steps of subqueries from which no relationship leads to a variable from outside. A change that such a
+step can bind may concern every row, so the standing query evaluates that version from scratch:
+
+```python
+alike = "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person) WHERE q.age > p.age } RETURN p"
+assert cg.explain(people, alike).rebuilds == ("(q:Person) in EXISTS { MATCH (q:Person) WHERE q.age > p.age }",)
+assert "maintained, but evaluated from scratch after every change" in str(cg.explain(people, alike))
+```
+
+A relationship to the outer variable in the pattern, if there is one that says what is meant, makes such a step disappear
+from the list. A subquery without any variable from outside is not listed: its one answer is compared first.
 
 The kinds of steps in Cypher are the clauses `"match"`, `"optional match"`, `"unwind"`, `"with"`, `"return"` and
 `"union"`, and inside them `"start"` and `"expand"` (a node of a pattern, and a relationship with the node behind it),
@@ -386,7 +399,7 @@ changes nothing, so `run=True` is an `InvalidValueError` for such a statement.
   again, unless the snapshot has it already, so `explain` can take as long as a pass over the data. The first query
   that needs the index builds it, and later ones use it: a plan does not show this difference.
 - Without `run=True`, an error that comes from the data, such as text plus a number, does not appear.
-- The last line is about the text of the query. A maintained query is still evaluated again when an update is
+- What it says of a standing query is about the text of the query. A maintained query is still evaluated again when an update is
   too large, or while one of its steps gives more rows than [`max_rows`](standing-queries.md#row-limits); `stats["reason"]` of the [standing query](standing-queries.md#stats) says so.
 - The wording of the text can change with any release ([stability](stability.md#what-is-covered)). Programs should read
   the fields.
