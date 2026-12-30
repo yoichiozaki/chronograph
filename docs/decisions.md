@@ -2191,7 +2191,7 @@ order.
     - **A trail binds its nodes in between only if a variable holds it**, since the query cannot read
       them otherwise. An attribute that changes on a hub then leaves the trails through it alone.
     - **Pattern predicates and `EXISTS` stay recomputed.** Their value depends on the absence of matches
-      anywhere in a condition; `OPTIONAL MATCH` with `IS NULL` expresses the common case.
+      anywhere in a condition; `OPTIONAL MATCH` with `IS NULL` expresses the common case. (Until decision 137.)
     - Rejected: an index for every attribute from the start (most are never asked for, and each costs
       about as much memory as the values); an estimate of the cost from statistics instead of starting
       over (it is wrong for the statements that matter, and the length of a run is already exact); a
@@ -4121,7 +4121,7 @@ order.
      - **Only a judgment refuses.** A `ValueError` or an error of the library about the graph is one, and its text goes to the client. Everything else that
        a check raises is a mistake of the server's owner: the ref stays, the text stays on the server, and the client learns
        only that the check failed.
-137. **Queries look only where an answer can be, fifth part (0.5, #959, #960, #961).**
+137. **Queries look only where an answer can be, fifth part (0.5, #959, #960, #961, #970, #977, #978).**
      - **A lookup is chosen by what it takes, not by what it leaves.** The nodes of a label come in the order of their IDs, those of a range have
        to be sorted. One function says what each lookup costs, and what does not pay is no candidate.
      - **A lookup never hides an error.** `MATCH (h)-[:R {x: 1 / 0}]->(n)` fails if `h` has any relationship of this type. So the edge between two
@@ -4133,8 +4133,15 @@ order.
        about the same size would change places for ever. Where the order of the rows shows it (pages, `DISTINCT`, groups), it still
        turns with the ordinary plan, since the rows have to be those of a fresh query.
      - **Datalog plans twice:** first by the bound columns, which says whether a rule can be evaluated at all, and then by the sizes of what is there. Updates
-       keep the plans of the last full evaluation, so their work stays the same whoever asks. `max_work` and `stats["work"]` are exact for a
-       version of the library, and can change with the next one.
+       keep the plans until a relation has 8 times the facts that it had then, or an eighth. That depends on the versions and not on who asks, so
+       their work stays the same for everybody. `max_work` and `stats["work"]` are exact for a version of the library, and can change with the next one.
+     - **What a subquery answers is treated like the degree of a node** (#977). Where it may differ between two versions, a variable that the subquery
+       takes from outside counts as changed, and the rows that hold it are evaluated again. The relationships of the pattern lead from the change to
+       this variable. If they do not, the change can concern every row, and the version is evaluated from scratch. Rejected for now: to keep the number
+       of matches for every row that asks. It would save the look at a node's other relationships when the last match of an `EXISTS` goes, and take
+       memory for each row, also for those that nothing ever changes.
+     - **`COUNT { ... }` stops when the comparison is settled** (#978), so an error that only a later match raises is not raised, as with `EXISTS`. A query
+       that wants to hear of every error asks for the number itself.
      - **Cypher has its own index of types** (#970). A type is the attribute `type` of an edge, and a predicate of SPARQL is the key of a parallel edge, so
        one index cannot serve both. It is made and moved by the same code as those of labels and values. A statement that stands at a node with
        many relationships does not make it, because it would often pay for the whole graph to save a look at one node, and neither does one

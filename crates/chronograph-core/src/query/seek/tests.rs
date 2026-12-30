@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use super::super::lists::probes::{WALK, WALKED};
 use super::super::matcher::probes::TRIED;
-use super::super::{ExplainOptions, StandingQuery, execute, explain_with, query};
+use super::super::{
+    ExplainOptions, QueryOptions, StandingQuery, execute, explain_with, query, query_with,
+};
 use super::probes::{DENSE, EAGER, FOUND, LIMIT, READ, SCAN};
 use crate::attrs::Value;
 use crate::graph::work::{HANDLES_ORDERED, take};
@@ -1286,6 +1288,43 @@ fn a_relationship_between_bound_nodes_is_not_searched_for() {
     // Every relationship is still compared if that can fail.
     let fails = format!("{ends} MATCH (n)<-[:R]-(h) MATCH (h)-[:R {{x: 1 / 0}}]->(n) RETURN n");
     assert!(query(&s, &fails, &Params::new()).is_err());
+}
+
+/// A null that a pattern uses again has no match, so nothing is searched for one.
+#[test]
+fn a_pattern_with_a_null_is_not_searched() {
+    let mut g = Graph::directed();
+    g.add_node("h").unwrap();
+    for k in 0..100 {
+        g.add_node(&format!("n{k}")).unwrap();
+        g.add_edge("h", &format!("n{k}"), 1).unwrap();
+    }
+    let s = g.commit("graph");
+    let null = "MATCH (h) WHERE id(h) = 'h' \
+                OPTIONAL MATCH (x)-[r:NONE]->(y)-[t:NONE*]->() WITH h, r, y, t";
+    for pattern in [
+        "(h)-->(y)",
+        "(h)-[r]->()",
+        "(h)-[*1..2]->(y)",
+        "(h)-[t*]->()",
+        "(h)-[:A|B]-(y {x: 1})",
+    ] {
+        let text = format!("{null} MATCH {pattern} RETURN h");
+        assert_eq!(tried(&s, &text), (0, 2), "{text}");
+        let q = StandingQuery::build(&s, &text, &Params::new()).unwrap();
+        assert!(q.result().rows.is_empty() && q.stats().work < 20, "{text}");
+        assert!(q.stats().work > 0);
+        // Every trail counts for the limit, whatever its end is.
+        let options = QueryOptions { max_rows: Some(50) };
+        let limited = query_with(&s, &text, &Params::new(), &options);
+        assert_eq!(limited.is_err(), pattern.contains('*'), "{text}");
+    }
+    // Every relationship is still compared if that can fail.
+    for pattern in ["(h)-[{x: 1 / 0}]->(y)", "(h)-->(y {x: 1 / 0})"] {
+        let text = format!("{null} MATCH {pattern} RETURN h");
+        assert!(query(&s, &text, &Params::new()).is_err(), "{text}");
+        assert!(StandingQuery::build(&s, &text, &Params::new()).is_err());
+    }
 }
 
 /// `IN` against what defines it, a comparison with each item: as a row for each, and as a quantifier.

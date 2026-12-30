@@ -216,15 +216,13 @@ impl QueryGen {
             }
             return Some(p);
         }
-        let kept = [
-            &self.nodes,
-            &self.rels,
-            &self.trails,
-            &self.paths,
-            &self.values,
-            &self.lists,
-        ]
-        .map(Clone::clone);
+        let outside = |g: &Self| {
+            [&g.nodes, &g.rels, &g.trails, &g.paths, &g.values, &g.lists].map(Clone::clone)
+        };
+        let back = |g: &mut Self, kept| {
+            [g.nodes, g.rels, g.trails, g.paths, g.values, g.lists] = kept;
+        };
+        let kept = outside(self);
         self.within = true;
         let text = if kind == "list" {
             let mut p = self.pattern();
@@ -239,26 +237,29 @@ impl QueryGen {
             format!("[{p}{filter} | {}]", self.plain_item())
         } else {
             let mut text = format!("{kind} {{");
-            for _ in 0..1 + usize::from(self.rng.chance(30)) {
-                write!(text, " MATCH {}", self.pattern()).unwrap();
-                if self.rng.chance(20) {
-                    write!(text, ", {}", self.pattern()).unwrap();
+            let union = self.rng.chance(20);
+            for part in 0..1 + usize::from(union) {
+                if part > 0 {
+                    text += self.rng.pick(&[" UNION", " UNION ALL"]);
+                    back(self, kept.clone());
                 }
-                if self.rng.chance(50) {
-                    write!(text, " WHERE {}", self.condition()).unwrap();
+                for _ in 0..1 + usize::from(self.rng.chance(30)) {
+                    write!(text, " MATCH {}", self.pattern()).unwrap();
+                    if self.rng.chance(20) {
+                        write!(text, ", {}", self.pattern()).unwrap();
+                    }
+                    if self.rng.chance(50) {
+                        write!(text, " WHERE {}", self.condition()).unwrap();
+                    }
+                }
+                if union {
+                    write!(text, " RETURN {} AS u", self.plain_item()).unwrap();
                 }
             }
             text + " }"
         };
         self.within = false;
-        [
-            self.nodes,
-            self.rels,
-            self.trails,
-            self.paths,
-            self.values,
-            self.lists,
-        ] = kept;
+        back(self, kept);
         Some(text)
     }
 
@@ -1769,6 +1770,10 @@ fn subqueries_follow_the_changes() {
         "MATCH (x)-[r]->() WHERE EXISTS { MATCH (y)-[r]->() WHERE y.k > 0 } RETURN x",
         "MATCH (x) RETURN COUNT { MATCH (x)-->() } AS n, count(*) AS c",
         "MATCH (x) RETURN x, EXISTS { MATCH ()-[:T]->() } AS t",
+        "MATCH (x) RETURN x, COUNT { MATCH (x)-->(y) RETURN y.k AS k \
+         UNION MATCH (x)<--(y) RETURN y.k AS k } AS n",
+        "MATCH (x) WHERE EXISTS { MATCH (x)-->(y) WHERE y.k > 1 RETURN y \
+         UNION ALL MATCH (x)<--(y) WHERE y.k = 0 RETURN y } RETURN x",
         // The rows have the node only from a list that a subquery gives.
         "MATCH (x) UNWIND [(x)-->(y) | y] AS z RETURN x, z, COUNT { MATCH (z)-->() } AS n",
     ] {

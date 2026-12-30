@@ -23,7 +23,8 @@ const MAX_STEPS: usize = 128;
 /// its expressions read only the elements that its patterns match and subqueries that can be
 /// followed (see [`super::subqueries`]).
 pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
-    if let Some(what) = stmt.subqueries.iter().find_map(|q| unfollowed(q)) {
+    let mut subqueries = stmt.subqueries.iter().flat_map(|q| &q.parts);
+    if let Some(what) = subqueries.find_map(unfollowed) {
         return Some(what);
     }
     for part in &stmt.parts {
@@ -105,7 +106,7 @@ pub(crate) fn can_fail(props: &[(String, Expr)]) -> bool {
 /// edges, and whose relationships have properties that can raise an error: the edges that are there
 /// already raise it once there are enough. (With a least number of 1 there are none.)
 pub(crate) fn late_trails(stmt: &Statement) -> Vec<u64> {
-    let subqueries = stmt.subqueries.iter().map(|query| &**query);
+    let subqueries = stmt.subqueries.iter().flat_map(|q| &q.parts);
     let queries = stmt.parts.iter().chain(subqueries);
     let clauses = queries.flat_map(|query| &query.clauses);
     let patterns = clauses.flat_map(|clause| match &clause.kind {
@@ -355,7 +356,9 @@ impl Reads {
                         *known = Base::Unknown;
                     }
                 }
-                self.query(query, scopes.outer.clone());
+                for part in &query.parts {
+                    self.query(part, scopes.outer.clone());
+                }
             }
             _ => {}
         }
@@ -448,8 +451,12 @@ impl NodeStep<'_, '_> {
     /// Whether the step goes on only to the node that is bound already. If a check on the way can
     /// raise an error, it goes to every neighbor, like the matcher of queries.
     pub(crate) fn returns(&self) -> bool {
-        let checked = self.can_fail || self.rel.as_ref().is_some_and(|rel| rel.can_fail);
-        !self.new && !checked
+        !self.new && !self.checks()
+    }
+
+    /// Whether a property of the relationship or of the node can raise an error.
+    pub(crate) fn checks(&self) -> bool {
+        self.can_fail || self.rel.as_ref().is_some_and(|rel| rel.can_fail)
     }
 }
 
@@ -557,10 +564,8 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                 let mut first = code.len();
                 for (i, (step, after)) in m.plan.steps.iter().zip(&m.plan.after).enumerate() {
                     // The path that has this step, if its pattern has a name.
-                    let path = m.plan.paths.iter().find(|p| {
-                        let rest = m.plan.steps.get(i + 1..=p.last);
-                        rest.is_some_and(|r| !r.iter().any(|s| matches!(s, Step::Start { .. })))
-                    });
+                    let mut paths = m.plan.paths.iter();
+                    let path = paths.find(|p| (p.first..=p.last).contains(&i));
                     let here = Place::Step(code.len());
                     let (pat, slot, access, rel) = match step {
                         Step::Start { pat, slot, access } => {

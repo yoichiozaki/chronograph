@@ -22,7 +22,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::super::eval::{Cx, Scope};
-use super::super::exec::{self, MatchOp, Op, Program, SubPlan};
+use super::super::exec::{self, MatchOp, Op, Plan, Program, SubPlan};
 use super::super::matcher::{Step, type_fits};
 use super::super::syntax::{Dir, RelPat, SubqueryKind};
 use super::super::value::{Slots, V, has_label};
@@ -71,7 +71,7 @@ struct Place<'q> {
     node_fails: bool,
 }
 
-/// A subquery with the steps of all of its clauses.
+/// A subquery, or a part of its `UNION`, with the steps of all of its clauses.
 struct Asked<'p, 'q> {
     k: usize,
     kind: SubqueryKind,
@@ -116,11 +116,11 @@ impl<'p, 'q> Asked<'p, 'q> {
     fn new(
         k: usize,
         kind: SubqueryKind,
-        sub: &'p SubPlan<'q>,
+        (sub, plan): (&'p SubPlan<'q>, &'p Plan<'q>),
         reads: &Reads,
         limited: bool,
     ) -> Self {
-        let layout = &sub.plan.layouts[0];
+        let layout = &plan.layouts[0];
         let base = |slot: usize| {
             let name = layout.names[slot].clone();
             let known = reads.outside.get(&(k, name));
@@ -131,7 +131,7 @@ impl<'p, 'q> Asked<'p, 'q> {
             slot.is_some_and(|s| s < sub.imports.len() && base(s) != wanted)
         };
         let mut places: Vec<Place<'q>> = Vec::new();
-        let clauses = sub.plan.ops.iter().filter_map(|op| match op {
+        let clauses = plan.ops.iter().filter_map(|op| match op {
             Op::Match(m) => Some(m),
             _ => None,
         });
@@ -417,7 +417,9 @@ pub(crate) fn mark(
     let limited = program.options.max_rows.is_some();
     let subs = program.subs.iter().enumerate();
     let asked: Vec<Asked> = subs
-        .filter_map(|(k, sub)| Some(Asked::new(k, kinds[k], sub.as_ref()?, reads, limited)))
+        .filter_map(|(k, sub)| Some((k, sub.as_ref()?)))
+        .flat_map(|(k, sub)| sub.parts.iter().map(move |plan| (k, (sub, plan))))
+        .map(|(k, part)| Asked::new(k, kinds[k], part, reads, limited))
         .collect();
     if asked.is_empty() || changed.is_empty() {
         return Ok(None);
@@ -638,13 +640,7 @@ impl Marks<'_, '_> {
         };
         let mut answers = Vec::with_capacity(2);
         for cx in self.cx {
-            answers.push(exec::once(cx, asked.k, || match asked.kind {
-                SubqueryKind::Exists | SubqueryKind::Predicate => {
-                    exec::exists(cx, asked.k, &scope).map(V::Bool)
-                }
-                SubqueryKind::Count => exec::count(cx, asked.k, &scope).map(V::Int),
-                SubqueryKind::Comprehension => exec::collect(cx, asked.k, &scope),
-            }));
+            answers.push(exec::answer(cx, asked.kind, asked.k, &scope));
             self.work.subqueries(cx)?;
         }
         let view = self.cx[1].view;

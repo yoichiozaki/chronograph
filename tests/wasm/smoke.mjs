@@ -60,6 +60,10 @@ check("RDF, SPARQL, SHACL, Datalog and linear program shorthands", () => {
   assert.equal(cg.rdfSerialize(snapshot, "ntriples").data.trim(), data);
   const query = "ASK { <urn:a> <urn:p> <urn:c> }";
   assert.equal(cg.sparqlQuery(snapshot, query).boolean, false);
+  assert.equal(cg.sparqlExplain(snapshot, query).steps[0].rows, null);
+  assert.equal(cg.sparqlExplain(snapshot, "SELECT * { ?s ?p ?o }", {}, true, { max_solutions: 5 }).steps[0].rows, 1);
+  assert.throws(() => cg.sparqlExplain(snapshot, "SELECT * { ?s ?p ?o }", {}, true, { max_solutions: 0 }), { name: "LimitExceededError" });
+  assert.equal(cg.sparqlReadResults('{"head":{},"boolean":true}', "json").boolean, true);
   const next = cg.sparqlUpdate(snapshot, "INSERT DATA { <urn:a> <urn:p> <urn:c> }", {}, { message: "add c" });
   assert.equal(cg.sparqlQuery(next.snapshot, query).boolean, true);
   assert.deepEqual(cg.sparqlQueryHistory(next.snapshot, query), cg.call("sparql_query_history", { snapshot: next.snapshot, query }));
@@ -562,17 +566,20 @@ check("Datalog indexes follow versions and explain their facts", () => {
   assert.deepEqual([changes.version, changes.added, changes.removed.reach.length], [moved.version, { reach: [] }, 4 * 4]);
   assert.deepEqual(changes.removed.reach[0], ["a", "e"]);
   assert.deepEqual(cg.call("datalog_timeline", { index: index.index, snapshots: [next.snapshot] }), [changes]);
-  const history = cg.call("datalog_history", { snapshot: next.snapshot, program, relation: "reach" });
+  const history = cg.datalogHistory(next.snapshot, program, "reach");
   assert.deepEqual(history.spans.filter(s => s.until === next.version).map(s => s.row), changes.removed.reach);
+  const toE = cg.datalogHistory(next.snapshot, program, "reach", [null, "e"], undefined, { policy: "conservative" });
+  assert.deepEqual(toE.spans, history.spans.filter(s => s.row[1] === "e"));
+  assert.deepEqual(cg.datalogHistory(next.snapshot, program, "reach", ["a", "e"], next.version).spans, []);
   const steps = cg.call("explain", { index: moved.index, relation: "reach", fact: ["a", "d"] });
   assert.equal(steps[0].kind, "rule");
   assert.ok(steps.every((s) => s.kind === "rule" || s.relation === "edge"));
   const once = cg.call("datalog", { snapshot: next.snapshot, program: "w(W) :- edge(_, _, W), W >= 2." });
   assert.deepEqual(once.relations.w, [[2]]);
-  const plan = cg.call("datalog_explain", { snapshot: next.snapshot, program, run: true });
+  const plan = cg.datalogExplain(next.snapshot, program, true);
   const reach = cg.call("datalog", { snapshot: next.snapshot, program }).relations.reach;
   assert.deepEqual([plan.rules.length, plan.facts], [2, reach.length]);
-  assert.equal(cg.call("datalog_explain", { snapshot: next.snapshot, program }).work, null);
+  assert.equal(cg.datalogExplain(next.snapshot, program).work, null);
   assert.throws(() => cg.call("datalog", { snapshot: next.snapshot, program: "p(X) :- q(X)." }), (e) => e.name === "QuerySyntaxError" && e.details.position === 8);
   cg.release([next.snapshot], [index.index, moved.index]);
 });
@@ -1070,10 +1077,10 @@ check("ontology reasoners follow versions; alignments are evaluated, repaired an
   assert.ok(changes.added.triples.some(([s, p, o]) => s === ex("kitty") && p === type && o === ex("Animal")));
   assert.deepEqual(changes.removed, { triples: [], unsatisfiable: [], inconsistencies: [] });
   assert.deepEqual(cg.call("ontology_timeline", { index: index.index, snapshots: [next.snapshot] }), [changes]);
-  const history = cg.call("ontology_history", {
-    snapshot: next.snapshot, subject: ex("kitty"), predicate: type, object: ex("Animal"),
-  });
+  const history = cg.ontologyHistory(next.snapshot, ex("kitty"), type, ex("Animal"));
   assert.deepEqual(history.spans.map(s => [s.row, s.since, s.until]), [[[ex("kitty"), type, ex("Animal")], next.version, null]]);
+  assert.deepEqual(cg.ontologyHistory(next.snapshot, ex("kitty"), undefined, ex("Animal"), next.version, { profile: "rdfs" }).spans,
+    history.spans);
   const materialized = cg.call("ontology_materialize", { index: moved.index });
   const closed = cg.call("index", { snapshot: materialized.snapshot, kind: "reasoner" });
   assert.deepEqual([closed.triples, closed.inferred], [moved.triples, 0]);

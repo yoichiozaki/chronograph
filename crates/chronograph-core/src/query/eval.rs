@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::analysis::{is_aggregate, is_fixed, misplaced_aggregate};
-use super::exec::{Program, Row};
+use super::exec::{Program, Row, answer};
 use super::links::Trail;
 use super::lists::{ListSet, Side};
 use super::matcher::Condition;
-use super::syntax::{BinOp, Expr, Nth, Quantifier};
+use super::syntax::{BinOp, Expr, Nth, Quantifier, SubqueryKind};
 use super::value::{
     Key, Shared, Slots, V, among, attrs_map, bool_or_null, cmp_total, cmp_with, combined, decides,
     decimal_to_int, deviation, equal, err, float_to_int, has_label, interpolate, labels, mean,
@@ -308,9 +308,9 @@ impl<'a, G: GraphView> Cx<'a, G> {
             Expr::Case { .. } => self.case(e, scope, group),
             Expr::ListComp { .. } => self.comprehension(e, scope, group),
             Expr::Quantified { .. } => self.quantified(e, scope, group),
-            Expr::Exists(k, _) => self.exists(k.0, scope),
-            Expr::Count(k, _) => self.count(k.0, scope),
-            Expr::Collect(k, _) => self.collect(k.0, scope),
+            Expr::Exists(k, _) => answer(self, SubqueryKind::Exists, k.0, scope),
+            Expr::Count(k, _) => answer(self, SubqueryKind::Count, k.0, scope),
+            Expr::Collect(k, _) => answer(self, SubqueryKind::Comprehension, k.0, scope),
         }
     }
 
@@ -737,21 +737,6 @@ impl<'a, G: GraphView> Cx<'a, G> {
             Quantifier::None | Quantifier::All => Some(true),
             Quantifier::Single => Some(trues == 1),
         }))
-    }
-
-    #[inline(never)]
-    fn exists(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
-        super::exec::once(self, k, || super::exec::exists(self, k, scope).map(V::Bool))
-    }
-
-    #[inline(never)]
-    fn count(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
-        super::exec::once(self, k, || super::exec::count(self, k, scope).map(V::Int))
-    }
-
-    #[inline(never)]
-    fn collect(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
-        super::exec::once(self, k, || super::exec::collect(self, k, scope))
     }
 
     #[inline(never)]

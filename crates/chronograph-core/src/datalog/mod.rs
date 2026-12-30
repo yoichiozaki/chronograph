@@ -212,7 +212,7 @@ pub struct DatalogStats {
     pub work: u64,
     /// Storage nodes (of the relations and of the value dictionary) an update copied from the
     /// previous version or allocated; every other node is shared with it. 0 for builds and
-    /// rebuilds.
+    /// rebuilds. (Without the indexes that new plans need: see [`Datalog::at`].)
     pub copied_blocks: u64,
 }
 
@@ -454,6 +454,11 @@ impl Datalog {
     /// derives it as well, but to have read as much as one without a result is, be it for a single
     /// changed fact. Costs are estimated from counters, not from clocks, so the same versions always
     /// take the same way. An update whose work exceeds `max_work` rebuilds too.
+    ///
+    /// The joins keep their order until a relation that a rule reads has 8 times the facts that it had
+    /// when the rule was planned, or an eighth of them. The next update that needs the rule then counts
+    /// the facts of this relation, plans anew and builds the indexes that are missing, which is part of
+    /// its work.
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let inner = &self.inner;
         let me = &inner.snapshot;
@@ -503,18 +508,28 @@ impl Datalog {
             max_work: inner.options.max_work,
             forecast: Some(forecast),
         };
-        let mut env = Env::new(prog, limits, &mut c);
-        match eval::update(&mut env, &inner.store, &deleted, &inserted) {
-            Ok(store) => {
+        let updated = (|| {
+            let changes = [&deleted[..], &inserted];
+            let new = eval::replan(&mut Env::new(prog, limits, &mut c), &inner.store, changes)?;
+            let (prog, old) = match new {
+                Some((prog, old)) => (Arc::new(prog), old),
+                None => (prog.clone(), inner.store.clone()),
+            };
+            let mut env = Env::new(&prog, limits, &mut c);
+            let store = eval::update(&mut env, &old, &deleted, &inserted)?;
+            Ok((prog, store))
+        })();
+        match updated {
+            Ok((prog, store)) => {
                 stats.add(&c);
                 stats.copied_blocks = c.copies;
                 let mut full = inner.full;
                 if prog.monotone && deleted.is_empty() {
-                    full = full.continued(&c, from, store.sizes(prog));
+                    full = full.continued(&c, from, store.sizes(&prog));
                 }
                 Ok(Datalog {
                     inner: Arc::new(Inner {
-                        program: prog.clone(),
+                        program: prog,
                         snapshot: target.clone(),
                         options: inner.options,
                         store,

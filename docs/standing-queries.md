@@ -51,7 +51,7 @@ Every clause that reads:
 | relationships of variable length | `-[*1..3]->`, `-[:ROAD*]-`, with or without a variable that holds the trail |
 | `OPTIONAL MATCH` | its matches, and the row of nulls where it has none |
 | `WHERE` | any condition on the matched elements, parameters and literals, including label tests and `degree(n)`, `in_degree(n)`, `out_degree(n)` |
-| `EXISTS { ... }`, `COUNT { ... }`, pattern predicates, pattern comprehensions | wherever a query can have one, with one or several `MATCH ... WHERE ...` inside and with or without variables from outside |
+| `EXISTS { ... }`, `COUNT { ... }`, pattern predicates, pattern comprehensions | wherever a query can have one, with one or several `MATCH ... WHERE ...` inside, also as parts of a `UNION`, and with or without variables from outside |
 | `UNWIND` | lists from anywhere: literals, properties, `collect(...)`, trails |
 | `WITH` | projections and filters, `DISTINCT`, aggregates, `ORDER BY`, `SKIP`, `LIMIT`, `WHERE`, and all that follows |
 | `RETURN` | items, `DISTINCT`, aggregates, `ORDER BY`, `SKIP`, `LIMIT` |

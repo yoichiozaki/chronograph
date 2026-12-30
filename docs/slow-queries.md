@@ -75,6 +75,7 @@ a triple term), `"filter"`, `"join"`, `"optional"`, `"minus"`, `"union"` and its
 | `"ends"` | the relationships between two nodes that are both bound, or the ends of a relationship that is |
 | `"bound"` | the node or the relationship that an earlier step has bound |
 | `"per row"` | decided for each row, because the value comes from the row |
+| `"at most"` | of a `"count"`: `at most 3 rows` are counted, because the number that it is compared with needs no more |
 
 `shortestPath` and `allShortestPaths` have the access `"neighbors"` too, and say `a shortest path from a to b`, or
 `to every node` if nothing before them has bound the end. A search to one node stops when it is there, a search to
@@ -339,7 +340,7 @@ found(Z) :- found(Y), edge(Y, Z).  [600 matches, found: 320, work 600, 300 round
 
 The order follows the sizes of the relations, those that other rules derive included. Without `run=True` no rule is
 evaluated, so these are not known and the plan may show another order than an evaluation uses. An index
-that follows the versions keeps the plans of its last full evaluation.
+that follows the versions keeps its plans until a relation has 8 times the facts that they were made for, or an eighth of them.
 
 ## Statements that change a graph
 

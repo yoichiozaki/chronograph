@@ -62,8 +62,8 @@ pub(crate) struct Index {
     /// names of graphs, and the reifiers of the annotations.
     hidden: PMap<Arc<str>, u32>,
     annotations: Annotations,
-    /// Nodes that have edges to others but can be no subjects, and nodes that are no terms: all of
-    /// those that edges with a key have at their ends. Mostly there are none.
+    /// The nodes that have edges to others but can be no subjects, and the nodes that are no terms. Mostly
+    /// there are none.
     no_subjects: PMap<Handle, ()>,
     no_terms: PMap<Handle, ()>,
     /// See [`Index::shared_blanks`].
@@ -140,6 +140,15 @@ fn sorted<K: Clone + Ord, V: Clone>(entries: impl IntoIterator<Item = (K, V)>) -
 
 fn keys<K: Clone>(entries: Vec<K>) -> PMap<K, ()> {
     PMap::from_sorted(entries.into_iter().map(|k| (k, ())).collect())
+}
+
+/// Puts `h` into `nodes`, or takes it out.
+fn mark(nodes: &mut PMap<Handle, ()>, h: Handle, there: bool) {
+    if there {
+        nodes.insert(h, (), &Ord::cmp, &mut 0);
+    } else {
+        nodes.remove(&h, &Ord::cmp, &mut 0);
+    }
 }
 
 /// Triples grouped by one of their terms, in their order.
@@ -373,9 +382,8 @@ impl Index {
                 meet(&label);
                 index.hide(label, after);
             }
-            if !after {
-                index.no_subjects.remove(&h, &Ord::cmp, &mut 0);
-                index.no_terms.remove(&h, &Ord::cmp, &mut 0);
+            if Kind::of(id) == Kind::None {
+                mark(&mut index.no_terms, h, after);
             }
         }
         for ((ends, key), before) in edges {
@@ -390,6 +398,10 @@ impl Index {
                 if let Some(label) = graph.and_then(|g| g.strip_prefix("_:")) {
                     meet(label);
                     index.hide(label.into(), after.is_some());
+                }
+                if Kind::of(names.get(ends.0)) != Kind::Resource {
+                    let used = !state.out(ends.0).is_empty();
+                    mark(&mut index.no_subjects, ends.0, used);
                 }
             }
             if attributes(before) != attributes(after) {
@@ -441,15 +453,6 @@ impl Index {
         let mut pairs = of_key.cloned().unwrap_or_else(PMap::new);
         if there {
             pairs.insert(ends, (), &order, &mut 0);
-            for (h, set, bad) in [
-                (ends.0, &mut self.no_subjects, Kind::Object),
-                (ends.1, &mut self.no_terms, Kind::None),
-            ] {
-                let kind = Kind::of(names.get(h));
-                if kind == Kind::None || kind == bad {
-                    set.insert(h, (), &Ord::cmp, &mut 0);
-                }
-            }
         } else {
             let gone = pairs.remove(&ends, &order, &mut 0);
             debug_assert!(gone.is_some(), "the index lacks an edge");
@@ -724,6 +727,12 @@ mod tests {
         let labels = index.annotations.by_label.iter();
         let labels: Vec<_> = labels.map(|(a, ())| a.label()).collect();
         out.push(format!("{labels:?}"));
+        for nodes in [&index.no_subjects, &index.no_terms] {
+            // (They stand in the order of their handles, which another graph gives otherwise.)
+            let mut nodes: Vec<&str> = nodes.iter().map(|(h, ())| names.get(*h)).collect();
+            nodes.sort_unstable();
+            out.push(format!("{nodes:?}"));
+        }
         out
     }
 

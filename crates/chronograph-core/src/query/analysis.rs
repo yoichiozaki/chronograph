@@ -261,17 +261,20 @@ pub(crate) fn free_vars<'e>(
 
 /// The names that `clauses` mention, their subqueries included, and that no comprehension in
 /// them binds: the variables from outside that they read are among them.
-pub(crate) fn mentioned(clauses: &[Clause]) -> BTreeSet<&str> {
+pub(crate) fn mentioned<'q>(clauses: impl IntoIterator<Item = &'q Clause>) -> BTreeSet<&'q str> {
     mentioned_in(clauses, true)
 }
 
-pub(crate) fn mentioned_in(clauses: &[Clause], subqueries: bool) -> BTreeSet<&str> {
+pub(crate) fn mentioned_in<'q>(
+    clauses: impl IntoIterator<Item = &'q Clause>,
+    subqueries: bool,
+) -> BTreeSet<&'q str> {
     let mut found = Mentioned {
         subqueries,
         bound: Vec::new(),
         names: BTreeSet::new(),
     };
-    clauses.iter().for_each(|c| found.clause(c));
+    clauses.into_iter().for_each(|c| found.clause(c));
     found.names
 }
 
@@ -295,7 +298,7 @@ impl<'q> Mentioned<'q> {
             Expr::Exists(_, query) | Expr::Count(_, query) | Expr::Collect(_, query)
                 if self.subqueries =>
             {
-                query.clauses.iter().for_each(|c| self.clause(c));
+                query.clauses().for_each(|c| self.clause(c));
             }
             _ => {
                 for (var, x) in parts(e) {
@@ -474,7 +477,7 @@ pub(crate) fn check_functions(e: &Expr) -> Result<()> {
         return Err(err("aggregates are not allowed in a list predicate"));
     }
     if let Expr::Collect(_, query) = e
-        && query.clauses.iter().any(|c| match &c.kind {
+        && query.clauses().any(|c| match &c.kind {
             ClauseKind::Return(p) => p.items.iter().any(|(x, _)| has_aggregate(x)),
             _ => false,
         })

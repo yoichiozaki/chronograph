@@ -119,20 +119,7 @@ pub fn explain_with(
         words: Words { text, cx: &cx },
         program: &program,
     };
-    let mut steps = Vec::new();
-    for (query, plan) in stmt.parts.iter().zip(&program.parts) {
-        steps.extend(walk.query(query, plan));
-    }
-    if stmt.parts.len() > 1 {
-        let all = if stmt.union_all { " ALL" } else { "" };
-        steps.push(PlanStep {
-            kind: "union",
-            part: format!("UNION{all}"),
-            binds: program.columns.clone(),
-            rows,
-            ..PlanStep::default()
-        });
-    }
+    let steps = walk.union(&stmt.parts, &program.parts, stmt.union_all, rows);
     let reason = if writes {
         Some("the statement changes the graph, and standing queries only read".to_owned())
     } else {
@@ -315,8 +302,30 @@ struct Walk<'a, 'q> {
 }
 
 impl Walk<'_, '_> {
-    fn query(&self, query: &SingleQuery, plan: &Plan<'_>) -> Vec<PlanStep> {
-        self.clauses(&query.clauses, plan)
+    /// The steps of the parts of a `UNION`, which gave `rows`, or of the only one.
+    fn union(
+        &self,
+        parts: &[SingleQuery],
+        plans: &[Plan<'_>],
+        all: bool,
+        rows: Option<u64>,
+    ) -> Vec<PlanStep> {
+        let each = parts.iter().zip(plans);
+        let mut steps: Vec<PlanStep> = each
+            .flat_map(|(part, plan)| self.clauses(&part.clauses, plan))
+            .collect();
+        if parts.len() > 1 {
+            let all = if all { " ALL" } else { "" };
+            steps.push(PlanStep {
+                kind: "union",
+                part: format!("UNION{all}"),
+                // (Every part ends with a `RETURN` of the same columns.)
+                binds: steps.last().map_or_else(Vec::new, |s| s.binds.clone()),
+                rows,
+                ..PlanStep::default()
+            });
+        }
+        steps
     }
 
     fn clauses(&self, clauses: &[Clause], plan: &Plan<'_>) -> Vec<PlanStep> {
@@ -397,7 +406,7 @@ impl Walk<'_, '_> {
             let (true, Some(sub)) = (seen.insert(k.0), sub) else {
                 continue;
             };
-            let (Some(first), Some(last)) = (query.clauses.first(), query.clauses.last()) else {
+            let (Some(first), Some(last)) = (query.clauses().next(), query.clauses().last()) else {
                 continue;
             };
             let span = Span {
@@ -405,7 +414,10 @@ impl Walk<'_, '_> {
                 end: last.span.end,
             };
             let part = self.words.part(span);
-            let mut steps = self.query(query, &sub.plan);
+            let trace = self.program.trace.as_ref();
+            let asked = trace.map(|t| t.of(&sub.parts[0], ASKED));
+            let rows = asked.as_ref().map(|r| r.rows);
+            let mut steps = self.union(&query.parts, &sub.parts, query.union_all, rows);
             let (kind, part) = if let Expr::Collect(..) = e {
                 // (Its clauses are not written as such.)
                 steps = steps.into_iter().flat_map(|step| step.steps).collect();
@@ -419,11 +431,16 @@ impl Walk<'_, '_> {
                     _ => ("exists", format!("EXISTS {{ {part} }}")),
                 }
             };
-            let asked = self.program.trace.as_ref().map(|t| t.of(&sub.plan, ASKED));
+            let at_most = |n| match n {
+                1 => "at most 1 row".to_owned(),
+                n => format!("at most {n} rows"),
+            };
             out.push(PlanStep {
                 kind,
                 part,
-                rows: asked.as_ref().map(|r| r.rows),
+                access: sub.enough.map(|_| "at most"),
+                lookup: sub.enough.map_or_else(String::new, at_most),
+                rows,
                 tried: asked.map(|r| r.tried),
                 steps,
                 ..PlanStep::default()

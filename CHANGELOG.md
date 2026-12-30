@@ -233,8 +233,9 @@ Versioned knowledge graphs, live queries and exact optimization
   and variable length, `WHERE`, `UNWIND`, `WITH` and `RETURN` with `DISTINCT`, aggregates (`count`
   and integer `sum` through counts, the others recomputed for the groups whose matches changed),
   `ORDER BY`, `SKIP` and `LIMIT`, `UNION` and `UNION ALL`, across node, edge, weight, attribute, label
-  and degree changes. Queries with pattern predicates or `EXISTS` are evaluated from scratch on
-  every version, with the reason. `changes(other)` and
+  and degree changes, and so are pattern predicates, `EXISTS { ... }`, `COUNT { ... }` and pattern
+  comprehensions with `MATCH` and `WHERE` inside. Other subqueries and shortest paths are evaluated from
+  scratch, with the reason. `changes(other)` and
   `timeline(versions)` return `QueryChanges` change feeds (added and removed rows, a multiset
   difference) between any two versions. Results live in persistent B+ trees shared between
   versions; updates follow the conservative and dynamic policies and a work budget like the other
@@ -1167,7 +1168,7 @@ Versioned knowledge graphs, live queries and exact optimization
   before (#839).
 - **Paths and pattern comprehensions in Cypher**: `p = (a)-[*]->(b)` with `nodes`, `relationships` and `length`, `shortestPath`,
   `allShortestPaths`, and `[(a)-->(b) WHERE ... | ...]`. A path is returned as `{"nodes": [...], "relationships": [[u, v], ...]}`.
-  Standing queries evaluate them from scratch (#861).
+  Standing queries evaluate shortest paths from scratch (#861).
 - **SPARQL asks other endpoints, through you**: `sparql.query(..., service=function)` and `sparql.update(..., service=, load=)` call your
   function for `SERVICE` and `LOAD`. Chronograph still opens no connection. A service gets the values that are bound already, a
   hundred solutions at a time. `sparql.read_results` reads what an endpoint sends, in JSON, XML or TSV (#842).
@@ -1364,6 +1365,13 @@ Versioned knowledge graphs, live queries and exact optimization
   other start would try: 1 candidate instead of 5,001 for one among 5,000 ([guide](docs/slow-queries.md#a-type-that-few-relationships-have), #970). The matches of a standing
   query with variable lengths share the beginnings of their trails, and so do the paths of `RETURN p`: a chain of 12,000 relationships takes 13
   instead of 300 MB. What later updates find goes on from the trails that are there.
+- **Standing Cypher queries watch for what is missing**: `WHERE NOT (a)-[:PAID_BY]->()`, `EXISTS { ... }`, `COUNT { ... } > 3` and pattern
+  comprehensions follow the changes, where every version was evaluated from scratch. An update asks a subquery again only for the
+  nodes that a change leads to ([guide](docs/standing-queries.md#what-is-maintained), #977).
+- **Subqueries of Cypher**: `COUNT { ... } >= 3` stops at the third match, and like `EXISTS` raises no error of a match that it does not need.
+  `EXISTS { ... }` and `COUNT { ... }` take several queries with `UNION`. A pattern that leads to a null ends at once. A Datalog index
+  plans a rule again when what the rule reads has 8 times the facts of before, or an eighth, so an index that began on an empty graph does not
+  keep its guesses. The JavaScript wrapper has `sparqlExplain`, `sparqlReadResults`, `datalogExplain`, `datalogHistory` and `ontologyHistory` (#978).
 - **Who pushes**: `Repository.serve(tokens={"ann": ..., "build": ...})` gives each user a token of their own, and the check of a server gets one
   argument, a `Push` with `name`, `held`, `pushed` and `user`, so it can say who may push where. In Rust, `ServerOptions::with_user`
   ([recipe](docs/recipes.md#several-teams-one-server), #968).

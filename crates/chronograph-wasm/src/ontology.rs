@@ -16,7 +16,7 @@ use chronograph_core::rdf::{self, Format, Prefixes};
 use crate::api::{policy, policy_or};
 use crate::args::Args;
 use crate::convert::{ApiError, float, uint, value_json};
-use crate::datalog::program_error;
+use crate::datalog::{limits, program_error};
 use crate::json::{Json, obj};
 use crate::rdf::graphs_json;
 use crate::standing::{history_json, since};
@@ -49,10 +49,7 @@ fn profile(a: &Args) -> Result<Profile, ApiError> {
 }
 
 fn options(a: &Args) -> Result<DatalogOptions, ApiError> {
-    let d = DatalogOptions::new();
-    Ok(d.with_policy(policy(a)?)
-        .with_max_facts(a.u64_or("max_facts", d.max_facts)?)
-        .with_max_work(a.u64_or("max_work", d.max_work)?))
+    Ok(limits(a)?.with_policy(policy(a)?))
 }
 
 /// The `reasoner` kind of `index`: `snapshot`, `profile` ("owl-rl"), `graph` (what it reads, see
@@ -414,7 +411,7 @@ pub(crate) fn run(
                 &a.graphs("graph")?,
                 profile(a)?,
                 rules,
-                options(a)?.with_policy(policy_or(a, "dynamic")?),
+                limits(a)?.with_policy(policy_or(a, "dynamic")?),
                 pattern,
                 since(a)?,
             )

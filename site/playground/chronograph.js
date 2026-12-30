@@ -318,6 +318,13 @@ export class Chronograph {
   sparqlUpdate(parent, update, params = {}, options = {}) {
     return this.#request({ op: "sparql_update", parent, update, params }, options);
   }
+  sparqlExplain(snapshot, query, params = {}, run = false, options = {}) {
+    return this.#request({ op: "sparql_explain", snapshot, query, params, run }, options);
+  }
+  /** Reads a SELECT or ASK result that another program has written. */
+  sparqlReadResults(data, format) {
+    return this.call("sparql_read_results", { data, format });
+  }
   sparqlQueryHistory(snapshot, query, params = {}, since, options = {}) {
     return this.#request({ op: "sparql_query_history", snapshot, query, params, since }, options);
   }
@@ -332,6 +339,17 @@ export class Chronograph {
   }
   datalog(snapshot, program, options = {}) {
     return this.#request({ op: "datalog", snapshot, program }, options);
+  }
+  datalogExplain(snapshot, program, run = false, options = {}) {
+    return this.#request({ op: "datalog_explain", snapshot, program, run }, options);
+  }
+  /** `pattern`: a value or null (any value) for each column; undefined for all facts. */
+  datalogHistory(snapshot, program, relation, pattern, since, options = {}) {
+    return this.#request({ op: "datalog_history", snapshot, program, relation, pattern, since }, options);
+  }
+  /** Omit a subject, predicate or object to match all node IDs there. */
+  ontologyHistory(snapshot, subject, predicate, object, since, options = {}) {
+    return this.#request({ op: "ontology_history", snapshot, subject, predicate, object, since }, options);
   }
   linearProgram(objective, constraints = [], options = {}) {
     return this.#request({ op: "linear_program", objective, constraints }, options);

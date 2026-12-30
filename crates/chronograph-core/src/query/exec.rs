@@ -7,14 +7,14 @@
 //! the next operator one at a time, and a `LIMIT` that is reached stops the operators before it;
 //! the other projections and the clauses that change the graph collect every row first.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
 use super::analysis::{
-    check_functions, free_vars, has_aggregate, is_aggregate, mentioned, mentioned_in,
+    check_functions, children, free_vars, has_aggregate, is_aggregate, mentioned, mentioned_in,
     missing_param, no_aggregates, parts, to_columns, ungrouped,
 };
 use super::eval::{Cx, Members, Scope};
@@ -170,10 +170,17 @@ pub(crate) struct Program<'q> {
     pub(crate) kept: Option<Vec<OnceCell<V>>>,
 }
 
-/// A planned subquery: the outer variables it reads, with their slots in its first segment.
+/// A planned subquery: the outer variables it reads, with their slots in the first segment of each
+/// of its parts.
 pub(crate) struct SubPlan<'q> {
     pub(crate) imports: Vec<(String, usize)>,
-    pub(crate) plan: Plan<'q>,
+    /// The parts of its `UNION`, or its only one.
+    pub(crate) parts: Vec<Plan<'q>>,
+    /// Whether a `UNION` takes out the rows that are there already.
+    distinct: bool,
+    /// Of a `COUNT { ... }`: how many rows settle every comparison that it stands in. `None` if all
+    /// are to be counted.
+    pub(crate) enough: Option<usize>,
 }
 
 /// The operators of one single query and the layouts of its segments (the first segment is
@@ -230,7 +237,7 @@ impl Program<'_> {
         state: &GraphState,
         there: &Lookups,
     ) -> Vec<Kind> {
-        let subs = self.subs.iter().flatten().map(|sub| &sub.plan);
+        let subs = self.subs.iter().flatten().flat_map(|sub| &sub.parts);
         for plan in self.parts.iter().chain(subs) {
             plan.kinds(&mut asked);
         }
@@ -472,7 +479,7 @@ impl Segment {
                         kind: ClauseKind::Return(p),
                         ..
                     },
-                ] = &query.clauses[..]
+                ] = &query.parts[0].clauses[..]
                 else {
                     return None;
                 };
@@ -650,6 +657,53 @@ fn conjuncts<'q>(e: &'q Expr, out: &mut Vec<Condition<'q>>) {
     }
 }
 
+/// Notes in `enough` for every `COUNT { ... }` in `e` that is only compared with numbers how many of
+/// its rows settle that (see [`SubPlan::enough`]).
+fn note_enough(e: &Expr, params: &BTreeMap<String, Value>, enough: &mut [Option<usize>]) {
+    if let Expr::Compare(first, rest) = e {
+        let operands: Vec<&Expr> = std::iter::once(&**first)
+            .chain(rest.iter().map(|(_, x)| x))
+            .collect();
+        for (i, x) in operands.iter().enumerate() {
+            let Expr::Count(k, _) = x else { continue };
+            let before = i.checked_sub(1).map(|b| (rest[b].0.turned(), operands[b]));
+            let after = rest.get(i).map(|(op, x)| (*op, x));
+            enough[k.0] = before
+                .into_iter()
+                .chain(after)
+                .map(|(op, x)| settled(op, x, params))
+                .try_fold(0, |most, rows| Some(most.max(rows?)));
+        }
+    }
+    children(e)
+        .into_iter()
+        .for_each(|x| note_enough(x, params, enough));
+}
+
+/// How many rows settle whether their number is `op` than the number `e`: more of them change
+/// nothing. `None` if `e` is no literal or parameter, or not a number.
+fn settled(op: BinOp, e: &Expr, params: &BTreeMap<String, Value>) -> Option<usize> {
+    let (value, sign) = match e {
+        Expr::Neg(x) => (&**x, -1),
+        _ => (e, 1),
+    };
+    let value = match value {
+        Expr::Lit(value) => value,
+        Expr::Param(name) => params.get(name)?,
+        _ => return None,
+    };
+    // `>= n` and `< n` ask whether there are `n`, the others whether there is one more.
+    let whole = matches!(op, BinOp::Ge | BinOp::Lt);
+    let least = match value {
+        Value::Int(n) => n.saturating_mul(sign),
+        Value::Float(x) if whole => (x * sign as f64).ceil() as i64,
+        Value::Float(x) => (x * sign as f64).floor() as i64,
+        _ => return None,
+    };
+    let rows = least.saturating_add(i64::from(!whole)).max(0);
+    Some(usize::try_from(rows).unwrap_or(usize::MAX))
+}
+
 /// The value of `SKIP` or `LIMIT` (`None` without one): a nonnegative integer.
 fn page_count(
     planner: &mut Planner<'_, '_>,
@@ -702,49 +756,44 @@ pub(crate) fn plan<'q>(
         clause_exprs(&part.clauses, &mut all);
     }
     for sub in &stmt.subqueries {
-        clause_exprs(&sub.clauses, &mut all);
+        sub.parts
+            .iter()
+            .for_each(|part| clause_exprs(&part.clauses, &mut all));
     }
     if let Some(name) = all.iter().find_map(|e| missing_param(e, params)) {
         return Err(err(format!("missing parameter ${name}")));
     }
-    all.into_iter().try_for_each(check_functions)?;
+    let mut enough = vec![None; stmt.subqueries.len()];
+    for e in all {
+        check_functions(e)?;
+        note_enough(e, params, &mut enough);
+    }
     let mut planner = Planner {
         stmt,
         params,
         imports: vec![Vec::new(); stmt.subqueries.len()],
         pending: VecDeque::new(),
     };
-    let mut parts: Vec<Plan> = Vec::with_capacity(stmt.parts.len());
-    let mut columns: Option<Vec<String>> = None;
-    for part in &stmt.parts {
-        let (mut plan, part_columns) = planner.query(part, Vec::new())?;
-        plan.note_wanted(None);
-        let part_columns = part_columns.unwrap_or_default();
-        if let Some(first) = &columns
-            && *first != part_columns
-        {
-            return Err(err(format!(
-                "every part of a UNION must return the same columns: {first:?} and \
-                 {part_columns:?}"
-            )));
-        }
-        columns.get_or_insert(part_columns);
-        parts.push(plan);
-    }
+    let (parts, columns) = planner.union(&stmt.parts, &[], None)?;
     // Planning a subquery finds the ones inside it. They wait for their turn, because planning
     // each where it appears would recurse into every level.
     let mut subs: Vec<Option<SubPlan>> = stmt.subqueries.iter().map(|_| None).collect();
     while let Some((k, names)) = planner.pending.pop_front() {
-        let (mut plan, _) = planner.query(&stmt.subqueries[k], names)?;
-        let first = matches!(
-            stmt.kinds[k],
-            SubqueryKind::Exists | SubqueryKind::Predicate
-        );
-        plan.note_wanted(first.then_some(1));
+        let query = &*stmt.subqueries[k];
+        let distinct = query.parts.len() > 1 && !query.union_all;
+        let wanted = match stmt.kinds[k] {
+            SubqueryKind::Exists | SubqueryKind::Predicate => Some(1),
+            // Rows that are there already do not count, so nobody knows how many it takes.
+            SubqueryKind::Count => enough[k].filter(|&n| n <= 1 || !distinct),
+            SubqueryKind::Comprehension => None,
+        };
+        let (parts, _) = planner.union(&query.parts, &names, wanted)?;
         let imports = planner.imports[k].iter().cloned().zip(0..);
         subs[k] = Some(SubPlan {
             imports: imports.collect(),
-            plan,
+            parts,
+            distinct,
+            enough: enough[k],
         });
     }
     // A column of a UNION holds what it does in every part.
@@ -760,7 +809,7 @@ pub(crate) fn plan<'q>(
         options: QueryOptions::default(),
         parts,
         union_all: stmt.union_all,
-        columns: columns.unwrap_or_default(),
+        columns,
         column_kinds,
         subs,
         lists: Arc::new(Lists::new(stmt.lists, params)),
@@ -772,6 +821,34 @@ pub(crate) fn plan<'q>(
 }
 
 impl<'q> Planner<'q, '_> {
+    /// Plans the parts of a `UNION`, or the only one, of which `wanted` rows are wanted; returns the
+    /// plans and their columns.
+    fn union(
+        &mut self,
+        parts: &'q [SingleQuery],
+        initial: &[String],
+        wanted: Option<usize>,
+    ) -> Result<(Vec<Plan<'q>>, Vec<String>)> {
+        let mut plans = Vec::with_capacity(parts.len());
+        let mut columns: Option<Vec<String>> = None;
+        for part in parts {
+            let (mut plan, part_columns) = self.query(part, initial.to_vec())?;
+            plan.note_wanted(wanted);
+            let part_columns = part_columns.unwrap_or_default();
+            if let Some(first) = &columns
+                && *first != part_columns
+            {
+                return Err(err(format!(
+                    "every part of a UNION must return the same columns: {first:?} and \
+                     {part_columns:?}"
+                )));
+            }
+            columns.get_or_insert(part_columns);
+            plans.push(plan);
+        }
+        Ok((plans, columns.unwrap_or_default()))
+    }
+
     /// Plans a single query whose first segment starts with the variables `initial`; returns the
     /// plan and the columns of its `RETURN`, if it has one.
     pub(crate) fn query(
@@ -956,10 +1033,10 @@ impl<'q> Planner<'q, '_> {
     /// [`Names::outer`]); a pattern predicate may not introduce others.
     #[inline(never)]
     fn note_subquery(&mut self, k: usize, visible: Names<'_>, locals: &[&str]) -> Result<()> {
-        let clauses = &self.stmt.subqueries[k].clauses;
+        let query = &self.stmt.subqueries[k];
         // Nested subqueries can introduce names of their own, but still need outer imports.
         if self.stmt.kinds[k] == SubqueryKind::Predicate
-            && let Some(v) = mentioned_in(clauses, false)
+            && let Some(v) = mentioned_in(query.clauses(), false)
                 .into_iter()
                 .find(|v| visible.outer(v, locals).is_none())
         {
@@ -968,7 +1045,7 @@ impl<'q> Planner<'q, '_> {
                  EXISTS {{ MATCH ... }}"
             )));
         }
-        let read = mentioned(clauses)
+        let read = mentioned(query.clauses())
             .into_iter()
             .filter_map(|v| Some((visible.outer(v, locals)?.to_owned(), v.to_owned())));
         let (outer, inner) = read.unzip();
@@ -1326,27 +1403,64 @@ struct Page {
     paths: Vec<u64>,
 }
 
-/// Moves rows of one segment through the streaming operators `start..end` of a plan (`end` is
-/// the first operator that needs every row, or the end of the plan).
 /// What is wanted of the rows that a plan gives.
 #[derive(Clone, Copy)]
 pub(crate) enum Wanted<'c> {
     All,
     /// Whether there is one (for `EXISTS`).
     First,
-    /// How many there are, which is added here (for `COUNT { ... }`).
-    Count(&'c Cell<u64>),
+    /// How many there are (for `COUNT { ... }`).
+    Count(&'c Counted),
 }
 
 impl Wanted<'_> {
-    fn flow(self) -> Flow {
+    /// Whether no further row is wanted once these `results` are there.
+    fn is_met(self, results: &[Vec<V>]) -> bool {
         match self {
-            Wanted::First => Flow::Stop,
-            Wanted::All | Wanted::Count(_) => Flow::Continue,
+            Wanted::All => false,
+            Wanted::First => !results.is_empty(),
+            Wanted::Count(counted) => counted
+                .enough
+                .is_some_and(|enough| counted.found() >= enough as u64),
+        }
+    }
+
+    /// How many rows were given, `results` or those that were only counted.
+    fn given(self, results: &[Vec<V>]) -> u64 {
+        match self {
+            Wanted::Count(counted) => counted.rows.get(),
+            _ => results.len() as u64,
         }
     }
 }
 
+/// The rows of a `COUNT { ... }` so far.
+pub(crate) struct Counted {
+    rows: Cell<u64>,
+    /// The different ones, where a `UNION` takes out the others.
+    different: Option<RefCell<BTreeSet<Key>>>,
+    /// See [`SubPlan::enough`].
+    enough: Option<usize>,
+}
+
+impl Counted {
+    fn add(&self, values: Vec<V>) {
+        self.rows.set(self.rows.get() + 1);
+        if let Some(different) = &self.different {
+            different.borrow_mut().insert(Key(values));
+        }
+    }
+
+    fn found(&self) -> u64 {
+        match &self.different {
+            Some(different) => different.borrow().len() as u64,
+            None => self.rows.get(),
+        }
+    }
+}
+
+/// Moves rows of one segment through the streaming operators `start..end` of a plan (`end` is
+/// the first operator that needs every row, or the end of the plan).
 struct Stream<'s, 'a, 'q, G> {
     cx: &'s Cx<'a, G>,
     plan: &'s Plan<'q>,
@@ -1428,16 +1542,17 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
             super::matcher::probes::count_kept();
         }
         let last = self.end == self.plan.ops.len();
-        if let (true, Wanted::Count(n)) = (last, self.wanted) {
-            n.set(n.get() + 1);
-            return Flow::Continue;
-        }
-        self.out.push(row);
-        if last {
-            self.wanted.flow()
-        } else {
-            Flow::Continue
-        }
+        let stop = match self.wanted {
+            Wanted::Count(counted) if last => {
+                counted.add(Vec::new());
+                self.wanted.is_met(self.results)
+            }
+            wanted => {
+                self.out.push(row);
+                last && matches!(wanted, Wanted::First)
+            }
+        };
+        if stop { Flow::Stop } else { Flow::Continue }
     }
 
     // Handing a row to an operator adds a stage if the operator can give rows, and says whether
@@ -1506,18 +1621,14 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
             trace.note_row(self.plan, i);
         }
         let Some(next) = p.next else {
-            if let Wanted::Count(n) = self.wanted {
-                n.set(n.get() + 1);
-                self.options.check(n.get(), self.result_clause)?;
-                return Ok(done);
+            let given = self.wanted.given(self.results);
+            self.options.check(given + 1, self.result_clause)?;
+            match self.wanted {
+                Wanted::Count(counted) => counted.add(values),
+                _ => self.results.push(values),
             }
-            self.options
-                .check(self.results.len() as u64 + 1, self.result_clause)?;
-            self.results.push(values);
-            return Ok(match self.wanted.flow() {
-                Flow::Stop => Flow::Stop,
-                Flow::Continue => done,
-            });
+            let met = self.wanted.is_met(self.results);
+            return Ok(if met { Flow::Stop } else { done });
         };
         self.options.check(*taken, "WITH")?;
         stages.push(Stage::Project {
@@ -1583,10 +1694,9 @@ pub(crate) fn run_reads<G: GraphView>(
     let ticker = Ticker::new();
     let program = cx.program.expect("planned statement");
     let (options, trace) = (program.options, program.trace.as_deref());
-    let result_clause = if results.is_empty() {
-        "RETURN"
-    } else {
-        "UNION"
+    let result_clause = match wanted.given(results) {
+        0 => "RETURN",
+        _ => "UNION",
     };
     loop {
         let end = plan.ops[start..]
@@ -1633,46 +1743,74 @@ pub(crate) fn run_reads<G: GraphView>(
         if end == plan.ops.len() {
             return Ok((end, reached.into_inner()));
         }
-        match &plan.ops[end] {
-            Op::Project(p) => {
-                // The preceding operator already bounded the collection as it grew.
-                // A leading projection can also receive the implicit unit row.
-                let clause = if p.aggregating {
-                    if p.next.is_some() {
-                        "WITH aggregation"
-                    } else {
-                        "RETURN aggregation"
-                    }
-                } else if p.distinct {
-                    "DISTINCT"
+        // (In a function of its own: subqueries within subqueries keep the frame of this one.)
+        match project_all(cx, plan, end, reached, results, (wanted, result_clause))? {
+            Reached::Next(next) => (rows, start) = (next, end + 1),
+            Reached::End(end, rows) => return Ok((end, rows)),
+        }
+    }
+}
+
+/// What follows the first operator that needs every row.
+enum Reached {
+    /// The rows of the next segment.
+    Next(Vec<Row>),
+    /// The end of the plan or an operator that changes the graph, with the rows that reach it.
+    End(usize, Vec<Row>),
+}
+
+/// Applies the operator number `end` of `plan`, which needs all rows, to those that `reached` it.
+#[inline(never)]
+fn project_all<G: GraphView>(
+    cx: &Cx<'_, G>,
+    plan: &Plan<'_>,
+    end: usize,
+    reached: Large<Vec<Row>>,
+    results: &mut Vec<Vec<V>>,
+    (wanted, result_clause): (Wanted<'_>, &'static str),
+) -> Result<Reached> {
+    let program = cx.program.expect("planned statement");
+    let (options, trace) = (program.options, program.trace.as_deref());
+    match &plan.ops[end] {
+        Op::Project(p) => {
+            // The preceding operator already bounded the collection as it grew.
+            // A leading projection can also receive the implicit unit row.
+            let clause = if p.aggregating {
+                if p.next.is_some() {
+                    "WITH aggregation"
                 } else {
-                    "ORDER BY"
-                };
-                options.check(reached.len() as u64, clause)?;
-                let values = finish_projection(cx, plan, p, reached, options)?;
-                if let Some(trace) = trace {
-                    trace.note_rows(plan, end, values.len() as u64);
+                    "RETURN aggregation"
                 }
-                match p.next {
-                    None => {
-                        options.check((results.len() + values.len()) as u64, result_clause)?;
-                        match wanted {
-                            Wanted::Count(n) => n.set(values.len() as u64),
-                            _ => results.extend(values),
-                        }
-                        return Ok((plan.ops.len(), Vec::new()));
+            } else if p.distinct {
+                "DISTINCT"
+            } else {
+                "ORDER BY"
+            };
+            options.check(reached.len() as u64, clause)?;
+            let values = finish_projection(cx, plan, p, reached, options)?;
+            if let Some(trace) = trace {
+                trace.note_rows(plan, end, values.len() as u64);
+            }
+            match p.next {
+                None => {
+                    let given = wanted.given(results) + values.len() as u64;
+                    options.check(given, result_clause)?;
+                    match wanted {
+                        Wanted::Count(counted) => values.into_iter().for_each(|v| counted.add(v)),
+                        _ => results.extend(values),
                     }
-                    Some(next) => {
-                        options.check(values.len() as u64, "WITH")?;
-                        let width = plan.layouts[next].width();
-                        rows = values.into_iter().map(|v| into_row(v, width)).collect();
-                        start = end + 1;
-                    }
+                    Ok(Reached::End(plan.ops.len(), Vec::new()))
+                }
+                Some(next) => {
+                    options.check(values.len() as u64, "WITH")?;
+                    let width = plan.layouts[next].width();
+                    let rows = values.into_iter().map(|v| into_row(v, width));
+                    Ok(Reached::Next(rows.collect()))
                 }
             }
-            Op::Write(_) => return Ok((end, reached.into_inner())),
-            Op::Match(_) | Op::Unwind(_) => unreachable!("only blocking operators end a stream"),
         }
+        Op::Write(_) => Ok(Reached::End(end, reached.into_inner())),
+        Op::Match(_) | Op::Unwind(_) => unreachable!("only blocking operators end a stream"),
     }
 }
 
@@ -1866,12 +2004,14 @@ impl<G: GraphView> Projection<'_, '_, G> {
     }
 }
 
-/// What subquery `k` answers, which `run` finds out: once, if the answer is the same for all rows
-/// and the program keeps it.
-pub(crate) fn once<G: GraphView>(
+/// What subquery `k`, one of the `kind`, answers on the row of `scope`: once, if the answer is the same for all
+/// rows and the program keeps it.
+#[inline(never)]
+pub(crate) fn answer<G: GraphView>(
     cx: &Cx<'_, G>,
+    kind: SubqueryKind,
     k: usize,
-    run: impl FnOnce() -> Result<V>,
+    scope: &Scope<'_>,
 ) -> Result<V> {
     let kept = cx.program.and_then(|program| {
         let sub = program.subs[k].as_ref()?;
@@ -1881,33 +2021,42 @@ pub(crate) fn once<G: GraphView>(
     if let Some(answer) = kept.and_then(OnceCell::get) {
         return Ok(answer.clone());
     }
-    let answer = run()?;
-    Ok(match kept {
-        Some(kept) => kept.get_or_init(|| answer).clone(),
-        None => answer,
-    })
+    let answer = match kind {
+        SubqueryKind::Exists | SubqueryKind::Predicate => exists(cx, k, scope).map(V::Bool),
+        SubqueryKind::Count => count(cx, k, scope).map(V::Int),
+        SubqueryKind::Comprehension => collect(cx, k, scope),
+    }?;
+    if let Some(kept) = kept {
+        kept.get_or_init(|| answer.clone());
+    }
+    Ok(answer)
 }
 
 /// Whether subquery `k` has a result on the row of `scope`.
 #[inline(never)]
-pub(crate) fn exists<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<bool> {
+fn exists<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<bool> {
     let mut results = Vec::new();
     let reached = run_subquery(cx, k, scope, "EXISTS", &mut results, Wanted::First)?;
     Ok(!results.is_empty() || !reached.is_empty())
 }
 
-/// How many results subquery `k` has on the row of `scope`.
+/// How many results subquery `k` has on the row of `scope`, or as many as settle what is asked.
 #[inline(never)]
-pub(crate) fn count<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<i64> {
-    let (counted, mut results) = (Cell::new(0), Vec::new());
+fn count<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<i64> {
+    let sub = cx.program.and_then(|p| p.subs[k].as_ref());
+    let counted = Counted {
+        rows: Cell::new(0),
+        different: sub.filter(|sub| sub.distinct).map(|_| RefCell::default()),
+        enough: sub.and_then(|sub| sub.enough),
+    };
     let wanted = Wanted::Count(&counted);
-    run_subquery(cx, k, scope, "COUNT", &mut results, wanted)?;
-    Ok(counted.get() as i64)
+    run_subquery(cx, k, scope, "COUNT", &mut Vec::new(), wanted)?;
+    Ok(counted.found() as i64)
 }
 
 /// The list of what subquery `k`, a pattern comprehension, returns on the row of `scope`.
 #[inline(never)]
-pub(crate) fn collect<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<V> {
+fn collect<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<V> {
     let mut results = Vec::new();
     run_subquery(
         cx,
@@ -1937,19 +2086,25 @@ fn run_subquery<G: GraphView>(
     let sub = program.subs[k]
         .as_ref()
         .expect("subqueries are planned before anything runs");
-    let mut row: Row = vec![None; sub.plan.layouts[0].width()];
-    for (name, slot) in &sub.imports {
-        row[*slot] = Some(scope.value(name)?.clone());
+    let mut reached = Vec::new();
+    for part in &sub.parts {
+        if wanted.is_met(results) {
+            break;
+        }
+        let mut row = unit_row(part);
+        for (name, slot) in &sub.imports {
+            row[*slot] = Some(scope.value(name)?.clone());
+        }
+        (_, reached) = run_reads(cx, part, 0, vec![row], results, wanted)?;
     }
-    let (_, reached) = run_reads(cx, &sub.plan, 0, vec![row], results, wanted)?;
     if let Some(trace) = &program.trace {
         let found = (results.len() + reached.len()) as u64;
         let found = match wanted {
             Wanted::All => found,
             Wanted::First => found.min(1),
-            Wanted::Count(n) => n.get(),
+            Wanted::Count(counted) => counted.found(),
         };
-        trace.note_asked(&sub.plan, found);
+        trace.note_asked(&sub.parts[0], found);
     }
     Ok(reached)
 }

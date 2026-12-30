@@ -95,7 +95,8 @@ pub(crate) fn program_error(text: &str, e: Error) -> ApiError {
     }
 }
 
-fn limits(a: &Args<'_>) -> Result<DatalogOptions, ApiError> {
+/// `max_facts` and `max_work`, with the policy of [`DatalogOptions::new`].
+pub(crate) fn limits(a: &Args<'_>) -> Result<DatalogOptions, ApiError> {
     let defaults = DatalogOptions::new();
     Ok(DatalogOptions::new()
         .with_max_facts(a.u64_or("max_facts", defaults.max_facts)?)
