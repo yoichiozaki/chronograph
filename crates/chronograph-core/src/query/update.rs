@@ -532,7 +532,7 @@ fn deletable(e: &Expr) -> Deletable {
         | Expr::Quantified { .. }
         | Expr::Exists(..)
         | Expr::Count(..) => Nothing,
-        Expr::Collect(_, query) => match query.clauses.last().map(|c| &c.kind) {
+        Expr::Collect(_, query) => match query.clauses().last().map(|c| &c.kind) {
             Some(ClauseKind::Return(p)) => deletable(&p.items[0].0),
             _ => Nothing,
         },

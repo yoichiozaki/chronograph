@@ -4020,3 +4020,169 @@ fn row_limits_count_shortest_paths_and_what_comprehensions_collect() {
         assert!(matches!(error, Error::LimitExceeded(_)), "{text}: {error}");
     }
 }
+
+#[test]
+fn a_count_stops_when_its_comparison_is_settled() {
+    let params = [
+        ("two", Value::Int(2)),
+        ("half", Value::Float(1.5)),
+        ("nan", Value::Float(f64::NAN)),
+        ("nothing", Value::Null),
+    ];
+    // What it finds until then is enough for every comparison, on either side.
+    let (count, list) = ("COUNT { (a)-->(b) }", "size([(a)-->(b) | 1])");
+    let mut comparisons: Vec<String> = ["1 < # <= 3", "# > 0 AND # < 3", "3 > # >= $two", "# = #"]
+        .map(str::to_owned)
+        .to_vec();
+    for number in [
+        "0",
+        "1",
+        "3",
+        "-1",
+        "-0.5",
+        "1.5",
+        "2.0",
+        "$two",
+        "-$two",
+        "$half",
+        "$nan",
+        "$nothing",
+        "9223372036854775807",
+        "1e300",
+        "-1e300",
+    ] {
+        for op in ["=", "<>", "<", "<=", ">", ">="] {
+            comparisons.push(format!("# {op} {number}"));
+            comparisons.push(format!("{number} {op} #"));
+        }
+    }
+    for seed in 0..12 {
+        let snap = random_graph(seed);
+        for comparison in &comparisons {
+            let (counted, listed) = (
+                comparison.replace('#', count),
+                comparison.replace('#', list),
+            );
+            let text = format!("MATCH (a) RETURN {counted} AS n, {listed} AS m");
+            for row in with(&snap, &text, &params).rows {
+                assert_eq!(row[0], row[1], "seed {seed}: {text}");
+            }
+        }
+    }
+
+    let snap = diamond();
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let edges = "COUNT { (a)-->(b) }";
+    for (comparison, lookup, rows) in [
+        (format!("{edges} > 0"), "at most 1 row", 1),
+        (format!("3 <= {edges}"), "at most 3 rows", 3),
+        (format!("{edges} = 0"), "at most 1 row", 1),
+        (format!("{edges} < 5"), "at most 5 rows", 5),
+        (format!("1 < {edges} < 4"), "at most 4 rows", 4),
+        (format!("{edges} >= 0"), "at most 0 rows", 0),
+        (format!("{edges} + 1 > 0"), "", 5),
+    ] {
+        let text = format!("RETURN {comparison} AS found");
+        let plan = explain_with(&snap, &text, &BTreeMap::new(), &options).unwrap();
+        let step = &plan.steps[0].steps[0];
+        let access = (!lookup.is_empty()).then_some("at most");
+        assert_eq!(
+            (step.kind, step.access, &*step.lookup, step.rows),
+            ("count", access, lookup, Some(rows)),
+            "{text}"
+        );
+        assert_eq!(step.steps.last().unwrap().rows, Some(rows), "{text}");
+    }
+
+    // As with `EXISTS`, what a later match would raise is not raised, unless all are counted.
+    let failing = "COUNT { UNWIND [1, 0] AS x RETURN 1 / x }";
+    for holds in [format!("{failing} > 0"), format!("0 < {failing}")] {
+        assert_eq!(
+            run(&snap, &format!("RETURN {holds}")).rows,
+            [[Value::Bool(true)]]
+        );
+    }
+    for text in [format!("RETURN {failing}"), format!("RETURN {failing} > 1")] {
+        let error = query(&snap, &text, &BTreeMap::new()).unwrap_err();
+        assert!(error.to_string().contains("zero"), "{text}: {error}");
+    }
+}
+
+#[test]
+fn subqueries_take_whole_queries_with_union() {
+    for seed in 0..40 {
+        let snap = random_graph(seed);
+        for id in ["n0", "n1"] {
+            // The rows of the same statement, with the node looked up in every part.
+            let body = |a: &str, all: &str| {
+                format!(
+                    "MATCH {a}-->(b) RETURN id(b) AS x UNION{all} MATCH {a}<--(b) RETURN id(b) AS x \
+                     UNION{all} UNWIND ['n0', 'n0'] AS x WITH x WHERE x <> id(a) RETURN x"
+                )
+            };
+            for all in ["", " ALL"] {
+                let alone = body(&format!("(a {{id: '{id}'}})"), all)
+                    .replace("id(a)", &format!("'{id}'"))
+                    .replace(&format!("(a {{id: '{id}'}})"), "(a)")
+                    .replace(
+                        " RETURN id(b)",
+                        &format!(" WHERE id(a) = '{id}' RETURN id(b)"),
+                    );
+                let want = run(&snap, &alone).rows.len() as i64;
+                let inside = body("(a)", all);
+                let text = format!(
+                    "MATCH (a) WHERE id(a) = '{id}' RETURN COUNT {{ {inside} }}, \
+                     COUNT {{ {inside} }} > 2, 2 >= COUNT {{ {inside} }}, EXISTS {{ {inside} }}"
+                );
+                assert_eq!(
+                    run(&snap, &text).rows,
+                    [[
+                        Value::Int(want),
+                        Value::Bool(want > 2),
+                        Value::Bool(want <= 2),
+                        Value::Bool(want > 0),
+                    ]],
+                    "seed {seed}: {text}"
+                );
+            }
+        }
+    }
+
+    let (snap, none) = (diamond(), BTreeMap::new());
+    let text =
+        "RETURN COUNT { MATCH (a) RETURN 1 AS x UNION RETURN 2 AS x UNION RETURN 1.0 AS x } AS n";
+    assert_eq!(run(&snap, text).rows, [[Value::Int(2)]]);
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let plan = explain_with(&snap, text, &none, &options).unwrap();
+    let count = &plan.steps[0].steps[0];
+    let kinds: Vec<_> = count.steps.iter().map(|step| step.kind).collect();
+    assert_eq!(kinds, ["match", "return", "return", "return", "union"]);
+    let union = count.steps.last().unwrap();
+    assert_eq!((count.rows, union.rows), (Some(2), Some(2)));
+    assert_eq!(
+        (&*union.part, &*union.binds),
+        ("UNION", &["x".to_owned()][..])
+    );
+
+    for (body, message) in [
+        (
+            "RETURN 1 AS x UNION RETURN 1 AS x UNION ALL RETURN 1 AS x",
+            "cannot be mixed",
+        ),
+        ("RETURN 1 AS x UNION RETURN 1 AS y", "the same columns"),
+        ("MATCH (a) UNION RETURN 1 AS y", "must end with RETURN"),
+        ("RETURN 1 AS x UNION CREATE (a)", "cannot appear in"),
+    ] {
+        for kind in ["EXISTS", "COUNT"] {
+            let text = format!("RETURN {kind} {{ {body} }}");
+            let error = query(&snap, &text, &none).unwrap_err();
+            assert!(error.to_string().contains(message), "{text}: {error}");
+        }
+    }
+}

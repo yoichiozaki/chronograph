@@ -81,8 +81,8 @@ rows of the clauses before it, starting from one empty row.
   removes duplicate rows; `UNION ALL` keeps them. A statement uses one of the two.
 - `query` is read-only: the clauses that change the graph (`CREATE`, `MERGE`, `SET`, `REMOVE`,
   `DELETE`, `FOREACH`) are a `QuerySyntaxError` at the clause that points to `execute`. `//`
-  and `/* */` comments are allowed. Procedure calls (`CALL`), `COUNT { }` subqueries and temporal
-  or spatial values are not supported.
+  and `/* */` comments are allowed. Procedure calls (`CALL`) and temporal or spatial
+  values are not supported.
 
 ```python
 rail = cg.query(japan, "MATCH (c:City) OPTIONAL MATCH (c)-[:RAIL]->(d) RETURN c, d ORDER BY c")
@@ -216,15 +216,18 @@ assert every.rows == ((["a", "b", "d"], 2), (["a", "c", "d"], 2))
   `exists(n.key)` whether the property is set. A bare pattern outside `WHERE` is a
   `QuerySyntaxError`. These patterns use only variables already bound (and anonymous elements);
   with new variables write a subquery, `EXISTS { MATCH pattern [WHERE condition] }` (it may also
-  end with `RETURN`), which reads the graph with the row's variables and is whether it has a row.
+  end with `RETURN`, and join several queries that do with `UNION` or `UNION ALL`), which reads the graph with the row's
+  variables and is whether it has a row. It stops at the first one, so an error that only a later match raises is not raised.
   In the `WHERE` of a `WITH` that aggregates or is `DISTINCT` these are the columns and the
   variables that are items; the name of any other variable before it is a new variable there.
   Both see the variables of the comprehensions and quantifiers around them:
   `[x IN ns WHERE (x)-->()]`.
 - **Counting**: `COUNT { (a)-->(b) WHERE b.x > 1 }` is how many matches the pattern has for the row, and
-  `COUNT { MATCH ... RETURN ... }` how many rows the clauses give (with `RETURN DISTINCT` the different ones). It is written, reads
+  `COUNT { MATCH ... RETURN ... }` how many rows the clauses give (with `RETURN DISTINCT` the different ones), also those
+  of a `UNION`, without duplicates, or of a `UNION ALL`. It is written, reads
   the variables of the row and may stand like `EXISTS { ... }`. It says the same as `size([(a)-->(b) WHERE b.x > 1 | 1])` without
-  making the list. (`count(...)` with parentheses is the aggregate.)
+  making the list. Where it is compared with a number (`COUNT { ... } > 0`, `3 <= COUNT { ... }`, also a parameter), it stops as soon
+  as the answer is certain, and like `EXISTS` does not raise an error that only a later match raises. (`count(...)` with parentheses is the aggregate.)
 - **Pattern comprehensions**: `[(a)-->(b) WHERE b.x > 1 | b.name]` evaluates the pattern for the row, as a subquery does, and
   lists the expression after `|` for its matches, in their order (`[]` without a match). `WHERE` is optional and `|` is not. The
   pattern has at least one relationship, may bring new variables, which exist only between the brackets, and may have a name
@@ -387,7 +390,7 @@ variable-length relationship count the paths in its length range, even before te
 end node; of `shortestPath` and `allShortestPaths` count the shortest paths they find to any node. The same
 limits apply inside each invocation of a subquery and of a pattern comprehension, whose list has one element for each row
 counted. A search that stops
-early (a full page or a successful `EXISTS`) does not count rows it never produces.
+early (a full page, a successful `EXISTS` or a `COUNT` whose comparison is settled) does not count rows it never produces.
 This is not a limit on candidates examined, list sizes or elapsed time.
 
 Here the page needs one match, but counting needs all three, even though both return one row:

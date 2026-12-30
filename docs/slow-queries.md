@@ -75,6 +75,7 @@ a triple term), `"filter"`, `"join"`, `"optional"`, `"minus"`, `"union"` and its
 | `"ends"` | the relationships between two nodes that are both bound, or the ends of a relationship that is |
 | `"bound"` | the node or the relationship that an earlier step has bound |
 | `"per row"` | decided for each row, because the value comes from the row |
+| `"at most"` | of a `"count"`: `at most 3 rows` are counted, because the number that it is compared with needs no more |
 
 `shortestPath` and `allShortestPaths` have the access `"neighbors"` too, and say `a shortest path from a to b`, or
 `to every node` if nothing before them has bound the end. A search to one node stops when it is there, a search to

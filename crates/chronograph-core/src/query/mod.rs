@@ -45,7 +45,8 @@
 //!   `[x IN list WHERE p | e]`, the quantifiers `all`, `any`, `none` and `single`, and pattern
 //!   predicates, true when the pattern (or query) has a result for the row: `(a)-->(b)` in
 //!   `WHERE` (of a clause, a comprehension or a quantifier) and `exists((a)-->(b))` anywhere
-//!   (both over bound variables only), and `EXISTS { MATCH ... }` and `COUNT { MATCH ... }` subqueries. A pattern
+//!   (both over bound variables only), and `EXISTS { MATCH ... }` and `COUNT { MATCH ... }` subqueries,
+//!   which may be a `UNION`. `EXISTS`, and `COUNT` compared with a number, stop when the answer is certain. A pattern
 //!   comprehension `[(a)-->(b) WHERE p | e]` lists `e` for every match. They read the
 //!   variables of the row and of the comprehensions around them.
 //! * **Functions.** `id`, `weight`, `startNode`, `endNode`, `type`, `labels`, `properties`, `keys`,

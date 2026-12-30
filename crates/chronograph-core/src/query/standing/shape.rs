@@ -313,7 +313,9 @@ impl Reads {
                 _ => {}
             },
             Expr::Exists(_, query) | Expr::Count(_, query) | Expr::Collect(_, query) => {
-                self.query(query, scopes.outer.clone());
+                for part in &query.parts {
+                    self.query(part, scopes.outer.clone());
+                }
             }
             _ => {}
         }

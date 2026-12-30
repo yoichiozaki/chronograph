@@ -27,11 +27,34 @@ pub(crate) struct Statement {
     pub(crate) union_all: bool,
     /// The subqueries of the expressions, referenced by [`Expr::Exists`], [`Expr::Count`]
     /// and [`Expr::Collect`].
-    pub(crate) subqueries: Vec<Arc<SingleQuery>>,
+    pub(crate) subqueries: Vec<Arc<Query>>,
     /// What each subquery is.
     pub(crate) kinds: Vec<SubqueryKind>,
     /// How many [`BinOp::In`] there are.
     pub(crate) lists: usize,
+}
+
+/// One or more single queries combined with `UNION` or `UNION ALL`: the body of a subquery.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Query {
+    pub(crate) parts: Vec<SingleQuery>,
+    /// See [`Statement::union_all`].
+    pub(crate) union_all: bool,
+}
+
+impl Query {
+    /// The query of one part.
+    fn of(clauses: Vec<Clause>) -> Self {
+        Query {
+            parts: vec![SingleQuery { clauses }],
+            union_all: false,
+        }
+    }
+
+    /// The clauses of all parts.
+    pub(crate) fn clauses(&self) -> impl Iterator<Item = &Clause> {
+        self.parts.iter().flat_map(|part| &part.clauses)
+    }
 }
 
 /// A sequence of clauses.
@@ -252,6 +275,19 @@ pub(crate) enum BinOp {
     Pow,
 }
 
+impl BinOp {
+    /// The comparison that says the same with its operands exchanged.
+    pub(crate) fn turned(self) -> Self {
+        match self {
+            BinOp::Lt => BinOp::Gt,
+            BinOp::Le => BinOp::Ge,
+            BinOp::Gt => BinOp::Lt,
+            BinOp::Ge => BinOp::Le,
+            same => same,
+        }
+    }
+}
+
 /// `all`, `any`, `none` and `single` over a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Quantifier {
@@ -312,11 +348,11 @@ pub(crate) enum Expr {
     },
     /// Whether subquery `n` of the statement has a result (`EXISTS { ... }`, a pattern
     /// predicate or `exists(pattern)`).
-    Exists(Nth, Arc<SingleQuery>),
+    Exists(Nth, Arc<Query>),
     /// How many results subquery `n` of the statement has (`COUNT { ... }`).
-    Count(Nth, Arc<SingleQuery>),
+    Count(Nth, Arc<Query>),
     /// The list of what subquery `n` of the statement returns (a pattern comprehension).
-    Collect(Nth, Arc<SingleQuery>),
+    Collect(Nth, Arc<Query>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -628,7 +664,7 @@ struct Parser<'a> {
     depth: usize,
     /// The deepest level within the operand being parsed, or parsed last.
     deepest: usize,
-    subqueries: Vec<Arc<SingleQuery>>,
+    subqueries: Vec<Arc<Query>>,
     kinds: Vec<SubqueryKind>,
     lists: usize,
 }
@@ -836,7 +872,22 @@ impl Parser<'_> {
     }
 
     fn statement(&mut self) -> Result<Statement> {
-        let mut parts = vec![self.single_query(Context::Top)?];
+        let Query { parts, union_all } = self.union(Context::Top)?;
+        if *self.tok() != Tok::End {
+            return self.error("ORDER BY, SKIP, LIMIT, UNION or the end of the query");
+        }
+        Ok(Statement {
+            parts,
+            union_all,
+            subqueries: std::mem::take(&mut self.subqueries),
+            kinds: std::mem::take(&mut self.kinds),
+            lists: self.lists,
+        })
+    }
+
+    /// Single queries with `UNION` or `UNION ALL` between them.
+    fn union(&mut self, context: Context) -> Result<Query> {
+        let mut parts = vec![self.single_query(context)?];
         let mut union_all = None;
         while self.keyword("union") {
             let at = self.pos();
@@ -849,10 +900,7 @@ impl Parser<'_> {
                 ));
             }
             union_all = Some(all);
-            parts.push(self.single_query(Context::Top)?);
-        }
-        if *self.tok() != Tok::End {
-            return self.error("ORDER BY, SKIP, LIMIT, UNION or the end of the query");
+            parts.push(self.single_query(context)?);
         }
         if parts.len() > 1
             && let Some(part) = parts.iter().find(|p| {
@@ -868,12 +916,9 @@ impl Parser<'_> {
                 at,
             ));
         }
-        Ok(Statement {
+        Ok(Query {
             parts,
             union_all: union_all.unwrap_or(false),
-            subqueries: std::mem::take(&mut self.subqueries),
-            kinds: std::mem::take(&mut self.kinds),
-            lists: self.lists,
         })
     }
 
@@ -1567,7 +1612,7 @@ impl Parser<'_> {
     }
 
     /// Registers a subquery and returns the expression that evaluates it.
-    fn subquery(&mut self, query: SingleQuery, kind: SubqueryKind) -> Expr {
+    fn subquery(&mut self, query: Query, kind: SubqueryKind) -> Expr {
         let query = Arc::new(query);
         self.subqueries.push(query.clone());
         self.kinds.push(kind);
@@ -1637,27 +1682,25 @@ impl Parser<'_> {
             .into_iter()
             .map(|(span, kind)| Clause { at, span, kind })
             .collect();
-        self.subquery(SingleQuery { clauses }, SubqueryKind::Comprehension)
+        self.subquery(Query::of(clauses), SubqueryKind::Comprehension)
     }
 
     /// The predicate that tests `pattern`.
     fn pattern_predicate(&mut self, pattern: Pattern) -> Expr {
-        let query = SingleQuery {
-            clauses: vec![Clause {
-                at: self.pos(),
-                span: self.since(pattern.start.span.start),
-                kind: ClauseKind::Match {
-                    optional: false,
-                    patterns: vec![pattern],
-                    filter: None,
-                },
-            }],
+        let clause = Clause {
+            at: self.pos(),
+            span: self.since(pattern.start.span.start),
+            kind: ClauseKind::Match {
+                optional: false,
+                patterns: vec![pattern],
+                filter: None,
+            },
         };
-        self.subquery(query, SubqueryKind::Predicate)
+        self.subquery(Query::of(vec![clause]), SubqueryKind::Predicate)
     }
 
     /// The body of `EXISTS { ... }` or `COUNT { ... }` after the opening brace, up to and including
-    /// the closing one: clauses, or patterns with an optional `WHERE`.
+    /// the closing one: a query, or patterns with an optional `WHERE`.
     fn subquery_body(&mut self, kind: SubqueryKind) -> Result<Expr> {
         let outer = std::mem::replace(&mut self.in_where, false);
         let query = if self.clause_word().is_some() {
@@ -1665,17 +1708,15 @@ impl Parser<'_> {
                 SubqueryKind::Count => "a COUNT",
                 _ => "an EXISTS",
             };
-            self.single_query(Context::Subquery(what))?
+            self.union(Context::Subquery(what))?
         } else {
             let at = self.pos();
             let matched = self.match_clause(false)?;
-            SingleQuery {
-                clauses: vec![Clause {
-                    at,
-                    span: self.since(at),
-                    kind: matched,
-                }],
-            }
+            Query::of(vec![Clause {
+                at,
+                span: self.since(at),
+                kind: matched,
+            }])
         };
         self.expect("}")?;
         self.in_where = outer;
