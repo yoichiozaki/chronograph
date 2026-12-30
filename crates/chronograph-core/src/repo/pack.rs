@@ -19,8 +19,8 @@
 //!   random name, so no name that is still taken is in the way.
 //! - Other programs, such as a virus scanner, may not allow it. [`retrying`] waits for them. If
 //!   that is not enough, the old pack stays beside the new one. Both hold the same objects, so nobody reads
-//!   anything wrong. `pack` goes on, and the next one joins the two; `gc` and `repair` fail, and the next one
-//!   deletes the old pack without writing its objects again (see [`is_in_another`]).
+//!   anything wrong. `pack` goes on, `gc` and `repair` fail, and the next one deletes the old pack without
+//!   writing its objects again.
 //! - A pack that `gc` has moved into the trash and cannot delete is deleted by the next `gc`. Until then it is
 //!   the last place where objects are looked for.
 //! - What is deleted and still has its name can be listed but not opened. [`Repository::list_packs`]

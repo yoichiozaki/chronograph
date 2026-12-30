@@ -4648,6 +4648,37 @@ fn many_commits_at_once_are_one_pack() {
     }
 }
 
+/// A clone copies a history once, however many refs point into it, and does not write a file for each of them.
+#[test]
+fn a_clone_writes_no_file_for_each_ref() {
+    if std::env::var_os("CHRONOGRAPH_TEST_PACKS").is_some() {
+        return;
+    }
+    let tmp = TempDir::new("pack-refs");
+    let line = line(200);
+    let origin = Repository::init(tmp.path("origin")).unwrap();
+    // The refs are copied in the order of their names, the newest commit first.
+    for (i, commit) in line.iter().rev().enumerate() {
+        let name = format!("r{i:03}");
+        origin.publish(&name, commit, None).unwrap();
+    }
+    let loose = |repo: &Repository| files(&repo.path().join("objects")).len();
+    let cloned = origin.clone_to(tmp.path("cloned")).unwrap();
+    assert!(loose(&cloned) <= 1, "{} files", loose(&cloned));
+    assert_eq!(packs::packs(cloned.path()).len(), 1);
+    assert_eq!(cloned.refs().unwrap(), origin.refs().unwrap());
+    assert_eq!(cloned.gc(&GcOptions::new()).unwrap().removed, []);
+
+    // What was there before the copy counts as stored now all the same.
+    let kept = Repository::init(tmp.path("kept")).unwrap();
+    let tip = line[199].commit_id();
+    kept.store(&line[199]).unwrap();
+    packs::set_time(kept.path(), tip, SystemTime::UNIX_EPOCH);
+    kept.fetch(&origin, "r000").unwrap();
+    assert_eq!(kept.gc(&GcOptions::new()).unwrap().removed, []);
+    assert_eq!(stored(&kept).len(), 200);
+}
+
 /// A pack that nobody may read, one of a later version, and one that is a link to nothing: every function
 /// that has to look into it says so, and none says that the commit is not there or looks for ever.
 #[test]

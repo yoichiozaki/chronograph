@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::time::SystemTime;
 
 use super::{
     COLLECTED_ATTEMPTS, CommitId, Links, Repository,
@@ -87,16 +88,27 @@ impl Repository {
         let id = remote
             .remote_ref(name)?
             .ok_or_else(|| Error::RefNotFound(name.into()))?;
-        self.receive(remote, id)?;
+        self.receive(remote, id, SystemTime::now())?;
         Ok(id)
     }
 
     /// Copies commit `id` with its history from `remote`. If it is here already, perhaps for long
-    /// and without a ref that reaches it, it counts as stored now.
-    fn receive<R: Remote + ?Sized>(&self, remote: &R, id: CommitId) -> Result<()> {
-        copying(remote, self, id, false, || match self.touch(id) {
-            Ok(false) => Err(self.not_stored(id)),
-            touched => touched.map(drop),
+    /// and without a ref that reaches it, it counts as stored now. If it has come in a pack since `begun`, it does
+    /// so without a file of its own.
+    fn receive<R: Remote + ?Sized>(
+        &self,
+        remote: &R,
+        id: CommitId,
+        begun: SystemTime,
+    ) -> Result<()> {
+        copying(remote, self, id, false, || {
+            if self.secure(id)? && self.is_packed_since(id, begun)? {
+                return Ok(());
+            }
+            match self.touch(id) {
+                Ok(false) => Err(self.not_stored(id)),
+                touched => touched.map(drop),
+            }
         })
     }
 
@@ -162,8 +174,9 @@ impl Repository {
         remote: &R,
         refs: Vec<(String, CommitId)>,
     ) -> Result<()> {
+        let begun = SystemTime::now();
         for &(_, id) in &refs {
-            self.receive(remote, id)?;
+            self.receive(remote, id, begun)?;
         }
         let mut new = Vec::new();
         for (name, id) in &refs {

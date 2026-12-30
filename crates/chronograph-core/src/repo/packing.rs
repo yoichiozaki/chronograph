@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use super::files::{LockFile, deleting, io_error, no_directory, read_retrying, retrying, sync_dir};
@@ -20,7 +21,7 @@ use super::object::{links_in, read_header, sha256};
 use super::objects::{cyclic, oldest_first};
 use super::pack::{Entry, Pack, copies_in, is_damage};
 use super::{CommitId, Repository};
-use crate::cancel::Aside;
+use crate::cancel::{self, Aside};
 use crate::error::Result;
 
 /// What [`Repository::pack`] leaves as it is.
@@ -73,16 +74,38 @@ pub struct PackReport {
     pub packs: usize,
 }
 
-/// The packs to join when `files` objects are packed: so many that every one that stays holds more objects
-/// than all smaller ones together. Then every pack is more than twice as large as the next but one, and an
-/// object is copied only when its pack becomes at least twice as large. A pack that is still there although
-/// another one has all its objects, because it could not be deleted, is joined with that one.
-fn to_join(packs: &[Pack], files: usize) -> Vec<&Pack> {
-    // One that is damaged is left to a repair.
+/// The packs that can be joined. One that is damaged is left to a repair.
+fn smallest_first(packs: &[Pack]) -> Vec<&Pack> {
     let mut packs: Vec<&Pack> = (packs.iter())
         .filter(|pack| !pack.trash && pack.damage().is_none())
         .collect();
     packs.sort_by_key(|pack| pack.len());
+    packs
+}
+
+/// The packs that are still there although another one says that it has all their objects with no earlier times,
+/// and that one: somebody has written them anew and could not delete them.
+fn left_over(packs: &[Pack]) -> Vec<(&Pack, &Pack)> {
+    let packs = smallest_first(packs);
+    let left = packs.iter().enumerate().filter_map(|(i, &pack)| {
+        // (Of two that are equal, one stays.)
+        let mut larger = packs[i + 1..].iter();
+        let new = larger.find(|new| {
+            let is_there = |old: Entry| new.find(old.id).is_some_and(|at| at.time() >= old.time());
+            pack.entries().all(is_there)
+        })?;
+        Some((pack, *new))
+    });
+    left.collect()
+}
+
+/// The packs to join when `files` objects are packed: so many that every one that stays holds more objects
+/// than all smaller ones together. Then every pack is more than twice as large as the next but one, and an
+/// object is copied only when its pack becomes at least twice as large. `left_over` do not count. A pack whose
+/// objects are all in another one although it is not among them is joined with that one.
+fn to_join<'a>(packs: &'a [Pack], files: usize, left_over: &[&Pack]) -> Vec<&'a Pack> {
+    let mut packs = smallest_first(packs);
+    packs.retain(|pack| !left_over.iter().any(|left| std::ptr::eq(*left, *pack)));
     let (mut smaller, mut join) = (files, 0);
     for (i, pack) in packs.iter().enumerate() {
         if pack.len() <= smaller || packs[..i].iter().any(|small| pack.has_all_of(small)) {
@@ -103,6 +126,12 @@ struct Source {
     file: Option<SystemTime>,
     /// Its copies: which pack, and where.
     packed: Vec<(usize, Entry)>,
+}
+
+fn delete(pack: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    super::tests::may_delete(pack)?;
+    fs::remove_file(pack)
 }
 
 impl Repository {
@@ -174,8 +203,10 @@ impl Repository {
     /// Joins packs if there are too many and nobody holds the lock. If that fails, all is as well as before.
     pub(super) fn join_packs(&self) {
         let too_many = || {
-            self.current_packs()
-                .is_ok_and(|p| !to_join(&p, 0).is_empty())
+            self.current_packs().is_ok_and(|packs| {
+                let left: Vec<&Pack> = left_over(&packs).iter().map(|l| l.0).collect();
+                !to_join(&packs, 0, &left).is_empty()
+            })
         };
         if too_many()
             && let Ok(Some(lock)) = LockFile::acquire(self.root.join("gc.lock"), Duration::ZERO)
@@ -198,6 +229,35 @@ impl Repository {
         }
     }
 
+    /// The packs among `packs` that an earlier run has joined and could not delete. It tries that again, but
+    /// waits for nobody. Another pack holds all their objects intact.
+    fn delete_left_over<'a>(
+        &self,
+        packs: &'a [Pack],
+        held: &mut Held<'_>,
+    ) -> Result<Vec<&'a Pack>> {
+        let mut left = Vec::new();
+        for (pack, new) in left_over(packs) {
+            let is_intact = |old: Entry| {
+                cancel::check();
+                new.find(old.id)
+                    .is_some_and(|at| new.read_intact(at).is_some())
+            };
+            // (Otherwise the two are joined, which takes the intact copy of each object.)
+            if !pack.entries().all(is_intact) {
+                continue;
+            }
+            sync_dir(&self.packs_dir())?;
+            step("pack: delete");
+            held.check()?;
+            if delete(&pack.path).is_ok() {
+                observe(false, &pack.path);
+            }
+            left.push(pack);
+        }
+        Ok(left)
+    }
+
     /// Writes `files`, objects with the times of their files, and what is in the packs to be joined into a
     /// new pack, and then deletes them.
     fn pack_files(
@@ -206,7 +266,8 @@ impl Repository {
         held: &mut Held<'_>,
     ) -> Result<PackReport> {
         let packs = self.current_packs()?;
-        let joined = to_join(&packs, files.len());
+        let left_over = self.delete_left_over(&packs, held)?;
+        let joined = to_join(&packs, files.len(), &left_over);
         let mut report = PackReport::default();
         if !files.is_empty() || !joined.is_empty() {
             let (order, sources) = self.in_order(&files, &joined);
@@ -236,8 +297,8 @@ impl Repository {
                 for pack in &joined {
                     step("pack: delete");
                     held.check()?;
-                    // One that Windows does not delete now is joined with the new one the next time.
-                    if deleting(&pack.path, || fs::remove_file(&pack.path)).is_ok() {
+                    // One that Windows does not delete now is left over for the next time.
+                    if deleting(&pack.path, || delete(&pack.path)).is_ok() {
                         observe(false, &pack.path);
                     }
                 }
@@ -359,13 +420,16 @@ impl Repository {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{BTreeSet, HashSet};
     use std::path::PathBuf;
 
     use super::super::GcOptions;
     use super::super::gc::tests::*;
+    use super::super::objects::PACKED_AT_ONCE;
+    use super::super::tests::{TempDir, undeletable};
     use super::*;
     use crate::error::Error;
+    use crate::graph::Graph;
 
     const HOUR: Duration = Duration::from_secs(3600);
 
@@ -477,11 +541,13 @@ mod tests {
         let old = only_pack(&repo);
         let bytes = fs::read(&old).unwrap();
         assert_eq!(pack(&repo).unwrap().packs, 1);
+        let new = only_pack(&repo);
         fs::write(&old, bytes).unwrap();
         intact(&repo, &stored, "joined");
         assert_eq!(collect(&repo, HOUR).removed, []);
         let report = pack(&open(&repo)).unwrap();
-        assert_eq!((report.packed, report.joined, report.packs), (0, 2, 1));
+        assert_eq!((report.packed, report.joined, report.packs), (0, 0, 1));
+        assert_eq!(only_pack(&repo), new);
         intact(&repo, &stored, "joined");
         check(&repo, "joined");
 
@@ -520,6 +586,64 @@ mod tests {
         assert!(repo.stored(Repository::trash_path).unwrap().is_empty());
         assert_eq!(collect(&repo, HOUR).recent, 2); // With its parent.
         check(&repo, "packed");
+    }
+
+    /// What is in an old pack that somebody keeps from being deleted is not written again. When he lets it go, it
+    /// goes.
+    #[test]
+    fn a_pack_that_cannot_be_deleted_costs_nothing() {
+        let mut line = vec![Graph::directed().commit("root")];
+        while line.len() < 4 * PACKED_AT_ONCE {
+            let mut next = line[line.len() - 1].branch();
+            line.push(next.commit(&format!("{}", line.len())));
+        }
+        let tmp = TempDir::new("pack-kept");
+        let repo = Repository::init(&tmp.0).unwrap();
+        let names = || -> BTreeSet<PathBuf> {
+            let packs = open(&repo).current_packs().unwrap();
+            packs.iter().map(|pack| pack.path.clone()).collect()
+        };
+        let store = |n: usize| repo.store(&line[n * PACKED_AT_ONCE - 1]).unwrap();
+        store(1);
+        let old = only_pack(&repo);
+        let kept = fs::read(&old).unwrap();
+        undeletable(&old, || {
+            store(2); // Joined with the old one, which has the same size.
+            let joined = names();
+            assert_eq!(joined.len(), 2);
+            assert!(joined.contains(&old));
+            store(3);
+            let all = names();
+            assert_eq!(all.len(), 3);
+            assert!(all.is_superset(&joined), "nothing is written again");
+            for _ in 0..2 {
+                let report = pack(&repo).unwrap();
+                assert_eq!((report.packed, report.joined, report.packs), (0, 0, 3));
+                assert_eq!(names(), all);
+            }
+            intact(&repo, &outside(&repo), "kept");
+        });
+        assert_eq!(pack(&repo).unwrap().packs, 2);
+        let new = names();
+        assert!(!new.contains(&old));
+        intact(&repo, &outside(&repo), "deleted");
+
+        // If the other pack is damaged, the old one may have the last intact copy. So they are joined.
+        fs::write(&old, kept).unwrap();
+        let packs = open(&repo).current_packs().unwrap();
+        let root = line[0].commit_id();
+        let (pack_of_root, at) = copies_in(&packs, root)
+            .into_iter()
+            .find(|copy| copy.0.path != old)
+            .unwrap();
+        let bytes = pack_of_root.read(at).unwrap();
+        let mut damaged = fs::read(&pack_of_root.path).unwrap();
+        let place = damaged.windows(bytes.len()).position(|w| w == bytes);
+        damaged[place.unwrap() + bytes.len() - 1] ^= 1;
+        fs::write(&pack_of_root.path, damaged).unwrap();
+        assert_eq!(pack(&open(&repo)).unwrap().joined, 3);
+        assert!(open(&repo).verify(None).unwrap().is_ok());
+        assert!(open(&repo).load(store(3)).is_ok());
     }
 
     /// Somebody who has the old pack open as this library does is in nobody's way. Somebody who does not

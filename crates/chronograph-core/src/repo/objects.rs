@@ -177,7 +177,7 @@ impl Repository {
     /// Makes sure that a garbage collection will not delete commit `id` once the caller has built
     /// on it: stores what is in the trash again (see [`gc`]). `false` if the commit is not stored
     /// (any more).
-    fn secure(&self, id: CommitId) -> Result<bool> {
+    pub(super) fn secure(&self, id: CommitId) -> Result<bool> {
         for _ in 0..COLLECTED_ATTEMPTS {
             let Some(trashed) = self.trashed(id, None)? else {
                 break;
@@ -285,6 +285,15 @@ impl Repository {
             }
         }
         Ok(false)
+    }
+
+    /// Whether a pack outside of the trash says that commit `id` was stored between `begun` and now. (The clock of
+    /// a file system can be another one. Then this is `false`.)
+    pub(super) fn is_packed_since(&self, id: CommitId, begun: SystemTime) -> Result<bool> {
+        let packs = self.packs_with(id)?;
+        let since = begun..=SystemTime::now();
+        let mut copies = copies_in(&packs, id).into_iter();
+        Ok(copies.any(|(pack, at)| !pack.trash && since.contains(&at.time())))
     }
 
     /// Whether something that commit `id` links to is nowhere although the commit is there. A garbage
