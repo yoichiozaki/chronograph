@@ -31,8 +31,9 @@ vertices on every workload, ran on GitHub in one hour (run 52683125543: 360 proc
 [results](docs/performance.md#target-profile-a-million-vertices)).
 
 **Fifth round,** about packs, `https://`, checks of a server and plans: the mistakes about servers are corrected (memory that grew with every
-push, garbage collection, lost commits, `https://` that was slower than `http://` and lost numbers and exceptions). In work: #965 (packs after a
-loss), #966, #967 (commands), #968 (tokens with names), #969 (connections that stay open) and #970 (relationships by type).
+push, garbage collection, lost commits, `https://` that was slower than `http://` and lost numbers and exceptions). Done as well: #967
+(`serve --shapes` and other commands), #968 (tokens with names, the end of a process) and #970 (relationships by type). In work: #965 (packs
+after a loss), #966 (repairs in bulk) and #969 (connections that stay open).
 
 ## Beside other tools (2026-12-29)
 

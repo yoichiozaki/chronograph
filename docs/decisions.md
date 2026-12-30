@@ -4099,6 +4099,15 @@ order.
        checks, which is the price of a memory with a bound.
      - **The threads of a server know its check only by a weak reference.** A check is often a method of the object that has the server. With a
        plain reference the garbage collector could never tell that nobody else has the two, and the server would run for ever.
+     - **A check gets one object, not three arguments** (#968). So a later version can say more about a push, as this one began to say who
+       pushes, without a new signature for everybody.
+     - **Users are tokens with names.** The client sends no name, which it could make up. There are no passwords, groups or rules on the server: what
+       somebody may do is said by the check, in code that its owner can read.
+     - **A shapes file that imports something else is an error for `serve`, and a warning for `merge`** (#967). In a merge somebody looks at the result.
+       Nobody looks at a server, whose check would let more pass than its author wanted.
+     - **The end of a process waits for running checks,** as Python waits for its threads. Before 3.14, Python ends a thread by force that takes the
+       interpreter too late, and frames of Rust do not survive that. Daemon threads in an `https://` request are not waited for: each of their
+       calls into Python takes a tenth of a second at most, and the next one is refused.
      - **Only a judgment refuses.** A `ValueError` or an error of the library about the graph is one, and its text goes to the client. Everything else that
        a check raises is a mistake of the server's owner: the ref stays, the text stays on the server, and the client learns
        only that the check failed.
@@ -4116,5 +4125,9 @@ order.
      - **Datalog plans twice:** first by the bound columns, which says whether a rule can be evaluated at all, and then by the sizes of what is there. Updates
        keep the plans of the last full evaluation, so their work stays the same whoever asks. `max_work` and `stats["work"]` are exact for a
        version of the library, and can change with the next one.
+     - **Cypher has its own index of types** (#970). A type is the attribute `type` of an edge, and a predicate of SPARQL is the key of a parallel edge, so
+       one index cannot serve both. It is made and moved by the same code as those of labels and values.
+     - **A trail is a link to the one before it,** with a hash and a jump back, so that matches of any length compare and hash in no time and share
+       what they have in common. A list for each match is simpler, and takes the square of the length.
      - **Histories have the dynamic policy.** The conservative one is there for an index that somebody keeps, whose updates never cost more than a
        rebuild. Nobody keeps the index of a history, and the answer is the same.

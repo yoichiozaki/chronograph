@@ -1,7 +1,7 @@
 //! Connections with TLS, which the modules ``socket`` and ``ssl`` of Python make.
 
 use std::io::{self, Read, Write};
-use std::net::SocketAddr;
+use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use chronograph_core as core;
@@ -48,11 +48,20 @@ impl Tls {
 
 impl Connector for Tls {
     fn connect(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn Connection>> {
-        let socket = (self.tcp).open_with((host, port), |address| {
-            attached(|py| Ok(open(py, address, timeout)?.unbind()))
+        // Without the interpreter, so that the end of the process does not wait for an address that is silent.
+        let (stream, family) = self.tcp.open_with((host, port), |address| {
+            let stream = TcpStream::connect_timeout(&address, timeout)?;
+            // (Without it, requests only take longer.)
+            let _ = stream.set_nodelay(true);
+            let family = if address.is_ipv6() {
+                "AF_INET6"
+            } else {
+                "AF_INET"
+            };
+            Ok((stream, family))
         })?;
         let secure = attached(|py| {
-            let socket = socket.bind(py);
+            let socket = adopt(py, stream, family)?;
             // Certificates have no dot behind the name, which only tells resolvers that it is complete.
             let name = host.strip_suffix('.').unwrap_or(host);
             let options = PyDict::new(py);
@@ -60,53 +69,55 @@ impl Connector for Tls {
             // An answer that is cut off must not look complete.
             options.set_item("suppress_ragged_eofs", false)?;
             options.set_item("do_handshake_on_connect", false)?;
-            let wrapped =
-                self.context
-                    .bind(py)
-                    .call_method("wrap_socket", (socket,), Some(&options));
-            match wrapped {
+            let context = self.context.bind(py);
+            match context.call_method("wrap_socket", (&socket,), Some(&options)) {
                 Ok(secure) => Ok(secure.unbind()),
                 Err(e) => {
                     socket.call_method0("close")?;
                     Err(e)
                 }
             }
-        })?;
+        })
+        .map_err(gone)?;
         let mut secure = Secure {
             socket: Some(secure),
             wait: timeout,
             slice: None,
         };
-        let shaken = secure.patiently(|socket| socket.call_method0("do_handshake").map(drop));
-        shaken.map_err(|e| match e.kind() {
-            // The other side is gone already.
-            io::ErrorKind::NotConnected => {
-                let why = "the connection was closed before the TLS handshake";
-                io::Error::new(io::ErrorKind::ConnectionReset, why)
-            }
-            _ => e,
-        })?;
+        secure
+            .patiently(|socket| socket.call_method0("do_handshake").map(drop))
+            .map_err(gone)?;
         Ok(Box::new(secure))
     }
 }
 
-/// A ``socket.socket`` that is connected to `address`. It waits as long as `timeout` for anything else, too.
-fn open(py: Python<'_>, address: SocketAddr, timeout: Duration) -> PyResult<Bound<'_, PyAny>> {
+/// The error for a connection that the other side has closed or reset before the handshake: then it has no name any
+/// more, or, on macOS, no options.
+fn gone(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::NotConnected | io::ErrorKind::InvalidInput => {
+            let why = "the connection was closed before the TLS handshake";
+            io::Error::new(io::ErrorKind::ConnectionReset, why)
+        }
+        _ => e,
+    }
+}
+
+/// `stream` as a ``socket.socket``, which closes it.
+fn adopt<'py>(py: Python<'py>, stream: TcpStream, family: &str) -> PyResult<Bound<'py, PyAny>> {
     let module = py.import("socket")?;
-    let host = match address {
-        SocketAddr::V6(a) if a.scope_id() != 0 => format!("{}%{}", a.ip(), a.scope_id()),
-        _ => address.ip().to_string(),
-    };
-    let target = ((host, address.port()), limit(timeout));
-    let socket = module.call_method1("create_connection", target)?;
-    // As for connections without TLS: without it, requests only take longer.
-    let option = (
-        module.getattr("IPPROTO_TCP")?,
-        module.getattr("TCP_NODELAY")?,
-        1,
-    );
-    let _ = socket.call_method1("setsockopt", option);
-    Ok(socket)
+    let options = PyDict::new(py);
+    // All three are given: to ask the system for them is an error on macOS if the connection has been reset.
+    options.set_item("family", module.getattr(family)?)?;
+    options.set_item("type", module.getattr("SOCK_STREAM")?)?;
+    options.set_item("proto", module.getattr("IPPROTO_TCP")?)?;
+    // (If the new object fails to take it, for example because a hook forbids sockets, it stays open.)
+    #[cfg(unix)]
+    let handle = std::os::fd::IntoRawFd::into_raw_fd(stream);
+    #[cfg(windows)]
+    let handle = std::os::windows::io::IntoRawSocket::into_raw_socket(stream);
+    options.set_item("fileno", handle)?;
+    module.getattr("socket")?.call((), Some(&options))
 }
 
 /// A connected ``ssl.SSLSocket``.
@@ -190,11 +201,6 @@ impl Drop for Secure {
             let _ = attached(|py| socket.bind(py).call_method0("close").map(drop));
         }
     }
-}
-
-/// Seconds for ``settimeout``, which refuses very long times.
-fn limit(wait: Duration) -> f64 {
-    wait.as_secs_f64().min(1e6)
 }
 
 /// Runs code of Python in the middle of a computation. It can run signal handlers, too.

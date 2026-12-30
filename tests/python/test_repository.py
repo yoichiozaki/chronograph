@@ -1715,25 +1715,6 @@ class Https(RepoTest):
         thread.join(60)
         self.assertEqual(seen, [Stop])
 
-    def test_the_address_that_has_answered_is_the_first_next_time(self) -> None:
-        proxy, connect = self.proxy(), socket.create_connection
-        port = proxy.server_address[1]
-        tried: list[str] = []
-
-        def recorded(address: tuple[str, int], *rest: Any) -> socket.socket:
-            if address[1] == port:
-                tried.append(address[0])
-            return connect(address, *rest)
-
-        remote = self.remote(proxy)
-        with mock.patch.object(socket, "create_connection", recorded):
-            remote.refs()
-            # (Where "localhost" has two addresses, ::1 has not answered.)
-            self.assertEqual(tried[-1], "127.0.0.1")
-            tried.clear()
-            remote.refs()
-        self.assertEqual(tried, ["127.0.0.1"])
-
     def test_arguments(self) -> None:
         context = ssl.create_default_context()
         with self.assertRaisesRegex(cg.InvalidValueError, "context is for https://"):
@@ -1826,15 +1807,26 @@ class Https(RepoTest):
             with self.subTest(silent=silent, end=end):
                 proxy = self.proxy()
                 proxy.silent = silent
-                argv = [sys.executable, "-c", textwrap.dedent(code) + SLOW_END + end, proxy.url]
+                argv = [*PYTHON, "-c", textwrap.dedent(code) + SLOW_END + end, proxy.url]
                 pipe = subprocess.PIPE
-                with subprocess.Popen(argv, stdin=pipe, stdout=pipe, stderr=pipe, text=True) as child:
+                with subprocess.Popen(argv, stdin=pipe, stdout=pipe, stderr=pipe, encoding="utf-8") as child:
                     try:
                         self.assertTrue(proxy.reached.wait(60))
                         _, err = child.communicate("now\n", timeout=60)
                         self.assertEqual(child.returncode, status, err)
                     finally:
                         child.kill()
+
+    def test_the_end_of_a_process_does_not_wait_for_an_address(self) -> None:
+        code = """
+            import threading, time, chronograph
+            remote = chronograph.RemoteRepository("https://192.0.2.1", timeout=600)  # nobody has this address
+            threading.Thread(target=remote.refs, daemon=True).start()
+            time.sleep(0.5)
+        """
+        argv = [*PYTHON, "-c", textwrap.dedent(code)]
+        ended = subprocess.run(argv, capture_output=True, encoding="utf-8", timeout=60, check=False)
+        self.assertEqual(ended.returncode, 0, ended.stderr)
 
     def test_a_signal_ends_the_silence(self) -> None:
         code = """
@@ -1856,7 +1848,7 @@ class Https(RepoTest):
             with self.subTest(silent=silent):
                 proxy = self.proxy()
                 proxy.silent = silent
-                argv = [sys.executable, "-c", textwrap.dedent(code), proxy.url]
+                argv = [*PYTHON, "-c", textwrap.dedent(code), proxy.url]
                 with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
                     try:
                         self.assertTrue(proxy.reached.wait(60))
@@ -2003,11 +1995,11 @@ class CheckedPushes(RepoTest):
                 program = textwrap.dedent(code).replace("PAUSE", pause) + SLOW_END + end
                 with (
                     subprocess.Popen(
-                        [sys.executable, "-c", program, str(origin.path)],
+                        [*PYTHON, "-c", program, str(origin.path)],
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
-                        text=True,
+                        encoding="utf-8",
                     ) as child,
                     ThreadPoolExecutor(1) as pool,
                 ):

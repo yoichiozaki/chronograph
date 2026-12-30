@@ -7,6 +7,7 @@ from __future__ import annotations
 import array
 import datetime
 import decimal
+import functools
 import hashlib
 import itertools
 import logging
@@ -392,11 +393,11 @@ class Mapping(unittest.TestCase):
                     version = work.commit()
                 if rng.random() < 0.1:
                     version = version.without_history()
-                expected = told(lambda version=version: rdf.serialize(version, "nquads"))
-                self.assertEqual(told(lambda version=version: _rdf_check(version)), expected)
+                expected = told(functools.partial(rdf.serialize, version, "nquads"))
+                self.assertEqual(told(functools.partial(_rdf_check, version)), expected)
                 if held is not None:
                     followed += 1
-                    asked = told(lambda version=version, held=held: _rdf_check(version, held))
+                    asked = told(functools.partial(_rdf_check, version, held))
                     self.assertEqual(asked, expected, seed)
                 if expected is None:
                     held = version
@@ -418,9 +419,9 @@ class Mapping(unittest.TestCase):
             self.assertTrue(any(why in message for message in messages), why)
         for other in (cg.Graph(multigraph=True, directed=False), cg.Graph()):
             version = other.commit()
-            expected = told(lambda version=version: rdf.serialize(version, "nquads"))
+            expected = told(functools.partial(rdf.serialize, version, "nquads"))
             self.assertIsNotNone(expected)
-            self.assertEqual(told(lambda version=version: _rdf_check(version)), expected)
+            self.assertEqual(told(functools.partial(_rdf_check, version)), expected)
 
     def test_load_into_commits_the_triple_level_change(self) -> None:
         common = f'PREFIX : <{EX}>\n:flu :label "Influenza"@en ; :causedBy :virus ; :sub [ :q 1 ] .\n'

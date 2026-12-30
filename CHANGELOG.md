@@ -1359,6 +1359,20 @@ Versioned knowledge graphs, live queries and exact optimization
   best one. Datalog looks up the smallest relation first, and `datalog_explain` shows how each rule is evaluated
   ([guide](docs/slow-queries.md#the-rules-of-a-datalog-program), #961).
 - **JSON-LD** is read faster, with fewer copies of contexts, keywords and strings.
+- **Relationships found by their type**: `MATCH (a)-[:RARE]->(b)` begins with the relationships of that type if they are fewer than what any
+  other start would try: 1 candidate instead of 5,001 for one among 5,000 ([guide](docs/slow-queries.md#a-type-that-few-relationships-have), #970). The matches of a standing
+  query with variable lengths share the beginnings of their trails, and so do the paths of `RETURN p`: a chain of 12,000 relationships takes 13
+  instead of 300 MB.
+- **Who pushes**: `Repository.serve(tokens={"ann": ..., "build": ...})` gives each user a token of their own, and the check of a server gets one
+  argument, a `Push` with `name`, `held`, `pushed` and `user`, so it can say who may push where. In Rust, `ServerOptions::with_user`
+  ([recipe](docs/recipes.md#several-teams-one-server), #968).
+- **The end of a process** waits for the checks of a server that are running. Before Python 3.14, a process that ended during one, or while a
+  daemon thread was in an `https://` request, could abort (#968).
+- **`serve --shapes` follows the change**: a push takes the time of what it changes, not that of the whole graph. `--shapes-import`, `--contexts`,
+  `--format` and `--base` are there as for `merge`, a missing import is an error before the server listens, and each refusal is a line on the
+  standard error. `clone`, `push`, `fetch`, `pull` and `repair` have `--cert` and `--key` for a server that asks who the client is; `verify --commit`,
+  `gc --keep` and `log --after` take a ref, too; Ctrl+C ends a command without a traceback; and options for a URL are errors for a path.
+  `merge --shapes` refuses snapshot files with weights or attributes of nodes, which are no RDF (#967).
 - **`https://` for repositories**: `RemoteRepository` and the commands take `https://` URLs, so a server behind a proxy with TLS can be
   reached without a tunnel. In Python the connection is one of the `ssl` module, which checks the certificate and the name before
   anything is sent (`context=`, and `--ca-file FILE` for an authority of your own). In Rust, `RemoteRepository::with_connector` takes the
