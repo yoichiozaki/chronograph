@@ -135,6 +135,12 @@ pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
     }
 }
 
+/// Whether a subquery is in `e`.
+pub(crate) fn has_subquery(e: &Expr) -> bool {
+    matches!(e, Expr::Exists(..) | Expr::Count(..) | Expr::Collect(..))
+        || children(e).into_iter().any(has_subquery)
+}
+
 /// The direct subexpressions of `e`, each with the variable that `e` binds in it: the condition
 /// and the result of a comprehension or quantifier see its variable, its list does not.
 pub(crate) fn parts(e: &Expr) -> Vec<(Option<&str>, &Expr)> {

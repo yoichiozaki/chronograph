@@ -3,27 +3,16 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use super::super::analysis::{DEGREES, children, free_vars};
 use super::super::exec::Segment;
 use super::super::matcher::{Condition, EndFirst, NamedPath, Step};
 use super::super::syntax::{BinOp, Expr, NodePat, RelPat};
-use super::super::update::WEIGHT;
 use super::super::value::Slots;
 use super::{Access, Hop, Lookup, Operand, Subject, Target, Via};
 use crate::attrs::Value;
 use crate::lookup::Kind;
 
-/// What is known of the value of an expression before it is evaluated, if evaluating it cannot
-/// fail.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Sure {
-    /// A boolean or null.
-    Truth,
-    Any,
-}
-
 /// Whether a slot is bound at some point of a clause.
-type Known<'k> = &'k dyn Fn(usize) -> bool;
+pub(super) type Known<'k> = &'k dyn Fn(usize) -> bool;
 
 /// What is planned for one step.
 #[derive(Default)]
@@ -373,114 +362,6 @@ impl Planner<'_> {
                 break;
             }
             out.extend(found);
-        }
-    }
-
-    /// Whether the checks of a node cannot fail, when they are made with the slots `known` bound.
-    fn sure_node(&self, pat: &NodePat, conditions: &[Condition<'_>], known: Known<'_>) -> bool {
-        self.sure_props(pat, known) && conditions.iter().all(|c| self.sure_condition(c))
-    }
-
-    fn sure_props(&self, pat: &NodePat, known: Known<'_>) -> bool {
-        pat.props.iter().all(|(_, e)| self.sure_prop(e, known))
-    }
-
-    fn sure_rel(&self, rel: &RelPat, known: Known<'_>) -> bool {
-        let mut props = rel.props.iter();
-        props.all(|(key, e)| self.sure_prop(e, known) && !(self.weights && key == WEIGHT))
-    }
-
-    /// Whether evaluating the value of a property in a pattern cannot fail. (Unlike a condition, it
-    /// may read variables that are not bound yet, which is an error.)
-    fn sure_prop(&self, e: &Expr, known: Known<'_>) -> bool {
-        self.readable(e, known) && self.sure(e).is_some()
-    }
-
-    fn readable(&self, e: &Expr, known: Known<'_>) -> bool {
-        let mut bound = true;
-        free_vars(e, self.imports, &mut |v| {
-            bound &= self.slots.get(v).is_some_and(|&s| known(s));
-        });
-        bound
-    }
-
-    /// Whether checking `c` cannot raise an error.
-    pub(crate) fn sure_condition(&self, c: &Condition<'_>) -> bool {
-        match c {
-            Condition::True(e) => self.sure(e) == Some(Sure::Truth),
-            Condition::Related(a, _, b) => self.sure(a).is_some() && self.sure(b).is_some(),
-        }
-    }
-
-    /// Whether evaluating `e` cannot raise an error, whatever the graph holds, and what it gives
-    /// (`None` also if that is only not obvious).
-    fn sure(&self, e: &Expr) -> Option<Sure> {
-        let truth = |ok: bool| ok.then_some(Sure::Truth);
-        let of_value = |v: &Value| match v {
-            Value::Bool(_) | Value::Null => Sure::Truth,
-            _ => Sure::Any,
-        };
-        let kind = |x: &Expr| match x {
-            Expr::Var(v) => self.seg.kind(v),
-            _ => None,
-        };
-        match e {
-            Expr::Lit(v) => Some(of_value(v)),
-            Expr::Null => Some(Sure::Truth),
-            Expr::Param(name) => self.params.get(name).map(of_value),
-            Expr::Var(_) => Some(Sure::Any),
-            Expr::List(_) | Expr::Map(_) => {
-                let mut items = children(e).into_iter();
-                let sure = items.all(|x| self.sure(x).is_some());
-                sure.then_some(Sure::Any)
-            }
-            Expr::Prop(x, _) => matches!(kind(x)?, "node" | "relationship").then_some(Sure::Any),
-            Expr::Not(x) => truth(self.sure(x)? == Sure::Truth),
-            Expr::IsNull(x, _) => truth(self.sure(x).is_some()),
-            Expr::HasLabels(x, _) => truth(matches!(kind(x)?, "node" | "relationship")),
-            Expr::Compare(first, rest) => {
-                let mut operands = std::iter::once(&**first).chain(rest.iter().map(|(_, x)| x));
-                truth(operands.all(|x| self.sure(x).is_some()))
-            }
-            Expr::Chain(first, rest) => {
-                let mut value = self.sure(first)?;
-                for (op, x) in rest {
-                    let operand = self.sure(x);
-                    let ok = match op {
-                        BinOp::And | BinOp::Or | BinOp::Xor => {
-                            value == Sure::Truth && operand == Some(Sure::Truth)
-                        }
-                        BinOp::In(_) => self.sure_list(x),
-                        BinOp::StartsWith | BinOp::EndsWith | BinOp::Contains => operand.is_some(),
-                        _ => false,
-                    };
-                    value = truth(ok)?;
-                }
-                Some(value)
-            }
-            Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
-                ("id", [x]) => matches!(kind(x)?, "node" | "relationship").then_some(Sure::Any),
-                (name, [x]) if name == "labels" || DEGREES.contains(&name) => {
-                    (kind(x)? == "node").then_some(Sure::Any)
-                }
-                ("type" | "startnode" | "endnode", [x]) => {
-                    (kind(x)? == "relationship").then_some(Sure::Any)
-                }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// Whether `e` is sure to be a list or null.
-    fn sure_list(&self, e: &Expr) -> bool {
-        match e {
-            Expr::Null => true,
-            Expr::List(items) => items.iter().all(|x| matches!(x, Expr::Lit(_) | Expr::Null)),
-            Expr::Param(name) => {
-                matches!(self.params.get(name), Some(Value::List(_) | Value::Null))
-            }
-            _ => false,
         }
     }
 }

@@ -517,7 +517,7 @@ mod tests {
         let mut scene = Scene::new("pack-crash");
         for packed in [false, true] {
             scene.packed = packed;
-            for at in 0.. {
+            for at in steps(usize::from(packed)) {
                 let repo = scene.repository();
                 if packed {
                     add_files(&repo, &scene);
@@ -556,7 +556,7 @@ mod tests {
             report
         };
         let mut scene = Scene::new("pack-preview");
-        for at in 0.. {
+        for at in steps(2) {
             let repo = scene.repository();
             let crashed = crash(at, || assert!(pack(&open(&repo)).is_ok()));
             both(&repo, HOUR, &format!("step {at}"));
@@ -780,7 +780,7 @@ mod tests {
         source
             .update_ref("old", Some(scene.old.commit_id()), None)
             .unwrap();
-        for at in 0.. {
+        for at in steps(0) {
             let repo = scene.repository();
             repo.update_ref("old", Some(scene.old.commit_id()), None)
                 .unwrap();

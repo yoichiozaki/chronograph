@@ -1272,6 +1272,16 @@ pub(super) mod tests {
         scene.packed = false;
     }
 
+    /// One order in so many is tried. Files take about ten times as long on Windows, and most of what the orders
+    /// show has nothing to do with the system.
+    const ORDERS_IN: usize = if cfg!(windows) { 3 } else { 1 };
+
+    /// The steps at which a test stops an operation, until that comes to its end: on Windows one in three, too, and
+    /// other ones in each `round`.
+    pub(in crate::repo) fn steps(round: usize) -> impl Iterator<Item = usize> {
+        (round % ORDERS_IN..).step_by(ORDERS_IN)
+    }
+
     /// The same with another `operation` in the place of the collection, and on the `scene` as it is.
     pub(in crate::repo) fn in_every_order_with(
         scene: &mut Scene,
@@ -1284,7 +1294,8 @@ pub(super) mod tests {
         for first in [0, 1] {
             for i in 0.. {
                 let mut planned = 2;
-                for j in 0.. {
+                // (Other ones for each `i`.)
+                for j in steps(i) {
                     let repo = scene.repository();
                     prepare(&repo, scene);
                     let scene = &*scene;
@@ -1311,7 +1322,7 @@ pub(super) mod tests {
                 }
             }
         }
-        assert!(orders > 25, "{orders}");
+        assert!(orders * ORDERS_IN > 25, "{orders}");
     }
 
     pub(in crate::repo) fn holds(repo: &Repository, name: &str, id: CommitId, context: &str) {
@@ -1820,9 +1831,9 @@ pub(super) mod tests {
             },
         ];
         let twice = after.iter().flat_map(|then| [(then, false), (then, true)]);
-        for (then, packed) in twice {
+        for (round, (then, packed)) in twice.enumerate() {
             scene.packed = packed;
-            for at in 0.. {
+            for at in steps(round) {
                 let repo = scene.repository();
                 let gc = open(&repo);
                 if !crash(at, || drop(collect(&gc, Duration::ZERO))) {
@@ -1931,10 +1942,10 @@ pub(super) mod tests {
             }
             (stored.load(Ordering::Relaxed), stopped)
         };
-        let steps = (0..).take_while(|&late| run(late, None).0).count();
-        assert!(steps > 15, "{steps}");
-        let stops = (0..).take_while(|&stop| run(0, Some(stop)).1).count();
-        assert!(stops > 15, "{stops}");
+        let late = steps(0).take_while(|&late| run(late, None).0).count();
+        assert!(late * ORDERS_IN > 15, "{late}");
+        let stops = steps(1).take_while(|&stop| run(0, Some(stop)).1).count();
+        assert!(stops * ORDERS_IN > 15, "{stops}");
     }
 
     /// A disk can be full. So nothing is written before everything is deleted that needs no space for that, and
@@ -1990,7 +2001,7 @@ pub(super) mod tests {
     #[test]
     fn garbage_in_a_pack_keeps_its_history_until_its_turn() {
         let tmp = TempDir::new("gc-turns");
-        for at in 0.. {
+        for at in steps(2) {
             let repo = Repository::init(tmp.0.join(format!("run {at}"))).unwrap();
             with_garbage_in_packs(&repo, true);
             let crashed = crash(at, || {

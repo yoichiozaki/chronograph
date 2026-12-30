@@ -14,8 +14,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::analysis::{
-    check_functions, children, free_vars, has_aggregate, is_aggregate, mentioned, mentioned_in,
-    missing_param, no_aggregates, parts, to_columns, ungrouped,
+    check_functions, children, free_vars, has_aggregate, has_subquery, is_aggregate, mentioned,
+    mentioned_in, missing_param, no_aggregates, parts, to_columns, ungrouped,
 };
 use super::eval::{Cx, Members, Scope};
 use super::explain::Trace;
@@ -1262,6 +1262,16 @@ impl<'q> Planner<'q, '_> {
                 None => before.push(condition),
                 Some(step) => after[step].push(condition),
             }
+        }
+        // A subquery takes the longest. So it waits for the checks behind it, as far as none of them can fail.
+        let asks = |c: &Condition<'_>| match c {
+            Condition::True(e) => has_subquery(e),
+            Condition::Related(a, _, b) => has_subquery(a) || has_subquery(b),
+        };
+        for conditions in after.iter_mut().chain([&mut before]) {
+            let sure = |c: &Condition<'_>| planner.sure_condition(c);
+            let runs = conditions.chunk_by_mut(|a, b| sure(a) && sure(b));
+            runs.for_each(|run| run.sort_by_key(asks));
         }
         planner.plan(&mut steps, &after);
         let binds = bound..layout.width();

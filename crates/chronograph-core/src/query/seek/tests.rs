@@ -364,7 +364,15 @@ impl Writer {
         let key = self.rng.pick(&KEYS);
         let (x, y) = (self.operand(), self.operand());
         let label = self.rng.pick(&LABELS);
-        match self.rng.below(35) {
+        match self.rng.below(39) {
+            35 | 36 => self.subquery(a),
+            37 => format!("coalesce({a}.{key}, {x}) = {y}"),
+            38 => match self.rng.below(3) {
+                0 => format!("CASE {a}.{key} WHEN {x} THEN {a}:{label} ELSE {y} IS NULL END"),
+                1 => format!("any(i IN $list WHERE i = {a}.{key})"),
+                // The name is that of a number here, which has no properties.
+                _ => format!("none({a} IN [1, {a}] WHERE {a}.{key} = {x})"),
+            },
             30 => format!("({a}.{key} = {x} OR {a}.{key} = {y})"),
             31 => format!("({a}.{key} IN $list OR ({x} = {a}.{key} OR {a}.{key} IN [{y}]))"),
             32 => format!("(id({a}) = 'n1' OR id({a}) IN ['n5', {x}])"),
@@ -396,6 +404,32 @@ impl Writer {
             21 => format!("{a}.{key} + 1 > 1"),
             22 => format!("{a}.{key}"),
             _ => format!("exists(({a})-->(:{label}))"),
+        }
+    }
+
+    /// A condition with a subquery. Some raise an error, on the way or at the end of their patterns, or because a
+    /// variable from outside is no node.
+    fn subquery(&mut self, a: &str) -> String {
+        let (x, key) = (self.operand(), self.rng.pick(&KEYS));
+        let (types, label) = (self.rng.pick(&["", ":T", ":T|S"]), self.rng.pick(&LABELS));
+        let other = match self.values.last().filter(|_| self.rng.below(3) == 0) {
+            Some(value) => value.clone(),
+            None => self.node().unwrap_or_default(),
+        };
+        match self.rng.below(10) {
+            0 => format!("NOT ({a})-[{types}]->()"),
+            1 => format!("({a})-[{types}]-({other})"),
+            2 => format!("EXISTS {{ ({a})-->(q {{{key}: {x}}}) }}"),
+            3 => format!("EXISTS {{ ({a})-[{types}]-(q:{label}) WHERE q.{key} > {x} }}"),
+            4 => format!("EXISTS {{ ({a})-[{types}]->(q) WHERE q.{key} + 1 > 1 }}"),
+            5 => format!("COUNT {{ (q)-[t{types}]->({a}) WHERE t.w = 1 AND q.x = {a}.{key} }} > 0"),
+            6 => format!("NOT EXISTS {{ ({a})-->(q)-[{types}]-({other}) }}"),
+            7 => format!("size([({a})-[{types}]-(q) WHERE q:{label} | q.{key}]) < 2"),
+            8 => format!("COUNT {{ MATCH ({a})-->(q) RETURN 1 / q.{key} AS i }} >= 1"),
+            _ => format!(
+                "EXISTS {{ MATCH ({a})-[t{types}]->(q) WHERE startNode(t).{key} = q.{key} RETURN q \
+                 UNION MATCH (q:{label}) WHERE q.{key} = {x} RETURN q }}"
+            ),
         }
     }
 

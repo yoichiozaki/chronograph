@@ -436,7 +436,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 350 new mutation controls (402 in all), each caught by a named test, and
+- **Verification in 0.5**: 351 new mutation controls (403 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -1375,7 +1375,8 @@ Versioned knowledge graphs, live queries and exact optimization
   each version, and a subquery ends as soon as the standing query has done all the work that it may.
 - **Subqueries of Cypher**: `COUNT { ... } >= 3` stops at the third match, and like `EXISTS` raises no error of a match that it does not need.
   `EXISTS { ... }` and `COUNT { ... }` take several queries with `UNION`. A subquery is searched from the variable that it takes from outside, also if a
-  condition compares with that (`COUNT { (q)-[:KNOWS]->(p) WHERE q.age > p.age }`). A pattern that leads to a null ends at once. A Datalog index
+  condition compares with that (`COUNT { (q)-[:KNOWS]->(p) WHERE q.age > p.age }`). A pattern predicate or a subquery that can raise no error keeps
+  no condition beside it from being looked up or followed, and what is cheaper to check is checked first. A pattern that leads to a null ends at once. A Datalog index
   plans a rule again when what the rule reads has 8 times the facts of before, or an eighth, so an index that began on an empty graph does not
   keep its guesses. The JavaScript wrapper has `sparqlExplain`, `sparqlReadResults`, `datalogExplain`, `datalogHistory` and `ontologyHistory` (#978).
 - **`max_rows` counts the same every time**: a search that begins behind a relationship of variable length left out trails that count. So the same query on the same version

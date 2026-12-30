@@ -5306,8 +5306,11 @@ fn processes_store_pack_and_collect_at_once() {
 /// The example in `docs/format.md` ("Packs"), read by the reader of these tests and by the library.
 #[test]
 fn the_pack_of_the_documentation() {
-    let page = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/format.md");
-    let page = std::fs::read_to_string(page).unwrap();
+    let docs = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs"));
+    if !docs.is_dir() {
+        return; // The published crate has no documentation beside it.
+    }
+    let page = std::fs::read_to_string(docs.join("format.md")).unwrap();
     let block = page.split("```text").find(|b| b.contains("\"CHRPACK\""));
     let block = block.unwrap().split("```").next().unwrap();
     let is_byte = |word: &&str| word.len() == 2 && word.bytes().all(|b| b.is_ascii_hexdigit());

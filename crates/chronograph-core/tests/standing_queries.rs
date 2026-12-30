@@ -1997,6 +1997,104 @@ fn a_subquery_is_searched_from_its_variables_from_outside() {
     );
 }
 
+/// Neither a pattern predicate nor a property of a node that is bound can raise an error. So both are searched and
+/// followed like conditions, whichever end a pattern begins with.
+#[test]
+fn a_predicate_or_a_property_of_a_bound_node_hides_no_lookup() {
+    let town = |n: usize| {
+        let mut g = people(n);
+        for i in 0..n {
+            g.set_node_attr(&format!("p{i}"), "age", (i / 10) as i64)
+                .unwrap();
+        }
+        for i in (0..n).step_by(3) {
+            let (a, b) = (format!("p{i}"), format!("p{}", (i + 40) % n));
+            g.add_edge(&a, &b, 1).unwrap();
+            g.set_edge_attr(&a, &b, "type", "LIKES").unwrap();
+        }
+        g
+    };
+    for text in [
+        "MATCH (a:Person) MATCH (c:Person)-[:KNOWS]->(a) WHERE NOT (c)-[:LIKES]->() RETURN a, c",
+        "MATCH (a:Person)-[:LIKES]->(b), (c:Person)-[:KNOWS]->(b) WHERE NOT (c)-[:LIKES]->() RETURN a, c",
+        "MATCH (c:Person)-[:KNOWS]->(a) WHERE EXISTS { (c)-[r:LIKES]->(d) WHERE type(r) <> 'X' AND d.age > c.age } \
+         RETURN a, c",
+        "MATCH (a:Person) MATCH (c:Person)-[:KNOWS]->(a) WHERE coalesce(c.age, 0) > 1 \
+         AND any(x IN [1, 2, 3] WHERE x = c.age) AND CASE WHEN c.age = 3 THEN c:Person ELSE c:City END RETURN a, c",
+        "MATCH (r)-[:KNOWS]->(q), (p:Person {age: r.age})-[:KNOWS]->(r) RETURN p, q",
+        "MATCH (p:Person) MATCH (q:Person {age: p.age})-[:KNOWS]->(p) RETURN p, q",
+        "MATCH (p:Person) RETURN p, COUNT { (q:Person {age: p.age})-[:KNOWS]->(p) } AS same",
+    ] {
+        let work = [200, 2000].map(|n| {
+            let mut g = town(n);
+            let sq = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
+            g.add_edge("p7", "p90", 1).unwrap();
+            g.set_edge_attr("p7", "p90", "type", "LIKES").unwrap();
+            g.set_node_attr("p50", "age", 3).unwrap();
+            let next = sq.at(&g.commit("")).unwrap();
+            assert_fresh(&next);
+            let stats = next.stats();
+            assert_eq!(next.mode(), UpdateMode::Incremental, "{text}: {stats:?}");
+            [sq.stats().work, stats.work]
+        });
+        let [few, many] = work;
+        assert!(many[0] < 11 * few[0], "{text}: {work:?}");
+        assert!(
+            many[1] < 2 * few[1] + 20 && many[1] < 600,
+            "{text}: {work:?}"
+        );
+    }
+}
+
+/// Subqueries raise the errors that they have raised before, whatever stands beside them in the condition.
+#[test]
+fn errors_in_subqueries_stay_where_they_are() {
+    let mut g = Graph::directed();
+    for (id, x) in [("a", 1), ("b", 0), ("c", 2)] {
+        g.add_node_with_attrs(id, [("x", Value::from(x))]).unwrap();
+    }
+    g.add_edges([("a", "b", 1), ("a", "c", 1), ("b", "a", 1)])
+        .unwrap();
+    let s = g.commit("");
+    for (condition, error) in [
+        // The error of `b` comes although `a` fails the check behind it.
+        ("EXISTS { (n)-->(q) WHERE 1 / q.x > 9 } AND n.x = 7", "zero"),
+        ("COUNT { (n)-->(q {x: 1 / n.x}) } > 5 AND n.x = 7", "zero"),
+        (
+            "EXISTS { MATCH (n)-->(q) RETURN 1 / q.x AS y } AND n.x = 7",
+            "zero",
+        ),
+        (
+            "COUNT { MATCH (n)-->(q) RETURN 1 / q.x AS y } = 7 AND n.x = 7",
+            "zero",
+        ),
+        (
+            "EXISTS { (n)-[five]->() } AND n.x = 7",
+            "not a relationship",
+        ),
+        ("(five)-->(n) AND n.x = 7", "not a node"),
+        ("(n)-->(five) AND n.x = 7", ""),
+        ("size([(n)-->(q) | 1 / q.x]) = 7 AND n.x = 7", "zero"),
+        ("none(n IN [1, 2] WHERE n.x = 1) AND n.x = 7", "property"),
+        // Nothing here can fail, so the check that is behind comes first.
+        ("EXISTS { (n)-->(q) WHERE q.x > n.x } AND n.x = 7", ""),
+        ("NOT (n)-->() AND n.x = 7", ""),
+    ] {
+        let text = format!("WITH 5 AS five MATCH (n) WHERE {condition} RETURN n");
+        let fresh = query(&s, &text, &no_params()).map(|r| r.rows);
+        let built = StandingQuery::build(&s, &text, &no_params()).map(|q| q.result().rows);
+        for found in [fresh, built] {
+            match found {
+                Ok(rows) => assert!(error.is_empty() && rows.is_empty(), "{condition}: {rows:?}"),
+                Err(e) => {
+                    let ok = !error.is_empty() && e.to_string().contains(error);
+                    assert!(ok, "{condition}: {e}");
+                }
+            }
+        }
+    }
+}
+
 /// Both matchers say of the same checks that they cannot fail, so with a null behind them neither looks at
 /// what the other variables hold.
 #[test]

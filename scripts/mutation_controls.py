@@ -137,6 +137,7 @@ QUERY_SYNTAX = "crates/chronograph-core/src/query/syntax.rs"
 QUERY_EVAL = "crates/chronograph-core/src/query/eval.rs"
 QUERY_SEEK = "crates/chronograph-core/src/query/seek.rs"
 QUERY_SEEK_PLAN = "crates/chronograph-core/src/query/seek/plan.rs"
+QUERY_SEEK_SURE = "crates/chronograph-core/src/query/seek/sure.rs"
 QUERY_PLAN = "crates/chronograph-core/src/query/exec.rs"
 LOOKUP = "crates/chronograph-core/src/lookup.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
@@ -646,6 +647,14 @@ MUTATIONS = [
         "            if false && self.limited && rel.hops.is_some() {\n",
         "query::seek::tests::a_row_limit_counts_the_same_whatever_is_looked_up",
         target="lib",
+    ),
+    Mutation(
+        "a subquery fails for a variable that is no node, and a check behind it comes first all the same",
+        QUERY_SEEK_SURE,
+        "                Some(held) => kind.is_some() && held == kind,\n",
+        "                Some(_) => true,\n",
+        "errors_in_subqueries_stay_where_they_are",
+        target="standing_queries",
     ),
     Mutation(
         "a subquery does not know what the variables are that it takes from outside, and tries every node",

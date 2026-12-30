@@ -22,6 +22,7 @@
 
 mod plan;
 mod rels;
+mod sure;
 mod words;
 
 use std::ops::Range;

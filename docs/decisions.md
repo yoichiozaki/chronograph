@@ -4173,8 +4173,9 @@ order.
      - **What counts for `max_rows` depends on the statement and the graph alone.** A pattern that is searched backwards leaves out starts, and with them
        trails that a limit counts, and which way is taken depends on the sizes and on the indexes that earlier statements have left. So with a limit no pattern is
        searched backwards over a variable length. Rejected: to say that the count may be smaller, because then nobody can choose a limit.
-     - **What cannot fail is decided in one place** (`Planner::sure`), once for each check of a statement, and the matcher of `query`, that of standing queries and the marks of
-       subqueries read it from the plan. They had two rules, and one found an error that the other did not look for.
+     - **What cannot fail is decided in one place** (`query/seek/sure.rs`), once for each check of a statement, and the matcher of `query`, that of standing queries and the marks of
+       subqueries read it from the plan. They had two rules, and one found an error that the other did not look for. It knows what each variable
+       holds, so a property of a node, a pattern predicate and a subquery of such checks count as safe. Everything that it does not know can fail.
      - **An answer that is the same for all rows belongs to the version**, with the rows of a standing query. An update that needs the new one does not pay for it from its budget,
        because an evaluation from scratch goes on with it.
      - **There is more than one way back to the start of a pattern.** The one that begins with the fewest nodes is tried first, and the next one if it

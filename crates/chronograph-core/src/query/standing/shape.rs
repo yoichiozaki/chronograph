@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::super::analysis::{DEGREES, children, has_aggregate, is_aggregate, parts};
+use super::super::analysis::{DEGREES, children, has_aggregate, has_subquery, is_aggregate, parts};
 use super::super::exec::{
     Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp, clause_exprs, column_of,
 };
@@ -56,10 +56,6 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
 
 /// The construct of a subquery that makes a query unmaintainable, if it has one.
 fn unfollowed(query: &SingleQuery) -> Option<&'static str> {
-    fn asks(e: &Expr) -> bool {
-        matches!(e, Expr::Exists(..) | Expr::Count(..) | Expr::Collect(..))
-            || parts(e).into_iter().any(|(_, x)| asks(x))
-    }
     for clause in &query.clauses {
         match &clause.kind {
             ClauseKind::Match { optional: true, .. } => {
@@ -87,7 +83,7 @@ fn unfollowed(query: &SingleQuery) -> Option<&'static str> {
     }
     let mut exprs = Vec::new();
     clause_exprs(&query.clauses, &mut exprs);
-    let nested = exprs.into_iter().any(asks);
+    let nested = exprs.into_iter().any(has_subquery);
     nested.then_some("a subquery within a subquery")
 }
 
