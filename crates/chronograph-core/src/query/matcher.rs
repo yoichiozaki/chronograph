@@ -29,6 +29,8 @@ pub(crate) enum Step<'q> {
         slot: Option<usize>,
         /// How to find the node if it is not bound (empty until the clause is planned).
         access: Access<'q>,
+        /// Whether evaluating its properties is sure to raise no error.
+        sure: bool,
     },
     Expand {
         rel: &'q RelPat,
@@ -37,14 +39,48 @@ pub(crate) enum Step<'q> {
         node_slot: Option<usize>,
         /// Whether only the shortest trails match, or the first of them.
         shortest: Option<Shortest>,
-        /// Whether a relationship or an end that the row holds is looked up, instead of compared
-        /// with every neighbor: no check of the others can fail.
-        direct: bool,
+        /// Whether evaluating the properties of the relationship is sure to raise no error, and those of the
+        /// node. If both are, a relationship or an end that the row holds is looked up, instead of
+        /// compared with every neighbor.
+        rel_sure: bool,
+        node_sure: bool,
         /// How a shortest path to an end that does not fit is left alone, if that can be.
         end_first: Option<EndFirst>,
         /// The conditions that name the types of the relationship.
         types: Vec<Lookup<'q>>,
     },
+}
+
+impl<'q> Step<'q> {
+    /// The first node of a pattern, before the clause is planned.
+    pub(crate) fn start(pat: &'q NodePat, slot: Option<usize>) -> Self {
+        Step::Start {
+            pat,
+            slot,
+            access: Access::default(),
+            sure: false,
+        }
+    }
+
+    /// A relationship and the node after it, likewise.
+    pub(crate) fn expand(
+        rel: &'q RelPat,
+        node: &'q NodePat,
+        [rel_slot, node_slot]: [Option<usize>; 2],
+        shortest: Option<Shortest>,
+    ) -> Self {
+        Step::Expand {
+            rel,
+            node,
+            rel_slot,
+            node_slot,
+            shortest,
+            rel_sure: false,
+            node_sure: false,
+            end_first: None,
+            types: Vec::new(),
+        }
+    }
 }
 
 /// The end of a shortest path is checked before the path is put together.
@@ -402,14 +438,17 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 rel_slot,
                 node_slot,
                 shortest,
-                direct: true,
+                rel_sure: true,
+                node_sure: true,
                 ..
             } if self.ends_at_null([*rel_slot, *node_slot], row)
                 && (rel.hops.is_none() && shortest.is_none() || !self.limited()) =>
             {
                 Candidates::Node(None)
             }
-            Step::Start { pat, slot, access } => match slot.and_then(|s| row[s].as_ref()) {
+            Step::Start {
+                pat, slot, access, ..
+            } => match slot.and_then(|s| row[s].as_ref()) {
                 Some(V::Node(n)) => Candidates::Node(Some(*n)),
                 // A variable that an OPTIONAL MATCH left null matches nothing.
                 Some(V::Null) => Candidates::Node(None),
@@ -456,13 +495,15 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 rel,
                 rel_slot,
                 node_slot,
-                direct,
+                rel_sure,
+                node_sure,
                 ..
             } => match rel.hops {
                 None => {
                     rel.check_edge(*rel_slot, row)?;
+                    let direct = *rel_sure && *node_sure;
                     #[cfg(test)]
-                    let direct = &(*direct && !super::seek::probes::SCAN.get());
+                    let direct = direct && !super::seek::probes::SCAN.get();
                     let held = |slot: &Option<usize>| slot.and_then(|s| row[s].as_ref());
                     let one = match (held(rel_slot), held(node_slot)) {
                         _ if !direct => None,
@@ -562,7 +603,6 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 row,
                 slots: self.slots,
                 wanted: self.plan.wanted,
-                every_trail: false,
                 why,
             })
         };

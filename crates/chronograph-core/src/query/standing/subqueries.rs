@@ -28,11 +28,11 @@ use super::super::syntax::{Dir, RelPat, SubqueryKind};
 use super::super::value::{Slots, V, has_label};
 use super::super::view::GraphView;
 use super::search::{Changed, Res, Stop, Work};
-use super::shape::{Base, Reads, can_fail};
 use super::state::rows;
 use super::touches;
 use super::view::HandleView;
 use crate::cancel;
+use crate::error::Result;
 use crate::graph::Snapshot;
 
 type View<'v> = Cx<'v, HandleView<'v>>;
@@ -117,18 +117,13 @@ impl<'p, 'q> Asked<'p, 'q> {
         k: usize,
         kind: SubqueryKind,
         (sub, plan): (&'p SubPlan<'q>, &'p Plan<'q>),
-        reads: &Reads,
         limited: bool,
     ) -> Self {
         let layout = &plan.layouts[0];
-        let base = |slot: usize| {
-            let name = layout.names[slot].clone();
-            let known = reads.outside.get(&(k, name));
-            known.copied().unwrap_or(Base::Unknown)
-        };
         // Whether using the variable as `wanted` can fail, since something else may be in it.
-        let unsure = |slot: Option<usize>, wanted: Base| {
-            slot.is_some_and(|s| s < sub.imports.len() && base(s) != wanted)
+        let unsure = |slot: Option<usize>, wanted: &str| {
+            let import = slot.and_then(|s| sub.imports.get(s));
+            import.is_some_and(|(_, kind)| *kind != Some(wanted))
         };
         let mut places: Vec<Place<'q>> = Vec::new();
         let clauses = plan.ops.iter().filter_map(|op| match op {
@@ -144,33 +139,37 @@ impl<'p, 'q> Asked<'p, 'q> {
                 let enter = i == 0 && (!plan.before.is_empty() || limited && first > 0);
                 let late = !sure[i];
                 places.push(match step {
-                    Step::Start { pat, slot, .. } => Place {
+                    Step::Start {
+                        pat, slot, sure, ..
+                    } => Place {
                         at: slot.unwrap_or(own),
                         labels: &pat.labels,
                         link: None,
                         enter,
-                        early: can_fail(&pat.props) || unsure(*slot, Base::Node),
+                        early: !sure || unsure(*slot, "node"),
                         late,
-                        node_fails: can_fail(&pat.props),
+                        node_fails: !sure,
                     },
                     Step::Expand {
                         rel,
                         node,
                         rel_slot,
                         node_slot,
+                        rel_sure,
+                        node_sure,
                         ..
                     } => {
-                        let named = plan.paths.iter().any(|p| p.first <= i && i <= p.last);
+                        let named = plan.path_at(i).is_some();
                         Place {
                             at: node_slot.unwrap_or(own),
                             labels: &node.labels,
                             enter,
-                            early: can_fail(&rel.props)
-                                || can_fail(&node.props)
-                                || unsure(*rel_slot, Base::Edge)
+                            early: !rel_sure
+                                || !node_sure
+                                || unsure(*rel_slot, "relationship")
                                 || limited && rel.hops.is_some(),
                             late,
-                            node_fails: can_fail(&node.props),
+                            node_fails: !node_sure,
                             link: Some(Link {
                                 from: places[first + i - 1].at,
                                 rel,
@@ -187,7 +186,7 @@ impl<'p, 'q> Asked<'p, 'q> {
             kind,
             sub,
             places,
-            loose: (0..sub.imports.len()).any(|s| base(s) == Base::Unknown),
+            loose: sub.imports.iter().any(|(_, kind)| kind.is_none()),
         }
     }
 
@@ -408,7 +407,6 @@ struct Marks<'s, 'v> {
 pub(crate) fn mark(
     cx: [&View<'_>; 2],
     kinds: &[SubqueryKind],
-    reads: &Reads,
     changed: &Changed,
     target: &Snapshot,
     work: &mut Work,
@@ -419,7 +417,7 @@ pub(crate) fn mark(
     let asked: Vec<Asked> = subs
         .filter_map(|(k, sub)| Some((k, sub.as_ref()?)))
         .flat_map(|(k, sub)| sub.parts.iter().map(move |plan| (k, (sub, plan))))
-        .map(|(k, part)| Asked::new(k, kinds[k], part, reads, limited))
+        .map(|(k, part)| Asked::new(k, kinds[k], part, limited))
         .collect();
     if asked.is_empty() || changed.is_empty() {
         return Ok(None);
@@ -617,7 +615,15 @@ impl Marks<'_, '_> {
                  leads from there to a variable from outside",
             ));
         }
-        if self.differs(asked, &HashMap::new(), changed)? {
+        let [before, after] = self.cx;
+        // (If the first version has not asked for the answer, no row depends on it.)
+        let Some(old) = before.program.and_then(|p| p.kept_answer(asked.k)) else {
+            return Ok(());
+        };
+        let slots = Slots::default();
+        let new = exec::answer(after, asked.kind, asked.k, &Scope::new(&[], &slots));
+        self.work.kept(after);
+        if self.is_another(&Ok(old), &new, changed) {
             return Err(Stop::Everywhere(
                 "the answer of a subquery that is the same for all rows has changed",
             ));
@@ -643,15 +649,18 @@ impl Marks<'_, '_> {
             answers.push(exec::answer(cx, asked.kind, asked.k, &scope));
             self.work.subqueries(cx)?;
         }
-        let view = self.cx[1].view;
-        Ok(match &answers[..] {
-            [Ok(old), Ok(new)] => {
+        Ok(self.is_another(&answers[0], &answers[1], changed))
+    }
+
+    /// Whether `new`, the answer of the second version, is another one than `old`, or holds something that changed.
+    fn is_another(&self, old: &Result<V>, new: &Result<V>, changed: &Changed) -> bool {
+        match (old, new) {
+            (Ok(old), Ok(new)) => {
                 rows(std::slice::from_ref(old), std::slice::from_ref(new)).is_ne()
-                    || touches(old, changed, view)
+                    || touches(old, changed, self.cx[1].view)
             }
-            [old, new] => old.is_ok() != new.is_ok(),
-            _ => true,
-        })
+            (old, new) => old.is_ok() != new.is_ok(),
+        }
     }
 }
 

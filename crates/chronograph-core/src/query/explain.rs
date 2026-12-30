@@ -93,8 +93,7 @@ pub fn explain_with(
     let limits = QueryOptions {
         max_rows: options.max_rows,
     };
-    let mut program = exec::plan(&stmt, params)?;
-    program.options = limits;
+    let mut program = exec::plan(&stmt, params, limits)?;
     if snapshot.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
         return Err(Error::RequiresSimpleGraph);
     }
@@ -482,7 +481,9 @@ impl Walk<'_, '_> {
                 ..PlanStep::default()
             };
             let slots = match step {
-                Step::Start { pat, slot, access } => {
+                Step::Start {
+                    pat, slot, access, ..
+                } => {
                     made.kind = "start";
                     made.part = self.words.part(pat.span);
                     let chosen = match slot {
@@ -502,7 +503,8 @@ impl Walk<'_, '_> {
                     rel_slot,
                     node_slot,
                     shortest,
-                    direct,
+                    rel_sure,
+                    node_sure,
                     types,
                     ..
                 } => {
@@ -511,7 +513,8 @@ impl Walk<'_, '_> {
                         start: rel.span.start,
                         end: node.span.end,
                     });
-                    let direct = *direct && shortest.is_none() && rel.hops.is_none();
+                    let sure = *rel_sure && *node_sure;
+                    let direct = sure && shortest.is_none() && rel.hops.is_none();
                     let held = |s: &Option<usize>| direct && s.is_some_and(|s| bound.contains(&s));
                     made.access = Some(match held(rel_slot) {
                         true => "bound",
@@ -583,7 +586,6 @@ impl Walk<'_, '_> {
                     row: &row,
                     slots,
                     wanted: plan.wanted,
-                    every_trail: false,
                     why: Some(&mut made),
                 });
                 record.left = Some((made.left, made.left));

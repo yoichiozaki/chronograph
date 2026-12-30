@@ -393,6 +393,11 @@ counted. A search that stops
 early (a full page, a successful `EXISTS` or a `COUNT` whose comparison is settled) does not count rows it never produces.
 This is not a limit on candidates examined, list sizes or elapsed time.
 
+What counts depends on the statement and the graph alone, and not on how the matches are found. So with `max_rows` a
+pattern is never searched backwards over a relationship of variable length or a shortest path. Begin it at the end that can be
+looked up: `(b {name: 'Osaka'})<-[*1..3]-(a)` counts the paths from Osaka, and `(a)-[*1..3]->(b {name: 'Osaka'})` those from
+every node.
+
 Here the page needs one match, but counting needs all three, even though both return one row:
 
 ```python

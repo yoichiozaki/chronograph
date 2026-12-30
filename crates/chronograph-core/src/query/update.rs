@@ -378,22 +378,10 @@ fn plan_merge<'q>(
     refuse_connections(pattern)?;
     let rows = &plan.layouts[layout];
     let slot = |v: &Option<String>| v.as_ref().map(|v| rows.slots[v]);
-    let mut steps = vec![Step::Start {
-        pat: &pattern.start,
-        slot: slot(&pattern.start.var),
-        access: seek::Access::default(),
-    }];
+    let mut steps = vec![Step::start(&pattern.start, slot(&pattern.start.var))];
     for (rel, node) in &pattern.steps {
-        steps.push(Step::Expand {
-            rel,
-            node,
-            rel_slot: slot(&rel.var),
-            node_slot: slot(&node.var),
-            shortest: None,
-            direct: false,
-            end_first: None,
-            types: Vec::new(),
-        });
+        let slots = [slot(&rel.var), slot(&node.var)];
+        steps.push(Step::expand(rel, node, slots, None));
     }
     let after: Vec<Vec<_>> = (0..steps.len()).map(|_| Vec::new()).collect();
     seek::Planner {
@@ -404,6 +392,7 @@ fn plan_merge<'q>(
         slots: &rows.slots,
         bound,
         weights: true,
+        limited: planner.limited,
     }
     .plan(&mut steps, &after);
     Ok(WriteOp::Merge {
@@ -585,6 +574,7 @@ fn plan_foreach<'q>(
     let reads = reads.map(|(slot, _)| slot).collect();
     let mut inner = rows.names.clone();
     inner.push(var.to_owned());
+    let inner = inner.into_iter().map(|name| (name, None)).collect();
     let (body, _) = planner.clauses(body, inner)?;
     Ok(WriteOp::Foreach {
         layout,

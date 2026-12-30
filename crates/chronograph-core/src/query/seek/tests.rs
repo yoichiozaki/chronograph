@@ -7,7 +7,8 @@ use std::sync::Arc;
 use super::super::lists::probes::{WALK, WALKED};
 use super::super::matcher::probes::TRIED;
 use super::super::{
-    ExplainOptions, QueryOptions, StandingQuery, execute, explain_with, query, query_with,
+    ExplainOptions, QueryOptions, StandingOptions, StandingQuery, execute, explain_with, query,
+    query_with,
 };
 use super::probes::{DENSE, EAGER, FOUND, LIMIT, READ, SCAN};
 use crate::attrs::Value;
@@ -604,17 +605,18 @@ fn verify(g: &mut Graph) {
     state.lookups.verify(&state, &g.lineage);
 }
 
-/// What a query gives, or its error.
-fn answer(s: &Snapshot, text: &str, params: &Params) -> String {
-    match query(s, text, params) {
+/// What a query gives with a limit of rows, or its error.
+fn answer(s: &Snapshot, text: &str, params: &Params, max_rows: Option<u64>) -> String {
+    match query_with(s, text, params, &QueryOptions { max_rows }) {
         Ok(r) => format!("{:?} {:?}", r.columns, r.rows),
         Err(e) => format!("{e:?}"),
     }
 }
 
 /// What a standing query gives, or its error.
-fn standing_answer(s: &Snapshot, text: &str, params: &Params) -> String {
-    match StandingQuery::build(s, text, params) {
+fn standing_answer(s: &Snapshot, text: &str, params: &Params, max_rows: Option<u64>) -> String {
+    let options = StandingOptions::new().with_max_rows(max_rows);
+    match StandingQuery::build_with(s, text, params, options) {
         Ok(q) => {
             let r = q.result();
             format!("{:?} {:?}", r.columns, r.rows)
@@ -651,18 +653,23 @@ fn queries_with_lookups_answer_like_scans() {
         };
         for i in 0..25 {
             let text = writer.statement(false);
+            // (What a limit counts is the same, too, whatever is looked up.)
+            let limit = (i % 4 == 3).then(|| rng.below(80) as u64);
             let mut answers = WAYS.iter().zip(&versions).map(|(way, s)| {
                 // A version without the dense adjacency that an earlier statement left.
                 let s = if i % 5 == 0 { &s.without_history() } else { s };
-                way.run(|| answer(s, &text, &params))
+                way.run(|| answer(s, &text, &params, limit))
             });
             let expected = answers.next().unwrap();
             for (way, answer) in WAYS[1..].iter().zip(answers) {
-                assert_eq!(answer, expected, "seed {seed}, {way:?}: {text}");
+                assert_eq!(answer, expected, "seed {seed}, {way:?}, {limit:?}: {text}");
             }
             // A standing query has the same lookups, and reads the graph in another way.
-            let standing = WAYS[2].run(|| standing_answer(&versions[2], &text, &params));
-            assert_eq!(standing, expected, "seed {seed}, a standing query: {text}");
+            let standing = WAYS[2].run(|| standing_answer(&versions[2], &text, &params, limit));
+            assert_eq!(
+                standing, expected,
+                "seed {seed}, standing, {limit:?}: {text}"
+            );
             if expected.starts_with('[') {
                 rows += usize::from(!expected.ends_with(" []"));
             } else {
@@ -743,6 +750,55 @@ fn statements_with_lookups_change_the_graph_like_scans() {
     );
 }
 
+/// What counts for `max_rows` does not depend on the indexes that earlier statements have left, nor on how the
+/// start of a pattern is found: every trail and every path from it counts.
+#[test]
+fn a_row_limit_counts_the_same_whatever_is_looked_up() {
+    let mut g = Graph::directed();
+    let ids: Vec<String> = (0..60).map(|i| format!("p{i:02}")).collect();
+    g.add_nodes(&ids).unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        let next = &ids[(i + 1) % 60];
+        g.add_edge_with_attrs(id, next, 1, [("type", "KNOWS".into())])
+            .unwrap();
+    }
+    g.add_edge_with_attrs("p07", "p30", 1, [("type", "OWNS".into())])
+        .unwrap();
+    g.set_node_attr("p30", "label", "Shop").unwrap();
+    for (text, paths) in [
+        ("MATCH (a)-[*0..1]->(b)-[:OWNS]->(c) RETURN a, c", 121),
+        ("MATCH (a)-[:KNOWS*1..3]->(b)-[:OWNS]->(c) RETURN a", 180),
+        ("MATCH (a)-[*1..2]->(b:Shop) RETURN a", 123),
+        (
+            "MATCH shortestPath((a)-[r]->(b)) WHERE type(r) = 'OWNS' RETURN a",
+            61,
+        ),
+        (
+            "MATCH shortestPath((a)-[:OWNS|KNOWS*..2]->(b:Shop)) RETURN a",
+            123,
+        ),
+        // Nobody else has a trail that begins like this.
+        ("MATCH (a)-[:OWNS*1..2]->(b) RETURN a", 1),
+    ] {
+        for (limit, fits) in [(paths, true), (paths - 1, false)] {
+            let options = QueryOptions {
+                max_rows: Some(limit),
+            };
+            let run = |s: &Snapshot| query_with(s, text, &Params::new(), &options).is_ok();
+            let s = g.commit("graph").without_history();
+            assert_eq!(run(&s), fits, "{text}, {limit}");
+            for other in [
+                "MATCH ()-[:OWNS]->() RETURN count(*)",
+                "MATCH ()-[:KNOWS]->() RETURN count(*)",
+                "MATCH (n:Shop) RETURN n",
+            ] {
+                query(&s, other, &Params::new()).unwrap();
+                assert_eq!(run(&s), fits, "{text}, {limit}, after {other}");
+            }
+        }
+    }
+}
+
 /// Updates of standing queries use the same lookups, here at every node, whether that pays or not: also after a
 /// change of a type, of a label or of what a pattern begins with.
 #[test]
@@ -760,7 +816,12 @@ fn standing_queries_with_lookups_follow_changes() {
             values: Vec::new(),
             count: 0,
         };
-        let texts: Vec<String> = (0..10).map(|_| writer.statement(false)).collect();
+        let texts: Vec<(String, Option<u64>)> = (0..10)
+            .map(|i| {
+                let limit = (i % 5 == 4).then(|| writer.rng.below(80) as u64);
+                (writer.statement(false), limit)
+            })
+            .collect();
         let mut standing: Vec<Option<StandingQuery>> = texts.iter().map(|_| None).collect();
         for step in 0..8 {
             for _ in 0..writer.rng.below(4) {
@@ -768,12 +829,15 @@ fn standing_queries_with_lookups_follow_changes() {
                 let _ = execute(&mut g, &writer.statement(true), &params);
             }
             let s = g.commit("step");
-            for (text, standing) in texts.iter().zip(&mut standing) {
-                let expected = WAYS[0].run(|| answer(&s, text, &params));
+            for ((text, limit), standing) in texts.iter().zip(&mut standing) {
+                let expected = WAYS[0].run(|| answer(&s, text, &params, *limit));
+                let options = StandingOptions::new().with_policy(UpdatePolicy::Dynamic);
                 let next = WAYS[3].run(|| match &standing {
                     Some(q) => q.at(&s),
-                    None => StandingQuery::build(&s, text, &params)
-                        .map(|q| q.with_policy(UpdatePolicy::Dynamic)),
+                    None => {
+                        let options = options.with_max_rows(*limit);
+                        StandingQuery::build_with(&s, text, &params, options)
+                    }
                 });
                 let found = match &next {
                     Ok(q) => {
@@ -784,7 +848,10 @@ fn standing_queries_with_lookups_follow_changes() {
                     }
                     Err(e) => format!("{e:?}"),
                 };
-                assert_eq!(found, expected, "seed {seed}, step {step}: {text}");
+                assert_eq!(
+                    found, expected,
+                    "seed {seed}, step {step}, {limit:?}: {text}"
+                );
                 *standing = next.ok();
             }
         }
@@ -1201,8 +1268,12 @@ fn types_in_conditions_are_looked_up() {
         "MATCH (a)-[r]->(b) WHERE 1 / 0 = 1 AND type(r) = 'S' RETURN a, b",
         "MATCH (a)-[r*1..2]->(b) WHERE type(r) = 'S' RETURN a, b",
     ] {
-        let found = answer(&s, text, &params());
-        assert_eq!(found, WAYS[0].run(|| answer(&s, text, &params())), "{text}");
+        let found = answer(&s, text, &params(), None);
+        assert_eq!(
+            found,
+            WAYS[0].run(|| answer(&s, text, &params(), None)),
+            "{text}"
+        );
     }
     let error = "MATCH (a)-[r]->(b) WHERE 1 / 0 = 1 AND type(r) = 'NONE' RETURN a, b";
     assert!(query(&s, error, &params()).is_err());
@@ -1240,8 +1311,8 @@ fn relationships_are_found_by_any_attribute() {
     execute(&mut g, text, &params()).unwrap();
     let text = "MATCH ()-[r]->() WHERE r.weight = 1 RETURN count(*)";
     let (found, all) = (
-        answer(&s, text, &params()),
-        WAYS[0].run(|| answer(&s, text, &params())),
+        answer(&s, text, &params(), None),
+        WAYS[0].run(|| answer(&s, text, &params(), None)),
     );
     assert_eq!(found, all);
 }

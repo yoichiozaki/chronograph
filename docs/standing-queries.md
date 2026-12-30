@@ -175,9 +175,7 @@ assert again.maintained and again.result == counted.result
 ```
 
 An update stops as soon as a step has gained more rows than the limit allows. For a relationship of
-variable length, every trail counts, before the node at its end is tested. A fresh query may count
-fewer, because it can start at nodes from which such an end is within reach, so a pattern of this
-kind can be beyond its limit here and within it there: the result is the same.
+variable length, every trail counts, before the node at its end is tested, as in a fresh query.
 
 Copies and `with_policy` keep the limit. If an update raises an error, the previous version stays
 usable. `changes` can compare results even when the limits differ.
@@ -352,11 +350,13 @@ relationships to the nearest variable from outside, on both versions.
   again: numbers of matches are not kept.
 - With several of them, as in `NOT (a)-[:KNOWS]->(b)`, all rows with the element that has the fewest
   relationships are evaluated again.
-- A subquery without any has one answer for all rows, which each version finds once. If it stays the
-  same, no row is looked at. If it changes, the version is evaluated from scratch.
+- A subquery without any has one answer for all rows, which stays with the version. If something changes that its
+  patterns can bind, the new version asks once, and nothing else if the answer is the same. If it is another one, the
+  version is evaluated from scratch, with this answer.
 - So it is if a change can concern every row since the patterns do not lead from it to a variable from
   outside (`EXISTS { MATCH (x), (y) WHERE y.k = a.k }`), or if a condition that is checked before
-  such a variable is reached can raise an error, which `query` would raise for every row.
+  such a variable is reached can raise an error, which `query` would raise for every row. (`q.age > p.age` cannot, if
+  `p` is a node or a relationship that a pattern outside has bound.)
 
 The work in subqueries counts for the budget of an update like all other work.
 

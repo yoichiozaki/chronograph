@@ -91,35 +91,25 @@ fn unfollowed(query: &SingleQuery) -> Option<&'static str> {
     nested.then_some("a subquery within a subquery")
 }
 
-/// Whether evaluating one of the properties `props` of a pattern can raise an error. (A variable can:
-/// the pattern may bind it only later.)
-pub(crate) fn can_fail(props: &[(String, Expr)]) -> bool {
-    fn safe(e: &Expr) -> bool {
-        match e {
-            Expr::Lit(_) | Expr::Null | Expr::Param(_) => true,
-            Expr::List(_) | Expr::Map(_) => children(e).into_iter().all(safe),
-            _ => false,
-        }
-    }
-    !props.iter().all(|(_, e)| safe(e))
-}
-
 /// The least numbers of edges of the trails that a query looks for only in graphs with so many
 /// edges, and whose relationships have properties that can raise an error: the edges that are there
 /// already raise it once there are enough. (With a least number of 1 there are none.)
-pub(crate) fn late_trails(stmt: &Statement) -> Vec<u64> {
-    let subqueries = stmt.subqueries.iter().flat_map(|q| &q.parts);
-    let queries = stmt.parts.iter().chain(subqueries);
-    let clauses = queries.flat_map(|query| &query.clauses);
-    let patterns = clauses.flat_map(|clause| match &clause.kind {
-        ClauseKind::Match { patterns, .. } => patterns.as_slice(),
+pub(crate) fn late_trails(program: &Program<'_>) -> Vec<u64> {
+    let subqueries = program.subs.iter().flatten().flat_map(|sub| &sub.parts);
+    let ops = (program.parts.iter().chain(subqueries)).flat_map(|plan| &plan.ops);
+    let steps = ops.flat_map(|op| match op {
+        Op::Match(m) => m.plan.steps.as_slice(),
         _ => &[],
     });
-    let rels = patterns.flat_map(|p| p.steps.iter().map(|(rel, _)| rel));
-    rels.filter(|rel| can_fail(&rel.props))
-        .filter_map(|rel| rel.hops.map(|(min, _)| min))
-        .filter(|min| *min > 1)
-        .collect()
+    let least = steps.filter_map(|step| match step {
+        Step::Expand {
+            rel,
+            rel_sure: false,
+            ..
+        } => rel.hops.map(|(min, _)| min),
+        _ => None,
+    });
+    least.filter(|min| *min > 1).collect()
 }
 
 /// Attribute keys a query reads.
@@ -155,9 +145,6 @@ pub(crate) struct Reads {
     pub(crate) weights: bool,
     /// `degree`, `in_degree`, `out_degree`: a node's degree is part of what the query reads.
     pub(crate) degrees: bool,
-    /// What the variables are that each subquery can take from outside, by its number and their
-    /// names there.
-    pub(crate) outside: HashMap<(usize, String), Base>,
 }
 
 /// What a value is, as far as the statement says: whose attributes `.key` reads.
@@ -211,7 +198,6 @@ impl Reads {
             edge_keys: Keys::Some(BTreeSet::new()),
             weights: false,
             degrees: false,
-            outside: HashMap::new(),
         };
         for part in &stmt.parts {
             r.query(part, Scope::new());
@@ -350,13 +336,7 @@ impl Reads {
                 name if is_aggregate(name) => scopes = scopes.rows.into(),
                 _ => {}
             },
-            Expr::Exists(k, query) | Expr::Count(k, query) | Expr::Collect(k, query) => {
-                for (v, of) in scopes.outer {
-                    let known = self.outside.entry((k.0, (*v).to_owned())).or_insert(*of);
-                    if known != of {
-                        *known = Base::Unknown;
-                    }
-                }
+            Expr::Exists(_, query) | Expr::Count(_, query) | Expr::Collect(_, query) => {
                 for part in &query.parts {
                     self.query(part, scopes.outer.clone());
                 }
@@ -558,13 +538,20 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                     // The path that has this step, if its pattern has a name.
                     let path = m.plan.path_at(i);
                     let here = Place::Step(code.len());
-                    let (pat, slot, access, rel) = match step {
-                        Step::Start { pat, slot, access } => (*pat, *slot, Some(access), None),
+                    let (pat, slot, access, rel, sure) = match step {
+                        Step::Start {
+                            pat,
+                            slot,
+                            access,
+                            sure,
+                        } => (*pat, *slot, Some(access), None, sure),
                         Step::Expand {
                             rel,
                             node,
                             rel_slot,
                             node_slot,
+                            rel_sure,
+                            node_sure,
                             ..
                         } => {
                             let rel = RelStep {
@@ -574,9 +561,9 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                                 held: rel_slot.is_some() || path.is_some(),
                                 src: last,
                                 bit: directed && rel.dir == Dir::Both,
-                                can_fail: can_fail(&rel.props),
+                                can_fail: !rel_sure,
                             };
-                            (*node, *node_slot, None, Some(rel))
+                            (*node, *node_slot, None, Some(rel), node_sure)
                         }
                     };
                     if let Some(s) = rel.as_ref().and_then(|r| r.slot) {
@@ -595,7 +582,7 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                         slots,
                         place,
                         new: place == here,
-                        can_fail: can_fail(&pat.props),
+                        can_fail: !sure,
                         sure: m.sure[i],
                         access,
                         rel,

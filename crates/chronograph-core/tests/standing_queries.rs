@@ -1901,6 +1901,133 @@ fn a_subquery_without_outer_variables_is_asked_once() {
     assert!(next.is_maintained() && rows(&next).is_empty());
 }
 
+/// That answer stays with its version. An update asks for the new one, once, if a row has asked before, and an
+/// evaluation from scratch goes on with it: so neither costs more than the subquery itself.
+#[test]
+fn an_answer_that_is_the_same_for_all_rows_is_found_once_for_each_version() {
+    let older = "{ MATCH (q:Person)-[:KNOWS]->(r) WHERE q.age > r.age + 100 }";
+    let build = |text: &str| {
+        let mut g = people(1000);
+        for i in 0..1000 {
+            g.set_node_attr(&format!("p{i}"), "age", i % 50).unwrap();
+        }
+        g.set_node_attr("p0", "k", 0).unwrap();
+        let sq = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
+        let work = sq.stats().work;
+        (g, sq, work)
+    };
+    let (mut g, mut sq, once) = build(&format!(
+        "MATCH (p {{k: 0}}) WHERE NOT EXISTS {older} RETURN p"
+    ));
+    assert!(once > 2000, "{once}");
+    for age in 60..63 {
+        g.set_node_attr("p7", "age", age).unwrap();
+        sq = sq.at(&g.commit("")).unwrap();
+        assert_eq!(sq.mode(), UpdateMode::Incremental, "{:?}", sq.stats());
+        assert!(sq.stats().work < once + 50, "{once}: {:?}", sq.stats());
+        assert_eq!(rows(&sq), strs(&[&["p0"]]));
+    }
+    // Another number: the rows are found again, but not the number.
+    let (mut g, sq, once) = build(&format!("MATCH (p) WHERE p.k = COUNT {older} RETURN p"));
+    g.set_node_attr("p7", "age", 500).unwrap();
+    let next = sq.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Rebuild);
+    assert!(next.stats().work < once + 50, "{once}: {:?}", next.stats());
+    assert_fresh(&next);
+    assert!(next.is_maintained() && rows(&next).is_empty());
+    // Nobody has asked, so no row depends on the answer. The first one that asks gets the new one.
+    let (mut g, sq, _) = build(&format!("MATCH (p:Nobody) RETURN p, EXISTS {older} AS e"));
+    g.set_node_attr("p7", "age", 500).unwrap();
+    let next = sq.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert!(next.stats().work < 20, "{:?}", next.stats());
+    g.set_node_attr("Acme", "label", "Nobody").unwrap();
+    let last = next.at(&g.commit("")).unwrap();
+    assert_fresh(&last);
+    assert_eq!(rows(&last), [[Value::from("Acme"), Value::Bool(true)]]);
+}
+
+/// A property of a variable from outside cannot fail if a pattern has bound it there. So the subquery is searched
+/// from that variable, whichever end its pattern begins with, and what changes leads to it.
+#[test]
+fn a_subquery_is_searched_from_its_variables_from_outside() {
+    let older = |p: &str| {
+        format!("COUNT {{ (q:Person)-[:KNOWS]->({p}) WHERE q.age > {p}.age AND id(q) <> id({p}) }}")
+    };
+    let town = |n: usize| {
+        let mut g = people(n);
+        for i in 0..n {
+            g.set_node_attr(&format!("p{i}"), "age", (i % 7) as i64)
+                .unwrap();
+        }
+        g
+    };
+    for text in [
+        format!("MATCH (p:Person) RETURN p, {} AS n", older("p")),
+        format!("MATCH (p:Person) WHERE {} > 0 RETURN p", older("p")),
+        format!("MATCH (p:Person) WITH p AS o, 1 AS x RETURN o, {} AS n", older("o")),
+        format!("MATCH (p:Person) RETURN p AS o ORDER BY {}, id(o)", older("o")),
+        format!("MATCH (p:Person) RETURN DISTINCT p AS o ORDER BY {}, id(o)", older("p")),
+        "MATCH (p:Person) OPTIONAL MATCH (p)-[r:EMPLOYS]-() \
+         RETURN p, EXISTS { (q:Person)-[s:KNOWS]->(p) WHERE type(s) <> type(r) OR s.x > p.age } AS e"
+            .to_owned(),
+    ] {
+        let work = [100, 1000].map(|n| {
+            let mut g = town(n);
+            let sq = standing(&g.commit(""), &text, UpdatePolicy::Dynamic);
+            g.set_node_attr("p5", "age", 3).unwrap();
+            let next = sq.at(&g.commit("")).unwrap();
+            assert_fresh(&next);
+            let why = next.stats();
+            assert_eq!(next.mode(), UpdateMode::Incremental, "{text}: {why:?}");
+            [sq.stats().work, why.work]
+        });
+        let [few, many] = work;
+        assert!(many[0] < 11 * few[0], "{text}: {work:?}");
+        assert!(many[1] == few[1] && many[1] < 100, "{text}: {work:?}");
+    }
+    // A name for something else is known to be nothing: the condition can fail, and every person is asked.
+    let mut g = town(100);
+    let text = "MATCH (p:Person) WITH p.age AS p WHERE \
+                EXISTS { (q:Person)-[:KNOWS]->(r) WHERE q.age > p.age } RETURN p";
+    let error = StandingQuery::build(&g.commit(""), text, &no_params()).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot read property `age`"),
+        "{error}"
+    );
+}
+
+/// Both matchers say of the same checks that they cannot fail, so with a null behind them neither looks at
+/// what the other variables hold.
+#[test]
+fn a_null_ends_the_search_behind_the_same_checks_in_both_matchers() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let s = g.commit("");
+    for (props, sure) in [
+        ("{x: 1}", true),
+        ("{x: [1, 'a']}", true),
+        ("{x: {k: [z.y, null]}}", true),
+        ("{x: z.y}", true),
+        ("{x: [1 / 0]}", false),
+        ("{x: r.y}", false),
+    ] {
+        let text = format!(
+            "MATCH (z {{y: null}}) RETURN z UNION ALL MATCH (z) UNWIND [1] AS r \
+             OPTIONAL MATCH (m:Nope) MATCH (a)-[r {props}]->(m) RETURN z"
+        );
+        let fresh = query(&s, &text, &no_params());
+        let built = StandingQuery::build(&s, &text, &no_params());
+        assert_eq!(fresh.is_ok(), sure, "{props}: {fresh:?}");
+        assert_eq!(built.is_ok(), sure, "{props}: {built:?}");
+        if let (Ok(fresh), Ok(built)) = (fresh, built) {
+            assert!(fresh.rows.is_empty() && built.is_maintained());
+            assert!(built.result().rows.is_empty(), "{props}");
+        }
+    }
+}
+
 /// `max_rows` counts the rows within a subquery as `query` does.
 #[test]
 fn a_row_limit_counts_in_subqueries() {
@@ -2824,6 +2951,8 @@ fn a_row_limit_counts_the_rows_of_every_step() {
         ("MATCH ({id: 'none'})-[*]->(b) RETURN b", 0, 0),
         ("MATCH (a)-[*]->(a) RETURN a", 8, 13),
         ("MATCH (a)-[r*]->(a) RETURN r", 8, 13),
+        // (Also where nothing is at the end that the pattern asks for.)
+        ("MATCH (a)-[*]->({k: 1}) RETURN a", 8, 13),
         ("MATCH (a)-[*2]->(b) RETURN a", 3, 4),
         ("MATCH (a) UNWIND [1, 2, 3] AS x RETURN count(*)", 12, 15),
         (
@@ -2849,15 +2978,15 @@ fn a_row_limit_counts_the_rows_of_every_step() {
         assert_eq!(next.mode(), UpdateMode::Incremental, "{text}");
         assert_fresh(&next);
     }
-    // A fresh query starts at the end of the pattern here, which no node is, and sees no trail.
+    // A fresh query counts them, too.
     let text = "MATCH (a)-[*]->({k: 1}) RETURN a";
-    let none = QueryOptions { max_rows: Some(0) };
-    assert!(query_with(&first, text, &no_params(), &none).is_ok());
-    for (max_rows, maintained) in [(7, false), (8, true)] {
-        let options = StandingOptions::new().with_max_rows(Some(max_rows));
-        let sq = StandingQuery::build_with(&first, text, &no_params(), options).unwrap();
-        assert_eq!(sq.is_maintained(), maintained);
-        assert_fresh(&sq);
+    for (limit, fits) in [(7, false), (8, true)] {
+        let max_rows = Some(limit);
+        let fresh = query_with(&first, text, &no_params(), &QueryOptions { max_rows });
+        assert_eq!(fresh.is_ok(), fits);
+        let options = StandingOptions::new().with_max_rows(max_rows);
+        let built = StandingQuery::build_with(&first, text, &no_params(), options);
+        assert_eq!(built.is_ok(), fits);
     }
 }
 

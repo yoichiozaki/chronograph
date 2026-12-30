@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use super::super::analysis::{DEGREES, free_vars};
+use super::super::analysis::{DEGREES, children, free_vars};
 use super::super::exec::Segment;
 use super::super::matcher::{Condition, EndFirst, NamedPath, Step};
 use super::super::syntax::{BinOp, Expr, NodePat, RelPat};
@@ -29,7 +29,8 @@ type Known<'k> = &'k dyn Fn(usize) -> bool;
 #[derive(Default)]
 struct Planned<'q> {
     access: Access<'q>,
-    direct: bool,
+    rel_sure: bool,
+    node_sure: bool,
     end_first: Option<EndFirst>,
     types: Vec<Lookup<'q>>,
 }
@@ -46,23 +47,32 @@ pub(crate) struct Planner<'p> {
     pub(crate) bound: usize,
     /// Whether the property `weight` of a relationship is its weight, whose check may fail.
     pub(crate) weights: bool,
+    /// Whether trails and paths count for `max_rows`. Then no node is left out for what lies behind them: how
+    /// the start is found depends on the sizes and on the indexes that there are, and the count
+    /// would, too.
+    pub(crate) limited: bool,
 }
 
 impl Planner<'_> {
     /// Plans the access of every step of a clause that starts a pattern at a node that is not
-    /// bound, and which other steps are direct.
+    /// bound, and which steps check nothing that can fail.
     pub(crate) fn plan<'q>(&self, steps: &mut [Step<'q>], after: &[Vec<Condition<'q>>]) {
         let planned = self.accesses(steps, after);
         for (step, planned) in steps.iter_mut().zip(planned) {
             match step {
-                Step::Start { access, .. } => *access = planned.access,
+                Step::Start { access, sure, .. } => {
+                    *access = planned.access;
+                    *sure = planned.node_sure;
+                }
                 Step::Expand {
-                    direct,
+                    rel_sure,
+                    node_sure,
                     end_first,
                     types,
                     ..
                 } => {
-                    *direct = planned.direct;
+                    *rel_sure = planned.rel_sure;
+                    *node_sure = planned.node_sure;
                     *end_first = planned.end_first;
                     *types = planned.types;
                 }
@@ -80,7 +90,11 @@ impl Planner<'_> {
         let mut paths = self.paths.iter().peekable();
         for (i, step) in steps.iter().enumerate() {
             let slot = match step {
-                Step::Start { slot, .. } => *slot,
+                Step::Start { pat, slot, .. } => {
+                    let known = |s: usize| s < self.bound || own.contains(&s);
+                    out[i].node_sure = self.sure_props(pat, &known);
+                    *slot
+                }
                 Step::Expand {
                     rel,
                     node,
@@ -94,13 +108,14 @@ impl Planner<'_> {
                         out[i].end_first =
                             self.end_first(node, *node_slot, &after[i], &known, alone);
                     }
-                    let sure = self.sure_rel(rel, &known);
+                    let rel_sure = self.sure_rel(rel, &known);
                     own.extend(rel_slot);
                     let known = |s: usize| s < self.bound || own.contains(&s);
                     // (Those of the node are checked before whether it is the one that is bound.)
-                    let sure = sure && node.props.iter().all(|(_, e)| self.sure_prop(e, &known));
-                    out[i].direct = sure;
-                    if sure {
+                    let node_sure = self.sure_props(node, &known);
+                    (out[i].rel_sure, out[i].node_sure) = (rel_sure, node_sure);
+                    // (The conditions on the relationship of a shortest path are checked once it is found.)
+                    if rel_sure && node_sure && shortest.is_none() {
                         let known = |s: usize| known(s) && Some(s) != *rel_slot;
                         out[i].types = self.types(rel, &after[i], &known);
                     }
@@ -182,18 +197,19 @@ impl Planner<'_> {
                 node,
                 rel_slot,
                 node_slot,
+                shortest,
                 ..
             } = step
             else {
                 break;
             };
             sure &= self.sure_rel(rel, &|s| bound(s) || own.contains(&s));
-            if !sure {
+            if !sure || self.limited && shortest.is_some() {
                 break;
             }
             own.extend(rel_slot);
             let known = |s: usize| bound(s) || own.contains(&s);
-            let sure_props = node.props.iter().all(|(_, e)| self.sure_prop(e, &known));
+            let sure_props = self.sure_props(node, &known);
             let conditions = if sure_props { &after[j][..] } else { &[] };
             let target = match rel_slot {
                 Some(s) if bound(*s) => rel.hops.is_none().then_some(Target::End(rel, *s)),
@@ -211,6 +227,10 @@ impl Planner<'_> {
                 node: last,
                 target,
             }));
+            // (A start without a relationship that fits has no trail.)
+            if self.limited && rel.hops.is_some() {
+                break;
+            }
             last = node;
             rels.push(Hop {
                 rel,
@@ -358,8 +378,11 @@ impl Planner<'_> {
 
     /// Whether the checks of a node cannot fail, when they are made with the slots `known` bound.
     fn sure_node(&self, pat: &NodePat, conditions: &[Condition<'_>], known: Known<'_>) -> bool {
+        self.sure_props(pat, known) && conditions.iter().all(|c| self.sure_condition(c))
+    }
+
+    fn sure_props(&self, pat: &NodePat, known: Known<'_>) -> bool {
         pat.props.iter().all(|(_, e)| self.sure_prop(e, known))
-            && conditions.iter().all(|c| self.sure_condition(c))
     }
 
     fn sure_rel(&self, rel: &RelPat, known: Known<'_>) -> bool {
@@ -397,9 +420,8 @@ impl Planner<'_> {
             Value::Bool(_) | Value::Null => Sure::Truth,
             _ => Sure::Any,
         };
-        // What a variable is if it is not null.
         let kind = |x: &Expr| match x {
-            Expr::Var(v) if !self.seg.given.contains(v) => self.seg.kinds.get(v).copied().flatten(),
+            Expr::Var(v) => self.seg.kind(v),
             _ => None,
         };
         match e {
@@ -407,6 +429,11 @@ impl Planner<'_> {
             Expr::Null => Some(Sure::Truth),
             Expr::Param(name) => self.params.get(name).map(of_value),
             Expr::Var(_) => Some(Sure::Any),
+            Expr::List(_) | Expr::Map(_) => {
+                let mut items = children(e).into_iter();
+                let sure = items.all(|x| self.sure(x).is_some());
+                sure.then_some(Sure::Any)
+            }
             Expr::Prop(x, _) => matches!(kind(x)?, "node" | "relationship").then_some(Sure::Any),
             Expr::Not(x) => truth(self.sure(x)? == Sure::Truth),
             Expr::IsNull(x, _) => truth(self.sure(x).is_some()),

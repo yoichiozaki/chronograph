@@ -373,7 +373,7 @@ pub fn column_kinds(
 ) -> Result<Vec<Option<ColumnKind>>> {
     let parsed = syntax::parse(text, false)?;
     let params = named_params(params)?;
-    Ok(exec::plan(&parsed, &params)?.column_kinds)
+    Ok(exec::plan(&parsed, &params, QueryOptions::default())?.column_kinds)
 }
 
 /// Runs a statement (see [Changing a workspace](self#changing-a-workspace)) on the workspace
@@ -425,8 +425,7 @@ pub fn execute_after_with<T, E: From<Error>>(
 ) -> std::result::Result<T, E> {
     let params = &*named_params(params)?;
     let parsed = syntax::parse(text, false)?;
-    let mut program = exec::plan(&parsed, params)?;
-    program.options = *options;
+    let mut program = exec::plan(&parsed, params, *options)?;
     if graph.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
         return Err(Error::RequiresSimpleGraph.into());
     }

@@ -4131,7 +4131,7 @@ order.
      - **Only a judgment refuses.** A `ValueError` or an error of the library about the graph is one, and its text goes to the client. Everything else that
        a check raises is a mistake of the server's owner: the ref stays, the text stays on the server, and the client learns
        only that the check failed.
-137. **Queries look only where an answer can be, fifth part (0.5, #959, #960, #961, #970, #977, #978).**
+137. **Queries look only where an answer can be, fifth part (0.5, #959, #960, #961, #970, #977, #978, #981, #982).**
      - **A lookup is chosen by what it takes, not by what it leaves.** The nodes of a label come in the order of their IDs, those of a range have
        to be sorted. One function says what each lookup costs, and what does not pay is no candidate.
      - **A lookup never hides an error.** `MATCH (h)-[:R {x: 1 / 0}]->(n)` fails if `h` has any relationship of this type. So the edge between two
@@ -4157,11 +4157,22 @@ order.
        many relationships does not make it, because it would often pay for the whole graph to save a look at one node, and neither does one
        that wants a page, whose rows often come at once. What they try is counted instead. When that has cost as much as the index, it is
        made, by a statement that starts over or by the next one: so it costs about twice the best choice at most.
+     - **The index of types has the ends of each type in two orders** (#981), by the first and by the last node, so that those of one node are together in
+       either direction. The type itself is there once, so two orders take less than the one before, which had it with every relationship. The other
+       properties of relationships have the index that those of nodes have. It is made only where nothing is asked of the nodes.
+     - **What counts for `max_rows` depends on the statement and the graph alone.** A pattern that is searched backwards leaves out starts, and with them
+       trails that a limit counts, and which way is taken depends on the sizes and on the indexes that earlier statements have left. So with a limit no pattern is
+       searched backwards over a variable length. Rejected: to say that the count may be smaller, because then nobody can choose a limit.
+     - **What cannot fail is decided in one place** (`Planner::sure`), once for each check of a statement, and the matcher of `query`, that of standing queries and the marks of
+       subqueries read it from the plan. They had two rules, and one found an error that the other did not look for.
+     - **An answer that is the same for all rows belongs to the version**, with the rows of a standing query. An update that needs the new one does not pay for it from its budget,
+       because an evaluation from scratch goes on with it.
      - **There is more than one way back to the start of a pattern.** The one that begins with the fewest nodes is tried first, and the next one if it
        leads through a node that very many are connected to. Together they may take twice the work of trying all nodes.
      - **A trail is a link to the one before it,** with a hash and a jump back, so that matches of any length compare and hash in no time and share
        what they have in common. A list for each match is simpler, and takes the square of the length. A match that an update finds is put on
        the links of its neighbors in the result, since the search that found it knows nothing of them. (A table of all links would find
-       every common beginning, also of rows that an `ORDER BY` has parted, and take as much memory as the links.)
+       every common beginning, also of rows that an `ORDER BY` has parted, and take as much memory as the links.) The search, the key of a match, a path and
+       the list of `-[r*]->` are the same links (#982). Whoever reads a whole list writes it out for that and does not keep it: that would be the square again.
      - **Histories have the dynamic policy.** The conservative one is there for an index that somebody keeps, whose updates never cost more than a
        rebuild. Nobody keeps the index of a history, and the answer is the same.

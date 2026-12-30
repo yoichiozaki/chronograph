@@ -152,6 +152,14 @@ pub(crate) struct Work {
 }
 
 impl Work {
+    /// Counts what the subqueries of `cx` have examined for an answer that the program of a version keeps. An
+    /// evaluation from scratch does not have to find it again, so the budget is not for that.
+    pub(crate) fn kept(&mut self, cx: &Cx<'_, HandleView<'_>>) {
+        let units = cx.program.map_or(0, |program| program.work.take());
+        self.done += units;
+        self.budget = self.budget.saturating_add(units);
+    }
+
     /// Counts `units`, and stops beyond the budget.
     #[inline]
     pub(crate) fn add(&mut self, units: u64) -> Res<()> {
@@ -1308,7 +1316,6 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             row,
             slots: step.slots,
             wanted: None,
-            every_trail: self.rows.is_some(),
             why: None,
         });
         let nodes: Box<dyn Iterator<Item = u32> + 'a> = match found {

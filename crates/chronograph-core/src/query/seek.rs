@@ -374,9 +374,6 @@ pub(crate) struct Seek<'s, 'a, G> {
     pub(crate) slots: &'s Slots,
     /// The number of rows after which it stops, if it is known.
     pub(crate) wanted: Option<usize>,
-    /// No node is left out because of what lies behind a variable-length relationship: that depends on
-    /// the sizes of the graph, and so would the number of trails.
-    pub(crate) every_trail: bool,
     /// Where to write what is decided.
     pub(crate) why: Option<&'s mut Choice>,
 }
@@ -615,9 +612,6 @@ impl<'q> Access<'q> {
         let too_many = |k: usize| cost(REACHED, k, wanted) > count;
         let mut ways: Vec<(&Via<'q>, Narrowed<'_>, Way)> = Vec::new();
         for (i, via) in self.vias.iter().enumerate() {
-            if seek.every_trail && via.rels.iter().any(|hop| hop.rel.hops.is_some()) {
-                continue;
-            }
             let (found, by) = match &via.target {
                 Target::Bound(slot) => match row[*slot] {
                     Some(V::Node(v)) => (Narrowed::Nodes(vec![v]), By::default()),

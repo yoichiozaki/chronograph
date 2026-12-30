@@ -235,13 +235,14 @@ struct Compiled {
 }
 
 impl Compiled {
-    /// The planned query for one version, of which it keeps answers of subqueries.
-    fn plan(&self) -> Result<Program<'_>> {
-        let mut program = exec::plan(&self.stmt, &self.params)?;
+    /// The planned query for one version. It keeps the answers of the subqueries that take nothing from
+    /// outside, of which the version has these `answers` already.
+    fn plan(&self, answers: &[Option<V>]) -> Result<Program<'_>> {
+        let mut program = exec::plan(&self.stmt, &self.params, self.options)?;
         program.lists = self.lists.clone();
-        // (Only the matcher that runs the subqueries reads the limit there.)
-        program.options = self.options;
-        program.kept = Some(program.subs.iter().map(|_| OnceCell::new()).collect());
+        let known = answers.iter().cloned().chain(std::iter::repeat(None));
+        let kept = known.map(|answer| answer.map_or_else(OnceCell::new, OnceCell::from));
+        program.kept = Some(kept.take(program.subs.len()).collect());
         Ok(program)
     }
 }
@@ -285,6 +286,8 @@ struct State {
     union: Option<Body>,
     /// `SKIP` and `LIMIT` of the `RETURN` of every part.
     pages: Vec<(usize, Option<usize>)>,
+    /// What the subqueries that take nothing from outside answer, as far as a row has asked them.
+    answers: Vec<Option<V>>,
 }
 
 impl State {
@@ -469,11 +472,11 @@ fn joined(part: usize, (at, values): &state::Entry) -> (MatchKey, Row) {
 /// Evaluates a maintained query on `snapshot` with the standing matcher.
 fn maintained(
     query: &Compiled,
+    program: &Program<'_>,
     snapshot: &Snapshot,
     work: &mut Work,
 ) -> std::result::Result<State, Stop> {
     let limit = query.options.max_rows;
-    let program = query.plan()?;
     let names = snapshot.names();
     let kinds = program.kinds_for_all(snapshot);
     let content = snapshot.with_lookups(&kinds);
@@ -481,10 +484,10 @@ fn maintained(
     let cx = Cx {
         view: &view,
         params: &query.params,
-        program: Some(&program),
+        program: Some(program),
     };
-    let union = shape::union(&program);
-    let planned = Planned::new(&program, union.as_ref(), &names, view.directed);
+    let union = shape::union(program);
+    let planned = Planned::new(program, union.as_ref(), &names, view.directed);
     let (changed, touched) = (Changed::default(), HashSet::new());
     let mut parts = Vec::with_capacity(planned.parts.len());
     let mut pages = Vec::with_capacity(planned.parts.len());
@@ -537,6 +540,7 @@ fn maintained(
         parts,
         union,
         pages,
+        answers: program.answers(),
     };
     state.check_results(&planned, limit)?;
     Ok(state)
@@ -577,13 +581,28 @@ fn over_the_limit(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> 
 }
 
 /// A full evaluation of `query` on `snapshot`: maintained if possible, otherwise from scratch
-/// with the reason. Returns the data and the matching work.
-fn evaluate(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> {
+/// with the reason. Returns the data and the matching work. `program` is the query planned for this version, if
+/// somebody has begun with that.
+fn evaluate(
+    query: &Compiled,
+    snapshot: &Snapshot,
+    program: Option<&Program<'_>>,
+) -> Result<(Data, u64)> {
     if let Some(what) = query.unsupported {
         let reason = recomputed(what);
         let (rows, work) = fresh(query, snapshot)?;
         return Ok((Data::Recomputed { rows, reason }, work));
     }
+    let own;
+    let program = match program {
+        Some(program) => program,
+        None => {
+            own = query.plan(&[])?;
+            &own
+        }
+    };
+    // (What an update has done that gave up is counted.)
+    program.work.set(0);
     let bound = (snapshot.edge_count() as u64)
         .saturating_mul(64)
         .max(MIN_BOUND);
@@ -592,7 +611,7 @@ fn evaluate(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> {
         budget: bound,
         seeds: 0,
     };
-    match maintained(query, snapshot, &mut work) {
+    match maintained(query, program, snapshot, &mut work) {
         Ok(state) => Ok((Data::Maintained(state), work.done)),
         Err(Stop::Rows) => {
             let (data, more) = over_the_limit(query, snapshot)?;
@@ -759,21 +778,24 @@ impl StandingQuery {
     ) -> Result<Self> {
         let params = super::named_params(params)?.into_owned();
         let stmt = syntax::parse(text, true)?;
-        let Program { columns, lists, .. } = exec::plan(&stmt, &params)?;
+        let limits = QueryOptions {
+            max_rows: options.max_rows,
+        };
+        let program = exec::plan(&stmt, &params, limits)?;
+        let late_trails = shape::late_trails(&program);
+        let Program { columns, lists, .. } = program;
         let query = Arc::new(Compiled {
             lists,
             text: text.to_owned(),
             params,
-            options: QueryOptions {
-                max_rows: options.max_rows,
-            },
+            options: limits,
             columns,
             unsupported: shape::unsupported(&stmt),
             reads: Reads::of(&stmt),
-            late_trails: shape::late_trails(&stmt),
+            late_trails,
             stmt,
         });
-        let (data, work) = evaluate(&query, snapshot)?;
+        let (data, work) = evaluate(&query, snapshot, None)?;
         let mut stats = StandingStats::new(UpdateMode::Build);
         stats.work = work;
         let me = Inner {
@@ -844,14 +866,14 @@ impl StandingQuery {
             }
             Data::Recomputed { reason, .. } => {
                 let reason = format!("the previous version was evaluated from scratch: {reason}");
-                return self.rebuild(target, stats, reason);
+                return self.rebuild(target, stats, reason, None);
             }
             Data::Maintained(state) => state,
         };
         if self.policy == UpdatePolicy::Conservative
             && let Some(reason) = first_removal(&path, target, &query.reads)
         {
-            return self.rebuild(target, stats, reason);
+            return self.rebuild(target, stats, reason, None);
         }
         // Only from this version on, a query checks edges from before.
         let edges = [me, target].map(|s| s.edge_count() as u64);
@@ -861,10 +883,12 @@ impl StandingQuery {
                 "the graph now has the {min} edges that a trail of the query needs, so that the \
                  query checks properties of its relationships that can raise an error"
             );
-            return self.rebuild(target, stats, reason);
+            return self.rebuild(target, stats, reason, None);
         }
         let budget = inner.fresh_work.max(MIN_BUDGET);
-        match self.update(state, target, &changed, budget, &mut stats) {
+        // An evaluation from scratch can go on with the answers that the update has found.
+        let program = query.plan(&[])?;
+        match self.update(state, &program, target, &changed, budget, &mut stats) {
             Ok(next) => Ok(next),
             Err(Stop::Matched) => unreachable!("only a probe stops at a match"),
             Err(Stop::Rows) => {
@@ -876,22 +900,26 @@ impl StandingQuery {
                     "the update's work exceeded its budget of {budget} units (the work of the \
                      last full evaluation, at least {MIN_BUDGET})"
                 );
-                self.rebuild(target, stats, reason)
+                self.rebuild(target, stats, reason, Some(&program))
             }
-            Err(Stop::Everywhere(reason)) => self.rebuild(target, stats, reason.to_string()),
+            Err(Stop::Everywhere(reason)) => {
+                self.rebuild(target, stats, reason.to_string(), Some(&program))
+            }
             Err(Stop::Fail(e)) => {
                 // A fresh evaluation raises the error itself (the update evaluates what a fresh
                 // evaluation would); if it does not, its result is used.
                 let reason =
                     format!("the update met an error that a full evaluation does not: {e}");
-                self.rebuild(target, stats, reason)
+                self.rebuild(target, stats, reason, Some(&program))
             }
         }
     }
 
+    /// The version `target`, for which `program` is planned.
     fn update(
         &self,
         old: &State,
+        program: &Program<'_>,
         target: &Snapshot,
         changed: &Changed,
         budget: u64,
@@ -903,7 +931,7 @@ impl StandingQuery {
             budget,
             seeds: 0,
         };
-        let moved = self.moved(old, target, changed, &mut work, stats);
+        let moved = self.moved(old, program, target, changed, &mut work, stats);
         stats.work += work.done;
         stats.seeds += work.seeds;
         let (state, delta) = moved?;
@@ -955,13 +983,13 @@ impl StandingQuery {
     fn moved(
         &self,
         old: &State,
+        program: &Program<'_>,
         target: &Snapshot,
         changed: &Changed,
         work: &mut Work,
         stats: &mut StandingStats,
     ) -> std::result::Result<(State, Delta), Stop> {
         let (source, query) = (&self.inner.snapshot, &self.inner.query);
-        let program = query.plan()?;
         let kinds = program.kinds_for_all(target);
         let names = target.names();
         let (before, after) = (source.with_lookups(&kinds), target.with_lookups(&kinds));
@@ -971,24 +999,20 @@ impl StandingQuery {
         ];
         // (Each version has its own answers of the subqueries that are the same for all rows.)
         let asks = program.subs.iter().any(Option::is_some);
-        let later = asks.then(|| query.plan()).transpose()?;
-        let programs = [&program, later.as_ref().unwrap_or(&program)];
+        let earlier = asks.then(|| query.plan(&old.answers)).transpose()?;
+        let programs = [earlier.as_ref().unwrap_or(program), program];
         let [old_cx, new_cx] = [0, 1].map(|i| Cx {
             view: &views[i],
             params: &query.params,
             program: Some(programs[i]),
         });
-        let marked = subqueries::mark(
-            [&old_cx, &new_cx],
-            &query.stmt.kinds,
-            &query.reads,
-            changed,
-            target,
-            work,
-        )?;
+        let marked =
+            subqueries::mark([&old_cx, &new_cx], &query.stmt.kinds, changed, target, work)?;
         let changed = marked.as_ref().unwrap_or(changed);
-        let union = shape::union(&program);
-        let planned = Planned::new(&program, union.as_ref(), &names, target.is_directed());
+        // The answers that are the same for all rows are those from before: it would have stopped otherwise.
+        program.keep(&old.answers);
+        let union = shape::union(program);
+        let planned = Planned::new(program, union.as_ref(), &names, target.is_directed());
         let limit = query.options.max_rows;
         let clean = |v: &V| !touches(v, changed, &views[1]);
         let touched = HashSet::new();
@@ -996,6 +1020,7 @@ impl StandingQuery {
             parts: Vec::with_capacity(old.parts.len()),
             union: None,
             pages: old.pages.clone(),
+            answers: Vec::new(),
         };
         let mut result = Delta::default();
         let mut rows = [Vec::new(), Vec::new()];
@@ -1080,11 +1105,20 @@ impl StandingQuery {
             state.union = Some(body);
         }
         state.check_results(&planned, limit)?;
+        // (Those from before are lists that rows hold already.)
+        let answers = old.answers.iter().zip(program.answers());
+        state.answers = answers.map(|(old, new)| old.clone().or(new)).collect();
         Ok((state, result))
     }
 
-    fn rebuild(&self, target: &Snapshot, stats: StandingStats, reason: String) -> Result<Self> {
-        let (data, work) = evaluate(&self.inner.query, target)?;
+    fn rebuild(
+        &self,
+        target: &Snapshot,
+        stats: StandingStats,
+        reason: String,
+        program: Option<&Program<'_>>,
+    ) -> Result<Self> {
+        let (data, work) = evaluate(&self.inner.query, target, program)?;
         Ok(self.replaced(target, stats, reason, data, work))
     }
 

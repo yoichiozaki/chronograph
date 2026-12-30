@@ -86,6 +86,8 @@ pub(crate) struct Names<'n> {
     aggregated: bool,
     /// Whether the projection aggregates or is `DISTINCT`, so that only its columns are left.
     projected: bool,
+    /// What the variables of `rows` are, if whoever asks needs to know.
+    seg: Option<&'n Segment>,
 }
 
 impl<'n> Names<'n> {
@@ -101,6 +103,15 @@ impl<'n> Names<'n> {
             columns,
             aggregated: false,
             projected,
+            seg: None,
+        }
+    }
+
+    /// The same names, for subqueries that are told what those are that they take from here.
+    pub(crate) fn within(self, seg: &'n Segment) -> Self {
+        Names {
+            seg: Some(seg),
+            ..self
         }
     }
 
@@ -128,6 +139,17 @@ impl<'n> Names<'n> {
         // and is refused like one that the comprehension itself reads.
         let captured = locals.contains(&column);
         Some(if captured { name } else { column })
+    }
+
+    /// What the variable or the column `name` is (see [`Segment::kind`]) inside comprehensions that bind `locals`.
+    fn kind(&self, name: &str, locals: &[&str]) -> Option<&'static str> {
+        let seg = self.seg.filter(|_| !locals.contains(&name))?;
+        let mut columns = self.columns.iter().filter(|_| !self.aggregated);
+        match columns.find(|(_, column)| column == name) {
+            None => seg.kind(name),
+            Some((Expr::Var(v), _)) => seg.kind(v),
+            Some(_) => None,
+        }
     }
 
     /// The error for `name`, which is not among them.
@@ -178,10 +200,36 @@ pub(crate) struct Program<'q> {
     pub(crate) kept: Option<Vec<OnceCell<V>>>,
 }
 
-/// A planned subquery: the outer variables it reads, with their slots in the first segment of each
-/// of its parts.
+impl Program<'_> {
+    /// The answer that is kept of subquery `k`.
+    pub(crate) fn kept_answer(&self, k: usize) -> Option<V> {
+        self.kept.as_ref()?[k].get().cloned()
+    }
+
+    /// All answers that are kept, by the numbers of the subqueries.
+    pub(crate) fn answers(&self) -> Vec<Option<V>> {
+        let kept = self.kept.iter().flatten();
+        kept.map(|answer| answer.get().cloned()).collect()
+    }
+
+    /// Keeps these answers, too, where there is none yet.
+    pub(crate) fn keep(&self, answers: &[Option<V>]) {
+        for (kept, answer) in self.kept.iter().flatten().zip(answers) {
+            if let Some(answer) = answer {
+                kept.get_or_init(|| answer.clone());
+            }
+        }
+    }
+}
+
+/// A variable that a query starts with, and what it is (see [`Segment::kind`]).
+pub(crate) type Given = (String, Option<&'static str>);
+
+/// A planned subquery.
 pub(crate) struct SubPlan<'q> {
-    pub(crate) imports: Vec<(String, usize)>,
+    /// The variables that it takes from outside, by their names there. They have the first slots of the first
+    /// segment of each of its parts.
+    pub(crate) imports: Vec<Given>,
     /// The parts of its `UNION`, or its only one.
     pub(crate) parts: Vec<Plan<'q>>,
     /// Whether a `UNION` takes out the rows that are there already.
@@ -367,6 +415,8 @@ pub(crate) struct Segment {
     /// The variables that some other clause than a pattern gave a value, which may be of any type,
     /// also if a pattern uses them since.
     pub(crate) given: HashSet<String>,
+    /// What those of them are that a subquery has from a pattern outside.
+    outside: HashMap<String, &'static str>,
     /// Those of them that hold nodes or relationships, as the clause says.
     held: HashMap<String, Held>,
 }
@@ -431,6 +481,14 @@ impl Held {
 const NAMED_PATH: &str = "named path";
 
 impl Segment {
+    /// What the variable `name` is if it is not null, where a pattern says so: a node, for example.
+    pub(crate) fn kind(&self, name: &str) -> Option<&'static str> {
+        match self.given.contains(name) {
+            true => self.outside.get(name).copied(),
+            false => self.kinds.get(name).copied().flatten(),
+        }
+    }
+
     /// What `e` gives, if the statement says so. (Any expression can also give null.)
     fn holds(&self, e: &Expr) -> Option<Held> {
         self.holds_in(e, &[])
@@ -750,18 +808,21 @@ fn page_count(
 pub(crate) struct Planner<'q, 'p> {
     pub(crate) stmt: &'q Statement,
     pub(crate) params: &'p BTreeMap<String, Value>,
+    /// Whether the statement runs with `max_rows`.
+    pub(crate) limited: bool,
     /// The outer variables each subquery reads (once the expression that tests it was checked):
     /// those of the rows, and those of the comprehensions around it.
     pub(crate) imports: Vec<Vec<String>>,
     /// The subqueries found in expressions that are still to be planned, each with its own names
     /// for its `imports`.
-    pending: VecDeque<(usize, Vec<String>)>,
+    pending: VecDeque<(usize, Vec<Given>)>,
 }
 
 /// Plans `stmt` (see [`Planner`]).
 pub(crate) fn plan<'q>(
     stmt: &'q Statement,
     params: &BTreeMap<String, Value>,
+    options: QueryOptions,
 ) -> Result<Program<'q>> {
     // Parameters and function calls are checked before anything else, so that a missing
     // parameter or a malformed call is an error whether or not any row reaches it.
@@ -785,6 +846,7 @@ pub(crate) fn plan<'q>(
     let mut planner = Planner {
         stmt,
         params,
+        limited: options.max_rows.is_some(),
         imports: vec![Vec::new(); stmt.subqueries.len()],
         pending: VecDeque::new(),
     };
@@ -792,7 +854,7 @@ pub(crate) fn plan<'q>(
     // Planning a subquery finds the ones inside it. They wait for their turn, because planning
     // each where it appears would recurse into every level.
     let mut subs: Vec<Option<SubPlan>> = stmt.subqueries.iter().map(|_| None).collect();
-    while let Some((k, names)) = planner.pending.pop_front() {
+    while let Some((k, given)) = planner.pending.pop_front() {
         let query = &*stmt.subqueries[k];
         let distinct = query.parts.len() > 1 && !query.union_all;
         let wanted = match stmt.kinds[k] {
@@ -801,8 +863,9 @@ pub(crate) fn plan<'q>(
             SubqueryKind::Count => enough[k].filter(|&n| n <= 1 || !distinct),
             SubqueryKind::Comprehension => None,
         };
-        let (parts, _) = planner.union(&query.parts, &names, wanted)?;
-        let imports = planner.imports[k].iter().cloned().zip(0..);
+        let (parts, _) = planner.union(&query.parts, &given, wanted)?;
+        let kinds = given.iter().map(|(_, kind)| *kind);
+        let imports = planner.imports[k].iter().cloned().zip(kinds);
         subs[k] = Some(SubPlan {
             imports: imports.collect(),
             parts,
@@ -820,7 +883,7 @@ pub(crate) fn plan<'q>(
         }
     }
     Ok(Program {
-        options: QueryOptions::default(),
+        options,
         parts,
         union_all: stmt.union_all,
         columns,
@@ -840,7 +903,7 @@ impl<'q> Planner<'q, '_> {
     fn union(
         &mut self,
         parts: &'q [SingleQuery],
-        initial: &[String],
+        initial: &[Given],
         wanted: Option<usize>,
     ) -> Result<(Vec<Plan<'q>>, Vec<String>)> {
         let mut plans = Vec::with_capacity(parts.len());
@@ -868,7 +931,7 @@ impl<'q> Planner<'q, '_> {
     pub(crate) fn query(
         &mut self,
         q: &'q SingleQuery,
-        initial: Vec<String>,
+        initial: Vec<Given>,
     ) -> Result<(Plan<'q>, Option<Vec<String>>)> {
         self.clauses(&q.clauses, initial)
     }
@@ -877,17 +940,22 @@ impl<'q> Planner<'q, '_> {
     pub(crate) fn clauses(
         &mut self,
         clauses: &'q [Clause],
-        initial: Vec<String>,
+        initial: Vec<Given>,
     ) -> Result<(Plan<'q>, Option<Vec<String>>)> {
+        let names = || initial.iter().map(|(name, _)| name.clone());
         let mut plan = Plan {
-            layouts: vec![Layout::new(initial.clone())],
+            layouts: vec![Layout::new(names().collect())],
             ops: Vec::new(),
             column_kinds: Vec::new(),
         };
         let mut seg = Segment {
             layout: 0,
-            given: initial.iter().cloned().collect(),
-            kinds: initial.into_iter().map(|n| (n, None)).collect(),
+            given: names().collect(),
+            kinds: names().map(|n| (n, None)).collect(),
+            outside: (initial
+                .iter()
+                .filter_map(|(n, kind)| Some((n.clone(), (*kind)?))))
+            .collect(),
             held: HashMap::new(),
         };
         let mut columns = None;
@@ -907,7 +975,7 @@ impl<'q> Planner<'q, '_> {
                 }
                 ClauseKind::Unwind { expr, var } => {
                     let layout = &mut plan.layouts[seg.layout];
-                    self.check_expr(expr, Names::of(layout))?;
+                    self.check_expr(expr, Names::of(layout).within(&seg))?;
                     if layout.has(var) {
                         return Err(err(format!(
                             "UNWIND ... AS {var}: variable `{var}` is already bound"
@@ -945,6 +1013,11 @@ impl<'q> Planner<'q, '_> {
                                 renamed.given.insert(name.clone());
                                 let held = seg.holds(e).map(|held| (name.clone(), held));
                                 renamed.held.extend(held);
+                                if let Expr::Var(v) = e
+                                    && let Some(kind) = seg.outside.get(v)
+                                {
+                                    renamed.outside.insert(name.clone(), kind);
+                                }
                             }
                         }
                         seg = renamed;
@@ -1059,12 +1132,14 @@ impl<'q> Planner<'q, '_> {
                  EXISTS {{ MATCH ... }}"
             )));
         }
-        let read = mentioned(query.clauses())
-            .into_iter()
-            .filter_map(|v| Some((visible.outer(v, locals)?.to_owned(), v.to_owned())));
-        let (outer, inner) = read.unzip();
+        let read = mentioned(query.clauses()).into_iter().filter_map(|v| {
+            let outer = visible.outer(v, locals)?;
+            let kind = visible.kind(outer, locals);
+            Some((outer.to_owned(), (v.to_owned(), kind)))
+        });
+        let (outer, given) = read.unzip();
         self.imports[k] = outer;
-        self.pending.push_back((k, inner));
+        self.pending.push_back((k, given));
         Ok(())
     }
 
@@ -1099,11 +1174,7 @@ impl<'q> Planner<'q, '_> {
             let first = steps.len();
             let slot = self.declare(plan, seg, &p.start.var, "node")?;
             binding_step.resize(plan.layouts[seg.layout].width() - bound, steps.len());
-            steps.push(Step::Start {
-                pat: &p.start,
-                slot,
-                access: seek::Access::default(),
-            });
+            steps.push(Step::start(&p.start, slot));
             for (rel, node) in &p.steps {
                 let kind = if rel.hops.is_some() {
                     "path"
@@ -1113,23 +1184,14 @@ impl<'q> Planner<'q, '_> {
                 let rel_slot = self.declare(plan, seg, &rel.var, kind)?;
                 let node_slot = self.declare(plan, seg, &node.var, "node")?;
                 binding_step.resize(plan.layouts[seg.layout].width() - bound, steps.len());
-                steps.push(Step::Expand {
-                    rel,
-                    node,
-                    rel_slot,
-                    node_slot,
-                    shortest: p.shortest,
-                    direct: false,
-                    end_first: None,
-                    types: Vec::new(),
-                });
+                steps.push(Step::expand(rel, node, [rel_slot, node_slot], p.shortest));
             }
             let slot = self.declare_path(plan, seg, p)?;
             binding_step.resize(plan.layouts[seg.layout].width() - bound, steps.len() - 1);
             paths.extend(NamedPath::of(slot, first, p));
         }
         let layout = &plan.layouts[seg.layout];
-        let visible = Names::of(layout);
+        let visible = Names::of(layout).within(seg);
         for p in patterns {
             let nodes = std::iter::once(&p.start).chain(p.steps.iter().map(|(_, n)| n));
             for n in nodes {
@@ -1158,6 +1220,7 @@ impl<'q> Planner<'q, '_> {
             slots: &layout.slots,
             bound,
             weights: false,
+            limited: self.limited,
         };
         // The last step after which one of the conditions so far is checked.
         let mut latest: Option<usize> = None;
@@ -1237,7 +1300,7 @@ impl<'q> Planner<'q, '_> {
             }
         }
         for (e, _) in &items {
-            self.check_names(e, Names::of(layout))?;
+            self.check_names(e, Names::of(layout).within(seg))?;
         }
         let aggregating = items.iter().any(|(e, _)| has_aggregate(e));
         if aggregating {
@@ -1259,7 +1322,7 @@ impl<'q> Planner<'q, '_> {
         }
         let projected = aggregating || p.distinct;
         // What `ORDER BY` and `WHERE` read: the columns, and the variables before the projection.
-        let visible = Names::after(layout, &items, projected);
+        let visible = Names::after(layout, &items, projected).within(seg);
         // The items that an equal expression stands for. A column hides the variable of its name:
         // where an item reads that variable, the same expression after it reads the column.
         let hides = |(e, c): &&(Expr, String)| !matches!(e, Expr::Var(v) if v == c);
@@ -2107,8 +2170,8 @@ fn run_subquery<G: GraphView>(
             break;
         }
         let mut row = unit_row(part);
-        for (name, slot) in &sub.imports {
-            row[*slot] = Some(scope.value(name)?.clone());
+        for (value, (name, _)) in row.iter_mut().zip(&sub.imports) {
+            *value = Some(scope.value(name)?.clone());
         }
         (_, reached) = run_reads(cx, part, 0, vec![row], results, wanted)?;
     }
@@ -2177,8 +2240,7 @@ pub(crate) fn run_counted_with(
     params: &BTreeMap<String, Value>,
     options: &QueryOptions,
 ) -> Result<(QueryResult, u64)> {
-    let mut program = plan(stmt, params)?;
-    program.options = *options;
+    let mut program = plan(stmt, params, *options)?;
     let reading = program.reading_of(snapshot);
     let make = |r: &Reading| StateView::of_version(snapshot, &r.kinds, r.dense);
     let (view, rows) = on_a_view(&mut program, reading, make, |view, program| {
