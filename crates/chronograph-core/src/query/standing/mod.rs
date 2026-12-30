@@ -12,14 +12,16 @@
 //! * **Maintained**: every clause that reads. `MATCH` and `OPTIONAL MATCH` with patterns of fixed
 //!   and variable length (relationship isomorphism included), named or not, `WHERE`, `UNWIND`, `WITH` and
 //!   `RETURN` with `DISTINCT`, aggregates, `ORDER BY`, `SKIP` and `LIMIT`, `UNION` and `UNION ALL`.
+//!   Pattern predicates, pattern comprehensions, `EXISTS` and `COUNT` with `MATCH` and `WHERE` inside
+//!   (`subqueries`).
 //!   Node, edge, weight, attribute and label changes are followed; `degree` and its variants
 //!   make a node's edges part of what a match reads. `count` and integer `sum` are maintained
 //!   through counts; `min`, `max`, `avg`, `collect`, `stDev` and `stDevP`, the percentiles,
 //!   `DISTINCT` aggregates and `sum` of floats are recomputed for the groups whose matches
 //!   changed. `SKIP` and `LIMIT` are applied when the rows are read.
-//! * **Recomputed**: queries with pattern predicates,
-//!   `EXISTS` subqueries, `shortestPath`, `allShortestPaths` and pattern
-//!   comprehensions, and a part of a query with more than 128 steps in its patterns: the start
+//! * **Recomputed**: queries with `shortestPath` or `allShortestPaths`, those with a subquery that
+//!   has another one, `OPTIONAL MATCH`, `WITH`, `UNWIND`, an aggregate, `DISTINCT`, `ORDER BY` or a page
+//!   inside, and a part of a query with more than 128 steps in its patterns: the start
 //!   of a pattern and each hop (a relationship with the node after it) count one, and so does an
 //!   `UNWIND` or a `WITH`.
 //!   Such a query is evaluated from scratch on every version that has changed in something that it reads:
@@ -75,8 +77,10 @@ mod keys;
 mod search;
 mod shape;
 mod state;
+mod subqueries;
 mod view;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -231,9 +235,13 @@ struct Compiled {
 }
 
 impl Compiled {
+    /// The planned query for one version, of which it keeps answers of subqueries.
     fn plan(&self) -> Result<Program<'_>> {
         let mut program = exec::plan(&self.stmt, &self.params)?;
         program.lists = self.lists.clone();
+        // (Only the matcher that runs the subqueries reads the limit there.)
+        program.options = self.options;
+        program.kept = Some(program.subs.iter().map(|_| OnceCell::new()).collect());
         Ok(program)
     }
 }
@@ -505,6 +513,7 @@ fn maintained(
                 _ => search.all(None, &mut emit)?,
             }
             let body = Body::build(ctx, &cx, found.into_inner())?;
+            work.subqueries(&cx)?;
             let counts = counted.map_or_else(Vec::new, |rows| rows.counts);
             states.push(StageState::within(limit, anchors, body, counts)?);
             before = Some(ctx);
@@ -869,6 +878,7 @@ impl StandingQuery {
                 );
                 self.rebuild(target, stats, reason)
             }
+            Err(Stop::Everywhere(reason)) => self.rebuild(target, stats, reason.to_string()),
             Err(Stop::Fail(e)) => {
                 // A fresh evaluation raises the error itself (the update evaluates what a fresh
                 // evaluation would); if it does not, its result is used.
@@ -959,11 +969,24 @@ impl StandingQuery {
             HandleView::new(source, &before, &names),
             HandleView::new(target, &after, &names),
         ];
-        let [old_cx, new_cx] = views.each_ref().map(|view| Cx {
-            view,
+        // (Each version has its own answers of the subqueries that are the same for all rows.)
+        let asks = program.subs.iter().any(Option::is_some);
+        let later = asks.then(|| query.plan()).transpose()?;
+        let programs = [&program, later.as_ref().unwrap_or(&program)];
+        let [old_cx, new_cx] = [0, 1].map(|i| Cx {
+            view: &views[i],
             params: &query.params,
-            program: Some(&program),
+            program: Some(programs[i]),
         });
+        let marked = subqueries::mark(
+            [&old_cx, &new_cx],
+            &query.stmt.kinds,
+            &query.reads,
+            changed,
+            target,
+            work,
+        )?;
+        let changed = marked.as_ref().unwrap_or(changed);
         let union = shape::union(&program);
         let planned = Planned::new(&program, union.as_ref(), &names, target.is_directed());
         let limit = query.options.max_rows;
@@ -1029,6 +1052,8 @@ impl StandingQuery {
                 };
                 stats.delta_rows += (lost.len() + gained.len()) as u64;
                 let (body, moves) = was.body.update(ctx, &old_cx, &new_cx, lost, gained)?;
+                work.subqueries(&old_cx)?;
+                work.subqueries(&new_cx)?;
                 stats.copied_blocks += moves.copies;
                 stats.affected_groups += moves.groups;
                 let pages = [&was.body, &body].map(|body| Page::new(body, ctx.ret));

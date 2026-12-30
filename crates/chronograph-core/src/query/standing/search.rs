@@ -76,6 +76,8 @@ pub(crate) enum Stop {
     Matched,
     /// A step gives more rows than the row limit allows.
     Rows,
+    /// A change in a subquery concerns every row, for the given reason.
+    Everywhere(&'static str),
 }
 
 impl From<Error> for Stop {
@@ -118,6 +120,15 @@ impl Changed {
         }
     }
 
+    /// These and the elements `more`.
+    pub(crate) fn with(&self, more: &Changed, target: &Snapshot) -> Self {
+        Changed::new(
+            &self.node_set | &more.node_set,
+            &self.edge_set | &more.edge_set,
+            target,
+        )
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.nodes.is_empty() && self.edges.is_empty()
     }
@@ -137,6 +148,24 @@ pub(crate) struct Work {
     pub(crate) budget: u64,
     /// Seeds the delta queries started from.
     pub(crate) seeds: u64,
+}
+
+impl Work {
+    /// Counts `units`, and stops beyond the budget.
+    #[inline]
+    pub(crate) fn add(&mut self, units: u64) -> Res<()> {
+        self.done += units;
+        if self.done > self.budget {
+            return Err(Stop::Budget);
+        }
+        Ok(())
+    }
+
+    /// Counts what the subqueries of `cx` have examined since they were counted last.
+    #[inline]
+    pub(crate) fn subqueries(&mut self, cx: &Cx<'_, HandleView<'_>>) -> Res<()> {
+        self.add(cx.program.map_or(0, |program| program.work.take()))
+    }
 }
 
 /// The rows that the steps of a stage give, counted as a query with a row limit counts them.
@@ -345,7 +374,7 @@ fn unbind(row: &mut Row, bound: Option<usize>) {
 
 /// The ways in which a relationship in the direction `dir` can go along `edge`: from which node
 /// to which.
-fn ways(view: &HandleView<'_>, edge: (u32, u32), dir: Dir) -> Vec<(u32, u32)> {
+pub(crate) fn ways(view: &HandleView<'_>, edge: (u32, u32), dir: Dir) -> Vec<(u32, u32)> {
     let back = (edge.1, edge.0);
     match dir {
         Dir::Out if view.directed => vec![edge],
@@ -467,11 +496,8 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
     #[inline]
     fn tick(&mut self) -> Res<()> {
         cancel::poll();
-        self.work.done += 1;
-        if self.work.done > self.work.budget {
-            return Err(Stop::Budget);
-        }
-        Ok(())
+        self.work.add(1)?;
+        self.work.subqueries(self.cx)
     }
 
     /// Every match that goes on from `input`, a row of the stage before (`None` in the first
@@ -596,7 +622,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 if !view.has_node(w) || !labels_fit(w) {
                     continue;
                 }
-                for (cur, edge) in view.neighbors(w, from) {
+                for (cur, edge) in view.arcs(w, from) {
                     if changed.edge(view.key(edge.0, edge.1)) || !self.edge_type_fits(rel.pat, edge)
                     {
                         continue;
@@ -662,7 +688,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                     visit(self, v, &hops)?;
                 }
                 if max.is_none_or(|max| (hops.len() as u64) < max) {
-                    open.push(view.neighbors(v, dir).into_iter());
+                    open.push(view.arcs(v, dir).into_iter());
                 } else {
                     hops.pop();
                 }
@@ -843,7 +869,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
     fn next_nodes(&mut self, rel: &RelPat, at: &[u32], seen: &mut HashSet<u32>) -> Res<Vec<u32>> {
         let mut out = Vec::new();
         for &v in at {
-            for (n, edge) in self.cx.view.neighbors(v, rel.dir) {
+            for (n, edge) in self.cx.view.arcs(v, rel.dir) {
                 self.tick()?;
                 if self.edge_type_fits(rel, edge) && seen.insert(n) {
                     out.push(n);
@@ -949,7 +975,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 r
             });
         }
-        for (n, edge) in view.neighbors(start, dir) {
+        for (n, edge) in view.arcs(start, dir) {
             self.tick()?;
             if !self.edge_usable(t, edge, fixed) || self.changed.node(n) || !self.labels_fit(to, n)
             {
@@ -1307,7 +1333,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         let nodes: Box<dyn Iterator<Item = u32> + 'a> = match found {
             Some(Found::Nodes(nodes)) => Box::new(nodes.into_iter()),
             Some(Found::Run(nodes)) => Box::new(nodes),
-            None => Box::new(self.cx.view.nodes()),
+            None => Box::new(self.cx.view.handles()),
         };
         for v in nodes {
             if t >= self.clean || !self.changed.node(v) {
@@ -1340,7 +1366,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             (None, None) => match step.slot.and_then(|slot| row[slot].as_ref()) {
                 Some(V::Node(end)) if step.returns() => self.between(cur, *end, rel.pat.dir),
                 _ => typed_neighbors(view, cur, rel.pat, false)
-                    .unwrap_or_else(|| view.neighbors(cur, rel.pat.dir)),
+                    .unwrap_or_else(|| view.arcs(cur, rel.pat.dir)),
             },
         };
         // (What is forced was found among what did not change.)
@@ -1420,7 +1446,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                         Some(first) if n < fixed && starts_from(first[n], v) => vec![first[n]],
                         Some(_) if n < fixed => Vec::new(),
                         _ => typed_neighbors(view, v, rel.pat, false)
-                            .unwrap_or_else(|| view.neighbors(v, rel.pat.dir)),
+                            .unwrap_or_else(|| view.arcs(v, rel.pat.dir)),
                     };
                     open.push(next.into_iter());
                 } else {

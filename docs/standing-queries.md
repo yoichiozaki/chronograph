@@ -51,6 +51,7 @@ Every clause that reads:
 | relationships of variable length | `-[*1..3]->`, `-[:ROAD*]-`, with or without a variable that holds the trail |
 | `OPTIONAL MATCH` | its matches, and the row of nulls where it has none |
 | `WHERE` | any condition on the matched elements, parameters and literals, including label tests and `degree(n)`, `in_degree(n)`, `out_degree(n)` |
+| `EXISTS { ... }`, `COUNT { ... }`, pattern predicates, pattern comprehensions | wherever a query can have one, with one or several `MATCH ... WHERE ...` inside and with or without variables from outside |
 | `UNWIND` | lists from anywhere: literals, properties, `collect(...)`, trails |
 | `WITH` | projections and filters, `DISTINCT`, aggregates, `ORDER BY`, `SKIP`, `LIMIT`, `WHERE`, and all that follows |
 | `RETURN` | items, `DISTINCT`, aggregates, `ORDER BY`, `SKIP`, `LIMIT` |
@@ -89,26 +90,43 @@ Aggregates are evaluated only where `query` evaluates them (inside a `CASE`, onl
 taken), so an update raises an aggregate's error exactly when `query` does. `SKIP` and `LIMIT`
 are applied when the rows are read, by the caller or by what follows a `WITH`.
 
-**Recomputed.** Pattern predicates, `EXISTS` and `COUNT` subqueries, `shortestPath`,
-`allShortestPaths` and pattern comprehensions make a query that standing queries do
-not maintain: it is evaluated from scratch on every version that has changed in something that it reads,
+**Subqueries** follow the changes as well: customers without an order, machines that nobody is
+responsible for.
+
+```python
+dead_ends = cg.standing_query(v1, "MATCH (a) WHERE NOT (a)-->() RETURN a", policy="dynamic")
+assert dead_ends.maintained and dead_ends.result.rows == (("Kyoto",),)
+moved = dead_ends.at(v2)
+assert moved.mode == "incremental" and moved.result.rows == ()
+
+roads = cg.standing_query(v1, "MATCH (a) RETURN a, COUNT { MATCH (a)--(b) } AS n", policy="dynamic")
+assert roads.result.rows == (("Kyoto", 1), ("Osaka", 2), ("Tokyo", 1))
+assert roads.at(v2).result.rows == (("Kyoto", 2), ("Osaka", 2), ("Tokyo", 2))
+```
+
+**Recomputed.** `shortestPath`, `allShortestPaths` and some subqueries make a query that standing
+queries do not maintain: those that contain another subquery, `OPTIONAL MATCH`, `WITH` or `UNWIND`, or whose
+`RETURN` has an aggregate, `DISTINCT`, `ORDER BY`, `SKIP` or `LIMIT`. For such a query, every version that
+has changed in something that it reads is evaluated from scratch,
 `maintained` is `False`, and such an `at` reports `mode == "rebuild"` with the construct in
 `stats["reason"]`. If `changed_nodes` and `changed_edges` are both 0, `at` keeps the result
 (`"incremental"`, no `work`). Evaluated like that is also a query one of whose
 parts has more than 128 steps: the start of each pattern is one, and so is each hop from there (a
 relationship together with the node after it), each `UNWIND` and each `WITH`. [`cg.explain`](slow-queries.md) says the
-same of a query without running it: `maintained`, and the construct in `reason`. `OPTIONAL MATCH` often says the same as a subquery:
+same of a query without running it: `maintained`, and the construct in `reason`. Several `MATCH` clauses or a
+longer pattern often say the same as a subquery within a subquery:
 
 ```python
-dead_ends = cg.standing_query(v1, "MATCH (a) WHERE NOT (a)-->() RETURN a", policy="dynamic")
-assert not dead_ends.maintained
-assert "a pattern predicate" in cg.explain(v1, dead_ends.text).reason
-moved = dead_ends.at(v2)
-assert moved.mode == "rebuild" and "a pattern predicate" in moved.stats["reason"]
-assert moved.result == cg.query(v2, dead_ends.text)
+nested = "MATCH (a) WHERE EXISTS { MATCH (a)-->(b) WHERE (b)-->() } RETURN a"
+onward = cg.standing_query(v1, nested, policy="dynamic")
+assert not onward.maintained
+assert "a subquery within a subquery" in cg.explain(v1, nested).reason
+moved = onward.at(v2)
+assert moved.mode == "rebuild" and "a subquery within a subquery" in moved.stats["reason"]
+assert moved.result == cg.query(v2, nested)
 
-same = cg.standing_query(v1, "MATCH (a) OPTIONAL MATCH (a)-->(b) WITH a, b WHERE b IS NULL RETURN a", policy="dynamic")
-assert same.result == dead_ends.result and same.result.rows == (("Kyoto",),)
+same = cg.standing_query(v1, "MATCH (a) WHERE EXISTS { MATCH (a)-->(b)-->() } RETURN a", policy="dynamic")
+assert same.maintained and same.result == onward.result
 assert same.at(v2).mode == "incremental" and same.at(v2).result == moved.result
 ```
 
@@ -177,6 +195,7 @@ lineage (`LineageError` otherwise), like the other indexes. The result is identi
 | the same, `policy="dynamic"` | `"incremental"` |
 | the graph gets as many edges as a variable-length relationship needs at least (two or more, like `*2`), and a property in its pattern can raise an error | `"rebuild"` with that reason under both policies: `query` looks at none of the edges before |
 | an update whose work exceeds that of the last full evaluation in the query's history (at least 4,096 units) | `"rebuild"` with that reason |
+| a change in a subquery that can concern every row (see [subqueries](#how-it-works)) | `"rebuild"` with that reason under both policies |
 | a query that standing queries recompute, or one with too many matches to go through, if something that it reads has changed | `"rebuild"` with that reason |
 | the same, if nothing has changed that it reads | `"incremental"` with the result from before |
 
@@ -320,6 +339,26 @@ evaluates it on, which is why errors agree too.
   later pattern or clause connects — is enumerated again, over unchanged elements only.
 - For a **later stage**, the search back from a seed may end at a node in a column of the rows it goes
   on from. An index of these columns finds the rows.
+
+**Subqueries.** What a subquery answers depends on the version and on the nodes and relationships
+that it takes from outside. An update looks for those whose answer may be another one, and evaluates
+the rows that hold them again, as if these elements had changed themselves. It starts from every
+changed element that the patterns inside can bind, as their types and labels say, and follows their
+relationships to the nearest variable from outside, on both versions.
+
+- With one such variable the subquery is asked for the element on both versions, and if the
+  answers are equal, no row is looked at: the second match of an `EXISTS` costs a look at the node. A
+  `COUNT`, a comprehension or an `EXISTS` that has become false reads what the subquery matches from that node
+  again: numbers of matches are not kept.
+- With several of them, as in `NOT (a)-[:KNOWS]->(b)`, all rows with the element that has the fewest
+  relationships are evaluated again.
+- A subquery without any has one answer for all rows, which each version finds once. If it stays the
+  same, no row is looked at. If it changes, the version is evaluated from scratch.
+- So it is if a change can concern every row since the patterns do not lead from it to a variable from
+  outside (`EXISTS { MATCH (x), (y) WHERE y.k = a.k }`), or if a condition that is checked before
+  such a variable is reached can raise an error, which `query` would raise for every row.
+
+The work in subqueries counts for the budget of an update like all other work.
 
 **The first evaluation**, and every one from scratch, begins with the [lookups](query.md#results-and-errors) of `query`:
 the nodes of an ID, a label, a value or a range, or the relationships of a type.

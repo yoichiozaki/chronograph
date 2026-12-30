@@ -204,7 +204,6 @@ slow = "MATCH (a:Person), (b:Person) WHERE a.age = 20 AND b.age = 21 AND (a)-[:K
 plan = cg.explain(people, slow, run=True)
 print(plan)
 assert plan.steps[0].steps[1].tried == 36
-assert not plan.maintained
 ```
 
 ```text
@@ -215,12 +214,11 @@ MATCH (a:Person), (b:Person) WHERE a.age = 20 AND b.age = 21 AND (a)-[:KNOWS]->(
     (a)  <- a, bound before  [36 rows from 36]
     -[:KNOWS]->(b)  <- neighbors of a  [6 rows from 72]
 RETURN a, b  [6 rows]
-standing query: not maintained, the query uses a pattern predicate or an EXISTS subquery, which standing queries evaluate from scratch
+standing query: maintained
 ```
 
 Both people are looked up, but every `a` is tried with every `b`: 6 × 6 pairs here, and a million when a thousand
-people have each age. The last line shows a second cost: a standing query would do all of it again on every
-version. With the relationship in the `MATCH`, the second person is found among the neighbors of the first:
+people have each age. With the relationship in the `MATCH`, the second person is found among the neighbors of the first:
 
 ```python
 fast = "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.age = 20 AND b.age = 21 RETURN a, b"

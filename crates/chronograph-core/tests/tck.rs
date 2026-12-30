@@ -1370,9 +1370,9 @@ fn opencypher_tck_as_standing_queries() {
     }
     let (all, incremental) = (moves.all.get(), moves.incremental.get());
     println!("openCypher TCK: {incremental} of {all} moves of standing queries were incremental");
-    // (The others have pattern predicates or EXISTS.)
+    // (The others have subqueries within subqueries, shortest paths, or results that change as a whole.)
     assert!(
-        all > 4000 && incremental * 5 > all * 4,
+        all > 4000 && incremental * 20 > all * 19,
         "{incremental} of {all}"
     );
 }

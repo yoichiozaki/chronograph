@@ -7,7 +7,7 @@
 //! the next operator one at a time, and a `LIMIT` that is reached stops the operators before it;
 //! the other projections and the clauses that change the graph collect every row first.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -165,6 +165,9 @@ pub(crate) struct Program<'q> {
     pub(crate) work: Cell<u64>,
     /// What each step does, if the statement is explained.
     pub(crate) trace: Option<Box<Trace>>,
+    /// The answers of the subqueries that take nothing from outside, if they are kept: the program
+    /// may run on one version only then.
+    pub(crate) kept: Option<Vec<OnceCell<V>>>,
 }
 
 /// A planned subquery: the outer variables it reads, with their slots in its first segment.
@@ -764,6 +767,7 @@ pub(crate) fn plan<'q>(
         recent: Recent::new(stmt.lists),
         work: Cell::new(0),
         trace: None,
+        kept: None,
     })
 }
 
@@ -1860,6 +1864,28 @@ impl<G: GraphView> Projection<'_, '_, G> {
         }
         Ok(out)
     }
+}
+
+/// What subquery `k` answers, which `run` finds out: once, if the answer is the same for all rows
+/// and the program keeps it.
+pub(crate) fn once<G: GraphView>(
+    cx: &Cx<'_, G>,
+    k: usize,
+    run: impl FnOnce() -> Result<V>,
+) -> Result<V> {
+    let kept = cx.program.and_then(|program| {
+        let sub = program.subs[k].as_ref()?;
+        let kept = program.kept.as_ref()?;
+        sub.imports.is_empty().then(|| &kept[k])
+    });
+    if let Some(answer) = kept.and_then(OnceCell::get) {
+        return Ok(answer.clone());
+    }
+    let answer = run()?;
+    Ok(match kept {
+        Some(kept) => kept.get_or_init(|| answer).clone(),
+        None => answer,
+    })
 }
 
 /// Whether subquery `k` has a result on the row of `scope`.
