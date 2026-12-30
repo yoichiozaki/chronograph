@@ -10,7 +10,7 @@ use crate::graph::Snapshot;
 use crate::multi::decode_record;
 use crate::order::end_ids;
 use crate::rdf::Graphs;
-use crate::rdf::graphs::Held;
+use crate::rdf::graphs::{Held, first_loss};
 use crate::rdf::mapping::split_key;
 use crate::symbols::{Handle, NamesView};
 use crate::version::{EdgeAttrChange, VersionMeta};
@@ -339,13 +339,13 @@ pub(crate) fn changes(
 }
 
 /// Whether a change of a parallel edge, whose record was `before`, deletes a fact.
-fn record_loses(c: &EdgeAttrChange, before: &Value, used: Used, held: Option<&Held<'_>>) -> bool {
+fn record_loses(c: &EdgeAttrChange, before: &Value, used: Used, held: &Held<'_>) -> bool {
     let Some((weight, attrs)) = decode_record(before) else {
         return false;
     };
     let triple = || {
         let predicate = used.predicate(&c.key);
-        predicate.is_some_and(|p| !held.is_some_and(|held| held.keep((c.u, c.v), &p)))
+        predicate.is_some_and(|p| !held.keep((c.u, c.v), &p))
     };
     match c.after.as_ref().and_then(decode_record) {
         None => {
@@ -422,12 +422,10 @@ pub(crate) fn first_deletion(
         old,
         now: HashMap::new(),
     };
-    let mut held = used.graphs.map(|graphs| Held::new(old, graphs));
-    path.iter().find_map(|meta| {
-        if let Some(held) = &mut held {
-            held.follow(meta);
-        }
-        let what = deletion(meta, new, used, &mut labels, held.as_ref())?;
+    // Without a selection of graphs no other one can have an edge's fact, as with a single graph.
+    let single = Graphs::default();
+    first_loss(old, path, used.graphs.unwrap_or(&single), |meta, held| {
+        let what = deletion(meta, new, used, &mut labels, held)?;
         let version = meta.id();
         Some(format!(
             "{what} in version {version} (snapshot facts deleted)"
@@ -442,7 +440,7 @@ fn deletion(
     new: &Snapshot,
     used: Used,
     labels: &mut Labels<'_>,
-    held: Option<&Held<'_>>,
+    held: &Held<'_>,
 ) -> Option<String> {
     let (names, multi) = (&new.names(), new.is_multigraph());
     let ends = |u, v| end_ids(names, new.is_directed(), (u, v));

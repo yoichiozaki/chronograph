@@ -4508,6 +4508,7 @@ fn a_limit_of_updates_ends_the_exact_search() {
     let full = run(unlimited).unwrap();
     let greedy = run(unlimited.with_method(RepairMethod::Greedy)).unwrap();
     assert_eq!((full.method, full.kept.len()), (RepairMethod::Exact, 1));
+    assert_eq!((full.updates, greedy.updates), (276, 46));
     // The limit is exact, and what comes after it is the greedy repair.
     assert_eq!(
         run(unlimited.with_max_updates(full.updates)).unwrap(),

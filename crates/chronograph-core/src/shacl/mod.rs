@@ -185,7 +185,7 @@ use crate::once::Once;
 use crate::ontology::Reasoner;
 use crate::rdf::blank::{Labels, Origin, Shared};
 use crate::rdf::check::is_triple;
-use crate::rdf::graphs::Held;
+use crate::rdf::graphs::first_loss;
 use crate::rdf::{self, Dataset, Format, Graphs, RDF_TYPE, RdfView};
 use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
@@ -934,9 +934,7 @@ fn first_removal(
     graphs: &Graphs,
 ) -> Option<String> {
     let names = target.names();
-    let mut held = Held::new(old, graphs);
-    path.iter().find_map(|meta| {
-        held.follow(meta);
+    first_loss(old, path, graphs, |meta, held| {
         let removed = meta.delta.edge_attrs().iter().filter_map(|ch| {
             cancel::poll();
             if ch.before.is_none() || ch.after.is_some() {
@@ -1306,7 +1304,7 @@ impl Validator {
         if let (Some(queries), Some(n @ 1..)) = (&c.hazards, hazards) {
             return Some(queries.reason(n));
         }
-        if !c.classes.is_empty() && changes.iter().any(|ch| &*ch.p == vocab::RDFS_SUB_CLASS_OF) {
+        if !c.classes.is_empty() && changes.iter().any(|ch| &*ch.p == vocab::RDFS_SUBCLASS_OF) {
             for class in &c.classes {
                 if old.subclasses(class) != new.subclasses(class) {
                     stats.work = old.work + new.work;
@@ -1320,7 +1318,7 @@ impl Validator {
             // come to an edge that is no triple, and only a full validation says whether one does.
             // (What a reasoner entails needs no walk, and it has checked the edges.)
             if let Source::Asserted(..) = target {
-                let sub = |ch: &&Change| !ch.gone && &*ch.p == vocab::RDFS_SUB_CLASS_OF;
+                let sub = |ch: &&Change| !ch.gone && &*ch.p == vocab::RDFS_SUBCLASS_OF;
                 new.above(changes.iter().filter(sub).map(|ch| ch.s.clone()));
                 if let Some(e) = new.data.check().err() {
                     stats.work = old.work + new.work;
