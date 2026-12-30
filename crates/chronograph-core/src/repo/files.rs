@@ -106,6 +106,8 @@ pub(super) struct Patience {
     longest: Duration,
     /// How many attempts in a row have found nothing that somebody could be at work on.
     for_nothing: u32,
+    /// When the first of these was.
+    nothing_since: Option<Instant>,
 }
 
 impl Patience {
@@ -117,12 +119,13 @@ impl Patience {
             pause,
             longest,
             for_nothing: 0,
+            nothing_since: None,
         }
     }
 
     /// Whether to give up after another failed attempt. If the access to `path` was denied, somebody may
-    /// be deleting it. But where nothing is for 200 attempts in a row, the access is denied for good,
-    /// however long the limit is.
+    /// be deleting it. But where nothing is for 200 attempts in a row, or two seconds on a busy machine, the
+    /// access is denied for good, however long the limit is.
     pub(super) fn is_over(&mut self, path: Option<&Path>) -> bool {
         // Something in a directory that is being deleted is not "not found" but denied, too.
         let nothing = path.is_some_and(|path| {
@@ -130,9 +133,11 @@ impl Patience {
         });
         if nothing {
             self.for_nothing += 1;
-            return self.for_nothing > 200;
+            let since = self.nothing_since.get_or_insert_with(Instant::now);
+            let long = self.for_nothing > 20 && since.elapsed() > Duration::from_secs(2);
+            return long || self.for_nothing > 200;
         }
-        self.for_nothing = 0;
+        (self.for_nothing, self.nothing_since) = (0, None);
         self.left().is_zero()
     }
 
@@ -178,19 +183,34 @@ pub(super) fn retrying<T>(path: &Path, mut f: impl FnMut() -> io::Result<T>) -> 
     }
 }
 
+/// Repeats `f` as [`retrying`] does, unless Windows denies the access for good, as `stays` says of `path`.
+fn retrying_unless<T>(
+    path: &Path,
+    stays: impl Fn(&Path) -> bool,
+    mut f: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let denied = |e: &io::Error| cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied;
+    let done = retrying(path, || match f() {
+        Err(e) if denied(&e) && stays(path) => Ok(Err(e)),
+        done => done.map(Ok),
+    });
+    done.and_then(|done| done)
+}
+
 /// Deletes the file at `path` with `delete`, as often as [`retrying`] does. The standard library also deletes
 /// what is read-only, but some file systems of Windows deny that for good.
-pub(super) fn deleting<T>(path: &Path, mut delete: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let denied = |e: &io::Error| cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied;
-    let deleted = retrying(path, || match delete() {
-        Err(e) if denied(&e) && is_read_only(path) => Ok(Err(e)),
-        deleted => deleted.map(Ok),
-    });
-    deleted.and_then(|deleted| deleted)
+pub(super) fn deleting<T>(path: &Path, delete: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retrying_unless(path, is_read_only, delete)
+}
+
+/// Reads the file at `path` with `read`, as often as [`retrying`] does. Windows also denies that if a directory
+/// is there, which nobody is about to delete.
+pub(super) fn reading<T>(path: &Path, read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retrying_unless(path, Path::is_dir, read)
 }
 
 pub(super) fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
-    retrying(path, || fs::read(path))
+    reading(path, || fs::read(path))
 }
 
 /// Writes `data` to `path` atomically: temporary file, sync, rename (retried briefly when the
@@ -1012,6 +1032,23 @@ mod tests {
         });
         assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(attempts <= 201, "{attempts}");
+    }
+
+    /// So is the access to a directory in the place of a file.
+    #[cfg(windows)]
+    #[test]
+    fn nobody_waits_for_a_directory_to_become_a_file() {
+        let tmp = TempDir::new("no-file");
+        let place = tmp.0.join("object");
+        fs::create_dir_all(&place).unwrap();
+        let begun = Instant::now();
+        for read in [read_retrying, super::super::object::read_header] {
+            assert_eq!(
+                read(&place).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        assert!(begun.elapsed() < Duration::from_secs(1));
     }
 
     /// Nobody may add files to `dir`; `false` if this user may all the same.

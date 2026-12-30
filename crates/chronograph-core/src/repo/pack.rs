@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::copies::Turns;
 use super::files::{
-    create_temp, entries_in, flush, io_error, is_lost, no_directory, retrying, sync_dir,
+    create_temp, entries_in, flush, io_error, is_lost, no_directory, reading, retrying, sync_dir,
     try_create_dirs, write_atomic,
 };
 use super::object::{LONGEST_HEADER, OBJECT_MAGIC, decode_object, sha256};
@@ -164,7 +164,7 @@ impl Window {
 
 /// Reads a part of the file at `path`.
 fn read_part(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
-    retrying(path, || {
+    reading(path, || {
         let mut file = fs::File::open(path)?;
         file.seek(SeekFrom::Start(at))?;
         let mut data = vec![0; len];

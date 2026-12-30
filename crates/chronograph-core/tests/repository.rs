@@ -3652,7 +3652,8 @@ fn closed(dir: &Path, closed: bool) {
     }
 }
 
-/// Longer than 200 attempts take on Windows, and shorter than the time in which a deletion must end (10 s).
+/// Longer than Windows needs to be sure of a missing right (two seconds) a few times, and shorter than the time in which
+/// a deletion must end (10 s).
 const LIMIT: Duration = Duration::from_secs(8);
 
 /// What a public function of [`Repository`] is expected to give.
@@ -4295,7 +4296,7 @@ fn one_damaged_copy_of_two_changes_nothing() {
     let expected = asked(&good);
     for (case, wrong) in cases {
         for file in [false, true] {
-            let what = format!("{case}, the file: {file}");
+            let what = format!("{case}, {}", if file { "the file" } else { "in the pack" });
             let repo = Repository::init(tmp.path(&what)).unwrap();
             repo.publish("main", &line[4], None).unwrap();
             pack(&repo);

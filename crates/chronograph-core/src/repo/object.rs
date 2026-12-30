@@ -5,7 +5,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use super::files::retrying;
+use super::files::reading;
 use crate::attrs::Value;
 use crate::cancel::poll;
 use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, zigzag};
@@ -419,7 +419,7 @@ pub(super) fn remake(
 
 /// The first bytes of an object: enough for [`links_in`].
 pub(super) fn read_header(path: &Path) -> io::Result<Vec<u8>> {
-    retrying(path, || {
+    reading(path, || {
         let mut header = Vec::with_capacity(HEADER_BYTES + ID_BYTES);
         let mut file = fs::File::open(path)?.take(HEADER_BYTES as u64);
         file.read_to_end(&mut header)?;
