@@ -14,7 +14,7 @@ use super::object::{
     Object, decode_object, encode_object, known_id, known_links, links_in, read_header, remake,
     sha256, verify_object,
 };
-use super::{COLLECTED_ATTEMPTS, CommitId, Links, Repository, publish::again, transfer::page_of};
+use super::{COLLECTED_ATTEMPTS, CommitId, Links, Repository, publish::again, transfer::walk_page};
 use crate::cancel::{self, Aside, poll};
 use crate::codec::invalid;
 use crate::error::{Error, Result};
@@ -533,8 +533,22 @@ impl Repository {
     /// visiting the parent before the version merged, each commit once. Unlike [`Self::log`],
     /// reads and checks only the commits listed (none for a limit of zero).
     pub fn log_limited(&self, id: CommitId, limit: usize) -> Result<Vec<CommitInfo>> {
+        self.log_page(id, limit, None)
+    }
+
+    /// Like [`Self::log_limited`], but resume after `after` in the same breadth-first order.
+    /// Reads only headers through that commit. An ID outside the history is an invalid argument.
+    pub fn log_page(
+        &self,
+        id: CommitId,
+        limit: usize,
+        after: Option<CommitId>,
+    ) -> Result<Vec<CommitInfo>> {
         let mut commits = Vec::new();
-        page_of(&[id], limit, |c| {
+        walk_page(&[id], limit, after, |c, skip| {
+            if skip {
+                return self.links_of(c);
+            }
             let (links, info) = self.read_commit_info(c)?;
             commits.push(info);
             Ok(links)

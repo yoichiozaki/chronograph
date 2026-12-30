@@ -45,8 +45,8 @@ class Document(NamedTuple):
 
 class Written(NamedTuple):
     data: bytes
-    #: Whether nothing is left of the texts of the two sides.
-    anew: bool
+    #: Whose text it is, or ``None`` if nothing is left of the texts of the two sides.
+    kept: Literal["both", "ours", "theirs"] | None
 
 
 def prefixes(*documents: Document, base: str | None = None) -> dict[str, str]:
@@ -163,10 +163,10 @@ def written(
     of these: a merge of the lines, one of the statements, the text of a side, and the graph written anew with the
     prefixes in ``known`` or, in JSON-LD, the context of ``ours``."""
     meant = rdf.canonicalize(merged)
-    for text, form in _texts(merged, ours, base, theirs, known, iri, settled):
+    for text, form, kept in _texts(merged, ours, base, theirs, known, iri, settled):
         try:
             if rdf.canonicalize(form.encoded(text), ours.format, base=iri, **ours.options) == meant:
-                return Written(form.encoded(_noted(text, conflicts, ours.format)), False)
+                return Written(form.encoded(_noted(text, conflicts, ours.format)), kept)
         except cg.ChronographError:
             continue  # it is no document at all
     text = jsonld(merged, ours, iri) if ours.format == "jsonld" else rdf.serialize(merged, ours.format, prefixes=known)
@@ -177,7 +177,7 @@ def written(
         form = _Form(b"", "utf-8", "\n")
     if form.encoding != "utf-8":
         text = re.sub(r'encoding="utf-8"', 'encoding="utf-16"', text, count=1, flags=re.IGNORECASE)
-    return Written(form.encoded(_noted(text, conflicts, ours.format)), True)
+    return Written(form.encoded(_noted(text, conflicts, ours.format)), None)
 
 
 def _texts(
@@ -188,7 +188,7 @@ def _texts(
     known: Mapping[str, str],
     iri: str | None,
     settled: Settled,
-) -> Iterator[tuple[str, _Form]]:
+) -> Iterator[tuple[str, _Form, Literal["both", "ours", "theirs"]]]:
     try:
         mine, mark, encoding = _decoded(ours)
         same = base.format == theirs.format == ours.format
@@ -202,20 +202,20 @@ def _texts(
             texts = [text.replace("\r\n", "\n") for text in texts]
         lines = merge_lines(*(Document(ours.name, text.encode(), ours.format) for text in texts))
         if lines is not None and not lines.conflicts:
-            yield lines.data.decode(), form
+            yield lines.data.decode(), form, "both"
         if ours.format in STATEMENTS:
             work = _Statements(ours.format, iri, settled, known)
             try:
                 text = work.merged(*texts)
-                yield text, form
+                yield text, form, "both"
                 if (corrected := work.corrected(text, form, merged)) is not None:
-                    yield corrected, form
+                    yield corrected, form, "both"
             except cg.ChronographError:
                 pass  # there are other texts
-    yield mine, form._replace(newline=None)
+    yield mine, form._replace(newline=None), "ours"
     if same:
-        yield texts[2], form
-        yield other, form._replace(newline=None)
+        yield texts[2], form, "theirs"
+        yield other, form._replace(newline=None), "theirs"
 
 
 def _noted(text: str, conflicts: Sequence[str], format: str) -> str:

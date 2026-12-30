@@ -610,7 +610,11 @@ def _write_atomically(target: Path, data: bytes, mode: int | None = None) -> Non
     """Replaces a file, with the permissions ``mode`` or the default ones, as :func:`save` says it."""
     tmp = target.with_name(f".chronograph-{secrets.token_hex(8)}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    fd = os.open(tmp, flags, 0o666)
+    try:
+        fd = os.open(tmp, flags, 0o666)
+    except OSError as exc:
+        exc.filename = os.fspath(target)
+        raise
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)

@@ -94,10 +94,18 @@ def jsonld_options(contexts: Iterable[str], expand_context: str | None, base: st
 
 
 def _graph(
-    document: Document, base: str | None, root: cg.Snapshot | None = None, *, for_git: bool = True
+    document: Document,
+    base: str | None,
+    root: cg.Snapshot | None = None,
+    *,
+    for_git: bool = True,
+    unread: list[dict[str, str | int]] | None = None,
+    allow_empty: bool = True,
+    message: str | None = None,
+    timestamp: int | None = None,
 ) -> cg.Snapshot:
     """The graph in a document: a version of its own, or one that comes after ``root``, with which it can be
-    compared and merged then."""
+    compared and merged then. What RDF leaves out goes to ``unread``, or is a warning."""
     try:
         if document.format != _SNAPSHOT:
             work = cg.Graph(directed=True, multigraph=True) if root is None else root.branch()
@@ -112,7 +120,9 @@ def _graph(
                 dropped=reports.append,
                 **({} if empty else document.options),
             )
-            if reports:
+            if unread is not None:
+                unread += reports
+            elif reports:
                 first = reports[0]
                 noun = "statement" if first["count"] == 1 else "statements"
                 print(
@@ -120,13 +130,24 @@ def _graph(
                     f"first at {first['line']}:{first['column']}: {first['reason']} {first['value']!r}",
                     file=sys.stderr,
                 )
-            return work.commit()
-        own = cg.Snapshot.from_bytes(document.data)
-        if root is None:
-            return own
-        work = root.branch()
-        work.apply_diff(cg.diff_by_content(root, own))
-        return work.commit(own.message, timestamp=None if for_git else own.timestamp)
+        else:
+            own = cg.Snapshot.from_bytes(document.data)
+            if root is None:
+                if message is None and timestamp is None:
+                    return own
+                work = cg.Graph(directed=own.directed, multigraph=own.multigraph)
+                empty_graph = cg.Graph(directed=own.directed, multigraph=own.multigraph).commit()
+                work.apply_diff(cg.diff_by_content(empty_graph, own))
+            else:
+                work = root.branch()
+                work.apply_diff(cg.diff_by_content(root, own))
+            if message is None:
+                message = own.message
+            if not for_git and timestamp is None:
+                timestamp = own.timestamp
+        if not allow_empty and root is not None and not work.uncommitted:
+            return root
+        return work.commit(message or "", timestamp=timestamp)
     except cg.ChronographError as exc:
         raise NoGraphError(f"{document.name}: {exc}") from exc
 
@@ -236,8 +257,10 @@ def merge(
     if ours.format == _SNAPSHOT or theirs.format == _SNAPSHOT:
         return _merge_snapshots(ours, base, theirs, favor, shapes)
     known = prefixes(ours, theirs, base, base=iri)
-    root = _graph(base, iri)
-    left, right = _graph(ours, iri, root), _graph(theirs, iri, root)
+    unread: dict[str, list[dict[str, str | int]]] = {"ours": [], "theirs": []}
+    root = _graph(base, iri, unread=[])
+    left = _graph(ours, iri, root, unread=unread["ours"])
+    right = _graph(theirs, iri, root, unread=unread["theirs"])
     conflicts: list[str] = []
     settled: dict[tuple[str, str, str | None] | Quad, Literal["ours", "theirs"]] = {}
     winner: Literal["ours", "theirs"] = "theirs" if favor == "theirs" else "ours"
@@ -270,8 +293,19 @@ def merge(
     if shapes is not None:
         conflicts += _violations(shapes, left, right, merged, show)
     text = _layout.written(merged, ours, base, theirs, known, iri, settled, conflicts)
-    if text.anew:
+    if text.kept is None:
         print(f"{ours.name}: written anew: comments and layout are lost", file=sys.stderr)
+    if text.kept != "both" and any(unread.values()):
+        places = "; ".join(
+            f"{side} has {found[0]['count']}, first at {found[0]['line']}:{found[0]['column']}: "
+            f"{found[0]['reason']} {found[0]['value']!r}"
+            for side, found in unread.items()
+            if found
+        )
+        result = "is lost" if text.kept is None else f"is as in {text.kept}"
+        print(
+            f"warning: {ours.name}: what has no meaning in RDF is not merged and {result} ({places})", file=sys.stderr
+        )
     return Merged(text.data, conflicts)
 
 

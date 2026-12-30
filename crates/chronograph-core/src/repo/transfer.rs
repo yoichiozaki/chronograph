@@ -107,20 +107,31 @@ impl Repository {
     /// Creates (or opens) the repository at `path` and copies every ref of `remote` with its
     /// history into it, fast-forward only (see [`Repository::copy_refs_from`] for what a failure
     /// leaves in a repository that exists) — for example from a [`crate::RemoteRepository`].
-    /// The ref updates use the default lock timeout; to choose another, open the destination
-    /// with [`Repository::with_lock_timeout`] and call [`Repository::copy_refs_from`].
+    /// Lists remote refs before creating the destination.
     pub fn clone_from<R: Remote + ?Sized>(
         remote: &R,
         path: impl AsRef<Path>,
     ) -> Result<Repository> {
-        let dest = Repository::init(path)?;
-        dest.copy_refs_from(remote)?;
+        Self::clone_from_with_lock_timeout(remote, path, None)
+    }
+
+    /// Like [`Repository::clone_from`], with an optional lock timeout for the copy and its result.
+    pub fn clone_from_with_lock_timeout<R: Remote + ?Sized>(
+        remote: &R,
+        path: impl AsRef<Path>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Repository> {
+        let refs = remote.remote_refs()?;
+        let mut dest = Repository::init(path)?;
+        if let Some(timeout) = timeout {
+            dest = dest.with_lock_timeout(timeout);
+        }
+        dest.copy_refs(remote, refs)?;
         Ok(dest)
     }
 
     /// Copies every ref of `remote` with its history into this repository, fast-forward only,
-    /// with this handle's lock timeout for the ref updates. [`Repository::clone_from`] is
-    /// [`Repository::init`] followed by this.
+    /// with this handle's lock timeout for the ref updates.
     ///
     /// All commits are copied first and every move is checked before the first one is made, so
     /// a ref that diverged here (`NotFastForward`), or one that cannot be created beside the
@@ -129,7 +140,14 @@ impl Repository {
     /// process ends, some refs may have moved. Every ref then still holds a whole history, and
     /// calling this again continues.
     pub fn copy_refs_from<R: Remote + ?Sized>(&self, remote: &R) -> Result<()> {
-        let refs = remote.remote_refs()?;
+        self.copy_refs(remote, remote.remote_refs()?)
+    }
+
+    fn copy_refs<R: Remote + ?Sized>(
+        &self,
+        remote: &R,
+        refs: Vec<(String, CommitId)>,
+    ) -> Result<()> {
         for &(_, id) in &refs {
             self.receive(remote, id)?;
         }
@@ -364,15 +382,31 @@ pub(super) fn page_of(
     limit: usize,
     mut links: impl FnMut(CommitId) -> Result<Links>,
 ) -> Result<Vec<(CommitId, Links)>> {
+    walk_page(ids, limit, None, |c, _| links(c))
+}
+
+/// Walk through `after` and up to `limit` commits beyond it. The second argument to `links`
+/// says whether the commit is in the prefix to skip. Keep its links for the cycle check too.
+pub(super) fn walk_page(
+    ids: &[CommitId],
+    mut limit: usize,
+    mut after: Option<CommitId>,
+    mut links: impl FnMut(CommitId, bool) -> Result<Links>,
+) -> Result<Vec<(CommitId, Links)>> {
     let mut page = Vec::new();
     let mut linked = HashSet::new();
     let mut next: VecDeque<CommitId> = ids.iter().copied().collect();
     next.retain(|&c| linked.insert(c));
     let mut twice = false;
-    while page.len() < limit
+    while (after.is_some() || limit > 0)
         && let Some(c) = next.pop_front()
     {
-        let links = links(c)?;
+        let links = links(c, after.is_some())?;
+        if after.is_none() {
+            limit -= 1;
+        } else if after == Some(c) {
+            after = None;
+        }
         for link in links.iter() {
             if linked.insert(link) {
                 next.push_back(link);
@@ -386,6 +420,11 @@ pub(super) fn page_of(
         // After a merge, two ways may lead to one commit; round in circles they may not.
         let links: HashMap<CommitId, Links> = page.iter().copied().collect();
         oldest_first(ids, |c| Ok(links.get(&c).copied()), cyclic)?;
+    }
+    if let Some(c) = after {
+        return Err(Error::InvalidArgument(format!(
+            "commit {c} is not in the requested history"
+        )));
     }
     Ok(page)
 }

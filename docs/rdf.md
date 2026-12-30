@@ -547,7 +547,9 @@ For streaming reads use `ParseOptions::parse_quads`; a later error cannot undo c
 In WebAssembly use `dropped: "ignore"`, `"error"` or `"collect"`; collection adds `dropped`
 (the first 100 records) and `dropped_count` to the result, with positions as for JavaScript
 syntax errors. `python -m chronograph` warns on standard error with the total and the first
-omission and continues.
+omission and continues. If [a merge](git.md#json-ld) cannot combine the lines, it warns
+once for both sides, giving the total and first omission for each affected side and saying
+whose text it kept or that it wrote the graph anew.
 
 ## JSON-LD 1.1
 

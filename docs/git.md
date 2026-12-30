@@ -130,7 +130,7 @@ The byte order mark and the line ends are those of the current branch.
 
 RDF/XML and JSON-LD have no statements of their own in the text, so the second one is left out for them. Where both
 sides have changed the same lines, the file is written anew, or has the text of one side, and comments can be lost.
-A file that a program has written loses nothing by that. A snapshot file keeps the message and the timestamp of the
+A snapshot file keeps the message and the timestamp of the
 current branch. If all three snapshots can be written as RDF, nodes follow the merged triples: a node stays
 as long as a triple needs it and disappears with its last triple.
 
@@ -138,6 +138,11 @@ If one of the files is no graph, because of a syntax error, say, Git's own merge
 markers. Any other error, such as shapes that cannot be read or a `--format` that does not exist, stops the merge.
 
 ### JSON-LD
+
+A key such as `"note"` that the context does not map has no meaning in RDF. Only a merge of
+the lines can combine such edits. If that fails, the command warns once about omissions in the
+two inputs and says whose text it kept, or that the omitted data was lost in a rewrite.
+Changes to such keys alone do not produce RDF conflicts, even if both sides edited the same key.
 
 If the two branches have changed different places of a file, Git can usually merge the lines, and the layout stays.
 If they have changed the same lines, `merge` mostly has to write the whole graph anew, and says so. Then it uses the
