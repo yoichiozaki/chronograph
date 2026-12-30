@@ -342,7 +342,7 @@ hex digits; *ID lists* are IDs one per line.
 |---|---|---|
 | `GET /refs` | | `200`: one `name id` line per ref, sorted by name |
 | `GET /refs/<name>` | | `200`: the commit ID and a newline; `404` `RefNotFound` |
-| `POST /refs/<name>` | a commit ID | fast-forwards the ref to the stored commit, whose history must hold the ref's, under its lock: `200` with the ID; `404` `CommitNotFound`; `409` `NotFastForward` or `NestedRef` |
+| `POST /refs/<name>` | a commit ID | fast-forwards the ref to the stored commit, whose history must hold the ref's, under its lock: `200` with the ID; `404` `CommitNotFound`; `409` `NotFastForward` or `NestedRef`; `422` `PushRejected` |
 | `GET /chain/<id>/<limit>` | | `200`: up to `limit` commits (`1 ≤ limit ≤ 4096`) of the history of `id`, each on a line with the commits that it links to: `id`, `id parent` or `id parent merged`. `id` comes first, then those that it links to, then those that these link to, and so on, every commit once. There are fewer than `limit` only where the history ends |
 | `POST /chain/<limit>` | an ID list (at most `limit`) | `200`: the same for the histories of several commits together, which come first |
 | `POST /objects/has` | an ID list (at most 4096) | `200`: `1` (stored) or `0` for each ID, in order, then a newline |
@@ -380,11 +380,15 @@ first line and its fields on the following ones, which clients turn back into th
 | `409` | `RefConflict` | name, expected and actual commit on the next lines (`-` for none) |
 | `409` | `NestedRef` | on the next line which refs keep the ref from being created: one that it would be nested below, or some that are nested below it (`a` and `a/b`); or which file of an interrupted writer does |
 | `413` | `TooLarge` | a declared body larger than the path accepts |
-| `500` | `Io` | a failure of the server's file system (details stay in the server) |
+| `422` | `PushRejected` | the check of the server refused the move: the reason on the next lines (at most 32 KiB), the name of the ref on the last one |
+| `500` | `Io` | a failure of the server's file system, or of its check (details stay in the server) |
 | `501` | `NotImplemented` | a transfer encoding |
 | `503` | `Busy` | too many connections, or a server that is shutting down |
 | `503` | `Locked` | on the next line the lock file that another writer held past the server's lock timeout, by its name in the repository (`refs/a.lock`): that of the ref, or for a new ref also that of one that excludes it |
 | `503` | `Unavailable` | `/healthz` only: the repository cannot be read (the cause stays in the server) |
+
+A client that does not know a kind reports it as an ordinary error with its text, without another attempt.
+So `PushRejected` is a `RepositoryError` with the reason for clients older than it.
 
 Every request is idempotent (objects are content-addressed, and a fast-forward to the commit a
 ref already holds changes nothing), so clients send a request again after `503` `Busy` or a

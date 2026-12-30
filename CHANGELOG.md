@@ -1343,6 +1343,14 @@ Versioned knowledge graphs, live queries and exact optimization
   `--timestamp`; `export` takes a commit, `compact` has `--keep-last`, `log` has `--after`, and `clone`, `push`, `fetch`, `pull` and `repair`
   have `--timeout`. `Repository.log(after=)` goes on behind a commit. A failed `clone` leaves no empty repository, and three messages say what
   has happened. A merge of JSON-LD says once whose text it has kept of what has no meaning in RDF (#954).
+- **`https://` for repositories**: `RemoteRepository` and the commands take `https://` URLs, so a server behind a proxy with TLS can be
+  reached without a tunnel. In Python the connection is one of the `ssl` module, which checks the certificate and the name before
+  anything is sent (`context=`, and `--ca-file FILE` for an authority of your own). In Rust, `RemoteRepository::with_connector` takes the
+  connections of a `Connector`, with the TLS library of the application. The guide has configurations for nginx and Caddy
+  ([guide](docs/semantics.md#a-proxy-with-tls-in-front-of-a-server), #957).
+- **A server that checks what is pushed**: `Repository.serve(check=...)` asks a function before a ref moves, and `serve REPO --shapes FILE`
+  takes only graphs that conform to SHACL shapes. Whoever pushes something else gets a `PushRejectedError` with the reason. In Rust it is
+  `ServerOptions::with_check` ([guide](docs/semantics.md#a-server-that-checks-what-is-pushed), #957).
 - **Repositories keep long histories in packs**: `Repository.pack` and `python -m chronograph pack` move commits from a file each into
   few files, and 64 or more commits that are stored or copied at once go there by themselves. Of 10,000 commits, a clone takes 0.3
   instead of 4.3 seconds and 1.8 instead of 42 MB, `gc` 0.04 instead of 0.14 seconds. Commit IDs, refs and all answers stay as they are, and

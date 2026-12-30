@@ -21,11 +21,12 @@ people and cloud agents can work at the same time.
   through the whole CI into `main`.
 - Two naive interpreters, for SPARQL and for Cypher, came out of the first round and are tests now (decision 127).
 
-**First batch into `main`** (#932): the issues #827, #828, #831 to #834, #839 to #843, #849 to #852, #854 to #866, #870, #884, #886 to #890, #897 to
+**First batch,** in `main` since 2026-12-30 (#932): the issues #827, #828, #831 to #834, #839 to #843, #849 to #852, #854 to #866, #870, #884, #886 to #890, #897 to
 #899, #905 and #907 to #909.
 
-**Second batch,** on `more-checks` so far: #881, #891, #903, #904 and #906. In work: #853, #880, #882, #883 and #895; then #885 and #896. A fourth
-round of the hunt looks at what has been written since the third.
+**Second batch,** on `more-checks`: #853, #880 to #883, #885, #891, #895, #896, #903, #904, #906 and #936. A fourth round of the hunt looked at what
+had been written since the third, and found few wrong results but some work that grew with the graph: #938 to #940, #945 to #947, #950, #953
+and #954 are done, and so is #957 (`https://`, and servers that check a push). In work: #959 to #961, about the plans of queries.
 
 ## Beside other tools (2026-12-29)
 

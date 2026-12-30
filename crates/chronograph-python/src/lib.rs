@@ -74,6 +74,7 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, NotAcyclicError);
     pyo3::import_exception!(chronograph._errors, SnapshotFormatError);
     pyo3::import_exception!(chronograph._errors, MergeConflictError);
+    pyo3::import_exception!(chronograph._errors, ChronographError);
     pyo3::import_exception!(chronograph._errors, LimitExceededError);
     pyo3::import_exception!(chronograph._errors, NotConnectedError);
     pyo3::import_exception!(chronograph._errors, ConvergenceError);
@@ -86,6 +87,7 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, RefNotFoundError);
     pyo3::import_exception!(chronograph._errors, RefConflictError);
     pyo3::import_exception!(chronograph._errors, NotFastForwardError);
+    pyo3::import_exception!(chronograph._errors, PushRejectedError);
     pyo3::import_exception!(chronograph._errors, ParallelEdgeExistsError);
     pyo3::import_exception!(chronograph._errors, ParallelEdgeNotFoundError);
     pyo3::import_exception!(chronograph._errors, QuerySyntaxError);
@@ -189,6 +191,7 @@ fn to_py_err(e: core::Error) -> PyErr {
         E::NotFastForward { name, current, new } => {
             exc::NotFastForwardError::new_err((msg, name, current, new))
         }
+        E::PushRejected { name, reason } => exc::PushRejectedError::new_err((msg, name, reason)),
         E::Cancelled { timed_out: true } => exc::ComputationTimeoutError::new_err((msg,)),
         E::Cancelled { timed_out: false } => exc::ComputationCancelledError::new_err((msg,)),
         other => match other.kind() {

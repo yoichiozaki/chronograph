@@ -1513,8 +1513,8 @@ success, and the hole stays until somebody reads that commit.
 
 ### Replication over HTTP
 
-- `repo.serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` serves a repository from
-  background threads and returns a `RepositoryServer` (`.url`, `.address`, `.running`, `stop()`,
+- `repo.serve(host="127.0.0.1", port=0, *, token=None, read_token=None, check=None)` serves a repository
+  from background threads and returns a `RepositoryServer` (`.url`, `.address`, `.running`, `stop()`,
   `drain(timeout=30.0)`, `wait(timeout=None)`, a context manager that stops it on exit). Port 0
   picks a free port; the default host accepts local connections only. An empty host raises
   `InvalidValueError`. With a `token` (visible ASCII
@@ -1526,7 +1526,8 @@ success, and the hole stays until somebody reads that commit.
   stops accepting connections (requests in progress complete on their own threads); `drain()` also
   refuses the requests not executing yet (clients retry them), closes idle connections, and waits
   up to `timeout` seconds for the requests being executed, ref updates and lock files included,
-  returning whether they all completed. From a shell,
+  returning whether they all completed. `check` [decides about every push](#a-server-that-checks-what-is-pushed).
+  From a shell,
   `python -m chronograph serve PATH [--host H] [--port P] [--init]` drains on Ctrl+C, SIGTERM
   or, on Windows, Ctrl+Break or console close. It waits at most 30 seconds before it exits
   (exit status 1 if requests had to be abandoned; Windows may end the process earlier on
@@ -1537,14 +1538,15 @@ success, and the hole stays until somebody reads that commit.
   is empty, ends the command with status 2 before it opens a port, and so does a `--host` that
   other machines can reach when there is no token, unless `--allow-no-token` says that this is
   meant.
-- `RemoteRepository(url, *, token=None, timeout=30.0)` names a served repository
-  (`http://host[:port][/prefix]`; the host is a name or IPv4 address of ASCII letters, digits, `.`,
+- `RemoteRepository(url, *, token=None, timeout=30.0, context=None)` names a served repository
+  (`http://host[:port][/prefix]`, or `https://` for [a proxy with TLS](#a-proxy-with-tls-in-front-of-a-server),
+  port 443 if none is given; the host is a name or IPv4 address of ASCII letters, digits, `.`,
   `-` and `_`, or an IPv6 address in brackets, and anything else raises `InvalidValueError`); it
   connects only when used, and every `push`, `fetch`, `pull` and `clone_from` accepts it in place
   of a `Repository`. `refs()` and `get_ref(name)` read the remote refs, and `commit_id in remote`
   (Rust: `remote_has`) asks whether a commit is [still there](#garbage-collection). Network failures, a wrong
   token and unexpected replies raise `RepositoryError`; errors the server reports
-  (`NotFastForwardError`, `CommitNotFoundError`, `RefNotFoundError`, `RepositoryLockedError`, ...)
+  (`NotFastForwardError`, `PushRejectedError`, `CommitNotFoundError`, `RefNotFoundError`, `RepositoryLockedError`, ...)
   arrive as themselves. A push checks that the ID acknowledged is the one sent. If the
   connection broke and a retry reports `NotFastForward`, the push still succeeds if the
   reported tip's history includes the commit pushed. `timeout` is how long a request waits
@@ -1573,8 +1575,8 @@ success, and the hole stays until somebody reads that commit.
   takes at least one batch per 4,096 commits, more when the objects are large (a million missing
   commits take 252 pages and at least 245 batches). After merges, pages can overlap and there may be
   a few more. The [protocol](format.md#replication-protocol) gives the exact rules.
-- The [protocol](format.md#replication-protocol) is plain HTTP/1.1 without TLS. Across untrusted
-  networks, serve on the loopback behind a TLS-terminating reverse proxy or an SSH tunnel; the
+- The [protocol](format.md#replication-protocol) is plain HTTP/1.1, and the server has no TLS. Across
+  untrusted networks, serve on the loopback behind a proxy with TLS (below) or an SSH tunnel; the
   client accepts a path prefix for proxies that route by path. The server bounds what clients can
   make it hold: at most 64 connections at a time (further ones get `503`; clients retry it, and
   connections that break before the response is complete, up to five attempts with doubling pauses,
@@ -1584,6 +1586,94 @@ success, and the hole stays until somebody reads that commit.
   declared size before it reads a body.
 - Replication copies histories between machines; it does not shard one graph: every repository
   holds whole histories, and every snapshot is computed on one machine.
+
+#### A proxy with TLS in front of a server
+
+The server listens on the loopback, `python -m chronograph serve /data/graphs --port 9000`, and a proxy on the
+same machine has the certificate. With nginx:
+
+```text
+server {
+    listen 443 ssl;
+    server_name graphs.example.org;
+    ssl_certificate     /etc/ssl/graphs.example.org.pem;
+    ssl_certificate_key /etc/ssl/graphs.example.org.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:9000;
+        proxy_http_version 1.1;
+        client_max_body_size 4g;       # what the server takes; the default of 1 MiB refuses larger uploads
+        proxy_request_buffering off;   # uploads go through as they come, not into a file first
+        proxy_buffering off;
+        proxy_read_timeout 300s;       # longer than a check of the server takes
+        proxy_send_timeout 300s;
+    }
+}
+```
+
+Caddy gets the certificate itself and buffers no requests:
+
+```text
+graphs.example.org {
+    request_body {
+        max_size 4GiB
+    }
+    reverse_proxy 127.0.0.1:9000 {
+        flush_interval -1
+        transport http {
+            response_header_timeout 5m
+        }
+    }
+}
+```
+
+- Clients use `RemoteRepository("https://graphs.example.org", token=...)`, and the commands take the same
+  URL. In Python the connection is one of the `ssl` module, which is imported when the first `https://` URL is
+  used. `context` is an `ssl.SSLContext`. The default is `ssl.create_default_context()`, which checks the
+  certificate and the name of the host against the authorities that the system trusts.
+- For an authority of your own, use `context=ssl.create_default_context(cafile="authority.pem")`, or
+  `--ca-file FILE` for the commands; then no other authority is trusted. The commands have no option that turns
+  the check off.
+- The check comes before the request. A certificate that fails it is a `RepositoryError` with the reason of
+  OpenSSL, after one attempt, and neither the token nor anything else has been sent.
+- The handshake may take as long as `timeout`, beside the time for the connection. `cancellation()` and Ctrl+C
+  end it like any other waiting.
+- A `context` with an `http://` URL is an `InvalidValueError`. A `RemoteRepository` with a `context` cannot be
+  pickled, because an `SSLContext` cannot.
+- In Rust, `RemoteRepository::with_connector(url, connector)` takes `https://` URLs. The crate has no TLS
+  library: the `Connector` opens the connection with that of the application, and has to check the certificate.
+
+#### A server that checks what is pushed
+
+`repo.serve(check=check)` calls `check(name, held, pushed)` before a client moves a ref: with the name of the
+ref, the snapshot that it holds (`None` for a new ref) and the one that it would get. If the check returns
+`None` or `True`, the ref moves. Rust: `ServerOptions::with_check`.
+
+- **To refuse**, raise `ValueError` or a `ChronographError`. The client gets a `PushRejectedError` with `name`
+  and the text of the exception as `reason` (at most 32 KiB of it), and the ref stays where it was. `False`
+  refuses, too, without a reason. No client tries again by itself.
+- **Everything else is a failure of the check**, no judgment: other exceptions, another result, and of the
+  exceptions of the library `RepositoryError`, `LimitExceededError` and `ComputationCancelledError`, which speak
+  of the server and not of the graph. The ref does not move, either, and the client gets a `RepositoryError`
+  that says only that the check failed. The exception goes to `sys.unraisablehook`, which prints it on the
+  server, and the server goes on.
+- The check runs once for each move, when the commits are stored and before the ref is locked. If the ref has
+  moved when the check is done, it is asked again with what the ref holds then. So a long check keeps nobody
+  from pushing to other refs. Several can run at the same time, on several threads.
+- It sees the version that is pushed, not each commit on the way to it. It is not asked if the ref already
+  holds the commit.
+- **The client waits for the check**, and its `timeout` (and that of a proxy) must be longer than the check
+  takes: nothing is sent in between to keep the connection alive. A client that gives up earlier raises
+  `RepositoryError` and does not know the outcome, while the check goes on, and the ref moves if it accepts.
+  Pushing again tells, and asks no second time if the ref has moved.
+- The commits of a push that was refused stay in the repository, without a ref, until `gc` deletes them.
+- **Only clients of the server are checked.** Whoever has the files, such as another `Repository` for the same
+  directory, moves refs without being asked; `publish` and `transaction` have [their own `check`](#repositories).
+
+`python -m chronograph serve REPO --shapes FILE` is this for [SHACL](shacl.md): a push to any ref is refused
+unless the default graph of the version conforms to the shapes in the file (an RDF document, read once at
+the start). The reason names the first three results. Named graphs are not validated, and a graph that is
+not RDF is refused. The [recipes](recipes.md#a-server-that-refuses-what-breaks-the-rules) have an example.
 
 ## Interoperability
 
@@ -1814,6 +1904,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Ref that does not exist | `RefNotFound(name)` | `RefNotFoundError` (`KeyError`; `.name`) |
 | Ref compare-and-swap failed | `RefConflict { name, expected, actual }` | `RefConflictError` (`ValueError`; `.name`, `.expected`, `.actual`) |
 | `push`, `pull` or `clone_to` that is not a fast-forward | `NotFastForward { name, current, new }` | `NotFastForwardError` (`ValueError`; `.name`, `.current`, `.new`) |
+| `push` that the check of the server refused | `PushRejected { name, reason }` | `PushRejectedError` (`InvalidValueError`, `ValueError`; `.name`, `.reason`) |
 | Call stopped by a [cancellation](#cancellation), by hand or because its time was up | `Cancelled { timed_out }` | `ComputationCancelledError` (`RuntimeError`), `ComputationTimeoutError` (`TimeoutError`), both with `.timed_out` |
 | Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |

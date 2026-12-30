@@ -301,7 +301,8 @@ What remains deliberately limited:
   directories and, through `Repository.serve` and `RemoteRepository`, between machines over HTTP
   (`push`, `fetch`, `pull`, `clone_from`; fast-forward only). A single graph is not sharded across
   machines, so every snapshot must fit one process's memory, and the HTTP server has no TLS of its
-  own (put a TLS-terminating proxy or an SSH tunnel in front of it across untrusted networks).
+  own (across untrusted networks, put [a proxy with TLS](docs/semantics.md#a-proxy-with-tls-in-front-of-a-server)
+  in front of it, which clients reach by an `https://` URL, or an SSH tunnel).
 - **Weights.** Edge weights stay exact nonnegative 64-bit integers for the incremental indexes;
   fractional and negative costs live in attributes and are read by the 16 real-cost functions.
 - **Incremental coverage.** The indexes above, Datalog programs, reasoners, SHACL validators,
