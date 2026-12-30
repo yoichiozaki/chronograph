@@ -107,6 +107,10 @@ tools and compares the answers; CI does that with every push. The guide of each 
 | all inferences (OWL 2 RL), a SHACL report after a change | 0.51 ms, 0.011 ms | reasonable 128 ms, pySHACL 181 ms |
 | all distances, PageRank in a graph that does not change | 7.5 ms, 11 ms | NetworKit 5.2 ms, 2.5 ms |
 
+Measured again on 2026-12-31, after the checks of the whole library (run 52847177176, on an older processor, AMD EPYC 7763). The page and the README have these numbers.
+Everything takes longer there, and the ratios are about the same: a scenario takes 2.3 times less than with NetworKit, a difference 450 times less than with SciPy, the
+answer of a query after a change 14 and 41 times less than with Oxigraph and Ladybug, all inferences 310 times less than with reasonable.
+
 - **What others do better** stands on the page with the names of the tools: age, size beyond memory, SQL, clusters, speed on
   one graph that does not change (NetworKit), OWL 2 DL, large integer programs, drawing.
 - **What the measurements taught.** Several first versions were unfair, some in our favour: distances taken as a Python list

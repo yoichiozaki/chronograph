@@ -68,19 +68,19 @@ All tools must give the same answers:
 <!-- ALTERNATIVES summary:START -->
 | | Chronograph | The best of the others | |
 | --- | ---: | ---: | --- |
-| A what-if scenario: ten changes to a network, and which distances they change | 0.043 ms | NetworKit: 0.085 ms | **2.0 times** less |
-| One change of a stream, and a distance after it | 4.9 µs | NetworKit: 4.1 µs | 1.2 times more |
+| A what-if scenario: ten changes to a network, and which distances they change | 0.048 ms | NetworKit: 0.11 ms | **2.3 times** less |
+| One change of a stream, and a distance after it | 5.6 µs | NetworKit: 4.6 µs | 1.2 times more |
 | Memory for one more version | 15 KiB | pyrsistent: 13 KiB | 1.2 times more |
-| What has changed between two versions | 0.0030 ms | SciPy: 1.1 ms | **370 times** less |
-| Another version in a repository on disk | 1.4 ms | DoltLite: 0.44 ms | 3.1 times more |
-| Code for NetworkX as it is: betweenness from 100 nodes | 90 ms | nx-parallel: 3,607 ms | **40 times** less |
-| The answer of a SPARQL query after a change | 0.10 ms | Oxigraph: 1.5 ms | **15 times** less |
-| The answer of a Cypher query after a change | 0.038 ms | Ladybug: 2.1 ms | **54 times** less |
-| All inferences (OWL 2 RL) after a change | 0.51 ms | reasonable: 128 ms | **250 times** less |
-| A SHACL report after a change | 0.011 ms | pySHACL: 181 ms | **17,000 times** less |
-| Reading a Turtle file | 7.7 ms | Oxigraph: 12 ms | **1.6 times** less |
-| All distances in a graph that does not change | 7.5 ms | NetworKit: 5.2 ms | 1.4 times more |
-| PageRank of a graph that does not change | 11 ms | NetworKit: 2.5 ms | 4.6 times more |
+| What has changed between two versions | 0.0032 ms | SciPy: 1.5 ms | **450 times** less |
+| Another version in a repository on disk | 1.4 ms | DoltLite: 0.51 ms | 2.8 times more |
+| Code for NetworkX as it is: betweenness from 100 nodes | 117 ms | nx-parallel: 3,812 ms | **33 times** less |
+| The answer of a SPARQL query after a change | 0.14 ms | Oxigraph: 1.9 ms | **14 times** less |
+| The answer of a Cypher query after a change | 0.066 ms | Ladybug: 2.7 ms | **41 times** less |
+| All inferences (OWL 2 RL) after a change | 0.53 ms | reasonable: 164 ms | **310 times** less |
+| A SHACL report after a change | 0.019 ms | pySHACL: 283 ms | **15,000 times** less |
+| Reading a Turtle file | 8.8 ms | Oxigraph: 14 ms | **1.6 times** less |
+| All distances in a graph that does not change | 8.8 ms | NetworKit: 5.4 ms | 1.6 times more |
+| PageRank of a graph that does not change | 14 ms | NetworKit: 3.5 ms | 3.9 times more |
 <!-- ALTERNATIVES summary:END -->
 
 What follows a change is much cheaper than to compute again; what is computed once is not. **[See it in your
