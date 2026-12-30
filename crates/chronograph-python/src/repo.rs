@@ -30,7 +30,7 @@ mod transaction;
 pub(crate) use remote::{_open_remote_repository, PyRemoteRepository};
 pub(crate) use reports::{PyCommitInfo, PyGcReport, PyPackReport, PyRepairReport, PyVerifyReport};
 use server::CheckLink;
-pub(crate) use server::{PyPush, PyRepositoryServer};
+pub(crate) use server::{PyPush, PyRepositoryServer, end_servers};
 pub(crate) use transaction::PyTransaction;
 use transaction::TxState;
 
@@ -527,7 +527,7 @@ impl PyRepository {
         read_token: Option<String>,
         tokens: Option<&Bound<'_, PyAny>>,
         check: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<PyRepositoryServer> {
+    ) -> PyResult<Py<PyRepositoryServer>> {
         cancel::check(py)?;
         let check = function("check", check)?;
         if host.is_empty() {
@@ -568,7 +568,12 @@ impl PyRepository {
                 core::RepositoryServer::start_with(repo, (host, port), options)
             })
             .py()?;
-        Ok(PyRepositoryServer::new(server, check))
+        let checks = check.is_some();
+        let server = Bound::new(py, PyRepositoryServer::new(server, check))?;
+        if checks {
+            server::remember(&server)?;
+        }
+        Ok(server.unbind())
     }
 
     /// Deletes the stored commits that no ref reaches, and the temporary files that interrupted

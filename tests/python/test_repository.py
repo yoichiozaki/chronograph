@@ -1792,6 +1792,27 @@ class Https(RepoTest):
                         end(self.remote(proxy, timeout=timeout), proxy)
                     self.assertLess(time.monotonic() - begin, 30)
 
+    def test_the_end_of_a_process_gives_up_requests(self) -> None:
+        code = """
+            import ssl, sys, threading, chronograph
+            context = ssl._create_unverified_context()
+            remote = chronograph.RemoteRepository(sys.argv[1], context=context, timeout=600)
+            threading.Thread(target=remote.refs, daemon=True).start()
+        """
+        for silent, (end, status) in itertools.product(("handshake", "answer"), ENDS):
+            with self.subTest(silent=silent, end=end):
+                proxy = self.proxy()
+                proxy.silent = silent
+                argv = [sys.executable, "-c", textwrap.dedent(code) + SLOW_END + end, proxy.url]
+                pipe = subprocess.PIPE
+                with subprocess.Popen(argv, stdin=pipe, stdout=pipe, stderr=pipe, text=True) as child:
+                    try:
+                        self.assertTrue(proxy.reached.wait(60))
+                        _, err = child.communicate("now\n", timeout=60)
+                        self.assertEqual(child.returncode, status, err)
+                    finally:
+                        child.kill()
+
     def test_a_signal_ends_the_silence(self) -> None:
         code = """
             import signal, sys, threading, chronograph
@@ -1860,6 +1881,20 @@ class Https(RepoTest):
         )
 
 
+# How a program can end, and with which status. Before 3.14, a thread that takes the interpreter again after the end has
+# begun is unwound by force. So that there is time for this, something is slow to go.
+ENDS = [("", 0), ("sys.exit(3)", 3), ("raise KeyError('the end')", 1)]
+SLOW_END = """
+import sys, time, types
+class Late:
+    def __del__(self, sleep=time.sleep): sleep(2)
+sys.modules["late"] = types.ModuleType("late")
+sys.modules["late"].late = Late()
+del Late
+sys.stdin.readline()
+"""
+
+
 class CheckedPushes(RepoTest):
     def served(self, check: Any) -> tuple[cg.Repository, cg.Repository, cg.RepositoryServer]:
         """A server with a check, and a clone with a commit that it does not have."""
@@ -1871,6 +1906,47 @@ class CheckedPushes(RepoTest):
         with clone.transaction("main", message="next") as g:
             g.add_node("a")
         return origin, clone, server
+
+    def test_the_end_of_a_process_waits_for_a_check(self) -> None:
+        code = """
+            import sys, time, chronograph as cg
+            def check(push):
+                print("asked", flush=True)
+                end = time.monotonic() + 1
+                while time.monotonic() < end:
+                    time.sleep(PAUSE)
+            server = cg.Repository(sys.argv[1]).serve(check=check)
+            print(server.url, flush=True)
+        """
+        for pause, (end, status) in itertools.product(("1", "0"), ENDS):
+            with self.subTest(pause=pause, end=end), tempfile.TemporaryDirectory() as folder:
+                origin = cg.Repository.init(pathlib.Path(folder) / "origin")
+                origin.publish("main", cg.Graph().commit("base"), base=None)
+                clone = cg.Repository.clone_from(origin, pathlib.Path(folder) / "clone")
+                with clone.transaction("main", message="next") as g:
+                    g.add_node("a")
+                program = textwrap.dedent(code).replace("PAUSE", pause) + SLOW_END + end
+                with (
+                    subprocess.Popen(
+                        [sys.executable, "-c", program, str(origin.path)],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    ) as child,
+                    ThreadPoolExecutor(1) as pool,
+                ):
+                    try:
+                        assert child.stdout is not None
+                        remote = cg.RemoteRepository(child.stdout.readline().strip())
+                        push = pool.submit(clone.push, remote, "main")
+                        self.assertEqual(child.stdout.readline(), "asked\n")
+                        _, err = child.communicate("now\n", timeout=60)
+                        self.assertEqual(child.returncode, status, err)
+                        push.result()
+                        self.assertEqual(origin.get_ref("main"), clone.get_ref("main"))
+                    finally:
+                        child.kill()
 
     def test_a_check_accepts_or_rejects(self) -> None:
         calls: list[tuple[str, list[str] | None, list[str]]] = []

@@ -11,6 +11,7 @@ use pyo3::types::{PyString, PyWeakrefMethods, PyWeakrefReference};
 
 use super::{accepts, seconds};
 use crate::cancel::{self, Compute};
+use crate::ending;
 use crate::{PySnapshot, arg, cannot_pickle, exc};
 
 /// What a client pushes to a server: the argument of the ``check`` of ``Repository.serve``.
@@ -127,7 +128,7 @@ impl CheckLink {
     /// instead, the interpreter reports that, and the server learns of it by a panic.
     pub(super) fn ask(&self, push: &core::Push<'_>) -> Result<(), String> {
         // (A server thread can outlive the interpreter, and the server object.)
-        let answer = Python::try_attach(|py| {
+        let answer = ending::visit(|py| {
             let check = self.function(py).ok_or(())?;
             judge(&check, push).map_err(|e| e.write_unraisable(py, Some(&check)))
         });
@@ -181,6 +182,38 @@ pub(crate) struct PyRepositoryServer {
     url: String,
     address: (String, u16),
     check: Option<Py<ServerCheck>>,
+}
+
+/// The servers with a check, for the end of the process.
+static CHECKED: Mutex<Vec<Py<PyWeakrefReference>>> = Mutex::new(Vec::new());
+/// How long the end of the process waits for the replies of a server, once no check is running.
+const LAST_REPLIES: f64 = 5.0;
+
+/// Remembers a server with a check for [`end_servers`].
+pub(super) fn remember(server: &Bound<'_, PyRepositoryServer>) -> PyResult<()> {
+    let py = server.py();
+    let new = PyWeakrefReference::new(server)?.unbind();
+    let mut checked = CHECKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    checked.retain(|server| server.bind(py).upgrade().is_some());
+    checked.push(new);
+    Ok(())
+}
+
+/// Stops the servers with a check, and lets them complete what they are executing.
+pub(crate) fn end_servers(py: Python<'_>) -> PyResult<()> {
+    let checked = std::mem::take(
+        &mut *CHECKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for server in checked {
+        if let Some(server) = server.bind(py).upgrade_as::<PyRepositoryServer>()? {
+            server.get().drain(py, LAST_REPLIES)?;
+        }
+    }
+    Ok(())
 }
 
 struct Running {

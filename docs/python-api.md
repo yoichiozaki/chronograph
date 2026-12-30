@@ -1229,7 +1229,10 @@ connections), `drain(timeout=30.0)` (stops, then waits for the requests being ex
 whether they all completed) and `wait(timeout=None)` (returns whether the server stopped; Ctrl+C
 interrupts it) and stops when a `with` block ends. A `Push`, the argument of the `check`, has `name` (the ref), `held`
 (a `Snapshot` or `None`), `pushed` (a `Snapshot`) and `user` (whose token of `tokens` it was, or `None`); it is
-immutable. On a server machine,
+immutable. A process that ends without `stop()` waits for the checks that are running, as Python waits for its own
+threads that are no daemons, then up to 5 seconds for the replies; Ctrl+C ends the wait, and other pushes fail. It does
+not wait for daemon threads in an `https://` request, except while one is still connecting (at most its `timeout`).
+On a server machine,
 `CHRONOGRAPH_TOKEN=... python -m chronograph serve /data/graphs --host 0.0.0.0 --port 9000` serves
 a repository (`--init` creates it; the first output line is the URL). On Ctrl+C, SIGTERM or,
 on Windows, Ctrl+Break or console close, it waits up to 30 seconds for requests in progress

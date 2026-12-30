@@ -23,6 +23,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyString, PyTuple, PyType};
 
+use crate::ending;
 use crate::repo::seconds;
 use crate::{arg, cannot_pickle, check_arity, to_py_err};
 
@@ -292,11 +293,15 @@ impl Compute for Python<'_> {
     fn compute<T: Send>(self, f: impl FnOnce() -> T + Send) -> PyResult<T> {
         let tokens = block(self)?.map_or_else(Vec::new, |block| block.tokens());
         let main = handles_signals(self)?;
-        let done = if tokens.is_empty() && !main {
-            Ok(self.detach(f))
-        } else {
-            self.detach(|| cancel::run_while(&tokens, PAUSE, move || !main || ask(), f))
-        };
+        let done = self.detach(|| {
+            let done = if tokens.is_empty() && !main {
+                Ok(f())
+            } else {
+                cancel::run_while(&tokens, PAUSE, move || !main || ask(), f)
+            };
+            ending::stay();
+            done
+        });
         // Also just before the end, or in a thread that nothing stops (see [`raise_in_the_end`]).
         match RAISED.take() {
             Some(e) => Err(e),

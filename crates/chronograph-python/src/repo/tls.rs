@@ -2,7 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chronograph_core as core;
 use core::{Connection, Connector, TcpConnector};
@@ -11,10 +11,13 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
 use crate::cancel;
+use crate::ending;
 use crate::type_name;
 
 /// The most bytes that one call of Python moves.
 const PIECE: usize = 64 << 10;
+/// The longest that one call of Python waits for the other side: the end of the process waits for that call.
+const SLICE: Duration = Duration::from_millis(100);
 
 /// Opens connections with an ``ssl.SSLContext``.
 pub(super) struct Tls {
@@ -56,32 +59,34 @@ impl Connector for Tls {
             options.set_item("server_hostname", name)?;
             // An answer that is cut off must not look complete.
             options.set_item("suppress_ragged_eofs", false)?;
+            options.set_item("do_handshake_on_connect", false)?;
             let wrapped =
                 self.context
                     .bind(py)
                     .call_method("wrap_socket", (socket,), Some(&options));
-            let secure = match wrapped {
-                Ok(secure) => secure,
+            match wrapped {
+                Ok(secure) => Ok(secure.unbind()),
                 Err(e) => {
                     socket.call_method0("close")?;
-                    return Err(e);
+                    Err(e)
                 }
-            };
-            // If the other side is gone already, `wrap_socket` returns without a handshake.
-            if secure.call_method0("version")?.is_none() {
-                secure.call_method0("close")?;
-                return Ok(None);
             }
-            Ok(Some(secure.unbind()))
         })?;
-        if secure.is_none() {
-            let why = "the connection was closed before the TLS handshake";
-            return Err(io::Error::new(io::ErrorKind::ConnectionReset, why));
-        }
-        Ok(Box::new(Secure {
-            socket: secure,
-            wait: None,
-        }))
+        let mut secure = Secure {
+            socket: Some(secure),
+            wait: timeout,
+            slice: None,
+        };
+        let shaken = secure.patiently(|socket| socket.call_method0("do_handshake").map(drop));
+        shaken.map_err(|e| match e.kind() {
+            // The other side is gone already.
+            io::ErrorKind::NotConnected => {
+                let why = "the connection was closed before the TLS handshake";
+                io::Error::new(io::ErrorKind::ConnectionReset, why)
+            }
+            _ => e,
+        })?;
+        Ok(Box::new(secure))
     }
 }
 
@@ -108,24 +113,46 @@ fn open(py: Python<'_>, address: SocketAddr, timeout: Duration) -> PyResult<Boun
 struct Secure {
     /// Taken when it is closed.
     socket: Option<Py<PyAny>>,
+    /// How long a call may wait.
+    wait: Duration,
     /// The time limit of the socket.
-    wait: Option<Duration>,
+    slice: Option<Duration>,
 }
 
 impl Secure {
-    fn with<T>(&self, f: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<T>) -> io::Result<T> {
-        let closed = || io::Error::other("the connection is closed");
-        let socket = self.socket.as_ref().ok_or_else(closed)?;
-        attached(|py| f(socket.bind(py)))
+    /// Calls `f` until the other side is ready for it, or the time is over.
+    fn patiently<T>(
+        &mut self,
+        mut f: impl FnMut(&Bound<'_, PyAny>) -> PyResult<T>,
+    ) -> io::Result<T> {
+        let begin = Instant::now();
+        loop {
+            let slice = self.wait.saturating_sub(begin.elapsed()).min(SLICE);
+            let closed = || io::Error::other("the connection is closed");
+            let socket = self.socket.as_ref().ok_or_else(closed)?;
+            let result = attached(|py| {
+                let socket = socket.bind(py);
+                if self.slice != Some(slice) {
+                    socket.call_method1("settimeout", (slice.as_secs_f64(),))?;
+                }
+                f(socket)
+            });
+            self.slice = Some(slice);
+            match result {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) && begin.elapsed() < self.wait => {}
+                done => return done,
+            }
+        }
     }
 }
 
 impl Connection for Secure {
     fn set_wait(&mut self, wait: Duration) -> io::Result<()> {
-        if self.wait != Some(wait) {
-            self.with(|socket| socket.call_method1("settimeout", (limit(wait),)).map(drop))?;
-            self.wait = Some(wait);
-        }
+        self.wait = wait;
         Ok(())
     }
 }
@@ -133,7 +160,7 @@ impl Connection for Secure {
 impl Read for Secure {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let most = buf.len().min(PIECE);
-        self.with(|socket| {
+        self.patiently(|socket| {
             let data = socket.call_method1("recv", (most,))?;
             let data = data.cast::<PyBytes>()?.as_bytes();
             buf[..data.len()].copy_from_slice(data);
@@ -145,7 +172,7 @@ impl Read for Secure {
 impl Write for Secure {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let piece = &buf[..buf.len().min(PIECE)];
-        self.with(|socket| {
+        self.patiently(|socket| {
             let data = PyBytes::new(socket.py(), piece);
             socket.call_method1("send", (data,))?.extract()
         })
@@ -173,7 +200,7 @@ fn limit(wait: Duration) -> f64 {
 /// Runs code of Python in the middle of a computation. It can run signal handlers, too.
 fn attached<T>(f: impl FnOnce(Python<'_>) -> PyResult<T>) -> io::Result<T> {
     let run = |py: Python<'_>| f(py).map_err(|e| failure(py, e));
-    core::cancel::shield(|| Python::try_attach(run))
+    core::cancel::shield(|| ending::visit(run))
         .unwrap_or_else(|| Err(io::Error::other("the interpreter is shutting down")))
 }
 
