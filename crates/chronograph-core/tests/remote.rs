@@ -8,8 +8,8 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime};
 
 use chronograph_core::{
@@ -1649,6 +1649,141 @@ impl Connector for Tunnel {
         }
         Ok(Box::new(TcpStream::connect_timeout(&self.to, timeout)?))
     }
+}
+
+/// Like [`serve`], with a check of what is pushed. The last one is a handle of the served repository.
+fn serve_checked(
+    tmp: &TempDir,
+    check: impl Fn(&str, Option<&Snapshot>, &Snapshot) -> Result<(), String> + Send + Sync + 'static,
+) -> (RepositoryServer, RemoteRepository, Repository) {
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    origin.publish("main", &base(), None).unwrap();
+    let options = ServerOptions::new().with_check(check);
+    let server = RepositoryServer::start_with(origin, "127.0.0.1:0", options).unwrap();
+    let origin = Repository::open(tmp.join("origin")).unwrap();
+    let remote = RemoteRepository::new(&server.url()).unwrap();
+    (server, remote, origin)
+}
+
+#[test]
+fn a_server_checks_what_is_pushed() {
+    let tmp = TempDir::new();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    let (server, remote, origin) = serve_checked(&tmp, move |name, held, next| {
+        let held = held.map(Snapshot::node_count);
+        seen.lock()
+            .unwrap()
+            .push((name.to_string(), held, next.node_count()));
+        match next.node_count() {
+            3 => Ok(()),
+            4 => Err("four nodes\nare too many\n".into()),
+            5 => Err("é".repeat(20_000)),
+            _ => panic!("a bug with /a/path"),
+        }
+    });
+    let v1 = origin.get_ref("main").unwrap();
+    let a = Repository::clone_from(&remote, tmp.join("a")).unwrap();
+    // What the ref holds already is not asked about.
+    a.push(&remote, "main").unwrap();
+    assert!(asked.lock().unwrap().is_empty());
+
+    let v2 = commit_on_main(&a, "v2", |g| g.add_node("c").unwrap());
+    assert_eq!(a.push(&remote, "main").unwrap(), v2);
+    let v3 = commit_on_main(&a, "v3", |g| g.add_node("d").unwrap());
+    match a.push(&remote, "main") {
+        Err(Error::PushRejected { name, reason }) => {
+            assert_eq!((&*name, &*reason), ("main", "four nodes\nare too many"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        origin.contains(v3),
+        "the commits are stored before the check"
+    );
+    commit_on_main(&a, "v4", |g| g.add_node("e").unwrap());
+    match a.push(&remote, "main") {
+        Err(Error::PushRejected { name, reason }) => {
+            assert_eq!(name, "main");
+            assert!(reason.starts_with('é') && reason.ends_with("é…"));
+        }
+        other => panic!("{other:?}"),
+    }
+    commit_on_main(&a, "v5", |g| g.add_node("f").unwrap());
+    let failed = a.push(&remote, "main").unwrap_err().to_string();
+    assert!(
+        failed.contains("the check of the server failed"),
+        "{failed}"
+    );
+    assert!(!failed.contains("path"), "{failed}");
+    assert_eq!(origin.get_ref("main").unwrap(), Some(v2));
+    assert_ne!(v1, Some(v2));
+    // The server goes on, and a new ref holds nothing.
+    let empty = Repository::init(tmp.join("b")).unwrap();
+    empty.pull(&remote, "main").unwrap();
+    empty.update_ref("team/x", Some(v2), None).unwrap();
+    empty.push(&remote, "team/x").unwrap();
+    let main = |held, next| ("main".to_string(), Some(held), next);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            main(2, 3),
+            main(3, 4),
+            main(3, 5),
+            main(3, 6),
+            ("team/x".to_string(), None, 3)
+        ]
+    );
+    // A handle of the same directory has the files, and is not checked.
+    a.push(&origin, "main").unwrap();
+    server.stop();
+}
+
+/// A check that takes long holds up neither other refs nor local writers, and is asked again if one of
+/// them has moved the ref meanwhile. A client that gives up earlier finds out by another push.
+#[test]
+fn a_check_may_take_long() {
+    let tmp = TempDir::new();
+    let (started, starts) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let (started, wait) = (Mutex::new(started), Mutex::new(wait));
+    let (server, remote, origin) = serve_checked(&tmp, move |name, held, _| {
+        if name == "main" {
+            let held = held.map(Snapshot::commit_id);
+            started.lock().unwrap().send(held).unwrap();
+            wait.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    });
+    let long = Duration::from_secs(60);
+    let a = Repository::clone_from(&remote, tmp.join("a")).unwrap();
+    let v1 = a.get_ref("main").unwrap();
+    let v2 = commit_on_main(&a, "v2", |g| g.add_node("c").unwrap());
+    let v3 = commit_on_main(&a, "v3", |g| g.add_node("d").unwrap());
+    std::thread::scope(|scope| {
+        let push = scope.spawn(|| a.push(&remote, "main"));
+        assert_eq!(starts.recv_timeout(long).unwrap(), v1);
+        a.update_ref("other", Some(v2), None).unwrap();
+        a.push(&remote, "other").unwrap();
+        origin.update_ref("main", Some(v2), v1).unwrap();
+        go.send(()).unwrap();
+        assert_eq!(starts.recv_timeout(long).unwrap(), Some(v2));
+        go.send(()).unwrap();
+        assert_eq!(push.join().unwrap().unwrap(), v3);
+    });
+    assert_eq!(origin.get_ref("main").unwrap(), Some(v3));
+
+    let v4 = commit_on_main(&a, "v4", |g| g.add_node("e").unwrap());
+    let hasty = remote.clone().with_timeout(Duration::from_secs(1));
+    let given_up = a.push(&hasty, "main");
+    assert!(matches!(given_up, Err(Error::Io { .. })), "{given_up:?}");
+    // It was one attempt, which the server has not given up.
+    assert_eq!(starts.recv_timeout(long).unwrap(), Some(v3));
+    assert_eq!(origin.get_ref("main").unwrap(), Some(v3));
+    go.send(()).unwrap();
+    assert!(server.drain(long));
+    assert_eq!(origin.get_ref("main").unwrap(), Some(v4));
+    assert!(starts.try_recv().is_err());
 }
 
 #[test]

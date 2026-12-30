@@ -41,7 +41,7 @@
 //! Clients that know merges take this answer, too, because older servers give it.
 //!
 //! Error bodies are text: the error kind on the first line, its fields on the following lines;
-//! clients turn them back into the [`Error`] the server saw (`NotFastForward`, `RefConflict`,
+//! clients turn them back into the [`Error`] the server saw (`NotFastForward`, `RefConflict`, `PushRejected`,
 //! `CommitNotFound`, `RefNotFound`, `InvalidFormat`, `InvalidArgument`, `Locked`, and `NestedRef`,
 //! the `Io` of a ref that cannot be created beside another one: `a/b` beside `a`). With a
 //! token, every request needs `Authorization: Bearer <token>` (`401` otherwise); a second token

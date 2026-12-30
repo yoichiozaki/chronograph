@@ -34,12 +34,28 @@ impl Repository {
     /// history of `id` holds its commit). If another writer moves the ref meanwhile, the check is
     /// repeated against the new tip, so concurrent pushes see `NotFastForward`, never a conflict.
     pub(crate) fn fast_forward(repo: &Repository, name: &str, id: CommitId) -> Result<CommitId> {
+        Self::fast_forward_if(repo, name, id, |_| Ok(()))
+    }
+
+    /// [`Repository::fast_forward`] if `check` accepts the move from the commit that the ref holds. It is
+    /// asked before the ref is locked, and again if the ref holds another commit by then.
+    pub(crate) fn fast_forward_if<E: From<Error>>(
+        repo: &Repository,
+        name: &str,
+        id: CommitId,
+        mut check: impl FnMut(Option<CommitId>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<CommitId, E> {
+        let mut accepted = None;
         // Whoever sends a commit that has gone since has to send it again.
         let has_moved = |e: &Error| matches!(e, Error::RefConflict { .. });
         again(has_moved, || {
             let current = repo.check_fast_forward(name, id)?;
             if current == Some(id) {
                 return Ok(Ok(id));
+            }
+            if accepted != Some(current) {
+                check(current)?;
+                accepted = Some(current);
             }
             let moved = repo.update_ref(name, Some(id), current);
             Ok(moved.map(|()| id))

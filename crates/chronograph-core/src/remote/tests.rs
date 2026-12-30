@@ -69,6 +69,14 @@ fn wire_errors_keep_their_names_and_fields() {
             "NotFastForward\nn\na\nb",
         ),
         (
+            Error::PushRejected {
+                name: "n".into(),
+                reason: "why\n\nmore".into(),
+            },
+            422,
+            "PushRejected\nwhy\n\nmore\nn",
+        ),
+        (
             Error::RefConflict {
                 name: "n".into(),
                 expected: None,

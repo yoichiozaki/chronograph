@@ -16,6 +16,7 @@ pub(super) mod wire {
     pub const NOT_FAST_FORWARD: Kind = (409, "NotFastForward");
     pub const REF_CONFLICT: Kind = (409, "RefConflict");
     pub const NESTED_REF: Kind = (409, "NestedRef");
+    pub const PUSH_REJECTED: Kind = (422, "PushRejected");
     pub const INVALID_FORMAT: Kind = (400, "InvalidFormat");
     pub const INVALID_ARGUMENT: Kind = (400, "InvalidArgument");
     pub const LOCKED: Kind = (503, "Locked");

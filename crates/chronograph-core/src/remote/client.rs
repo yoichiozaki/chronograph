@@ -493,6 +493,13 @@ impl RemoteRepository {
                 expected: optional(1),
                 actual: optional(2),
             },
+            wire::PUSH_REJECTED => {
+                let (name, reason) = fields.split_last().unwrap_or((&"", &[]));
+                Error::PushRejected {
+                    name: name.to_string(),
+                    reason: reason.join("\n"),
+                }
+            }
             wire::NESTED_REF => Error::Io {
                 path: self.url(),
                 message: fields.join("\n"),

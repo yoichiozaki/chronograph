@@ -1258,6 +1258,7 @@ class Repository:
         *,
         token: str | None = None,
         read_token: str | None = None,
+        check: Callable[[str, Snapshot | None, Snapshot], bool | None] | None = None,
     ) -> RepositoryServer: ...
     def gc(
         self, *, keep_commits: Iterable[str] = (), min_age_seconds: FloatInput = 3600.0, dry_run: bool = False

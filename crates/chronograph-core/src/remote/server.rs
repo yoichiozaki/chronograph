@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
 };
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,7 @@ use super::framing::{
 use super::paced::{PAUSE, Paced};
 use crate::cancel;
 use crate::error::{Error, Result};
+use crate::graph::Snapshot;
 use crate::repo::{
     CommitId, MAX_BATCH, MERGE_FORMAT, Remote, Repository, check_ref_name, name_below, refusal,
     sha256,
@@ -46,6 +48,8 @@ const HEAD_DEADLINE: Duration = Duration::from_secs(30);
 /// that the client receives the reply rather than a connection reset.
 const LINGER_TIME: Duration = Duration::from_secs(2);
 const LINGER_BYTES: usize = 1 << 20;
+/// How much of the reason of a [`Check`] clients get, in bytes. They read 64 KiB of an error.
+const MAX_REASON: usize = 32 * 1024;
 
 /// The digest by which the server recognizes the `Authorization` header that carries `token`.
 /// Digests are compared instead of tokens, so that the time tells neither where a guess is wrong
@@ -59,7 +63,23 @@ pub(super) fn same_secret(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Who may use a [`RepositoryServer`] (see [`RepositoryServer::start_with`]).
+type CheckFn =
+    dyn Fn(&str, Option<&Snapshot>, &Snapshot) -> std::result::Result<(), String> + Send + Sync;
+
+/// The function of [`ServerOptions::with_check`]. Only the same one is equal.
+#[derive(Clone)]
+struct Check(Arc<CheckFn>);
+
+impl PartialEq for Check {
+    fn eq(&self, other: &Check) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Check {}
+
+/// Who may use a [`RepositoryServer`] (see [`RepositoryServer::start_with`]), and what may be pushed to it
+/// ([`ServerOptions::with_check`]).
 ///
 /// | `token` | `read_token` | read | write |
 /// |---|---|---|---|
@@ -81,6 +101,7 @@ pub struct ServerOptions {
     pub token: Option<String>,
     /// A token that allows reading only.
     pub read_token: Option<String>,
+    check: Option<Check>,
 }
 
 impl fmt::Debug for ServerOptions {
@@ -88,6 +109,7 @@ impl fmt::Debug for ServerOptions {
         f.debug_struct("ServerOptions")
             .field("token", &self.token.as_ref().map(|_| "<hidden>"))
             .field("read_token", &self.read_token.as_ref().map(|_| "<hidden>"))
+            .field("check", &self.check.as_ref().map(|_| "<function>"))
             .finish()
     }
 }
@@ -109,6 +131,59 @@ impl ServerOptions {
         self.read_token = Some(token.into());
         self
     }
+
+    /// Returns these options with a function that is asked before a client moves a ref: with the name of
+    /// the ref, the snapshot that it holds (`None`: there is no such ref) and the one that it would get. An
+    /// `Err` leaves the ref where it is, and the client gets the text (up to 32 KiB of it) with
+    /// [`Error::PushRejected`].
+    ///
+    /// The commits are stored by then, and stay until [`Repository::gc`] removes them. A push can bring
+    /// several commits, of which `check` gets the last: the others are in its history. No lock is held
+    /// meanwhile, so a check that takes long delays only its own push, and `check` runs on several threads at
+    /// once. The ref moves only if it still holds what `check` has seen, otherwise `check` is asked again.
+    /// If `check` panics, the ref stays, and the client learns only that the check failed.
+    ///
+    /// A client waits for the answer as long as its timeout ([`RemoteRepository::with_timeout`]), the
+    /// time of the check included. If it gives up earlier, the server still finishes the check and moves the
+    /// ref if it is accepted; another push tells what came of it.
+    ///
+    /// Only what comes through the server is checked, not what a [`Repository`] of the same directory does.
+    ///
+    /// ```
+    /// use chronograph_core::{
+    ///     Error, Graph, RemoteRepository, Repository, RepositoryServer, ServerOptions,
+    /// };
+    ///
+    /// let dir = std::env::temp_dir().join(format!("chronograph-check-doc-{}", std::process::id()));
+    /// let options = ServerOptions::new().with_check(|name, _held, next| {
+    ///     if name != "main" || next.node_count() <= 1 {
+    ///         return Ok(());
+    ///     }
+    ///     Err("main takes only small graphs".into())
+    /// });
+    /// let origin = Repository::init(dir.join("origin"))?;
+    /// let server = RepositoryServer::start_with(origin, "127.0.0.1:0", options)?;
+    ///
+    /// let local = Repository::init(dir.join("local"))?;
+    /// let mut g = Graph::directed();
+    /// g.add_nodes(["a", "b"])?;
+    /// local.publish("main", &g.commit("v1"), None)?;
+    /// let pushed = local.push(&RemoteRepository::new(&server.url())?, "main");
+    /// assert!(matches!(pushed, Err(Error::PushRejected { reason, .. }) if reason.contains("small")));
+    /// # server.stop();
+    /// # std::fs::remove_dir_all(&dir).ok();
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn with_check(
+        mut self,
+        check: impl Fn(&str, Option<&Snapshot>, &Snapshot) -> std::result::Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.check = Some(Check(Arc::new(check)));
+        self
+    }
 }
 
 /// What a request may do.
@@ -125,6 +200,7 @@ pub(super) struct Shared {
     /// The [`credential`]s of the two tokens.
     token: Option<[u8; 32]>,
     read_token: Option<[u8; 32]>,
+    check: Option<Check>,
     stop: AtomicBool,
     /// Set by [`RepositoryServer::drain`]: requests not yet executing are refused.
     draining: AtomicBool,
@@ -244,19 +320,23 @@ impl RepositoryServer {
     ) -> Result<RepositoryServer> {
         let options = ServerOptions {
             token,
-            read_token: None,
+            ..ServerOptions::default()
         };
         RepositoryServer::start_with(repo, addr, options)
     }
 
     /// [`RepositoryServer::start`] with the tokens of `options`, one of which may allow reading
-    /// only. `InvalidArgument` if both are the same.
+    /// only, and with their check of what is pushed. `InvalidArgument` if both are the same.
     pub fn start_with(
         repo: Repository,
         addr: impl ToSocketAddrs,
         options: ServerOptions,
     ) -> Result<RepositoryServer> {
-        let ServerOptions { token, read_token } = options;
+        let ServerOptions {
+            token,
+            read_token,
+            check,
+        } = options;
         for t in [&token, &read_token].into_iter().flatten() {
             check_token(t)?;
         }
@@ -274,6 +354,7 @@ impl RepositoryServer {
             repo,
             token: token.as_deref().map(credential),
             read_token: read_token.as_deref().map(credential),
+            check,
             stop: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             connections: Mutex::new(Connections::default()),
@@ -522,6 +603,19 @@ impl Reply {
                 wire::NOT_FAST_FORWARD,
                 format_args!("{name}\n{current}\n{new}"),
             ),
+            Error::PushRejected { name, reason } => {
+                // The reason comes first, because clients that do not know the kind show the first line.
+                let end = (0..=reason.len().min(MAX_REASON))
+                    .rev()
+                    .find(|&end| reason.is_char_boundary(end))
+                    .unwrap_or(0);
+                let more = if end < reason.len() { "…" } else { "" };
+                let lines: Vec<_> = reason[..end].trim_end().lines().collect();
+                Reply::failure(
+                    wire::PUSH_REJECTED,
+                    format_args!("{}{more}\n{name}", lines.join("\n")),
+                )
+            }
             Error::RefConflict {
                 name,
                 expected,
@@ -554,6 +648,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Content Too Large",
+        422 => "Unprocessable Content",
         501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
@@ -648,7 +743,7 @@ fn handle(
             true,
         );
     }
-    let reply = execute(action, &body, &shared.repo).unwrap_or_else(|e| Reply::error(&e));
+    let reply = execute(action, &body, shared).unwrap_or_else(|e| Reply::error(&e));
     (method, reply, true)
 }
 
@@ -780,7 +875,41 @@ fn plan(head: &Head) -> std::result::Result<Action, Reply> {
     Err(Reply::text(404, "NotFound\nunknown path"))
 }
 
-fn execute(action: Action, body: &[u8], repo: &Repository) -> Result<Reply> {
+/// Why a ref does not move.
+enum Refused {
+    Error(Error),
+    /// The check has not come to an answer.
+    CheckFailed,
+}
+
+impl From<Error> for Refused {
+    fn from(e: Error) -> Refused {
+        Refused::Error(e)
+    }
+}
+
+/// Moves ref `name` to the stored commit `id` if that is a fast-forward and the check accepts it.
+fn move_ref(shared: &Shared, name: &str, id: CommitId) -> std::result::Result<CommitId, Refused> {
+    let repo = &shared.repo;
+    let Some(Check(check)) = &shared.check else {
+        return Ok(Repository::fast_forward(repo, name, id)?);
+    };
+    Repository::fast_forward_if(repo, name, id, |held| {
+        let held = held.map(|held| repo.load(held)).transpose()?;
+        let next = repo.load(id)?;
+        match catch_unwind(AssertUnwindSafe(|| check(name, held.as_ref(), &next))) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(reason)) => Err(Refused::Error(Error::PushRejected {
+                name: name.into(),
+                reason,
+            })),
+            Err(_) => Err(Refused::CheckFailed),
+        }
+    })
+}
+
+fn execute(action: Action, body: &[u8], shared: &Shared) -> Result<Reply> {
+    let repo = &shared.repo;
     match action {
         // The cause of a failure stays in the server: anybody may ask.
         Action::Health => Ok(match repo.check() {
@@ -803,7 +932,14 @@ fn execute(action: Action, body: &[u8], repo: &Repository) -> Result<Reply> {
             if !repo.contains(id) {
                 return Err(Error::CommitNotFound(id.to_string()));
             }
-            let moved = Repository::fast_forward(repo, &name, id);
+            let moved = match move_ref(shared, &name, id) {
+                Ok(id) => Ok(id),
+                Err(Refused::Error(e)) => Err(e),
+                Err(Refused::CheckFailed) => {
+                    let why = "the check of the server failed; the ref has not moved";
+                    return Ok(Reply::failure(wire::IO, why));
+                }
+            };
             // The path of the repository stays on the server, but the client may know which ref or
             // lock file in it is in the way.
             if let Err(e) = &moved

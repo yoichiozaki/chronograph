@@ -66,6 +66,7 @@ __all__ = [
     "NotAcyclicError",
     "NotConnectedError",
     "NotFastForwardError",
+    "PushRejectedError",
     "NotFoundError",
     "ParallelEdgeExistsError",
     "ParallelEdgeNotFoundError",
@@ -500,6 +501,22 @@ class NotFastForwardError(InvalidValueError):
     def new(self) -> str:
         """The commit ID that does not descend from it."""
         return str(self.args[3])
+
+
+class PushRejectedError(InvalidValueError):
+    """``push`` to a :class:`~chronograph.RemoteRepository` whose server checks what is pushed
+    (``Repository.serve(check=...)``): it refuses to move ref :attr:`name`, and :attr:`reason` says
+    why. The ref has not moved. Pushing the same commit again asks the same check again."""
+
+    @property
+    def name(self) -> str:
+        """The ref name."""
+        return str(self.args[1])
+
+    @property
+    def reason(self) -> str:
+        """What the check of the server says."""
+        return str(self.args[2])
 
 
 @dataclass(frozen=True)

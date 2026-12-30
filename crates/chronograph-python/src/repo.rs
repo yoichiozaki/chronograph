@@ -488,11 +488,26 @@ impl PyRepository {
     /// whoever can connect can read and write. ``read_token`` is a second token that allows
     /// reading only (a ``push`` with it raises RepositoryError); given alone, nobody can write.
     /// ``GET /healthz`` answers without a token whether the server is ready. The default
-    /// host accepts local connections only; ``"0.0.0.0"`` or ``"::"`` accepts any. There is no
-    /// TLS: across untrusted networks, put a TLS-terminating proxy or an SSH tunnel in front.
+    /// host accepts local connections only; ``"0.0.0.0"`` or ``"::"`` accepts any. The server itself
+    /// has no TLS: across untrusted networks, put a proxy that terminates TLS in front, which clients
+    /// reach by its https:// URL, or use an SSH tunnel.
+    ///
+    /// ``check(name, held, next)`` is asked before a client moves a ref: ``held`` is the Snapshot
+    /// that ref ``name`` holds, or None, and ``next`` the one that it would get. The push is accepted
+    /// if it returns None or True. If it raises a ValueError or a ChronographError, the ref stays
+    /// and the client gets a PushRejectedError with the text; False does the same without a
+    /// reason. Every other exception, and RepositoryError, LimitExceededError and
+    /// ComputationCancelledError, which say nothing about the graph, stop the push, too, but
+    /// their text stays on the server (``sys.unraisablehook`` gets them). No lock is held
+    /// meanwhile, and the check runs in several threads at once; it is asked again if the ref has
+    /// moved by then. The client's ``timeout`` has to be longer than the check: a client that gives
+    /// up does not stop it, and the ref still moves if it accepts. Only what comes through the
+    /// server is checked: other handles of this repository have the files.
+    ///
     /// Returns the running RepositoryServer (a context manager; ``stop()`` ends it).
     /// InvalidValueError for an empty host, RepositoryError if the address cannot be bound.
-    #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None, read_token = None))]
+    #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None, read_token = None, check = None))]
+    #[allow(clippy::too_many_arguments)]
     fn serve(
         &self,
         py: Python<'_>,
@@ -500,8 +515,10 @@ impl PyRepository {
         #[pyo3(from_py_with = arg::port)] port: u16,
         token: Option<String>,
         read_token: Option<String>,
+        check: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRepositoryServer> {
         cancel::check(py)?;
+        let check = function("check", check)?;
         if host.is_empty() {
             return Err(core::Error::InvalidArgument(
                 "host must not be empty".into(),
@@ -513,6 +530,10 @@ impl PyRepository {
         let mut options = core::ServerOptions::new();
         options.token = token;
         options.read_token = read_token;
+        if let Some(check) = check {
+            options =
+                options.with_check(move |name, held, next| server::ask(&check, name, held, next));
+        }
         let server = py
             .detach(move || {
                 let repo = core::Repository::open(&path)?.with_lock_timeout(duration);

@@ -4,11 +4,72 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chronograph_core as core;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use super::seconds;
 use crate::cancel::{self, Compute};
-use crate::{arg, cannot_pickle};
+use crate::{PySnapshot, arg, cannot_pickle, exc, type_name};
+
+/// Asks `check` whether ref `name` may move from `held` to `next`: `Err` with its reason if not. If it
+/// fails instead, the interpreter reports that, and the server learns of it by a panic.
+pub(super) fn ask(
+    check: &Py<PyAny>,
+    name: &str,
+    held: Option<&core::Snapshot>,
+    next: &core::Snapshot,
+) -> Result<(), String> {
+    // (A server thread can outlive the interpreter.)
+    let answer = Python::try_attach(|py| {
+        let check = check.bind(py);
+        judge(check, name, held, next).map_err(|e| e.write_unraisable(py, Some(check)))
+    });
+    match answer {
+        Some(Ok(judgment)) => judgment,
+        // Without a message: the interpreter has written what there is to say.
+        _ => std::panic::resume_unwind(Box::new("the check failed")),
+    }
+}
+
+fn judge(
+    check: &Bound<'_, PyAny>,
+    name: &str,
+    held: Option<&core::Snapshot>,
+    next: &core::Snapshot,
+) -> PyResult<Result<(), String>> {
+    let py = check.py();
+    let snapshot = |of: &core::Snapshot| PySnapshot::from(of.clone());
+    let silent = || Err("the check of the server gives no reason".to_string());
+    match check.call1((name, held.map(snapshot), snapshot(next))) {
+        Ok(answer) if answer.is_none() => Ok(Ok(())),
+        Ok(answer) => match answer.extract::<bool>() {
+            Ok(true) => Ok(Ok(())),
+            Ok(false) => Ok(silent()),
+            Err(_) => Err(PyTypeError::new_err(format!(
+                "the check must raise, or return a bool or None, not {}",
+                type_name(&answer)
+            ))),
+        },
+        Err(e) if rejects(py, &e) => {
+            let reason = e.value(py).str()?.to_string_lossy().into_owned();
+            Ok(if reason.trim().is_empty() {
+                silent()
+            } else {
+                Err(reason)
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether an exception of a check is a judgment of the graph. Those of the library that tell of files, of a
+/// limit or of a cancellation are none: the check has not come to its end.
+fn rejects(py: Python<'_>, e: &PyErr) -> bool {
+    (e.is_instance_of::<PyValueError>(py) || e.is_instance_of::<exc::ChronographError>(py))
+        && !e.is_instance_of::<exc::RepositoryError>(py)
+        && !e.is_instance_of::<exc::LimitExceededError>(py)
+        && !e.is_instance_of::<exc::ComputationCancelledError>(py)
+}
 
 /// A running ``Repository.serve`` server. ``url`` is what clients pass to
 /// ``RemoteRepository``; ``stop()``, leaving a ``with`` block, or garbage collection stops it
