@@ -119,8 +119,12 @@ def _parser() -> argparse.ArgumentParser:
             "missing or damaged and which refs that concerns. The exit status is 1 if there is something."
         ),
     )
+    http = _Parser(add_help=False)
+    http.add_argument("--token-env", metavar="NAME", help=f"HTTP token variable (default: {TOKEN_VARIABLE})")
+    http.add_argument("--timeout", type=float, default=30.0, metavar="SECONDS", help="HTTP timeout (default: 30)")
     repair = commands.add_parser(
         "repair",
+        parents=[http],
         help="put back commits that are missing or damaged",
         description=(
             "Put back the commits that verify finds missing or damaged, as far as another repository has them. "
@@ -132,9 +136,6 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--json", action="store_true", help="print the report as a JSON object")
     verify.add_argument("--commit", metavar="COMMIT", help="check this commit and its history, not those of the refs")
     repair.add_argument("remote", metavar="SOURCE", help="the path or HTTP URL of the other repository")
-    repair.add_argument(
-        "--token-env", metavar="NAME", help=f"environment variable holding the HTTP token (default: {TOKEN_VARIABLE})"
-    )
     reading = _Parser(add_help=False)
     reading.add_argument(
         "--format", metavar="NAME", help="the format of the files, if their names do not tell: turtle, ntriples, ..."
@@ -161,8 +162,7 @@ def _parser() -> argparse.ArgumentParser:
         ("fetch", "copy commits without moving refs (default: all remote refs)"),
         ("pull", "fetch and fast-forward one local ref"),
     ):
-        command = commands.add_parser(name, parents=[output], help=help_text, allow_abbrev=False)
-        command.add_argument("--token-env", metavar="NAME", help=f"HTTP token variable (default: {TOKEN_VARIABLE})")
+        command = commands.add_parser(name, parents=[output, http], help=help_text, allow_abbrev=False)
         if name == "clone":
             command.add_argument("remote", metavar="FROM")
             command.add_argument("path", metavar="TO")
@@ -183,10 +183,11 @@ def _parser() -> argparse.ArgumentParser:
         parents = [output, reading] if name == "import" else [output]
         command = commands.add_parser(name, parents=parents, help=help_text, allow_abbrev=False)
         command.add_argument("path", metavar="REPO")
-        if name in ("log", "show"):
+        if name in ("log", "show", "export"):
             command.add_argument("revision", metavar="REF-or-COMMIT")
         if name == "log":
             command.add_argument("--limit", type=int, default=sys.maxsize, metavar="N")
+            command.add_argument("--after", metavar="COMMIT", help="continue after this commit")
         elif name == "show":
             command.add_argument("--text", action="store_true", help="print the snapshot as text")
         elif name == "branch":
@@ -194,13 +195,19 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("commit", nargs="?", help="start at this commit (default: main)")
             command.add_argument("--delete", action="store_true")
         elif name in ("compact", "import", "export"):
-            command.add_argument("ref")
+            if name != "export":
+                command.add_argument("ref")
             if name == "compact":
+                command.add_argument("--keep-last", type=int, default=0, metavar="N")
                 command.add_argument("--yes", action="store_true", help="confirm changing all commit IDs")
             else:
                 command.add_argument("file")
                 if name == "export":
                     command.add_argument("--format", metavar="NAME", help="snapshot or an RDF format")
+                else:
+                    command.add_argument("--allow-empty", action="store_true", help="commit even without changes")
+                    command.add_argument("--message")
+                    command.add_argument("--timestamp", type=int)
     text = commands.add_parser(
         "text",
         parents=[reading],
@@ -429,7 +436,7 @@ def _branch(repo: cg.Repository, args: argparse.Namespace) -> None:
 
 
 def _export(repo: cg.Repository, args: argparse.Namespace) -> None:
-    graph = repo.checkout(args.ref)
+    graph = repo.load(_resolve(repo, args.revision))
     path = Path(args.file)
     fmt = args.format or _files._FORMATS.get(path.suffix.lower())
     if fmt is None:
@@ -444,7 +451,7 @@ def _export(repo: cg.Repository, args: argparse.Namespace) -> None:
 def _remote(args: argparse.Namespace) -> cg.Repository | cg.RemoteRepository:
     if "://" in args.remote:
         token = _secret("--token-env", args.token_env, TOKEN_VARIABLE)
-        return cg.RemoteRepository(args.remote, token=token)
+        return cg.RemoteRepository(args.remote, token=token, timeout=args.timeout)
     return cg.Repository(args.remote)
 
 
@@ -474,7 +481,7 @@ def _repository(args: argparse.Namespace) -> int:
         for name, commit in sorted(repo.refs().items()):
             _emit(args, f"{name} {commit}", name=name, commit_id=commit)
     elif command == "log":
-        for info in repo.log(_resolve(repo, args.revision), limit=args.limit):
+        for info in repo.log(_resolve(repo, args.revision), limit=args.limit, after=args.after):
             merged = f" merged {info.merged}" if info.merged else ""
             time = "-" if info.timestamp is None else str(info.timestamp)
             _emit(
@@ -502,16 +509,28 @@ def _repository(args: argparse.Namespace) -> int:
     elif command == "compact":
         if not args.yes:
             raise _Failed("compact rewrites history and changes all commit IDs; pass --yes to confirm")
-        short = repo.compact_ref(args.ref)
+        short = repo.compact_ref(args.ref, keep_last=args.keep_last)
         _emit(args, f"{args.ref} {short.commit_id}", name=args.ref, commit_id=short.commit_id)
     elif command == "import":
         document = _files.read(args.file, format=args.format)
         document = document._replace(options=_jsonld(args, document.format))
         base = repo.get_ref(args.ref)
-        tip = _files._graph(document, args.iri, None if base is None else repo.load(base), for_git=False)
+        root = None if base is None else repo.load(base)
+        tip = _files._graph(
+            document,
+            args.iri,
+            root,
+            for_git=False,
+            allow_empty=args.allow_empty,
+            message=args.message,
+            timestamp=args.timestamp,
+        )
+        if tip is root:
+            _emit(args, "nothing changed", name=args.ref, commit_id=base, changed=False)
+            return 0
         commit = repo.store(tip)
         repo.update_ref(args.ref, commit, expected=base)
-        _emit(args, f"{args.ref} {commit}", name=args.ref, commit_id=commit)
+        _emit(args, f"{args.ref} {commit}", name=args.ref, commit_id=commit, changed=True)
     elif command == "export":
         _export(repo, args)
     return 0

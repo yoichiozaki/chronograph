@@ -426,18 +426,22 @@ impl PyRepository {
     /// builds on. For a merge that is the history of its parent, then what the merge brought in,
     /// then the merge. With a nonnegative ``limit``, reads and checks only up to that many
     /// commits, newest first: nearest by number of links, parent before the version merged.
-    #[pyo3(signature = (commit_id, *, limit = None))]
+    /// With ``after``, resume that newest-first order after the given commit, even without a
+    /// limit. Reads headers through ``after``; raises ``InvalidValueError`` if it is not in the history.
+    #[pyo3(signature = (commit_id, *, limit = None, after = None))]
     fn log<'py>(
         &self,
         py: Python<'py>,
         commit_id: &str,
         #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
+        after: Option<&str>,
     ) -> PyResult<Bound<'py, PyList>> {
         let (repo, id) = (&self.inner, parse_id(commit_id)?);
+        let after = parse_opt(after)?;
         let commits = py
-            .compute(move || match limit {
-                Some(n) => repo.log_limited(id, n),
-                None => repo.log(id),
+            .compute(move || match (limit, after) {
+                (None, None) => repo.log(id),
+                _ => repo.log_page(id, limit.unwrap_or(usize::MAX), after),
             })
             .py()?;
         let info = |c: core::CommitInfo| PyCommitInfo {

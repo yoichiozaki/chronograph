@@ -694,6 +694,36 @@ class Files(unittest.TestCase):
         self.assertEqual(len(warning.splitlines()), 1)
         self.assertRegex(warning, r"warning: .*dropped 2 .*unmapped_property.*missing")
 
+    def test_a_merge_says_once_what_becomes_of_keys_without_a_meaning(self) -> None:
+        base = """{
+  "@context": {"name": "https://zoo/name", "age": "https://zoo/age"},
+  "@id": "https://zoo/leo",
+  "note": "old",
+  "name": "Leo"
+}
+"""
+        noted, renamed = base.replace("old", "new"), base.replace('"Leo"', '"Leopold"')
+        aged = noted.replace('"Leo"', '"Leo",\n  "age": "7"')
+        near = "what has no meaning in RDF is not merged and"
+        both = "(ours has 1, first at 4:3: unmapped_property 'note'; theirs has 1, first at 4:3: unmapped_property 'note')"
+        cases = {
+            "theirs": (noted, renamed, "old", [f"{near} is as in theirs {both}"]),
+            "ours": (renamed, noted, "old", [f"{near} is as in ours {both}"]),
+            "anew": (aged, renamed, None, ["written anew: comments and layout are lost", f"{near} is lost {both}"]),
+            # Git merges the lines, so nothing is lost.
+            "lines": (noted, base.replace("}\n", "}\n\n").replace("{\n", '{\n  "age": "7",\n', 1), "new", []),
+            # Only the base has it.
+            "gone": (*(t.replace('  "note": "old",\n', "") for t in (base, renamed)), None, []),
+        }
+        for name, (mine, other, note, messages) in cases.items():
+            with self.subTest(name):
+                ours = self.write("ours.jsonld", mine)
+                _, message = run("merge", ours, self.write("base", base), self.write("theirs", other))
+                self.assertEqual(
+                    [line.removeprefix("warning: ") for line in message.splitlines()], [f"{ours}: {m}" for m in messages]
+                )
+                self.assertEqual(json.loads(ours.read_bytes()).get("note"), note)
+
     def test_json_ld(self) -> None:
         base = """{
   "@context": {"zoo": "http://zoo/", "label": "zoo:label", "near": {"@id": "zoo:near", "@type": "@id"}},

@@ -382,15 +382,31 @@ pub(super) fn page_of(
     limit: usize,
     mut links: impl FnMut(CommitId) -> Result<Links>,
 ) -> Result<Vec<(CommitId, Links)>> {
+    walk_page(ids, limit, None, |c, _| links(c))
+}
+
+/// Walk through `after` and up to `limit` commits beyond it. The second argument to `links`
+/// says whether the commit is in the prefix to skip. Keep its links for the cycle check too.
+pub(super) fn walk_page(
+    ids: &[CommitId],
+    mut limit: usize,
+    mut after: Option<CommitId>,
+    mut links: impl FnMut(CommitId, bool) -> Result<Links>,
+) -> Result<Vec<(CommitId, Links)>> {
     let mut page = Vec::new();
     let mut linked = HashSet::new();
     let mut next: VecDeque<CommitId> = ids.iter().copied().collect();
     next.retain(|&c| linked.insert(c));
     let mut twice = false;
-    while page.len() < limit
+    while (after.is_some() || limit > 0)
         && let Some(c) = next.pop_front()
     {
-        let links = links(c)?;
+        let links = links(c, after.is_some())?;
+        if after.is_none() {
+            limit -= 1;
+        } else if after == Some(c) {
+            after = None;
+        }
         for link in links.iter() {
             if linked.insert(link) {
                 next.push_back(link);
@@ -404,6 +420,11 @@ pub(super) fn page_of(
         // After a merge, two ways may lead to one commit; round in circles they may not.
         let links: HashMap<CommitId, Links> = page.iter().copied().collect();
         oldest_first(ids, |c| Ok(links.get(&c).copied()), cyclic)?;
+    }
+    if let Some(c) = after {
+        return Err(Error::InvalidArgument(format!(
+            "commit {c} is not in the requested history"
+        )));
     }
     Ok(page)
 }

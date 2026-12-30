@@ -256,6 +256,55 @@ class RepositoryCommands(RepoTest):
         self.cli("refs", "gone", status=1)
         self.assertFalse((self.root / "gone").exists())
 
+    def test_log_resumes_after_the_last_commit(self) -> None:
+        repo = self.repo()
+        root = cg.Graph().commit()
+        tip = cg.merge(root.branch().commit("left"), root.branch().commit("right"), "merge")
+        repo.publish("main", tip, base=None)
+        args = ("log", "repo", "main", "--json")
+        page = self.cli(*args, "--limit", "2")
+        last = json.loads(page.splitlines()[-1])["commit_id"]
+        self.assertEqual(page + self.cli(*args, "--after", last), self.cli(*args))
+
+    def test_compact_keeps_recent_commits(self) -> None:
+        repo = self.repo()
+        repo.publish("main", history(4, 6)[-1], base=None)
+        self.cli("compact", "repo", "main", "--yes", "--keep-last", "2")
+        self.assertEqual(repo.checkout("main").depth, 2)
+
+    def test_export_an_old_commit(self) -> None:
+        repo = self.repo()
+        line = history(4, 3)
+        repo.publish("main", line[-1], base=None)
+        self.cli("export", "repo", line[0].commit_id, "old.chrono")
+        self.assertEqual((self.root / "old.chrono").read_bytes(), line[0].to_bytes())
+
+    def test_import_skips_unchanged_content_unless_requested(self) -> None:
+        repo = self.repo()
+        path = self.root / "in.nt"
+        path.write_text('<urn:s> <urn:p> "one" .\n', encoding="utf-8")
+        args = ("import", "repo", "main", "in.nt")
+        self.cli(*args)
+        first = repo.checkout("main")
+        path.write_text('# same graph\n<urn:s> <urn:p> "one" .\n', encoding="utf-8")
+        self.assertIn("nothing changed", self.cli(*args))
+        record = json.loads(self.cli(*args, "--json"))
+        self.assertEqual(record, {"name": "main", "commit_id": first.commit_id, "changed": False})
+        self.assertEqual(repo.get_ref("main"), first.commit_id)
+        record = json.loads(self.cli(*args, "--allow-empty", "--message", "nightly", "--timestamp", "42", "--json"))
+        tip = repo.checkout("main")
+        self.assertTrue(record["changed"])
+        self.assertEqual((tip.message, tip.timestamp, tip.depth), ("nightly", 42, 1))
+
+    def test_import_overrides_snapshot_metadata(self) -> None:
+        repo = self.repo()
+        cg.save(cg.Graph().commit("original", timestamp=2), self.root / "in.chrono")
+        args = ("import", "repo", "main", "in.chrono")
+        self.cli(*args, "--message", "root", "--timestamp", "3")
+        self.assertIn("nothing changed", self.cli(*args))
+        tip = repo.checkout("main")
+        self.assertEqual((tip.message, tip.timestamp, tip.depth), ("root", 3, 0))
+
     def test_import_export_and_diff(self) -> None:
         repo = self.repo()
         for name in ("a", "b"):
@@ -279,7 +328,7 @@ class RepositoryCommands(RepoTest):
         self.assertEqual(tip.to_bytes(), old.to_bytes())
         dated = old.branch().commit("京都", timestamp=47)
         cg.save(dated, self.root / "dated.chrono")
-        self.cli("import", "repo", "main", "dated.chrono")
+        self.cli("import", "repo", "main", "dated.chrono", "--allow-empty")
         self.assertEqual(repo.checkout("main").to_bytes(), dated.to_bytes())
 
     def test_bad_document_does_not_empty_a_ref(self) -> None:
@@ -320,6 +369,18 @@ class RepositoryCommands(RepoTest):
         line = self.cli("export", name + "-copy", "main", name + ".nt", errors="surrogateescape")
         self.assertIn((r"\ud800" if os.name == "nt" else name) + ".nt", line)
         self.assertEqual((self.root / (name + ".nt")).read_text("utf-8"), data)
+
+    def test_remote_commands_pass_the_http_timeout(self) -> None:
+        repo = self.repo()
+        with repo.serve() as server:
+            for name in ("clone", "push", "fetch", "pull", "repair"):
+                args = (server.url, "copy") if name == "clone" else ("repo", server.url, "main")
+                if name == "repair":
+                    args = ("repo", server.url)
+                with self.subTest(name=name):
+                    error = self.cli(name, *args, "--timeout", "-1", status=2)
+                    self.assertNotIn("unrecognized", error)
+                    self.assertIn("timeout", error)
 
     def test_http(self) -> None:
         repo = self.repo()
@@ -615,10 +676,11 @@ class Merges(RepoTest):
         rng = random.Random(954)
         repo = self.repo()
         for seed in range(10):
-            versions = [cg.Graph().commit(f"root {seed}")]
+            root = cg.Graph().commit(f"root {seed}")
+            versions = [root, root.branch().commit("first")]
             for i in range(30):
-                a, b = rng.sample(versions, 2) if len(versions) > 1 else (versions[0], versions[0])
-                if a is not b and rng.random() < 0.5:
+                a, b = rng.sample(versions, 2)
+                if rng.random() < 0.5:
                     versions.append(cg.merge(a, b, f"merge {i}"))
                 else:
                     versions.append(a.branch().commit(f"commit {i}"))
