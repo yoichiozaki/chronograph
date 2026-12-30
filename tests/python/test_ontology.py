@@ -757,31 +757,88 @@ class AgainstOwlrl(unittest.TestCase):
         self.assertGreater(literals_clash, some(3))
         self.assertGreater(unlike, some(10))
 
-    def fresh_individuals(self, t: set[Triple3], classes: list[str]) -> dict[str, tuple[set[str], bool]]:
-        """owlrl's types of a fresh instance of each class, and whether it clashes, from one
-        closure with a fresh individual per class (they cannot interact without values)."""
+    def fresh_individuals(
+        self, t: set[Triple3], classes: list[str], *, required: bool = True
+    ) -> tuple[dict[str, tuple[set[str], bool]], set[Triple3], list[str]]:
+        """owlrl's types of a fresh instance of each class, and whether the class can have none,
+        with the closure and its errors, for one fresh individual per class.
+
+        OWL 2 RL creates no individuals, so owlrl does not see that a member of ``P some D`` has a
+        value in ``D``. With ``required`` every fresh individual gets, for each such restriction
+        that owlrl types it with, a fresh value of its own, and so do these values in turn. A
+        value that cannot exist rules out the individual that requires it. A pair of
+        ``P`` and ``D`` is followed twice along one path, not for ever: that a value has such a
+        value itself says more about it. Every one of these individuals exists in every model with
+        an instance of the class, so what owlrl finds is so in OWL 2. The values of one class are not those of another,
+        so the fresh instances cannot interact, unless owl:hasValue gives them one in common."""
+        some_values = [
+            (x, p, d)
+            for x, q, d in sorted(t)
+            if q == OWL + "someValuesFrom"
+            for y, r, p in sorted(t)
+            if x == y and r == OWL + "onProperty"
+        ]
         fresh = {c: f"{EX}fresh{k}" for k, c in enumerate(classes)}
-        closure, _ = owlrl_closure(ntriples(t | {(f, TYPE, c) for c, f in fresh.items()}), "owl-rl")
-        out: dict[str, tuple[set[str], bool]] = {}
-        for c, f in fresh.items():
-            types = {o for s, p, o in closure if s == f and p == TYPE}
-            clash = OWL + "Nothing" in types or any(
-                p in (OWL + "disjointWith", OWL + "complementOf") and s in types and o in types for s, p, o in closure
-            )
-            for x, p, members in closure:
-                if p == OWL + "members" and (x, TYPE, OWL + "AllDisjointClasses") in closure:
-                    listed = list_items(closure, members)
-                    clash |= any(a in types and b in types for i, a in enumerate(listed) for b in listed[i + 1 :])
-            out[c] = (types, clash)
-        return out
+        # The class that an individual is there for, and the pairs on the path to it.
+        owner: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {f: (c, ()) for c, f in fresh.items()}
+        added = {(f, TYPE, c) for c, f in fresh.items()}
+        while True:
+            closure, errors = owlrl_closure(ntriples(t | added), "owl-rl")
+            size = len(owner)
+            for x, (c, path) in list(owner.items()) if required else []:
+                for k, (restriction, p, d) in enumerate(some_values):
+                    value = f"{x}v{k}"
+                    if (x, TYPE, restriction) in closure and value not in owner and path.count((p, d)) < 2:
+                        owner[value] = (c, (*path, (p, d)))
+                        added |= {(x, p, value), (value, TYPE, d)}
+            if len(owner) == size:
+                break
+        types: dict[str, set[str]] = {x: set() for x in owner}
+        for s, p, o in closure:
+            if p == TYPE and s in types:
+                types[s].add(o)
+        apart = [(s, o) for s, p, o in closure if p in (OWL + "disjointWith", OWL + "complementOf")]
+        for x, p, members in closure:
+            if p == OWL + "members" and (x, TYPE, OWL + "AllDisjointClasses") in closure:
+                listed = list_items(closure, members)
+                apart += [(a, b) for i, a in enumerate(listed) for b in listed[i + 1 :]]
+        empty = {
+            owner[x][0]
+            for x, its in types.items()
+            if OWL + "Nothing" in its or any(a in its and b in its for a, b in apart)
+        }
+        return {c: (types[f], c in empty) for c, f in fresh.items()}, closure, errors
+
+    def test_values_that_cannot_exist_make_a_class_unsatisfiable(self) -> None:
+        # The class r3 of generate(4, "owl-rl"). In every model C0 is empty, as each of its members
+        # would be in C3, which is disjoint with it. A member of r3 has a value in C0, so r3 is
+        # empty too. The range of p2 alone shows the same: a value of p0 is one of p2, and so in C0
+        # and in C3. Without the required value owlrl finds nothing wrong with a member of r3.
+        def ex(*triples: str) -> set[Triple3]:
+            names = {"a": TYPE, "sub": RDFS + "subClassOf", "range": RDFS + "range"}
+            names |= {"subproperty": RDFS + "subPropertyOf", "Class": OWL + "Class", "Thing": OWL + "Thing"}
+            names |= {n: OWL + n for n in ("disjointWith", "onProperty", "someValuesFrom")}
+            s, p, o = zip(*(line.split() for line in triples), strict=True)
+            return {tuple(names.get(x, EX + x) for x in line) for line in zip(s, p, o, strict=True)}  # type: ignore[misc]
+
+        restriction = ("r3 a Class", "r3 onProperty p0", "C0 disjointWith C3")
+        for t in (
+            ex(*restriction, "r3 someValuesFrom C0", "C0 sub C3"),
+            ex(*restriction, "r3 someValuesFrom Thing", "p0 subproperty p2", "p2 range C0", "p2 range C3"),
+        ):
+            r3 = EX + "r3"
+            self.assertFalse(self.fresh_individuals(t, [r3], required=False)[0][r3][1])
+            self.assertTrue(self.fresh_individuals(t, [r3])[0][r3][1])
+            self.assertTrue(ours(ntriples(t), "owl-rl").is_unsatisfiable(r3))
 
     def test_class_level_reasoning_equals_fresh_individuals_in_owlrl(self) -> None:
+        # In 93 and 373 the value of a restriction is a member of the restriction itself.
         checked = unsat = 0
-        for seed in range(some(60)):
+        for seed in [*range(some(60)), 93, 373]:
             t = generate(seed, "owl-rl", values=False)
             r = ours(ntriples(t), "owl-rl")
             classes = [c for c in r.classes() if c != OWL + "Nothing"]
-            for c, (types, clash) in self.fresh_individuals(t, classes).items():
+            for c, (types, clash) in self.fresh_individuals(t, classes)[0].items():
                 self.assertEqual(r.is_unsatisfiable(c), clash, (seed, c))
                 self.assertEqual(
                     {d for d in classes if r.is_subclass(c, d)}, {d for d in classes if d in types}, (seed, c)
@@ -797,13 +854,13 @@ class AgainstOwlrl(unittest.TestCase):
         for seed in range(some(15)):
             t = generate(seed, "owl-rl")
             r = ours(ntriples(t), "owl-rl")
+            _, base = owlrl_closure(ntriples(t), "owl-rl")
             for c in r.classes():
                 if c == OWL + "Nothing":
                     continue
-                types, clash = self.fresh_individuals(t, [c])[c]
+                fresh, closure, errors = self.fresh_individuals(t, [c])
+                types, clash = fresh[c]
                 if r.is_unsatisfiable(c):
-                    closure, errors = owlrl_closure(ntriples(t | {(EX + "fresh0", TYPE, c)}), "owl-rl")
-                    _, base = owlrl_closure(ntriples(t), "owl-rl")
                     self.assertTrue(clash or set(errors) - set(base) or cardinality_clash(closure), (seed, c))
                 for d in r.superclasses(c):
                     self.assertIn(d, types, (seed, c, d))
@@ -823,16 +880,19 @@ def list_items(closure: AbstractSet[Triple3], head: str) -> list[str]:
 
 def cardinality_clash(closure: set[Triple3]) -> bool:
     """Whether owlrl's closure has a fresh individual with a value it may not have."""
-    f = EX + "fresh0"
     zero = literal("0", NNI)
-    types = {o for s, p, o in closure if s == f and p == TYPE}
-    values = {(p, o) for s, p, o in closure if s == f}
+    fresh = {s for s, _, _ in closure if s.startswith(EX + "fresh")}
     on = {s: o for s, p, o in closure if p == OWL + "onProperty"}
     for s, p, o in closure:
-        if p in (OWL + "maxCardinality", OWL + "maxQualifiedCardinality") and o == zero and s in types:
+        if p in (OWL + "maxCardinality", OWL + "maxQualifiedCardinality") and o == zero:
             on_class = next((x for y, q, x in closure if y == s and q == OWL + "onClass"), OWL + "Thing")
-            for q, v in values:
-                if q == on.get(s) and (on_class == OWL + "Thing" or (v, TYPE, on_class) in closure):
+            for f, q, v in closure:
+                if (
+                    f in fresh
+                    and (f, TYPE, s) in closure
+                    and q == on.get(s)
+                    and (on_class == OWL + "Thing" or (v, TYPE, on_class) in closure)
+                ):
                     return True
     return False
 

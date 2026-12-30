@@ -59,7 +59,7 @@ class Mutation:
     # The test binary: a `--test` target of `package`, or "lib" for its unit tests.
     package: str = "chronograph-core"
     target: str = "controls"
-    # What else the file must contain, because `new` changes it while the program runs.
+    # What else the file or its modules must contain, because `new` changes it while the program runs.
     about: tuple[str, ...] = ()
 
     @property
