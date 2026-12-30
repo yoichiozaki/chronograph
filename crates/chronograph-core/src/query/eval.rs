@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use super::analysis::{is_aggregate, is_fixed, misplaced_aggregate};
 use super::exec::{Program, Row};
+use super::links::Trail;
 use super::lists::{ListSet, Side};
 use super::matcher::Condition;
 use super::syntax::{BinOp, Expr, Nth, Quantifier};
 use super::value::{
-    Key, Shared, Slots, Trail, V, among, attrs_map, bool_or_null, cmp_total, cmp_with, combined,
-    decides, decimal_to_int, deviation, equal, err, float_to_int, has_label, interpolate, labels,
-    mean, negated, position, related, sum, truth,
+    Key, Shared, Slots, V, among, attrs_map, bool_or_null, cmp_total, cmp_with, combined, decides,
+    decimal_to_int, deviation, equal, err, float_to_int, has_label, interpolate, labels, mean,
+    negated, position, related, sum, truth,
 };
 use super::view::GraphView;
 use crate::algorithms::portable;
@@ -182,10 +183,14 @@ impl<'e> Operands<'e> {
 /// A path as a query returns it: `{"nodes": [...], "relationships": [[u, v], ...]}`, with the ID that
 /// `id` gives for each node.
 pub(crate) fn path_value(path: &Trail, id: impl Fn(u32) -> Arc<str>) -> Value {
-    let nodes: Vec<Value> = path.nodes.iter().map(|&n| Value::Str(id(n))).collect();
-    let edges = path.edges.iter();
+    let nodes: Vec<Value> = path
+        .nodes()
+        .into_iter()
+        .map(|n| Value::Str(id(n)))
+        .collect();
+    let edges = path.edges().into_iter();
     let edges: Vec<Value> = edges
-        .map(|&(u, w)| Value::from(vec![Value::Str(id(u)), Value::Str(id(w))]))
+        .map(|(u, w)| Value::from(vec![Value::Str(id(u)), Value::Str(id(w))]))
         .collect();
     let entries = [("nodes", nodes), ("relationships", edges)];
     let entries = entries.map(|(key, items)| (Arc::from(key), Value::from(items)));
@@ -855,9 +860,14 @@ impl<'a, G: GraphView> Cx<'a, G> {
             }
             "nodes" | "relationships" => match x {
                 V::Path(path) if name == "nodes" => {
-                    V::List(path.nodes.iter().map(|&n| V::Node(n)).collect())
+                    V::List(path.nodes().into_iter().map(V::Node).collect())
                 }
-                V::Path(path) => V::List(path.edges.iter().map(|&(a, b)| V::Edge(a, b)).collect()),
+                V::Path(path) => V::List(
+                    path.edges()
+                        .into_iter()
+                        .map(|(a, b)| V::Edge(a, b))
+                        .collect(),
+                ),
                 other => {
                     return Err(err(format!(
                         "{name}() needs a path, got a {}",
@@ -912,7 +922,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 V::List(items) => V::Int(items.len() as i64),
                 V::Str(s) => V::Int(s.chars().count() as i64),
                 V::Map(m) => V::Int(m.len() as i64),
-                V::Path(path) if name == "length" => V::Int(path.edges.len() as i64),
+                V::Path(path) if name == "length" => V::Int(i64::from(path.links.len())),
                 other => {
                     return Err(err(format!(
                         "{name}() needs a list, a string or a map, got a {}",

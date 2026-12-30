@@ -427,6 +427,7 @@ pattern or a condition of the `WHERE` (one of those joined by `AND`) asks for on
 | a label | `(n:City)`, `n:City` |
 | the value of a property | `(n {name: 'Tokyo'})`, `n.name = $name`, `n.pop IN [2, 3]` |
 | a range or a prefix, if at most a quarter of the nodes are in it | `n.pop > 10`, `10 <= n.pop < 20`, `n.name STARTS WITH 'T'` |
+| a relationship with a type, or one of several, if few have it | `(n)-[:OWNS]->()`, `()-[:OWNS\|RENTS]->(n)` |
 
 The other side of a comparison may be any expression on what is bound by then, like `row.name` after
 `UNWIND $rows AS row`. An `OR` whose sides all are `=` or `IN` for the same property or for the ID,
@@ -435,7 +436,11 @@ that takes the least counts: the nodes with one label or one value come in the o
 while those of a range, a prefix or a list have to be sorted, which takes about as long as trying
 four times as many nodes. A pattern that asks nothing of its first node, or little, but leads to a
 node that is bound or can be looked up is searched from there: `MATCH (a)-[:ROAD]->(b {name:
-'Osaka'})` takes the nodes with a road to Osaka. Lookups change what a statement costs and nothing
+'Osaka'})` takes the nodes with a road to Osaka. In the same way, `MATCH (a)-[:OWNS]->(b)` begins with
+the relationships of the type `OWNS` if there are fewer of them than nodes to try otherwise, and goes from their
+ends to both sides. (Their ends have to be sorted, too.) A relationship of a variable length has to have at least
+one step for this, `[:OWNS*]` but not `[:OWNS*0..]`. At a node with many relationships, those of a rare type are
+taken from the index as well. Lookups change what a statement costs and nothing
 else: each node found passes all checks in their order, and the rows, their order and the errors are
 those of trying every node. To that end, a condition that may raise an error, such as `n.pop + 1 >
 3`, keeps the conditions after it from being used, so write selective ones first.
@@ -443,7 +448,7 @@ those of trying every node. To that end, a condition that may raise an error, su
 
 The indexes behind this need no care: there is nothing to create, name or drop. The first
 statement that can use an index builds it, by sorting the values of the attribute (or the labels)
-of all nodes. From there it follows the versions. A workspace updates it with every write, its
+of all nodes, or the types of all relationships. From there it follows the versions. A workspace updates it with every write, its
 commits and their branches share it, and a version without it takes the index of its nearest
 ancestor and applies the changes in between. Like the graph, the indexes are persistent trees: a
 change copies one path of each, and versions share the rest

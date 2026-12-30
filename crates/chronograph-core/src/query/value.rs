@@ -6,6 +6,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Deref;
 use std::sync::Arc;
 
+use super::links::Trail;
 use super::lists::contains;
 use super::syntax::{BinOp, MAX_DEPTH};
 use crate::algorithms::portable::{pow, times_pow2};
@@ -31,27 +32,6 @@ pub(crate) enum V {
     Node(u32),
     Edge(u32, u32),
     Path(Shared<Trail>),
-}
-
-/// A path: its nodes in the order of travel, and the edges between each and the next.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Trail {
-    pub(crate) nodes: Vec<u32>,
-    pub(crate) edges: Vec<(u32, u32)>,
-}
-
-impl Trail {
-    /// The path from the node `start` along `edges`, each of which has the node before it as an end.
-    pub(crate) fn new(start: u32, edges: Vec<(u32, u32)>) -> Self {
-        let mut nodes = Vec::with_capacity(edges.len() + 1);
-        nodes.push(start);
-        let mut at = start;
-        for &(tail, head) in &edges {
-            at = if tail == at { head } else { tail };
-            nodes.push(at);
-        }
-        Trail { nodes, edges }
-    }
 }
 
 /// A list or a map, which a copy of the value does not copy: every row that a clause makes of one
@@ -190,7 +170,7 @@ impl V {
     pub(crate) fn polls(&self) -> usize {
         match self {
             V::List(items) => items.len() / 8,
-            V::Path(path) => path.nodes.len() / 8,
+            V::Path(path) => path.links.len() as usize / 8,
             _ => 0,
         }
     }
@@ -566,17 +546,12 @@ pub(crate) fn cmp_with(a: &V, b: &V, nodes: &impl Fn(u32, u32) -> Ordering) -> O
         (V::Map(x), V::Map(y)) => cmp_maps(x, y, |a, b| cmp_with(a, b, nodes)),
         (V::Node(x), V::Node(y)) => nodes(*x, *y),
         (V::Edge(a1, b1), V::Edge(a2, b2)) => nodes(*a1, *a2).then_with(|| nodes(*b1, *b2)),
-        (V::Path(x), V::Path(y)) => {
-            let steps = x.edges.iter().zip(&x.nodes[1..]);
-            let others = y.edges.iter().zip(&y.nodes[1..]);
-            let mut pairs = steps.zip(others).map(|((e, n), (f, m))| {
-                let edges = nodes(e.0, f.0).then_with(|| nodes(e.1, f.1));
-                edges.then_with(|| nodes(*n, *m))
-            });
-            nodes(x.nodes[0], y.nodes[0])
-                .then_with(|| pairs.find(|o| o.is_ne()).unwrap_or(Ordering::Equal))
-                .then_with(|| x.edges.len().cmp(&y.edges.len()))
-        }
+        (V::Path(x), V::Path(y)) => nodes(x.start, y.start).then_with(|| {
+            x.links.cmp_by(&y.links, |a, b| {
+                let edges = nodes(a.edge.0, b.edge.0).then_with(|| nodes(a.edge.1, b.edge.1));
+                edges.then_with(|| nodes(a.node, b.node))
+            })
+        }),
         (V::List(x), V::List(y)) => cmp_lists(x, y, |a, b| cmp_with(a, b, nodes)),
         (V::Str(x), V::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
         (V::Bool(x), V::Bool(y)) => x.cmp(y),

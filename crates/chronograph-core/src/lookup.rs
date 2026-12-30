@@ -1,4 +1,5 @@
-//! Indexes of node labels and attribute values, for the lookups of the query language.
+//! Indexes of node labels, attribute values and relationship types, for the lookups of the query
+//! language.
 //!
 //! An [`Index`] has one entry `(value, node)` for every label of a node, or for its value of one
 //! attribute, in a persistent B+ tree ordered by value and then by node ID. The nodes with one
@@ -10,11 +11,15 @@
 //! hold (NaN equals nothing, nor does a list with a null in it), so a run holds every node that a
 //! condition accepts, and perhaps others: whoever reads it still checks each node.
 //!
+//! The index of types has an entry `(type, first node, second node)` for every edge whose attribute
+//! `type` is a string, the nodes as in the key of its attributes. (The attributes of an edge of a
+//! multigraph are its parallel edges, so none has a type.)
+//!
 //! **Versions.** Nobody has to create an index. The first statement that can use one builds it, in
 //! one pass over the attributes and a sort. From there it follows the versions:
 //!
-//! * A workspace keeps the indexes it has up to date with every write
-//!   (`Graph::write_node_attrs`), and its commits and their branches share them.
+//! * A workspace keeps the indexes it has up to date with every write (`Graph::write_node_attrs`,
+//!   `Graph::write_edge_attrs_of`), and its commits and their branches share them.
 //! * A snapshot without an index takes one of an ancestor, from the few that the lineage keeps at
 //!   hand ([`Recent`]), and applies the changes of the commits between them. It builds a new one
 //!   if there is none or if the changes are many.
@@ -37,25 +42,44 @@ use crate::query::{cmp_values, value_prefix};
 use crate::symbols::{Handle, NamesView};
 use crate::version::{CommitDelta, Lineage, VersionMeta};
 
-/// What an index finds nodes by.
+/// What an index finds nodes by, or edges.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Kind {
     /// Their labels, as the query language understands them (attributes `label` and `labels`).
     Label,
     /// Their value of an attribute.
     Attr(Arc<str>),
+    /// The types of edges.
+    Type,
 }
 
+/// A node, with a zero, or the key of the attributes of an edge.
+type Place = (Handle, Handle);
+
 impl Kind {
-    /// Whether the entries of a node depend on its attribute `key`.
+    /// Whether the index is one of edges.
+    fn of_edges(&self) -> bool {
+        matches!(self, Kind::Type)
+    }
+
+    /// Whether the entries of a node, or of an edge, depend on its attribute `key`.
     fn reads(&self, key: &str) -> bool {
         match self {
             Kind::Label => key == "label" || key == "labels",
             Kind::Attr(own) => **own == *key,
+            Kind::Type => key == "type",
         }
     }
 
-    /// The values under which the index has a node whose attributes are `get`.
+    /// The attributes of what is at `place`.
+    fn attrs<'s>(&self, state: &'s GraphState, place: Place) -> Option<&'s Arc<Attrs>> {
+        match self.of_edges() {
+            true => state.edge_attr_map(place),
+            false => state.node_attr_map(place.0),
+        }
+    }
+
+    /// The values under which the index has a node, or an edge, whose attributes are `get`.
     fn values<'v>(&self, get: impl Fn(&str) -> Option<&'v Value>) -> Vec<Value> {
         match self {
             Kind::Label => node_labels(get("label"), get("labels"))
@@ -63,17 +87,22 @@ impl Kind {
                 .map(Value::Str)
                 .collect(),
             Kind::Attr(key) => get(key).cloned().into_iter().collect(),
+            Kind::Type => {
+                let name = get("type").filter(|v| matches!(v, Value::Str(_)));
+                name.cloned().into_iter().collect()
+            }
         }
     }
 }
 
-type Entry = (Value, u32);
+/// A value and the place that has it.
+type Entry = (Value, u32, u32);
 
-/// The order of entries: by value, then by `nodes`, the ID order of nodes.
+/// The order of entries: by value, then by `nodes`, the ID order of (first) nodes.
 fn compare(a: &Entry, b: &Entry, nodes: &impl Fn(u32, u32) -> Ordering) -> Ordering {
     cmp_values(&a.0, &b.0).then_with(|| {
         if a.1 == b.1 {
-            Ordering::Equal
+            a.2.cmp(&b.2)
         } else {
             nodes(a.1, b.1)
         }
@@ -87,10 +116,10 @@ pub(crate) struct Index {
 }
 
 impl Index {
-    /// Follows a change of the values of `node`.
+    /// Follows a change of the values at `place`.
     fn change(
         &mut self,
-        node: u32,
+        (first, second): Place,
         old: &[Value],
         new: &[Value],
         nodes: &impl Fn(u32, u32) -> Ordering,
@@ -98,11 +127,16 @@ impl Index {
         let order = |a: &Entry, b: &Entry| compare(a, b, nodes);
         let mut copies = 0;
         for v in old.iter().filter(|v| !new.contains(v)) {
-            let gone = self.tree.remove(&(v.clone(), node), &order, &mut copies);
-            debug_assert!(gone.is_some(), "the index lacks a value of node {node}");
+            let entry = (v.clone(), first, second);
+            let gone = self.tree.remove(&entry, &order, &mut copies);
+            debug_assert!(
+                gone.is_some(),
+                "the index lacks a value of {first}, {second}"
+            );
         }
         for v in new.iter().filter(|v| !old.contains(v)) {
-            self.tree.insert((v.clone(), node), (), &order, &mut copies);
+            let entry = (v.clone(), first, second);
+            self.tree.insert(entry, (), &order, &mut copies);
         }
     }
 
@@ -130,6 +164,12 @@ impl Index {
     pub(crate) fn nodes(&self, run: Range<usize>) -> Nodes<'_> {
         Nodes(self.tree.iter_from(run.start).take(run.len()))
     }
+
+    /// The edges of a run of the index of types.
+    pub(crate) fn edges(&self, run: Range<usize>) -> impl Iterator<Item = (u32, u32)> {
+        let entries = self.tree.iter_from(run.start).take(run.len());
+        entries.map(|((_, first, second), ())| (*first, *second))
+    }
 }
 
 /// The nodes of a run of an index (see [`Index::nodes`]).
@@ -139,7 +179,7 @@ impl Iterator for Nodes<'_> {
     type Item = u32;
 
     fn next(&mut self) -> Option<u32> {
-        self.0.next().map(|((_, node), ())| *node)
+        self.0.next().map(|((_, node, _), ())| *node)
     }
 }
 
@@ -194,6 +234,11 @@ impl Lookups {
         out
     }
 
+    /// Whether there is an index of edges.
+    pub(crate) fn of_edges(&self) -> bool {
+        self.get(&Kind::Type).is_some()
+    }
+
     /// Follows a change of the attributes of `node`, whose place among the others is given by
     /// `nodes`.
     pub(crate) fn change(
@@ -203,15 +248,40 @@ impl Lookups {
         new: Option<&Attrs>,
         nodes: &impl Fn(u32, u32) -> Ordering,
     ) {
+        self.change_at((node, 0), false, old, new, nodes);
+    }
+
+    /// The same for an edge, given the key of its attributes.
+    pub(crate) fn change_edge(
+        &mut self,
+        edge: (u32, u32),
+        old: Option<&Attrs>,
+        new: Option<&Attrs>,
+        nodes: &impl Fn(u32, u32) -> Ordering,
+    ) {
+        self.change_at(edge, true, old, new, nodes);
+    }
+
+    fn change_at(
+        &mut self,
+        place: Place,
+        edge: bool,
+        old: Option<&Attrs>,
+        new: Option<&Attrs>,
+        nodes: &impl Fn(u32, u32) -> Ordering,
+    ) {
         let Some(all) = &mut self.0 else { return };
         let values =
             |kind: &Kind, attrs: Option<&Attrs>| kind.values(|key| attrs.and_then(|m| m.get(key)));
-        let differs = |kind: &Kind| values(kind, old) != values(kind, new);
+        let differs =
+            |kind: &Kind| kind.of_edges() == edge && values(kind, old) != values(kind, new);
         if !all.iter().any(|(kind, _)| differs(kind)) {
             return;
         }
         for (kind, index) in Arc::make_mut(all) {
-            index.change(node, &values(kind, old), &values(kind, new), nodes);
+            if kind.of_edges() == edge {
+                index.change(place, &values(kind, old), &values(kind, new), nodes);
+            }
         }
     }
 
@@ -223,9 +293,18 @@ impl Lookups {
         for (kind, index) in self.0.iter().flat_map(|all| all.iter()) {
             let mut expected: Vec<Entry> = Vec::new();
             for h in state.sorted_nodes(&lineage.symbols, &names) {
-                let attrs = state.node_attr_map(h);
-                let values = kind.values(|key| attrs.and_then(|m| m.get(key)));
-                expected.extend(values.into_iter().map(|v| (v, h)));
+                let places: Vec<Place> = match kind.of_edges() {
+                    true => {
+                        let edges = state.edge_attr_bucket(h).into_iter().flat_map(|b| b.iter());
+                        edges.map(|(second, _)| (h, *second)).collect()
+                    }
+                    false => vec![(h, 0)],
+                };
+                for place in places {
+                    let attrs = kind.attrs(state, place);
+                    let values = kind.values(|key| attrs.and_then(|m| m.get(key)));
+                    expected.extend(values.into_iter().map(|v| (v, place.0, place.1)));
+                }
             }
             expected.sort_by(|a, b| cmp_values(&a.0, &b.0));
             let entries: Vec<Entry> = index.tree.iter().map(|(e, ())| e.clone()).collect();
@@ -237,74 +316,88 @@ impl Lookups {
     }
 }
 
-/// The former values of attributes of a node, by key: `None` for one that was not set.
+/// The former values of attributes of a node or an edge, by key: `None` for one that was not set.
 type Former = Vec<(Arc<str>, Option<Value>)>;
 
 /// The values that attributes had in an older version, where they may differ from a newer one.
 #[derive(Default)]
-struct Before(BTreeMap<Handle, Former>);
+struct Before(BTreeMap<Place, Former>);
 
 impl Before {
     /// Notes the value that an attribute had before a change, unless an earlier change of it is
     /// noted. Changes come oldest first.
-    fn note(&mut self, node: Handle, key: &Arc<str>, value: &Option<Value>) {
-        let known = self.0.entry(node).or_default();
+    fn note(&mut self, place: Place, key: &Arc<str>, value: &Option<Value>) {
+        let known = self.0.entry(place).or_default();
         if known.iter().all(|(k, _)| k != key) {
             known.push((key.clone(), value.clone()));
         }
     }
 
-    fn get(&self, node: Handle, key: &str) -> Option<Option<&Value>> {
-        let known = self.0.get(&node)?;
+    fn get(&self, place: Place, key: &str) -> Option<Option<&Value>> {
+        let known = self.0.get(&place)?;
         let (_, value) = known.iter().find(|(k, _)| **k == *key)?;
         Some(value.as_ref())
     }
 }
 
-/// The node attributes of a version: those of `state`, except for the values in `before`.
+/// The attributes of a version: those of `state`, except for the values in `before`.
 struct Content<'a> {
     state: &'a GraphState,
     before: &'a Before,
 }
 
 impl Content<'_> {
-    fn values(&self, kind: &Kind, node: Handle) -> Vec<Value> {
-        let attrs = self.state.node_attr_map(node);
-        kind.values(|key| match self.before.get(node, key) {
+    fn values(&self, kind: &Kind, place: Place) -> Vec<Value> {
+        let attrs = kind.attrs(self.state, place);
+        kind.values(|key| match self.before.get(place, key) {
             Some(value) => value,
             None => attrs.and_then(|m| m.get(key)),
         })
     }
 
     /// The most changes by which an index moves to this version: each costs about eight times as
-    /// much as a node costs in a build.
-    fn limit(&self) -> usize {
-        self.state.node_attrs.len() / 8 + 64
+    /// much as a node, or an edge, costs in a build.
+    fn limit(&self, kind: &Kind) -> usize {
+        let places = match kind.of_edges() {
+            true => self.state.edge_count,
+            false => self.state.node_attrs.len(),
+        };
+        places / 8 + 64
     }
 
-    /// The index of `kind`, built in one pass and a sort. `O(n log n)` for the `n` nodes that
-    /// have attributes.
+    /// The index of `kind`, built in one pass and a sort. `O(n log n)` for the `n` nodes, or edges,
+    /// that have attributes.
     /// Whether it may leave the order of the nodes with the lineage is `keep`.
     fn build(&self, kind: &Kind, lineage: &Lineage, keep: bool) -> Index {
         let ticker = Ticker::new();
         #[cfg(test)]
         probes::count(&probes::BUILT);
         let mut entries: Vec<(u64, Entry)> = Vec::new();
-        let mut add = |node: Handle, values: Vec<Value>| {
+        let mut add = |place: Place, values: Vec<Value>| {
             for v in values {
-                entries.push((value_prefix(&v), (v, node)));
+                entries.push((value_prefix(&v), (v, place.0, place.1)));
             }
         };
-        for (h, attrs) in self.state.node_attrs.iter() {
+        let mut read = |place: Place, attrs: Option<&Attrs>| {
             ticker.tick();
-            let node = h as Handle;
-            if !self.before.0.contains_key(&node) {
-                add(node, kind.values(|key| attrs.as_deref()?.get(key)));
+            if !self.before.0.contains_key(&place) {
+                add(place, kind.values(|key| attrs?.get(key)));
+            }
+        };
+        if kind.of_edges() {
+            for (h, bucket) in self.state.edge_attrs.iter() {
+                for (second, attrs) in bucket.iter().flat_map(|b| b.iter()) {
+                    read((h as Handle, *second), Some(attrs));
+                }
+            }
+        } else {
+            for (h, attrs) in self.state.node_attrs.iter() {
+                read((h as Handle, 0), attrs.as_deref());
             }
         }
-        for &node in self.before.0.keys() {
+        for &place in self.before.0.keys() {
             ticker.tick();
-            add(node, self.values(kind, node));
+            add(place, self.values(kind, place));
         }
         let names = lineage.symbols.view();
         let ranks = self.state.ranks(&lineage.symbols, keep);
@@ -324,7 +417,7 @@ impl Content<'_> {
     }
 
     /// Moves `index` here from the older version that had the values `older`. `O(c log n)` for
-    /// `c` nodes in `older`.
+    /// `c` nodes or edges in `older`.
     fn advance(&self, mut index: Index, kind: &Kind, older: &Before, names: &NamesView) -> Index {
         let ticker = Ticker::new();
         if older.0.is_empty() {
@@ -333,17 +426,17 @@ impl Content<'_> {
         #[cfg(test)]
         probes::count(&probes::ADVANCED);
         let nodes = |a: u32, b: u32| names.get(a).cmp(names.get(b));
-        for &node in older.0.keys() {
+        for &place in older.0.keys() {
             ticker.tick();
-            let new = self.values(kind, node);
-            let old = kind.values(|key| match older.get(node, key) {
+            let new = self.values(kind, place);
+            let old = kind.values(|key| match older.get(place, key) {
                 Some(value) => value,
-                None => match self.before.get(node, key) {
+                None => match self.before.get(place, key) {
                     Some(value) => value,
-                    None => self.state.node_attr_map(node)?.get(key),
+                    None => kind.attrs(self.state, place)?.get(key),
                 },
             });
-            index.change(node, &old, &new, &nodes);
+            index.change(place, &old, &new, &nodes);
         }
         index
     }
@@ -351,7 +444,7 @@ impl Content<'_> {
     /// The index of `kind` for `version`, whose content this is: moved on from an ancestor's, or
     /// built. The lineage keeps it at hand.
     fn index(&self, kind: &Kind, version: &Arc<VersionMeta>, lineage: &Lineage) -> Index {
-        let near = lineage.recent.nearest(kind, version, self.limit());
+        let near = lineage.recent.nearest(kind, version, self.limit(kind));
         let index = match near {
             Some((index, older)) => self.advance(index, kind, &older, &lineage.symbols.view()),
             None => self.build(kind, lineage, true),
@@ -385,16 +478,18 @@ pub(crate) fn apart(own: &mut Lookups, kinds: &[Kind], state: &GraphState, linea
     }
 }
 
+/// Changes of attributes: place, key and first value.
+pub(crate) type Changes<'p> =
+    Box<dyn Iterator<Item = (Place, &'p Arc<str>, &'p Option<Value>)> + 'p>;
+
 /// Completes `state.lookups`, the indexes of a workspace, to those of `kinds`. `parent` is the
-/// version that it started from, and `pending` its changes since then: node, key and first value.
-pub(crate) fn of_workspace<'p, I>(
+/// version that it started from, and `pending` its changes since then, to edges or to nodes.
+pub(crate) fn of_workspace<'p>(
     state: &mut GraphState,
     kinds: &[Kind],
-    parent: Option<(&Arc<VersionMeta>, impl Fn() -> I)>,
+    parent: Option<(&Arc<VersionMeta>, impl Fn(bool) -> Changes<'p>)>,
     lineage: &Lineage,
-) where
-    I: Iterator<Item = (Handle, &'p Arc<str>, &'p Option<Value>)>,
-{
+) {
     let mut own = state.lookups.clone();
     let none = &Before::default();
     for kind in own.missing(kinds) {
@@ -404,12 +499,12 @@ pub(crate) fn of_workspace<'p, I>(
         };
         let mut since = Before::default();
         let near = parent.as_ref().filter(|(_, pending)| {
-            for (node, key, before) in pending() {
+            for (place, key, before) in pending(kind.of_edges()) {
                 if kind.reads(key) {
-                    since.note(node, key, before);
+                    since.note(place, key, before);
                 }
             }
-            since.0.len() <= here.limit()
+            since.0.len() <= here.limit(kind)
         });
         let index = match near {
             // By way of the parent, from whose index other branches can start.
@@ -523,18 +618,27 @@ impl Recent {
         let (index, path) = {
             let mut all = lock(&self.0);
             let (_, shelf) = all.iter_mut().find(|(k, _)| k == kind)?;
-            shelf.nearest(version, limit, |delta| delta.node_attrs().len())?
+            shelf.nearest(version, limit, |delta| match kind.of_edges() {
+                true => delta.edge_attrs().len(),
+                false => delta.node_attrs().len(),
+            })?
         };
         let mut before = Before::default();
         for meta in path.into_iter().rev() {
-            for c in meta
-                .delta
-                .node_attrs()
-                .iter()
-                .filter(|c| kind.reads(&c.key))
-            {
+            let mut note = |place: Place, key: &Arc<str>, value: &Option<Value>| {
                 ticker.tick();
-                before.note(c.node, &c.key, &c.before);
+                if kind.reads(key) {
+                    before.note(place, key, value);
+                }
+            };
+            if kind.of_edges() {
+                for c in meta.delta.edge_attrs() {
+                    note((c.u, c.v), &c.key, &c.before);
+                }
+            } else {
+                for c in meta.delta.node_attrs() {
+                    note((c.node, 0), &c.key, &c.before);
+                }
             }
         }
         Some((index, before))
@@ -645,11 +749,40 @@ mod tests {
     const KEYS: [&str; 5] = ["x", "y", "label", "labels", "z"];
 
     fn kinds(rng: &mut Rng) -> Vec<Kind> {
-        let all = [Kind::Label, Kind::Attr("x".into()), Kind::Attr("y".into())];
+        let all = [
+            Kind::Label,
+            Kind::Attr("x".into()),
+            Kind::Attr("y".into()),
+            Kind::Type,
+        ];
         all.into_iter().filter(|_| rng.below(2) == 0).collect()
     }
 
+    fn change_edge(rng: &mut Rng, g: &mut Graph) {
+        let mut id = || format!("{}{}", rng.pick(&["b", "a", "c"]), rng.below(20));
+        let (u, v) = (id(), id());
+        for id in [&u, &v] {
+            if !g.has_node(id) {
+                g.add_node(id).unwrap();
+            }
+        }
+        let value = match rng.below(5) {
+            0 => Value::Int(1),
+            i => ["S", "T", "T", "Type"][i - 1].into(),
+        };
+        let key = *rng.pick(&["type", "type", "x"]);
+        match (rng.below(6), g.has_edge(&u, &v)) {
+            (_, false) => g.add_edge_with_attrs(&u, &v, 1, [(key, value)]).unwrap(),
+            (0, _) => g.remove_edge(&u, &v).unwrap(),
+            (1, _) => _ = g.remove_edge_attr(&u, &v, key),
+            _ => g.set_edge_attr(&u, &v, key, value).unwrap(),
+        }
+    }
+
     fn change(rng: &mut Rng, g: &mut Graph, values: &[Value]) {
+        if rng.below(2) == 0 {
+            return change_edge(rng, g);
+        }
         let id = format!("{}{}", rng.pick(&["b", "a", "c"]), rng.below(20));
         let key = *rng.pick(&KEYS);
         // (Null removes the attribute.)

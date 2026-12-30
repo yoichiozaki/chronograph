@@ -1250,11 +1250,11 @@ for example `python -m chronograph branch --delete graphs -- -trial`.
 |---|---|
 | `init PATH` | Create or open the repository and print its path. |
 | `refs REPO` | List names and commit IDs in name order. |
-| `log REPO VERSION [--limit N] [--after COMMIT]` | Commit ID, timestamp (`-` if absent), merged commit if any, and message. Newest first as in a limited `Repository.log`, parent before merged side, even without a limit. Zero prints nothing. Give the last ID printed to continue; use the same tip ID for `VERSION` across pages. |
+| `log REPO VERSION [--limit N] [--after VERSION]` | Commit ID, timestamp (`-` if absent), merged commit if any, and message. Newest first as in a limited `Repository.log`, parent before merged side, even without a limit. Zero prints nothing. Give the last ID printed to continue; use the same tip ID for `VERSION` across pages. |
 | `show REPO VERSION [--text]` | Node and edge counts, or the lines `text` would print for the exported snapshot. |
 | `diff REPO A B` | Removed (`-`) and added (`+`) lines, just as for `diff OLD NEW` on snapshot files. |
-| `branch REPO NAME [COMMIT]` | Create a ref at a commit or ref (default `main`); never replace an existing name. |
-| `branch --delete REPO NAME [COMMIT]` | Delete only if the ref still holds the given ID, or the ID read at the start of the command. |
+| `branch REPO NAME [VERSION]` | Create a ref at a version (default `main`); never replace an existing name. |
+| `branch --delete REPO NAME [VERSION]` | Delete only if the ref still holds the given version, or the ID read at the start of the command. |
 | `compact REPO REF --yes [--keep-last N]` | Keep a root and the last N commits (default zero). This can change **all commit IDs**; without confirmation nothing changes. Other refs stay put. Use `gc` separately to reclaim space. |
 | `import REPO REF FILE [--allow-empty] [--message TEXT] [--timestamp N]` | Commit the difference from the tip, or start a history. Refuse to overwrite a concurrent change. Read snapshots by their header, keeping the message and timestamp unless overridden. Timestamps cannot go backwards. Read RDF by extension (`--format` and `--base` as for `text`), using `rdf.load_into`, not append. |
 | `export REPO VERSION FILE` | Write a snapshot (`.chrono`) or RDF by extension. Override with `--format snapshot` or an RDF format. `rdf.serialize` refuses content the format cannot represent. |
@@ -1262,10 +1262,10 @@ for example `python -m chronograph branch --delete graphs -- -trial`.
 | `push REPO REMOTE [REF ...]` | Fast-forward the named remote refs, by default all names in `REPO`. |
 | `fetch REPO REMOTE [REF ...]` | Copy objects and print the fetched IDs **without moving refs**. Default: all names in `REMOTE`. |
 | `pull REPO REMOTE REF` | Fetch and fast-forward one local ref. |
-| `serve REPO` | Serve over HTTP as described above; `--shapes FILE` refuses pushed graphs that do not conform to SHACL shapes, and `--help` lists the options. |
-| `gc REPO [--dry-run]` | Report what was or would be deleted; `--keep COMMIT` and `--min-age SECONDS` protect histories and recent objects. |
+| `serve REPO` | Serve over HTTP as described above; `--shapes FILE` [refuses](semantics.md#a-server-that-checks-what-is-pushed) pushed graphs that do not conform to SHACL shapes, and `--help` lists the options. |
+| `gc REPO [--dry-run]` | Report what was or would be deleted; `--keep VERSION` and `--min-age SECONDS` protect histories and recent objects. |
 | `pack REPO` | Move commits into few files; print how many. `--min-age SECONDS` leaves recent ones as they are. |
-| `verify REPO [--commit COMMIT]` | Check every commit that a ref (or `COMMIT`) reaches; print what is `missing` or `damaged` and the refs concerned. |
+| `verify REPO [--commit VERSION]` | Check every commit that a ref (or `VERSION`) reaches; print what is `missing` or `damaged` and the refs concerned. |
 | `repair REPO REMOTE` | Put back what `verify` finds and `REMOTE` has; print what was `mended` and what is still wrong. |
 
 If the graph is already at the tip, `import` prints `nothing changed` and succeeds without a commit,
@@ -1274,7 +1274,10 @@ even if the message or timestamp differs. Use `--allow-empty` to commit anyway. 
 
 `FROM` and `REMOTE` are paths, `http://` or `https://` URLs. For `clone`, `push`, `fetch`, `pull` and `repair`,
 `--timeout SECONDS` sets the HTTP timeout (default 30), and `--ca-file FILE` names the certificates (PEM) of the authorities to
-trust for an `https://` URL instead of those of the system. For `http://`, use only a trusted endpoint: the
+trust for an `https://` URL instead of those of the system. If the server asks who the client is, `--cert FILE`
+names the certificate of the client and `--key FILE` its private key (PEM), which can
+also be in the file of the certificate. All these options are errors for a path, and those with certificates
+for `http://`, too. For `http://`, use only a trusted endpoint: the
 client sends `CHRONOGRAPH_TOKEN` if set, or the variable named by `--token-env NAME`, as for
 `serve`. Never pass the token itself. Multiple pushes or fetches run one ref at a time; earlier
 successes stand if a later one fails.
@@ -1287,6 +1290,8 @@ for verify and repair (which has `mended` and `mended_files`, too).
 Success exits with 0, an operation that failed with 1, invalid arguments with 2. `verify` and `repair` exit
 with 1 if something is wrong at the end. For `diff`,
 1 means different and 2 means an error.
+Ctrl+C ends a command without a message: on POSIX by the signal itself, which a shell reports as 130 and which stops a
+script, too, and with 130 on Windows. (`serve` completes its requests instead.)
 
 Start with `in.nt` containing the line `<urn:s> <urn:p> "Kyoto" .` in an empty directory:
 

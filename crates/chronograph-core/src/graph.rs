@@ -194,7 +194,7 @@ pub(crate) struct GraphState {
     /// Which blank nodes occur other than as nodes, for the next SPARQL update that has to know. It
     /// describes this version or an earlier one.
     pub(crate) places: Option<Arc<crate::sparql::places::Places>>,
-    /// The indexes of `node_attrs` that lookups have asked for so far (see [`crate::lookup`]).
+    /// The indexes of attributes that lookups have asked for so far (see [`crate::lookup`]).
     pub(crate) lookups: Lookups,
 }
 
@@ -869,9 +869,16 @@ impl Graph {
             // (During a transaction, the pending changes are not all since the parent.)
             let parent = parent.filter(|_| self.mode != EditMode::Transaction);
             let parent = parent.map(|(version, pending)| {
-                let changes = move || {
-                    let changes = pending.node_attrs.iter();
-                    changes.map(|((node, key), (before, _))| (*node, key, before))
+                let changes = move |edges: bool| -> lookup::Changes<'_> {
+                    if edges {
+                        let changes = pending.edge_attrs.iter();
+                        Box::new(changes.map(|((edge, key), (before, _))| (*edge, key, before)))
+                    } else {
+                        let changes = pending.node_attrs.iter();
+                        Box::new(
+                            changes.map(|((node, key), (before, _))| ((*node, 0), key, before)),
+                        )
+                    }
                 };
                 (version, changes)
             });
@@ -1033,6 +1040,16 @@ impl Graph {
         changes: &[(Handle, Option<Arc<Attrs>>)],
     ) {
         debug_assert!(changes.windows(2).all(|w| w[0].0 < w[1].0));
+        if self.state.lookups.of_edges() {
+            let names = self.lineage.symbols.view();
+            let order = |a: Handle, b: Handle| names.get(a).cmp(names.get(b));
+            for (second, attrs) in changes {
+                let edge = (owner, *second);
+                let old = self.state.edge_attr_map(edge).cloned();
+                let lookups = &mut self.state.lookups;
+                lookups.change_edge(edge, old.as_deref(), attrs.as_deref(), &order);
+            }
+        }
         let mut rest: &[(Handle, Arc<Attrs>)] = self
             .state
             .edge_attrs

@@ -13,7 +13,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chronograph_core::{Attrs, Graph, UpdateCounters, Value, execute};
+use chronograph_core::{Attrs, Graph, StandingQuery, UpdateCounters, Value, execute, query};
 use common::Rng;
 
 type Props = BTreeMap<String, Value>;
@@ -1420,13 +1420,30 @@ fn write(attrs: &mut Props, k: &str, v: Option<Value>) -> bool {
 
 /// A random small graph, as a model and as a workspace with the same content.
 fn random_graph(rng: &mut Rng) -> (Model, Graph) {
+    random_graph_of(rng, &["0", "1", "2", "3", "5", "a", "b", "c"], 8, |rng| {
+        rng.below(3) != 0
+    })
+}
+
+/// A larger one, in which few relationships have the type `T`.
+fn random_graph_with_a_rare_type(rng: &mut Rng) -> (Model, Graph) {
+    let pool: Vec<String> = (0..30).map(|i| format!("{}", i * 7 % 30)).collect();
+    let pool: Vec<&str> = pool.iter().map(String::as_str).collect();
+    random_graph_of(rng, &pool, 30, |rng| rng.below(10) == 0)
+}
+
+fn random_graph_of(
+    rng: &mut Rng,
+    pool: &[&str],
+    edges: u64,
+    typed: impl Fn(&mut Rng) -> bool,
+) -> (Model, Graph) {
     let directed = rng.below(4) != 0;
     let mut m = Model {
         directed,
         nodes: BTreeMap::new(),
         edges: BTreeMap::new(),
     };
-    let pool = ["0", "1", "2", "3", "5", "a", "b", "c"];
     for id in pool {
         if rng.below(3) == 0 {
             continue;
@@ -1449,15 +1466,15 @@ fn random_graph(rng: &mut Rng) -> (Model, Graph) {
             }
             _ => {}
         }
-        m.nodes.insert(id.into(), attrs);
+        m.nodes.insert((*id).into(), attrs);
     }
     let ids: Vec<String> = m.nodes.keys().cloned().collect();
     if !ids.is_empty() {
-        for _ in 0..rng.below(8) {
+        for _ in 0..rng.below(edges) {
             let (u, v) = (rng.pick(&ids).clone(), rng.pick(&ids).clone());
             let key = m.key(&u, &v);
             let mut attrs = Props::new();
-            if rng.below(3) != 0 {
+            if typed(rng) {
                 attrs.insert("type".into(), Value::from("T"));
             }
             if rng.below(2) == 0 {
@@ -1988,6 +2005,71 @@ fn to_props(attrs: &Attrs) -> Props {
 
 #[test]
 fn random_statements_match_the_reference_interpreter() {
+    statements_match(random_graph);
+}
+
+#[test]
+fn random_statements_with_rare_types_match_the_reference_interpreter() {
+    statements_match(random_graph_with_a_rare_type);
+}
+
+/// Patterns that begin with a rare type, in versions, workspaces and standing queries. The
+/// relationships of a multigraph have parallel edges and no types.
+#[test]
+fn random_readings_by_type_match_the_reference_interpreter() {
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok());
+    let cases: u64 = number("CHRONOGRAPH_PROPTEST_CASES").unwrap_or(1_000);
+    let seed: u64 = number("CHRONOGRAPH_PROPTEST_SEED").unwrap_or(20261222);
+    let mut rows_seen = 0;
+    for case in 0..cases {
+        let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(case));
+        let (mut model, mut g) = random_graph_with_a_rare_type(&mut rng);
+        if case % 4 == 0 {
+            g = Graph::new_multi(model.directed);
+            for (id, attrs) in &model.nodes {
+                let attrs = attrs.iter().map(|(k, v)| (k.as_str(), v.clone()));
+                g.add_node_with_attrs(id, attrs).unwrap();
+            }
+            for ((u, v), (w, attrs)) in &mut model.edges {
+                let own = attrs.iter().map(|(k, v)| (k.as_str(), v.clone()));
+                g.add_parallel_edge(u, v, None, *w, own).unwrap();
+                attrs.clear();
+            }
+        }
+        let ty = (rng.below(4) != 0).then_some("T");
+        let edge = Clause::MatchEdge {
+            a: "a",
+            r: "r",
+            b: "b",
+            ty,
+            prop: (rng.below(4) == 0).then(|| (*rng.pick(&KEYS), rng.below(4) as i64)),
+        };
+        let last = match rng.below(3) {
+            0 => Clause::Return(vec![Ex::Prop("a", "p"), Ex::Prop("b", "p")]),
+            1 => Clause::Count,
+            _ => random_reading(&mut rng, &["a", "b"]),
+        };
+        let clauses = [edge, last];
+        let statement = text(&clauses);
+        let expected = Interp::new(&model).run(&clauses).unwrap();
+        let s = g.commit("graph");
+        let params = BTreeMap::new();
+        let rows = query(&s, &statement, &params).unwrap().rows;
+        assert_eq!(rows, expected, "case {case}: rows of {statement}");
+        let rows = execute(&mut s.branch(), &statement, &params).unwrap().rows;
+        assert_eq!(rows, expected, "case {case}: execute {statement}");
+        let standing = StandingQuery::build(&s, &statement, &params).unwrap();
+        assert_eq!(
+            standing.result().rows,
+            expected,
+            "case {case}: standing {statement}"
+        );
+        rows_seen += expected.len();
+    }
+    assert!(rows_seen > cases as usize, "too few rows: {rows_seen}");
+}
+
+fn statements_match(random_graph: fn(&mut Rng) -> (Model, Graph)) {
     let cases: u64 = std::env::var("CHRONOGRAPH_PROPTEST_CASES")
         .ok()
         .and_then(|v| v.parse().ok())

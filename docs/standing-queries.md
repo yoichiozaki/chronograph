@@ -321,6 +321,9 @@ evaluates it on, which is why errors agree too.
 - For a **later stage**, the search back from a seed may end at a node in a column of the rows it goes
   on from. An index of these columns finds the rows.
 
+**The first evaluation**, and every one from scratch, begins with the [lookups](query.md#results-and-errors) of `query`:
+the nodes of an ID, a label, a value or a range, or the relationships of a type.
+
 **Cost.** An update costs the work of the delta queries — proportional to the partial matches
 through changed elements, not to the graph — plus `O(log n)` per changed row or group member in
 the persistent result, plus the groups recomputed for `min`, `max`, `avg`, `collect` and
@@ -331,7 +334,10 @@ condition can raise an error, such as `{x: 1 / b.x}`, because `query` would rais
 whole: when `count(*)` of a hub changes, so does everything that is matched from the hub. Versions
 share every node of the persistent result an update does not touch (`stats["copied_blocks"]`).
 Each version holds its result's matches and the rows of every stage: for aggregation and `DISTINCT`,
-every match of every group.
+every match of every group. A trail, and a path with a name, is a link to the one that is shorter by a relationship, so the matches
+that one evaluation finds hold what their trails have in common once: on a chain, `MATCH (a {k: 0})-[*]->(b)` takes
+memory for every relationship, not for every pair of them. A match that a later update finds brings its own trail. A variable on the
+relationships (`-[r*]->`) is a list, which every row has for itself.
 
 ## Stats
 

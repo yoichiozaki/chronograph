@@ -70,7 +70,7 @@ def measure(way: str, line: list[cg.Snapshot], place: Path, reps: int) -> dict[s
 
     def check() -> None:
         copy = cg.Repository(place / "copy")
-        if copy.checkout("main") != tip or copy.verify().intact != len(line):
+        if copy.checkout("main").commit_id != tip.commit_id or copy.verify().intact != len(line):
             raise SystemExit("the copy is not the original")
         shutil.rmtree(place / "copy")
 
