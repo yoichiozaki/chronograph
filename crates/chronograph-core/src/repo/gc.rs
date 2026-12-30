@@ -1064,6 +1064,31 @@ pub(super) mod tests {
         );
     }
 
+    /// A batch of a push, of which a part is there and old: only what no other one links to becomes young.
+    #[test]
+    fn commits_can_be_received_again_during_a_collection() {
+        let mut scene = Scene::new("gc-receive");
+        in_every_order(
+            &mut scene,
+            HOUR,
+            |_, _| {},
+            |repo, scene| {
+                let ids = scene.other.log(scene.next.commit_id())?;
+                let ids = ids.iter().map(|c| c.id).collect::<Vec<_>>();
+                let bytes = ids.iter().map(|&id| scene.other.object_bytes(id));
+                let bytes = bytes.collect::<Result<Vec<_>>>()?;
+                let objects = ids.iter().copied().zip(bytes.iter().map(Vec::as_slice));
+                repo.receive_objects(&objects.collect::<Vec<_>>())
+            },
+            |repo, scene, written, context| {
+                written.unwrap_or_else(|e| panic!("{context}: {e}"));
+                collect(repo, HOUR);
+                let next = open(repo).load(scene.next.commit_id());
+                next.unwrap_or_else(|e| panic!("{context}: {e}"));
+            },
+        );
+    }
+
     #[test]
     fn unreachable_commits_can_be_merged_during_a_collection() {
         let writers: [fn(&Repository, &Scene) -> Result<()>; 2] = [
@@ -1685,6 +1710,80 @@ pub(super) mod tests {
             at += 1;
         }
         assert!(partly > 0);
+    }
+
+    /// Puts the bytes of object `id`, which is in a pack, into the trash as well: an operation was ended there.
+    fn leave_in_trash(repo: &Repository, id: CommitId, age: Duration) {
+        let path = repo.trash_path(id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, repo.read_checked(id).unwrap()).unwrap();
+        set_age(&path, age);
+    }
+
+    /// A commit whose file in the trash is deleted, but which is in a pack, is not gone.
+    #[test]
+    fn a_collection_forgets_only_what_is_gone() {
+        let mut scene = Scene::new("gc-remembers");
+        scene.packed = true;
+        let repo = scene.repository();
+        let tip = repo.checkout("main").unwrap();
+        let root = repo.log(tip.commit_id()).unwrap()[0].id;
+        leave_in_trash(&repo, root, 3 * HOUR);
+        assert_eq!(collect(&repo, HOUR).removed.len(), 2);
+        assert!(!repo.trash_path(root).exists());
+        let again = repo.load(root).unwrap();
+        assert!(again.is_ancestor_of(&tip), "another version");
+        check(&repo, "after");
+    }
+
+    /// The states in which an interrupted `pack` or `gc` leaves two copies, one of them in the trash, and the
+    /// other one is damaged since.
+    #[test]
+    fn an_intact_copy_in_the_trash_takes_the_place_of_a_damaged_one() {
+        let mut scene = Scene::new("gc-last-copy");
+        let damage = |path: &Path, object: &[u8]| {
+            let mut bytes = fs::read(path).unwrap();
+            let at = bytes.windows(object.len()).position(|w| w == object);
+            bytes[at.unwrap() + object.len() - 1] ^= 1;
+            fs::write(path, bytes).unwrap();
+        };
+        // The file was moved into a pack; a pack was written anew; the file was stored again.
+        for (state, packed) in [("A", true), ("B", true), ("C", false)] {
+            for mend in [HOUR, Duration::ZERO, Duration::MAX] {
+                let context = format!("{state}, {mend:?}");
+                scene.packed = packed;
+                let repo = scene.repository();
+                let id = repo.log(repo.get_ref("main").unwrap().unwrap()).unwrap()[0].id;
+                let object = repo.read_checked(id).unwrap();
+                let outside = match packed {
+                    true => repo.current_packs().unwrap()[0].path.clone(),
+                    false => repo.object_path(id),
+                };
+                if state == "B" {
+                    let trash = repo.current_packs().unwrap()[0].trash_path();
+                    fs::copy(&outside, trash).unwrap();
+                } else {
+                    leave_in_trash(&repo, id, 2 * HOUR);
+                }
+                damage(&outside, &object);
+                let repo = open(&repo);
+                repo.checkout("main").unwrap();
+                if mend == Duration::MAX {
+                    let empty = Repository::init(scene.tmp.0.join(format!("empty {state}")));
+                    let report = repo.repair(&empty.unwrap()).unwrap();
+                    assert_eq!(report.mended, [id], "{context}");
+                    assert!(report.left.is_ok(), "{context}");
+                } else {
+                    collect(&repo, mend);
+                }
+                let after = open(&repo);
+                let load = after.checkout("main").and_then(|_| after.verify(None));
+                let report = load.unwrap_or_else(|e| panic!("{context}: {e}"));
+                assert!(report.is_ok(), "{context}: {report:?}");
+                collect(&repo, Duration::ZERO);
+                check(&repo, &context);
+            }
+        }
     }
 
     /// The same for a repository that the operation itself creates, once it has read the refs of the other

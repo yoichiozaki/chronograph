@@ -300,7 +300,11 @@ impl Repository {
         if latest.is_none_or(|latest| latest >= time) || path.is_file() {
             return Ok(());
         }
-        let bytes = self.read_checked(id)?;
+        let bytes = match self.read_checked(id) {
+            // Whoever needs it says so. As garbage, it goes like all the other garbage.
+            Err(Error::InvalidFormat(_)) => return Ok(()),
+            bytes => bytes?,
+        };
         let links = links_in(id, &bytes)?;
         let written = self.make_fan_out(&path)?;
         let written =
@@ -831,9 +835,26 @@ impl Repository {
             return self.receive_object(id, bytes);
         }
         let ids: Vec<CommitId> = objects.iter().map(|&(id, _)| id).collect();
-        let there = self.contains_all(&ids)?;
+        let mut there = self.contains_all(&ids)?;
+        let mut turns = Turns::new();
+        loop {
+            let written = self.write_received_beside(objects, &there);
+            if !matches!(written, Err(Error::CommitNotFound(_))) || !turns.again() {
+                return written;
+            }
+            // Unless a collection has deleted one that was there, something is missing that is none of them.
+            let now = self.contains_all(&ids)?;
+            if there.iter().zip(&now).all(|(there, now)| there <= now) {
+                return written;
+            }
+            there = now;
+        }
+    }
+
+    /// Stores those of `objects` that are not `there`, and makes sure that the others stay.
+    fn write_received_beside(&self, objects: &[(CommitId, &[u8])], there: &[bool]) -> Result<()> {
         let mut checked = Vec::with_capacity(objects.len());
-        for (&(id, bytes), &there) in objects.iter().zip(&there) {
+        for (&(id, bytes), &there) in objects.iter().zip(there) {
             poll();
             // (Nobody has to send again, and intact, what is there.)
             checked.push(match verify_object(id, bytes) {
@@ -845,7 +866,7 @@ impl Repository {
         // each of those in a pack, that takes a file.
         let linked: HashSet<CommitId> = checked.iter().flatten().flat_map(|l| l.iter()).collect();
         let mut new = Vec::new();
-        for ((&(id, bytes), there), links) in objects.iter().zip(there).zip(checked) {
+        for ((&(id, bytes), &there), links) in objects.iter().zip(there).zip(checked) {
             poll();
             let stays = there
                 && match linked.contains(&id) {
@@ -857,6 +878,8 @@ impl Repository {
                 new.push((id, links, bytes));
             }
         }
+        #[cfg(test)]
+        super::tests::step("receive: looked");
         if new.len() < PACKED_AT_ONCE {
             return (new.iter()).try_for_each(|&(id, links, b)| self.write_object(id, links, b));
         }
@@ -1017,6 +1040,26 @@ mod tests {
         fs::set_permissions(&path, writable).unwrap();
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         assert!(fs::metadata(&path).unwrap().modified().unwrap() > old);
+    }
+
+    /// What is not there is looked for in the packs that the caller has listed.
+    #[test]
+    fn commits_that_are_missing_cost_no_lists_of_the_packs() {
+        use super::super::PackOptions;
+        use super::super::tests::LISTS;
+        let tmp = TempDir::new("lists");
+        let repo = Repository::init(&tmp.0).unwrap();
+        let (root, child) = two_commits();
+        repo.publish("main", &child, None).unwrap();
+        repo.pack(&PackOptions::new().with_min_age(Duration::ZERO))
+            .unwrap();
+        let mut ids: Vec<CommitId> = (0..100).map(commit).collect();
+        ids.push(root.commit_id());
+        let before = LISTS.get();
+        let there = repo.contains_all(&ids).unwrap();
+        let lists = LISTS.get() - before;
+        assert_eq!(there.iter().position(|there| *there), Some(100));
+        assert!(lists <= 3, "{lists} lists");
     }
 
     /// Merges of merges of merges: the order is found without recursion.

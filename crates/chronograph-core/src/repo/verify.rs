@@ -624,3 +624,44 @@ impl Repository {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::super::tests::{commit, links};
+    use super::*;
+
+    /// A line of merges, each of which has lost its other side.
+    #[test]
+    fn what_refs_have_lost_takes_little_memory() {
+        let n = 20_000;
+        let (merge, lost) = (|k: u64| commit(2 * k), |k: u64| commit(2 * k + 1));
+        let mut found = Found::default();
+        for k in 0..n {
+            let parent = (k > 0).then(|| merge(k - 1));
+            found.intact.insert(merge(k), links(parent, Some(lost(k))));
+            found.broken.insert(lost(k), None);
+        }
+        let refs = [
+            ("half".to_string(), merge(n / 2)),
+            ("main".to_string(), merge(n - 1)),
+            ("root".to_string(), merge(0)),
+        ];
+        let begun = Instant::now();
+        let concerned = found.concerned(&refs, &found.broken).unwrap();
+        let took = begun.elapsed();
+        for ((name, ids), (expected, n)) in
+            concerned
+                .iter()
+                .zip([("half", n / 2 + 1), ("main", n), ("root", 1)])
+        {
+            let all: BTreeSet<CommitId> = (0..n).map(lost).collect();
+            assert_eq!(name, expected);
+            assert!(ids.iter().eq(&all), "{name}: {}", ids.len());
+        }
+        assert_eq!(concerned.len(), 3);
+        // A set of its own for every version would be 200 million elements, 7 GB.
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
+}

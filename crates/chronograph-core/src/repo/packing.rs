@@ -362,6 +362,7 @@ mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
 
+    use super::super::GcOptions;
     use super::super::gc::tests::*;
     use super::*;
     use crate::error::Error;
@@ -419,6 +420,41 @@ mod tests {
                     assert!(at > 10, "{at}");
                     break;
                 }
+            }
+        }
+    }
+
+    /// A dry run says what the collection does, also about what an interrupted packing has left in the trash.
+    #[test]
+    fn a_preview_after_an_interrupted_packing_is_right() {
+        let both = |repo: &Repository, min_age: Duration, context: &str| {
+            let options = GcOptions::new().with_min_age(min_age);
+            let mut preview = open(repo).gc(&options.clone().with_dry_run(true)).unwrap();
+            preview.dry_run = false;
+            let report = open(repo).gc(&options).unwrap();
+            assert_eq!(preview, report, "{context}");
+            report
+        };
+        let mut scene = Scene::new("pack-preview");
+        for at in 0.. {
+            let repo = scene.repository();
+            let crashed = crash(at, || assert!(pack(&open(&repo)).is_ok()));
+            both(&repo, HOUR, &format!("step {at}"));
+            if !crashed {
+                break;
+            }
+        }
+        // The file was used after the pack was written.
+        scene.packed = true;
+        let old = scene.old.commit_id();
+        for (min_age, recent) in [(HOUR, 0), (HOUR * 7 / 4, 2)] {
+            let repo = scene.repository();
+            let trash = repo.trash_path(old);
+            fs::create_dir_all(trash.parent().unwrap()).unwrap();
+            fs::write(&trash, repo.read_checked(old).unwrap()).unwrap();
+            set_age(&trash, HOUR * 3 / 2);
+            for _ in 0..2 {
+                assert_eq!(both(&repo, min_age, "used").recent, recent);
             }
         }
     }
