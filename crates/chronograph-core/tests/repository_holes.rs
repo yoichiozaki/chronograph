@@ -96,7 +96,7 @@ struct State {
     of: &'static str,
     damaged: Option<(Place, Damage)>,
     intact: Option<Place>,
-    /// Whether the handles were open, and had read the packs, before the copies of that commit were there.
+    /// Whether the handles were open, and had read the packs, before one with the intact copy was there.
     open: bool,
 }
 
@@ -844,21 +844,18 @@ struct Outcome {
 
 /// Two handles of the repository at `root`, which `state` describes.
 fn handles(state: &State, root: &Path, a: CommitId) -> [Repository; 2] {
+    let later = root.join("packs").join(format!("{:0>32}.pack", "3"));
     let hidden = root.with_extension("hidden");
-    let later = ["2", "3"].map(|name| format!("{name:0>32}.pack"));
-    let later = later.map(|name| (root.join("packs").join(&name), hidden.join(name)));
-    if state.open {
-        std::fs::create_dir(&hidden).unwrap();
-        for (path, hidden) in later.iter().filter(|(path, _)| path.exists()) {
-            std::fs::rename(path, hidden).unwrap();
-        }
+    let hides = state.open && later.exists();
+    if hides {
+        std::fs::rename(&later, &hidden).unwrap();
     }
     let handles = [(); 2].map(|()| Repository::open(root).unwrap());
     if state.open {
         assert!(handles.iter().all(|repo| repo.contains(a)));
-        for (path, hidden) in later.iter().filter(|(_, hidden)| hidden.exists()) {
-            std::fs::rename(hidden, path).unwrap();
-        }
+    }
+    if hides {
+        std::fs::rename(&hidden, &later).unwrap();
     }
     handles
 }

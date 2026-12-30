@@ -4065,18 +4065,18 @@ fn every_function_says_soon_what_is_wrong_with_the_directory() {
 /// A directory in the place of a file is named at once, and does not matter to what has another copy.
 #[test]
 fn a_directory_in_the_place_of_a_file_is_named_at_once() {
-    let soon = |what: &str, run: &dyn Fn() -> Result<(), Error>| {
+    type Call<'a> = &'a dyn Fn() -> Result<(), Error>;
+    let soon = |what: &str, run: Call<'_>| {
         let begun = Instant::now();
         let result = run();
         let took = begun.elapsed();
         assert!(took < LIMIT, "{what}: {took:?}");
         result
     };
-    let names =
-        |what: &str, place: &Path, run: &dyn Fn() -> Result<(), Error>| match soon(what, run) {
-            Err(Error::Io { path, .. }) => assert_eq!(Path::new(&path), place, "{what}"),
-            other => panic!("{what}: {other:?}"),
-        };
+    let names = |what: &str, place: &Path, run: Call<'_>| match soon(what, run) {
+        Err(Error::Io { path, .. }) => assert_eq!(Path::new(&path), place, "{what}"),
+        other => panic!("{what}: {other:?}"),
+    };
     let now = || GcOptions::new().with_min_age(Duration::ZERO);
     for packed in [false, true] {
         let tmp = TempDir::new("directory");
@@ -4104,8 +4104,7 @@ fn a_directory_in_the_place_of_a_file_is_named_at_once() {
         let store = || fresh(&repo).store(&c1).map(drop);
         let fetch = || fresh(&repo).fetch(&other, "main").map(drop);
         let pull = || fresh(&repo).pull(&other, "main").map(drop);
-        let calls: [(&str, &dyn Fn() -> Result<(), Error>); 3] =
-            [("store", &store), ("fetch", &fetch), ("pull", &pull)];
+        let calls: [(&str, Call<'_>); 3] = [("store", &store), ("fetch", &fetch), ("pull", &pull)];
         for (what, call) in calls {
             match packed {
                 true => soon(what, call).unwrap(),
