@@ -11,8 +11,9 @@ use std::ptr;
 use super::algebra::{
     Agg, Atom, CExpr, Member, Op, Output, Over, PTerm, PathOp, Plan, Slot, Step, TriplePat,
 };
-use super::ast::{AggFunc, ArithOp, Builtin, CmpOp, TermPat};
+use super::ast::{AggFunc, ArithOp, CmpOp, TermPat};
 use super::eval::{Bound, Eval, Random, Row};
+use super::service::Call;
 use super::store::{GraphSel, Store, Tid, UNBOUND};
 use super::{QueryOptions, evaluate, inputs, parser, standing, translate};
 use crate::error::{Error, Result};
@@ -104,9 +105,30 @@ pub(crate) struct Trace {
     counts: HashMap<(usize, TypeId), (u64, u64)>,
     /// The first order in which the atoms of each pattern were matched, as far as it got.
     orders: HashMap<usize, Vec<usize>>,
+    /// Whether the pattern of a join was matched for itself, and whether for every solution before it.
+    joins: HashMap<usize, [bool; 2]>,
+    /// The requests of a service that had values of a variable: behind the pattern, and in it.
+    sent: HashMap<(usize, Slot), [u64; 2]>,
 }
 
 impl Trace {
+    pub(super) fn join(&mut self, atoms: &[Atom], for_each: bool) {
+        let seen = self.joins.entry(atoms.as_ptr() as usize).or_default();
+        seen[usize::from(for_each)] = true;
+    }
+
+    pub(super) fn asked(
+        &mut self,
+        call: &Call,
+        behind: impl Iterator<Item = Slot>,
+        inside: impl Iterator<Item = Slot>,
+    ) {
+        let call = ptr::from_ref(call) as usize;
+        for (s, place) in behind.map(|s| (s, 0)).chain(inside.map(|s| (s, 1))) {
+            self.sent.entry((call, s)).or_default()[place] += 1;
+        }
+    }
+
     pub(super) fn count<T: 'static>(&mut self, of: &T, rows: u64, tried: u64) {
         let count = self.counts.entry(key(of)).or_default();
         count.0 += rows;
@@ -380,8 +402,16 @@ impl Walk<'_> {
         let before = vars.clone();
         let mut step = match element {
             // As `Stage::start` decides: matched for every solution if they share a variable.
-            Step::Join(Op::Bgp(atoms)) if shares(&vars, atoms) => {
-                return self.pattern(atoms, &vars, out);
+            Step::Join(Op::Bgp(atoms)) if self.for_each(&vars, atoms) != Some(false) => {
+                let at = out.len();
+                let after = self.pattern(atoms, &vars, out)?;
+                if self.for_each(&vars, atoms).is_none() {
+                    let shared = self.vars(&shared(&vars, atoms, Known::Maybe));
+                    out[at].lookup += &format!(
+                        ", or a join with all matches if the first solution has no value of {shared}"
+                    );
+                }
+                return Ok(after);
             }
             Step::Join(b) => {
                 let mut step = self.step("join", String::new(), element);
@@ -412,7 +442,7 @@ impl Walk<'_> {
                     }
                 }
                 if let Some(f) = f {
-                    let filter = self.filter(std::slice::from_ref(f), &vars)?;
+                    let filter = self.condition(f, &vars)?;
                     step.steps.push(filter);
                 }
                 step
@@ -431,23 +461,13 @@ impl Walk<'_> {
                 let mut step = self.step("service", part, element);
                 step.tried = self.counts(&**call).map(|(_, requests)| requests);
                 step.access = Some("service");
-                let slots: Vec<Slot> = call.vars.iter().map(|&(_, s)| s).collect();
-                let given = slots.iter().copied();
-                let given: Vec<Slot> = given.filter(|&s| vars.known[s] != Known::No).collect();
-                step.lookup = if slots.is_empty() {
-                    "asked whether there are solutions".into()
-                } else {
-                    format!("asked for {}", self.vars(&slots))
-                };
-                if !given.is_empty() {
-                    step.lookup += &format!(", with the values of {}", self.vars(&given));
-                }
-                for s in slots {
+                step.lookup = self.request(call, &vars);
+                for &(_, s) in &call.vars {
                     // (The answer can leave out every variable.)
                     vars.bind(s, Known::Maybe);
                 }
                 if let Some(f) = &call.condition {
-                    let filter = self.filter(std::slice::from_ref(f), &vars)?;
+                    let filter = self.condition(f, &vars)?;
                     step.steps.push(filter);
                 }
                 step
@@ -658,6 +678,77 @@ impl Walk<'_> {
             tried: counts.filter(|_| access != "parts").map(|(_, tried)| tried),
             ..PlanStep::default()
         })
+    }
+
+    /// Whether the pattern of a join is matched for every solution before it; `None` if that differs, or
+    /// depends on the first of them.
+    fn for_each(&self, vars: &Vars, atoms: &[Atom]) -> Option<bool> {
+        let joins = self.trace.as_ref().map(|trace| &trace.joins);
+        match joins.and_then(|joins| joins.get(&(atoms.as_ptr() as usize))) {
+            Some([true, true]) => None,
+            Some([_, for_each]) => Some(*for_each),
+            None if !shared(vars, atoms, Known::Yes).is_empty() => Some(true),
+            None if !shared(vars, atoms, Known::Maybe).is_empty() => None,
+            None => Some(false),
+        }
+    }
+
+    /// What a service is asked for. A plan without a run does not know which values are blank nodes,
+    /// which are not sent.
+    fn request(&self, call: &Call, vars: &Vars) -> String {
+        let requests = self.counts(call).map_or(0, |(_, requests)| requests);
+        let sent = self.trace.as_ref().filter(|_| requests > 0);
+        let sent = sent.map(|trace| &trace.sent);
+        // The variables with a value in every request, and in some.
+        let with = |slots: &mut dyn Iterator<Item = Slot>, place: usize| {
+            let (mut every, mut some) = (Vec::new(), Vec::new());
+            for s in slots {
+                let times = sent.map(|sent| {
+                    let times = sent.get(&(ptr::from_ref(call) as usize, s));
+                    times.map_or(0, |times| times[place])
+                });
+                match times {
+                    Some(0) => {}
+                    Some(times) if times == requests => every.push(s),
+                    Some(_) => some.push(s),
+                    None if (vars.known[s] == Known::Outer) == (place == 1)
+                        && vars.known[s] != Known::No =>
+                    {
+                        some.push(s);
+                    }
+                    None => {}
+                }
+            }
+            (every, some)
+        };
+        let slots = || call.vars.iter().map(|&(_, s)| s);
+        let names = call.inside.iter().flat_map(|inside| &inside.names);
+        let behind = with(&mut slots(), 0);
+        let inside = with(&mut names.map(|&(_, s)| s), 1);
+        let asked: Vec<Slot> = slots().filter(|s| !inside.0.contains(s)).collect();
+        let mut text = if asked.is_empty() {
+            "asked whether there are solutions".to_string()
+        } else {
+            format!("asked for {}", self.vars(&asked))
+        };
+        for (slots, how) in [
+            (&inside.0, " in the pattern"),
+            (&inside.1, " in the pattern where they can be sent"),
+            (&behind.0, ""),
+            (&behind.1, " where they can be sent"),
+        ] {
+            if !slots.is_empty() {
+                text += &format!(", with the values of {}{how}", self.vars(slots));
+            }
+        }
+        text
+    }
+
+    /// A step for the condition of an `OPTIONAL`: its rows are the pairs of solutions that it accepts.
+    fn condition(&mut self, f: &CExpr, vars: &Vars) -> Result<PlanStep> {
+        let mut step = self.filter(std::slice::from_ref(f), vars)?;
+        step.rows = self.counts(f).map(|(rows, _)| rows);
+        Ok(step)
     }
 
     /// A step for the filters of a group.
@@ -931,11 +1022,7 @@ impl Walk<'_> {
             }
             CExpr::Bound(s) => format!("BOUND({})", self.var(*s)),
             CExpr::Builtin(f, args) => {
-                let name = match f {
-                    Builtin::EncodeForUri => "ENCODE_FOR_URI".into(),
-                    f => format!("{f:?}").to_uppercase(),
-                };
-                format!("{name}({})", self.list(args, ", ")?)
+                format!("{}({})", f.name(), self.list(args, ", ")?)
             }
             CExpr::Cast(to, e) => format!("{}({})", self.iri(to), self.expr(e)?),
             CExpr::Unknown => "an unknown function".into(),
@@ -945,11 +1032,18 @@ impl Walk<'_> {
     }
 }
 
-/// Whether a solution with these variables binds one of the atoms.
-fn shares(vars: &Vars, atoms: &[Atom]) -> bool {
-    let of_row =
-        |t: PTerm| matches!(t, PTerm::Var(s) if matches!(vars.known[s], Known::Yes | Known::Maybe));
-    atoms.iter().any(|a| a.terms().any(of_row))
+/// The variables of the atoms that solutions with these variables bind in this way.
+fn shared(vars: &Vars, atoms: &[Atom], how: Known) -> Vec<Slot> {
+    let mut slots = Vec::new();
+    for t in atoms.iter().flat_map(Atom::terms) {
+        if let PTerm::Var(s) = t
+            && vars.known[s] == how
+            && !slots.contains(&s)
+        {
+            slots.push(s);
+        }
+    }
+    slots
 }
 
 #[cfg(test)]

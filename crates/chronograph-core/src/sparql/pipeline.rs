@@ -567,6 +567,10 @@ impl<'q> Stage<'q> {
                     (Step::LeftJoin(..), Op::Bgp(atoms)) => Some(atoms),
                     _ => None,
                 };
+                if let (Some(trace), Step::Join(Op::Bgp(atoms))) = (&mut ev.store.trace, self.step)
+                {
+                    trace.join(atoms, pattern.is_some());
+                }
                 match pattern {
                     Some(atoms) => Right::Pattern(Box::new(Pattern::new(atoms))),
                     None => {
@@ -664,6 +668,9 @@ impl<'q> Stage<'q> {
                     }
                 }
                 out.truncate(kept);
+                if let Some(trace) = &mut ev.store.trace {
+                    trace.count(f, (kept - start) as u64, 0);
+                }
             }
             self.matched |= out.len() > start;
         }

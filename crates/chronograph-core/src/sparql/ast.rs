@@ -253,6 +253,14 @@ pub(crate) enum Builtin {
 }
 
 impl Builtin {
+    /// The name of the function in a query.
+    pub(crate) fn name(self) -> String {
+        match self {
+            Builtin::EncodeForUri => "ENCODE_FOR_URI".into(),
+            f => format!("{f:?}").to_uppercase(),
+        }
+    }
+
     /// The built-in called `name` (case-insensitive) and its arity: `(min, max)`, `max` `None`
     /// for any number.
     pub(crate) fn lookup(name: &str) -> Option<(Builtin, usize, Option<usize>)> {
@@ -536,4 +544,19 @@ pub(crate) enum TransferKind {
     Add,
     Move,
     Copy,
+}
+
+impl Query {
+    /// Whether it groups its solutions, with `GROUP BY` or by an aggregate alone.
+    pub(crate) fn is_grouped(&self) -> bool {
+        let items = match &self.form {
+            Form::Select { projection, .. } => projection.as_deref().unwrap_or_default(),
+            _ => &[],
+        };
+        let mut items = items.iter().filter_map(|item| item.expr.as_ref());
+        !self.group_by.is_empty()
+            || items.any(Expr::has_aggregate)
+            || self.having.iter().any(|(e, _)| e.has_aggregate())
+            || self.order_by.iter().any(|o| o.expr.has_aggregate())
+    }
 }
