@@ -15,9 +15,10 @@ use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
 use super::UpdateCounters;
+use super::exec::Reading;
 use super::syntax::Dir;
 use super::value::NameHasher;
-use super::view::{GraphView, StateView, Walk, merged};
+use super::view::{GraphView, Lack, StateView, Walk, merged};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Ticker, poll_by};
 use crate::error::{Error, Result};
@@ -84,9 +85,10 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    /// The workspace `graph` with the indexes of `kinds`; `dense` as for [`StateView`].
-    pub(crate) fn new(graph: &mut Graph, kinds: &[Kind], dense: bool) -> Store {
-        let base = StateView::of_workspace(graph, kinds, dense);
+    /// The workspace `graph`, read as `reading` says.
+    pub(crate) fn new(graph: &mut Graph, reading: &Reading) -> Store {
+        let kinds = &reading.kinds;
+        let base = StateView::of_workspace(graph, kinds, reading.dense);
         Store {
             base_n: base.end() as u32,
             lookups: base.state.lookups.only(kinds),
@@ -106,6 +108,11 @@ impl Store {
             counters: UpdateCounters::default(),
             base,
         }
+    }
+
+    /// See [`StateView::tell_untyped`].
+    pub(crate) fn tell_untyped(&self) {
+        self.base.tell_untyped();
     }
 
     pub(crate) fn multigraph(&self) -> bool {
@@ -640,8 +647,8 @@ impl GraphView for Store {
         self.lookups.get(kind)
     }
 
-    fn note_untyped(&self, edges: usize) {
-        self.base.note_untyped(edges);
+    fn note_untyped(&self, tried: usize) {
+        self.base.note_untyped(tried);
     }
 
     fn indexed(&self, entry: u32) -> u32 {
@@ -651,7 +658,7 @@ impl GraphView for Store {
         }
     }
 
-    fn exhausted(&self) -> bool {
+    fn exhausted(&self) -> Option<Lack> {
         self.base.exhausted()
     }
 

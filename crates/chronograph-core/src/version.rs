@@ -101,12 +101,14 @@ impl Lineage {
         lineage
     }
 
-    /// Notes that a statement goes through so many relationships for want of an index of types.
-    pub(crate) fn note_untyped(&self, edges: usize) {
-        self.untyped.fetch_add(edges as u64, Ordering::Relaxed);
+    /// Notes that a statement has tried so many nodes and relationships for want of an index of types.
+    pub(crate) fn note_untyped(&self, tried: u64) {
+        if tried > 0 {
+            self.untyped.fetch_add(tried, Ordering::Relaxed);
+        }
     }
 
-    /// How many relationships were noted so.
+    /// How many were noted so.
     pub(crate) fn untyped(&self) -> u64 {
         self.untyped.load(Ordering::Relaxed)
     }
@@ -166,6 +168,11 @@ impl Tentative {
             Some(all) => all.absorb(claims),
             None => self.lineage.symbols.keep(claims),
         }
+    }
+
+    /// Whether the identifiers stay for good.
+    pub(crate) fn is_kept(&self) -> bool {
+        self.claims().is_none()
     }
 
     pub(crate) fn keep(&self) {

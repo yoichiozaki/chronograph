@@ -1270,11 +1270,11 @@ fn deleted_in(v: &V, nodes: &mut RowNodes<()>, edges: &mut BTreeSet<(u32, u32)>)
             Ok(())
         }
         V::Path(path) => {
-            nodes.record(path.start);
-            for link in path.links.back() {
-                nodes.record(link.node);
-                edges.insert(link.edge);
+            // (The first one that keeps a relationship is the one that an error names.)
+            for n in path.nodes() {
+                nodes.record(n);
             }
+            edges.extend(path.links.back().map(|link| link.edge));
             Ok(())
         }
         other => Err(err(format!(

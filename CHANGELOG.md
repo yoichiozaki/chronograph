@@ -435,7 +435,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 340 new mutation controls (392 in all), each caught by a named test, and
+- **Verification in 0.5**: 343 new mutation controls (395 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -1363,7 +1363,7 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Relationships found by their type**: `MATCH (a)-[:RARE]->(b)` begins with the relationships of that type if they are fewer than what any
   other start would try: 1 candidate instead of 5,001 for one among 5,000 ([guide](docs/slow-queries.md#a-type-that-few-relationships-have), #970). The matches of a standing
   query with variable lengths share the beginnings of their trails, and so do the paths of `RETURN p`: a chain of 12,000 relationships takes 13
-  instead of 300 MB.
+  instead of 300 MB. What later updates find goes on from the trails that are there.
 - **Who pushes**: `Repository.serve(tokens={"ann": ..., "build": ...})` gives each user a token of their own, and the check of a server gets one
   argument, a `Push` with `name`, `held`, `pushed` and `user`, so it can say who may push where. In Rust, `ServerOptions::with_user`
   ([recipe](docs/recipes.md#several-teams-one-server), #968).

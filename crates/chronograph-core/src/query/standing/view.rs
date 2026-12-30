@@ -122,8 +122,8 @@ impl GraphView for HandleView<'_> {
         self.state.lookups.get(kind)
     }
 
-    fn note_untyped(&self, edges: usize) {
-        self.lineage.note_untyped(edges);
+    fn note_untyped(&self, tried: usize) {
+        self.lineage.note_untyped(tried as u64);
     }
 
     fn is_directed(&self) -> bool {

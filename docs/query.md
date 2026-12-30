@@ -441,8 +441,9 @@ the relationships of the type `OWNS` if there are fewer of them than nodes to tr
 ends to both sides. (Their ends have to be sorted, too.) A relationship of a variable length has to have at least
 one step for this, `[:OWNS*]` but not `[:OWNS*0..]`. If the way back leads through a node that very many are connected
 to, the next best one is taken. At a node with many relationships, those of a rare type are taken from the index as
-well. A statement does not make the index for that alone, unless statements have gone past more relationships of other
-types by then than the graph has. Lookups change what a statement costs and nothing
+well. A statement does not make the index of the types for that alone, and not for a page or an `EXISTS` either, which often
+has its rows at once: it is made when statements have tried about as much without it as making it takes, also in the
+middle of one, which starts over then. Lookups change what a statement costs and nothing
 else: each node found passes all checks in their order, and the rows, their order and the errors are
 those of trying every node. To that end, a condition that may raise an error, such as `n.pop + 1 >
 3`, keeps the conditions after it from being used, so write selective ones first.

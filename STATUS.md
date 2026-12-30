@@ -35,9 +35,9 @@ push, garbage collection, lost commits, `https://` that was slower than `http://
 (`serve --shapes` and other commands), #968 (tokens with names, the end of a process), #970 (relationships by type), #965 (packs
 after a loss) and #969 (connections that stay open). In work: #966 (repairs in bulk).
 
-**Sixth round,** about the code of the fifth: ten mistakes in queries, all corrected. Four of them gave wrong or old answers: standing queries that
-use a name again behind a projection, that merge graphs with blank nodes in common, and on undirected graphs that come to a relationship by a
-lookup. The random histories of the tests cover these cases now. A run of the whole CI on the branch (52733576481, 2026-12-30, commit 0e4546a3) found four more:
+**Sixth round,** about the code of the fifth: thirteen mistakes in queries, all corrected. Five of them gave wrong or old answers: standing queries
+that use a name again behind a projection, that merge graphs with blank nodes in common, and on undirected graphs that come to a relationship by a
+lookup; and the parent of a version that a check has refused, whose rows came in a wrong order. Random tests cover these cases now. A run of the whole CI on the branch (52733576481, 2026-12-30, commit 0e4546a3) found four more:
 a construct that Rust 1.88 does not know, Ctrl+C that was swallowed while an exception was looked at, reading on Windows that waited ten seconds
 for a directory in the place of a file, and a test that macOS cannot do. What the reviewers found missing is in work as #977
 (`EXISTS` and `COUNT` in standing Cypher queries) and #978 (smaller things of the query languages).

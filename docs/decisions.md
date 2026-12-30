@@ -4137,11 +4137,14 @@ order.
        version of the library, and can change with the next one.
      - **Cypher has its own index of types** (#970). A type is the attribute `type` of an edge, and a predicate of SPARQL is the key of a parallel edge, so
        one index cannot serve both. It is made and moved by the same code as those of labels and values. A statement that stands at a node with
-       many relationships does not make it, because it would often pay for the whole graph to save a look at one node. Such looks are counted
-       instead, and when they have cost as much as the index, the next one makes it: so it costs twice the best choice at most.
+       many relationships does not make it, because it would often pay for the whole graph to save a look at one node, and neither does one
+       that wants a page, whose rows often come at once. What they try is counted instead. When that has cost as much as the index, it is
+       made, by a statement that starts over or by the next one: so it costs about twice the best choice at most.
      - **There is more than one way back to the start of a pattern.** The one that begins with the fewest nodes is tried first, and the next one if it
        leads through a node that very many are connected to. Together they may take twice the work of trying all nodes.
      - **A trail is a link to the one before it,** with a hash and a jump back, so that matches of any length compare and hash in no time and share
-       what they have in common. A list for each match is simpler, and takes the square of the length.
+       what they have in common. A list for each match is simpler, and takes the square of the length. A match that an update finds is put on
+       the links of its neighbors in the result, since the search that found it knows nothing of them. (A table of all links would find
+       every common beginning, also of rows that an `ORDER BY` has parted, and take as much memory as the links.)
      - **Histories have the dynamic policy.** The conservative one is there for an index that somebody keeps, whose updates never cost more than a
        rebuild. Nobody keeps the index of a history, and the answer is the same.

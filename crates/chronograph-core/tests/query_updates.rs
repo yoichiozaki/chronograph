@@ -1430,6 +1430,21 @@ fn delete_takes_lists_of_elements() {
         let e = execute(&mut w, text, &BTreeMap::new()).unwrap_err();
         assert!(e.to_string().contains(why), "{text}: {e}");
     }
+    // Of several such nodes on a path or a list, the error names the first one.
+    let mut p = Graph::directed();
+    p.add_nodes(["a", "b", "c", "d", "x"]).unwrap();
+    for (u, v) in ["dc", "cb", "ba", "xc", "xb", "xa"].map(|e| e.split_at(1)) {
+        p.add_edge(u, v, 1).unwrap();
+    }
+    for (text, first) in [
+        ("MATCH p = (n)-[*3]->() DELETE p", "b"),
+        ("MATCH p = (n)-->()-->()-->() DELETE p", "b"),
+        ("MATCH p = (n)-[*3]->() WITH nodes(p) AS ns DELETE ns", "d"),
+    ] {
+        let e = execute(&mut p, text, &BTreeMap::new()).unwrap_err();
+        let why = format!("cannot delete node `{first}`");
+        assert!(e.to_string().contains(&why), "{text}: {e}");
+    }
     let changes = diff(&base, &w.commit("")).unwrap();
     assert_eq!(changes.added_nodes, ["pending".into()]);
     assert_eq!(changes.len(), 1, "{changes:?}");

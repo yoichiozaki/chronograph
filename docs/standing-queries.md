@@ -335,8 +335,9 @@ whole: when `count(*)` of a hub changes, so does everything that is matched from
 share every node of the persistent result an update does not touch (`stats["copied_blocks"]`).
 Each version holds its result's matches and the rows of every stage: for aggregation and `DISTINCT`,
 every match of every group. A trail, and a path with a name, is a link to the one that is shorter by a relationship, so the matches
-that one evaluation finds hold what their trails have in common once: on a chain, `MATCH (a {k: 0})-[*]->(b)` takes
-memory for every relationship, not for every pair of them. A match that a later update finds brings its own trail. A variable on the
+hold what their trails have in common once: on a chain, `MATCH (a {k: 0})-[*]->(b)` takes
+memory for every relationship, not for every pair of them. What an update finds goes on from the trails of the matches beside it in
+the order of the result (and in its group), so an `ORDER BY` or groups that part trails which begin alike cost memory. A variable on the
 relationships (`-[r*]->`) is a list, which every row has for itself.
 
 ## Stats

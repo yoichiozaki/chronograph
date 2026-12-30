@@ -10,7 +10,7 @@ use std::ptr;
 
 use super::analysis::{is_fixed, parts};
 use super::eval::{Cx, Scope};
-use super::exec::{self, Layout, Op, Plan, Program};
+use super::exec::{self, Layout, Op, Plan, Program, Reading};
 use super::matcher::{ClausePlan, Step};
 use super::seek::{Access, Choice, Way};
 use super::standing;
@@ -98,17 +98,17 @@ pub fn explain_with(
     if snapshot.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
         return Err(Error::RequiresSimpleGraph);
     }
-    let kinds = program.kinds(&snapshot.inner.lineage, snapshot.state().edge_count);
-    let make = |dense| StateView::apart(snapshot, &kinds, dense);
+    let reading = program.reading_of(snapshot);
+    let make = |r: &Reading| StateView::apart(snapshot, &r.kinds, r.dense);
     let (view, rows) = if options.run {
         program.trace = Some(Box::default());
-        let dense = program.traverses_all();
-        let (view, rows) = exec::on_a_view(&mut program, dense, make, |view, program| {
+        let (view, rows) = exec::on_a_view(&mut program, reading, make, |view, program| {
             exec::read(program, view, params)
         });
         (view, Some(rows?.len() as u64))
     } else {
-        (make(false), None)
+        let dense = false;
+        (make(&Reading { dense, ..reading }), None)
     };
     let cx = Cx {
         view: &view,
@@ -545,6 +545,10 @@ impl Walk<'_, '_> {
         });
         let estimate = record.left.filter(|(least, most)| least == most);
         let estimate = estimate.map(|(n, _)| n as u64);
+        let later = match access.lacks_types(self.words.cx.view) {
+            true => " (or by the types of the relationships, if that takes long)",
+            false => "",
+        };
         if let [made] = &record.choices[..] {
             let (kind, mut lookup) = access.describe(&made.way, &self.words);
             if let Some((way, left)) = &made.passed {
@@ -559,7 +563,7 @@ impl Walk<'_, '_> {
                     _ => format!("{lookup} ({other} leaves {left})"),
                 };
             }
-            return (kind, lookup, estimate);
+            return (kind, lookup + later, estimate);
         }
         if let (true, Some(way)) = (record.choices.is_empty(), access.only()) {
             let (kind, lookup) = access.describe(&way, &self.words);

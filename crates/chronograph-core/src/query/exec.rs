@@ -28,13 +28,13 @@ use super::syntax::{
 };
 use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
-use super::view::{GraphView, StateView, Walk};
+use super::view::{GraphView, Lack, StateView, Walk};
 use super::{ColumnKind, QueryOptions, QueryResult};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Large, Ticker};
 use crate::error::{Error, Result};
-use crate::graph::Snapshot;
-use crate::lookup::Kind;
+use crate::graph::{GraphState, Snapshot};
+use crate::lookup::{Kind, Lookups};
 use crate::version::Lineage;
 
 pub(crate) type Row = Vec<Option<V>>;
@@ -182,24 +182,65 @@ pub(crate) struct Plan<'q> {
     column_kinds: Vec<Option<ColumnKind>>,
 }
 
+/// What a statement reads the graph with.
+pub(crate) struct Reading {
+    /// The indexes that its lookups can use.
+    pub(crate) kinds: Vec<Kind>,
+    /// Whether it reads the dense adjacency from the start on (see [`super::view::StateView`]).
+    pub(crate) dense: bool,
+}
+
 impl Program<'_> {
-    /// The indexes that the lookups of the statement can use, in a graph of `lineage` with so many `edges`.
-    pub(crate) fn kinds(&self, lineage: &Lineage, edges: usize) -> Vec<Kind> {
-        let mut asked = Asked::default();
+    /// What the statement is to begin with on a graph of `lineage` with the content `state` and the indexes
+    /// `there`.
+    pub(crate) fn reading(
+        &self,
+        lineage: &Lineage,
+        state: &GraphState,
+        there: &Lookups,
+    ) -> Reading {
+        Reading {
+            kinds: self.kinds(Asked::default(), lineage, state, there),
+            dense: self.traverses_all(),
+        }
+    }
+
+    /// [`Program::reading`] on a version.
+    pub(crate) fn reading_of(&self, s: &Snapshot) -> Reading {
+        self.reading(&s.inner.lineage, s.state(), &s.lookups())
+    }
+
+    /// The indexes for whoever looks for all matches of the statement on a version, whatever page of them it gives.
+    pub(crate) fn kinds_for_all(&self, s: &Snapshot) -> Vec<Kind> {
+        let asked = Asked {
+            all: true,
+            ..Asked::default()
+        };
+        self.kinds(asked, &s.inner.lineage, s.state(), &s.lookups())
+    }
+
+    /// Adds to `asked` the indexes that the lookups of the statement can use.
+    fn kinds(
+        &self,
+        mut asked: Asked,
+        lineage: &Lineage,
+        state: &GraphState,
+        there: &Lookups,
+    ) -> Vec<Kind> {
         let subs = self.subs.iter().flatten().map(|sub| &sub.plan);
         for plan in self.parts.iter().chain(subs) {
             plan.kinds(&mut asked);
         }
-        // To make the index takes about as long as to go through all relationships, which statements have
-        // done by now for want of it.
-        if asked.typed && lineage.untyped() > edges as u64 {
+        // What the statements so far have tried for want of the index would have paid for it.
+        let pays = || lineage.untyped() > StateView::untyped_limit(state);
+        if asked.typed && (there.get(&Kind::Type).is_some() || pays()) {
             asked.add(&Kind::Type);
         }
         asked.kinds
     }
 
     /// Whether the statement is sure to follow the relationships of every node.
-    pub(crate) fn traverses_all(&self) -> bool {
+    fn traverses_all(&self) -> bool {
         #[cfg(test)]
         if let Some(dense) = seek::probes::DENSE.get() {
             return dense;
@@ -1907,27 +1948,30 @@ pub(crate) fn combine(program: &Program<'_>, rows: Vec<Vec<V>>) -> Vec<Vec<V>> {
         .collect()
 }
 
-/// Runs a statement on the view that `make` gives, and once more on a dense one if the first is exhausted.
+/// Runs a statement on the view that `make` gives, and again on one with more if that is exhausted.
 /// Only the run that ends is counted and traced, so the counters do not depend on what the version has
 /// already. Returns the view of that run as well.
 pub(crate) fn on_a_view<'p, W: GraphView, T>(
     program: &mut Program<'p>,
-    dense: bool,
-    mut make: impl FnMut(bool) -> W,
+    mut reading: Reading,
+    mut make: impl FnMut(&Reading) -> W,
     mut run: impl FnMut(&mut W, &Program<'p>) -> Result<T>,
 ) -> (W, Result<T>) {
-    let mut view = make(dense);
-    let mut result = run(&mut view, program);
-    if result.is_err() && view.exhausted() {
+    loop {
+        let mut view = make(&reading);
+        let result = run(&mut view, program);
+        match view.exhausted().filter(|_| result.is_err()) {
+            None => return (view, result),
+            // (Each of them once: no view lacks what it was made with.)
+            Some(Lack::Adjacency) => reading.dense = true,
+            Some(Lack::Types) => reading.kinds.push(Kind::Type),
+        }
         drop(view);
         program.work.set(0);
         if let Some(trace) = &mut program.trace {
             **trace = Default::default();
         }
-        view = make(true);
-        result = run(&mut view, program);
     }
-    (view, result)
 }
 
 /// Runs a read-only statement and reports the number of candidate nodes and edges examined.
@@ -1939,14 +1983,14 @@ pub(crate) fn run_counted_with(
 ) -> Result<(QueryResult, u64)> {
     let mut program = plan(stmt, params)?;
     program.options = *options;
-    let kinds = program.kinds(&snapshot.inner.lineage, snapshot.state().edge_count);
-    let dense = program.traverses_all();
-    let make = |dense| StateView::of_version(snapshot, &kinds, dense);
-    let (_, rows) = on_a_view(&mut program, dense, make, |view, program| {
+    let reading = program.reading_of(snapshot);
+    let make = |r: &Reading| StateView::of_version(snapshot, &r.kinds, r.dense);
+    let (view, rows) = on_a_view(&mut program, reading, make, |view, program| {
         let rows = read(program, view, params);
         snapshot.note_lists_read(view.lists_read());
         rows
     });
+    view.tell_untyped();
     let result = QueryResult {
         columns: std::mem::take(&mut program.columns),
         rows: rows?,

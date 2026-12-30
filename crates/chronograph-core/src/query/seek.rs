@@ -93,6 +93,8 @@ pub(crate) struct Asked {
     /// Whether it goes along relationships of certain types. At a node with many others, the index of types has
     /// them (see [`typed_neighbors`]).
     pub(crate) typed: bool,
+    /// Whether all matches are looked for, even if the statement gives only a page of them.
+    pub(crate) all: bool,
 }
 
 impl Asked {
@@ -1089,8 +1091,8 @@ impl<'q> Access<'q> {
         None
     }
 
-    /// Adds the kinds of the indexes that can serve, except for those of ranges if few rows are
-    /// `wanted`: building one would seldom pay off then.
+    /// Adds the kinds of the indexes that can serve, except for those of ranges and of types if few rows
+    /// are `wanted`: building one would seldom pay off then.
     pub(crate) fn kinds(&self, wanted: Option<usize>, out: &mut Asked) {
         let targets = self.vias.iter().filter_map(|via| match &via.target {
             Target::Found(lookups) => Some(lookups),
@@ -1104,10 +1106,25 @@ impl<'q> Access<'q> {
                 out.add(kind);
             }
         }
-        let mut targets = self.vias.iter().map(|via| &via.target);
-        if !self.known && targets.any(|t| matches!(t, Target::Typed(_))) {
+        if wanted.is_none() && self.asks_for_types() {
             out.add(&Kind::Type);
         }
+    }
+
+    /// Whether an index of types can find the first node better than all else.
+    fn asks_for_types(&self) -> bool {
+        let mut targets = self.vias.iter().map(|via| &via.target);
+        !self.known && targets.any(|t| matches!(t, Target::Typed(_)))
+    }
+
+    /// Whether the search tries nodes and relationships that it would not with an index of types, which
+    /// `view` does not have.
+    pub(crate) fn lacks_types<G: GraphView>(&self, view: &G) -> bool {
+        #[cfg(test)]
+        if probes::SCAN.get() {
+            return false;
+        }
+        self.asks_for_types() && view.index(&Kind::Type).is_none()
     }
 
     /// Whether every node has to be tried.
@@ -1298,20 +1315,27 @@ fn near_ends<G: GraphView>(view: &G, dir: Dir, found: &Runs<'_>) -> Vec<u32> {
 const HUB: usize = 64;
 
 /// What [`GraphView::neighbors`] gives for `v` along `rel`, without relationships that have none of its
-/// types, if there are few that have one compared with the neighbors of `v`.
+/// types, if there are few that have one compared with the neighbors of `v`. Notes the relationships that
+/// are tried because there is no index of types: at a node with many, or everywhere if the search
+/// `lacks_types`.
 pub(super) fn typed_neighbors<G: GraphView>(
     view: &G,
     v: u32,
     rel: &RelPat,
+    lacks_types: bool,
 ) -> Option<Vec<Neighbor>> {
     #[cfg(test)]
     if probes::SCAN.get() {
         return None;
     }
-    if rel.types.is_empty() {
+    if rel.types.is_empty() && !lacks_types {
         return None;
     }
     let degree = degree(view, v, rel.dir);
+    if lacks_types {
+        view.note_untyped(degree);
+        return None;
+    }
     #[cfg(test)]
     let eager = probes::EAGER.get();
     #[cfg(not(test))]
