@@ -535,6 +535,10 @@ class RepositoryCommands(RepoTest):
         done = self.closed_pipe("refs", str(repo.path))
         self.assertEqual((done.returncode, done.stderr), (0, b""))
 
+    def test_help_to_a_closed_pipe(self) -> None:
+        done = self.closed_pipe("verify", "--help")
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+
     def test_closed_pipe_preserves_differences_and_conflicts(self) -> None:
         for name in ("old", "ours", "theirs"):
             (self.root / f"{name}.nt").write_text(f'<urn:s> <urn:p> "{name}" .\n', encoding="utf-8")
