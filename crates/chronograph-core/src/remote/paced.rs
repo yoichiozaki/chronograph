@@ -79,7 +79,10 @@ impl<C: Connection> Paced<C> {
 
     /// Calls `f`, which reads from the connection or writes to it, until the connection is ready for
     /// that.
-    fn when_ready(&mut self, mut f: impl FnMut(&mut C) -> io::Result<usize>) -> io::Result<usize> {
+    pub(super) fn when_ready(
+        &mut self,
+        mut f: impl FnMut(&mut C) -> io::Result<usize>,
+    ) -> io::Result<usize> {
         self.connection.set_wait(Duration::ZERO)?;
         let begin = Instant::now();
         loop {

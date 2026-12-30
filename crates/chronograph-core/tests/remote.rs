@@ -525,7 +525,8 @@ fn a_child_process_does_not_keep_a_connection_open() {
     let tmp = TempDir::new();
     let (server, _, _) = serve(&tmp, None);
     let mut stream = TcpStream::connect(server.local_addr()).unwrap();
-    let head = "POST /objects/has HTTP/1.1\r\nContent-Length: 65\r\nExpect: 100-continue\r\n\r\n";
+    let head = "POST /objects/has HTTP/1.1\r\nConnection: close\r\nContent-Length: 65\r\n\
+                Expect: 100-continue\r\n\r\n";
     stream.write_all(head.as_bytes()).unwrap();
     let mut go_ahead = [0; "HTTP/1.1 100 Continue\r\n\r\n".len()];
     stream.read_exact(&mut go_ahead).unwrap();
@@ -591,7 +592,7 @@ fn malformed_and_hostile_requests_are_rejected() {
     let other_server = RepositoryServer::start(other, "127.0.0.1:0", None).unwrap();
     let mut stream = TcpStream::connect(other_server.local_addr()).unwrap();
     stream
-        .write_all(format!("GET /objects/{child} HTTP/1.1\r\n\r\n").as_bytes())
+        .write_all(format!("GET /objects/{child} HTTP/1.1\r\nConnection: close\r\n\r\n").as_bytes())
         .unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).unwrap();
@@ -1678,7 +1679,7 @@ fn bodies_are_checked_before_they_are_read() {
     assert_eq!(status, 405);
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
-        .write_all(b"DELETE /refs HTTP/1.1\r\nAuthorization: Bearer k\r\n\r\n")
+        .write_all(b"DELETE /refs HTTP/1.1\r\nConnection: close\r\nAuthorization: Bearer k\r\n\r\n")
         .unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
@@ -1712,6 +1713,126 @@ fn bodies_are_checked_before_they_are_read() {
         .unwrap();
     assert!(line(&mut stream).starts_with("HTTP/1.1 401 "));
     server.stop();
+}
+
+/// Sends `request` and reads one answer, after which the connection may go on: its head and its body.
+fn ask(stream: &mut TcpStream, request: &str) -> (String, String) {
+    stream.write_all(request.as_bytes()).unwrap();
+    next_answer(stream)
+}
+
+fn next_answer(stream: &mut TcpStream) -> (String, String) {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        let next = line(stream);
+        assert!(!next.is_empty(), "the end after {head:?}");
+        head.push_str(&next);
+    }
+    let length = head.split("Content-Length: ").nth(1).unwrap();
+    let mut body = vec![0; length.lines().next().unwrap().parse().unwrap()];
+    stream.read_exact(&mut body).unwrap();
+    (head, String::from_utf8(body).unwrap())
+}
+
+/// Whether the other side has closed the connection, without a further answer.
+fn is_over(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    match stream.read(&mut [0]) {
+        Ok(bytes) => bytes == 0,
+        Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+    }
+}
+
+#[test]
+fn a_connection_takes_request_after_request() {
+    let tmp = TempDir::new();
+    let (server, _, v1) = serve(&tmp, None);
+    let connect = || TcpStream::connect(server.local_addr()).unwrap();
+    let mut stream = connect();
+    let keeps = |head: &str| {
+        let keeps = head.contains("\r\nConnection: keep-alive\r\n");
+        assert_ne!(keeps, head.contains("\r\nConnection: close\r\n"), "{head}");
+        keeps
+    };
+    let has = format!("POST /objects/has HTTP/1.1\r\nContent-Length: 65\r\n\r\n{v1}\n");
+    let get = "GET /refs/main HTTP/1.1\r\n\r\n";
+    for (request, status, body) in [
+        (get, "200", v1.to_string()),
+        (has.as_str(), "200", "1".into()),
+        ("DELETE /refs HTTP/1.1\r\n\r\n", "405", String::new()),
+        ("GET /refs/none HTTP/1.1\r\n\r\n", "404", String::new()),
+        (get, "200", v1.to_string()),
+    ] {
+        let (head, got) = ask(&mut stream, request);
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        assert!(got.starts_with(&body), "{got}");
+        assert!(keeps(&head), "{head}");
+    }
+    // Two requests that arrive together.
+    assert!(keeps(&ask(&mut stream, &format!("{get}{has}")).0));
+    assert_eq!(next_answer(&mut stream).1.trim(), "1");
+    // The client says that this is the last one.
+    let last = "GET /refs/main HTTP/1.1\r\nConnection: x, Close\r\n\r\n";
+    let (head, body) = ask(&mut stream, last);
+    assert_eq!((keeps(&head), body.trim()), (false, &*v1.to_string()));
+    assert!(is_over(&mut stream));
+    // Neither do old clients send another one, nor is there a next one after a body that was not read.
+    for last in [
+        "GET /refs/main HTTP/1.0\r\n\r\n",
+        "GET /refs/main HTTP/1.1\r\nContent-Length: 9999\r\n\r\n",
+        "GET /nowhere HTTP/1.1\r\nContent-Length: 5\r\n\r\n",
+        "GARBAGE\r\n\r\n",
+    ] {
+        let mut stream = connect();
+        assert!(!keeps(&ask(&mut stream, last).0), "{last}");
+        assert!(is_over(&mut stream), "{last}");
+    }
+    server.stop();
+}
+
+#[test]
+fn idle_clients_make_room_for_others() {
+    let tmp = TempDir::new();
+    let (server, remote, v1) = serve(&tmp, None);
+    let get = "GET /refs/main HTTP/1.1\r\n\r\n";
+    let mut idle: Vec<_> = (0..64)
+        .map(|_| {
+            let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+            ask(&mut stream, get);
+            stream
+        })
+        .collect();
+    // The first one has been used again, so the second one has been idle for longest.
+    std::thread::sleep(Duration::from_millis(50));
+    ask(&mut idle[0], get);
+    std::thread::sleep(Duration::from_millis(50));
+    let begun = std::time::Instant::now();
+    assert_eq!(remote.remote_ref("main").unwrap(), Some(v1));
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    assert!(is_over(&mut idle[1]));
+    for i in (0..64).filter(|&i| i != 1) {
+        assert!(ask(&mut idle[i], get).1.starts_with(&v1.to_string()));
+    }
+    server.stop();
+}
+
+#[test]
+fn idle_connections_end_with_the_server() {
+    for drains in [false, true] {
+        let tmp = TempDir::new();
+        let (server, _, _) = serve(&tmp, None);
+        let mut idle = TcpStream::connect(server.local_addr()).unwrap();
+        ask(&mut idle, "GET /refs/main HTTP/1.1\r\n\r\n");
+        if drains {
+            assert!(server.drain(Duration::from_secs(60)));
+        } else {
+            server.stop();
+        }
+        // (Otherwise it would end after 15 seconds.)
+        assert!(is_over(&mut idle), "drain: {drains}");
+    }
 }
 
 #[test]

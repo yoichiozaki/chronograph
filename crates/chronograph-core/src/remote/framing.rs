@@ -218,6 +218,12 @@ fn read_headers<E>(
     }
 }
 
+/// Whether the value of a `Connection` header says that the connection ends after this message.
+pub(super) fn says_close(value: &str) -> bool {
+    let mut options = value.split(',');
+    options.any(|option| option.trim().eq_ignore_ascii_case("close"))
+}
+
 /// Whether a status line is that of an interim (`1xx`) response, which another one follows. `101`
 /// is none: what follows it is another protocol, which no client here asks for.
 pub(super) fn is_interim(status_line: &str) -> bool {

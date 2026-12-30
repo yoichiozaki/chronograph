@@ -338,7 +338,6 @@ impl RemoteRepository {
         body: &[u8],
         limit: u64,
     ) -> std::result::Result<(u16, Vec<u8>), Failure> {
-        let url = self.url();
         let expect = body.len() >= EXPECT_THRESHOLD;
         let mut head = format!(
             "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\

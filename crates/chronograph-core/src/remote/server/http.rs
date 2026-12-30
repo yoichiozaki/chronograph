@@ -6,7 +6,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use super::super::framing::{
-    FORMAT_HEADER, MAX_LINE, parse_length, read_line, read_request_headers, wire,
+    FORMAT_HEADER, MAX_LINE, parse_length, read_line, read_request_headers, says_close, wire,
 };
 use super::super::paced::Paced;
 use crate::error::Error;
@@ -27,6 +27,8 @@ pub(super) struct Head {
     pub(super) expect_continue: bool,
     /// Whether the client reads the objects of merges.
     pub(super) knows_merges: bool,
+    /// Whether the client may send another request on the connection.
+    pub(super) keeps: bool,
 }
 
 pub(super) fn read_head(reader: &mut impl BufRead) -> std::result::Result<Head, Reply> {
@@ -47,6 +49,7 @@ pub(super) fn read_head(reader: &mut impl BufRead) -> std::result::Result<Head, 
     let mut authorization = None;
     let mut expect_continue = false;
     let mut knows_merges = false;
+    let mut keeps = version == "HTTP/1.1";
     let length = read_request_headers(
         reader,
         |_| bad("unreadable header"),
@@ -61,6 +64,8 @@ pub(super) fn read_head(reader: &mut impl BufRead) -> std::result::Result<Head, 
                 authorization = Some(value.trim().to_string());
             } else if name.eq_ignore_ascii_case("expect") {
                 expect_continue |= value.trim().eq_ignore_ascii_case("100-continue");
+            } else if name.eq_ignore_ascii_case("connection") {
+                keeps &= !says_close(value);
             } else if name.eq_ignore_ascii_case(FORMAT_HEADER) {
                 knows_merges = parse_length(value).is_some_and(|f| f >= u64::from(MERGE_FORMAT));
             }
@@ -74,6 +79,7 @@ pub(super) fn read_head(reader: &mut impl BufRead) -> std::result::Result<Head, 
         length: length.unwrap_or(0),
         expect_continue,
         knows_merges,
+        keeps,
     })
 }
 
@@ -184,18 +190,21 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Sends `reply` to a client that takes it without stalling for longer than `wait`.
+/// Sends `reply` to a client that takes it without stalling for longer than `wait`, and says whether
+/// the connection stays open.
 pub(super) fn respond(
     stream: &TcpStream,
     method: &str,
     reply: Reply,
+    keep: bool,
     wait: Duration,
 ) -> io::Result<()> {
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nConnection: {}\r\n",
         reply.status,
         reason(reply.status),
-        reply.content_type
+        reply.content_type,
+        if keep { "keep-alive" } else { "close" }
     );
     if reply.status == 401 {
         head.push_str("WWW-Authenticate: Bearer\r\n");
