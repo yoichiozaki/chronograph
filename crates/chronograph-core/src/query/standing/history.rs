@@ -68,23 +68,22 @@ pub fn query_history_with(
     let options = StandingOptions::new()
         .with_policy(UpdatePolicy::Dynamic)
         .with_max_rows(options.max_rows);
-    along(snapshot, since, |first| {
+    along(snapshot, since, key, |first| {
         StandingQuery::build_with(first, text, params, options)
     })
 }
 
+/// The values bit by bit, so that `-0.0` is not `0.0`, and NaN is like itself.
+fn key(row: &Vec<Value>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for value in row {
+        put_value(&mut out, value);
+    }
+    out
+}
+
 impl Follow for StandingQuery {
     type Row = Vec<Value>;
-    /// The values bit by bit.
-    type Key = Vec<u8>;
-
-    fn key(row: &Vec<Value>) -> Vec<u8> {
-        let mut out = Vec::new();
-        for value in row {
-            put_value(&mut out, value);
-        }
-        out
-    }
 
     fn columns(&self) -> Vec<String> {
         self.columns().to_vec()

@@ -6,7 +6,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::super::analysis::{DEGREES, children, has_aggregate, is_aggregate, parts};
-use super::super::exec::{Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp, clause_exprs};
+use super::super::exec::{
+    Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp, clause_exprs, column_of,
+};
 use super::super::matcher::{Condition, Step};
 use super::super::seek::Access;
 use super::super::syntax::{ClauseKind, Dir, Expr, NodePat, RelPat, SingleQuery, Statement};
@@ -280,11 +282,10 @@ impl Reads {
                     let mut visible = scope.clone();
                     visible.extend(&columns);
                     let mut outer = visible.clone();
-                    if p.distinct || p.items.iter().any(|(e, _)| has_aggregate(e)) {
-                        // Only the columns are left, and the variables that are items.
-                        let is = |e: &Expr, v: &str| matches!(e, Expr::Var(x) if x == v);
-                        let is_item = |v: &str| p.items.iter().any(|(e, _)| is(e, v));
-                        outer.retain(|v, _| columns.contains_key(v) || is_item(v));
+                    let projected = p.distinct || p.items.iter().any(|(e, _)| has_aggregate(e));
+                    // (With `*` every variable is a column.)
+                    if projected && !p.star {
+                        outer.retain(|v, _| column_of(&p.items, v).is_some());
                     }
                     let scopes = Scopes {
                         own: &visible,

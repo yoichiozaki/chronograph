@@ -120,14 +120,13 @@ impl<'n> Names<'n> {
         'n: 'v,
     {
         let local = locals.contains(&name);
-        if local || self.aggregated || !self.projected || self.is_column(name) {
+        if local || self.aggregated || !self.projected {
             return (local || self.has(name)).then_some(name);
         }
-        let is_name = |e: &Expr| matches!(e, Expr::Var(v) if v == name);
-        let (_, column) = self.columns.iter().find(|(e, _)| is_name(e))?;
+        let column = column_of(self.columns, name)?;
         // A comprehension that binds the name of the column would capture it: the variable stays,
         // and is refused like one that the comprehension itself reads.
-        let captured = locals.contains(&column.as_str());
+        let captured = locals.contains(&column);
         Some(if captured { name } else { column })
     }
 
@@ -144,6 +143,15 @@ impl<'n> Names<'n> {
             err(format!("unknown variable `{name}`"))
         }
     }
+}
+
+/// The column in which a subquery finds `name` when a projection leaves only its columns: the one of that
+/// name, or else the first one whose expression is the variable.
+pub(crate) fn column_of<'n>(columns: &'n [(Expr, String)], name: &str) -> Option<&'n str> {
+    let is_name = |e: &Expr| matches!(e, Expr::Var(v) if v == name);
+    let named = columns.iter().find(|(_, column)| column == name);
+    let (_, column) = named.or_else(|| columns.iter().find(|(e, _)| is_name(e)))?;
+    Some(column)
 }
 
 /// A planned statement.
