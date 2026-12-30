@@ -94,6 +94,7 @@ pub fn explain(
         steps: walk.query()?,
         maintained: reason.is_none(),
         reason,
+        rebuilds: Vec::new(),
     })
 }
 

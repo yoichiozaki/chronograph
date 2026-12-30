@@ -114,9 +114,15 @@ fn _execute(
     })
 }
 
-/// ``(steps, maintained, reason)`` of a plan, each step as the arguments of
+/// ``(steps, maintained, reason, rebuilds)`` of a plan, each step as the arguments of
 /// ``chronograph.PlanStep``, and the text of the plan.
-pub(crate) type Plan<'py> = (Bound<'py, PyTuple>, bool, Option<String>, String);
+pub(crate) type Plan<'py> = (
+    Bound<'py, PyTuple>,
+    bool,
+    Option<String>,
+    Vec<String>,
+    String,
+);
 
 pub(crate) fn plan<'py>(py: Python<'py>, plan: &core::QueryPlan) -> PyResult<Plan<'py>> {
     let steps = steps(py, &plan.steps)?;
@@ -124,6 +130,7 @@ pub(crate) fn plan<'py>(py: Python<'py>, plan: &core::QueryPlan) -> PyResult<Pla
         steps,
         plan.maintained,
         plan.reason.clone(),
+        plan.rebuilds.clone(),
         plan.to_string(),
     ))
 }

@@ -209,8 +209,8 @@ def standing_query(
     the matches that involve changed elements. Its :attr:`~StandingQuery.result` always equals
     :func:`~chronograph.query` on the version, and :meth:`~StandingQuery.changes` and
     :meth:`~StandingQuery.timeline` list the rows that appeared and disappeared. Every clause that
-    reads is maintained, subqueries of ``MATCH`` and ``WHERE`` included; a query with a shortest path or any
-    other subquery is evaluated from scratch on every version that has changed in what
+    reads is maintained, subqueries of ``MATCH``, ``WHERE`` and ``RETURN`` included; a query with a shortest path, or
+    with an ``OPTIONAL MATCH``, a ``WITH`` or an ``UNWIND`` in a subquery, is evaluated from scratch on every version that has changed in what
     it reads (:attr:`~StandingQuery.maintained` is ``False``), and so are the versions on which a step has more
     than ``max_rows`` complete rows. Errors like
     :func:`~chronograph.query`, with the same ``max_rows`` on every version.

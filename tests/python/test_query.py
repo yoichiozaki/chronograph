@@ -232,6 +232,11 @@ class Plans(unittest.TestCase):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             plan.maintained = False  # type: ignore[misc]
         self.assertNotEqual(cg.explain(s, text, run=True), plan)
+        self.assertEqual(plan.rebuilds, ())
+        inside = "EXISTS { MATCH (y) WHERE y.k = x.k }"
+        plan = cg.explain(s, f"MATCH (x) WHERE {inside} RETURN x")
+        self.assertEqual((plan.maintained, plan.rebuilds), (True, (f"(y) in {inside}",)))
+        self.assertEqual(str(plan).splitlines()[-1], f"  (y) in {inside}")
 
     def test_explain_takes_the_arguments_of_query(self) -> None:
         g = cg.Graph()

@@ -3919,11 +3919,10 @@ fn count_subqueries_count_what_a_comprehension_lists() {
     assert!(plan.maintained && plan.reason.is_none());
     let nested = "MATCH (a) WHERE COUNT { MATCH (a)-->(b) WHERE (b)-->() } = 1 RETURN a";
     let plan = explain_with(&snap, nested, &none, &options).unwrap();
-    assert!(
-        plan.reason
-            .unwrap()
-            .contains("a subquery within a subquery")
-    );
+    assert!(plan.maintained && plan.reason.is_none());
+    let through = "MATCH (a) WHERE COUNT { MATCH (a)-->(b) WITH b RETURN b } = 1 RETURN a";
+    let plan = explain_with(&snap, through, &none, &options).unwrap();
+    assert!(plan.reason.unwrap().contains("a WITH in a subquery"));
 
     for (text, message) in [
         ("RETURN COUNT { }", "expected"),

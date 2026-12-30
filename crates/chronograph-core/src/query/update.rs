@@ -14,7 +14,7 @@ use super::matcher::{ClausePlan, Matcher, NamedPath, Step};
 use super::seek::{self, Asked};
 use super::store::{EdgeState, Store};
 use super::syntax::{BinOp, Clause, ClauseKind, Dir, Expr, NodePat, Pattern, RemoveItem, SetItem};
-use super::value::{Slots, V, equal, err, labels};
+use super::value::{Bound, Slots, V, equal, err, labels};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value, check_value};
 use crate::cancel::{Large, Ticker, poll};
@@ -223,14 +223,14 @@ fn plan_create<'q>(
                      properties)"
                 )));
             }
-            let slot = planner.declare(plan, seg, &pat.var, "node")?;
+            let slot = planner.declare(plan, seg, &pat.var, Bound::Node)?;
             return Ok(NodeSpec {
                 slot,
                 create: false,
                 pat,
             });
         }
-        let slot = planner.declare(plan, seg, &pat.var, "node")?;
+        let slot = planner.declare(plan, seg, &pat.var, Bound::Node)?;
         Ok(NodeSpec {
             slot,
             create: true,
@@ -270,7 +270,7 @@ fn plan_create<'q>(
             }
             planner.check_expr(e, Names::of(layout))?;
         }
-        let slot = planner.declare(plan, seg, &rel.var, "relationship")?;
+        let slot = planner.declare(plan, seg, &rel.var, Bound::Relationship)?;
         rels.push(RelSpec {
             slot,
             ty: &rel.types[0],

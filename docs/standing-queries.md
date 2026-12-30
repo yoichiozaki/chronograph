@@ -105,27 +105,27 @@ assert roads.at(v2).result.rows == (("Kyoto", 2), ("Osaka", 2), ("Tokyo", 2))
 ```
 
 **Recomputed.** `shortestPath`, `allShortestPaths` and some subqueries make a query that standing
-queries do not maintain: those that contain another subquery, `OPTIONAL MATCH`, `WITH` or `UNWIND`, or whose
-`RETURN` has an aggregate, `DISTINCT`, `ORDER BY`, `SKIP` or `LIMIT`. For such a query, every version that
+queries do not maintain: those that contain `OPTIONAL MATCH`, `WITH` or `UNWIND`. For such a query, every version that
 has changed in something that it reads is evaluated from scratch,
 `maintained` is `False`, and such an `at` reports `mode == "rebuild"` with the construct in
 `stats["reason"]`. If `changed_nodes` and `changed_edges` are both 0, `at` keeps the result
 (`"incremental"`, no `work`). Evaluated like that is also a query one of whose
 parts has more than 128 steps: the start of each pattern is one, and so is each hop from there (a
-relationship together with the node after it), each `UNWIND` and each `WITH`. [`cg.explain`](slow-queries.md) says the
-same of a query without running it: `maintained`, and the construct in `reason`. Several `MATCH` clauses or a
-longer pattern often say the same as a subquery within a subquery:
+relationship together with the node after it), each `UNWIND` and each `WITH`. The same limit holds for each part of
+a subquery. [`cg.explain`](slow-queries.md) says the
+same of a query without running it: `maintained`, and the construct in `reason`. A subquery within a subquery often
+says the same as an `UNWIND` or a `WITH` there:
 
 ```python
-nested = "MATCH (a) WHERE EXISTS { MATCH (a)-->(b) WHERE (b)-->() } RETURN a"
-onward = cg.standing_query(v1, nested, policy="dynamic")
+through = "MATCH (a) WHERE EXISTS { MATCH (a)-->(b) WITH b WHERE (b)-->() RETURN b } RETURN a"
+onward = cg.standing_query(v1, through, policy="dynamic")
 assert not onward.maintained
-assert "a subquery within a subquery" in cg.explain(v1, nested).reason
+assert "a WITH in a subquery" in cg.explain(v1, through).reason
 moved = onward.at(v2)
-assert moved.mode == "rebuild" and "a subquery within a subquery" in moved.stats["reason"]
-assert moved.result == cg.query(v2, nested)
+assert moved.mode == "rebuild" and "a WITH in a subquery" in moved.stats["reason"]
+assert moved.result == cg.query(v2, through)
 
-same = cg.standing_query(v1, "MATCH (a) WHERE EXISTS { MATCH (a)-->(b)-->() } RETURN a", policy="dynamic")
+same = cg.standing_query(v1, "MATCH (a) WHERE EXISTS { MATCH (a)-->(b) WHERE (b)-->() } RETURN a", policy="dynamic")
 assert same.maintained and same.result == onward.result
 assert same.at(v2).mode == "incremental" and same.at(v2).result == moved.result
 ```
@@ -342,8 +342,9 @@ evaluates it on, which is why errors agree too.
 **Subqueries.** What a subquery answers depends on the version and on the nodes and relationships
 that it takes from outside. An update looks for those whose answer may be another one, and evaluates
 the rows that hold them again, as if these elements had changed themselves. It starts from every
-changed element that the patterns inside can bind, as their types and labels say, and follows their
-relationships to the nearest variable from outside, on both versions.
+element that has changed in something that the subquery itself reads and that the patterns inside can bind, as their
+types and labels say, and follows their relationships to the nearest variable from outside, on both versions. What
+its `RETURN` makes of the matches (`DISTINCT`, aggregates, an order, a page) changes only with them.
 
 - With one such variable the subquery is asked for the element on both versions, and if the
   answers are equal, no row is looked at: the second match of an `EXISTS` costs a look at the node. A
@@ -351,13 +352,16 @@ relationships to the nearest variable from outside, on both versions.
   again: numbers of matches are not kept.
 - With several of them, as in `NOT (a)-[:KNOWS]->(b)`, all rows with the element that has the fewest
   relationships are evaluated again.
+- A subquery within a subquery is followed in the same way, at any depth. If the nearest variable is one that the
+  outer subquery binds, as `b` in `EXISTS { MATCH (a)-->(b) WHERE NOT (b)-->(a) }`, the way goes on from there.
 - A subquery without any has one answer for all rows, which stays with the version. If something changes that its
   patterns can bind, the new version asks once, and nothing else if the answer is the same. If it is another one, the
   version is evaluated from scratch, with this answer.
 - So it is if a change can concern every row since the patterns do not lead from it to a variable from
   outside (`EXISTS { MATCH (x), (y) WHERE y.k = a.k }`), or if a condition that is checked before
   such a variable is reached can raise an error, which `query` would raise for every row. (`q.age > p.age` cannot, if
-  `p` is a node or a relationship that a pattern outside has bound.)
+  `p` is a node or a relationship that a pattern outside has bound.) [`cg.explain`](slow-queries.md#how-to-read-a-plan)
+  says so before anything changes: its `rebuilds` are the steps from which nothing leads outside.
 
 The work in subqueries counts for the budget of an update like all other work.
 

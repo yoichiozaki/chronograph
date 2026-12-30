@@ -5,6 +5,7 @@ use super::super::analysis::{DEGREES, children, free_vars, has_subquery};
 use super::super::matcher::Condition;
 use super::super::syntax::{BinOp, ClauseKind, Expr, NodePat, Pattern, Query, RelPat};
 use super::super::update::WEIGHT;
+use super::super::value::Bound;
 use super::plan::{Known, Planner};
 use crate::attrs::Value;
 
@@ -29,8 +30,8 @@ fn one_of(all: impl IntoIterator<Item = Option<Sure>>) -> Option<Sure> {
     })
 }
 
-/// A variable that a part of an expression binds, and what it is if that is known: `"node"` or `"relationship"`.
-type Own<'e> = (&'e str, Option<&'static str>);
+/// A variable that a part of an expression binds, and what it is if that is known: a node or a relationship.
+type Own<'e> = (&'e str, Option<Bound>);
 
 impl Planner<'_> {
     /// Whether the checks of a node cannot fail, when they are made with the slots `known` bound.
@@ -98,10 +99,10 @@ impl Planner<'_> {
                 let all = one_of(children(e).into_iter().map(sure));
                 all.map(|_| Sure::Any)
             }
-            Expr::Prop(x, _) => matches!(kind(x)?, "node" | "relationship").then_some(Sure::Any),
+            Expr::Prop(x, _) => kind(x)?.has_attrs().then_some(Sure::Any),
             Expr::Not(x) => truth(sure(x)? == Sure::Truth),
             Expr::IsNull(x, _) => truth(sure(x).is_some()),
-            Expr::HasLabels(x, _) => truth(matches!(kind(x)?, "node" | "relationship")),
+            Expr::HasLabels(x, _) => truth(kind(x)?.has_attrs()),
             Expr::Compare(..) => truth(children(e).into_iter().all(|x| sure(x).is_some())),
             Expr::Chain(first, rest) => {
                 let mut value = sure(first)?;
@@ -121,12 +122,12 @@ impl Planner<'_> {
             }
             Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
                 ("coalesce", args) => one_of(args.iter().map(sure)),
-                ("id", [x]) => matches!(kind(x)?, "node" | "relationship").then_some(Sure::Any),
+                ("id", [x]) => kind(x)?.has_attrs().then_some(Sure::Any),
                 (name, [x]) if name == "labels" || DEGREES.contains(&name) => {
-                    (kind(x)? == "node").then_some(Sure::Any)
+                    (kind(x)? == Bound::Node).then_some(Sure::Any)
                 }
                 ("type" | "startnode" | "endnode", [x]) => {
-                    (kind(x)? == "relationship").then_some(Sure::Any)
+                    (kind(x)? == Bound::Relationship).then_some(Sure::Any)
                 }
                 _ => None,
             },
@@ -187,18 +188,18 @@ impl Planner<'_> {
     }
 
     /// What `e` gives if that is not null: a node or a relationship.
-    fn kind(&self, e: &Expr, own: &[Own<'_>]) -> Option<&'static str> {
+    fn kind(&self, e: &Expr, own: &[Own<'_>]) -> Option<Bound> {
         match e {
             Expr::Var(v) => self.held(v, own)?,
             Expr::Call { name, args, .. } if name == "startnode" || name == "endnode" => {
-                (self.kind(args.first()?, own)? == "relationship").then_some("node")
+                (self.kind(args.first()?, own)? == Bound::Relationship).then_some(Bound::Node)
             }
             _ => None,
         }
     }
 
     /// What the variable `name` holds, if there is one.
-    fn held(&self, name: &str, own: &[Own<'_>]) -> Option<Option<&'static str>> {
+    fn held(&self, name: &str, own: &[Own<'_>]) -> Option<Option<Bound>> {
         match own.iter().rev().find(|(v, _)| *v == name) {
             Some((_, kind)) => Some(*kind),
             None => self.slots.contains_key(name).then(|| self.seg.kind(name)),
@@ -231,7 +232,7 @@ impl Planner<'_> {
     /// The same for the patterns of a `MATCH` in one, whose variables are added to `own`.
     fn sure_patterns<'e>(&self, patterns: &'e [Pattern], own: &mut Vec<Own<'e>>) -> bool {
         let before = own.len();
-        let mut fits = |var: &'e Option<String>, kind: Option<&'static str>| {
+        let mut fits = |var: &'e Option<String>, kind: Option<Bound>| {
             let Some(var) = var else { return true };
             match self.held(var, own) {
                 // Something else than what it is taken for would be an error.
@@ -246,13 +247,13 @@ impl Planner<'_> {
         for p in patterns {
             let nodes = std::iter::once(&p.start).chain(p.steps.iter().map(|(_, node)| node));
             for node in nodes {
-                if !fits(&node.var, Some("node")) {
+                if !fits(&node.var, Some(Bound::Node)) {
                     return false;
                 }
                 props.extend(node.props.iter().map(|(_, e)| e));
             }
             for (rel, _) in &p.steps {
-                if !fits(&rel.var, rel.hops.is_none().then_some("relationship")) {
+                if !fits(&rel.var, rel.hops.is_none().then_some(Bound::Relationship)) {
                     return false;
                 }
                 props.extend(rel.props.iter().map(|(_, e)| e));

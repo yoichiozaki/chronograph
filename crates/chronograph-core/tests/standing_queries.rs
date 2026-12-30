@@ -65,8 +65,8 @@ struct QueryGen {
     /// Lists of nodes.
     lists: Vec<String>,
     names: usize,
-    /// Whether this is within a subquery, which has none of its own.
-    within: bool,
+    /// How many subqueries this is within.
+    within: u32,
 }
 
 /// A name that only quotes allow, of a form that a planner might make up for itself.
@@ -95,7 +95,7 @@ impl QueryGen {
     fn node(&mut self) -> String {
         let var = if self.rng.chance(20) {
             String::new()
-        } else if !self.nodes.is_empty() && self.rng.chance(if self.within { 55 } else { 35 }) {
+        } else if !self.nodes.is_empty() && self.rng.chance(if self.within > 0 { 55 } else { 35 }) {
             self.node_var().unwrap()
         } else {
             let v = self.fresh("n");
@@ -164,12 +164,18 @@ impl QueryGen {
     }
 
     fn pattern(&mut self) -> String {
+        self.pattern_from(0)
+    }
+
+    /// A pattern with at least so many relationships.
+    fn pattern_from(&mut self, least: usize) -> String {
         let hops = match self.rng.below(10) {
             0..=1 => 0,
             2..=6 => 1,
             7..=8 => 2,
             _ => 3,
-        };
+        }
+        .max(least);
         let name = self.rng.chance(12).then(|| self.fresh("q"));
         let mut p = self.node();
         for _ in 0..hops {
@@ -193,7 +199,7 @@ impl QueryGen {
 
     /// At times a subquery of the `kind`, most of them with variables from outside.
     fn asked(&mut self, percent: u64, kind: &str) -> Option<String> {
-        if self.within || !self.rng.chance(percent) {
+        if self.within >= 3 || !self.rng.chance(percent) {
             return None;
         }
         if kind == "pattern" {
@@ -223,12 +229,9 @@ impl QueryGen {
             [g.nodes, g.rels, g.trails, g.paths, g.values, g.lists] = kept;
         };
         let kept = outside(self);
-        self.within = true;
+        self.within += 1;
         let text = if kind == "list" {
-            let mut p = self.pattern();
-            while !p.contains(['-', '<']) {
-                p = self.pattern();
-            }
+            let p = self.pattern_from(1);
             let filter = if self.rng.chance(45) {
                 format!(" WHERE {}", self.condition())
             } else {
@@ -254,13 +257,38 @@ impl QueryGen {
                 }
                 if union {
                     write!(text, " RETURN {} AS u", self.plain_item()).unwrap();
+                } else if self.rng.chance(35) {
+                    text += &self.last_return();
                 }
             }
             text + " }"
         };
-        self.within = false;
+        self.within -= 1;
         back(self, kept);
         Some(text)
+    }
+
+    /// What a subquery makes of its matches at its end.
+    fn last_return(&mut self) -> String {
+        let n = self.rng.below(3);
+        match self.rng.below(7) {
+            0 | 1 => format!(" RETURN DISTINCT {} AS u", self.plain_item()),
+            2 => format!(" RETURN {} AS u", self.aggregate()),
+            3 => format!(
+                " RETURN {} AS u, {} AS v",
+                self.plain_item(),
+                self.aggregate()
+            ),
+            4 => format!(" RETURN {} AS u ORDER BY u SKIP {n}", self.plain_item()),
+            5 => format!(" RETURN {} AS u LIMIT {n}", self.plain_item()),
+            // A column that hides a variable, and an error if nothing leads from it.
+            _ => match (self.node_var(), self.node_var()) {
+                (Some(a), Some(b)) => {
+                    format!(" RETURN {a} AS {b} ORDER BY 10 / COUNT {{ ({b})-->() }}")
+                }
+                _ => format!(" RETURN {} AS u", self.plain_item()),
+            },
+        }
     }
 
     /// At times a condition with a subquery.
@@ -540,6 +568,15 @@ impl QueryGen {
     }
 
     fn aggregates(&self, item: &str) -> bool {
+        // (Those of a subquery are its own.)
+        let mut depth = 0;
+        let own: String = item
+            .chars()
+            .filter(|c| {
+                depth += i32::from(*c == '{') - i32::from(*c == '}');
+                depth == 0
+            })
+            .collect();
         [
             "count(",
             "sum(",
@@ -551,7 +588,7 @@ impl QueryGen {
             "percentile",
         ]
         .iter()
-        .any(|f| item.contains(f))
+        .any(|f| own.contains(f))
     }
 
     /// A `WITH` that keeps some of the variables, some under another name (at times that of
@@ -1130,6 +1167,7 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
             StandingOptions::new().with_policy(policy),
         )
     };
+    let plan = query::explain(&root, &text, &params).map_err(|e| ctx(&e.to_string()))?;
     let root_fresh = fresh(&root);
     let root_dynamic = build(&root, UpdatePolicy::Dynamic);
     check("root build", &root_dynamic, &root_fresh).map_err(|e| ctx(&e))?;
@@ -1207,6 +1245,11 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
                     t.versions += 1;
                     match &d {
                         Ok(sq) => {
+                            // `explain` has said that there are such changes.
+                            let why = sq.stats().reason.as_deref().unwrap_or("");
+                            if why.contains("can concern every row") {
+                                assert!(plan.maintained && !plan.rebuilds.is_empty(), "{text}");
+                            }
                             t.maintained += u64::from(sq.is_maintained());
                             match sq.mode() {
                                 UpdateMode::Incremental => t.incremental += 1,
@@ -1454,13 +1497,9 @@ fn queries_standing_queries_do_not_maintain_are_recomputed_with_a_reason() {
     let base = g.commit("");
     for (text, reason) in [
         (
-            "MATCH (x) WHERE EXISTS { MATCH (x)-->(y) WHERE (y)-->() } RETURN x",
-            "a subquery within a subquery",
-        ),
-        (
-            "MATCH (x) RETURN x UNION MATCH (x)-->(y) \
-             WHERE COUNT { MATCH (y)-->(z) RETURN DISTINCT z } > 0 RETURN y AS x",
-            "an aggregate, DISTINCT, ORDER BY, SKIP or LIMIT in a subquery",
+            "MATCH (x) WHERE EXISTS { MATCH (x)-->(y) WHERE NOT EXISTS { \
+             MATCH (y) OPTIONAL MATCH (y)-->(z) RETURN z } } RETURN x",
+            "an OPTIONAL MATCH in a subquery",
         ),
         (
             "MATCH (x) WHERE EXISTS { MATCH (x)-->(y) OPTIONAL MATCH (y)-->(z) RETURN z } RETURN x",
@@ -1776,6 +1815,17 @@ fn subqueries_follow_the_changes() {
          UNION ALL MATCH (x)<--(y) WHERE y.k = 0 RETURN y } RETURN x",
         // The rows have the node only from a list that a subquery gives.
         "MATCH (x) UNWIND [(x)-->(y) | y] AS z RETURN x, z, COUNT { MATCH (z)-->() } AS n",
+        // Subqueries within subqueries: with variables of the outer one, of what is around both, and of both.
+        "MATCH (x) WHERE EXISTS { MATCH (x)-->(y) WHERE NOT (y)-->(x) } RETURN x",
+        "MATCH (x) RETURN x, COUNT { MATCH (x)--(y) WHERE (x)-->() OR (y)-->() } AS n",
+        "MATCH (x) RETURN x, COUNT { (x)-->(y) WHERE EXISTS { (y)-->(z) WHERE NOT (z)-->() } } AS n",
+        "MATCH (x) RETURN x, [(x)-->(y) WHERE NOT (y)-->() | y.k] AS ys, [(x)<--(y) | [(y)<--(z) | z]] AS zs",
+        "MATCH (x) RETURN x, COUNT { (x)-->(y) WHERE any(z IN [(y)-->(z) | z] WHERE (z)-->()) } AS n",
+        "MATCH (x) RETURN x, COUNT { (x)-->() WHERE EXISTS { ()-[:T]->() } } AS n",
+        // What a subquery makes of its matches at its end.
+        "MATCH (x) RETURN x, COUNT { MATCH (x)-->()-->(z) RETURN DISTINCT z } AS n",
+        "MATCH (x) WHERE COUNT { MATCH (x)-->(y) RETURN y.k > 1, count(*) } > 1 RETURN x",
+        "MATCH (x) RETURN x, COUNT { MATCH (x)--(y) RETURN y ORDER BY y.k SKIP 1 LIMIT 1 } AS n",
     ] {
         let mut sq = standing(&base, text, UpdatePolicy::Dynamic);
         assert_fresh(&sq);
@@ -1855,6 +1905,193 @@ fn a_change_in_a_subquery_concerns_the_rows_that_hold_its_variables() {
             moved.stats().work
         });
         assert!(work[0] == work[1] && work[0] < 10, "{text}: {work:?}");
+    }
+}
+
+/// A subquery is asked again because of what it reads itself, and not because of what the rest of the query reads.
+#[test]
+fn what_only_the_outer_part_reads_asks_no_subquery_again() {
+    let star = |n: usize| {
+        let mut g = people(10);
+        for i in 0..n {
+            g.add_node(&format!("fan{i}")).unwrap();
+            for (a, b) in [
+                (format!("fan{i}"), "p5".into()),
+                ("p5".into(), format!("fan{i}")),
+            ] {
+                g.add_edge(&a, &b, 1).unwrap();
+                g.set_edge_attr(&a, &b, "type", "KNOWS").unwrap();
+            }
+        }
+        g
+    };
+    for text in [
+        "MATCH (p:Person) RETURN p.name, COUNT { (p)-[:KNOWS]->(f) } AS friends",
+        "MATCH (p:Person) RETURN p.name, EXISTS { (p)-[:KNOWS]->(f) WHERE f.age > 3 } AS e",
+        "MATCH (p:Person) RETURN p.name, \
+             EXISTS { (p)-[:KNOWS]->(f) WHERE f.age > 3 AND NOT (f)-[:KNOWS]->(p) } AS e",
+        // The outer subquery reads the name, but not the inner one.
+        "MATCH (p:Person) WHERE EXISTS { (p)-[:LIVES_IN]->(c) WHERE p.name IS NULL \
+             AND COUNT { (p)-[:KNOWS]->(f) } > 0 } RETURN p.name",
+    ] {
+        let costs = [100, 1000].map(|n| {
+            let rename = |g: &mut Graph| g.set_node_attr("p5", "name", "Eve").unwrap();
+            let stats = updated(star(n), text, rename).stats().clone();
+            assert!(stats.delta_rows <= 2, "{text}: {stats:?}");
+            stats.work
+        });
+        // (The row itself asks again, on both versions.)
+        assert!(costs[1] <= 2 * 1000 + 50, "{text}: {costs:?}");
+    }
+}
+
+/// `DISTINCT` and aggregates make something of the matches only. So the rows whose matches change are asked again.
+#[test]
+fn what_a_subquery_makes_of_its_matches_costs_what_the_matches_cost() {
+    for (text, change) in [
+        (
+            "MATCH (p:Person) RETURN p, COUNT { MATCH (p)-[:KNOWS]->()-[:KNOWS]->(q) RETURN DISTINCT q } AS n",
+            true,
+        ),
+        (
+            "MATCH (p:Person) RETURN p, COUNT { MATCH (p)-[:KNOWS]->(q) RETURN q.x, count(*) } AS n",
+            false,
+        ),
+        (
+            "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) RETURN q ORDER BY q SKIP 1 } RETURN p",
+            true,
+        ),
+    ] {
+        let work = [100, 1000].map(|n| {
+            let mut g = people(n);
+            let sq = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
+            g.add_edge("p20", "p40", 1).unwrap();
+            g.set_edge_attr("p20", "p40", "type", "KNOWS").unwrap();
+            let next = sq.at(&g.commit("")).unwrap();
+            assert_eq!(
+                next.mode(),
+                UpdateMode::Incremental,
+                "{text}: {:?}",
+                next.stats()
+            );
+            assert_fresh(&next);
+            assert_eq!(rows(&next) != rows(&sq), change, "{text}");
+            next.stats().work
+        });
+        assert!(work[0] == work[1] && work[0] < 150, "{text}: {work:?}");
+    }
+}
+
+/// A change in a subquery within others leads out of each of them, to the rows that hold their variables.
+#[test]
+fn a_change_leads_out_of_subqueries_in_subqueries() {
+    for text in [
+        "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE NOT (q)-[:KNOWS]->(p) } RETURN p",
+        "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE (q)-[:KNOWS]->(p) } RETURN p",
+        "MATCH (p:Person) RETURN p, COUNT { MATCH (p)-[:KNOWS]->(q) \
+         WHERE EXISTS { (q)-[:KNOWS]->(r) WHERE NOT (r)-[:KNOWS]->(q) } } AS n",
+        "MATCH (p:Person) RETURN p, [(p)-[:KNOWS]->(q) WHERE NOT (q)-[:KNOWS]->(p) | q] AS qs",
+        "MATCH (p:Person) RETURN p, [(p)-[:KNOWS]->(q) | [(q)-[:KNOWS]->(r) | r]] AS qs",
+        "MATCH (p:Person) RETURN p, COUNT { (p)-[:KNOWS]->(q) \
+         WHERE any(r IN [(q)-[:KNOWS]->(r) | r] WHERE (r)-[:KNOWS]->(q)) } AS n",
+    ] {
+        let work = [100, 1000].map(|n| {
+            let mut g = people(n);
+            let sq = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
+            g.add_edge("p21", "p20", 1).unwrap();
+            g.set_edge_attr("p21", "p20", "type", "KNOWS").unwrap();
+            let next = sq.at(&g.commit("")).unwrap();
+            assert_eq!(
+                next.mode(),
+                UpdateMode::Incremental,
+                "{text}: {:?}",
+                next.stats()
+            );
+            assert_fresh(&next);
+            assert_ne!(rows(&next), rows(&sq), "{text}");
+            next.stats().work
+        });
+        assert!(work[0] == work[1] && work[0] < 300, "{text}: {work:?}");
+    }
+    // The answer of the inner one is the same for all rows. It matters only as far as the outer one changes.
+    let any = "MATCH (p:Person) RETURN p, EXISTS { (c:Company) WHERE NOT EXISTS { \
+               (:Person)-[:KNOWS]->(:City) } OR c.big } AS e";
+    let knows = |g: &mut Graph| {
+        g.add_edge("p7", "Kyoto", 1).unwrap();
+        g.set_edge_attr("p7", "Kyoto", "type", "KNOWS").unwrap();
+    };
+    let mut g = people(50);
+    g.set_node_attr("Acme", "big", true).unwrap();
+    assert_eq!(updated(g, any, knows).stats().delta_rows, 0);
+    let mut g = people(50);
+    g.set_node_attr("Acme", "big", false).unwrap();
+    let sq = standing(&g.commit(""), any, UpdatePolicy::Dynamic);
+    knows(&mut g);
+    let next = sq.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Rebuild);
+    let why = next.stats().reason.clone().unwrap();
+    assert!(why.contains("the same for all rows"), "{why}");
+    assert_fresh(&next);
+}
+
+/// `explain` names the steps from which no relationship leads to a variable from outside, and what they bind makes an
+/// update evaluate everything.
+#[test]
+fn a_plan_names_the_steps_whose_changes_concern_every_row() {
+    let rebuilds = |text: &str| {
+        let s = people(20).commit("");
+        let plan = query::explain(&s, text, &no_params()).unwrap();
+        assert!(plan.maintained);
+        (plan.rebuilds.clone(), plan.to_string())
+    };
+    let apart = "EXISTS { MATCH (x), (y) WHERE y.k = a.k }";
+    let (steps, shown) = rebuilds(&format!("MATCH (a:Person) WHERE {apart} RETURN a"));
+    assert_eq!(
+        steps,
+        [format!("(x) in {apart}"), format!("(y) in {apart}")]
+    );
+    let end = format!(
+        "standing query: maintained, but evaluated from scratch after every change that one of these steps can bind:\n  \
+         (x) in {apart}\n  (y) in {apart}"
+    );
+    assert!(shown.ends_with(&end), "{shown}");
+    let base = people(20).commit("");
+    for (text, listed) in [
+        (
+            "MATCH (a:Person) RETURN a, COUNT { (a)-[:KNOWS]->(b) WHERE NOT (b)-[:KNOWS]->(a) } AS n",
+            vec![],
+        ),
+        // One answer for all rows: it is compared first, whatever is within it.
+        (
+            "MATCH (a:Person) WHERE EXISTS { (q:Person) WHERE EXISTS { (r:Person) WHERE r.k > q.k } } RETURN a",
+            vec![],
+        ),
+        (
+            "MATCH (a:Person) RETURN a, COUNT { (a)-->(b) WHERE EXISTS { (r:Person)-->(t) WHERE r.k > b.k } } AS n",
+            vec!["(r:Person)", "-->(t)"],
+        ),
+        (
+            "MATCH (a:Person) RETURN a, COUNT { (q:Person) WHERE q.k = a.k } AS n",
+            vec!["(q:Person)"],
+        ),
+    ] {
+        let (steps, _) = rebuilds(text);
+        let steps: Vec<&str> = steps
+            .iter()
+            .map(|s| s.split(" in ").next().unwrap())
+            .collect();
+        assert_eq!(steps, listed, "{text}");
+        let sq = standing(&base, text, UpdatePolicy::Dynamic);
+        let mut w = base.branch();
+        w.set_node_attr("p3", "k", 1).unwrap();
+        let next = sq.at(&w.commit("")).unwrap();
+        assert_fresh(&next);
+        let why = next.stats().reason.clone().unwrap_or_default();
+        assert_eq!(
+            why.contains("can concern every row"),
+            !listed.is_empty(),
+            "{text}: {why}"
+        );
     }
 }
 
@@ -2737,6 +2974,19 @@ fn patterns_of_more_than_128_steps_are_recomputed() {
     // Many patterns and clauses count together.
     let text = format!("MATCH (a){} RETURN a", " MATCH (a), (a)".repeat(64));
     assert!(!standing(&base, &text, UpdatePolicy::Dynamic).is_maintained());
+    // The same limit holds for each subquery, on its own.
+    for (n, maintained) in [(127, true), (128, false), (600, false)] {
+        let one = format!("EXISTS {{ (a){} }}", "-->()".repeat(n));
+        let text = format!("MATCH (a) WHERE {one} OR {one} RETURN a");
+        let sq = standing(&base, &text, UpdatePolicy::Dynamic);
+        assert_eq!(sq.is_maintained(), maintained, "{n}");
+        let mut w = base.branch();
+        w.remove_edge(&ids[0], &ids[1]).unwrap();
+        let next = sq.at(&w.commit("")).unwrap();
+        assert_fresh(&next);
+        let why = next.stats().reason.clone().unwrap_or_default();
+        assert_eq!(why.contains("more than 128 steps"), !maintained, "{why}");
+    }
 }
 
 #[test]
@@ -2950,15 +3200,15 @@ fn full_evaluations_count_their_work() {
     for (text, work) in [
         // The node; then for the predicate the node, the edge and the node behind it.
         (
-            "MATCH (n) WHERE EXISTS { MATCH (n)-->() RETURN n LIMIT 1 } RETURN n, n.k",
+            "MATCH (n) WHERE EXISTS { MATCH (n)-->() WITH n LIMIT 1 RETURN n } RETURN n, n.k",
             1 + 3,
         ),
         (
-            "MATCH (n) WHERE EXISTS { MATCH (n)-[*]->() RETURN n LIMIT 1 } RETURN n, n.k",
+            "MATCH (n) WHERE EXISTS { MATCH (n)-[*]->() WITH n LIMIT 1 RETURN n } RETURN n, n.k",
             1 + 3,
         ),
         (
-            "MATCH (n) WHERE EXISTS { MATCH (m) RETURN m LIMIT 1 } RETURN n, n.k",
+            "MATCH (n) WHERE EXISTS { MATCH (m) WITH m LIMIT 1 RETURN m } RETURN n, n.k",
             1 + 1,
         ),
     ] {
@@ -3674,7 +3924,7 @@ fn a_recomputed_query_keeps_its_result_while_nothing_changes_that_it_reads() {
     let cut = g.commit("");
     for text in [
         "MATCH p = shortestPath((a:Person)-[:KNOWS*]->(b:Person)) WHERE a <> b RETURN a, b, length(p)",
-        "MATCH (a:Person) WHERE NOT EXISTS { MATCH (a)-[:KNOWS]->(b) RETURN DISTINCT b } RETURN a",
+        "MATCH (a:Person) WHERE NOT EXISTS { MATCH (a)-[:KNOWS]->(b) WITH b RETURN b } RETURN a",
     ] {
         for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
             let sq = standing(&base, text, policy);

@@ -1201,6 +1201,14 @@ fn explain_gives_the_plan_of_a_query() {
         start(&plan),
         r#"{"kind":"start","part":"(a)","binds":["a"],"access":"id","lookup":"id = \"a\"","estimate":1,"rows":null,"tried":null,"steps":[]}"#
     );
+    assert_eq!(plan.at("rebuilds"), &Json::Arr(Vec::new()));
+    let alike = format!(
+        r#"{{"op":"query_explain","snapshot":{h},"query":"MATCH (a) RETURN COUNT {{ (b) WHERE b.k = a.k }}"}}"#
+    );
+    assert_eq!(
+        ok(&mut s, &alike).at("rebuilds").to_text(),
+        r#"["(b) in COUNT { (b) WHERE b.k = a.k }"]"#
+    );
     let counted = start(&ok(&mut s, &request(r#","run":true"#)));
     assert!(counted.contains(r#""rows":1,"tried":1"#), "{counted}");
     let e = err(&mut s, &request(r#","run":true,"max_rows":0"#));

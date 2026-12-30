@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -22,6 +23,37 @@ pub(crate) type Neighbor = (u32, (u32, u32));
 
 /// Neighbors of a node in ID order.
 pub(crate) type Walk<'a> = Box<dyn Iterator<Item = Neighbor> + 'a>;
+
+/// The nodes that a number of relationships between those given lead to from `starts`, each once: `arcs` calls the
+/// function that it gets for each node that one relationship leads to, and can end the search. (One within the
+/// least number counts as well, and a relationship may be taken twice: no match is lost.)
+pub(crate) fn reached<E>(
+    starts: Vec<u32>,
+    (min, max): (u64, Option<u64>),
+    mut arcs: impl FnMut(u32, &mut dyn FnMut(u32)) -> Result<(), E>,
+) -> Result<Vec<u32>, E> {
+    let mut seen = HashSet::new();
+    let mut out: Vec<u32> = Vec::new();
+    if min == 0 {
+        out.extend(starts.iter().filter(|v| seen.insert(**v)));
+    }
+    let mut level = starts;
+    let mut hops = 0;
+    while !level.is_empty() && max.is_none_or(|max| hops < max) {
+        hops += 1;
+        let mut next = Vec::new();
+        for v in level {
+            arcs(v, &mut |u| {
+                if seen.insert(u) {
+                    next.push(u);
+                }
+            })?;
+        }
+        out.extend(&next);
+        level = next;
+    }
+    Ok(out)
+}
 
 /// What a statement starts over with, after it has read too much for want of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
