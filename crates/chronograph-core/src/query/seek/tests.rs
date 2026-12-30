@@ -967,7 +967,8 @@ fn the_first_rows_of_a_new_version_do_not_wait_for_the_others() {
         g.add_edge("hub", &id, 1).unwrap();
     }
     let first = |s: &Snapshot, text: &str| {
-        (take(&HANDLES_ORDERED), READ.set(0));
+        take(&HANDLES_ORDERED);
+        READ.set(0);
         let rows = query(s, text, &Params::new()).unwrap().rows;
         let row: Vec<_> = rows[0].iter().map(|x| format!("{x:?}")).collect();
         (row.join(" "), take(&HANDLES_ORDERED), READ.get())

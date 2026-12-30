@@ -45,7 +45,7 @@
 //!   `[x IN list WHERE p | e]`, the quantifiers `all`, `any`, `none` and `single`, and pattern
 //!   predicates, true when the pattern (or query) has a result for the row: `(a)-->(b)` in
 //!   `WHERE` (of a clause, a comprehension or a quantifier) and `exists((a)-->(b))` anywhere
-//!   (both over bound variables only), and `EXISTS { MATCH ... }` subqueries. A pattern
+//!   (both over bound variables only), and `EXISTS { MATCH ... }` and `COUNT { MATCH ... }` subqueries. A pattern
 //!   comprehension `[(a)-->(b) WHERE p | e]` lists `e` for every match. They read the
 //!   variables of the row and of the comprehensions around them.
 //! * **Functions.** `id`, `weight`, `startNode`, `endNode`, `type`, `labels`, `properties`, `keys`,
@@ -96,7 +96,7 @@
 //!   would create what its pattern cannot match, it is an error: a property that is null or NaN or
 //!   holds one of them (they equal nothing, not even themselves), one with two different values, or a
 //!   list `labels` without a label of the pattern. A property of the pattern that uses a degree
-//!   function, a pattern or `EXISTS` is an error whatever the graph, because creating the pattern
+//!   function, a pattern, `EXISTS` or `COUNT { ... }` is an error whatever the graph, because creating the pattern
 //!   can change its value; compute it before the clause or set it with `ON CREATE SET`.
 //! * `SET` (`x.key = v`, `x = map`, `x += map`, `n:Label`) is atomic: every item is evaluated
 //!   for every row on the graph before the clause, then all changes apply at once, so

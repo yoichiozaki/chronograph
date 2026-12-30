@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::analysis::{connections_in, mentioned};
 use super::eval::{Cx, Scope};
-use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment};
+use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment, Wanted};
 use super::matcher::{ClausePlan, Matcher, NamedPath, Step};
 use super::seek;
 use super::store::{EdgeState, Store};
@@ -512,7 +512,8 @@ fn deletable(e: &Expr) -> Deletable {
         | Expr::IsNull(..)
         | Expr::HasLabels(..)
         | Expr::Quantified { .. }
-        | Expr::Exists(..) => Nothing,
+        | Expr::Exists(..)
+        | Expr::Count(..) => Nothing,
         Expr::Collect(_, query) => match query.clauses.last().map(|c| &c.kind) {
             Some(ClauseKind::Return(p)) => deletable(&p.items[0].0),
             _ => Nothing,
@@ -1506,7 +1507,7 @@ pub(crate) fn run(
                 program: Some(program),
             };
             let (end, reached) =
-                super::exec::run_reads(&cx, part, start, rows, &mut results, false)?;
+                super::exec::run_reads(&cx, part, start, rows, &mut results, Wanted::All)?;
             let Some(Op::Write(op)) = part.ops.get(end) else {
                 break;
             };

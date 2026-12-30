@@ -124,8 +124,6 @@ impl ClausePlan<'_> {
     }
 }
 
-/// A neighbor and the edge that leads to it.
-
 /// The trails of a variable-length relationship from one node (no edge twice, none bound
 /// elsewhere in the clause), depth first. The bounds stay 64-bit: a trail uses each edge at most
 /// once, so a minimum above the number of edges matches nothing and a larger maximum changes

@@ -221,11 +221,15 @@ assert every.rows == ((["a", "b", "d"], 2), (["a", "c", "d"], 2))
   variables that are items; the name of any other variable before it is a new variable there.
   Both see the variables of the comprehensions and quantifiers around them:
   `[x IN ns WHERE (x)-->()]`.
+- **Counting**: `COUNT { (a)-->(b) WHERE b.x > 1 }` is how many matches the pattern has for the row, and
+  `COUNT { MATCH ... RETURN ... }` how many rows the clauses give (with `RETURN DISTINCT` the different ones). It is written, reads
+  the variables of the row and may stand like `EXISTS { ... }`. It says the same as `size([(a)-->(b) WHERE b.x > 1 | 1])` without
+  making the list. (`count(...)` with parentheses is the aggregate.)
 - **Pattern comprehensions**: `[(a)-->(b) WHERE b.x > 1 | b.name]` evaluates the pattern for the row, as a subquery does, and
   lists the expression after `|` for its matches, in their order (`[]` without a match). `WHERE` is optional and `|` is not. The
   pattern has at least one relationship, may bring new variables, which exist only between the brackets, and may have a name
   (`[p = (a)-[*]->() | length(p)]`). It may stand wherever an expression may, in another comprehension too. It has no
-  aggregates: aggregate over its list instead (`size([(a)-->(b) | b])`).
+  aggregates: aggregate over its list instead, or count with `COUNT { (a)-->(b) }`.
 
 | Functions | |
 |---|---|
@@ -501,7 +505,7 @@ order.
   something leaves these alone. But it changes how nodes are connected:
   `MERGE (a:A)-[:R {d: out_degree(a)}]->(:B)` would ask for 0, create the relationship, and ask for
   1 the next time. So a property that uses `degree`, `in_degree`, `out_degree`, a pattern predicate,
-  an `EXISTS` subquery or a pattern comprehension is an error before the statement runs, whatever the graph. Compute the
+  an `EXISTS` or `COUNT` subquery or a pattern comprehension is an error before the statement runs, whatever the graph. Compute the
   value before the clause if the statement does not change it, as in
   `MATCH (h:Hub) WITH h, degree(h) AS d MERGE (:Report {hub: id(h), roads: d})`, or set it
   afterwards: `MERGE (a:A)-[r:R]->(:B) ON CREATE SET r.d = out_degree(a)`. A `SET` may change what
@@ -642,7 +646,7 @@ A query that is asked again on every version can be registered once:
 `StandingQuery` whose `at(target)` evaluates only the matches that involve changed elements and
 whose `result` always equals `query` on the version; `changes(other)` and `timeline(versions)`
 list the rows that appeared and disappeared. Every clause that reads is maintained; queries with a
-pattern predicate, an `EXISTS` subquery, a named path, `shortestPath`, `allShortestPaths` or a pattern
+pattern predicate, an `EXISTS` or `COUNT` subquery, a named path, `shortestPath`, `allShortestPaths` or a pattern
 comprehension are evaluated from scratch on every version. See
 [standing queries](standing-queries.md).
 

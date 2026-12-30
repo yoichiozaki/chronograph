@@ -41,7 +41,7 @@ whether a [standing query](standing-queries.md#what-is-maintained) of this text 
 in the way.
 
 The query does not run for this. With `run=True` it does, and each step also says how many rows it gave and
-how many candidates it looked at, as `[15 rows from 30]`. A subquery (`EXISTS` or a pattern comprehension) and a
+how many candidates it looked at, as `[15 rows from 30]`. A subquery (`EXISTS`, `COUNT` or a pattern comprehension) and a
 `SERVICE` say how often they were asked instead. The filter of an `OPTIONAL` in SPARQL counts the matches that it
 accepts, not the rows that stay without one. **A step that looks at many candidates and gives few
 rows is where the time goes.** So is one that gives many rows of which a later step keeps few.
@@ -59,7 +59,7 @@ assert plan.maintained and plan.reason is None
 
 The kinds of steps in Cypher are the clauses `"match"`, `"optional match"`, `"unwind"`, `"with"`, `"return"` and
 `"union"`, and inside them `"start"` and `"expand"` (a node of a pattern, and a relationship with the node behind it),
-`"exists"` and `"collect"` (a pattern comprehension). In SPARQL they are `"triple"`, `"path"` and `"term"` (the parts of
+`"exists"`, `"count"` and `"collect"` (a pattern comprehension). In SPARQL they are `"triple"`, `"path"` and `"term"` (the parts of
 a triple term), `"filter"`, `"join"`, `"optional"`, `"minus"`, `"union"` and its `"branch"`, `"graph"`, `"service"`,
 `"bind"`, `"values"`, `"exists"`, `"group"`, `"order"`, `"distinct"`, `"limit"`, and the form of the query: `"select"`,
 `"ask"`, `"construct"` or `"describe"`.

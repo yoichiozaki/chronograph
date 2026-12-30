@@ -100,6 +100,7 @@ pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
         | Expr::Param(_)
         | Expr::Var(_)
         | Expr::Exists(..)
+        | Expr::Count(..)
         | Expr::Collect(..) => Vec::new(),
         Expr::Prop(x, _)
         | Expr::Neg(x)
@@ -169,7 +170,9 @@ fn with_local<'e, T>(
 fn reads<'e>(e: &'e Expr, imports: &'e [Vec<String>]) -> &'e [String] {
     match e {
         Expr::Var(v) => std::slice::from_ref(v),
-        Expr::Exists(k, _) | Expr::Collect(k, _) => imports.get(k.0).map_or(&[], Vec::as_slice),
+        Expr::Exists(k, _) | Expr::Count(k, _) | Expr::Collect(k, _) => {
+            imports.get(k.0).map_or(&[], Vec::as_slice)
+        }
         _ => &[],
     }
 }
@@ -202,11 +205,12 @@ pub(crate) fn no_aggregates(e: &Expr) -> Result<()> {
 }
 
 /// The first thing in `e` that depends on how the nodes of the graph are connected, or on which
-/// there are: a degree function, `EXISTS` for a subquery or pattern, or a pattern comprehension. All
+/// there are: a degree function, `EXISTS` for a subquery or pattern, `COUNT { ... }` or a pattern comprehension. All
 /// else that an expression can read is in the row or belongs to an element in it.
 pub(crate) fn connections_in(e: &Expr) -> Option<&str> {
     match e {
         Expr::Exists(..) => Some("EXISTS"),
+        Expr::Count(..) => Some("COUNT { ... }"),
         Expr::Collect(..) => Some("a pattern comprehension"),
         Expr::Call { name, .. } if DEGREES.contains(&name.as_str()) => Some(name),
         other => children(other).into_iter().find_map(connections_in),
@@ -219,7 +223,7 @@ pub(crate) fn is_fixed(e: &Expr) -> bool {
     fn walk<'e>(e: &'e Expr, bound: &mut Vec<&'e str>) -> bool {
         match e {
             Expr::Var(v) => bound.contains(&v.as_str()),
-            Expr::Exists(..) | Expr::Collect(..) => false,
+            Expr::Exists(..) | Expr::Count(..) | Expr::Collect(..) => false,
             Expr::Call { name, .. } if is_aggregate(name) => false,
             _ => parts(e)
                 .into_iter()
@@ -288,7 +292,9 @@ impl<'q> Mentioned<'q> {
     fn expr(&mut self, e: &'q Expr) {
         match e {
             Expr::Var(v) => self.name(v),
-            Expr::Exists(_, query) | Expr::Collect(_, query) if self.subqueries => {
+            Expr::Exists(_, query) | Expr::Count(_, query) | Expr::Collect(_, query)
+                if self.subqueries =>
+            {
                 query.clauses.iter().for_each(|c| self.clause(c));
             }
             _ => {
@@ -529,7 +535,7 @@ pub(crate) fn ungrouped<'e>(
             return None;
         }
         match e {
-            Expr::Var(_) | Expr::Exists(..) | Expr::Collect(..) => {
+            Expr::Var(_) | Expr::Exists(..) | Expr::Count(..) | Expr::Collect(..) => {
                 reads(e, imports).iter().find_map(|v| {
                     let v = v.as_str();
                     (!bound.contains(&v)
@@ -665,6 +671,7 @@ fn rewrite(e: &Expr, items: &[(Expr, String)], imports: &[Vec<String>], bound: &
         | Expr::Param(_)
         | Expr::Var(_)
         | Expr::Exists(..)
+        | Expr::Count(..)
         | Expr::Collect(..) => e.clone(),
     }
 }

@@ -3765,6 +3765,84 @@ fn paths_are_values_with_nodes_and_relationships() {
 }
 
 #[test]
+fn count_subqueries_count_what_a_comprehension_lists() {
+    let none = BTreeMap::new();
+    for seed in 0..40 {
+        let snap = random_graph(seed);
+        for (count, list) in [
+            ("COUNT { (a)-->() }", "[(a)-->(b) | b]"),
+            (
+                "count{ MATCH (a)-->(b) WHERE b <> a }",
+                "[(a)-->(b) WHERE b <> a | b]",
+            ),
+            (
+                "COUNT { (a)-->(b)-->(c) WHERE COUNT { (c)-->() } > 1 }",
+                "[(a)-->(b)-->(c) WHERE size([(c)-->(d) | d]) > 1 | c]",
+            ),
+            (
+                "COUNT { MATCH (a)-->(b) RETURN id(b) AS b }",
+                "[(a)-->(b) | b]",
+            ),
+        ] {
+            let text = format!("MATCH (a) RETURN {count} AS n, size({list}) AS m");
+            for row in run(&snap, &text).rows {
+                assert_eq!(row[0], row[1], "seed {seed}: {text}");
+            }
+        }
+        // What the clauses of the subquery leave over is counted, and `count(*)` is as before.
+        let row = &run(
+            &snap,
+            "RETURN COUNT { MATCH (a)-->(b) RETURN DISTINCT b } AS last, \
+             COUNT { MATCH (a) RETURN a ORDER BY id(a) SKIP 1 LIMIT 2 } AS page, \
+             COUNT { MATCH (a) RETURN count(*) AS n } AS one, COUNT { MATCH (a) RETURN a LIMIT 2 } AS two, \
+             count(*) AS rows",
+        )
+        .rows[0];
+        let ends: BTreeSet<_> = arcs(&snap).into_iter().map(|(_, v, _)| v).collect();
+        let nodes = snap.node_count() as i64;
+        let counts = [
+            ends.len() as i64,
+            (nodes - 1).clamp(0, 2),
+            1,
+            nodes.min(2),
+            1,
+        ];
+        assert_eq!(*row, counts.map(Value::Int), "seed {seed}");
+    }
+    let snap = diamond();
+    let text = "MATCH (a) WHERE COUNT { (a)-->() } = 2 RETURN a";
+    assert_eq!(run(&snap, text).rows, [[s("a")]]);
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let plan = explain_with(&snap, text, &none, &options).unwrap();
+    let count = &plan.steps[0].steps[1];
+    assert_eq!(
+        (count.kind, &*count.part, count.rows, count.tried),
+        ("count", "COUNT { (a)-->() }", Some(5), Some(4))
+    );
+    assert!(plan.reason.unwrap().contains("a COUNT subquery"));
+
+    for (text, message) in [
+        ("RETURN COUNT { }", "expected"),
+        (
+            "RETURN COUNT { CREATE (a) }",
+            "cannot appear in a COUNT subquery",
+        ),
+        (
+            "MATCH (a) MERGE (b {k: COUNT { (a)-->() }})",
+            "COUNT { ... }",
+        ),
+        ("RETURN COUNT { (a) WHERE 1 }", "WHERE"),
+        ("RETURN COUNT { MATCH (a) RETURN 1 / 0 }", "zero"),
+    ] {
+        let error = chronograph_core::execute(&mut snap.branch(), text, &none).unwrap_err();
+        assert!(error.to_string().contains(message), "{text}: {error}");
+    }
+}
+
+#[test]
 fn paths_and_comprehensions_refuse_what_they_cannot_be() {
     let (snap, empty) = (diamond(), Graph::directed().commit(""));
     let result = |snap: &Snapshot, text: &str| query(snap, text, &BTreeMap::new());
@@ -3834,6 +3912,8 @@ fn row_limits_count_shortest_paths_and_what_comprehensions_collect() {
             3,
         ),
         ("RETURN [(a)-->(b) | [(c)-[*]->(d) | d]]", 11),
+        ("RETURN COUNT { (a)-->(b) }", 5),
+        ("RETURN COUNT { UNWIND [1, 2, 3] AS x RETURN x }", 3),
         // b, c, d from a; d from b and c.
         ("MATCH shortestPath((a)-[*]->(b)) RETURN 1", 5),
         // Two of them lead from a to d.

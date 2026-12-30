@@ -342,7 +342,8 @@ impl Walk<'_, '_> {
         exprs.reverse();
         let mut seen = HashSet::new();
         while let Some(e) = exprs.pop() {
-            let (Expr::Exists(k, query) | Expr::Collect(k, query)) = e else {
+            let (Expr::Exists(k, query) | Expr::Count(k, query) | Expr::Collect(k, query)) = e
+            else {
                 exprs.extend(parts(e).into_iter().rev().map(|(_, e)| e));
                 continue;
             };
@@ -367,7 +368,10 @@ impl Walk<'_, '_> {
                 if let [only] = &mut steps[..] {
                     steps = std::mem::take(&mut only.steps);
                 }
-                ("exists", format!("EXISTS {{ {part} }}"))
+                match e {
+                    Expr::Count(..) => ("count", format!("COUNT {{ {part} }}")),
+                    _ => ("exists", format!("EXISTS {{ {part} }}")),
+                }
             };
             let asked = self.program.trace.as_ref().map(|t| t.of(&sub.plan, ASKED));
             out.push(PlanStep {

@@ -25,7 +25,8 @@ pub(crate) struct Statement {
     /// Whether the parts are combined with `UNION ALL` (duplicates kept); `false` for `UNION`
     /// and for a single part.
     pub(crate) union_all: bool,
-    /// The subqueries of the expressions, referenced by [`Expr::Exists`] and [`Expr::Collect`].
+    /// The subqueries of the expressions, referenced by [`Expr::Exists`], [`Expr::Count`]
+    /// and [`Expr::Collect`].
     pub(crate) subqueries: Vec<Arc<SingleQuery>>,
     /// What each subquery is.
     pub(crate) kinds: Vec<SubqueryKind>,
@@ -136,6 +137,8 @@ pub(crate) enum Shortest {
 pub(crate) enum SubqueryKind {
     /// `EXISTS { ... }`.
     Exists,
+    /// `COUNT { ... }`.
+    Count,
     /// A pattern as a condition, which cannot introduce variables.
     Predicate,
     /// `[(a)-->(b) WHERE ... | b.name]`: a `MATCH` and a `RETURN` of one value.
@@ -310,6 +313,8 @@ pub(crate) enum Expr {
     /// Whether subquery `n` of the statement has a result (`EXISTS { ... }`, a pattern
     /// predicate or `exists(pattern)`).
     Exists(Nth, Arc<SingleQuery>),
+    /// How many results subquery `n` of the statement has (`COUNT { ... }`).
+    Count(Nth, Arc<SingleQuery>),
     /// The list of what subquery `n` of the statement returns (a pattern comprehension).
     Collect(Nth, Arc<SingleQuery>),
 }
@@ -669,11 +674,11 @@ const WRITE_CLAUSES: [&str; 7] = [
 ];
 
 /// Where a single query appears: on its own (`Top`), as a part of a `UNION`, or as the body of
-/// an `EXISTS` subquery.
+/// an `EXISTS` or `COUNT` subquery.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Context {
     Top,
-    Subquery,
+    Subquery(&'static str),
 }
 
 impl Parser<'_> {
@@ -890,7 +895,7 @@ impl Parser<'_> {
             None => false,
             Some(ClauseKind::Return(_)) => true,
             Some(kind) if kind.writes() => true,
-            Some(_) => context == Context::Subquery,
+            Some(_) => matches!(context, Context::Subquery(_)),
         };
         if complete {
             return Ok(());
@@ -921,9 +926,9 @@ impl Parser<'_> {
 
     /// Refuses the clause `word`, which changes the graph, where it cannot stand.
     fn check_write(&self, word: &str, context: Context) -> Result<()> {
-        let message = if context == Context::Subquery {
+        let message = if let Context::Subquery(what) = context {
             format!(
-                "{} cannot appear in an EXISTS subquery, which only reads the graph",
+                "{} cannot appear in {what} subquery, which only reads the graph",
                 word.to_ascii_uppercase()
             )
         } else if self.read_only {
@@ -1569,7 +1574,8 @@ impl Parser<'_> {
         let n = Nth(self.subqueries.len() - 1);
         match kind {
             SubqueryKind::Comprehension => Expr::Collect(n, query),
-            _ => Expr::Exists(n, query),
+            SubqueryKind::Count => Expr::Count(n, query),
+            SubqueryKind::Exists | SubqueryKind::Predicate => Expr::Exists(n, query),
         }
     }
 
@@ -1639,26 +1645,30 @@ impl Parser<'_> {
         self.subquery(query, SubqueryKind::Predicate)
     }
 
-    /// The body of `EXISTS { ... }` after the opening brace, up to and including the closing
-    /// one: clauses, or patterns with an optional `WHERE`.
-    fn exists_body(&mut self) -> Result<Expr> {
+    /// The body of `EXISTS { ... }` or `COUNT { ... }` after the opening brace, up to and including
+    /// the closing one: clauses, or patterns with an optional `WHERE`.
+    fn subquery_body(&mut self, kind: SubqueryKind) -> Result<Expr> {
         let outer = std::mem::replace(&mut self.in_where, false);
         let query = if self.clause_word().is_some() {
-            self.single_query(Context::Subquery)?
+            let what = match kind {
+                SubqueryKind::Count => "a COUNT",
+                _ => "an EXISTS",
+            };
+            self.single_query(Context::Subquery(what))?
         } else {
             let at = self.pos();
-            let kind = self.match_clause(false)?;
+            let matched = self.match_clause(false)?;
             SingleQuery {
                 clauses: vec![Clause {
                     at,
                     span: self.since(at),
-                    kind,
+                    kind: matched,
                 }],
             }
         };
         self.expect("}")?;
         self.in_where = outer;
-        Ok(self.subquery(query, SubqueryKind::Exists))
+        Ok(self.subquery(query, kind))
     }
 
     /// An expression, one level of nesting deeper than what surrounds it.
@@ -1919,7 +1929,11 @@ impl Parser<'_> {
             Tok::Ident(s) if s.eq_ignore_ascii_case("case") => return self.case_expr(),
             Tok::Ident(s) if s.eq_ignore_ascii_case("exists") && self.sym_at(self.i + 1, "{") => {
                 self.i += 2;
-                return self.exists_body();
+                return self.subquery_body(SubqueryKind::Exists);
+            }
+            Tok::Ident(s) if s.eq_ignore_ascii_case("count") && self.sym_at(self.i + 1, "{") => {
+                self.i += 2;
+                return self.subquery_body(SubqueryKind::Count);
             }
             Tok::Ident(_) if self.sym_at(self.i + 1, "(") => return self.call(),
             Tok::Ident(_) | Tok::Quoted(_) => {
