@@ -6572,6 +6572,97 @@ fn a_parameter_does_not_follow_a_reused_blank_node_label() {
     }
 }
 
+/// The labels are those that new blank nodes get, so another snapshot has them as well.
+#[test]
+fn a_parameter_that_the_workspace_does_not_have_names_no_new_blank_node() {
+    let label = |text: &str| {
+        let quads = rdf::to_dataset(&parse(text, Format::Turtle)).unwrap();
+        quads.quads()[0].subject().clone()
+    };
+    let b = label("[] <urn:p> 1 .");
+    let inner = Term::from_node_id(&format!("<<( {} <urn:p> <urn:o> )>>", b.to_node_id())).unwrap();
+    let options = UpdateOptions {
+        bindings: vec![("b".into(), b.clone()), ("t".into(), inner)],
+        load: Some(sparql::Loader::new(|_| {
+            rdf::parse_dataset("[] <urn:p> 1 .", Format::Turtle, None).map(Document::Dataset)
+        })),
+        ..Default::default()
+    };
+    let new = "INSERT DATA { [] <urn:p> 1 }";
+    for (text, expected) in [
+        (
+            format!("{new}; DELETE DATA {{ ?b <urn:p> 1 }}"),
+            "_:n <urn:p> 1 .",
+        ),
+        (
+            format!("{new}; DELETE WHERE {{ ?b <urn:p> ?o }}"),
+            "_:n <urn:p> 1 .",
+        ),
+        (
+            "LOAD <urn:d>; DELETE DATA { ?b <urn:p> 1 }".into(),
+            "_:n <urn:p> 1 .",
+        ),
+        (
+            format!("{new}; INSERT DATA {{ ?b <urn:q> 2 }}"),
+            "_:n <urn:p> 1 . _:b <urn:q> 2 .",
+        ),
+        (
+            "INSERT DATA { [] <urn:p> 1 . ?b <urn:q> 2 }".into(),
+            "_:n <urn:p> 1 . _:b <urn:q> 2 .",
+        ),
+        (
+            format!("INSERT DATA {{ ?b <urn:q> 2 }}; {new}"),
+            "_:n <urn:p> 1 . _:b <urn:q> 2 .",
+        ),
+        // Once it is there, it is one node for all operations that follow.
+        (
+            format!("INSERT DATA {{ ?b <urn:q> 2 }}; {new}; INSERT DATA {{ ?b <urn:q> 3 }}"),
+            "_:n <urn:p> 1 . _:b <urn:q> 2, 3 .",
+        ),
+        (
+            format!("{new}; INSERT {{ ?b <urn:q> ?x }} WHERE {{ ?x <urn:p> 1 }}"),
+            "_:n <urn:p> 1 . _:b <urn:q> _:n .",
+        ),
+        (
+            format!("{new}; INSERT DATA {{ <urn:s> <urn:q> ?t }}; INSERT DATA {{ ?b <urn:q> 2 }}"),
+            "_:n <urn:p> 1 . <urn:s> <urn:q> <<( _:b <urn:p> <urn:o> )>> . _:b <urn:q> 2 .",
+        ),
+    ] {
+        let mut g = parse("", Format::Turtle).branch();
+        sparql::update(&mut g, &text, &options).unwrap();
+        let expected = parse(expected, Format::Turtle);
+        assert_eq!(
+            g.commit("").content_digest(),
+            expected.content_digest(),
+            "{text}"
+        );
+    }
+    // The label of a blank node that is only inside a triple term, or that attributes stand for, is taken.
+    for (before, blank, after) in [
+        (
+            "<urn:s> <urn:q> <<( _:x <urn:p> <urn:o> )>> .",
+            "SELECT ?b { ?s <urn:q> ?t BIND(SUBJECT(?t) AS ?b) }",
+            "<urn:s> <urn:q> <<( _:x <urn:p> <urn:o> )>> . _:x <urn:r> 2 .",
+        ),
+        (
+            "<urn:a> <urn:p> <urn:b> {| <urn:q> 1 |} .",
+            "SELECT ?b { ?b <urn:q> 1 }",
+            "<urn:a> <urn:p> <urn:b> {| <urn:q> 1 ; <urn:r> 2 |} .",
+        ),
+    ] {
+        let before = parse(before, Format::Turtle);
+        let blank = Term::from_node_id(&select(&before, blank)[0][0]).unwrap();
+        let options = UpdateOptions {
+            bindings: vec![("b".into(), blank)],
+            ..Default::default()
+        };
+        let mut g = before.branch();
+        sparql::update(&mut g, "INSERT DATA { ?b <urn:r> 2 }", &options).unwrap();
+        let after = parse(after, Format::Turtle);
+        assert_eq!(g.commit("").content_digest(), after.content_digest());
+    }
+}
+
 #[test]
 fn update_parameters_do_not_enter_select_subqueries() {
     let mut g = Graph::new_multi(true);

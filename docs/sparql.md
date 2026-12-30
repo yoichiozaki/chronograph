@@ -641,7 +641,9 @@ Unused names are allowed. `BASE`, `PREFIX` and `seed` do not change a parameter'
 
 In `INSERT DATA` and `DELETE DATA` only variables supplied as parameters are allowed. A blank node
 in a parameter, even inside a triple term, refers to the workspace node with that label at the
-start of the request. It stays the same node even if an operation changes its label.
+start of the request. It stays the same node even if an operation changes its label. If the workspace
+has no such node then, it is a node of its own: no blank node that an operation adds, be it for `[]` or from
+a loaded document, is taken for it, whatever label that one gets.
 A parameter can also name a graph, including after `WITH`, `USING` or
 `CREATE GRAPH`. A graph parameter must be an IRI; otherwise the error points to the variable.
 
