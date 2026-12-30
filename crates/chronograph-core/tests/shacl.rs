@@ -1102,6 +1102,30 @@ fn the_conservative_policy_rebuilds_after_removals_the_shapes_read() {
         .unwrap();
     assert_eq!(v3d.mode(), UpdateMode::Incremental);
     assert_eq!(v3d.results(), v3.results());
+    // A union of graphs loses a triple with the last graph that has it, also if the path of commits
+    // moves it before. The smallest triple of the first such commit is the reason.
+    let name = |s: &str, graph: &str| format!("<{0}{s}> <{0}name> \"A\" <{0}{graph}> .\n", ex(""));
+    let mut g = Graph::new_multi(true);
+    let mut step = |quads: String| {
+        rdf::load_into(&mut g, &quads, Format::NQuads, &ParseOptions::default()).unwrap();
+        g.commit("step")
+    };
+    let first = step(name("a", "g1") + &name("b", "g1") + &name("c", "g1"));
+    let moved = step(name("a", "g2") + &name("b", "g1") + &name("c", "g1"));
+    let left = step(name("a", "g2"));
+    let empty = step(String::new());
+    let graphs = Graphs::union([Some(&*ex("g1")), Some(&*ex("g2"))]).unwrap();
+    let v = Validator::build_on(&first, &graphs, &s, UpdatePolicy::Conservative).unwrap();
+    assert_eq!(v.at(&moved).unwrap().mode(), UpdateMode::Incremental);
+    for (to, node) in [(&left, "b"), (&empty, "b")] {
+        let reason = v.at(to).unwrap().stats().reason.clone().unwrap();
+        let expected = format!(
+            "triple <{0}{node}> <{0}name> \"A\" removed in version {1} (",
+            ex(""),
+            left.version_id()
+        );
+        assert!(reason.starts_with(&expected), "{reason}");
+    }
 }
 
 #[test]

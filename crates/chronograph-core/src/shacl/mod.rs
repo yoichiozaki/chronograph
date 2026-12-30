@@ -184,7 +184,7 @@ use crate::once::Once;
 use crate::ontology::Reasoner;
 use crate::rdf::blank::{Labels, Origin, Shared};
 use crate::rdf::check::is_triple;
-use crate::rdf::graphs::Held;
+use crate::rdf::graphs::first_loss;
 use crate::rdf::{self, Dataset, Format, Graphs, RDF_TYPE, RdfView};
 use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
@@ -937,9 +937,7 @@ fn first_removal(
     graphs: &Graphs,
 ) -> Option<String> {
     let names = target.names();
-    let mut held = Held::new(old, graphs);
-    path.iter().find_map(|meta| {
-        held.follow(meta);
+    first_loss(old, path, graphs, |meta, held| {
         let removed = meta.delta.edge_attrs().iter().filter_map(|ch| {
             cancel::poll();
             if ch.before.is_none() || ch.after.is_some() {

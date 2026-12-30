@@ -153,18 +153,29 @@ pub(crate) struct Held<'a> {
     kept: HashMap<(Handle, Handle), BTreeSet<Arc<str>>>,
 }
 
-impl<'a> Held<'a> {
-    pub(crate) fn new(old: &'a Snapshot, graphs: &'a Graphs) -> Self {
-        Held {
-            graphs,
-            old,
-            now: HashMap::new(),
-            kept: HashMap::new(),
-        }
-    }
+/// The first `loss` that a commit on `path`, which starts at `old`, has. It is asked with the triples
+/// that the graphs have all the same.
+pub(crate) fn first_loss<T>(
+    old: &Snapshot,
+    path: &[&VersionMeta],
+    graphs: &Graphs,
+    mut loss: impl FnMut(&VersionMeta, &Held<'_>) -> Option<T>,
+) -> Option<T> {
+    let mut held = Held {
+        graphs,
+        old,
+        now: HashMap::new(),
+        kept: HashMap::new(),
+    };
+    path.iter().find_map(|meta| {
+        held.follow(meta);
+        loss(meta, &held)
+    })
+}
 
+impl Held<'_> {
     /// Follows a commit.
-    pub(crate) fn follow(&mut self, meta: &VersionMeta) {
+    fn follow(&mut self, meta: &VersionMeta) {
         self.kept.clear();
         let is_union = self.graphs.len() > 1;
         if !is_union {
