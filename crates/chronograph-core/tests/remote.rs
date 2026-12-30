@@ -525,7 +525,8 @@ fn a_child_process_does_not_keep_a_connection_open() {
     let tmp = TempDir::new();
     let (server, _, _) = serve(&tmp, None);
     let mut stream = TcpStream::connect(server.local_addr()).unwrap();
-    let head = "POST /objects/has HTTP/1.1\r\nContent-Length: 65\r\nExpect: 100-continue\r\n\r\n";
+    let head = "POST /objects/has HTTP/1.1\r\nConnection: close\r\nContent-Length: 65\r\n\
+                Expect: 100-continue\r\n\r\n";
     stream.write_all(head.as_bytes()).unwrap();
     let mut go_ahead = [0; "HTTP/1.1 100 Continue\r\n\r\n".len()];
     stream.read_exact(&mut go_ahead).unwrap();
@@ -591,7 +592,7 @@ fn malformed_and_hostile_requests_are_rejected() {
     let other_server = RepositoryServer::start(other, "127.0.0.1:0", None).unwrap();
     let mut stream = TcpStream::connect(other_server.local_addr()).unwrap();
     stream
-        .write_all(format!("GET /objects/{child} HTTP/1.1\r\n\r\n").as_bytes())
+        .write_all(format!("GET /objects/{child} HTTP/1.1\r\nConnection: close\r\n\r\n").as_bytes())
         .unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).unwrap();
@@ -1678,7 +1679,7 @@ fn bodies_are_checked_before_they_are_read() {
     assert_eq!(status, 405);
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
-        .write_all(b"DELETE /refs HTTP/1.1\r\nAuthorization: Bearer k\r\n\r\n")
+        .write_all(b"DELETE /refs HTTP/1.1\r\nConnection: close\r\nAuthorization: Bearer k\r\n\r\n")
         .unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
@@ -1712,6 +1713,316 @@ fn bodies_are_checked_before_they_are_read() {
         .unwrap();
     assert!(line(&mut stream).starts_with("HTTP/1.1 401 "));
     server.stop();
+}
+
+/// Sends `request` and reads one answer, after which the connection may go on: its head and its body.
+fn ask(stream: &mut TcpStream, request: &str) -> (String, String) {
+    stream.write_all(request.as_bytes()).unwrap();
+    next_answer(stream)
+}
+
+fn next_answer(stream: &mut TcpStream) -> (String, String) {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        let next = line(stream);
+        assert!(!next.is_empty(), "the end after {head:?}");
+        head.push_str(&next);
+    }
+    let length = head.split("Content-Length: ").nth(1).unwrap();
+    let mut body = vec![0; length.lines().next().unwrap().parse().unwrap()];
+    stream.read_exact(&mut body).unwrap();
+    (head, String::from_utf8(body).unwrap())
+}
+
+/// Whether the other side has closed the connection, without a further answer.
+fn is_over(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    match stream.read(&mut [0]) {
+        Ok(bytes) => bytes == 0,
+        Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+    }
+}
+
+#[test]
+fn a_connection_takes_request_after_request() {
+    let tmp = TempDir::new();
+    let (server, _, v1) = serve(&tmp, None);
+    let connect = || TcpStream::connect(server.local_addr()).unwrap();
+    let mut stream = connect();
+    let keeps = |head: &str| {
+        let keeps = head.contains("\r\nConnection: keep-alive\r\n");
+        assert_ne!(keeps, head.contains("\r\nConnection: close\r\n"), "{head}");
+        keeps
+    };
+    let has = format!("POST /objects/has HTTP/1.1\r\nContent-Length: 65\r\n\r\n{v1}\n");
+    let get = "GET /refs/main HTTP/1.1\r\n\r\n";
+    for (request, status, body) in [
+        (get, "200", v1.to_string()),
+        (has.as_str(), "200", "1".into()),
+        ("DELETE /refs HTTP/1.1\r\n\r\n", "405", String::new()),
+        ("GET /refs/none HTTP/1.1\r\n\r\n", "404", String::new()),
+        (get, "200", v1.to_string()),
+    ] {
+        let (head, got) = ask(&mut stream, request);
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        assert!(got.starts_with(&body), "{got}");
+        assert!(keeps(&head), "{head}");
+    }
+    // Two requests that arrive together.
+    assert!(keeps(&ask(&mut stream, &format!("{get}{has}")).0));
+    assert_eq!(next_answer(&mut stream).1.trim(), "1");
+    // The client says that this is the last one.
+    let last = "GET /refs/main HTTP/1.1\r\nConnection: x, Close\r\n\r\n";
+    let (head, body) = ask(&mut stream, last);
+    assert_eq!((keeps(&head), body.trim()), (false, &*v1.to_string()));
+    assert!(is_over(&mut stream));
+    // Neither do old clients send another one, nor is there a next one after a body that was not read.
+    for last in [
+        "GET /refs/main HTTP/1.0\r\n\r\n",
+        "GET /refs/main HTTP/1.1\r\nContent-Length: 9999\r\n\r\n",
+        "GET /nowhere HTTP/1.1\r\nContent-Length: 5\r\n\r\n",
+        "GARBAGE\r\n\r\n",
+    ] {
+        let mut stream = connect();
+        assert!(!keeps(&ask(&mut stream, last).0), "{last}");
+        assert!(is_over(&mut stream), "{last}");
+    }
+    server.stop();
+}
+
+#[test]
+fn idle_clients_make_room_for_others() {
+    let tmp = TempDir::new();
+    let (server, remote, v1) = serve(&tmp, None);
+    let get = "GET /refs/main HTTP/1.1\r\n\r\n";
+    let mut idle: Vec<_> = (0..64)
+        .map(|_| {
+            let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+            ask(&mut stream, get);
+            stream
+        })
+        .collect();
+    // The first one has been used again, so the second one has been idle for longest.
+    std::thread::sleep(Duration::from_millis(50));
+    ask(&mut idle[0], get);
+    std::thread::sleep(Duration::from_millis(50));
+    let begun = std::time::Instant::now();
+    assert_eq!(remote.remote_ref("main").unwrap(), Some(v1));
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    assert!(is_over(&mut idle[1]));
+    for i in (0..64).filter(|&i| i != 1) {
+        assert!(ask(&mut idle[i], get).1.starts_with(&v1.to_string()));
+    }
+    server.stop();
+}
+
+#[test]
+fn idle_connections_end_with_the_server() {
+    for drains in [false, true] {
+        let tmp = TempDir::new();
+        let (server, _, _) = serve(&tmp, None);
+        let mut idle = TcpStream::connect(server.local_addr()).unwrap();
+        ask(&mut idle, "GET /refs/main HTTP/1.1\r\n\r\n");
+        if drains {
+            assert!(server.drain(Duration::from_secs(60)));
+        } else {
+            server.stop();
+        }
+        // (Otherwise it would end after 15 seconds.)
+        assert!(is_over(&mut idle), "drain: {drains}");
+    }
+}
+
+/// The answer of a server that takes further requests.
+fn answer_and_stay(stream: &mut TcpStream, body: &str) {
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+    stream.write_all((head + body).as_bytes()).unwrap();
+}
+
+/// A server may close an idle connection at any moment. The next request comes again on a new one, and
+/// that is no attempt.
+#[test]
+fn a_connection_that_ends_while_it_is_idle_does_no_harm() {
+    let id = CommitId::from_str(&"9a".repeat(32)).unwrap();
+    let upload = [(id, vec![0; 8 << 20])];
+    let small =
+        |remote: &RemoteRepository| remote.remote_ref("main").map(|found| found == Some(id));
+    let large = |remote: &RemoteRepository| remote.remote_write(&upload).map(|()| true);
+    type Request<'a> = &'a dyn Fn(&RemoteRepository) -> Result<bool, Error>;
+    let requests: [(&str, Request<'_>); 2] = [("small", &small), ("large", &large)];
+    for (size, request) in requests {
+        for moment in ["before", "at the head", "in the body", "after"] {
+            // The first connection answers one request, the next four none at all.
+            let (closed, is_closed) = std::sync::mpsc::channel();
+            let (url, done) = mock(6, move |i, s| {
+                let mut head = head_of(s);
+                if i == 0 {
+                    answer_and_stay(s, &id.to_string());
+                    if moment == "before" {
+                        s.shutdown(std::net::Shutdown::Both).unwrap();
+                        closed.send(()).unwrap();
+                        return head;
+                    }
+                    closed.send(()).unwrap();
+                    if moment == "at the head" {
+                        s.read_exact(&mut [0; 9]).unwrap();
+                        return head;
+                    }
+                    head = head_of(s);
+                    if size == "large" {
+                        s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                        let taken = if moment == "after" { 8 << 20 } else { 1 << 20 };
+                        s.read_exact(&mut vec![0; taken]).unwrap();
+                    }
+                } else if i == 5 {
+                    if size == "large" {
+                        s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                        drain_body(s, &head);
+                    }
+                    reply(s, "200 OK", &id.to_string());
+                }
+                head
+            });
+            let remote = RemoteRepository::new(&url).unwrap();
+            assert!(small(&remote).unwrap());
+            is_closed.recv().unwrap();
+            assert!(request(&remote).unwrap(), "{size}, {moment}");
+            let heads = done.join().unwrap();
+            assert!(heads[1..].iter().all(|head| head == &heads[1]), "{heads:?}");
+        }
+    }
+}
+
+/// What a server says before it is asked, or something that is left of an answer, would be taken for the
+/// answer to the next request.
+#[test]
+fn connections_are_kept_only_after_a_complete_answer() {
+    let id = CommitId::from_str(&"9a".repeat(32)).unwrap();
+    let body = id.to_string();
+    let long = "x".repeat(70_000);
+    let good = "HTTP/1.1 200 OK\r\nContent-Length: 64\r\n";
+    for (answer, keeps) in [
+        (format!("{good}\r\n{body}"), true),
+        (format!("{good}Connection: keep-alive\r\n\r\n{body}"), true),
+        (
+            "HTTP/1.1 404 No\r\nContent-Length: 11\r\n\r\nRefNotFound".into(),
+            true,
+        ),
+        (
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n{body}\r\n0\r\n\r\n"
+            ),
+            true,
+        ),
+        (format!("{good}Connection: x, Close\r\n\r\n{body}"), false),
+        (
+            format!("HTTP/1.0 200 OK\r\nContent-Length: 64\r\n\r\n{body}"),
+            false,
+        ),
+        (format!("{good}\r\n{body}HTTP/1.1 200 OK\r\n"), false),
+        (
+            format!("HTTP/1.1 500 No\r\nContent-Length: 70000\r\n\r\n{long}"),
+            false,
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\n".into(),
+            false,
+        ),
+    ] {
+        let sent = answer.clone();
+        let (url, done) = mock(1, move |_, s| {
+            head_of(s);
+            s.write_all(sent.as_bytes()).unwrap();
+            let next = try_head_of(s);
+            if !next.is_empty() {
+                reply(s, "404 Not Found", "RefNotFound");
+            }
+            next
+        });
+        let remote = RemoteRepository::new(&url).unwrap();
+        let _ = remote.remote_ref("main");
+        // Clones share the connection.
+        let same = remote.clone().with_token("t").unwrap();
+        if keeps {
+            assert_eq!(same.remote_ref("other").unwrap(), None, "{answer}");
+        }
+        let next = done.join().unwrap().remove(0);
+        assert_eq!(next.contains("/refs/other"), keeps, "{answer}");
+    }
+}
+
+/// [`head_of`], nothing if the client closes the connection, also with a reset.
+fn try_head_of(stream: &mut TcpStream) -> String {
+    match stream.peek(&mut [0]) {
+        Ok(1) => head_of(stream),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn requests_say_who_sends_them_and_what_they_read() {
+    let (url, done) = mock(1, |_, s| {
+        let head = head_of(s);
+        reply(s, "404 Not Found", "RefNotFound");
+        head
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    assert_eq!(remote.remote_ref("main").unwrap(), None);
+    let head = done.join().unwrap().remove(0);
+    let agent = format!(
+        "\r\nUser-Agent: chronograph/{}\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(head.contains(&agent), "{head}");
+    assert!(head.contains("\r\nAccept-Encoding: identity\r\n"), "{head}");
+}
+
+#[test]
+fn redirections_and_encodings_are_named() {
+    let page = "Content-Length: 14\r\n\r\n<html>\n<head>\n";
+    for (head, expected) in [
+        (
+            "301 Moved Permanently\r\nLocation: https://b.example/x\r\n",
+            "HTTP 301: the server refers to \"https://b.example/x\"",
+        ),
+        ("302 Found\r\nlocation: /login\r\n", "\"/login\""),
+        ("307 T\r\nLocation: a\u{1b}[2J\r\n", "\"a\\u{1b}[2J\""),
+        (
+            "308 P\r\nContent-Encoding: gzip\r\nLocation: /b\r\n",
+            "\"/b\"",
+        ),
+        ("302 Found\r\n", "HTTP 302: <html>"),
+        ("304 Not Modified\r\nLocation: /b\r\n", "HTTP 304"),
+        (
+            "200 OK\r\nContent-Encoding: gzip\r\n",
+            "HTTP 200: the answer has the Content-Encoding \"gzip\"",
+        ),
+        (
+            "502 Bad Gateway\r\nContent-Encoding: br\r\n",
+            "HTTP 502: the answer has the Content-Encoding \"br\"",
+        ),
+    ] {
+        let error = answer(1, format!("HTTP/1.1 {head}{page}"))
+            .remote_refs()
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Io { message, .. } if message.contains(expected)),
+            "{head}: {error:?}"
+        );
+    }
+    let id = "9a".repeat(32);
+    let plain =
+        format!("HTTP/1.1 200 OK\r\nContent-Encoding: Identity\r\nContent-Length: 64\r\n\r\n{id}");
+    assert_eq!(
+        answer(1, plain)
+            .remote_ref("main")
+            .unwrap()
+            .unwrap()
+            .to_string(),
+        id
+    );
 }
 
 #[test]
@@ -1935,7 +2246,7 @@ fn https_goes_over_the_connections_of_a_connector() {
     };
     // The proxy that would take the prefix away is missing here.
     let url = url.trim_end_matches("/team");
-    let (remote, _) = through(url, 0, io::ErrorKind::Other);
+    let (remote, connections) = through(url, 0, io::ErrorKind::Other);
     let remote = remote.unwrap();
     assert_eq!(remote.url(), url);
     let copy = Repository::clone_from(&remote, tmp.join("copy")).unwrap();
@@ -1948,6 +2259,8 @@ fn https_goes_over_the_connections_of_a_connector() {
         }
     });
     assert_eq!(copy.push(&remote, "main").unwrap(), big);
+    assert_eq!(copy.pull(&remote.clone(), "main").unwrap(), big);
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
 
     // A connection that breaks during the handshake is worth another attempt, a refusal is not.
     let (remote, attempts) = through(url, 2, io::ErrorKind::ConnectionReset);
@@ -2212,6 +2525,7 @@ fn servers_that_do_not_know_merges_can_be_read() {
             let body = drain_body(client, &head);
             let lines = head.split_inclusive("\r\n");
             let kept: String = lines.filter(|l| !l.starts_with("Chronograph-")).collect();
+            let kept = kept.replacen("\r\n", "\r\nConnection: close\r\n", 1);
             let mut server = TcpStream::connect(address).unwrap();
             server
                 .write_all(&[kept.as_bytes(), &body].concat())

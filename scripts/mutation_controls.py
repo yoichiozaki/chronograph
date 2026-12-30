@@ -834,8 +834,8 @@ MUTATIONS = [
     Mutation(
         "every read of an answer gets the whole waiting time (a server that trickles holds its client)",
         REMOTE_PACED,
-        "        let left = self.left()?;\n        let bytes = if self.polls || cancel::watched() {\n",
-        "        let left = self.wait;\n        let bytes = if self.polls || cancel::watched() {\n",
+        "        let left = self.left()?;\n        let bytes = if cancel::watched() {\n",
+        "        let left = self.wait;\n        let bytes = if cancel::watched() {\n",
         "servers_that_stall_are_given_up",
         target="remote",
     ),

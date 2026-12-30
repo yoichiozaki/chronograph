@@ -1,6 +1,6 @@
 //! Connections on which neither side waits without end for the other.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,8 +26,6 @@ pub(super) struct Paced<C> {
     wait: Duration,
     /// Whether bytes earn time; without it, everything has to be over within `wait`.
     earns: bool,
-    /// Whether reads ask again and again on every thread.
-    polls: bool,
     /// When the peer is given up (`None`: later than an `Instant` can tell).
     deadline: Option<Instant>,
 }
@@ -38,7 +36,6 @@ impl<C: Connection> Paced<C> {
             connection,
             wait,
             earns: true,
-            polls: false,
             deadline: None,
         };
         paced.grant(wait, true);
@@ -64,9 +61,28 @@ impl<C: Connection> Paced<C> {
         }
     }
 
+    /// Reads what arrives within `wait` (no bytes at the end of the stream); `None` if nothing does.
+    /// That is normal, and the connection goes on. So it is asked again and again on every thread
+    /// (see [`Paced`]). The connection needs a new waiting time afterwards.
+    pub(super) fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        wait: Duration,
+    ) -> io::Result<Option<usize>> {
+        self.grant(wait, false);
+        match self.when_ready(|connection| connection.read(buf)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Calls `f`, which reads from the connection or writes to it, until the connection is ready for
     /// that.
-    fn when_ready(&mut self, mut f: impl FnMut(&mut C) -> io::Result<usize>) -> io::Result<usize> {
+    pub(super) fn when_ready(
+        &mut self,
+        mut f: impl FnMut(&mut C) -> io::Result<usize>,
+    ) -> io::Result<usize> {
         self.connection.set_wait(Duration::ZERO)?;
         let begin = Instant::now();
         loop {
@@ -118,7 +134,7 @@ fn is_early(e: &io::Error) -> bool {
 impl<C: Connection> Read for Paced<C> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let left = self.left()?;
-        let bytes = if self.polls || cancel::watched() {
+        let bytes = if cancel::watched() {
             self.when_ready(|connection| connection.read(buf))?
         } else {
             self.connection.set_wait(left)?;
@@ -154,27 +170,5 @@ impl<C: Connection> Write for Paced<C> {
             in_time(self.connection.flush().map(|()| 0))?;
         }
         Ok(())
-    }
-}
-
-/// Whether data (or the end of the stream) arrives on `reader` within `wait`, which keeps it for the
-/// next read. The reader needs a new waiting time afterwards.
-pub(super) fn readable_within<C: Connection>(
-    reader: &mut BufReader<Paced<C>>,
-    wait: Duration,
-) -> io::Result<bool> {
-    if !reader.buffer().is_empty() {
-        return Ok(true);
-    }
-    reader.get_mut().grant(wait, false);
-    // It is normal that nothing comes, and the connection goes on. So it is asked again and again on
-    // every thread (see [`Paced`]).
-    reader.get_mut().polls = true;
-    let outcome = reader.fill_buf().map(drop);
-    reader.get_mut().polls = false;
-    match outcome {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(false),
-        Err(e) => Err(e),
     }
 }

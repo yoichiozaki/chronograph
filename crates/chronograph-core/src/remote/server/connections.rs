@@ -15,7 +15,7 @@ use super::super::framing::{check_token, io_err};
 use super::super::paced::{PAUSE, Paced};
 use super::http::{Reply, respond};
 use super::options::{Check, Kept, ServerOptions, credential};
-use super::protocol::handle;
+use super::protocol::{Handled, handle};
 use crate::cancel;
 use crate::error::{Error, Result};
 use crate::repo::Repository;
@@ -23,7 +23,7 @@ use crate::repo::Repository;
 #[cfg(doc)]
 use crate::RemoteRepository;
 
-/// Connections served at the same time; further ones get `503`.
+/// Connections served at the same time; further ones get `503`, unless one of these is idle.
 const MAX_CONNECTIONS: usize = 64;
 /// How long the server waits for a client that stalls while it sends a body or takes a reply (see
 /// [`Paced`]).
@@ -31,6 +31,12 @@ pub(super) const SERVER_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_millis(500)
 } else {
     Duration::from_secs(60)
+};
+/// How long a connection waits for its next request.
+const IDLE_TIME: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(15)
 };
 /// Time a client has to send the request line and headers.
 const HEAD_DEADLINE: Duration = Duration::from_secs(30);
@@ -56,16 +62,54 @@ pub(in crate::remote) struct Shared {
     /// Set by [`RepositoryServer::drain`]: requests not yet executing are refused.
     draining: AtomicBool,
     connections: Mutex<Connections>,
-    /// Notified whenever a connection ends.
+    /// Notified whenever a connection ends or becomes idle.
     ended: Condvar,
 }
 
-/// The connections being served: a handle to cut each one short and whether it is executing
-/// its request.
+/// The connections being served.
 #[derive(Default)]
 pub(in crate::remote) struct Connections {
-    pub(in crate::remote) open: HashMap<u64, (Option<TcpStream>, bool)>,
+    pub(in crate::remote) open: HashMap<u64, Open>,
     next: u64,
+}
+
+pub(in crate::remote) struct Open {
+    /// A handle to cut the connection short.
+    pub(in crate::remote) stream: Option<TcpStream>,
+    pub(in crate::remote) state: State,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::remote) enum State {
+    /// A request arrives, or the first one is awaited.
+    Reading,
+    /// A request is executed or answered.
+    Executing,
+    /// The next request is awaited, since then.
+    Idle(Instant),
+}
+
+impl Open {
+    /// Ends the connection for both sides. That wakes a blocked read on POSIX; Windows leaves it
+    /// blocked until its deadline, but nothing blocks on an idle connection.
+    fn cut(&self) {
+        if let Some(stream) = &self.stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+impl Connections {
+    /// Cuts the connection that has been idle for longest, whose place is free then.
+    fn evict(&mut self) {
+        let idle = self.open.iter().filter_map(|(&id, open)| match open.state {
+            State::Idle(since) => Some((since, id)),
+            _ => None,
+        });
+        if let Some(open) = idle.min().and_then(|(_, id)| self.open.remove(&id)) {
+            open.cut();
+        }
+    }
 }
 
 pub(in crate::remote) struct Connection {
@@ -87,15 +131,22 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Registers a new connection; `None` if the server is full.
+    /// Registers a new connection, in the place of an idle one if need be; `None` if the server is full.
     pub(in crate::remote) fn open(self: &Arc<Self>, stream: &TcpStream) -> Option<Connection> {
         let mut c = self.connections();
+        if c.open.len() >= MAX_CONNECTIONS {
+            c.evict();
+        }
         if c.open.len() >= MAX_CONNECTIONS {
             return None;
         }
         let id = c.next;
         c.next += 1;
-        c.open.insert(id, (stream.try_clone().ok(), false));
+        let open = Open {
+            stream: stream.try_clone().ok(),
+            state: State::Reading,
+        };
+        c.open.insert(id, open);
         Some(Connection {
             shared: Arc::clone(self),
             id,
@@ -109,14 +160,47 @@ impl Shared {
             return false;
         }
         if let Some(entry) = c.open.get_mut(&id) {
-            entry.1 = true;
+            entry.state = State::Executing;
         }
         true
+    }
+
+    /// Whether no further request is taken.
+    fn ends(&self) -> bool {
+        self.stop.load(Ordering::SeqCst) || self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Marks connection `id` as waiting for its next request, unless it has to end.
+    fn rest(&self, id: u64) -> bool {
+        let mut c = self.connections();
+        let ends = self.ends();
+        match c.open.get_mut(&id) {
+            // (Without a handle, nothing could cut it short.)
+            Some(entry) if !ends && entry.stream.is_some() => {
+                entry.state = State::Idle(Instant::now());
+                self.ended.notify_all();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Marks connection `id` as reading its next request, unless it has been cut meanwhile.
+    fn resume(&self, id: u64) -> bool {
+        let mut c = self.connections();
+        let ends = self.ends();
+        match c.open.get_mut(&id) {
+            Some(entry) if !ends => {
+                entry.state = State::Reading;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
 /// Serves a [`Repository`] over HTTP to [`RemoteRepository`] clients (see the module
-/// documentation for the protocol and its limits). Each connection runs on its own thread; the
+/// documentation for the protocol and its limits). Each connection has its own thread; the
 /// repository's own locking keeps concurrent pushes from clients and local processes safe.
 /// Stops when dropped.
 pub struct RepositoryServer {
@@ -246,7 +330,8 @@ impl RepositoryServer {
         format!("http://{}", reachable(self.addr))
     }
 
-    /// Stops accepting connections; requests in progress complete on their own threads. Returns
+    /// Stops accepting connections and closes the idle ones; requests in progress complete on their own
+    /// threads, and their connections end with the answer. Returns
     /// once the accepting thread has ended and the port is released (unless the server cannot
     /// reach its own address, in which case the thread ends at its next connection). See
     /// [`RepositoryServer::drain`] to wait for the requests in progress.
@@ -256,8 +341,7 @@ impl RepositoryServer {
 
     /// Stops gracefully, for example before a serving process exits: stops accepting
     /// connections like [`RepositoryServer::stop`], refuses the requests that are not being
-    /// executed yet (nothing was done for them, and clients retry; idle connections are closed
-    /// where the platform allows, and are not waited for), and waits up to `timeout` for the
+    /// executed yet (nothing was done for them, and clients retry), and waits up to `timeout` for the
     /// requests being executed to complete, their replies, ref updates and the release of their
     /// lock files included. Returns whether they all completed in time. If the wait is cancelled
     /// ([`crate::cancel`]), the server is stopped all the same.
@@ -266,14 +350,10 @@ impl RepositoryServer {
         let deadline = Instant::now().checked_add(timeout);
         let mut c = self.shared.connections();
         self.shared.draining.store(true, Ordering::SeqCst);
-        for (stream, executing) in c.open.values() {
-            if let (Some(stream), false) = (stream, executing) {
-                // Wakes a blocked read on POSIX; Windows leaves it blocked until its deadline,
-                // which is harmless, as such a connection can no longer execute anything.
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        }
-        while c.open.values().any(|&(_, executing)| executing) {
+        let executes = |open: &Open| open.state == State::Executing;
+        // (None of them can execute anything any more.)
+        c.open.values().filter(|o| !executes(o)).for_each(Open::cut);
+        while c.open.values().any(executes) {
             let left = deadline.map_or(PAUSE, |deadline| {
                 deadline.saturating_duration_since(Instant::now())
             });
@@ -298,6 +378,11 @@ impl RepositoryServer {
 
     fn shutdown(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        for open in self.shared.connections().open.values() {
+            if matches!(open.state, State::Idle(_)) {
+                open.cut();
+            }
+        }
         if let Some(acceptor) = self.acceptor.take() {
             // Wake the blocking accept so that it sees the flag. If the server cannot be
             // reached (a firewall, say), the thread ends at its next connection instead of
@@ -347,6 +432,7 @@ fn refuse_busy(stream: &TcpStream) {
         stream,
         "GET",
         Reply::text(503, "Busy\ntoo many connections"),
+        false,
         Duration::from_secs(1),
     );
     let _ = stream.shutdown(Shutdown::Write);
@@ -365,9 +451,23 @@ fn refuse_busy(stream: &TcpStream) {
 fn serve_connection(stream: &TcpStream, shared: &Shared, id: u64) {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(Paced::new(stream, HEAD_DEADLINE));
-    reader.get_mut().grant(HEAD_DEADLINE, false);
-    let (method, reply, read_all) = handle(stream, &mut reader, shared, id);
-    let _ = respond(stream, &method, reply, SERVER_TIMEOUT);
+    let read_all = loop {
+        reader.get_mut().grant(HEAD_DEADLINE, false);
+        let Handled {
+            method,
+            reply,
+            read_all,
+            keeps,
+        } = handle(stream, &mut reader, shared, id);
+        let keeps = keeps && !shared.ends();
+        let sent = respond(stream, &method, reply, keeps, SERVER_TIMEOUT);
+        if !keeps || sent.is_err() || !shared.rest(id) {
+            break read_all;
+        }
+        if !next_request(&mut reader) || !shared.resume(id) {
+            break true;
+        }
+    };
     // To close the socket is not enough: on Windows a child process inherits what `accept` returns, whoever starts
     // one meanwhile, and the connection would stay open for as long as that runs.
     let _ = stream.shutdown(Shutdown::Write);
@@ -375,6 +475,18 @@ fn serve_connection(stream: &TcpStream, shared: &Shared, id: u64) {
         reader.get_mut().grant(LINGER_TIME, false);
         linger(&mut reader);
     }
+}
+
+/// Waits for the next request on an idle connection. It is asked again and again, because on Windows
+/// nothing wakes a blocked read when the connection is cut.
+fn next_request(reader: &mut BufReader<Paced<&TcpStream>>) -> bool {
+    if !reader.buffer().is_empty() {
+        return true;
+    }
+    let connection = reader.get_mut();
+    connection.grant(IDLE_TIME, false);
+    let arrived = connection.when_ready(|stream| stream.peek(&mut [0]));
+    arrived.is_ok_and(|bytes| bytes > 0)
 }
 
 /// Discards what the client still sends (bounded by the reader's deadline and

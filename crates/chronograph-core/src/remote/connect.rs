@@ -6,8 +6,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// Opens the connections of a [`RemoteRepository`](super::RemoteRepository), for example with TLS (see
-/// [`with_connector`](super::RemoteRepository::with_connector)). Every request has a connection of its
-/// own.
+/// [`with_connector`](super::RemoteRepository::with_connector)). One connection carries request after
+/// request, as long as the server keeps it open and no more than 10 seconds pass between them.
 pub trait Connector: Send + Sync {
     /// A connection to `host` and `port` that is ready for the request: with TLS, after the handshake
     /// and with the certificate and its name checked. The client sends nothing before it is there, and

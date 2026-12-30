@@ -5,7 +5,9 @@
 //!
 //! # Protocol
 //!
-//! HTTP/1.1, one request per connection. The bodies of requests and of the server's answers have a
+//! HTTP/1.1, with one request after the other on a connection. The server closes one that is idle for
+//! 15 seconds or whose place another client needs, and a client uses one again within 10 seconds, or
+//! opens another one. The bodies of requests and of the server's answers have a
 //! `Content-Length` (clients also take chunked answers and ones that end with the connection,
 //! because a proxy may turn one into the other):
 //!

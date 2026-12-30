@@ -1,22 +1,23 @@
 //! The client: a repository served elsewhere as a [`Remote`].
 
 use std::fmt;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Ipv6Addr;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::thread;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use std::{process, thread};
 
 #[cfg(doc)]
 use super::RepositoryServer;
 use super::connect::{Connection, Connector, TcpConnector};
 use super::framing::{
     FORMAT_HEADER, Framing, MAX_BODY, MAX_LINE, check_token, frames, id_lines, io_err, is_interim,
-    parse_chain, parse_page, put_frame, read_framed, read_headers, read_line, skip_headers, wire,
+    parse_chain, parse_page, put_frame, read_framed, read_line, read_response_headers, says_close,
+    skip_headers, wire,
 };
-use super::paced::{PAUSE, Paced, TOO_SLOW, readable_within};
+use super::paced::{PAUSE, Paced, TOO_SLOW};
 use crate::cancel;
 use crate::error::{Error, Result};
 #[cfg(doc)]
@@ -40,12 +41,24 @@ const MAX_ERROR_REPLY: u64 = 1 << 16;
 /// Attempts of a request that the server turned away as busy, or whose connection broke before
 /// the response was complete, with doubling pauses from 50 ms.
 const RETRY_ATTEMPTS: u32 = 5;
+/// How long a connection may have been idle that takes another request: less than servers and proxies
+/// wait for one.
+const IDLE_TIME: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(10)
+};
+/// Some services in front of a site refuse requests that do not say who sends them.
+const USER_AGENT: &str = concat!("chronograph/", env!("CARGO_PKG_VERSION"));
 
 /// Why one attempt of a request failed.
 pub(super) enum Failure {
     /// The connection broke before the response was complete (reset, aborted, closed early):
     /// worth another attempt.
     Broken(Error),
+    /// The same before the first byte of the response, on a connection that had been idle: the server
+    /// had closed it or was about to, which says nothing about the next one.
+    Stale,
     /// Anything else: the request fails.
     Final(Error),
 }
@@ -73,8 +86,40 @@ impl From<Error> for Failure {
     }
 }
 
+/// What a server answered to a request.
+struct Answer {
+    status: u16,
+    body: Vec<u8>,
+    /// Whether the server may have got the request before, and carried it out then.
+    sent_again: bool,
+}
+
 /// The answers of a server; requests are written to what it reads from.
 type Reader = BufReader<Paced<Box<dyn Connection>>>;
+
+/// A connection that waits for the next request.
+struct Idle {
+    reader: Reader,
+    since: Instant,
+    /// The process that has opened it. One that was forked must not use it, too.
+    process: u32,
+}
+
+/// Waits for the first byte of an answer.
+fn begins(reader: &mut Reader) -> io::Result<()> {
+    loop {
+        match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+            Ok([]) => return Err(closed()),
+            Ok(_) => return Ok(()),
+        }
+    }
+}
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed")
+}
 
 fn unusable(url: &str, why: &str) -> Error {
     Error::InvalidArgument(format!("{url:?} is not a usable URL: {why}"))
@@ -82,7 +127,8 @@ fn unusable(url: &str, why: &str) -> Error {
 
 /// A repository served by a [`RepositoryServer`], reached over HTTP. A [`Remote`]: pass it to
 /// [`Repository::push`], [`Repository::fetch`], [`Repository::pull`] or
-/// [`Repository::clone_from`]. Cheap to clone; every operation opens its own connections.
+/// [`Repository::clone_from`]. Cheap to clone. It keeps one idle connection, together with its clones,
+/// for the next request within 10 seconds; requests at the same time have connections of their own.
 ///
 /// The library has no TLS. For `https://` URLs, an application gives it a [`Connector`] that uses the
 /// TLS library of its choice. This one shows the parts, but without encryption:
@@ -133,6 +179,7 @@ pub struct RemoteRepository {
     pub(super) prefix: String,
     token: Option<String>,
     timeout: Duration,
+    idle: Arc<Mutex<Option<Idle>>>,
 }
 
 impl fmt::Debug for RemoteRepository {
@@ -241,6 +288,7 @@ impl RemoteRepository {
             prefix,
             token: None,
             timeout: Duration::from_secs(30),
+            idle: Arc::default(),
         })
     }
 
@@ -295,26 +343,55 @@ impl RemoteRepository {
         stream.map_err(|e| Failure::io(&self.url(), e))
     }
 
-    /// Sends one request and returns the status and body (of at most `limit` bytes if the request
-    /// succeeds). Every request of the protocol is
-    /// idempotent, so it is sent again (with doubling pauses) while the server reports that it
-    /// is busy or the connection breaks before the response is complete.
-    fn request(
-        &self,
-        method: &str,
-        path: &str,
-        body: &[u8],
-        limit: u64,
-    ) -> Result<(u16, Vec<u8>, bool)> {
+    /// The connection that is kept, unless it is too old or has ended, or something has arrived that
+    /// nobody asked for.
+    ///
+    /// Nobody waits for the lock: a process forked at the wrong moment would wait for ever. And
+    /// connections are closed without it, because that may run foreign code.
+    fn take_idle(&self) -> Option<Reader> {
+        let taken = self.idle.try_lock().ok().and_then(|mut idle| idle.take());
+        let mut idle = taken
+            .filter(|idle| idle.process == process::id() && idle.since.elapsed() < IDLE_TIME)?;
+        let silent = idle.reader.get_mut().read_within(&mut [0], Duration::ZERO);
+        matches!(silent, Ok(None)).then_some(idle.reader)
+    }
+
+    /// Keeps a connection for the next request.
+    fn keep(&self, reader: Reader) {
+        let new = Idle {
+            reader,
+            since: Instant::now(),
+            process: process::id(),
+        };
+        let old = self.idle.try_lock().ok().map(|mut idle| idle.replace(new));
+        drop(old);
+    }
+
+    /// Sends one request and returns the answer, whose body has at most `limit` bytes if the request
+    /// succeeds. Every request of the protocol is idempotent, so it is sent again (with doubling pauses) while the server reports that it
+    /// is busy or the connection breaks before the response is complete. A connection that had been idle and
+    /// is closed is no attempt.
+    fn request(&self, method: &str, path: &str, body: &[u8], limit: u64) -> Result<Answer> {
         let mut pause = Duration::from_millis(50);
-        let mut broken = false;
+        let mut sent_again = false;
         let mut attempt = 1;
+        let mut idle = self.take_idle();
         loop {
             let last = attempt == RETRY_ATTEMPTS;
-            match self.request_once(method, path, body, limit) {
+            match self.request_once(idle.take(), method, path, body, limit) {
                 Ok((503, reply)) if reply.starts_with(b"Busy") && !last => {}
-                Ok((status, reply)) => return Ok((status, reply, broken)),
-                Err(Failure::Broken(_)) if !last => broken = true,
+                Ok((status, body)) => {
+                    return Ok(Answer {
+                        status,
+                        body,
+                        sent_again,
+                    });
+                }
+                Err(Failure::Stale) => {
+                    sent_again = true;
+                    continue;
+                }
+                Err(Failure::Broken(_)) if !last => sent_again = true,
                 Err(Failure::Broken(e) | Failure::Final(e)) => return Err(e),
             }
             cancel::sleep(pause);
@@ -323,18 +400,19 @@ impl RemoteRepository {
         }
     }
 
+    /// One attempt, on a connection that has been `idle` or a new one.
     fn request_once(
         &self,
+        idle: Option<Reader>,
         method: &str,
         path: &str,
         body: &[u8],
         limit: u64,
     ) -> std::result::Result<(u16, Vec<u8>), Failure> {
-        let url = self.url();
         let expect = body.len() >= EXPECT_THRESHOLD;
         let mut head = format!(
-            "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\
-             {FORMAT_HEADER}: {MERGE_FORMAT}\r\nContent-Length: {}\r\n",
+            "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\n\
+             Accept-Encoding: identity\r\n{FORMAT_HEADER}: {MERGE_FORMAT}\r\nContent-Length: {}\r\n",
             self.prefix,
             self.authority,
             body.len()
@@ -346,30 +424,86 @@ impl RemoteRepository {
             head.push_str("Expect: 100-continue\r\n");
         }
         head.push_str("\r\n");
-        let stream = self.connect()?;
+        let was_idle = idle.is_some();
+        let mut reader = match idle {
+            Some(reader) => reader,
+            None => BufReader::new(Paced::new(self.connect()?, self.timeout)),
+        };
         // Small requests leave in one write; large ones wait for the server's go-ahead.
         let mut message = head.into_bytes();
-        if !expect {
+        let mut later: &[u8] = &[];
+        if expect {
+            later = body;
+        } else {
             message.extend_from_slice(body);
         }
-        let mut reader = BufReader::new(Paced::new(stream, self.timeout));
-        let mut written = self.send(&mut reader, &message);
-        // A final response that arrived instead of `100 Continue`.
-        let mut early = None;
-        if written.is_ok() && expect {
-            early = self.await_continue(&mut reader)?;
-            if early.is_none() {
-                written = self.send(&mut reader, body);
+        let (first, sent) = self.exchange(&mut reader, &message, later, was_idle)?;
+        let (answer, keeps) = self.read_response(&mut reader, method, &first, limit)?;
+        if sent && keeps && reader.buffer().is_empty() {
+            self.keep(reader);
+        }
+        Ok(answer)
+    }
+
+    /// Sends a request, whose part `later` waits for the server's go-ahead, and returns the status
+    /// line of the final answer and whether the whole request was sent.
+    fn exchange(
+        &self,
+        reader: &mut Reader,
+        message: &[u8],
+        later: &[u8],
+        was_idle: bool,
+    ) -> std::result::Result<(String, bool), Failure> {
+        let broken = |e: io::Error| Failure::io(&self.url(), e);
+        let unanswered = |e: io::Error| {
+            if was_idle && e.kind() != io::ErrorKind::TimedOut {
+                Failure::Stale
+            } else {
+                broken(e)
             }
+        };
+        let mut written = self.send(reader, message);
+        if written.is_ok() && !later.is_empty() {
+            let mut begin = [0];
+            let begun = self.await_answer(reader, &mut begin);
+            if begun.map_err(unanswered)? {
+                let mut answer = begin.chain(&mut *reader);
+                let line = read_line(&mut answer, MAX_LINE).map_err(broken)?;
+                if !is_interim(&line) {
+                    return Ok((line, false));
+                }
+                skip_headers(reader).map_err(broken)?;
+            }
+            written = self.send(reader, later);
         }
         // A server may answer and close before it has read the whole request (a wrong token, a
         // body that is too large): its reply explains the failed write.
-        let first = match early {
-            Some(line) => line,
-            None => read_line(&mut reader, MAX_LINE)
-                .map_err(|e| Failure::io(&url, written.err().unwrap_or(e)))?,
+        let sent = written.is_ok();
+        let why = |e| written.err().unwrap_or(e);
+        let mut line = match begins(reader) {
+            Ok(()) => read_line(reader, MAX_LINE).map_err(|e| broken(why(e)))?,
+            Err(e) => return Err(unanswered(why(e))),
         };
-        self.read_response(&mut reader, method, first, limit)
+        for _ in 0..MAX_INTERIM {
+            if !is_interim(&line) {
+                break;
+            }
+            skip_headers(reader).map_err(broken)?;
+            line = read_line(reader, MAX_LINE).map_err(broken)?;
+        }
+        if is_interim(&line) {
+            return Err(self.invalid("too many interim responses"));
+        }
+        Ok((line, sent))
+    }
+
+    /// The failure of a request whose answer is not what HTTP allows.
+    fn invalid(&self, why: &str) -> Failure {
+        Failure::Final(Error::Io {
+            path: self.url(),
+            message: format!("invalid HTTP response: {why}"),
+            raw_os_error: None,
+        })
     }
 
     /// Writes `bytes`. Afterwards, the server has the whole waiting time for its answer.
@@ -381,53 +515,31 @@ impl RemoteRepository {
         written
     }
 
-    /// After `Expect: 100-continue`: waits up to [`EXPECT_WAIT`] for the server. Returns `None`
-    /// to send the body (after `100 Continue`, or if nothing arrived), or the status line of the
-    /// final response the server sent instead.
-    fn await_continue(&self, reader: &mut Reader) -> std::result::Result<Option<String>, Failure> {
-        let url = self.url();
-        let answers = readable_within(reader, EXPECT_WAIT).map_err(|e| Failure::io(&url, e))?;
+    /// After `Expect: 100-continue`: waits up to [`EXPECT_WAIT`] for the first byte of the server, which
+    /// goes into `begin`, and returns whether it has arrived.
+    fn await_answer(&self, reader: &mut Reader, begin: &mut [u8; 1]) -> io::Result<bool> {
+        // Nothing has been read from this connection that is not yet used up.
+        let begun = reader.get_mut().read_within(begin, EXPECT_WAIT);
         reader.get_mut().grant(self.timeout, true);
-        if !answers {
-            return Ok(None);
+        match begun? {
+            None => Ok(false),
+            Some(0) => Err(closed()),
+            Some(_) => Ok(true),
         }
-        let line = read_line(reader, MAX_LINE).map_err(|e| Failure::io(&url, e))?;
-        if !is_interim(&line) {
-            return Ok(Some(line));
-        }
-        skip_headers(reader).map_err(|e| Failure::io(&url, e))?;
-        Ok(None)
     }
 
-    /// Reads the rest of a response whose first status line is `first` (skipping up to
-    /// [`MAX_INTERIM`] interim `1xx` responses) and returns the status and body.
+    /// Reads the rest of a response whose status line is `first`, and returns the status and body, and
+    /// whether the connection takes another request.
     fn read_response(
         &self,
         reader: &mut Reader,
         method: &str,
-        first: String,
+        first: &str,
         limit: u64,
-    ) -> std::result::Result<(u16, Vec<u8>), Failure> {
-        let url = self.url();
-        let bad = |why: &str| {
-            Failure::Final(Error::Io {
-                path: url.clone(),
-                message: format!("invalid HTTP response: {why}"),
-                raw_os_error: None,
-            })
-        };
-        let broken = |e: io::Error| Failure::io(&url, e);
-        let mut status_line = first;
-        let mut interim = 0;
-        while is_interim(&status_line) {
-            interim += 1;
-            if interim > MAX_INTERIM {
-                return Err(bad("too many interim responses"));
-            }
-            skip_headers(reader).map_err(broken)?;
-            status_line = read_line(reader, MAX_LINE).map_err(broken)?;
-        }
-        let mut parts = status_line.split_whitespace();
+    ) -> std::result::Result<((u16, Vec<u8>), bool), Failure> {
+        let bad = |why: &str| self.invalid(why);
+        let broken = |e: io::Error| Failure::io(&self.url(), e);
+        let mut parts = first.split_whitespace();
         let (version, status) = match (parts.next(), parts.next()) {
             (Some(v), Some(code)) if v.starts_with("HTTP/1.") => (v, code),
             _ => return Err(bad("status line")),
@@ -438,16 +550,45 @@ impl RemoteRepository {
             .filter(|code| (200..600).contains(code))
             .ok_or_else(|| bad("status code"))?;
         let mut chunked = false;
-        let length = read_headers(reader, false, broken, bad, |name, value| {
+        let mut keeps = version == "HTTP/1.1";
+        let mut location = None;
+        let mut encoding = None;
+        let length = read_response_headers(reader, broken, bad, |name, value| {
             if name.eq_ignore_ascii_case("transfer-encoding") {
                 let known = value.trim().eq_ignore_ascii_case("chunked");
                 if chunked || !known || version == "HTTP/1.0" {
                     return Err(bad("unsupported transfer encoding"));
                 }
                 chunked = true;
+            } else if name.eq_ignore_ascii_case("connection") {
+                keeps &= !says_close(value);
+            } else if name.eq_ignore_ascii_case("location") {
+                location = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("content-encoding")
+                && !value.trim().eq_ignore_ascii_case("identity")
+            {
+                encoding = Some(value.trim().to_string());
             }
             Ok(())
         })?;
+        let refused = |why: String| {
+            Err(Failure::Final(Error::Io {
+                path: self.url(),
+                message: format!("HTTP {status}: {why}"),
+                raw_os_error: None,
+            }))
+        };
+        if let (301 | 302 | 307 | 308, Some(location)) = (status, location) {
+            return refused(format!(
+                "the server refers to {location:?}, which is not followed, because the token would go \
+                 there, too"
+            ));
+        }
+        if let Some(encoding) = encoding {
+            return refused(format!(
+                "the answer has the Content-Encoding {encoding:?}, which nobody asked for"
+            ));
+        }
         let framing = match (chunked, length) {
             // Whoever sent this and whoever reads it could disagree about where it ends.
             (true, Some(_)) => return Err(bad("both Content-Length and Transfer-Encoding")),
@@ -456,9 +597,10 @@ impl RemoteRepository {
             (false, Some(len)) => Framing::Length(len),
             (false, None) => Framing::Close,
         };
+        keeps &= framing != Framing::Close;
         if status >= 300 {
-            let (body, _) = read_framed(reader, framing, MAX_ERROR_REPLY).map_err(broken)?;
-            return Ok((status, body));
+            let (body, whole) = read_framed(reader, framing, MAX_ERROR_REPLY).map_err(broken)?;
+            return Ok(((status, body), keeps && whole));
         }
         let (body, whole) = match framing {
             Framing::Length(len) if len > limit => (Vec::new(), false),
@@ -467,7 +609,7 @@ impl RemoteRepository {
         if !whole {
             return Err(bad("body too large"));
         }
-        Ok((status, body))
+        Ok(((status, body), keeps))
     }
 
     /// The error a server reported, rebuilt from its kind and fields.
@@ -543,11 +685,11 @@ impl RemoteRepository {
         ok: &[u16],
         limit: u64,
     ) -> Result<Vec<u8>> {
-        let (status, body, _) = self.request(method, path, body, limit)?;
-        if ok.contains(&status) {
-            Ok(body)
+        let answer = self.request(method, path, body, limit)?;
+        if ok.contains(&answer.status) {
+            Ok(answer.body)
         } else {
-            Err(self.error(status, &body))
+            Err(self.error(answer.status, &answer.body))
         }
     }
 
@@ -658,7 +800,8 @@ impl Remote for RemoteRepository {
 
     fn remote_ref(&self, name: &str) -> Result<Option<CommitId>> {
         check_ref_name(name)?;
-        let (status, body, _) = self.request("GET", &format!("/refs/{name}"), &[], MAX_ID_REPLY)?;
+        let answer = self.request("GET", &format!("/refs/{name}"), &[], MAX_ID_REPLY)?;
+        let Answer { status, body, .. } = answer;
         match status {
             200 => self.reply_id(&body).map(Some),
             _ if status == wire::REF_NOT_FOUND.0
@@ -695,7 +838,11 @@ impl Remote for RemoteRepository {
             sent.as_bytes(),
             MAX_ID_REPLY,
         );
-        let (status, body, broken) = answer.map_err(|e| match e {
+        let Answer {
+            status,
+            body,
+            sent_again,
+        } = answer.map_err(|e| match e {
             Error::Io { path, message, .. } if message == TOO_SLOW => Error::Io {
                 path,
                 message: format!("{message}; it may still move ref {name:?}"),
@@ -711,7 +858,7 @@ impl Remote for RemoteRepository {
         }
         let error = self.error(status, &body);
         // A later writer may have built on the first attempt before we retried it.
-        if broken
+        if sent_again
             && let Error::NotFastForward {
                 name: target,
                 current,

@@ -1532,9 +1532,9 @@ success, and the hole stays until somebody reads that commit.
   again without that token; the others keep theirs. Whoever uses `token` or `read_token` has no name. All tokens
   have to be different, a name is any text that is not empty, and `tokens` without an entry is refused if there is
   no other token, because everybody could write then. `GET /healthz` needs no token and says only whether the
-  server is ready (`200` and `ok`, else `503`), for load balancers and orchestrators. `stop()` only
-  stops accepting connections (requests in progress complete on their own threads); `drain()` also
-  refuses the requests not executing yet (clients retry them), closes idle connections, and waits
+  server is ready (`200` and `ok`, else `503`), for load balancers and orchestrators. `stop()`
+  stops accepting connections and closes idle ones (requests in progress complete on their own threads); `drain()` also
+  refuses the requests not executing yet (clients retry them), and waits
   up to `timeout` seconds for the requests being executed, ref updates and lock files included,
   returning whether they all completed. `check` [decides about every push](#a-server-that-checks-what-is-pushed).
   From a shell,
@@ -1563,9 +1563,14 @@ success, and the hole stays until somebody reads that commit.
   for the server: to connect, and then
   for all pauses together. Every KiB moved earns one second of it back, so a large transfer may
   take longer than the timeout, but a server that sends a byte (or an interim response) now and
-  then cannot hold a client. Answers may be chunked, as proxies do; contradictory lengths,
+  then cannot hold a client. After an answer the connection stays open: the next request uses it if it comes within
+  10 seconds, and saves the time for a new one and its handshake. There is one such connection for each
+  `RemoteRepository` (Rust: with its clones). It is closed when the object goes or, if it has become too old, with
+  the next request. Requests at the same time, other processes and pickled copies have
+  connections of their own. Answers may be chunked, as proxies do; contradictory lengths,
   oversized answers and unknown transfer codings raise `RepositoryError` ([what a client
-  accepts](format.md#replication-protocol)). A pickled `RemoteRepository` contains its token in
+  accepts](format.md#replication-protocol)). A redirection does, too, and names the other address: use that one as the
+  `url` if it is right. A pickled `RemoteRepository` contains its token in
   plain text (a worker process could not use it otherwise), so keep such pickles as secret as the
   token, or create the object where it is used.
 - The server checks every object it receives exactly like a local repository (its content must hash
@@ -1588,7 +1593,8 @@ success, and the hole stays until somebody reads that commit.
 - The [protocol](format.md#replication-protocol) is plain HTTP/1.1, and the server has no TLS. Across
   untrusted networks, serve on the loopback behind a proxy with TLS (below) or an SSH tunnel; the
   client accepts a path prefix for proxies that route by path. The server bounds what clients can
-  make it hold: at most 64 connections at a time (further ones get `503`; clients retry it, and
+  make it hold: at most 64 connections at a time (a further one takes the place of the one that has waited
+  longest for its next request, or gets `503` if all of them are busy; clients retry it, and
   connections that break before the response is complete, up to five attempts with doubling pauses,
   which is safe because every request of the protocol is idempotent), 16 KiB of headers sent within
   30 seconds, 4096 IDs per list, 4 GiB per upload, and connections that stall for 60 seconds, or
@@ -1648,7 +1654,8 @@ graphs.example.org {
 - The check comes before the request. A certificate that fails it is a `RepositoryError` with the reason of
   OpenSSL, after one attempt, and neither the token nor anything else has been sent.
 - The handshake may take as long as `timeout`, beside the time for the connection. `cancellation()` and Ctrl+C
-  end it like any other waiting.
+  end it like any other waiting. Requests that follow each other share a connection and so one handshake, if the
+  proxy keeps connections open.
 - A `context` with an `http://` URL is an `InvalidValueError`. A `RemoteRepository` with a `context` cannot be
   pickled, because an `SSLContext` cannot.
 - In Rust, `RemoteRepository::with_connector(url, connector)` takes `https://` URLs. The crate has no TLS

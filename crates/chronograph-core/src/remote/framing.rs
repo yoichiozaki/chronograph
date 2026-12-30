@@ -28,7 +28,7 @@ pub(super) mod wire {
 pub(super) const MAX_BODY: u64 = 1 << 32;
 /// Largest request line, status line or header line.
 pub(super) const MAX_LINE: usize = 8 * 1024;
-/// Largest total size of the request headers.
+/// Largest total size of the headers of a request or a response, with the ends of their lines.
 pub(super) const MAX_HEADERS: usize = 16 * 1024;
 /// The header by which a client tells the newest format of commit objects that it reads.
 pub(super) const FORMAT_HEADER: &str = "Chronograph-Object-Format";
@@ -161,20 +161,40 @@ pub(super) fn parse_length(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-/// Both sides agree on the length. Only requests count CRLF towards the header budget
-/// and reject a line without a colon.
-pub(super) fn read_headers<E>(
+/// Reads the headers of a request, where a line without a colon is a mistake. Returns the length of
+/// the body, and gives every other header to `header`.
+pub(super) fn read_request_headers<E>(
     reader: &mut impl BufRead,
-    request: bool,
     unreadable: impl Fn(io::Error) -> E,
     bad: impl Fn(&str) -> E,
+    header: impl FnMut(&str, &str) -> std::result::Result<(), E>,
+) -> std::result::Result<Option<u64>, E> {
+    let no_colon = || Err(bad("malformed header"));
+    read_headers(reader, unreadable, &bad, no_colon, header)
+}
+
+/// [`read_request_headers`] for a response, where a line without a colon is passed over.
+pub(super) fn read_response_headers<E>(
+    reader: &mut impl BufRead,
+    unreadable: impl Fn(io::Error) -> E,
+    bad: impl Fn(&str) -> E,
+    header: impl FnMut(&str, &str) -> std::result::Result<(), E>,
+) -> std::result::Result<Option<u64>, E> {
+    read_headers(reader, unreadable, bad, || Ok(()), header)
+}
+
+fn read_headers<E>(
+    reader: &mut impl BufRead,
+    unreadable: impl Fn(io::Error) -> E,
+    bad: impl Fn(&str) -> E,
+    no_colon: impl Fn() -> std::result::Result<(), E>,
     mut header: impl FnMut(&str, &str) -> std::result::Result<(), E>,
 ) -> std::result::Result<Option<u64>, E> {
     let mut length = None;
     let mut total = 0;
     loop {
         let line = read_line(reader, MAX_LINE).map_err(&unreadable)?;
-        total += line.len() + if request { 2 } else { 0 };
+        total += line.len() + 2;
         if total > MAX_HEADERS {
             return Err(bad("headers too large"));
         }
@@ -182,20 +202,12 @@ pub(super) fn read_headers<E>(
             return Ok(length);
         }
         let Some((name, value)) = line.split_once(':') else {
-            if request {
-                return Err(bad("malformed header"));
-            }
+            no_colon()?;
             continue;
         };
         let name = name.trim();
         if name.eq_ignore_ascii_case("content-length") {
-            let len = parse_length(value).ok_or_else(|| {
-                bad(if request {
-                    "invalid Content-Length"
-                } else {
-                    "Content-Length"
-                })
-            })?;
+            let len = parse_length(value).ok_or_else(|| bad("invalid Content-Length"))?;
             if length.is_some_and(|l| l != len) {
                 return Err(bad("conflicting Content-Length headers"));
             }
@@ -204,6 +216,12 @@ pub(super) fn read_headers<E>(
             header(name, value)?;
         }
     }
+}
+
+/// Whether the value of a `Connection` header says that the connection ends after this message.
+pub(super) fn says_close(value: &str) -> bool {
+    let mut options = value.split(',');
+    options.any(|option| option.trim().eq_ignore_ascii_case("close"))
 }
 
 /// Whether a status line is that of an interim (`1xx`) response, which another one follows. `101`

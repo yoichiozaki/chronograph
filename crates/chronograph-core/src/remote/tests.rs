@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::client::{EXPECT_THRESHOLD, Failure};
 use super::connect::{TcpConnector, unless_reset};
 use super::framing::{check_token, io_err, parse_length, read_line, wire};
-use super::server::{CHECKS_KEPT, MAX_KEPT, Reply, credential, same_secret};
+use super::server::{CHECKS_KEPT, MAX_KEPT, Open, Reply, State, credential, same_secret};
 use super::{RemoteRepository, RepositoryServer, ServerOptions};
 use crate::cancel::{self, CancelToken};
 use crate::error::Error;
@@ -281,6 +281,49 @@ fn clients_that_stall_are_given_up() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A connection waits for its next request, but not for long (0.5 s in these tests).
+#[test]
+fn an_idle_connection_ends() {
+    let dir = std::env::temp_dir().join(format!("chronograph-idle-{}", std::process::id()));
+    let repo = Repository::init(&dir).unwrap();
+    let server = RepositoryServer::start(repo, "127.0.0.1:0", None).unwrap();
+    let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+    let limit = Some(Duration::from_secs(30));
+    stream.set_read_timeout(limit).unwrap();
+    stream.write_all(b"GET /healthz HTTP/1.1\r\n\r\n").unwrap();
+    let begun = Instant::now();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(
+        answer.contains("\r\nConnection: keep-alive\r\n"),
+        "{answer}"
+    );
+    assert!(begun.elapsed() >= Duration::from_millis(400));
+    server.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A connection that has been idle for long (0.1 s in these tests) is not used again, open or not.
+#[test]
+fn an_old_connection_is_not_used_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = RemoteRepository::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        [(); 2].map(|()| {
+            let mut stream = listener.accept().unwrap().0;
+            assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+            let answer = b"HTTP/1.1 404 No\r\nContent-Length: 11\r\n\r\nRefNotFound";
+            stream.write_all(answer).unwrap();
+            stream
+        })
+    });
+    let remote = remote.unwrap();
+    assert_eq!(remote.remote_ref("main").unwrap(), None);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(remote.remote_ref("main").unwrap(), None);
+    server.join().unwrap();
+}
+
 /// A server keeps in memory what its refs hold, for the next checks, but nothing that was refused, and not more
 /// and more refs.
 #[test]
@@ -399,7 +442,10 @@ fn a_cancelled_client_does_not_wait_for_its_server() {
         assert!(begun.elapsed() < Duration::from_secs(5));
     };
     // A server that is busy with a request while it is asked to end.
-    let busy = (None, true);
+    let busy = Open {
+        stream: None,
+        state: State::Executing,
+    };
     server.shared.connections().open.insert(u64::MAX, busy);
     let (address, mut server) = (server.local_addr(), Some(server));
     soon(&mut || assert!(server.take().unwrap().drain(Duration::MAX)));

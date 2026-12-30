@@ -60,37 +60,69 @@ impl Action {
     }
 }
 
-/// Answers one request on connection `id`. Returns the method, the reply, and whether the whole
-/// request was read. The token, the path and the body size are checked before the body is read.
+/// What came of a request.
+pub(super) struct Handled {
+    pub(super) method: String,
+    pub(super) reply: Reply,
+    /// Whether the whole request was read.
+    pub(super) read_all: bool,
+    /// Whether the client may send another request on the connection.
+    pub(super) keeps: bool,
+}
+
+/// Answers one request on connection `id`. The token, the path and the body size are checked before the body is read.
 pub(super) fn handle(
     stream: &TcpStream,
     reader: &mut BufReader<Paced<&TcpStream>>,
     shared: &Shared,
     id: u64,
-) -> (String, Reply, bool) {
+) -> Handled {
     let head = match read_head(reader) {
         Ok(head) => head,
-        Err(reply) => return ("GET".into(), reply, false),
+        Err(reply) => {
+            return Handled {
+                method: "GET".into(),
+                reply,
+                read_all: false,
+                keeps: false,
+            };
+        }
     };
-    let method = head.method.clone();
+    let (reply, read_all) = answer(stream, reader, shared, id, &head);
+    Handled {
+        method: head.method,
+        reply,
+        read_all,
+        keeps: head.keeps && read_all,
+    }
+}
+
+/// The reply to a request, and whether the whole request was read.
+fn answer(
+    stream: &TcpStream,
+    reader: &mut BufReader<Paced<&TcpStream>>,
+    shared: &Shared,
+    id: u64,
+    head: &Head,
+) -> (Reply, bool) {
     let rest_read = head.length == 0;
     let (access, user) = shared.access(head.authorization.as_deref());
     if access == Access::Nothing && head.path != HEALTH {
         let reply = Reply::text(401, "Unauthorized\nmissing or wrong token");
-        return (method, reply, rest_read);
+        return (reply, rest_read);
     }
-    let action = match plan(&head) {
+    let action = match plan(head) {
         Ok(action) => action,
-        Err(reply) => return (method, reply, rest_read),
+        Err(reply) => return (reply, rest_read),
     };
     if action.writes() && access != Access::Write {
         let reply = Reply::failure(wire::FORBIDDEN, "the token allows reading only");
-        return (method, reply, rest_read);
+        return (reply, rest_read);
     }
     let limit = action.body_limit();
     if head.length > limit {
         let reply = Reply::text(413, format!("TooLarge\nthe body exceeds {limit} bytes"));
-        return (method, reply, false);
+        return (reply, false);
     }
     if head.expect_continue && head.length > 0 {
         let go_ahead = b"HTTP/1.1 100 Continue\r\n\r\n";
@@ -98,24 +130,20 @@ pub(super) fn handle(
             .write_all(go_ahead)
             .is_err()
         {
-            return (method, Reply::bad_request("connection failed"), false);
+            return (Reply::bad_request("connection failed"), false);
         }
     }
     reader.get_mut().grant(SERVER_TIMEOUT, true);
     let body = match read_body(reader, head.length) {
         Ok(body) => body,
-        Err(_) => return (method, Reply::bad_request("incomplete body"), false),
+        Err(_) => return (Reply::bad_request("incomplete body"), false),
     };
     if !shared.begin(id) {
         // Draining: nothing was done; clients retry `Busy`.
-        return (
-            method,
-            Reply::text(503, "Busy\nthe server is shutting down"),
-            true,
-        );
+        return (Reply::text(503, "Busy\nthe server is shutting down"), true);
     }
     let reply = execute(action, &body, shared, user).unwrap_or_else(|e| Reply::error(&e));
-    (method, reply, true)
+    (reply, true)
 }
 
 fn plan(head: &Head) -> std::result::Result<Action, Reply> {
