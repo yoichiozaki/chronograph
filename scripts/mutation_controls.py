@@ -126,7 +126,8 @@ TRANSFER = "crates/chronograph-core/src/repo/transfer.rs"
 GC = "crates/chronograph-core/src/repo/gc.rs"
 REMOTE_CLIENT = "crates/chronograph-core/src/remote/client.rs"
 REMOTE_PACED = "crates/chronograph-core/src/remote/paced.rs"
-REMOTE_SERVER = "crates/chronograph-core/src/remote/server.rs"
+REMOTE_OPTIONS = "crates/chronograph-core/src/remote/server/options.rs"
+REMOTE_PROTOCOL = "crates/chronograph-core/src/remote/server/protocol.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
 QUERY = "crates/chronograph-core/src/query/matcher.rs"
 QUERY_UPDATE = "crates/chronograph-core/src/query/update.rs"
@@ -792,7 +793,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a repository server accepts any token",
-        REMOTE_SERVER,
+        REMOTE_PROTOCOL,
         "    if access == Access::Nothing && head.path != HEALTH {",
         "    if false && access == Access::Nothing && head.path != HEALTH {",
         "tokens_are_enforced",
@@ -800,7 +801,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a token that allows reading only can write",
-        REMOTE_SERVER,
+        REMOTE_PROTOCOL,
         "    if action.writes() && access != Access::Write {",
         "    if false && action.writes() && access != Access::Write {",
         "read_tokens_read_and_cannot_write",
@@ -1059,7 +1060,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a server lists merged versions to clients that do not know them",
-        REMOTE_SERVER,
+        REMOTE_PROTOCOL,
         '            ("GET", Some(id)) if !head.knows_merges =>',
         '            ("GET", Some(id)) if false && !head.knows_merges =>',
         "listings_name_merged_versions_to_clients_that_know_them",
@@ -1067,7 +1068,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a server remembers the graphs that its check has refused",
-        REMOTE_SERVER,
+        REMOTE_OPTIONS,
         "        Ok((held, self.repo.load_aside(next)?))\n",
         "        Ok((held, self.repo.load(next)?))\n",
         "remote::tests::a_server_forgets_what_its_checks_have_loaded",
@@ -1075,7 +1076,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a server remembers the graphs of all refs that were ever pushed",
-        REMOTE_SERVER,
+        REMOTE_OPTIONS,
         "        self.repo.forget();\n        for (_, tip) in &kept.tips {\n",
         "        for (_, tip) in &kept.tips {\n",
         "remote::tests::a_server_forgets_what_its_checks_have_loaded",
@@ -1083,7 +1084,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a server loads again what a ref holds that was just checked",
-        REMOTE_SERVER,
+        REMOTE_OPTIONS,
         "        for (_, tip) in &kept.tips {\n",
         "        for (_, tip) in kept.tips.iter().skip(MAX_KEPT) {\n",
         "remote::tests::a_server_forgets_what_its_checks_have_loaded",
