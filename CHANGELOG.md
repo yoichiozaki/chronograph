@@ -1286,6 +1286,11 @@ Versioned knowledge graphs, live queries and exact optimization
   the command line, `merge --shapes` takes `--shapes-import IRI=FILE` and names those that are missing.
   Reports say `sh:shapesGraphWellFormed true`. Compiled shapes keep the snapshot or the triples that they come from
   ([guide](docs/shacl.md), #903).
+- **Deeply nested SPARQL** is prepared much sooner, because the variables in scope are computed once: forty `OPTIONAL` in each other
+  with 4,000 variables took 2.6 seconds and take 18 milliseconds (#883).
+- **Tidied up, with the same behaviour:** repositories (`repo/`), the graph and its indexes, the walks through structure, Cypher,
+  Datalog, RDF, SPARQL and the Python bindings say things once that they said several times, and long modules are several ones
+  (#880 to #883, #891).
 - **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as
   before then. The six formats of RDF can be opened and saved (#832). Every index of the library and standing queries can follow a
   branch, the conflicts of a merge can be settled one by one, by a side or a value of your own, and half characters are refused where
