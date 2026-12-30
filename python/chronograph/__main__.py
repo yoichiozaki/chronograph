@@ -442,6 +442,8 @@ def _pack(args: argparse.Namespace) -> int:
 
 
 def _verify(args: argparse.Namespace) -> int:
+    if args.commit is not None and args.unreachable:
+        raise Failed("--commit and --unreachable exclude each other")
     repo = cg.Repository(args.path)
     commit = None if args.commit is None else _resolve(repo, args.commit)
     return _verified(args, repo.verify(commit_id=commit, unreachable=args.unreachable, progress=_progress("looked at")))

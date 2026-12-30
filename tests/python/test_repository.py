@@ -517,6 +517,12 @@ class RepositoryCommands(RepoTest):
         self.assertEqual((done["mended"], done["ok"], done["intact"], done["refs"]), ([cut], True, 6, {}))
         self.assertEqual(object_file(repo, cut).read_bytes(), object_file(whole, cut).read_bytes())
 
+    def test_verify_rejects_conflicting_options_before_looking_up_refs(self) -> None:
+        self.repo()
+        error = self.cli("verify", "repo", "--commit", "missing", "--unreachable", status=2)
+        self.assertIn("--commit", error)
+        self.assertIn("--unreachable", error)
+
     def closed_pipe(self, *args: str) -> subprocess.CompletedProcess[bytes]:
         reader, writer = os.pipe()
         os.close(reader)
