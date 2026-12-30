@@ -552,6 +552,13 @@ pub fn to_dataset_graph(snapshot: &Snapshot, graph: GraphSelection) -> Result<Da
     )?))
 }
 
+/// The error of [`to_dataset`] and [`serialize`] (as N-Quads) for a snapshot that holds something else than
+/// RDF, without writing anything. If `since` is an earlier version for which this was `Ok`, only what has
+/// changed since then is looked at. Cost then: `O(length of the path + changes)`, sorted.
+pub fn check_snapshot(snapshot: &Snapshot, since: Option<&Snapshot>) -> Result<()> {
+    mapping::check_snapshot(snapshot, since)
+}
+
 /// The prefixes [`serialize`] uses by default: `rdf`, `rdfs`, `xsd`, `owl` and `attr`
 /// ([`ATTRIBUTE_NAMESPACE`]).
 pub fn default_prefixes() -> Prefixes {

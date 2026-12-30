@@ -135,6 +135,7 @@ __all__ = [
     "_rdf_append_into",
     "_rdf_blank",
     "_rdf_canonicalize",
+    "_rdf_check",
     "_rdf_compact",
     "_rdf_compare",
     "_rdf_double",
@@ -1965,6 +1966,7 @@ def _rdf_serialize(
     ld: tuple[bool, bool, str | None, str | None, Sequence[tuple[str, str]], bool] | None = None,
     graph: str | list[str | None] | None = None,
 ) -> str: ...
+def _rdf_check(snapshot: Snapshot, since: Snapshot | None = None) -> None: ...
 def _rdf_canonicalize(
     source: Snapshot | str | Buffer,
     format: str | None = None,

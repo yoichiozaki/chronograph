@@ -445,6 +445,20 @@ fn _rdf_serialize(
     .map_err(to_py_err)
 }
 
+/// Raises what serializing a snapshot as N-Quads would raise, without writing anything. ``since`` is an
+/// earlier version for which nothing was raised: then this looks only at what has changed.
+#[pyfunction]
+#[pyo3(signature = (snapshot, since=None))]
+fn _rdf_check(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    since: Option<PyRef<'_, PySnapshot>>,
+) -> PyResult<()> {
+    let (s, since) = (snapshot.inner.clone(), since.map(|s| s.inner.clone()));
+    py.compute(move || rdf::check_snapshot(&s, since.as_ref()))?
+        .map_err(to_py_err)
+}
+
 /// Canonicalizes a snapshot or document, reporting omissions for documents only.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
@@ -982,6 +996,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_rdf_load_into, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_append_into, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_serialize, m)?)?;
+    m.add_function(wrap_pyfunction!(_rdf_check, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_jsonld, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_canonicalize, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_parse_quads, m)?)?;

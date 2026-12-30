@@ -19,7 +19,7 @@ from typing import Any, Literal, NamedTuple
 import chronograph as cg
 from chronograph import _layout, rdf, shacl
 from chronograph._layout import REIFIES, Document, jsonld, nquads, prefixes
-from chronograph._native import _rdf_format
+from chronograph._native import _rdf_check, _rdf_format
 from chronograph.rdf import Quad
 
 Favor = Literal["ours", "theirs", "union"]
@@ -335,19 +335,18 @@ def _merge_snapshots(
             conflicts.append(_described(conflict))
         return "theirs" if favor == "theirs" else "ours"
 
-    # Unlike quads(), serialization also checks weights, attributes and isolated nodes.
     try:
-        for graph in (root, left, right):
-            rdf.serialize(graph, "nquads")
-    except (cg.GraphKindError, cg.InvalidValueError):
-        implied = False
-    else:
+        _rdf_check(root)
+        _rdf_check(left, root)
+        _rdf_check(right, root)
         implied = True
+    except cg.InvalidValueError:
+        implied = False
     merged = cg.merge(left, right, kind.message, timestamp=kind.timestamp, implied_nodes=implied, resolve=settle)
     if shapes is not None:
         try:
-            _expect_rdf(merged)
-        except cg.ChronographError as exc:
+            _rdf_check(merged, left if implied else None)
+        except cg.InvalidValueError as exc:
             raise cg.InvalidValueError(
                 f"--shapes is for RDF, and the merged graph holds something else: {exc}"
             ) from exc
@@ -459,19 +458,13 @@ def _result(r: shacl.ValidationResult, show: Callable[[str], str]) -> str:
     return f"{show(r.focus_node)}{f' {path}' if path else ''}: {why} (shape {show(r.source_shape)})"
 
 
-def _expect_rdf(graph: cg.Snapshot) -> None:
-    rdf.quads(graph)
-    for node in graph.nodes():
-        rdf.term(node)
-
-
 def conformity(shapes: shacl.Shapes) -> Callable[[str, cg.Snapshot | None, cg.Snapshot], None]:
     """A check for ``Repository.serve`` that takes only graphs that conform to ``shapes`` with their default graph."""
 
     def check(_name: str, _held: cg.Snapshot | None, graph: cg.Snapshot) -> None:
         try:
-            rdf.serialize(graph, "nquads")
-        except (cg.GraphKindError, cg.InvalidValueError) as exc:
+            _rdf_check(graph)
+        except cg.InvalidValueError as exc:
             raise ValueError(f"only RDF is taken here, and the graph holds something else: {exc}") from exc
         report = shacl.validator(graph, shapes)
         if report.conforms:

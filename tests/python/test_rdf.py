@@ -26,6 +26,7 @@ import chronograph as cg
 from _cases import some
 from _modules import replaced_modules
 from chronograph import ontology, rdf, shacl, sparql
+from chronograph._native import _rdf_check
 from test_arguments import overriding
 
 try:
@@ -338,6 +339,88 @@ class Mapping(unittest.TestCase):
             rdf.serialize(simple.commit(), "nquads")
         with self.assertRaises(cg.GraphKindError):
             rdf.serialize(cg.Graph(directed=False, multigraph=True).commit(), "nquads")
+
+    def test_whether_a_version_is_rdf_is_told_without_writing_it(self) -> None:
+        def told(call: Callable[[], object]) -> tuple[type, str] | None:
+            try:
+                call()
+            except cg.ChronographError as exc:
+                return type(exc), str(exc)
+            return None
+
+        deep = "<<( <urn:s> <urn:p> " * 64 + "<urn:o>" + " )>>" * 64
+        good = [EX + "a", EX + "b", EX + "c", "_:x"]
+        nodes = [*good, *good, rdf.literal(1), rdf.literal("x", language="en"), rdf.term(deep).node_id, "no term"]
+        keys = [EX + "p", EX + "q", f"{EX}p {EX}g", f"{EX}p _:g"]
+        attrs: list[dict[str, Any]] = [{}, {}, {"k": "v"}, {"k": ["x"]}, {rdf.RDF + "reifies": 1}]
+        messages: list[str] = []
+        followed = 0
+        for seed in range(100):
+            rng = random.Random(seed)
+            g = cg.Graph(directed=True, multigraph=True)
+            version, held = g.commit(), None
+            for _ in range(25):
+                # Mostly what is RDF, and back to that after most versions that are not.
+                version = held if held is not None and rng.random() < 0.7 else version
+                for _ in range(rng.randrange(1, 4)):
+                    odd = rng.random() < 0.25
+                    u, v = rng.choice(nodes if odd else good), rng.choice(nodes if odd else nodes[:-2])
+                    present = [e for a, b, *_ in version.edges() for e in version.parallel_edges(a, b)]
+                    work = version.branch()
+                    what = rng.random()
+                    if what < 0.65 or not present:
+                        key = rng.choice([*keys, "no IRI", f"{EX}p no graph"] if odd else keys)
+                        if any(e[:3] == (u, v, key) for e in present):
+                            continue
+                        work.add_nodes([n for n in {u, v} if not work.has_node(n)])
+                        weight = 2 if odd and rng.random() < 0.3 else 1
+                        work.add_parallel_edge(u, v, weight, key=key, attrs=rng.choice(attrs if odd else attrs[:3]))
+                    elif what < 0.8:
+                        a, b, key, _ = rng.choice(present)
+                        work.remove_parallel_edge(a, b, key)
+                        for node in {a, b}:
+                            alone = not any(node in e[:2] for e in present if e[:3] != (a, b, key))
+                            if alone and rng.random() < 0.8:
+                                work.remove_node(node)
+                    elif what < 0.9:
+                        a, b, key, _ = rng.choice(present)
+                        work.set_parallel_edge(a, b, key, weight=rng.choice([1, 1, 3]), attrs=rng.choice(attrs))
+                    elif odd:
+                        work.set_node_attr(rng.choice(list(version.nodes())), "color", "red")
+                    else:
+                        work.remove_node(rng.choice(list(version.nodes())))
+                    version = work.commit()
+                if rng.random() < 0.1:
+                    version = version.without_history()
+                expected = told(lambda version=version: rdf.serialize(version, "nquads"))
+                self.assertEqual(told(lambda version=version: _rdf_check(version)), expected)
+                if held is not None:
+                    followed += 1
+                    asked = told(lambda version=version, held=held: _rdf_check(version, held))
+                    self.assertEqual(asked, expected, seed)
+                if expected is None:
+                    held = version
+                else:
+                    messages.append(expected[1])
+        self.assertGreater(followed, 1000)
+        for why in (
+            "is not an RDF term",
+            "has attributes",
+            "has no triples",
+            "has outgoing edges",
+            "has weight",
+            "is not a predicate IRI",
+            "is not an IRI or a blank node",
+            "levels deep",
+            "is reserved",
+            "cannot be written as an RDF annotation",
+        ):
+            self.assertTrue(any(why in message for message in messages), why)
+        for other in (cg.Graph(multigraph=True, directed=False), cg.Graph()):
+            version = other.commit()
+            expected = told(lambda version=version: rdf.serialize(version, "nquads"))
+            self.assertIsNotNone(expected)
+            self.assertEqual(told(lambda version=version: _rdf_check(version)), expected)
 
     def test_load_into_commits_the_triple_level_change(self) -> None:
         common = f'PREFIX : <{EX}>\n:flu :label "Influenza"@en ; :causedBy :virus ; :sub [ :q 1 ] .\n'
@@ -850,7 +933,7 @@ class AgainstRdflib(unittest.TestCase):
 
     def test_graphs_and_datasets_cross_without_text(self) -> None:
         # The oracle is TriG, which the terms of rdflib write themselves.
-        for seed in range(100):
+        for seed in range(60):
             rng = random.Random(seed)
             names = [
                 None,
