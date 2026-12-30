@@ -349,18 +349,21 @@ impl Scanned {
 fn scan_records(path: &Path, size: u64, found: &mut Scanned) -> io::Result<()> {
     let mut window = Window::new();
     let mut read = |at: u64, len: usize| window.read(path, at, len, size);
-    // Where the records end, if the end of the file still tells that.
-    let mut limit = None;
+    // Where the records end if the end of the file is right, and whether the number of objects says the same.
+    // It may be what is damaged, so this never ends the search: it counts only where a record ends there, too.
+    let (mut told, mut counted) = (None, false);
     if size >= START + END {
         let end = read(size - END, END as usize)?;
-        let at = number(&end[..8]);
-        limit = (end[48..] == END_MAGIC[..] && (START..=size - END).contains(&at)).then_some(at);
+        let (at, count) = (number(&end[..8]), number(&end[8..16]));
+        if end[48..] == END_MAGIC[..] && (START..=size - END).contains(&at) {
+            told = Some(at);
+            counted = size - END - at == count.saturating_mul(ENTRY as u64);
+        }
     }
-    let end = limit.unwrap_or(size);
     const HEAD: usize = RECORD as usize + 8;
     let mut at = START;
     let mut search = false; // Whether the last record did not lead to this one.
-    while at + HEAD as u64 <= end {
+    while at + HEAD as u64 <= size {
         poll();
         let head = read(at, HEAD)?;
         let is_record = head[48..] == OBJECT_MAGIC[..];
@@ -373,12 +376,13 @@ fn scan_records(path: &Path, size: u64, found: &mut Scanned) -> io::Result<()> {
         let after = entry.at.checked_add(entry.len);
         if is_record
             && entry.len >= 8
-            && let Some(after) = after.filter(|&after| after <= end)
+            && let Some(after) = after.filter(|&after| after <= size)
         {
             let whole = found.add(entry, &read(entry.at, entry.len as usize)?);
             let leads_on = !search
-                && (after == end
-                    || after + HEAD as u64 <= end && read(after + RECORD, 8)? == OBJECT_MAGIC[..]);
+                && (after == size
+                    || told == Some(after)
+                    || after + HEAD as u64 <= size && read(after + RECORD, 8)? == OBJECT_MAGIC[..]);
             if whole {
                 found.gaps |= search;
                 (at, search) = (after, false);
@@ -395,16 +399,18 @@ fn scan_records(path: &Path, size: u64, found: &mut Scanned) -> io::Result<()> {
             let first = map.keys().next();
             first.is_some_and(|first| head[..32] == first.0[..])
         };
-        if !search && limit.is_none() && (is_first(&found.intact) || is_first(&found.entries)) {
+        let is_index =
+            (counted && told == Some(at)) || is_first(&found.intact) || is_first(&found.entries);
+        if !search && !is_record && is_index {
             return Ok(());
         }
         search = true;
         // The next place where a record can be.
         let mut from = at + 1 + RECORD;
         let next = loop {
-            let len = (end.saturating_sub(from)).min(LONGEST as u64 / 2) as usize;
+            let len = (size.saturating_sub(from)).min(LONGEST as u64 / 2) as usize;
             if len < 8 {
-                break end;
+                break size;
             }
             let part = read(from, len)?;
             if let Some(n) = part.windows(8).position(|w| w == OBJECT_MAGIC) {
@@ -412,17 +418,22 @@ fn scan_records(path: &Path, size: u64, found: &mut Scanned) -> io::Result<()> {
             }
             from += len as u64 - 7;
         };
-        // If only the length is wrong, the object ends there.
-        if is_record && next >= entry.at + 8 {
-            entry.len = next - entry.at;
-            if found.add(entry, &read(entry.at, entry.len as usize)?) {
-                found.gaps = true;
-                search = false;
+        at = next;
+        // If only the length is wrong, the object ends there, or where the index begins.
+        let ends = [Some(next), told.filter(|&told| told < next)];
+        for after in ends.into_iter().flatten() {
+            if is_record && after >= entry.at + 8 {
+                entry.len = after - entry.at;
+                if found.add(entry, &read(entry.at, entry.len as usize)?) {
+                    found.gaps = true;
+                    (at, search) = (after, false);
+                    break;
+                }
             }
         }
-        at = next;
     }
-    found.gaps |= search || limit != Some(at);
+    // Nothing was where the index should be.
+    found.gaps = true;
     Ok(())
 }
 
@@ -786,7 +797,7 @@ impl Repository {
     fn allow_packs(&self) -> std::result::Result<(), Unwritten> {
         self.check()?;
         let marker = self.root.join(MARKER);
-        let text = retrying(&marker, || fs::read_to_string(&marker));
+        let text = reading(&marker, || fs::read_to_string(&marker));
         if text.map_err(|e| io_error(&marker, e))? == MARKER_TEXT {
             let text = PACKS_TEXT.as_bytes();
             try_write_atomic(&marker, text, false, None, || Ok(()), || Ok(()))?;

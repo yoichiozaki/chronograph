@@ -9,7 +9,7 @@ mod packs;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, UNIX_EPOCH};
 
 use chronograph_core::{
@@ -84,6 +84,8 @@ enum Damage {
     /// A file or the whole pack is cut in the middle.
     Cut,
     Empty,
+    /// There is a directory in the place of a file.
+    Directory,
 }
 
 #[derive(Clone, Debug)]
@@ -94,13 +96,17 @@ struct State {
     of: &'static str,
     damaged: Option<(Place, Damage)>,
     intact: Option<Place>,
+    /// Whether the handles were open, and had read the packs, before one with the intact copy was there.
+    open: bool,
 }
 
 struct Case {
     commits: Commits,
     dir: PathBuf,
-    /// The repository with the hole. This handle has read nothing yet.
+    /// The repository with the hole. This handle has read nothing yet, unless the state says so.
     repo: Repository,
+    /// Another handle like it, for the first server.
+    served: Mutex<Option<Repository>>,
     /// An intact one, where `main` is at `e`.
     other: Repository,
 }
@@ -188,7 +194,13 @@ fn make(commits: &Commits, state: &State, root: &Path) {
         &rest,
         whole,
     );
-    if let Some((place, damage)) = state.damaged {
+    if let Some((place, Damage::Directory)) = state.damaged {
+        let mut path = packs::object_file(root, of.id);
+        if place == FileInTrash {
+            path.set_extension("trash");
+        }
+        std::fs::create_dir_all(path).unwrap();
+    } else if let Some((place, damage)) = state.damaged {
         let mut object = of.clone();
         let len = object.bytes.len();
         let at = object
@@ -200,7 +212,7 @@ fn make(commits: &Commits, state: &State, root: &Path) {
             Damage::End => object.bytes[len - 1] ^= 1,
             Damage::Parent => object.bytes[at + 3] ^= 1,
             Damage::Magic => object.bytes[0] ^= 1,
-            Damage::Cut | Damage::Empty => {}
+            Damage::Cut | Damage::Empty | Damage::Directory => {}
         }
         put(root, place, "2", &[object], |mut bytes| {
             match damage {
@@ -277,7 +289,8 @@ impl Case {
     }
 
     fn serve(&self, options: ServerOptions) -> (RepositoryServer, RemoteRepository) {
-        let handle = Repository::open(self.repo.path()).unwrap();
+        let handle = self.served.lock().unwrap().take();
+        let handle = handle.unwrap_or_else(|| Repository::open(self.repo.path()).unwrap());
         let server = RepositoryServer::start_with(handle, "127.0.0.1:0", options).unwrap();
         let remote = RemoteRepository::new(&server.url()).unwrap();
         (server, remote)
@@ -829,6 +842,24 @@ struct Outcome {
     after: String,
 }
 
+/// Two handles of the repository at `root`, which `state` describes.
+fn handles(state: &State, root: &Path, a: CommitId) -> [Repository; 2] {
+    let later = root.join("packs").join(format!("{:0>32}.pack", "3"));
+    let hidden = root.with_extension("hidden");
+    let hides = state.open && later.exists();
+    if hides {
+        std::fs::rename(&later, &hidden).unwrap();
+    }
+    let handles = [(); 2].map(|()| Repository::open(root).unwrap());
+    if state.open {
+        assert!(handles.iter().all(|repo| repo.contains(a)));
+    }
+    if hides {
+        std::fs::rename(&hidden, &later).unwrap();
+    }
+    handles
+}
+
 /// Runs every row on a repository like the one of `state`.
 fn outcomes(state: &State, dir: &Path) -> Vec<Outcome> {
     let (send, receive) = mpsc::channel();
@@ -844,9 +875,12 @@ fn outcomes(state: &State, dir: &Path) -> Vec<Outcome> {
             let dir = at.join(i.to_string());
             copy_directory(&hole, &dir.join("repo"));
             copy_directory(&other, &dir.join("other"));
+            let a = commits.get("a").commit_id();
+            let [repo, served] = handles(&of, &dir.join("repo"), a);
             let case = Case {
                 commits,
-                repo: Repository::open(dir.join("repo")).unwrap(),
+                repo,
+                served: Mutex::new(Some(served)),
                 other: Repository::open(dir.join("other")).unwrap(),
                 dir: dir.clone(),
             };
@@ -941,6 +975,7 @@ fn state(
         of,
         damaged,
         intact,
+        open: false,
     }
 }
 
@@ -1016,7 +1051,23 @@ fn one_intact_copy_is_as_good_as_no_damage() {
                 }
             }
         }
+        for damaged in [File, FileInTrash] {
+            let directory = Some((damaged, Damage::Directory));
+            states.push(state(true, of, directory, Some(Pack)));
+        }
+        let directory = Some((FileInTrash, Damage::Directory));
+        states.push(state(false, of, directory, Some(File)));
     }
+    // The same on handles that were open before.
+    let new = |state: &&State| state.packs && matches!(state.intact, Some(File | Pack));
+    let open = states.iter().filter(new).cloned();
+    let open: Vec<_> = open
+        .map(|state| State {
+            open: true,
+            ..state
+        })
+        .collect();
+    states.extend(open);
     let mut all = all_outcomes(some(states, 1)).into_iter();
     let (_, undamaged) = all.next().unwrap();
     for (state, found) in all {

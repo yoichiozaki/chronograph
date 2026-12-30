@@ -47,7 +47,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::copies::Copies;
 use super::files::{
-    LockFile, deleting, entries_in, io_error, no_directory, parent_dir, retrying, sync_dir,
+    LockFile, deleting, entries_in, io_error, move_to_trash, no_directory, parent_dir, retrying,
+    sync_dir,
 };
 use super::object::{links_in, read_header};
 use super::objects::{cyclic, oldest_first};
@@ -860,11 +861,10 @@ impl Repository {
         }
         step("gc: rewritten");
         held.check()?;
-        let to = pack.trash_path();
-        let moved = retrying(&pack.path, || fs::rename(&pack.path, &to));
-        moved.map_err(|e| io_error(&pack.path, e))?;
-        observe(true, &to);
-        Ok(())
+        match move_to_trash(&pack.path, &pack.trash_path(), true)? {
+            true => Ok(()),
+            false => Err(io_error(&pack.path, io::ErrorKind::NotFound.into())),
+        }
     }
 
     /// The commits of `trash`, each before those it links to. So whatever stops a collection that
@@ -920,14 +920,9 @@ impl Repository {
             step("gc: discard");
             held.check()?;
             let (from, to) = (self.object_path(id), self.trash_path(id));
-            match retrying(&from, || fs::rename(&from, &to)) {
-                Ok(()) => {
-                    observe(true, &to);
-                    dirs.insert(parent_dir(&to).to_path_buf());
-                }
-                // An interrupted collection has moved it.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_error(&from, e)),
+            // (If it is gone, an interrupted collection has moved it.)
+            if move_to_trash(&from, &to, true)? {
+                dirs.insert(parent_dir(&to).to_path_buf());
             }
         }
         dirs.iter().try_for_each(|dir| sync_dir(dir))

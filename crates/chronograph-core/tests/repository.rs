@@ -4062,6 +4062,87 @@ fn every_function_says_soon_what_is_wrong_with_the_directory() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A directory in the place of a file is named at once, and does not matter to what has another copy.
+#[test]
+fn a_directory_in_the_place_of_a_file_is_named_at_once() {
+    type Call<'a> = &'a dyn Fn() -> Result<(), Error>;
+    let soon = |what: &str, run: Call<'_>| {
+        let begun = Instant::now();
+        let result = run();
+        let took = begun.elapsed();
+        assert!(took < LIMIT, "{what}: {took:?}");
+        result
+    };
+    let names = |what: &str, place: &Path, run: Call<'_>| match soon(what, run) {
+        Err(Error::Io { path, .. }) => assert_eq!(Path::new(&path), place, "{what}"),
+        other => panic!("{what}: {other:?}"),
+    };
+    let now = || GcOptions::new().with_min_age(Duration::ZERO);
+    for packed in [false, true] {
+        let tmp = TempDir::new("directory");
+        let c0 = Graph::directed().commit("c0");
+        let c1 = grow(&c0, "c1");
+        let other = Repository::init(tmp.path("other")).unwrap();
+        other.publish("main", &c1, None).unwrap();
+        let make = |name: &str, tip: &Snapshot| {
+            let repo = Repository::init(tmp.path(name)).unwrap();
+            loose(&repo, || repo.publish("main", tip, None).unwrap());
+            if packed {
+                pack(&repo);
+            }
+            repo
+        };
+
+        // An object: of the commit itself if it is packed, otherwise of the one that a new commit is on.
+        let of = if packed { &c1 } else { &c0 };
+        let repo = make("object", of);
+        let place = object_file(&repo, of.commit_id());
+        if !packed {
+            packs::remove(repo.path(), of.commit_id());
+        }
+        std::fs::create_dir_all(&place).unwrap();
+        let store = || fresh(&repo).store(&c1).map(drop);
+        let fetch = || fresh(&repo).fetch(&other, "main").map(drop);
+        let pull = || fresh(&repo).pull(&other, "main").map(drop);
+        let calls: [(&str, Call<'_>); 3] = [("store", &store), ("fetch", &fetch), ("pull", &pull)];
+        for (what, call) in calls {
+            match packed {
+                true => soon(what, call).unwrap(),
+                false => names(what, &place, call),
+            }
+        }
+        assert!(place.is_dir());
+
+        // The name in the trash of something that a collection moves there.
+        let repo = make("trash", &c1);
+        let garbage = grow(&c1, "garbage");
+        loose(&repo, || repo.store(&garbage).unwrap());
+        let place = if packed {
+            pack(&repo);
+            let holds = |pack: &PathBuf| {
+                let bytes = std::fs::read(pack).unwrap();
+                let id = garbage.commit_id();
+                bytes.windows(32).any(|w| w == id.as_bytes())
+            };
+            let mut all = packs::packs(repo.path()).into_iter();
+            all.find(holds).unwrap().with_extension("pack.trash")
+        } else {
+            object_file(&repo, garbage.commit_id()).with_extension("trash")
+        };
+        std::fs::create_dir(&place).unwrap();
+        names("gc", &place, &|| repo.gc(&now()).map(drop));
+        assert!(repo.contains(garbage.commit_id()));
+
+        // The marker.
+        let repo = make("marker", &c1);
+        let place = repo.path().join("CHRONOGRAPH-REPOSITORY");
+        std::fs::remove_file(&place).unwrap();
+        std::fs::create_dir(&place).unwrap();
+        names("open", &place, &|| Repository::open(repo.path()).map(drop));
+        names("init", &place, &|| Repository::init(repo.path()).map(drop));
+    }
+}
+
 /// Damages the object of `id` in one of the ways that a disk or a person does, and says whether it is
 /// missing then (and not damaged).
 fn damage(rng: &mut Rng, repo: &Repository, id: CommitId) -> bool {
@@ -5040,6 +5121,19 @@ fn damaged_and_cut_packs_are_read_as_far_as_they_go_and_mended() {
         });
         let left = left.map(|(object, _)| object.id).collect();
         cases.push((format!("bits at {places:?}"), bytes, left));
+    }
+    // Whatever the end says, the objects are there. (Not even where one of them ends is a place to stop.)
+    let all: BTreeSet<CommitId> = objects.iter().map(|object| object.id).collect();
+    let tail = whole.len() - 56;
+    for bit in 0..56 * 8 {
+        let mut bytes = whole.clone();
+        bytes[tail + bit / 8] ^= 1 << (bit % 8);
+        cases.push((format!("bit {bit} of the end"), bytes, all.clone()));
+    }
+    for at in &ends[..objects.len()] {
+        let mut bytes = whole.clone();
+        bytes[tail..tail + 8].copy_from_slice(&(*at as u64).to_le_bytes());
+        cases.push((format!("an index at {at}"), bytes, all.clone()));
     }
     for (what, bytes, left) in cases {
         for pack in packs::packs(repo.path()) {

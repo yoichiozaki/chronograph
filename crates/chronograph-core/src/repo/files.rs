@@ -263,6 +263,26 @@ pub(super) fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
     reading(path, || fs::read(path))
 }
 
+/// Moves the file at `from` to `to`, its name in the trash; `false` if it is gone. `patiently` waits for others
+/// that have it open, as [`retrying`] does, but not if a directory at `to` is in the way.
+pub(super) fn move_to_trash(from: &Path, to: &Path, patiently: bool) -> Result<bool> {
+    let rename = || fs::rename(from, to);
+    let moved = match patiently {
+        true => retrying_unless(from, |_| to.is_dir(), rename),
+        false => rename(),
+    };
+    match moved {
+        Ok(()) => {
+            #[cfg(test)]
+            super::tests::observe(super::tests::Event::Renamed(to.to_path_buf()));
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if to.is_dir() => Err(io_error(to, e)),
+        Err(e) => Err(io_error(from, e)),
+    }
+}
+
 /// Writes `data` to `path` atomically: temporary file, sync, rename (retried briefly when the
 /// platform reports a transient sharing violation), then [`sync_dir`] of the directory, so that
 /// the new entry is durable when this returns. With `keep_existing`, a file already at `path`
@@ -347,7 +367,7 @@ pub(super) fn try_write_atomic(
         written.map_err(|e| Unwritten::new(tmp.path(), e))?;
         drop(file);
         let renamed = tmp.rename(&mut turns, |tmp| {
-            if keep_existing && path.exists() {
+            if keep_existing && path.is_file() {
                 return Ok(Ok(false));
             }
             if let Err(e) = last() {
@@ -1081,7 +1101,16 @@ mod tests {
         let tmp = TempDir::new("no-file");
         let place = tmp.0.join("object");
         fs::create_dir_all(&place).unwrap();
+        let root = tmp.0.join("repo");
+        Repository::init(&root).unwrap();
+        fs::remove_file(root.join(MARKER)).unwrap();
+        fs::create_dir(root.join(MARKER)).unwrap();
+        let file = tmp.0.join("file");
+        fs::write(&file, "").unwrap();
         let begun = Instant::now();
+        assert!(Repository::open(&root).is_err());
+        assert!(Repository::init(&root).is_err());
+        assert!(move_to_trash(&file, &place, true).is_err());
         for read in [read_retrying, super::super::object::read_header] {
             assert_eq!(
                 read(&place).unwrap_err().kind(),

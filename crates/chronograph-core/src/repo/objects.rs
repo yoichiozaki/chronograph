@@ -219,8 +219,8 @@ impl Repository {
     }
 
     /// Makes commit `id` count as used just now, which is what the minimum age of a garbage
-    /// collection is measured from; `false` if it is not stored. Without the right to do that, it is
-    /// stored all the same (`true`).
+    /// collection is measured from; `false` if it is not stored. Without the right to do that, or if it is in a
+    /// pack and there is a directory in the place of its file, it is stored all the same (`true`).
     pub(super) fn touch(&self, id: CommitId) -> Result<bool> {
         let path = self.object_path(id);
         let mut turns = Turns::new();
@@ -260,6 +260,11 @@ impl Repository {
                         dir.and_then(|()| self.try_write_new(&path, links, &bytes, false, None));
                     return match written {
                         Err(e) if e.is_denied() => Ok(true),
+                        // A directory in the place of its file.
+                        Err(Unwritten {
+                            kind: Some(io::ErrorKind::IsADirectory),
+                            ..
+                        }) if self.is_packed(id)? => Ok(true),
                         // What it links to is deleted since, unless the disk has lost it.
                         Err(Unwritten {
                             error: Error::CommitNotFound(_),
@@ -371,6 +376,14 @@ impl Repository {
         Ok((bytes, object))
     }
 
+    /// Looks for packs that others have written since. Every walk with [`Repository::links_of`] begins with
+    /// this, because that compares only with the packs that the handle knows.
+    pub(super) fn begin_walk(&self) {
+        if self.current_packs().is_err() {
+            self.forget_packs();
+        }
+    }
+
     /// The links of stored commit `id`, read from the object's header alone (objects are
     /// checked when they are stored, and again whenever they are read in full).
     pub(super) fn links_of(&self, id: CommitId) -> Result<Links> {
@@ -382,10 +395,12 @@ impl Repository {
     }
 
     /// `links`, which the header of one copy of commit `id` gives, unless that of another copy in a pack gives
-    /// others: then one of them is damaged, and an intact copy says which.
+    /// others: then one of them is damaged, and an intact copy says which. It also does if the packs cannot be
+    /// read.
     fn agreed(&self, id: CommitId, links: Links) -> Result<Links> {
-        // (Without a list there is no copy to compare with.)
-        let packs = self.packs_at_hand().unwrap_or_default();
+        let Ok(packs) = self.packs_at_hand() else {
+            return links_in(id, &self.read_checked(id)?);
+        };
         let agrees = |(pack, at): (&Pack, _)| {
             let header = pack.read_header(at).ok();
             let other = header.and_then(|header| links_in(id, &header).ok());
@@ -787,6 +802,9 @@ impl Repository {
         limit: usize,
         after: Option<CommitId>,
     ) -> Result<Vec<CommitInfo>> {
+        if after.is_some() {
+            self.begin_walk();
+        }
         let mut commits = Vec::new();
         walk_page(&[id], limit, after, |c, skip| {
             if skip {
@@ -811,6 +829,7 @@ impl Repository {
         if !self.try_contains(ancestor)? {
             return Err(self.not_stored(ancestor));
         }
+        self.begin_walk();
         let mut walk = Walk::default();
         let mut cur = descendant;
         let links = loop {

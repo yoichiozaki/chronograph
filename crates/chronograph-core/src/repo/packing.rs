@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 
 use super::copies::Copies;
 use super::files::{
-    LockFile, deleting, io_error, is_damage, no_directory, read_retrying, retrying, sync_dir,
+    LockFile, deleting, io_error, is_damage, move_to_trash, no_directory, read_retrying, sync_dir,
 };
 use super::gc::{Held, Progress, is_young, observe, step, telling, time_and_size};
 use super::object::{links_in, read_header, sha256};
@@ -445,16 +445,11 @@ impl Repository {
     fn delete_file(&self, id: CommitId, time: SystemTime, patiently: bool) -> Result<bool> {
         let _finish = Aside::new();
         let (from, to) = (self.object_path(id), self.trash_path(id));
-        let moved = match patiently {
-            true => retrying(&from, || fs::rename(&from, &to)),
-            false => fs::rename(&from, &to),
-        };
-        match moved {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        match move_to_trash(&from, &to, patiently) {
+            Ok(true) => {}
+            Ok(false) => return Ok(true),
             Err(_) => return Ok(false),
-            Ok(()) => {}
         }
-        observe(true, &to);
         step("pack: moved");
         self.delete_trash(id, time, patiently)
     }

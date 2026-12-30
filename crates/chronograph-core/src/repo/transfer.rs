@@ -590,6 +590,7 @@ impl Repository {
         id: CommitId,
         limit: usize,
     ) -> Result<(Vec<CommitId>, Option<CommitId>)> {
+        self.begin_walk();
         let mut chain = Vec::new();
         let mut listed = HashSet::new();
         let mut cur = Some(id);
@@ -609,6 +610,7 @@ impl Repository {
 
 impl Remote for Repository {
     fn remote_chains(&self, ids: &[CommitId], limit: usize) -> Result<Vec<(CommitId, Links)>> {
+        self.begin_walk();
         page_of(ids, limit, |c| self.links_of(c))
     }
 
