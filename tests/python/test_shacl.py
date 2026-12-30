@@ -473,6 +473,12 @@ class ShaclApiTests(unittest.TestCase):
         self.assertEqual(shacl.Shapes(prefixes + b).missing_imports, ["urn:d"])
         with self.assertRaisesRegex(cg.InvalidValueError, r"imports that were not given: urn:b, urn:c"):
             shacl.Shapes(prefixes + a)
+        # With a base the document is the graph that its imports import back, whatever it says of itself.
+        listed = prefixes + "[] owl:imports <urn:b> . ex:A sh:targetNode ex:x ; sh:path (ex:b ex:c) ; sh:minCount 1 ."
+        back = prefixes + "<urn:b> owl:imports <urn:a> ."
+        for given in ({"urn:b": back}, {"urn:a": listed, "urn:b": back}):
+            shapes = shacl.Shapes(listed, base="urn:a", imports=given)
+            self.assertEqual((shapes.missing_imports, shapes.shape_count), ([], 1))
         with self.assertRaisesRegex(cg.InvalidValueError, "not an absolute IRI"):
             shacl.Shapes(prefixes + d, imports={"b": prefixes + b})
         with self.assertRaises(cg.RdfSyntaxError):
@@ -718,6 +724,10 @@ class ShaclApiTests(unittest.TestCase):
                 self.assertEqual(shacl.validator(data, shapes).results, expected)
             with self.assertRaisesRegex(cg.RdfSyntaxError, "loading remote context failed"):
                 shacl.Shapes(path, base=base)
+            # The options are for the import if the shapes graph is a snapshot.
+            importing = rdf.parse(f"<urn:a> <{rdf.OWL}imports> <{base}> .", "turtle")
+            shapes = shacl.Shapes(importing, contexts={url: {"@context": terms}}, imports={base: path})
+            self.assertEqual(shacl.validator(data, shapes).results, expected)
 
         # The direction of a text is lost, or a part of its datatype.
         directed = json.dumps(body).replace('"@language": "ar"', '"@language": "ar", "@direction": "rtl"')
@@ -1038,6 +1048,23 @@ class EntailmentTests(unittest.TestCase):
         followed = v.at(ahead)
         self.assertEqual((followed.results, followed.stats), (moved.results, moved.stats))
         self.assertEqual([x.focus_node for x in v.changes(followed).removed], [EX + "ann"])
+        # So does a history, from the first version of the reasoner's snapshot.
+        past = shacl.history(ahead, shapes, policy="dynamic")
+        self.assertEqual(
+            [(s.row, s.since, s.until) for s in past.spans],
+            [
+                (tuple(v.results), first.version_id, second.version_id),
+                (tuple(moved.results), second.version_id, None),
+            ],
+        )
+        self.assertEqual((past.stats["versions"], past.stats["incremental"]), (2, 1))
+        self.assertEqual(shacl.history(second, shapes).spans, ())
+        (late,) = shacl.history(ahead, shapes, since=second.version_id).spans
+        self.assertEqual(late.row, tuple(moved.results))
+        needy = shacl.Shapes(PREFIXES + "ex:shapes sh:entailment <http://www.w3.org/ns/entailment/RDFS> .")
+        self.assertEqual(shacl.history(ahead, needy).spans, ())
+        with self.assertRaisesRegex(cg.InvalidValueError, "entailment"):
+            shacl.history(second, needy)
         # With another policy the reasoner of the same version takes the place of the first one.
         kept = v.at(r.with_policy("conservative")).reasoner
         assert kept is not None
@@ -1059,6 +1086,8 @@ class EntailmentTests(unittest.TestCase):
             v.at(ontology.reasoner(rdf.parse(doc, "turtle"), "rdfs"))
         with self.assertRaisesRegex(cg.InvalidValueError, "leave graph out"):
             shacl.validator(r, shapes, graph="urn:g")
+        with self.assertRaisesRegex(cg.InvalidValueError, "leave graph out"):
+            shacl.history(r, shapes, graph="urn:g")
         with self.assertRaises(cg.InvalidValueError):
             shacl.validator(r, shapes, policy="eager")  # type: ignore[arg-type]
         for wrong in (v, shapes, None):

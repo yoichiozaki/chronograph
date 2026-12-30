@@ -290,6 +290,14 @@ fn rules_entailments_and_violations_follow_the_versions_including_merges() {
         Format::Turtle,
         None,
     ).unwrap();
+    let entailed = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         <urn:shapes> sh:entailment <http://www.w3.org/ns/entailment/RDFS> .
+         <urn:shape> sh:targetSubjectsOf <urn:q> ;
+             sh:property [ sh:path <urn:q> ; sh:maxCount 1 ] , [ sh:path <urn:back> ; sh:maxCount 0 ] .",
+        Format::Turtle,
+        None,
+    ).unwrap();
     let graphs = Graphs::default();
     for seed in 0..(16 / ONE_IN) as u64 {
         let mut rng = Rng::new(seed);
@@ -362,6 +370,23 @@ fn rules_entailments_and_violations_follow_the_versions_including_merges() {
                 shacl::history(&tip, &graphs, &shapes, policy, None, since)
             },
         );
+        // Shapes that see entailments only: the rule gives `urn:back`, the profile `urn:q`.
+        let reasoner = |v: &Snapshot| {
+            let rules = "t(Y, <urn:back>, X) :- t(X, <urn:q>, Y).";
+            let options = Default::default();
+            Reasoner::build_with_rules(v, &graphs, Profile::Rdfs, rules, options).unwrap()
+        };
+        let last = reasoner(&tip);
+        for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+            check_index(
+                &line,
+                |v| Validator::from_reasoner(&reasoner(v), &entailed, policy).unwrap(),
+                Validator::timeline,
+                Validator::changes,
+                |v| v.results().to_vec(),
+                |since| shacl::history_of_reasoner(&last, &entailed, policy, None, since),
+            );
+        }
     }
 }
 

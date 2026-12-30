@@ -6,7 +6,7 @@
 use chronograph_core::ontology::Reasoner;
 use chronograph_core::rdf::{self, Format};
 use chronograph_core::shacl::{
-    Shapes, ShapesGraph, ValidationChanges, ValidationResult, Validator,
+    self, Shapes, ShapesGraph, ValidationChanges, ValidationResult, Validator,
 };
 use chronograph_core::{Snapshot, UpdatePolicy};
 
@@ -79,7 +79,7 @@ fn shapes_graph(a: &Args<'_>, snapshot: ResolveSnapshot<'_>) -> Result<ShapesGra
                 _ => rdf::parse_dataset(text, format, base),
             };
             dataset
-                .map(|dataset| ShapesGraph::from_dataset(&dataset, &graphs))
+                .map(|dataset| ShapesGraph::from_document(&dataset, &graphs, base))
                 .map_err(|e| crate::rdf::rdf_error(text, e))
         }
         (true, true) => Err(ApiError::request(format!(
@@ -128,6 +128,22 @@ fn results_json(results: &[ValidationResult]) -> Json {
     Json::Arr(results.iter().map(result_json).collect())
 }
 
+/// The index in the field `reasoner`, if there is one: instead of a snapshot in the field `data` and of
+/// `graph`.
+fn reasoner(a: &Args<'_>, data: &str, handles: &Handles<'_>) -> Result<Option<Reasoner>, ApiError> {
+    if a.opt("reasoner").is_none() {
+        return Ok(None);
+    }
+    if let Some(other) = [data, "graph"].into_iter().find(|k| a.opt(k).is_some()) {
+        return Err(ApiError::request(format!(
+            "{} and {} are exclusive",
+            a.field("reasoner"),
+            a.field(other)
+        )));
+    }
+    (handles.reasoner)("reasoner").map(Some)
+}
+
 /// The validation that a request asks for: of the snapshot in the field `data`, with `graph` (the data
 /// graph, see [`Args::graphs`]), or of the entailments of a `reasoner`; against `shapes` or
 /// `shapes_data` (see [`shapes`]), optionally limiting each SPARQL step with `max_solutions`.
@@ -137,7 +153,7 @@ fn validator(
     policy: UpdatePolicy,
     handles: &Handles<'_>,
 ) -> Result<Validator, ApiError> {
-    if a.opt("reasoner").is_none() {
+    let Some(reasoner) = reasoner(a, data, handles)? else {
         let s = (handles.snapshot)(a, data)?;
         let shapes = shapes(a, handles.snapshot)?;
         return Ok(Validator::build_on_with_limit(
@@ -147,15 +163,7 @@ fn validator(
             policy,
             crate::sparql::max_solutions(a)?,
         )?);
-    }
-    if let Some(other) = [data, "graph"].into_iter().find(|k| a.opt(k).is_some()) {
-        return Err(ApiError::request(format!(
-            "{} and {} are exclusive",
-            a.field("reasoner"),
-            a.field(other)
-        )));
-    }
-    let reasoner = (handles.reasoner)("reasoner")?;
+    };
     let shapes = shapes(a, handles.snapshot)?;
     Ok(Validator::from_reasoner_with_limit(
         &reasoner,
@@ -240,15 +248,25 @@ pub(crate) fn read(v: &Validator, a: &Args<'_>) -> Result<Json, ApiError> {
     ]))
 }
 
-pub(crate) fn history(a: &Args<'_>, snapshot: ResolveSnapshot<'_>) -> Result<Json, ApiError> {
-    let found = chronograph_core::shacl::history(
-        &snapshot(a, "snapshot")?,
-        &a.graphs("graph")?,
-        &shapes(a, snapshot)?,
-        policy(a)?,
-        crate::sparql::max_solutions(a)?,
-        since(a)?,
-    )?;
+/// `shacl_history`: `snapshot` and `graph`, or `reasoner`, through whose version it goes; the shapes.
+pub(crate) fn history(a: &Args<'_>, handles: &Handles<'_>) -> Result<Json, ApiError> {
+    let found = match reasoner(a, "snapshot", handles)? {
+        Some(reasoner) => shacl::history_of_reasoner(
+            &reasoner,
+            &shapes(a, handles.snapshot)?,
+            policy(a)?,
+            crate::sparql::max_solutions(a)?,
+            since(a)?,
+        )?,
+        None => shacl::history(
+            &(handles.snapshot)(a, "snapshot")?,
+            &a.graphs("graph")?,
+            &shapes(a, handles.snapshot)?,
+            policy(a)?,
+            crate::sparql::max_solutions(a)?,
+            since(a)?,
+        )?,
+    };
     Ok(history_json(&found, result_json))
 }
 
@@ -589,6 +607,24 @@ mod tests {
         assert_eq!(validate(&mut s, r#""reasoner":6"#), read);
         assert!(read.at("results").to_text().contains("http://ex/b"));
         assert!(!read.at("results").to_text().contains("http://ex/a"));
+        // The history that a reasoner looks back on: a until it has a name, then b.
+        let past = format!(r#""op":"shacl_history","reasoner":6,{shapes}"#);
+        let spans = ok(&mut s, &format!("{{{past}}}"));
+        let Json::Arr(spans) = spans.at("spans") else {
+            panic!("no array")
+        };
+        let of = |i: usize| ["row", "since", "until"].map(|k| spans[i].at(k).to_text());
+        let row = |read: &Json| {
+            let Json::Arr(results) = read.at("results") else {
+                panic!("no array")
+            };
+            results[0].to_text()
+        };
+        let version = |index: &Json| index.at("version").to_text();
+        let (first, second) = (version(&index), version(&by_snapshot));
+        assert_eq!(of(0), [row(&once), first, second.clone()]);
+        assert_eq!(of(1), [row(&read), second, "null".into()]);
+        assert_eq!(spans.len(), 2);
         // Requests that make no sense.
         ok(
             &mut s,
@@ -600,9 +636,11 @@ mod tests {
             e.at("message").to_text()
         };
         let build = format!(r#""op":"index","kind":"shacl","reasoner":3,{shapes}"#);
-        for other in [r#""snapshot":1"#, r#""graph":"urn:g""#] {
-            let why = request(&mut s, &format!("{build},{other}"), "RequestError");
-            assert!(why.contains("are exclusive"), "{why}");
+        for fields in [&build, &past] {
+            for other in [r#""snapshot":1"#, r#""graph":"urn:g""#] {
+                let why = request(&mut s, &format!("{fields},{other}"), "RequestError");
+                assert!(why.contains("are exclusive"), "{why}");
+            }
         }
         let both = r#""op":"index_at","index":4,"snapshot":2,"reasoner":6"#;
         let why = request(&mut s, both, "RequestError");

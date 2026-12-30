@@ -1426,13 +1426,15 @@ impl Session {
                 let resolve = |h: u64| self.snapshots.get(&h).cloned();
                 Out::Value(crate::standing::run(op, a, &standing, &resolve)?)
             }
-            "shacl_history" => Out::Value(crate::shacl::history(a, &|a, k| self.snapshot(a, k))?),
-            "shacl_validate" => {
+            "shacl_history" | "shacl_validate" => {
                 let read = crate::shacl::Handles {
                     snapshot: &|a, k| self.snapshot(a, k),
                     reasoner: &|k| self.reasoner(a, k),
                 };
-                Out::Value(crate::shacl::validate(a, &read)?)
+                Out::Value(match op {
+                    "shacl_history" => crate::shacl::history(a, &read)?,
+                    _ => crate::shacl::validate(a, &read)?,
+                })
             }
             "shacl_report" | "shacl_check" | "shacl_explain" => {
                 let Index::Shacl(v) = self.index(a, "index")? else {

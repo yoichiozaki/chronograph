@@ -203,7 +203,10 @@ assert joined.missing_imports == [EX + "shapes/contact"]
 assert joined.shape_count == 3
 ```
 
-- **Imports of imports** are followed, each IRI once, so graphs may import each other. `Shapes` that are
+- **Imports of imports** are followed, each IRI once, so graphs may import each other. The shapes graph itself
+  counts as read under its own IRIs: the `base` of its document, the name of the graph that `graph` selects,
+  and the IRI of which it says what that imports (`staff` above), if there is just one that it does not
+  import itself. If it says that of several, give the `base`. `Shapes` that are
   imported bring along what they were given themselves; `imports` comes first if both have an IRI.
   An entry that nothing imports is not used.
 - **A missing import is no error**, because the rest can often be used without it. It means less validation than the author
@@ -372,7 +375,9 @@ assert "recursive through <http://www.w3.org/ns/shacl#not> (http://example.org/L
 - **An explanation** goes one step at a time, as [for other nested shapes](#why-a-value-does-not-conform-to-a-nested-shape):
   `reached.explain` says for Bob that Carol does not conform, and for that result that Carol has no
   address. If the data has a cycle, such steps can lead back to where they began. The details of a
-  report do not: a result that would explain itself is left out.
+  report do not. Where results explain each other, `sh:detail` leads only to those that are as near to
+  a result without details or nearer. So no result is a detail of itself, and each leads to
+  what is wrong in the end, but it need not have every reason that `explain` gives for it.
 
 ## The data graph
 
@@ -534,7 +539,7 @@ assert detailed.count("sh:detail") == 2
 - **Results do not name the constraint**, only its shape and component. If a shape has several constraints of the
   component, such as two `sh:node`, the answer has the results for all of them that fail, each once.
 - **The version** is the one of the validator. A result of another version is explained by what holds here, so
-  the answer can be empty.
+  the answer can be empty: if the value conforms now, or if the focus node does not have it any more.
 - **`report(details=True)`** has the explanation of every result as `sh:detail` (section 3.6.2.4), and those of
   the details too. Equal details are one node. The details are no `sh:result` of the report. A report with details can be much larger.
 
@@ -570,6 +575,10 @@ rdf.load_into(g, school + 'ex:ann ex:name "Ann" .', "turtle")
 moved = entailed.at(g.commit("Ann has a name"))         # moves the reasoner along
 assert moved.conforms and moved.mode == "incremental" and moved.reasoner.mode == "incremental"
 assert moved.results == shacl.validator(moved.reasoner.materialize(), shapes).results
+
+past = shacl.history(moved.reasoner, shapes)            # since when, and until when
+assert [(s.row, s.since, s.until) for s in past.spans] == [
+    (tuple(entailed.results), term1.version_id, moved.version_id)]
 ```
 
 - **The results** are those of validating the snapshot that
@@ -580,6 +589,9 @@ assert moved.results == shacl.validator(moved.reasoner.materialize(), shapes).re
   affect as [below](#incremental-validation). `at` takes a snapshot and moves the validator's
   `reasoner`, or it takes a reasoner that has moved already, so that several validators, or a validator
   and your own code, share one: `v.at(reasoner.at(target))`.
+- **The history** (`shacl.history`) of a reasoner goes through the versions of its snapshot, from the
+  root or `since`. Each is validated with what the profile, the rules and the graphs of the reasoner
+  entail there. For the first of these versions the reasoner is made anew, and from there it moves.
 - **Two policies.** The reasoner maintains or rebuilds its entailments under its own policy. That of the
   validator says what it does with their changes: `"conservative"` rebuilds when a triple that the
   shapes read is not entailed any more. A change of the class hierarchy needs no rebuild here, because
@@ -718,8 +730,9 @@ the results that `at` replaced between the two versions, not the number of all r
 
 **Which release broke the shape?** `timeline` gives one `ValidationChanges` per step.
 `shacl.history` follows the results along the [parent history](standing-queries.md#what-a-query-has-returned-query_history).
-It takes the shapes, data graph and policy of `validator` on a snapshot and an optional starting
-version ID `since`. Each occurrence of a result has its own span.
+It takes what `validator` takes, a snapshot or a [reasoner](#validating-what-an-ontology-entails) with
+the shapes, data graph, policy and limit, and an optional starting version ID `since`. Each occurrence
+of a result has its own span.
 
 ```python
 fixed, broken = v.timeline([v2.snapshot, v3.snapshot])
@@ -840,7 +853,8 @@ version under both policies. Shapes that name blank nodes, taken from any versio
 with merges, are checked on every other version against a model that knows what each version contains.
 Validators of entailments are checked at every version of random histories
 of data and axioms, under both profiles and policies, against the snapshot that has the entailments
-written down (with a query among the shapes), and in Python against pyshacl on the closure that owlrl
+written down (with a query among the shapes), their histories against validators made anew on every
+version, and in Python against pyshacl on the closure that owlrl
 computes (`inference="rdfs"` and `"owlrl"`).
 The regular-expression engine is also checked against a backtracking reference matcher on random
 patterns and texts.
@@ -908,7 +922,7 @@ The [WebAssembly protocol](wasm.md) has these operations:
 | `index_read` | `index`, `node` (optional) | `{conforms, results: [{focus_node, path, value, source_shape, constraint_component, severity, messages, source_constraint}]}`, sorted; the results of the focus node `node` only if given |
 | `shacl_changes` | `index`, `other`: two versions of one validation | `{version, added: [results], removed: [results]}` |
 | `shacl_timeline` | `index`, `snapshots` | an array of `shacl_changes` feeds |
-| `shacl_history` | `snapshot`, `since`, `graph`, `policy`, `max_solutions` and the shapes as for `index` | `{columns, spans, stats}` for the results |
+| `shacl_history` | `snapshot` and `graph`, or `reasoner`; `since`, `policy`, `max_solutions` and the shapes as for `index` | `{columns, spans, stats}` for the results |
 | `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner`; `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_contexts`, `shapes_expand_context`, `shapes_rdf_direction`, `shapes_graph`, `shapes_imports` | `{conforms, results}`: a one-shot validation |
 | `shacl_check` | `index`, `node`, `shape` | an array of the results of [one node](#one-node) for one shape |
 | `shacl_explain` | `index`, `result` (an object from `results`) | an array of the results that [explain](#why-a-value-does-not-conform-to-a-nested-shape) it |
@@ -949,6 +963,7 @@ let moved = v.at(&later)?;                                           // stats(),
 let feed = v.changes(&moved)?;                                       // ValidationChanges { version_id, added, removed }
 let feeds = v.timeline(std::slice::from_ref(&later))?;
 let past = shacl::history(&later, v.graphs(), &shapes, v.policy(), None, None)?;
+let past = shacl::history_of_reasoner(&reasoner, &shapes, v.policy(), None, None)?;   // of what it entails
 let report = moved.report().to_snapshot("report")?;                   // or to_dataset()
 let detailed = moved.report_with_details()?;                         // with sh:detail
 let once = shacl::validate(&snapshot, &shapes)?;                     // a ValidationReport
