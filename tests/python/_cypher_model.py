@@ -26,6 +26,7 @@ from __future__ import annotations
 import functools
 import math
 import random
+import statistics
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -660,10 +661,7 @@ def aggregate(name: str, values: list[list[Any]]) -> Any:
     if name in ("stDev", "stDevP"):
         if len(terms) < 2:
             return 0.0
-        exact = [*map(Fraction, terms)]
-        mean = sum(exact) / len(exact)
-        squares = sum((x - mean) ** 2 for x in exact)
-        return math.sqrt(squares / (len(exact) - (name == "stDev")))
+        return statistics.stdev(terms) if name == "stDev" else statistics.pstdev(terms)
     return float(sum(map(Fraction, terms)) / len(terms)) if terms else None
 
 
@@ -671,14 +669,14 @@ def percentile(name: str, values: list[list[Any]], place: float | None) -> Any:
     terms = sorted((x for [x] in values), key=functools.cmp_to_key(total))
     if not terms or place is None:
         return None
+    p = Fraction(place)
     if name == "percentileDisc":
         # The first value that has at least this share of the values up to and with itself.
-        return next(x for i, x in enumerate(terms, 1) if i >= place * len(terms))
-    low = math.floor(place * (len(terms) - 1))
-    part = place * (len(terms) - 1) - low
-    if part == 0 or terms[low] == terms[low + 1]:  # (Rounded, the sum of two parts of 3 can be a bit less.)
+        return next(x for i, x in enumerate(terms, 1) if Fraction(i, len(terms)) >= p)
+    low, part = divmod(p * (len(terms) - 1), 1)
+    if part == 0:
         return float(terms[low])
-    return float(terms[low] * (1 - part) + terms[low + 1] * part)
+    return float(Fraction(terms[low]) * (1 - part) + Fraction(terms[low + 1]) * part)
 
 
 def to_boolean(x: Any) -> bool | None:
