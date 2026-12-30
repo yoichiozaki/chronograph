@@ -16,7 +16,7 @@ use super::super::syntax::Dir;
 use super::super::view::{GraphView, Walk, merged};
 use crate::attrs::Attrs;
 use crate::graph::{GraphState, Snapshot};
-use crate::lookup::{Index, Kind};
+use crate::lookup::{Kind, Types, Values};
 use crate::symbols::NamesView;
 use crate::version::Lineage;
 
@@ -121,15 +121,6 @@ impl HandleView<'_> {
             self.names.get(a).cmp(self.names.get(b))
         }
     }
-
-    /// The opposite direction of a pattern relationship.
-    pub(crate) fn reverse(dir: Dir) -> Dir {
-        match dir {
-            Dir::Out => Dir::In,
-            Dir::In => Dir::Out,
-            Dir::Both => Dir::Both,
-        }
-    }
 }
 
 impl GraphView for HandleView<'_> {
@@ -156,8 +147,12 @@ impl GraphView for HandleView<'_> {
         found.filter(|&h| self.has_node(h))
     }
 
-    fn index(&self, kind: &Kind) -> Option<&Index> {
-        self.state.lookups.get(kind)
+    fn index(&self, kind: &Kind) -> Option<&Values> {
+        self.state.lookups.values(kind)
+    }
+
+    fn types(&self) -> Option<&Types> {
+        self.state.lookups.types()
     }
 
     fn note_untyped(&self, tried: usize) {

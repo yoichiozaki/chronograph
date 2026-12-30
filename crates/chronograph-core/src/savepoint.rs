@@ -151,7 +151,7 @@ mod tests {
         // Other branches can shift the ranks, but not their relative order.
         assert!(ordered.is_sorted_by(|a, b| a < b));
         let state = s.with_lookups(&[Kind::Label]);
-        let labels = state.lookups.get(&Kind::Label).unwrap();
+        let labels = state.lookups.values(&Kind::Label).unwrap();
         let names = s.names();
         let marked = labels
             .nodes(labels.equal(&"marked".into()))

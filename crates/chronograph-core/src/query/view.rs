@@ -12,7 +12,7 @@ use crate::algorithms::frozen::{Frozen, Rows};
 use crate::attrs::Attrs;
 use crate::cancel::Ticker;
 use crate::graph::{Graph, GraphState, Snapshot};
-use crate::lookup::{Index, Kind};
+use crate::lookup::{Kind, Types, Values};
 use crate::symbols::NamesView;
 use crate::version::Lineage;
 
@@ -46,12 +46,20 @@ pub(crate) trait GraphView {
     fn find(&self, id: &str) -> Option<u32>;
     /// The index of `kind`, if the statement has it. It names nodes by numbers of its own, for
     /// [`GraphView::indexed`].
-    fn index(&self, _: &Kind) -> Option<&Index> {
+    fn index(&self, _: &Kind) -> Option<&Values> {
+        None
+    }
+    /// The index of the types of relationships, likewise.
+    fn types(&self) -> Option<&Types> {
         None
     }
     /// The number of a node that an index names.
     fn indexed(&self, entry: u32) -> u32 {
         entry
+    }
+    /// The reverse: the number that an index has for the node `v`.
+    fn entry(&self, v: u32) -> u32 {
+        v
     }
     /// Notes that a statement tries so many nodes and relationships because it has no index of types.
     fn note_untyped(&self, _: usize) {}
@@ -88,6 +96,14 @@ pub(crate) trait GraphView {
     fn in_degree(&self, v: u32) -> usize;
     /// Neighbors (in plus out if directed).
     fn degree(&self, v: u32) -> usize;
+    /// How many neighbors `v` has along `dir`. (`Both` counts one twice that is on both sides.)
+    fn degree_along(&self, v: u32, dir: Dir) -> usize {
+        match dir {
+            Dir::Out => self.out_degree(v),
+            Dir::In => self.in_degree(v),
+            Dir::Both => self.degree(v),
+        }
+    }
     /// The ID order of two nodes.
     fn node_order(&self, a: u32, b: u32) -> Ordering;
     /// Whether the statement has read so much this way that it should start over on another view, and
@@ -466,8 +482,12 @@ impl GraphView for StateView {
         }
     }
 
-    fn index(&self, kind: &Kind) -> Option<&Index> {
-        self.state.lookups.get(kind)
+    fn index(&self, kind: &Kind) -> Option<&Values> {
+        self.state.lookups.values(kind)
+    }
+
+    fn types(&self) -> Option<&Types> {
+        self.state.lookups.types()
     }
 
     fn note_untyped(&self, tried: usize) {
@@ -480,6 +500,11 @@ impl GraphView for StateView {
             Way::Dense(g) => g.number(entry),
             Way::Handles(_) => entry,
         }
+    }
+
+    #[inline]
+    fn entry(&self, v: u32) -> u32 {
+        self.handle(v)
     }
 
     fn is_directed(&self) -> bool {

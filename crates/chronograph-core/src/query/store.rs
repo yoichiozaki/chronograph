@@ -23,7 +23,7 @@ use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Graph;
-use crate::lookup::{Index, Kind, Lookups};
+use crate::lookup::{Kind, Lookups, Place, Types, Values};
 use crate::multi::{fresh_key, record};
 
 /// The weight and attributes of an edge the statement created or changed (for a multigraph,
@@ -126,15 +126,6 @@ impl Store {
         }
     }
 
-    /// The number that the indexes have for node `v`.
-    fn entry(&self, v: u32) -> u32 {
-        if v < self.base_n {
-            self.base.handle(v)
-        } else {
-            v - self.base_n + self.base.state.bound as u32
-        }
-    }
-
     /// The external ID of a node by its number in the indexes.
     fn entry_name(&self, entry: u32) -> &str {
         match (entry as usize).checked_sub(self.base.state.bound) {
@@ -149,9 +140,12 @@ impl Store {
             return;
         }
         let mut lookups = std::mem::take(&mut self.lookups);
-        lookups.change(self.entry(v), self.node_attrs(v), new, &|a, b| {
-            self.entry_name(a).cmp(self.entry_name(b))
-        });
+        lookups.change(
+            Place::Node(self.entry(v)),
+            self.node_attrs(v),
+            new,
+            &|a, b| self.entry_name(a).cmp(self.entry_name(b)),
+        );
         self.lookups = lookups;
     }
 
@@ -164,11 +158,11 @@ impl Store {
         // (The attributes of an undirected edge have the smaller handle first.)
         let (a, b) = (self.entry(key.0), self.entry(key.1));
         let edge = match self.base.directed() || a <= b {
-            true => (a, b),
-            false => (b, a),
+            true => Place::Edge(a, b),
+            false => Place::Edge(b, a),
         };
         let old = self.edge_alive(key).then(|| self.edge_attrs(key.0, key.1));
-        lookups.change_edge(edge, old.flatten(), new, &|a, b| {
+        lookups.change(edge, old.flatten(), new, &|a, b| {
             self.entry_name(a).cmp(self.entry_name(b))
         });
         self.lookups = lookups;
@@ -643,8 +637,12 @@ impl GraphView for Store {
         v.filter(|&v| self.node_alive(v))
     }
 
-    fn index(&self, kind: &Kind) -> Option<&Index> {
-        self.lookups.get(kind)
+    fn index(&self, kind: &Kind) -> Option<&Values> {
+        self.lookups.values(kind)
+    }
+
+    fn types(&self) -> Option<&Types> {
+        self.lookups.types()
     }
 
     fn note_untyped(&self, tried: usize) {
@@ -655,6 +653,14 @@ impl GraphView for Store {
         match (entry as usize).checked_sub(self.base.state.bound) {
             None => self.base.indexed(entry),
             Some(i) => self.base_n + i as u32,
+        }
+    }
+
+    fn entry(&self, v: u32) -> u32 {
+        if v < self.base_n {
+            self.base.entry(v)
+        } else {
+            v - self.base_n + self.base.state.bound as u32
         }
     }
 

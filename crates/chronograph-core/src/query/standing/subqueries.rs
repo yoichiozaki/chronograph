@@ -372,7 +372,7 @@ impl Walk<'_, '_> {
                 let (dir, to) = if forward {
                     (link.rel.dir, place.at)
                 } else {
-                    (HandleView::reverse(link.rel.dir), link.from)
+                    (link.rel.dir.reverse(), link.from)
                 };
                 (nodes, edges) = self.follow(&nodes, link.rel, dir, None)?;
                 nodes.retain(|&v| asked.labels_fit(view, (s, ways.reach), to, v));
@@ -525,7 +525,7 @@ impl Marks<'_, '_> {
                         self.found(asked, s, i, ways, (&[], &[v]), changed, &mut done)?;
                     }
                     let Some(link) = &place.link else { continue };
-                    let back = HandleView::reverse(link.rel.dir);
+                    let back = link.rel.dir.reverse();
                     if has_labels && bound && place.node_fails {
                         let ways = ways
                             .entry((s, Role::Checked))
@@ -669,7 +669,7 @@ fn around(
     }
     let hops = Some((0, max.map(|max| max - u64::from(cur != next))));
     let mut walk = Walk { cx, work };
-    let (starts, _) = walk.follow(&[cur], rel, HandleView::reverse(rel.dir), hops)?;
+    let (starts, _) = walk.follow(&[cur], rel, rel.dir.reverse(), hops)?;
     let (ends, _) = walk.follow(&[next], rel, rel.dir, hops)?;
     Ok((starts, ends))
 }

@@ -110,6 +110,8 @@ struct Writer {
     /// The variables in scope: nodes and relationships (or null), and anything else.
     nodes: Vec<String>,
     rels: Vec<String>,
+    /// Those of `rels` that are no lists.
+    single: Vec<String>,
     values: Vec<String>,
     count: usize,
 }
@@ -165,6 +167,10 @@ fn params() -> Params {
         (
             "ids",
             Value::from(vec!["n3".into(), "n8".into(), "zz".into(), 1.into()]),
+        ),
+        (
+            "types",
+            Value::from(vec!["S".into(), "R".into(), Value::Null, "S".into()]),
         ),
         ("text", "a".into()),
         ("null", Value::Null),
@@ -318,6 +324,8 @@ impl Writer {
             let hops = self.rng.pick(&["", "", "", "", "*1..2", "*0..1", "*2"]);
             self.rels.extend((!name.is_empty()).then(|| name.clone()));
             let props = self.rng.pick(&["", "", "", "", "", "", " {w: 1}"]);
+            let named = !name.is_empty() && hops.is_empty();
+            self.single.extend(named.then(|| name.clone()));
             let rel = format!("[{name}{types}{hops}{props}]");
             let node = self.pattern_node();
             out += &match self.rng.below(3) {
@@ -390,10 +398,44 @@ impl Writer {
         }
     }
 
+    fn rel_condition(&mut self, r: &str) -> String {
+        let x = self.operand();
+        let ty = self
+            .rng
+            .pick(&["'T'", "'S'", "'R'", "'None'", "null", "$text", "1"]);
+        let order = self.rng.pick(&["<", "<=", ">", ">="]);
+        match self.rng.below(18) {
+            0 | 1 => format!("type({r}) = {ty}"),
+            2 => format!("{ty} = type({r})"),
+            3 | 4 => format!("type({r}) IN $types"),
+            5 => format!("type({r}) IN [{ty}, 'R', {x}]"),
+            6 | 7 => format!("{r}:{}", self.rng.pick(&["T", "S", "R", "None"])),
+            8 => format!("({r}:R OR type({r}) = {ty})"),
+            9 => format!("NOT type({r}) = {ty}"),
+            10 | 11 => format!("{r}.w = {x}"),
+            12 => format!("{x} = {r}.w"),
+            13 => format!("{r}.w {order} {x}"),
+            14 => format!("{r}.w IN [{x}, 1]"),
+            15 => format!(
+                "{r}.w STARTS WITH {}",
+                self.rng.pick(&["'a'", "$text", "null"])
+            ),
+            // This raises an error for some values.
+            16 => format!("{r}.w + 1 > 1"),
+            _ => format!("{r}.type = {ty}"),
+        }
+    }
+
     fn filter(&mut self) -> String {
         let n = [0, 0, 1, 1, 1, 2, 3][self.rng.below(7)];
         let nodes: Vec<String> = (0..n).filter_map(|_| self.node()).collect();
-        let all: Vec<String> = nodes.iter().map(|a| self.condition(a)).collect();
+        let mut all: Vec<String> = nodes.iter().map(|a| self.condition(a)).collect();
+        let rels = self.single.len();
+        if rels > 0 && self.chance(2) {
+            let r = self.single[self.rng.below(rels)].clone();
+            let at = self.rng.below(all.len() + 1);
+            all.insert(at, self.rel_condition(&r));
+        }
         if all.is_empty() {
             return String::new();
         }
@@ -444,6 +486,13 @@ impl Writer {
             (5, Some(a)) => format!("REMOVE {a}:{label} "),
             (6, Some(a)) => format!("REMOVE {a}.{key} "),
             (7, Some(a)) if self.chance(2) => format!("DETACH DELETE {a} "),
+            (9, _) if !self.single.is_empty() => {
+                let r = self.single[self.rng.below(self.single.len())].clone();
+                match self.rng.below(3) {
+                    0 => format!("REMOVE {r}.w "),
+                    _ => format!("SET {r}.w = {x} "),
+                }
+            }
             (8, _) => {
                 format!("FOREACH (i IN [{x}, {y}, 1] | MERGE (:{label} {{{key}: i}})) ")
             }
@@ -474,6 +523,7 @@ impl Writer {
     fn statement(&mut self, writes: bool) -> String {
         self.nodes.clear();
         self.rels.clear();
+        self.single.clear();
         self.values.clear();
         let mut out = String::new();
         if !writes || self.chance(2) {
@@ -530,8 +580,15 @@ fn graph(rng: &mut Rng) -> Graph {
             continue;
         }
         let mut attrs = vec![("type", Value::from(rng.pick(&["T", "S", "T", "S", "R"])))];
-        if rng.below(3) == 0 {
-            attrs.push(("w", Value::Int(1)));
+        if rng.below(12) == 0 {
+            // No type, or one that is no name.
+            attrs.clear();
+            attrs.extend((rng.below(2) == 0).then(|| ("type", Value::Int(1))));
+        }
+        match rng.below(6) {
+            0 | 1 => attrs.push(("w", Value::Int(1))),
+            2 => attrs.push(("w", values[rng.below(values.len())].clone())),
+            _ => {}
         }
         if g.is_multigraph() {
             g.add_parallel_edge(u, v, None, 1, attrs).unwrap();
@@ -577,7 +634,7 @@ fn queries_with_lookups_answer_like_scans() {
     let params = params();
     let (mut rows, mut errors) = (0, 0);
     FOUND.set(0);
-    for seed in 1..=cases(400) {
+    for seed in 1..=cases(480) {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         // Each way has versions of its own, so that none reads what another one prepared.
         let versions: Vec<Snapshot> = WAYS
@@ -588,6 +645,7 @@ fn queries_with_lookups_answer_like_scans() {
             rng: Rng(rng.0 ^ 0xA5A5),
             nodes: Vec::new(),
             rels: Vec::new(),
+            single: Vec::new(),
             values: Vec::new(),
             count: 0,
         };
@@ -636,6 +694,7 @@ fn statements_with_lookups_change_the_graph_like_scans() {
             rng: Rng(rng.0 ^ 0x5A5A),
             nodes: Vec::new(),
             rels: Vec::new(),
+            single: Vec::new(),
             values: Vec::new(),
             count: 0,
         };
@@ -697,6 +756,7 @@ fn standing_queries_with_lookups_follow_changes() {
             rng: Rng(rng.0 ^ 0x3C3C),
             nodes: Vec::new(),
             rels: Vec::new(),
+            single: Vec::new(),
             values: Vec::new(),
             count: 0,
         };
@@ -1165,8 +1225,13 @@ fn a_way_back_through_a_hub_gives_way_to_another_one() {
         ),
         // The one relationship begins at the hub, but few know somebody with this value.
         (
+            "MATCH (a)-[:KNOWS|WORKS_AT]->(b {k: 20})-[:RENTS]->(c) RETURN a, c",
+            (0, 15),
+        ),
+        // Nobody knows the hub, and the index says so.
+        (
             "MATCH (a)-[:KNOWS]->(b {k: 20})-[:RENTS]->(c) RETURN a, c",
-            (0, 10),
+            (0, 0),
         ),
     ] {
         for s in &sizes {
