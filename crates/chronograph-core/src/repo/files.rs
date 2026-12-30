@@ -657,7 +657,9 @@ impl LockFile {
             loop {
                 let (tmp, mut file) = Unfinished::create(&path.with_file_name(super::MARKER))?;
                 #[cfg(test)]
-                super::tests::step("lock: writing");
+                if tests::STOP_BEFORE_LOCK_WRITE.replace(false) {
+                    super::tests::step("lock: writing");
+                }
                 file.write_all(holder.as_bytes())?;
                 match tmp.rename(&mut turns, |from| fs::hard_link(from, path)) {
                     None => continue,
@@ -1207,11 +1209,18 @@ mod tests {
         assert!((0..1000).all(|_| !unknown.is_over(None)));
     }
 
+    // Other interleavings begin after the lock is held.
+    #[cfg(target_os = "linux")]
+    thread_local! {
+        pub(super) static STOP_BEFORE_LOCK_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_lock_is_not_visible_before_its_holder_is_written() {
         let tmp = TempDir::new("lock-holder");
         let path = tmp.0.join("gc.lock");
+        STOP_BEFORE_LOCK_WRITE.set(true);
         assert!(super::super::gc::tests::crash(0, || {
             LockFile::create(&path).unwrap();
         }));
