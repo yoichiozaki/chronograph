@@ -92,6 +92,7 @@
 
 mod changes;
 pub(crate) mod compile;
+mod demand;
 mod edb;
 mod eval;
 mod forecast;

@@ -373,6 +373,7 @@ class Arguments(unittest.TestCase):
     def test_sequences_are_not_keys_or_sets(self) -> None:
         facts = cg.datalog(self.snapshot, "p(X, Y) :- edge(X, Y).")
         lp = algorithms.linear_program
+        standing = self.objects["sparql.StandingQuery"]
         cases: dict[str, tuple[Callable[[Any], object], tuple[Any, ...]]] = {
             "objective": (lambda x: lp(x), (0, 1)),
             "constraints": (lambda x: lp([1], x), (((1,), "<=", 2),)),
@@ -381,15 +382,29 @@ class Arguments(unittest.TestCase):
             "fact": (lambda x: facts.contains("p", x), ("a", "b")),
             "correspondence": (lambda x: ontology.evaluate([x], []), ("a", "b")),
             "edge": (lambda x: cg.from_edges([x]), ("a", "b")),
+            "timeline": (self.objects["StandingQuery"].timeline, (self.snapshot,)),
+            "SPARQL timeline": (standing.timeline, (standing.snapshot,)),
+            "simple path": (lambda x: algorithms.is_simple_path(self.snapshot, x), ("a", "b")),
+            "path weight": (lambda x: algorithms.path_weight(self.snapshot, x), ("a", "b")),
+            "degree sequence": (generators.havel_hakimi_graph, (0,)),
+            "graphical": (generators.is_graphical, (0, 1, 2)),
+            "sizes": (lambda x: generators.stochastic_block_model(x, [[1]]), (1,)),
+            "probabilities": (lambda x: generators.stochastic_block_model([1], x), ((1,),)),
+            "probability row": (lambda x: generators.stochastic_block_model([1], [x]), (1,)),
             "keep_commits": (lambda x: self.objects["Repository"].gc(keep_commits=x, dry_run=True), ()),
         }
         for name, (read, keys) in cases.items():
-            for value in (dict.fromkeys(keys, 1), set(keys), frozenset(keys), b"", ""):
+            for value in (dict.fromkeys(keys, 1), set(keys), frozenset(keys), b"", bytearray(), ""):
                 with self.subTest(name, value=value), self.assertRaises(TypeError):
                     read(value)
         with self.assertRaises(TypeError):
             lp([1, 0], [({3, 1}, "<=", 6)])
         self.assertEqual(lp([1, 0], [({0: 3, 1: 1}, "<=", 6)], maximize=True).x, [2, 0])
+
+    def test_from_edges_does_not_discard_mapping_values(self) -> None:
+        with self.assertRaises(TypeError):
+            cg.from_edges({("a", "b"): 5})
+        self.assertEqual(cg.from_edges({("a", "b")}).edges(), [("a", "b", 1)])
 
     def test_same_characters_cannot_replace_a_value(self) -> None:
         class Name(str):

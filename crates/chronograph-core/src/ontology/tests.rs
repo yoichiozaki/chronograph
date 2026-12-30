@@ -1688,7 +1688,7 @@ fn named_graphs_are_not_reasoned_over() {
 // Class-level reasoning.
 
 use crate::algorithms::rng::Rng;
-use crate::datalog::compile::compile_rules;
+use crate::datalog::compile::{compile_rules, compile_with_own};
 use crate::datalog::{Datalog, DatalogOptions, Term};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 
@@ -3514,6 +3514,23 @@ fn rules_of_ones_own_have_names_in_explanations_and_count_in_materializations() 
     let plain = Reasoner::build(&written, Profile::OwlRl).unwrap();
     assert_eq!(plain.triples(), r.triples());
     assert!(plain.contains(&id(":a"), &id(":uncle"), &id(":c")));
+    // What rules read as `t` and as `triple` is one assertion.
+    let both =
+        "a(X) :- t(X, e:parent, _). b(X) :- triple(X, e:parent, _). t(X, e:q, X) :- a(X), b(X).";
+    let r = with_rules(&s, both).unwrap();
+    let steps = r.explain(&id(":a"), &id(":q"), &id(":a")).unwrap().unwrap();
+    let found: Vec<_> = steps
+        .iter()
+        .map(|s| (&*s.relation, &s.premises[..]))
+        .collect();
+    let expected: [(&str, &[usize]); 4] = [
+        ("triple", &[1, 2]),
+        ("a", &[3]),
+        ("b", &[3]),
+        ("triple", &[]),
+    ];
+    assert_eq!(found, expected);
+    assert_eq!(steps[3].kind, ExplanationKind::Asserted);
     // Other rules are another index.
     let other = with_rules(&s, "").unwrap();
     let error = r.changes(&other).unwrap_err().to_string();
@@ -3545,6 +3562,26 @@ fn rules_of_ones_own_that_cannot_stand_are_errors_at_their_place() {
             "the subject",
         ),
         ("t(X, e:q, 5) :- t(X, _, _).", "5", "the object"),
+        (
+            "t(e:a, e:q, e:b) :- not triple(e:a, e:p, 1).",
+            "1",
+            "the object",
+        ),
+        (
+            r#"t(X, e:q, X) :- triple(X, "_:b", _)."#,
+            "\"_:b\"",
+            "the predicate",
+        ),
+        (
+            "t(e:a, e:q, e:b) :- not t(e:a, e:p, true).",
+            "true",
+            "true is not",
+        ),
+        (
+            r#"t(X, e:q, X) :- triple(X, _, _), N = count : { t(X, _, "half") }, N < 1."#,
+            "\"half\"",
+            "RDF term",
+        ),
         ("t(X, e:q, Y) :- t(X, _, _).", "Y", "Y"),
         (
             r#"@rule "cax-sco" t(X, e:q, X) :- t(X, _, _)."#,
@@ -3588,6 +3625,16 @@ fn rules_of_ones_own_that_cannot_stand_are_errors_at_their_place() {
             other => panic!("{rules}: {:?}", other.map(|r| r.triples())),
         }
     }
+    // The node ID of the number is a term, and a literal can be the subject of a generalized triple.
+    let one = r#""\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>""#;
+    let rules = format!(
+        "t(e:a, e:missing, e:one) :- not triple(e:a, e:p, {one}). mine(X) :- t({one}, _, X)."
+    );
+    for (object, missing) in [("\"1\"^^xsd:integer", false), ("\"2\"^^xsd:integer", true)] {
+        let r = with_rules(&snapshot(&[(":a", ":p", object)], &[]), &rules).unwrap();
+        assert_eq!(r.contains(&id(":a"), &id(":missing"), &id(":one")), missing);
+        assert_eq!(r.datalog().count("mine").unwrap() == 0, missing);
+    }
     // Negation over what no rule for triples derives is fine.
     let rules = "last(X) :- triple(_, _, X), not triple(X, _, _).
         t(X, rdf:type, e:Last) :- last(X).";
@@ -3610,6 +3657,137 @@ fn rules_of_ones_own_that_cannot_stand_are_errors_at_their_place() {
                 assert!(error.contains("not for rules"), "{rule}: {error}");
             }
         }
+    }
+}
+
+/// Rules that read the types and the differences of literals have what table 8 says to the letter,
+/// also after changes, unless two different literals are the same.
+#[test]
+fn rules_of_ones_own_read_literals_like_the_letter() {
+    let programs = [
+        "mine(X, D) :- triple(X, _, V), t(V, rdf:type, D).",
+        "mine(X) :- triple(X, _, V), t(V, rdf:type, xsd:integer).
+         t(X, rdf:type, e:C1) :- mine(X).",
+        "mine(V) :- triple(_, _, V), not t(V, rdf:type, xsd:decimal).",
+        "mine(V, D) :- t(V, P, D), triple(_, _, V), P = rdf:type.",
+        "mine(P) :- t(_, P, V), starts_with(V, \"\\\"\"), P != owl:differentFrom.",
+        "mine(X, N) :- triple(X, _, _),
+             N = count : { triple(X, _, V), t(V, P, W), P != owl:differentFrom }.",
+        "mine(V, W) :- triple(X, _, V), triple(X, _, W), t(V, owl:differentFrom, W).",
+        "mine(V, W) :- triple(_, _, V), triple(_, _, W), not t(V, owl:differentFrom, W).",
+        "asked(owl:differentFrom). asked(owl:sameAs).
+         mine(V, P, W) :- asked(P), t(V, P, W), starts_with(V, \"\\\"\").",
+        "mine(V, U) :- t(V, owl:differentFrom, W), t(W, owl:differentFrom, U),
+             t(V, rdf:type, xsd:integer), V != U.",
+        "value(V) :- triple(_, _, V).
+         mine(V, W) :- value(V), value(W), t(V, owl:differentFrom, W).",
+        "odd(V) :- triple(_, _, V), not t(V, rdf:type, xsd:decimal).
+         mine(V, W) :- odd(V), t(V, owl:differentFrom, W).",
+        "t(X, e:p1, L) :- triple(X, rdf:type, _),
+             L = concat(\"\\\"7\\\"^^<\", xsd:byte, \">\").
+         mine(V, W) :- t(X, e:p1, V), t(X, _, W), t(V, owl:differentFrom, W).",
+    ];
+    let text = rules::program(Profile::OwlRl, true).text;
+    let kept = text.lines().filter(|c| !c.starts_with("typed("));
+    let letter = [
+        "typed(D) :- datatype(D).",
+        "t(X, owl:differentFrom, Y) :- literal(X, V), literal(Y, W), V != W.",
+        "",
+    ];
+    let letter = kept.chain(letter).collect::<Vec<_>>().join("\n");
+    let mut compared = vec![0; programs.len()];
+    for seed in 0..24 / ONE_IN as u64 {
+        let mut rng = Rng::new(9400 + seed);
+        let mut triples: Vec<_> = (0..6).map(|_| random_triple(&mut rng)).collect();
+        for i in 0..4 {
+            let literal = LITERALS[rng.below(LITERALS.len() as u64) as usize];
+            triples.push(made(&format!(":i{}", i % 2), ":p0", literal));
+        }
+        let mut g = Graph::new_multi(true);
+        for (s, p, o) in &triples {
+            put(&mut g, s, p, o);
+        }
+        let first = g.commit("");
+        let mut g = first.branch();
+        let (s, p, o) = &triples[rng.below(triples.len() as u64) as usize];
+        g.remove_parallel_edge(s, o, p).unwrap();
+        put(&mut g, &id(":i0"), &id(":p1"), "\"other\"");
+        let second = g.commit("");
+        for (program, compared) in programs.iter().zip(&mut compared) {
+            let own = format!("@prefix e: <{EX}>.\n{program}");
+            let mut readers = Vec::new();
+            for s in [&first, &second] {
+                let what = format!("seed {seed}: {program}");
+                let options = DatalogOptions::new().with_max_facts(20_000);
+                let (all, ..) = compile_with_own(&letter, &own, RELATIONS).unwrap();
+                let all = match Datalog::build_on(s, &Graphs::default(), all, options) {
+                    Err(crate::Error::LimitExceeded(_)) => break,
+                    all => all.unwrap(),
+                };
+                if all.count("clash").unwrap() > 0 {
+                    break;
+                }
+                readers = if readers.is_empty() {
+                    let of = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative];
+                    of.map(|policy| {
+                        let options = options.with_policy(policy);
+                        let (graphs, owl) = (Graphs::default(), Profile::OwlRl);
+                        Reasoner::build_with_rules(s, &graphs, owl, &own, options).unwrap()
+                    })
+                    .into()
+                } else {
+                    readers
+                        .iter()
+                        .map(|r: &Reasoner| r.at(s).unwrap())
+                        .collect()
+                };
+                for r in &readers {
+                    let mine = r.datalog().relation("mine").unwrap();
+                    assert_eq!(mine, all.relation("mine").unwrap(), "{what}");
+                    assert_like_the_letter(r, &all, &what);
+                    *compared += usize::from(!mine.is_empty());
+                }
+            }
+        }
+    }
+    assert!(compared.iter().all(|n| *n > 12 / ONE_IN), "{compared:?}");
+}
+
+/// A rule that binds both literals asks for the pairs of one subject, not for those of the graph.
+#[test]
+fn a_rule_that_compares_two_literals_asks_for_no_other_pairs() {
+    let mut g = Graph::new_multi(true);
+    for i in 0..200 {
+        for k in 0..2 {
+            let value = format!("\"{i} {k}\"");
+            put(&mut g, &id(&format!(":s{i}")), &id(":p"), &value);
+        }
+    }
+    let s = g.commit("");
+    let pairs = |rules: &str| {
+        let r = with_rules(&s, rules).unwrap();
+        let triples = r.datalog().relation("t").unwrap();
+        let of = triples
+            .iter()
+            .filter(|t| t[1].as_str() == Some(&*id("owl:differentFrom")));
+        of.count()
+    };
+    let compare = "mine(X) :- triple(X, e:p, V), triple(X, e:p, W), t(V, owl:differentFrom, W).";
+    assert_eq!(pairs(compare), 400);
+    let through_a_name = "val(X, V) :- triple(X, e:p, V).
+        mine(X) :- val(X, V), val(X, W), t(V, P, W), P = owl:differentFrom.";
+    assert_eq!(pairs(through_a_name), 400);
+    // Rules for any predicate do not ask for them, nor do those that say that they do not mean them.
+    for rules in [
+        "mine(X, Y) :- t(X, _, Y).",
+        "mine(X, Y) :- t(X, P, Y), t(Y, P, X), P != rdf:type.",
+        "mine(X, N) :- triple(X, _, _), N = count : { triple(X, _, V), t(V, _, W) }.",
+        "mine(X, Y) :- t(X, P, Y), P != owl:differentFrom.",
+        "mine(X, Y) :- t(X, P, Y), not starts_with(X, \"\\\"\").",
+        "mine(X, Y) :- t(X, P, Y), t(P, rdf:type, e:Link).",
+        "mine(X) :- t(X, _, _). mine(X) :- t(_, _, X).",
+    ] {
+        assert_eq!(pairs(rules), 0, "{rules}");
     }
 }
 
@@ -4508,6 +4686,7 @@ fn a_limit_of_updates_ends_the_exact_search() {
     let full = run(unlimited).unwrap();
     let greedy = run(unlimited.with_method(RepairMethod::Greedy)).unwrap();
     assert_eq!((full.method, full.kept.len()), (RepairMethod::Exact, 1));
+    assert_eq!((full.updates, greedy.updates), (276, 46));
     // The limit is exact, and what comes after it is the greedy repair.
     assert_eq!(
         run(unlimited.with_max_updates(full.updates)).unwrap(),

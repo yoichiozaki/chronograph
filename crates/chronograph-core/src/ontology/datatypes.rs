@@ -9,10 +9,8 @@
 
 use std::borrow::Cow;
 
+use crate::rdf::vocab::{RDF_PLAIN_LITERAL, RDFS_LITERAL};
 use crate::rdf::{Literal, LiteralRef, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term, TermRef, xsd};
-
-const RDFS_LITERAL: &str = "http://www.w3.org/2000/01/rdf-schema#Literal";
-const PLAIN_LITERAL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#PlainLiteral";
 
 fn literal(id: &str) -> Option<LiteralRef<'_>> {
     if !id.starts_with('"') {
@@ -57,7 +55,7 @@ pub(crate) fn data_value(id: &str) -> Option<Cow<'_, str>> {
     if l.datatype == xsd::STRING || l.language.is_some() {
         return Some(Cow::Borrowed(id));
     }
-    if l.datatype == PLAIN_LITERAL {
+    if l.datatype == RDF_PLAIN_LITERAL {
         let value = Term::Literal(plain_literal(&l.lexical)?);
         return Some(value.to_node_id().into());
     }
@@ -70,7 +68,7 @@ pub(crate) fn data_value(id: &str) -> Option<Cow<'_, str>> {
 pub(crate) fn ill_typed(id: &str) -> Option<&str> {
     let l = literal(id)?;
     let fits = match l.datatype {
-        PLAIN_LITERAL => plain_literal(&l.lexical).is_some(),
+        RDF_PLAIN_LITERAL => plain_literal(&l.lexical).is_some(),
         datatype => xsd::is_well_formed(&l.lexical, datatype)?,
     };
     (!fits).then_some(l.datatype)
@@ -82,7 +80,7 @@ pub(crate) fn in_datatype(value: &str, datatype: &str) -> Option<bool> {
     let l = literal(value)?;
     Some(match datatype {
         RDFS_LITERAL => true,
-        PLAIN_LITERAL => matches!(l.datatype, xsd::STRING | RDF_LANG_STRING),
+        RDF_PLAIN_LITERAL => matches!(l.datatype, xsd::STRING | RDF_LANG_STRING),
         RDF_LANG_STRING | RDF_DIR_LANG_STRING => l.datatype == datatype,
         _ => {
             let space = primitive(datatype)?;
@@ -191,7 +189,7 @@ mod tests {
     /// The tables of section 3 of "rdf:PlainLiteral: A Datatype for RDF Plain Literals".
     #[test]
     fn plain_literals_have_a_language_tag_in_their_lexical_form() {
-        let plain = |lexical: &str| format!("\"{lexical}\"^^<{PLAIN_LITERAL}>");
+        let plain = |lexical: &str| format!("\"{lexical}\"^^<{RDF_PLAIN_LITERAL}>");
         for (lexical, value) in [
             ("Family Guy@en", "\"Family Guy\"@en"),
             ("Family Guy@EN", "\"Family Guy\"@en"),
@@ -208,7 +206,7 @@ mod tests {
         }
         for lexical in ["Family Guy", "Family Guy@12", "", "a@en b", "a@en--ltr"] {
             let id = plain(lexical);
-            assert_eq!(ill_typed(&id), Some(PLAIN_LITERAL), "{id}");
+            assert_eq!(ill_typed(&id), Some(RDF_PLAIN_LITERAL), "{id}");
             assert_eq!(data_value(&id), None, "{id}");
         }
     }
@@ -257,7 +255,7 @@ mod tests {
             (&*xsd("1", "integer"), false, false, false),
         ] {
             assert_eq!(within(id, RDFS_LITERAL), Some(true), "{id}");
-            assert_eq!(within(id, PLAIN_LITERAL), Some(plain), "{id}");
+            assert_eq!(within(id, RDF_PLAIN_LITERAL), Some(plain), "{id}");
             assert_eq!(within(id, RDF_LANG_STRING), Some(lang), "{id}");
             assert_eq!(within(id, RDF_DIR_LANG_STRING), Some(dir), "{id}");
             // Nothing is concluded about datatypes whose value spaces are not known.

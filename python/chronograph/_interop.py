@@ -297,6 +297,7 @@ def from_edges(
     ``(u, v, weight, attrs)`` quadruples whose ``attrs`` mapping becomes the edge's attributes
     (``None`` for none; anything else that is not a mapping raises ``TypeError``). An item can be any
     sequence, also a row of a NumPy array, but no text, ``set`` or mapping (``TypeError``).
+    ``edges`` itself cannot be a mapping: iterating it would discard the values.
     Every endpoint becomes a node; ``nodes`` adds further (for example isolated) nodes. Node IDs
     must be strings and weights integers in ``0..=2**64 - 1``, ``default_weight`` even if no edge
     uses it. Weights accept ``__index__`` (including NumPy integers), not bool or float.
@@ -314,6 +315,8 @@ def from_edges(
 
         snap = cg.from_edges([("a", "b", 2), ("b", "c")], directed=False, message="import")
     """
+    if isinstance(edges, Mapping):
+        raise TypeError("edges must be an iterable of edges, not a mapping")
     graph = _draft(directed, multigraph)
     message, default_weight = _message(message), _weight(default_weight)
     size = _CHUNK

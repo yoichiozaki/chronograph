@@ -14,7 +14,7 @@ use pyo3::exceptions::{PyException, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::{PySnapshot, cancel};
+use crate::{PySnapshot, cancel, exc};
 
 /// The last exception of the functions of one call, and the error that stands for it in the core.
 #[derive(Clone, Default)]
@@ -52,7 +52,7 @@ impl Outside {
 
     /// Calls the function and reads what it returns. `SILENT` is for what goes wrong outside: it does not
     /// hide that the function returns something else than it should, nor what ends the program or the
-    /// computation (`KeyboardInterrupt`, a token).
+    /// computation (`KeyboardInterrupt`, a token), also one that the function itself has started.
     fn call<T>(
         &self,
         args: impl for<'py> PyCallArgs<'py>,
@@ -65,7 +65,9 @@ impl Outside {
                     Err(e) => (e, false),
                 },
                 Err(e) => {
-                    let ignorable = e.is_instance_of::<PyException>(py);
+                    // (A token of a block inside the function is not one of those around it.)
+                    let ignorable = e.is_instance_of::<PyException>(py)
+                        && !e.is_instance_of::<exc::ComputationCancelledError>(py);
                     (e, ignorable)
                 }
             };
@@ -112,7 +114,7 @@ pub(super) fn service(outside: &Arc<Outside>) -> Service {
 
 pub(super) fn loader(outside: &Arc<Outside>) -> Loader {
     enum Answer {
-        Text(crate::rdf::Document),
+        Text(crate::rdf::RawDocument),
         Snapshot(core::Snapshot),
     }
     let outside = outside.clone();
@@ -125,7 +127,7 @@ pub(super) fn loader(outside: &Arc<Outside>) -> Loader {
                 Ok(pair) if pair.len() == 2 => {
                     let format: String = pair.get_item(1)?.extract()?;
                     let data = pair.get_item(0)?;
-                    let document = crate::rdf::Document::new(answer.py(), &data, &format)?;
+                    let document = crate::rdf::RawDocument::new(answer.py(), &data, &format)?;
                     Ok(Answer::Text(document))
                 }
                 _ => Err(wrong("load", "(data, format) or a Snapshot", answer)),
@@ -135,7 +137,9 @@ pub(super) fn loader(outside: &Arc<Outside>) -> Loader {
             Answer::Snapshot(snapshot) => rdf::to_dataset(&snapshot),
             Answer::Text(document) => {
                 let base = Some(iri.as_str());
-                document.read(|text, format| rdf::parse_dataset(text, format, base))
+                document.decoded().and_then(|document| {
+                    document.read(|text, format| rdf::parse_dataset(text, format, base))
+                })
             }
         };
         dataset.map(Document::Dataset).inspect_err(|e| {

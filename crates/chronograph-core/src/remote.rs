@@ -1229,6 +1229,7 @@ impl Remote for RemoteRepository {
     fn remote_fast_forward(&self, name: &str, id: CommitId) -> Result<CommitId> {
         check_ref_name(name)?;
         let sent = id.to_string();
+        cancel::last_look();
         let (status, body, broken) = self.request(
             "POST",
             &format!("/refs/{name}"),
@@ -2344,6 +2345,34 @@ mod tests {
         drop(deaf);
         server.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pending_signal_stops_the_request_that_moves_the_ref() {
+        let dir = std::env::temp_dir().join(format!("chronograph-signal-{}", std::process::id()));
+        let repo = Repository::init(&dir).unwrap();
+        repo.publish("main", &crate::Graph::directed().commit("first"), None)
+            .unwrap();
+        let server = RepositoryServer::start(repo, "127.0.0.1:0", None).unwrap();
+        let remote = RemoteRepository::new(&server.url()).unwrap();
+        let pending = std::rc::Rc::new(std::cell::Cell::new(false));
+        let signal = pending.clone();
+        let result = cancel::run_while(
+            &[],
+            Duration::from_secs(60),
+            move || !signal.get(),
+            || {
+                cancel::check();
+                let id = remote.remote_ref("main").unwrap().unwrap();
+                pending.set(true);
+                remote.remote_fast_forward("other", id)
+            },
+        );
+        let other = remote.remote_ref("other").unwrap();
+        server.stop();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(other, None);
+        assert_eq!(result, Err(Error::Cancelled { timed_out: false }));
     }
 
     /// On a thread that a token may stop, the client waits in another way (see [`Paced`]).

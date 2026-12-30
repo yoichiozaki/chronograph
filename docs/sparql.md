@@ -244,9 +244,13 @@ behind the `SERVICE`.
   evaluated for themselves, so the service is asked for all solutions of its pattern. (`OPTIONAL { SERVICE ... }`,
   with or without a `FILTER`, and `{ SERVICE ... }` do get the values.)
 - in `EXISTS` and `NOT EXISTS`, which are evaluated for one solution at a time: there is one request for each.
+  The values of that solution do not follow the pattern but replace the variables in it, as the standard says of
+  `EXISTS`: also in its filters and under `MINUS`. So the service gets the pattern written out anew, without the
+  prefixes and comments of the query. Only what stands before the `SERVICE` inside the `EXISTS` follows as `VALUES`.
 
 **Blank nodes** mean nothing elsewhere. One that is bound here is not sent, so the service may answer more than
-needed, and the join sorts that out: no blank node of an answer is one of the snapshot. Those of an answer get new
+needed, and the join sorts that out: no blank node of an answer is one of the snapshot. Inside `EXISTS` its variable
+stays a variable, which a `FILTER` or `MINUS` of the pattern sees without the value. Those of an answer get new
 labels, and two answers share none.
 
 **Errors.** An exception of the function ends the query and comes out as it is, the same object. With
@@ -641,7 +645,9 @@ Unused names are allowed. `BASE`, `PREFIX` and `seed` do not change a parameter'
 
 In `INSERT DATA` and `DELETE DATA` only variables supplied as parameters are allowed. A blank node
 in a parameter, even inside a triple term, refers to the workspace node with that label at the
-start of the request. It stays the same node even if an operation changes its label.
+start of the request. It stays the same node even if an operation changes its label. If the workspace
+has no such node then, it is a node of its own: no blank node that an operation adds, be it for `[]` or from
+a loaded document, is taken for it, whatever label that one gets.
 A parameter can also name a graph, including after `WITH`, `USING` or
 `CREATE GRAPH`. A graph parameter must be an IRI; otherwise the error points to the variable.
 

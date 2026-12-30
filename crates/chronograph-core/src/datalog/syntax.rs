@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
 use crate::rdf::lex::hex_digits;
+use crate::rdf::{RDF, vocab, xsd};
 
 use super::term::Term;
 
@@ -16,6 +17,7 @@ pub(crate) struct ProgramAst {
 pub(crate) type Label = Option<(String, usize)>;
 
 /// A fact (`body` empty) or a rule, with the byte range of its text.
+#[derive(Clone)]
 pub(crate) struct ClauseAst {
     pub(crate) head: AtomAst,
     pub(crate) body: Vec<LitAst>,
@@ -27,12 +29,14 @@ pub(crate) struct ClauseAst {
     pub(crate) label: Label,
 }
 
+#[derive(Clone)]
 pub(crate) struct AtomAst {
     pub(crate) name: String,
     pub(crate) pos: usize,
     pub(crate) args: Vec<ArgAst>,
 }
 
+#[derive(Clone)]
 pub(crate) enum ArgAst {
     Var(String, usize),
     Wild(usize),
@@ -47,6 +51,7 @@ impl ArgAst {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum LitAst {
     Atom(AtomAst),
     Neg(AtomAst),
@@ -73,6 +78,7 @@ pub(crate) enum LitAst {
     },
 }
 
+#[derive(Clone)]
 pub(crate) enum ExprAst {
     Var(String, usize),
     Const(Term),
@@ -176,10 +182,10 @@ fn agg_fn(name: &str) -> Option<AggFn> {
 
 /// Prefixes every program starts with (a `@prefix` directive may redefine them).
 pub(crate) const DEFAULT_PREFIXES: [(&str, &str); 4] = [
-    ("owl", "http://www.w3.org/2002/07/owl#"),
-    ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
-    ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
-    ("xsd", "http://www.w3.org/2001/XMLSchema#"),
+    ("owl", vocab::OWL),
+    ("rdf", RDF),
+    ("rdfs", vocab::RDFS),
+    ("xsd", xsd::NS),
 ];
 
 pub(crate) fn syntax_error(message: impl Into<String>, position: usize) -> Error {

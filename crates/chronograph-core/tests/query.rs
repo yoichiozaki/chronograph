@@ -3101,30 +3101,33 @@ fn deviations_and_percentiles_follow_their_definitions() {
             &a + &(&d * &d)
         });
         for (got, freedom) in [(&got[0], 1), (&got[1], 0)] {
-            let want = match n {
-                1 => 0.0,
-                _ => (&squares / &whole(n - freedom)).to_f64().sqrt(),
-            };
             let got = got.as_f64().unwrap();
-            assert!(
-                (got - want).abs() <= 4e-16 * want,
-                "{values:?}: {got} {want}"
-            );
+            if squares.is_zero() {
+                assert_eq!(got, 0.0);
+                continue;
+            }
+            let variance = &squares / &whole(n - freedom);
+            let root = Rational::from_f64(got).unwrap();
+            assert!(root.is_positive());
+            for neighbor in [got.next_down(), got.next_up()] {
+                let mid = (&root + &Rational::from_f64(neighbor).unwrap()) / whole(2);
+                let square = &mid * &mid;
+                if variance == square {
+                    assert_eq!(got.to_bits() & 1, 0);
+                } else {
+                    assert_eq!(neighbor < got, square < variance, "{values:?}: {got}");
+                }
+            }
         }
         // The smallest value that at least this part of all values does not exceed.
-        let disc = (0..n).find(|i| (i + 1) as f64 >= place * n as f64).unwrap();
-        assert_eq!(got[2].as_f64(), values[disc].as_f64());
-        let at = place * (n - 1) as f64;
-        let (low, high) = (at.floor() as usize, at.ceil() as usize);
-        let (a, b) = (
-            values[low].as_f64().unwrap(),
-            values[high].as_f64().unwrap(),
-        );
-        let (got, want) = (got[3].as_f64().unwrap(), a + (b - a) * (at - at.floor()));
-        assert!(
-            (got - want).abs() <= 1e-15 * a.abs().max(b.abs()),
-            "{values:?}: {got} {want}"
-        );
+        let p = Rational::from_f64(place).unwrap();
+        let disc = (0..n).find(|i| whole(i + 1) / whole(n) >= p).unwrap();
+        assert_eq!(exact(&got[2]), xs[disc]);
+        let at = p * whole(n - 1);
+        let low = (0..n).rfind(|&i| whole(i) <= at).unwrap();
+        let high = (0..n).find(|&i| whole(i) >= at).unwrap();
+        let want = (&xs[high] - &xs[low]) * (at - whole(low)) + &xs[low];
+        assert_eq!(got[3].as_f64(), Some(want.to_f64()));
     }
     let one = |text: &str| run(&snap, text).rows[0][0].clone();
     // Neither squares nor sums leave the range of floats on the way.

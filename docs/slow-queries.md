@@ -42,7 +42,8 @@ in the way.
 
 The query does not run for this. With `run=True` it does, and each step also says how many rows it gave and
 how many candidates it looked at, as `[15 rows from 30]`. A subquery (`EXISTS` or a pattern comprehension) and a
-`SERVICE` say how often they were asked instead. **A step that looks at many candidates and gives few
+`SERVICE` say how often they were asked instead. The filter of an `OPTIONAL` in SPARQL counts the matches that it
+accepts, not the rows that stay without one. **A step that looks at many candidates and gives few
 rows is where the time goes.** So is one that gives many rows of which a later step keeps few.
 
 The plan is a frozen dataclass, `cg.QueryPlan`, with `steps`, `maintained` and `reason`. Each `cg.PlanStep` has
@@ -91,6 +92,10 @@ assert (all_of_them.lookup, all_of_them.tried) == ("a shortest path from a to ev
 | `"path"`, `"parts"`, `"graph"` | the ends of a property path, the parts of a triple term, the named graphs |
 | `"service"` | what another endpoint answers: `asked for ?who ?room, with the values of ?who` |
 
+A variable can have a value in some rows only, after `UNDEF` or `OPTIONAL`. Then the first row decides whether
+the triples of the next pattern are looked up for each row, or all matched once and joined. A run shows which it was; a
+plan without a run names both.
+
 A plan with [`SERVICE`](sparql.md#other-endpoints-service) takes the same `service=function` as the query, and calls it only
 with `run=True`:
 
@@ -109,6 +114,9 @@ print("\n".join(str(plan).splitlines()[:3]))
 SERVICE <http://far/sparql>  <- asked for ?who ?room, with the values of ?who  [1 row from 1 request]
 SELECT ?who ?room  [1 row]
 ```
+
+`with the values of` names what was sent. Missing values and blank nodes are not, so without a run, or if only some requests
+had a value, the plan adds `where they can be sent`. Inside `EXISTS` the values are `in the pattern`.
 
 `tried` is the number of requests. Without a function, `explain` fails as the query does, and `SERVICE SILENT` is a step
 with one solution and no request. A standing query asks no service: `reason` is the error that it gives, and with `SILENT` it is maintained,

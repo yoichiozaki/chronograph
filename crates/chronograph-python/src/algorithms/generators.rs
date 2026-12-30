@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use super::{Out, ToPy, snapshot_result};
-use crate::cancel::{Compute, items};
+use crate::cancel::{Compute, items, sequence};
 use crate::{IntoPyResult, PySnapshot, arg};
 
 macro_rules! sized {
@@ -141,10 +141,10 @@ fn complete_multipartite_graph(py: Python<'_>, sizes: &Bound<'_, PyTuple>) -> Py
 /// The items of a Python iterable, consumed once, each converted by `f`; an exception raised
 /// by the iterable propagates.
 fn collect<'py, T>(
-    obj: &Bound<'py, PyAny>,
+    iter: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
     f: impl Fn(&Bound<'py, PyAny>) -> PyResult<T>,
 ) -> PyResult<Vec<T>> {
-    items(obj)?.map(|item| f(&item?)).collect()
+    iter.map(|item| f(&item?)).collect()
 }
 
 /// The circulant graph joining ``i`` to ``i +- o (mod n)`` for every offset ``o``, which may be
@@ -156,7 +156,7 @@ fn circulant_graph(
     offsets: &Bound<'_, PyAny>,
 ) -> PyResult<PySnapshot> {
     // The remainder of Python has the sign of `n`.
-    let offsets: Vec<usize> = collect(offsets, |x| {
+    let offsets: Vec<usize> = collect(items(offsets)?, |x| {
         arg::to_int(x, &"an item of offsets", "an int")?
             .rem(n.max(1))?
             .extract()
@@ -303,9 +303,14 @@ fn stochastic_block_model(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
     directed: bool,
 ) -> PyResult<PySnapshot> {
-    let sizes: Vec<usize> = collect(sizes, |x| arg::read(x, &"an item of sizes"))?;
-    let p: Vec<Vec<f64>> = collect(p, |row| {
-        collect(row, |x| arg::read(x, &"a probability in p"))
+    let sizes: Vec<usize> = collect(sequence(sizes, "an ordered iterable of sizes")?, |x| {
+        arg::read(x, &"an item of sizes")
+    })?;
+    let p: Vec<Vec<f64>> = collect(sequence(p, "an ordered iterable of rows")?, |row| {
+        collect(
+            sequence(row, "an ordered iterable of probabilities")?,
+            |x| arg::read(x, &"a probability in p"),
+        )
     })?;
     Ok(snapshot_result(
         py.compute(move || make::stochastic_block_model(&sizes, &p, seed, directed))
@@ -374,8 +379,10 @@ fn random_labeled_tree(
 
 /// Degrees from a Python iterable; `None` if some int among them is no degree of any graph
 /// (negative, or beyond the largest graph).
-fn degrees(sequence: &Bound<'_, PyAny>) -> PyResult<Option<Vec<usize>>> {
-    let degrees = collect(sequence, |x| arg::int::<usize>(x, &"a degree"))?;
+fn degrees(obj: &Bound<'_, PyAny>) -> PyResult<Option<Vec<usize>>> {
+    let degrees = collect(sequence(obj, "an ordered iterable of degrees")?, |x| {
+        arg::int::<usize>(x, &"a degree")
+    })?;
     Ok(degrees.into_iter().collect())
 }
 

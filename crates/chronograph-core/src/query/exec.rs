@@ -983,39 +983,48 @@ impl<'q> Planner<'q, '_> {
         }
         let mut before = Vec::new();
         let mut after: Vec<Vec<Condition>> = steps.iter().map(|_| Vec::new()).collect();
+        let mut conditions = Vec::new();
         if let Some(filter) = filter {
             self.check_where(filter, seg, visible)?;
-            let mut conditions = Vec::new();
             conjuncts(filter, &mut conditions);
-            for condition in conditions {
-                // Each is checked right after the step that binds the last of its variables.
-                let mut ready: Option<usize> = None;
-                let mut read = |v: &str| {
-                    if let Some(new) = layout.slots[v].checked_sub(bound) {
-                        ready = ready.max(Some(binding_step[new]));
-                    }
-                };
-                match condition {
-                    Condition::True(e) => free_vars(e, &self.imports, &mut read),
-                    Condition::Related(a, _, b) => {
-                        free_vars(a, &self.imports, &mut read);
-                        free_vars(b, &self.imports, &mut read);
-                    }
-                }
-                match ready {
-                    None => before.push(condition),
-                    Some(step) => after[step].push(condition),
-                }
-            }
         }
-        seek::Planner {
+        let planner = seek::Planner {
             seg,
             params: self.params,
+            imports: &self.imports,
+            paths: &paths,
             slots: &layout.slots,
             bound,
             weights: false,
+        };
+        // The last step after which one of the conditions so far is checked.
+        let mut latest: Option<usize> = None;
+        for condition in conditions {
+            // Each is checked right after the step that binds the last of its variables.
+            let mut ready: Option<usize> = None;
+            let mut read = |v: &str| {
+                if let Some(new) = layout.slots[v].checked_sub(bound) {
+                    ready = ready.max(Some(binding_step[new]));
+                }
+            };
+            match condition {
+                Condition::True(e) => free_vars(e, &self.imports, &mut read),
+                Condition::Related(a, _, b) => {
+                    free_vars(a, &self.imports, &mut read);
+                    free_vars(b, &self.imports, &mut read);
+                }
+            }
+            // But one that can fail waits for all those before it: they may guard it.
+            if !planner.sure_condition(&condition) {
+                ready = ready.max(latest);
+            }
+            latest = latest.max(ready);
+            match ready {
+                None => before.push(condition),
+                Some(step) => after[step].push(condition),
+            }
         }
-        .plan(&mut steps, &after);
+        planner.plan(&mut steps, &after);
         let binds = bound..layout.width();
         Ok(MatchOp {
             layout: seg.layout,

@@ -1743,8 +1743,10 @@ prefixes, the second raises `InvalidValueError` rather than replacing the first.
 
 For positional inputs, a `str`, `bytes`, `bytearray`, mapping or set raises `TypeError`. This
 includes each edge of `from_edges`, each correspondence of an alignment, a Datalog fact,
-`keep_commits`, the commodities of a flow and the objective, constraints, bounds and dense
+`keep_commits`, versions in a timeline, paths, degree sequences, block sizes, the probability
+matrix and its rows, the commodities of a flow and the objective, constraints, bounds and dense
 rows of a linear program. A sparse row is explicitly a mapping from index to coefficient.
+`from_edges` accepts a set of edges but not a mapping, which would lose its values.
 Where an iterable is accepted, a generator still works.
 
 Static algorithms reject repeated mapping keys after conversion to node IDs, ordered pairs

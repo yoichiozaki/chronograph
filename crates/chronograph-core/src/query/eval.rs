@@ -10,8 +10,8 @@ use super::matcher::Condition;
 use super::syntax::{BinOp, Expr, Nth, Quantifier};
 use super::value::{
     Key, Shared, Slots, Trail, V, among, attrs_map, bool_or_null, cmp_total, cmp_with, combined,
-    decides, decimal_to_int, deviation, equal, err, float_to_int, has_label, labels, mean, negated,
-    related, sum, truth,
+    decides, decimal_to_int, deviation, equal, err, float_to_int, has_label, interpolate, labels,
+    mean, negated, position, related, sum, truth,
 };
 use super::view::GraphView;
 use crate::algorithms::portable;
@@ -1266,16 +1266,14 @@ fn percentile(name: &str, mut values: Vec<V>, place: Option<V>) -> Result<V> {
     }
     values.sort_by(cmp_total);
     if name == "percentiledisc" {
-        let rank = (place * values.len() as f64).ceil() as usize;
-        return Ok(values.swap_remove(rank.max(1) - 1));
+        let (rank, part) = position(place, values.len())?;
+        return Ok(values.swap_remove(rank.saturating_sub(usize::from(part.is_zero()))));
     }
-    let position = place * (values.len() - 1) as f64;
-    let (below, part) = (position.floor(), position.fract());
-    let at = |i: f64| values[i as usize].number().unwrap_or(f64::NAN);
-    let low = at(below);
-    Ok(V::Float(if part == 0.0 || low == at(below + 1.0) {
-        low
+    let (below, part) = position(place, values.len() - 1)?;
+    let low = &values[below];
+    Ok(V::Float(if part.is_zero() {
+        low.number().unwrap_or(f64::NAN)
     } else {
-        low * (1.0 - part) + at(below + 1.0) * part
+        interpolate(low, &values[below + 1], part)
     }))
 }

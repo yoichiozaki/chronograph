@@ -4017,12 +4017,20 @@ order.
        an argument, which other users of the machine could read.
      - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
        it has seen, and sends a decision for each.
-134. **What people miss first, fourth part (0.5, #853, #895, #903, #904, #906).**
+134. **What people miss first, fourth part (0.5, #853, #895, #903, #904, #906, #939, #940).**
      - **Rules of one's own join the fixpoint of a profile, and see its triples only.** A second program that reads the entailments could
        not feed them back: what `:uncle rdfs:range :Uncle` says about a derived `:uncle` would be missing. The relations with which the
        profiles compute stay closed, because their names and columns must be free to change. A rule that derives triples cannot
        negate what depends on triples, since each rule of a profile derives triples from triples: the program is not stratifiable
        then, and says so.
+     - **What rules of one's own read of literals follows from their bodies (#940).** The profile derives the types of literals and their
+       differences only where a rule can read them, and it did not know the added rules. Now each of their atoms that reads one gives a
+       rule that derives it, restricted by the other atoms of the body. Differences are derived for rules that name
+       `owl:differentFrom`, not for every rule with a variable in the place of the predicate: there is a pair for every two different literals,
+       so `t(X, P, Y)` would reach ten million facts with 3,200 literals, and whoever writes it means the data.
+     - **A `SERVICE` inside `EXISTS` is written anew with the values in it (#939).** `EXISTS` puts the values of a solution into its pattern,
+       also where a join does not reach, under `MINUS` and in filters. `VALUES` behind the pattern is a join. Elsewhere the text of the
+       query goes to the service as it is, and `VALUES` follows.
      - **A fact `t(S, P, O)` with a value that no RDF term is does not hold**, and is no error, because whether a rule gives one depends on
        the data. A constant of this kind in the head is an error, since no data can make it right.
      - **`max_updates` bounds the exact repair only, by 10,000 as long as nobody says otherwise.** Without a limit, twelve correspondences

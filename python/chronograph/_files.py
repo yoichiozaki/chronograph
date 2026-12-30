@@ -299,7 +299,15 @@ def _merge_snapshots(
             conflicts.append(_described(conflict))
         return "theirs" if favor == "theirs" else "ours"
 
-    merged = cg.merge(left, right, kind.message, timestamp=kind.timestamp, resolve=settle)
+    # Unlike quads(), serialization also checks weights, attributes and isolated nodes.
+    try:
+        for graph in (root, left, right):
+            rdf.serialize(graph, "nquads")
+    except (cg.GraphKindError, cg.InvalidValueError):
+        implied = False
+    else:
+        implied = True
+    merged = cg.merge(left, right, kind.message, timestamp=kind.timestamp, implied_nodes=implied, resolve=settle)
     if shapes is not None:
         try:
             rdf.quads(merged)

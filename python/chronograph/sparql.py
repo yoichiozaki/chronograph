@@ -457,7 +457,7 @@ class StandingQuery(_Standing):
     def timeline(self, versions: Iterable[Snapshot]) -> list[QueryChanges]:
         """One change feed per version. Each must be the previous version or a descendant,
         starting with this snapshot. Errors as for :meth:`at`."""
-        return [self._changes(*change) for change in self._native.timeline(list(versions))]
+        return [self._changes(*change) for change in self._native.timeline(versions)]
 
     def _changes(
         self, version: str, added: list[tuple[str | None, ...]], removed: list[tuple[str | None, ...]]

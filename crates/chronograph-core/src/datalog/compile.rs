@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::rdf::Graphs;
-use crate::rdf::check::is_triple;
+use crate::rdf::check::{is_term, is_triple};
 
+use super::demand;
 use super::edb::Used;
 use super::syntax::{
     self, AggFn, ArgAst, AtomAst, BinOp, CmpOp, ExprAst, Func, Label, LitAst, TestFn, syntax_error,
@@ -414,13 +415,14 @@ pub(crate) fn compile_rules(text: &str) -> Result<Program> {
 /// and the names that `own` gives to its clauses, with their positions. Both derive the triples
 /// `t/3`. The clauses of `own` may read them and those of the snapshot (`triple/3`), and define
 /// relations with names that are not `reserved`, the names of the rule set. A fact `t(S, P, O)` that
-/// they derive from other values than RDF terms does not hold. Positions of errors are those in
-/// `own`.
+/// they derive from other values than RDF terms does not hold. If the rule set knows the values of
+/// literals, clauses for what `own` reads of them follow ([`demand`]); the last result has the names of
+/// their rules. Positions of errors are those in `own`.
 pub(crate) fn compile_with_own(
     rules: &str,
     own: &str,
     reserved: &[&str],
-) -> Result<(Program, Vec<Label>)> {
+) -> Result<(Program, Vec<Label>, Vec<&'static str>)> {
     let text = format!("{rules}{own}");
     let compiled = || {
         let mut ast = syntax::parse_rules(rules)?;
@@ -429,10 +431,16 @@ pub(crate) fn compile_with_own(
             check_own(clause, reserved)?;
         }
         let labels = added.iter_mut().map(|c| c.label.take()).collect();
+        let (mut demanded, names) = if ast.clauses.iter().any(|c| c.head.name == "literal") {
+            demand::clauses(&added).into_iter().unzip()
+        } else {
+            (Vec::new(), Vec::new())
+        };
         ast.clauses.append(&mut added);
-        Ok((compile_ast(&text, &ast)?, labels))
+        ast.clauses.append(&mut demanded);
+        Ok((compile_ast(&text, &ast)?, labels, names))
     };
-    let (program, mut labels): (_, Vec<Label>) = compiled().map_err(|e| match e {
+    let (program, mut labels, names): (_, Vec<Label>, _) = compiled().map_err(|e| match e {
         Error::QuerySyntax { message, position } => {
             syntax_error(message, position.saturating_sub(rules.len()))
         }
@@ -441,7 +449,7 @@ pub(crate) fn compile_with_own(
     for (_, at) in labels.iter_mut().flatten() {
         *at -= rules.len();
     }
-    Ok((program, labels))
+    Ok((program, labels, names))
 }
 
 /// Checks the relations and the terms of a clause for [`compile_with_own`], and makes it derive
@@ -465,7 +473,10 @@ fn check_own(clause: &mut syntax::ClauseAst, reserved: &[&str]) -> Result<()> {
     let mut lits: Vec<&LitAst> = clause.body.iter().collect();
     while let Some(lit) = lits.pop() {
         match lit {
-            LitAst::Atom(a) | LitAst::Neg(a) => relation(a, false)?,
+            LitAst::Atom(a) | LitAst::Neg(a) => {
+                relation(a, false)?;
+                check_terms(a, a.name == "t")?;
+            }
             LitAst::Agg { body, .. } => lits.extend(body),
             LitAst::Test { .. } | LitAst::Cmp { .. } => {}
         }
@@ -473,6 +484,7 @@ fn check_own(clause: &mut syntax::ClauseAst, reserved: &[&str]) -> Result<()> {
     if clause.head.name != "t" || clause.head.args.len() != 3 {
         return Ok(());
     }
+    check_terms(&clause.head, false)?;
     // What a triple in the body has bound is a term already, and what the body does not mention is
     // an error of its own.
     let mut mentioned = Vec::new();
@@ -489,32 +501,55 @@ fn check_own(clause: &mut syntax::ClauseAst, reserved: &[&str]) -> Result<()> {
         }
     }
     let mut tests = Vec::new();
-    for (i, arg) in clause.head.args.iter().enumerate() {
-        match arg {
-            ArgAst::Const(value, pos) => {
-                let mut triple = ["_:s", "urn:p", "_:o"];
-                triple[i] = value.as_str().unwrap_or("");
-                if !is_triple(triple[0], triple[1], triple[2]) {
-                    let what = ["subject", "predicate", "object"][i];
-                    return Err(syntax_error(
-                        format!("{value} is not the node ID of an RDF term that can be the {what}"),
-                        *pos,
-                    ));
-                }
-            }
-            ArgAst::Var(v, pos) if mentioned.contains(&&**v) && !terms.contains(&&**v) => {
-                let var = || ExprAst::Var(v.clone(), *pos);
-                tests.push(LitAst::Test {
-                    neg: false,
-                    test: TestFn::IsTerm,
-                    args: vec![var(), var()],
-                    pos: *pos,
-                });
-            }
-            _ => {}
+    for arg in &clause.head.args {
+        if let ArgAst::Var(v, pos) = arg
+            && mentioned.contains(&&**v)
+            && !terms.contains(&&**v)
+        {
+            let var = || ExprAst::Var(v.clone(), *pos);
+            tests.push(LitAst::Test {
+                neg: false,
+                test: TestFn::IsTerm,
+                args: vec![var(), var()],
+                pos: *pos,
+            });
         }
     }
     clause.body.append(&mut tests);
+    Ok(())
+}
+
+/// Checks the constants of a triple in a rule of one's own: a value that no triple has would make the
+/// atom fail, and its negation hold, without a word. `generalized`: whether any term may stand at any
+/// place.
+fn check_terms(atom: &AtomAst, generalized: bool) -> Result<()> {
+    if !matches!(&*atom.name, "t" | "triple") || atom.args.len() != 3 {
+        return Ok(());
+    }
+    for (i, arg) in atom.args.iter().enumerate() {
+        let ArgAst::Const(value, pos) = arg else {
+            continue;
+        };
+        let id = value.as_str().unwrap_or("");
+        let mut triple = ["_:s", "urn:p", "_:o"];
+        triple[i] = id;
+        let (valid, place) = if generalized {
+            (is_term(id), "")
+        } else {
+            let place = [
+                " that can be the subject",
+                " that can be the predicate",
+                " that can be the object",
+            ][i];
+            (is_triple(triple[0], triple[1], triple[2]), place)
+        };
+        if !valid {
+            return Err(syntax_error(
+                format!("{value} is not the node ID of an RDF term{place}"),
+                *pos,
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1302,7 +1337,7 @@ fn lit_pos(lit: &LitAst) -> usize {
 }
 
 /// Variables of `lit` outside aggregate bodies.
-fn outer_vars<'a>(lit: &'a LitAst, out: &mut Vec<&'a str>) {
+pub(super) fn outer_vars<'a>(lit: &'a LitAst, out: &mut Vec<&'a str>) {
     fn expr<'a>(e: &'a ExprAst, out: &mut Vec<&'a str>) {
         match e {
             ExprAst::Var(v, _) => out.push(v),

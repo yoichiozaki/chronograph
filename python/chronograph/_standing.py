@@ -172,7 +172,7 @@ class StandingQuery(_Standing):
         """The changes along ``versions``, each the same as or a descendant of the one before
         (the first of this version): one :class:`QueryChanges` per version, from the version
         before (this one for the first). Errors like :meth:`at`."""
-        line = self._native.timeline(list(versions))
+        line = self._native.timeline(versions)
         return [self._changes(version, added, removed) for version, added, removed in line]
 
     def with_policy(self, policy: Literal["conservative", "dynamic"]) -> StandingQuery:

@@ -50,6 +50,11 @@ pub(super) fn new_label(kind: &str, n: u64) -> Arc<str> {
     format!("{kind} {n}").into()
 }
 
+/// The label of a blank node of a parameter while the workspace does not have it (see [`new_label`]).
+pub(super) fn absent_label(original: &str) -> Arc<str> {
+    format!("parameter {original}").into()
+}
+
 /// Adds a document to the dataset that `g` holds: the RDF merge of the two, in which the blank nodes
 /// of the document are new ones. All or nothing.
 pub(crate) fn append(g: &mut Graph, document: &Dataset, work_limit: Option<u64>) -> Result<()> {
@@ -570,7 +575,7 @@ impl<'a> Region<'a> {
                 *label = new.clone();
             } else if free.contains(old) {
                 // Gone from the workspace: an equal copy can take its label, not its identity.
-                *label = format!("parameter {original}").into();
+                *label = absent_label(original);
             }
         }
         Ok(names)

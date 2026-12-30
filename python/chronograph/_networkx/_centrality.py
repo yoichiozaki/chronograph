@@ -99,8 +99,8 @@ def harmonic_centrality(G: Graph, nbunch: Any = None, distance: Any = None, sour
     if sources is None:
         places = [G.place(node) for node in wanted]
         found = G.lists.reach(costs, places, reverse=True)
-        # (NetworkX begins with the integer 0.)
-        return {node: inverse or 0 for node, (_, _, inverse, _) in zip(wanted, found, strict=True)}
+        # NetworkX starts with integer 0 but adds 0.0 for an infinite distance.
+        return {node: inverse if greatest else 0 for node, (_, _, inverse, greatest) in zip(wanted, found, strict=True)}
     centrality: dict[Any, Any] = dict.fromkeys(wanted, 0)
     for place in dict.fromkeys(G.bunch(sources)):
         lengths = G.lists.hops(place) if costs is None else G.lists.distances(costs, [place])

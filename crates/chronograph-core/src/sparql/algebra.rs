@@ -12,7 +12,7 @@ use super::ast::{
     self, AggFunc, ArithOp, Builtin, CmpOp, Elem, Expr, Form, Group, Path, Pred, TermPat, Var,
 };
 use super::constants::Constants;
-use super::service::Call;
+use super::service::{Call, Inside};
 use super::store::{Store, Tid, UNBOUND};
 use crate::error::Error;
 use crate::rdf::{Term, xsd};
@@ -517,35 +517,16 @@ impl<'s> Translator<'s> {
         Ok((g.op, g.filters, g.scope))
     }
 
+    /// Adds an element. This is on the stack once for each level of nesting, so whatever an element needs
+    /// is in a function of its own.
     fn element(&mut self, e: &Elem, g: &mut Partial) -> Result<()> {
         match e {
             Elem::Triples(ts) => self.triples(ts, g),
-            Elem::Filter(f) => {
-                let f = self.expr(f)?;
-                g.filters.push(f);
-            }
-            Elem::Optional(p) => {
-                // Only the filters of the group itself see the solutions before it (section 18.2.2.6).
-                let (a, filters, scope) = self.parts(p)?;
-                g.scope.append(scope);
-                let condition = (!filters.is_empty()).then_some(CExpr::And(filters));
-                g.then(left_join(a, condition));
-            }
-            Elem::Minus(p) => {
-                let (a, _) = self.scoped_group(p)?;
-                g.then(Step::Minus(a));
-            }
-            Elem::Union(groups) => {
-                let u = self.union(groups, &mut g.scope)?;
-                g.join(u);
-            }
-            Elem::Graph(name, p) => {
-                g.scope.extend(name.var());
-                let name = self.name(name);
-                let (inner, scope) = self.scoped_group(p)?;
-                g.scope.append(scope);
-                g.join(Op::Graph(name, Box::new(inner)));
-            }
+            Elem::Filter(f) => self.expr(f).map(|f| g.filters.push(f)),
+            Elem::Optional(p) => self.optional(p, g),
+            Elem::Minus(p) => self.scoped_group(p).map(|(a, _)| g.then(Step::Minus(a))),
+            Elem::Union(groups) => self.union(groups, g),
+            Elem::Graph(name, p) => self.graph(name, p, g),
             Elem::Service {
                 silent,
                 name,
@@ -553,27 +534,49 @@ impl<'s> Translator<'s> {
                 prologue,
                 text,
             } => self.service(*silent, name, group, [prologue, text], g),
-            Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g)?,
-            Elem::Values(values) => {
-                g.scope.extend(&values.vars);
-                let t = self.table(values);
-                g.join(t);
-            }
+            Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g),
+            Elem::Values(values) => self.values(values, g),
         }
-        Ok(())
     }
 
-    fn triples(&mut self, ts: &[ast::TriplePattern], g: &mut Partial) {
+    fn triples(&mut self, ts: &[ast::TriplePattern], g: &mut Partial) -> Result<()> {
         for t in ts {
             t.each_var(&mut |v| g.scope.add(v));
         }
         let Some((bgp, extra)) = self.bgp(ts) else {
-            return g.join(Op::Table(Vec::new(), Vec::new()));
+            g.join(Op::Table(Vec::new(), Vec::new()));
+            return Ok(());
         };
         g.op = join_bgp(std::mem::replace(&mut g.op, Op::Unit), bgp);
         for x in extra {
             g.join(x);
         }
+        Ok(())
+    }
+
+    fn optional(&mut self, p: &Group, g: &mut Partial) -> Result<()> {
+        // Only the filters of the group itself see the solutions before it (section 18.2.2.6).
+        let (a, filters, scope) = self.parts(p)?;
+        g.scope.append(scope);
+        let condition = (!filters.is_empty()).then_some(CExpr::And(filters));
+        g.then(left_join(a, condition));
+        Ok(())
+    }
+
+    fn graph(&mut self, name: &TermPat, p: &Group, g: &mut Partial) -> Result<()> {
+        g.scope.extend(name.var());
+        let name = self.name(name);
+        let (inner, scope) = self.scoped_group(p)?;
+        g.scope.append(scope);
+        g.join(Op::Graph(name, Box::new(inner)));
+        Ok(())
+    }
+
+    fn values(&mut self, values: &ast::Values, g: &mut Partial) -> Result<()> {
+        g.scope.extend(&values.vars);
+        let t = self.table(values);
+        g.join(t);
+        Ok(())
     }
 
     /// `SERVICE`. If nobody answers it, `SILENT` makes it one solution that binds nothing.
@@ -584,9 +587,16 @@ impl<'s> Translator<'s> {
         group: &Group,
         [prologue, text]: [&str; 2],
         g: &mut Partial,
-    ) {
+    ) -> Result<()> {
+        // The service gets the text of the group. What is wrong with it does not depend on the answer.
+        let mut own = Translator::new(self.store);
+        own.services = true;
+        own.open();
+        own.group(group)?;
+        let names = own.scopes.pop().expect("a scope").into_keys();
         if !self.services && !silent {
-            return self.refuse(name);
+            self.refuse(name);
+            return Ok(());
         }
         let mut vars = scope_vars_group(group);
         g.scope.extend(name.var());
@@ -595,11 +605,21 @@ impl<'s> Translator<'s> {
             vars.retain(|v| !v.starts_with("_:"));
             let vars = vars.into_iter().map(|v| (v.clone(), self.slot(&v)));
             let vars = vars.collect();
-            let call = Call::new(self.name(name), silent, vars, prologue, text);
+            let mut call = Call::new(self.name(name), silent, vars, prologue, text);
+            if !self.exists.is_empty() {
+                let mut names: Vec<Var> = names.filter(|v| !v.starts_with("_:")).collect();
+                names.sort_unstable();
+                let names = names.into_iter().map(|v| (v.clone(), self.slot(&v)));
+                call.inside = Some(Box::new(Inside {
+                    group: group.clone(),
+                    names: names.collect(),
+                }));
+            }
             g.then(Step::Service(Box::new(call)));
         } else {
             self.unasked.push(name.clone());
         }
+        Ok(())
     }
 
     /// Records that the query calls a service that nobody answers.
@@ -617,18 +637,19 @@ impl<'s> Translator<'s> {
         });
     }
 
-    fn union(&mut self, groups: &[Group], scope: &mut Scope) -> Result<Op> {
+    fn union(&mut self, groups: &[Group], g: &mut Partial) -> Result<()> {
         let mut ops = Vec::with_capacity(groups.len());
         for p in groups {
             let (op, vars) = self.scoped_group(p)?;
-            scope.append(vars);
+            g.scope.append(vars);
             ops.push(op);
         }
-        Ok(if ops.len() == 1 {
+        g.join(if ops.len() == 1 {
             ops.pop().expect("one group")
         } else {
             Op::Union(ops)
-        })
+        });
+        Ok(())
     }
 
     fn bind(&mut self, expr: &Expr, v: &Var, at: usize, g: &mut Partial) -> Result<()> {
@@ -931,12 +952,7 @@ impl<'s> Translator<'s> {
             _ => None,
         };
         let items = items.unwrap_or_default();
-        let grouped = !q.group_by.is_empty()
-            || items
-                .iter()
-                .any(|item| item.expr.as_ref().is_some_and(Expr::has_aggregate))
-            || q.having.iter().any(|(e, _)| e.has_aggregate())
-            || q.order_by.iter().any(|o| o.expr.has_aggregate());
+        let grouped = q.is_grouped();
         let select_all = matches!(&q.form, Form::Select { projection, .. } if projection.is_none());
         if grouped && select_all {
             return err(

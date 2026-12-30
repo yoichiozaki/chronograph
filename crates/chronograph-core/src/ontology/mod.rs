@@ -47,6 +47,11 @@ mod reasoner;
 mod repair;
 mod rules;
 
+pub use crate::rdf::RDF_TYPE;
+pub use crate::rdf::vocab::{
+    OWL, OWL_EQUIVALENT_CLASS, OWL_EQUIVALENT_PROPERTY, OWL_NOTHING, OWL_THING, RDFS_LABEL,
+    RDFS_SUBCLASS_OF,
+};
 pub use align::{
     AlignOptions, Correspondence, EntityKind, Evaluation, Relation, Vocabulary, align, align_on,
     evaluate, isub, normalize,
@@ -63,22 +68,6 @@ pub use reasoner::{
 pub use repair::{Conflict, Removal, Repair, RepairMethod, RepairOptions, repair, repair_on};
 pub use rules::{RuleInfo, RuleTable, rule_table};
 
-/// The `rdf:type` IRI.
-pub const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-/// The `rdfs:subClassOf` IRI.
-pub const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
-/// The `rdfs:label` IRI.
-pub const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
-/// The OWL namespace.
-pub const OWL: &str = "http://www.w3.org/2002/07/owl#";
-/// The `owl:equivalentClass` IRI.
-pub const OWL_EQUIVALENT_CLASS: &str = "http://www.w3.org/2002/07/owl#equivalentClass";
-/// The `owl:equivalentProperty` IRI.
-pub const OWL_EQUIVALENT_PROPERTY: &str = "http://www.w3.org/2002/07/owl#equivalentProperty";
-/// The `owl:Nothing` IRI.
-pub const OWL_NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
-/// The `owl:Thing` IRI.
-pub const OWL_THING: &str = "http://www.w3.org/2002/07/owl#Thing";
 /// The SKOS namespace.
 pub const SKOS: &str = "http://www.w3.org/2004/02/skos/core#";
 

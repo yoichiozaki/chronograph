@@ -216,6 +216,12 @@ impl<K: ToPy, V: ToPy> ToPy for BTreeMap<K, V> {
 
 pub(crate) type Out<'py> = PyResult<Bound<'py, PyAny>>;
 
+fn path_ids(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<String>> {
+    crate::cancel::sequence(obj, "an ordered iterable of node IDs")?
+        .map(|item| check_id(&item?, what))
+        .collect()
+}
+
 /// Node IDs from an iterable of `str` (a bare `str` is rejected rather than split).
 pub(crate) fn ids(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<String>> {
     if obj.is_instance_of::<PyString>() {

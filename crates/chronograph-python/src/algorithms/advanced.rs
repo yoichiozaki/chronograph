@@ -418,7 +418,7 @@ fn path_weight<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    let path = ids(path, "path")?;
+    let path = super::path_ids(path, "path")?;
     py.compute(move || alg::path_weight(&g, &refs(&path), weighted))
         .py()?
         .to_py(py)

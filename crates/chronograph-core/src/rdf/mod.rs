@@ -92,6 +92,7 @@ mod rdfxml;
 pub(crate) mod term;
 mod turtle;
 mod view;
+pub(crate) mod vocab;
 pub(crate) mod writer;
 pub(crate) mod xml;
 pub mod xsd;

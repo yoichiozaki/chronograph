@@ -822,16 +822,15 @@ pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
             StratumKind::Static => {
                 let r = stratum.rels[0];
                 let info = &prog.rels[r];
-                let mut flat = Vec::new();
+                let ticker = Ticker::new();
+                let mut facts = Collected::new(env.limits, done);
                 for (vals, _) in &prog.facts[r] {
-                    flat.extend_from_slice(vals);
+                    ticker.tick();
+                    facts.add(&vals[..], || ())?;
                 }
-                let flat = sort_tuples(info.arity, flat);
-                let n = flat
-                    .len()
-                    .checked_div(info.arity)
-                    .unwrap_or(usize::from(!prog.facts[r].is_empty()));
+                let n = facts.tuples.len();
                 charge(env.c, env.limits, n as u64)?;
+                let flat: Vec<Id> = facts.tuples.into_keys().flatten().copied().collect();
                 store.rels[r] = Rel::from_sorted(info, &flat, vec![1; n]);
             }
             StratumKind::Count => fresh_count(env, &mut store, stratum, done)?,

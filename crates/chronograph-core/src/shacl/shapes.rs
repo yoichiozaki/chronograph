@@ -16,7 +16,7 @@ use super::vocab::*;
 use crate::error::{Error, Result};
 use crate::rdf::blank::{Labels, add_labels};
 use crate::rdf::xsd;
-use crate::rdf::{RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef};
+use crate::rdf::{LiteralRef, RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE};
 use crate::regex::Regex;
 use queries::check_parameters;
 use recursion::{Ordered, find_failures, in_order};
@@ -230,14 +230,6 @@ fn invalid(node: &str, why: impl std::fmt::Display) -> Error {
     ))
 }
 
-/// The lexical form and the datatype of a literal.
-pub(crate) fn literal_parts(id: &str) -> Option<(String, String)> {
-    match TermRef::parse(id).ok()? {
-        TermRef::Literal(l) => Some((l.lexical.into_owned(), l.datatype.to_string())),
-        _ => None,
-    }
-}
-
 pub(crate) fn is_resource(id: &str) -> bool {
     !id.starts_with('"') && !id.starts_with("<<(")
 }
@@ -245,7 +237,7 @@ pub(crate) fn is_resource(id: &str) -> bool {
 /// Whether a term can be a message: a string or a language-tagged string.
 pub(crate) fn text(id: &str) -> bool {
     let types = [xsd::STRING, RDF_LANG_STRING, RDF_DIR_LANG_STRING];
-    literal_parts(id).is_some_and(|(_, datatype)| types.contains(&&*datatype))
+    LiteralRef::split(id).is_some_and(|l| types.contains(&l.datatype))
 }
 
 fn iri(node: &str, param: &str, value: &Arc<str>) -> Result<Arc<str>> {
@@ -373,7 +365,12 @@ impl<'g> Compiler<'g> {
     }
 
     /// Compiles the next shape.
-    fn compile(&mut self, Ordered { node, cycle }: &Ordered) -> Result<Shape> {
+    fn compile(&mut self, shape: &Ordered) -> Result<Shape> {
+        let Ordered {
+            node,
+            siblings,
+            cycle,
+        } = shape;
         let g = self.g;
         self.check_kind(node)?;
         let deactivated = match self.one(node, DEACTIVATED)? {
@@ -434,7 +431,7 @@ impl<'g> Compiler<'g> {
             can_fail: false,
         };
         if used {
-            shape.constraints = self.constraints(node, entry, value)?;
+            shape.constraints = self.constraints(node, siblings, entry, value)?;
             self.queries(&mut shape)?;
         }
         Ok(shape)
@@ -587,7 +584,7 @@ fn assemble(
     }
     if !c.classes.is_empty() {
         predicates.insert(Arc::from(RDF_TYPE));
-        predicates.insert(Arc::from(RDFS_SUB_CLASS_OF));
+        predicates.insert(Arc::from(RDFS_SUBCLASS_OF));
     }
     let mut hazards = None;
     for constraint in c.shapes.iter().flat_map(|s| &s.constraints) {

@@ -182,6 +182,13 @@ class DatalogTest(unittest.TestCase):
                 d = cg.datalog(empty, p, policy="dynamic", max_facts=100, max_work=10_000)
                 with self.assertRaisesRegex(cg.LimitExceededError, "max_facts"):
                     d.at(s)
+        # Facts of the program count in the same way, each once.
+        for p in ("p(1). p(2). p(2).", "p(1). p(2). p(2) :- p(1).", "p(1). p(2). p(2) :- node(_)."):
+            with self.subTest(program=p):
+                for limit in (0, 1):
+                    with self.assertRaisesRegex(cg.LimitExceededError, "max_facts"):
+                        cg.datalog(empty, p, max_facts=limit, max_work=limit)
+                self.assertEqual(cg.datalog(empty, p, max_facts=2).relation("p"), [(1,), (2,)])
 
     def test_history_cut_is_not_an_empty_commit(self) -> None:
         g = cg.Graph()
@@ -311,6 +318,30 @@ class DatalogTest(unittest.TestCase):
         self.assertEqual([shown(x) for (x,) in d.relation("r")], ["-inf", "0", "inf", -1.0, 1.0])
         self.assertEqual([(n, shown(x)) for n, x in d.relation("low")], [("a", "-inf"), ("b", -1.0)])
         self.assertEqual([shown(x) for (x,) in d.relation("high")], [1.0])
+
+    def test_facts_that_are_asked_for_have_the_values_of_attributes(self) -> None:
+        g = cg.Graph()
+        nan = math.copysign(math.nan, 1.0)
+        for node, value in {"z": 0.0, "m": -0.0, "n": nan, "i": 0, "b": False, "s": "0", "l": [0]}.items():
+            g.add_node(node, {"p": value})
+        d = cg.datalog(g.commit(), "r(N, X) :- attr(N, _, X).")
+        # Floats are equal if their bits are, and values of two types never are.
+        asked = {"z": 0.0, "m": -0.0, "n": nan, "i": 0, "b": False, "s": "0", "l": [0]}
+        for node, value in asked.items():
+            for other in asked:
+                self.assertEqual(d.contains("r", (other, value)), node == other, (other, value))
+            self.assertEqual([n for n, _ in d.relation("r", (None, value))], [node])
+        self.assertTrue(d.contains("r", ("l", (0,))))
+        self.assertFalse(d.contains("r", ("n", -nan)))
+        self.assertFalse(d.contains("r", ("i", 2**127 - 1)))
+        with self.assertRaisesRegex(cg.LimitExceededError, "^Datalog integers must fit in 128 bits$"):
+            d.contains("r", ("i", 2**127))
+        with self.assertRaisesRegex(cg.LimitExceededError, "between -2\\*\\*63 and"):
+            d.contains("r", ("i", [2**63]))
+        with self.assertRaisesRegex(TypeError, "^facts do not contain None$"):
+            d.contains("r", ("i", None))
+        with self.assertRaisesRegex(TypeError, "^attribute values must be .* not bytes$"):
+            d.contains("r", ("i", b"0"))
 
     def test_random_histories_match_the_definitions(self) -> None:
         listed = 0

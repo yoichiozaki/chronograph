@@ -196,7 +196,9 @@ impl Trace {
             let (least, most) = r.left.unwrap_or((made.left, made.left));
             r.left = Some((least.min(made.left), most.max(made.left)));
             let seen = |c: &Choice| {
-                c.way == made.way && c.passed.map(|(way, _)| way) == made.passed.map(|(way, _)| way)
+                c.way == made.way
+                    && c.passed.as_ref().map(|(way, _)| way)
+                        == made.passed.as_ref().map(|(way, _)| way)
             };
             if r.choices.len() < MOST_CHOICES && !r.choices.iter().any(seen) {
                 r.choices.push(made);
@@ -479,9 +481,9 @@ impl Walk<'_, '_> {
         });
         let estimate = record.left.filter(|(least, most)| least == most);
         let estimate = estimate.map(|(n, _)| n as u64);
-        if let [made] = record.choices[..] {
-            let (kind, mut lookup) = access.describe(made.way, &self.words);
-            if let Some((way, left)) = made.passed {
+        if let [made] = &record.choices[..] {
+            let (kind, mut lookup) = access.describe(&made.way, &self.words);
+            if let Some((way, left)) = &made.passed {
                 let (_, other) = access.describe(way, &self.words);
                 lookup = match way {
                     Way::Back(..) => {
@@ -493,21 +495,23 @@ impl Walk<'_, '_> {
             return (kind, lookup, estimate);
         }
         if let (true, Some(way)) = (record.choices.is_empty(), access.only()) {
-            let (kind, lookup) = access.describe(way, &self.words);
+            let (kind, lookup) = access.describe(&way, &self.words);
             return (kind, lookup, None);
         }
-        let ways: Vec<Way> = match &record.choices[..] {
-            [] => access.ways(),
-            made => made.iter().map(|c| c.way).collect(),
+        let dry = record.choices.is_empty();
+        let ways: Vec<Way> = if dry {
+            access.ways()
+        } else {
+            record.choices.into_iter().map(|c| c.way).collect()
         };
         let mut texts: Vec<String> = Vec::new();
         for way in ways {
-            let (_, text) = access.describe(way, &self.words);
+            let (_, text) = access.describe(&way, &self.words);
             if !texts.contains(&text) {
                 texts.push(text);
             }
         }
-        if record.choices.is_empty() && !texts.iter().any(|t| t == "all nodes") {
+        if dry && !texts.iter().any(|t| t == "all nodes") {
             texts.push("all nodes".to_owned());
         }
         let texts = texts.join(" or ");
