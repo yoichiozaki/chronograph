@@ -34,13 +34,15 @@
 //! durable before the old one moves into the trash, as a whole: `<name>.pack.trash`. From then on the
 //! garbage in it is like any other in the trash. In a pack with little garbage it stays, together with its
 //! history. Writing takes space, so all this happens in rounds: first goes what needs none, and then one
-//! pack after the other is written anew and deleted (`Collection`). The packs in the trash are deleted last. (If that is stopped, one of them can hold commits whose
-//! histories are not complete any more. They count as not stored, as `contains` says.)
+//! pack after the other is written anew and deleted (`Collection`). The packs in the trash are deleted
+//! last. (If that is stopped, one of them can hold commits whose histories are not complete any more. They
+//! count as not stored, as `contains` says.)
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::copies::Copies;
@@ -371,6 +373,9 @@ struct Collection<'a> {
     files: HashMap<CommitId, (SystemTime, u64)>,
     /// The same of everything that was stored then. The time is the latest of all copies.
     found: HashMap<CommitId, (SystemTime, u64)>,
+    /// The packs that there were then. Nothing is known about the age of what is in later ones, so those stay
+    /// as they are, and with them all that they need (`look_again`).
+    packs: Arc<PackList>,
     /// The garbage among `files` that was not moved yet.
     loose: HashSet<CommitId>,
     /// The garbage among `files` that this run has moved into the trash, if it was not there already.
@@ -417,7 +422,8 @@ impl<'a> Collection<'a> {
         let trash = files.keys().copied().collect();
         files.extend(repo.stored(Repository::object_path)?);
         let mut found = files.clone();
-        for entry in repo.current_packs()?.iter().flat_map(Pack::entries) {
+        let packs = repo.current_packs()?;
+        for entry in packs.iter().flat_map(Pack::entries) {
             let known = found.entry(entry.id).or_insert((entry.time(), entry.len));
             known.0 = known.0.max(entry.time());
         }
@@ -427,6 +433,7 @@ impl<'a> Collection<'a> {
             kept,
             files,
             found,
+            packs,
             loose: HashSet::new(),
             moved: Vec::new(),
             trash,
@@ -467,8 +474,7 @@ impl<'a> Collection<'a> {
 
     /// Decides which packs are written anew and returns the garbage, sorted.
     fn choose(&mut self, options: &GcOptions) -> Result<Vec<CommitId>> {
-        let packs = self.repo.current_packs()?;
-        let mut packs: Vec<Pack> = packs.outside().cloned().collect();
+        let mut packs: Vec<Pack> = self.packs.outside().cloned().collect();
         if options.min_age.is_zero() {
             packs.retain(|pack| self.kept.has_garbage(pack));
         } else {
@@ -571,6 +577,9 @@ impl<'a> Collection<'a> {
 
     /// Moves the garbage of this round into the trash and returns once that is durable: the files of what is
     /// not `needed`, and the packs `next`, each after a new one has taken over what stays.
+    ///
+    /// Every commit outside of the trash keeps its whole history inside or outside of it, wherever this stops:
+    /// nothing is deleted here.
     fn discard(
         &mut self,
         next: &[Pack],
@@ -633,6 +642,10 @@ impl<'a> Collection<'a> {
     }
 
     /// Deletes what is in the trash and not `needed`. What stays is stored outside of it by now.
+    ///
+    /// Here the history of a commit outside of the trash could get lost. So what the garbage links to that waits
+    /// outside for its round is `needed`, all else outside was kept with its history right before
+    /// (`look_again`), and the trash goes from the newest commit to the oldest.
     fn delete(&mut self, needed: &HashSet<CommitId>, held: &mut Held<'_>) -> Result<()> {
         let repo = self.repo;
         let mut dirs = BTreeSet::new();
@@ -993,10 +1006,12 @@ impl Repository {
 pub(super) mod tests {
     use std::collections::VecDeque;
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex, MutexGuard};
 
     use super::super::PackOptions;
     use super::super::object::encode_object;
+    use super::super::objects::PACKED_AT_ONCE;
     use super::super::tests::{Event, KILLED, TempDir, interleaved, traced};
     use super::*;
     use crate::cancel::{self, CancelToken, run_until};
@@ -1829,8 +1844,9 @@ pub(super) mod tests {
 
     /// A repository with a pack that is garbage as a whole, one of three commits and one of six with one
     /// garbage commit each, and one more in a file of its own. With `linked`, the garbage in the large pack
-    /// builds on that in the small one, and that on the one in a file. Returns the paths of the three packs.
-    fn with_garbage_in_packs(repo: &Repository, linked: bool) -> [PathBuf; 3] {
+    /// builds on that in the small one, and that on the one in a file. Returns the paths of the three packs and
+    /// the garbage in the large one.
+    fn with_garbage_in_packs(repo: &Repository, linked: bool) -> ([PathBuf; 3], Snapshot) {
         let add = |to: &Snapshot, message: &str| {
             let mut g = to.branch();
             g.add_node(message).unwrap();
@@ -1865,8 +1881,65 @@ pub(super) mod tests {
             let is_new = |pack: &&Pack| before.iter().all(|old| old.path != pack.path);
             packs.iter().find(is_new).unwrap().path.clone()
         };
-        let large = pack(&[&line[0], &line[1], &line[2], &line[3], &line[4], &large]);
-        [pack(&[&line[5], &line[6], &small]), large, pack(&[&lost])]
+        let path = pack(&[&line[0], &line[1], &line[2], &line[3], &line[4], &large]);
+        let paths = [pack(&[&line[5], &line[6], &small]), path, pack(&[&lost])];
+        (paths, large)
+    }
+
+    /// Somebody stores so much at once that it is one pack, on garbage that waits for its round. The pack comes at
+    /// every step, and the collection goes on or is stopped at every step after that.
+    #[test]
+    fn a_pack_that_comes_during_a_collection_stays_with_its_history() {
+        let tmp = TempDir::new("gc-late-pack");
+        let mut runs = 0;
+        let mut run = |late: usize, stop: Option<usize>| {
+            runs += 1;
+            let repo = Repository::init(tmp.0.join(format!("run {runs}"))).unwrap();
+            let (_, garbage) = with_garbage_in_packs(&repo, true);
+            let mut tip = garbage;
+            for n in 0..PACKED_AT_ONCE {
+                let mut g = tip.branch();
+                g.add_node(&format!("late {n}")).unwrap();
+                tip = g.commit("late");
+            }
+            let id = tip.commit_id();
+            let writer = open(&repo);
+            let (mut at, stored) = (0, Arc::new(AtomicBool::new(false)));
+            let came = stored.clone();
+            let hook = move |_: &str| {
+                if at == late {
+                    writer.store(&tip).unwrap();
+                    came.store(true, Ordering::Relaxed);
+                }
+                if stop.is_some_and(|stop| at == late + stop) {
+                    KILLED.set(true);
+                    std::panic::resume_unwind(Box::new("crashed"));
+                }
+                at += 1;
+            };
+            let context = format!("it comes at step {late}, stopped after {stop:?} more");
+            let handle = open(&repo);
+            let gc = || interleaved(hook, || collect(&handle, Duration::ZERO));
+            let stopped = catch_unwind(AssertUnwindSafe(gc)).is_err();
+            KILLED.set(false);
+            assert!(!stopped || stop.is_some(), "{context}: it failed");
+            if stored.load(Ordering::Relaxed) {
+                let repo = open(&repo);
+                for id in outside(&repo) {
+                    repo.log(id).unwrap_or_else(|e| panic!("{context}: {e}"));
+                }
+                collect(&repo, HOUR);
+                let log = open(&repo).log(id);
+                let log = log.unwrap_or_else(|e| panic!("{context}: {e}"));
+                assert_eq!(log.len(), PACKED_AT_ONCE + 4, "{context}");
+                check(&repo, &context);
+            }
+            (stored.load(Ordering::Relaxed), stopped)
+        };
+        let steps = (0..).take_while(|&late| run(late, None).0).count();
+        assert!(steps > 15, "{steps}");
+        let stops = (0..).take_while(|&stop| run(0, Some(stop)).1).count();
+        assert!(stops > 15, "{stops}");
     }
 
     /// A disk can be full. So nothing is written before everything is deleted that needs no space for that, and
@@ -1875,7 +1948,7 @@ pub(super) mod tests {
     fn space_is_freed_before_it_is_needed() {
         let tmp = TempDir::new("gc-space");
         let repo = Repository::init(tmp.0.join("repo")).unwrap();
-        let [small, large, lost] = with_garbage_in_packs(&repo, false);
+        let ([small, large, lost], _) = with_garbage_in_packs(&repo, false);
         let (report, events) = traced(|| collect(&repo, Duration::ZERO));
         assert_eq!(
             (report.reachable, report.removed.len(), report.loose),
