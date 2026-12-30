@@ -353,6 +353,11 @@ with tempfile.TemporaryDirectory() as directory:
     assert tip.edges() == [("a", "b", 1), ("b", "c", 7)]            # both changes
 ```
 
+[`serve`](semantics.md#replication-over-http) shares the directory with other machines, by `https://` if a proxy is in
+front of it, and can [refuse a push that breaks your rules](semantics.md#a-server-that-checks-what-is-pushed). A long history
+goes [into few files](semantics.md#packs-for-long-histories), and what a disk has lost comes back
+[from another copy](semantics.md#check-and-repair).
+
 <!-- ALTERNATIVES shared:START -->
 |  | a version, ms | loading one, ms | a version on disk, KiB |
 | --- | ---: | ---: | ---: |
@@ -623,8 +628,9 @@ part of SHACL.
 triple about Ann changes. pySHACL can be told the nodes to check, but not find them.
 
 **Here.** The [validator](shacl.md) knows what each result has read, and looks again only there. As a
-[check of a shared branch](shacl.md#a-gate-for-a-shared-graph), it keeps wrong data out, also when two changes are wrong
-only together:
+[check of a shared branch](shacl.md#a-gate-for-a-shared-graph), or of
+[everything that is pushed to a server](semantics.md#a-server-that-checks-what-is-pushed), it keeps wrong data out, also
+when two changes are wrong only together:
 
 ```python
 from chronograph import shacl
