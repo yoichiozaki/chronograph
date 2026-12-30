@@ -578,11 +578,14 @@ def average_shortest_path_length(G: Graph, weight: Any = None, method: Any = Non
 # --- all of them --------------------------------------------------------------------------------------
 
 
-def _check_costs(G: Graph, weight: Any) -> None:
+def _path_weight(G: Graph, weight: Any, method: Any) -> Any:
     """Refuses weights before there is a generator, which cannot do it any more."""
+    if method == "unweighted":
+        return None
     costs = G.weights(weight)
     if VERSION < (3, 7) and costs is not None and (costs.zero or costs.negative):
         raise NotImplementedError("NetworkX before 3.7 repeats paths beside edges whose weight is not greater than 0")
+    return weight
 
 
 def _shortest(G: Graph, source: Any, weight: Any, method: Any) -> _Shortest:
@@ -612,7 +615,7 @@ def _shortest(G: Graph, source: Any, weight: Any, method: Any) -> _Shortest:
 def all_shortest_paths(
     G: Graph, source: Any, target: Any, weight: Any = None, method: Any = "dijkstra"
 ) -> Iterator[Path]:
-    _check_costs(G, weight)
+    weight = _path_weight(G, weight, method)
     search = _shortest(G, source, weight, method)
 
     def found() -> Iterator[Path]:
@@ -630,7 +633,7 @@ def all_shortest_paths(
 def single_source_all_shortest_paths(
     G: Graph, source: Any, weight: Any = None, method: Any = "dijkstra"
 ) -> Iterator[tuple[Any, list[Path]]]:
-    _check_costs(G, weight)
+    weight = _path_weight(G, weight, method)
 
     def found() -> Iterator[tuple[Any, list[Path]]]:
         search = _shortest(G, source, weight, method)
@@ -644,7 +647,7 @@ def single_source_all_shortest_paths(
 def all_pairs_all_shortest_paths(
     G: Graph, weight: Any = None, method: Any = "dijkstra"
 ) -> Iterator[tuple[Any, dict[Any, list[Path]]]]:
-    _check_costs(G, weight)
+    weight = _path_weight(G, weight, method)
 
     def found() -> Iterator[tuple[Any, dict[Any, list[Path]]]]:
         for node in G:
