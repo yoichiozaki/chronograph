@@ -311,9 +311,9 @@ What remains deliberately limited:
   exceeds its [work budget](docs/semantics.md#work-budgets) rebuilds, with the reason recorded.
 - **Query languages.** Cypher covers the clauses listed in the [query language](docs/query.md)
   (no `CALL` or temporal types). `MATCH` and `MERGE` [look nodes up](docs/query.md#results-and-errors)
-  by their ID, a label or the value, range or prefix of a property, in indexes that come about by themselves:
-  the first statement that needs one builds it, in a pass over the nodes. A pattern that starts with other
-  conditions only, such as `n.x + 1 = 7`, tries every node.
+  by their ID, a label or the value, range or prefix of a property, and relationships by their type or another property, in
+  indexes that come about by themselves: the first statement that needs one builds it, in a pass over the nodes or the
+  relationships. A pattern that starts with other conditions only, such as `n.x + 1 = 7`, tries every node.
   SPARQL opens no connection: `SERVICE` and `LOAD` call
   [functions that you give](docs/sparql.md#other-endpoints-service). It has no entailment regimes (reason with
   [`chronograph.ontology`](docs/ontology.md) and query its `materialize()` snapshot). OWL
