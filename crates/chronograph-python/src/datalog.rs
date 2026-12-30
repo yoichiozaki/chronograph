@@ -9,7 +9,7 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use crate::attrs::{to_value, value_to_py};
 use crate::cancel::{Compute, Objects, sequence};
 use crate::standing::{History, history, snapshots};
-use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy, type_name};
+use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy};
 
 pub(crate) fn datalog_stats<'py>(
     py: Python<'py>,
@@ -59,34 +59,16 @@ fn facts_to_py<'py>(py: Python<'py>, facts: &[Vec<Term>]) -> PyResult<Bound<'py,
     Ok(list)
 }
 
-/// A value of a fact given from Python: `bool`, `int` (any size up to 128 bits), `float`,
-/// `str`, or a list or mapping (an attribute value).
+/// A value of a fact given from Python: an attribute value, or an `int` of up to 128 bits.
 fn to_term(obj: &Bound<'_, PyAny>, objects: &Objects) -> PyResult<Term> {
-    if let Ok(b) = obj.cast::<PyBool>() {
-        return Ok(Term::Bool(b.is_true()));
-    }
-    if obj.is_instance_of::<PyInt>() {
+    if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() {
         let int = arg::index(obj)?.extract::<i128>();
         return int.map(Term::Int).map_err(|_| {
             exc::LimitExceededError::new_err(("Datalog integers must fit in 128 bits",))
         });
     }
-    if obj.is_instance_of::<PyFloat>() {
-        return Ok(Term::Float(obj.extract::<f64>()?));
-    }
-    if let Ok(s) = obj.cast::<PyString>() {
-        return Ok(Term::from(s.to_str()?));
-    }
-    if obj.is_none() {
-        return Err(PyTypeError::new_err("facts do not contain None"));
-    }
-    match Term::from_value(&to_value(obj, 0, objects)?) {
-        Some(t) => Ok(t),
-        None => Err(PyTypeError::new_err(format!(
-            "fact values must be bool, int, float, str, a list or a mapping, not {}",
-            type_name(obj)
-        ))),
-    }
+    Term::from_value(&to_value(obj, 0, objects)?)
+        .ok_or_else(|| PyTypeError::new_err("facts do not contain None"))
 }
 
 fn to_fact(fact: &Bound<'_, PyAny>) -> PyResult<Vec<Term>> {
