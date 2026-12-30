@@ -7,6 +7,7 @@ which fails at runtime.
 
 import os
 import pathlib
+import ssl
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
@@ -1257,6 +1258,7 @@ class Repository:
         *,
         token: str | None = None,
         read_token: str | None = None,
+        check: Callable[[str, Snapshot | None, Snapshot], bool | None] | None = None,
     ) -> RepositoryServer: ...
     def gc(
         self, *, keep_commits: Iterable[str] = (), min_age_seconds: FloatInput = 3600.0, dry_run: bool = False
@@ -1274,7 +1276,14 @@ class Repository:
 class RemoteRepository:
     """A repository served by :meth:`Repository.serve`, reached over HTTP."""
 
-    def __new__(cls, url: str, *, token: str | None = None, timeout: FloatInput = 30.0) -> Self: ...
+    def __new__(
+        cls,
+        url: str,
+        *,
+        token: str | None = None,
+        timeout: FloatInput = 30.0,
+        context: ssl.SSLContext | None = None,
+    ) -> Self: ...
     @property
     def url(self) -> str: ...
     @property
@@ -1284,7 +1293,10 @@ class RemoteRepository:
     def __contains__(self, key: object, /) -> bool: ...
     def __reduce__(
         self,
-    ) -> tuple[Callable[[str, str | None, float], RemoteRepository], tuple[str, str | None, float]]: ...
+    ) -> tuple[
+        Callable[..., RemoteRepository],
+        tuple[str, str | None, float] | tuple[str, str | None, float, ssl.SSLContext],
+    ]: ...
 
 @final
 class RepositoryServer:
@@ -1493,7 +1505,9 @@ def _draft(directed: bool, multigraph: bool) -> Graph: ...
 def _snapshot_from_bytes(data: Buffer) -> Snapshot: ...
 def _float_from_bits(bits: SupportsIndex) -> float: ...
 def _open_repository(path: str | os.PathLike[str], lock_timeout: FloatInput) -> Repository: ...
-def _open_remote_repository(url: str, token: str | None, timeout: FloatInput) -> RemoteRepository: ...
+def _open_remote_repository(
+    url: str, token: str | None, timeout: FloatInput, context: ssl.SSLContext | None = None
+) -> RemoteRepository: ...
 def _query(
     snapshot: Snapshot,
     text: str,

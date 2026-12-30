@@ -54,8 +54,9 @@ def _parser() -> argparse.ArgumentParser:
             "Serve a repository to RemoteRepository clients until interrupted (Ctrl+C, SIGTERM, "
             "or on Windows Ctrl+Break or console close), then "
             "complete the requests in progress (for at most 30 seconds) and exit. The first line "
-            "of output is the URL. There is no TLS: across untrusted networks, keep the default "
-            "host and reach the server through an SSH tunnel or a TLS-terminating reverse proxy."
+            "of output is the URL. The server itself has no TLS: across untrusted networks, keep the default "
+            "host and put a reverse proxy that terminates TLS in front, which clients reach by its "
+            "https:// URL, or use an SSH tunnel."
         ),
     )
     serve.add_argument("path", help="the repository directory")
@@ -80,6 +81,12 @@ def _parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="environment variable holding a second token, which allows reading only; it must be set. "
         "Without the other token nobody can write",
+    )
+    serve.add_argument(
+        "--shapes",
+        metavar="FILE",
+        help="an RDF document with SHACL shapes: refuse every push of a graph that does not conform to them, to "
+        "whatever ref. The file is read once, at the start",
     )
     gc = commands.add_parser(
         "gc",
@@ -140,6 +147,11 @@ def _parser() -> argparse.ArgumentParser:
     http = _Parser(add_help=False)
     http.add_argument("--token-env", metavar="NAME", help=f"HTTP token variable (default: {TOKEN_VARIABLE})")
     http.add_argument("--timeout", type=float, default=30.0, metavar="SECONDS", help="HTTP timeout (default: 30)")
+    http.add_argument(
+        "--ca-file",
+        metavar="FILE",
+        help="for https:// URLs: trust the certificate authorities in this PEM file, and no others",
+    )
     repair = commands.add_parser(
         "repair",
         parents=[http],
@@ -153,7 +165,9 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("path", help="the repository directory")
         command.add_argument("--json", action="store_true", help="print the report as a JSON object")
     verify.add_argument("--commit", metavar="COMMIT", help="check this commit and its history, not those of the refs")
-    repair.add_argument("remote", metavar="SOURCE", help="the path or HTTP URL of the other repository")
+    repair.add_argument(
+        "remote", metavar="SOURCE", help="the path or the http:// or https:// URL of the other repository"
+    )
     reading = _Parser(add_help=False)
     reading.add_argument(
         "--format", metavar="NAME", help="the format of the files, if their names do not tell: turtle, ntriples, ..."
@@ -175,7 +189,7 @@ def _parser() -> argparse.ArgumentParser:
     output = _Parser(add_help=False)
     output.add_argument("--json", action="store_true", help="write one JSON object per line")
     for name, help_text in (
-        ("clone", "copy all refs from a path or HTTP URL"),
+        ("clone", "copy all refs from a path or an http:// or https:// URL"),
         ("push", "fast-forward remote refs (default: all local refs)"),
         ("fetch", "copy commits without moving refs (default: all remote refs)"),
         ("pull", "fetch and fast-forward one local ref"),
@@ -483,9 +497,19 @@ def _export(repo: cg.Repository, args: argparse.Namespace) -> None:
 
 
 def _remote(args: argparse.Namespace) -> cg.Repository | cg.RemoteRepository:
+    context = None
+    if args.ca_file is not None:
+        if not args.remote.startswith("https://"):
+            raise _Failed(f"--ca-file is for https:// URLs, not for {args.remote}")
+        import ssl
+
+        try:
+            context = ssl.create_default_context(cafile=args.ca_file)
+        except OSError as exc:
+            raise _Failed(f"--ca-file {args.ca_file}: {exc}") from exc
     if "://" in args.remote:
         token = _secret("--token-env", args.token_env, TOKEN_VARIABLE)
-        return cg.RemoteRepository(args.remote, token=token, timeout=args.timeout)
+        return cg.RemoteRepository(args.remote, token=token, timeout=args.timeout, context=context)
     return cg.Repository(args.remote)
 
 
@@ -684,7 +708,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return exc.status
     except (cg.ChronographError, OSError, OverflowError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        if isinstance(exc, (cg.RefConflictError, cg.NotFastForwardError, cg.SnapshotFormatError)):
+        if isinstance(exc, (cg.RefConflictError, cg.NotFastForwardError, cg.PushRejectedError, cg.SnapshotFormatError)):
             return 1
         return 2 if isinstance(exc, (ValueError, OverflowError)) else 1
 
@@ -735,6 +759,14 @@ def _serve(args: argparse.Namespace) -> int:
     if not 0 <= args.port <= 65535:
         raise _Failed(f"--port must be between 0 and 65535, not {args.port}")
     token, read_token = _tokens(args)
+    check = None
+    if args.shapes is not None:
+        shapes = shacl.Shapes(Path(args.shapes))
+        if not shapes.targeted_shapes:
+            print(f"{args.shapes}: no shape has a target, so every graph conforms", file=sys.stderr)
+        for iri in shapes.missing_imports:
+            print(f"{args.shapes}: validating without its import {iri}", file=sys.stderr)
+        check = _files.conformity(shapes)
     if token is None and read_token is None:
         note = f"no token (set {TOKEN_VARIABLE} to require one)"
     else:
@@ -745,7 +777,7 @@ def _serve(args: argparse.Namespace) -> int:
         try:
             repo = cg.Repository.init(args.path) if args.init else cg.Repository(args.path)
             stopping = _shutdown_handlers(stack)
-            server = repo.serve(args.host, args.port, token=token, read_token=read_token)
+            server = repo.serve(args.host, args.port, token=token, read_token=read_token, check=check)
         except (cg.ChronographError, OSError) as exc:
             raise _Failed(exc, 1) from exc
         try:

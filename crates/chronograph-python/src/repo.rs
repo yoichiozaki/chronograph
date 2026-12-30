@@ -1,23 +1,35 @@
 //! Bindings of durable repositories: ``Repository`` (commits stored under content-addressed IDs,
 //! compare-and-swap refs, replication, garbage collection), its ``Transaction`` context manager,
-//! ``CommitInfo``, ``GcReport``, ``VerifyReport`` and ``RepairReport`` records, and replication over HTTP (``RemoteRepository``,
-//! ``RepositoryServer``). File-system and network work runs with the interpreter detached.
+//! ``CommitInfo``, ``GcReport``, ``VerifyReport`` and ``RepairReport`` records, and replication over
+//! HTTP (``RemoteRepository``, ``RepositoryServer``). File-system and network work runs with the
+//! interpreter detached.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use chronograph_core as core;
 use core::Remote;
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyDict, PyList, PyString};
 
 use crate::arg::{self, Items};
 use crate::cancel::{self, Compute, Failure, list, program};
 use crate::resolve::{self, Resolve};
-use crate::{IntoPyResult, PyGraph, PySnapshot, cannot_pickle, exc, type_name};
+use crate::{IntoPyResult, PySnapshot, exc, type_name};
+
+mod remote;
+mod reports;
+mod server;
+mod tls;
+mod transaction;
+
+pub(crate) use remote::{_open_remote_repository, PyRemoteRepository};
+pub(crate) use reports::{PyCommitInfo, PyGcReport, PyPackReport, PyRepairReport, PyVerifyReport};
+pub(crate) use server::PyRepositoryServer;
+pub(crate) use transaction::PyTransaction;
+use transaction::TxState;
 
 fn parse_id(id: &str) -> PyResult<core::CommitId> {
     id.parse::<core::CommitId>().py()
@@ -63,316 +75,6 @@ fn with_remote<T: Send>(
             "remote must be a Repository or a RemoteRepository, not {}",
             type_name(remote)
         )))
-    }
-}
-
-/// One commit of a repository's history (see ``Repository.log``).
-#[pyclass(name = "CommitInfo", module = "chronograph", frozen, eq)]
-#[derive(PartialEq)]
-pub(crate) struct PyCommitInfo {
-    /// The commit ID.
-    #[pyo3(get)]
-    commit_id: String,
-    /// The parent's commit ID (None for a root commit).
-    #[pyo3(get)]
-    parent: Option<String>,
-    /// For a merge, the commit ID of the version it merged (``theirs`` of ``merge``). None for
-    /// other commits, and for merges stored by builds that did not keep it.
-    #[pyo3(get)]
-    merged: Option<String>,
-    /// The commit message.
-    #[pyo3(get)]
-    message: String,
-    /// The commit timestamp, if any.
-    #[pyo3(get)]
-    timestamp: Option<i64>,
-}
-
-#[pymethods]
-impl PyCommitInfo {
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let message = PyString::new(py, &self.message).repr()?;
-        let id = |id: &Option<String>| match id {
-            Some(id) => format!("'{id}'"),
-            None => "None".to_owned(),
-        };
-        Ok(format!(
-            "CommitInfo(commit_id='{}', parent={}, merged={}, message={message}, timestamp={})",
-            self.commit_id,
-            id(&self.parent),
-            id(&self.merged),
-            self.timestamp.map_or("None".to_owned(), |t| t.to_string()),
-        ))
-    }
-}
-
-/// What ``Repository.gc`` has deleted and kept (or would, with ``dry_run``).
-#[pyclass(name = "GcReport", module = "chronograph", frozen, eq)]
-#[derive(PartialEq)]
-pub(crate) struct PyGcReport {
-    inner: core::GcReport,
-}
-
-#[pymethods]
-impl PyGcReport {
-    /// The number of commits that refs and ``keep_commits`` reach.
-    #[getter]
-    fn reachable(&self) -> usize {
-        self.inner.reachable
-    }
-
-    /// The number of other commits kept: those younger than the minimum age, and their histories.
-    #[getter]
-    fn recent(&self) -> usize {
-        self.inner.recent
-    }
-
-    /// The number of commits kept only because they are in packs with little garbage, which are not worth
-    /// being written anew, and of those that they need. Always 0 with a minimum age of 0.
-    #[getter]
-    fn left_in_packs(&self) -> usize {
-        self.inner.left_in_packs
-    }
-
-    /// The IDs of the commits deleted, sorted.
-    #[getter]
-    fn removed(&self) -> Vec<String> {
-        self.inner.removed.iter().map(ToString::to_string).collect()
-    }
-
-    /// The size of the deleted commits on disk.
-    #[getter]
-    fn freed_bytes(&self) -> u64 {
-        self.inner.freed_bytes
-    }
-
-    /// The number of temporary files deleted that interrupted writers had left behind.
-    #[getter]
-    fn temporary_files(&self) -> usize {
-        self.inner.temporary_files
-    }
-
-    /// Whether this only says what would be deleted.
-    #[getter]
-    fn dry_run(&self) -> bool {
-        self.inner.dry_run
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
-    }
-
-    fn __repr__(&self) -> String {
-        let r = &self.inner;
-        format!(
-            "GcReport(reachable={}, recent={}, left_in_packs={}, removed=<{} commits>, freed_bytes={}, \
-             temporary_files={}, dry_run={})",
-            r.reachable,
-            r.recent,
-            r.left_in_packs,
-            r.removed.len(),
-            r.freed_bytes,
-            r.temporary_files,
-            if r.dry_run { "True" } else { "False" },
-        )
-    }
-}
-
-/// What ``Repository.pack`` has done.
-#[pyclass(name = "PackReport", module = "chronograph", frozen, eq)]
-#[derive(PartialEq)]
-pub(crate) struct PyPackReport {
-    inner: core::PackReport,
-}
-
-#[pymethods]
-impl PyPackReport {
-    /// The number of commits that had a file of their own and are in a pack now.
-    #[getter]
-    fn packed(&self) -> usize {
-        self.inner.packed
-    }
-
-    /// The number of packs that were joined into the new one.
-    #[getter]
-    fn joined(&self) -> usize {
-        self.inner.joined
-    }
-
-    /// The number of packs that there are now.
-    #[getter]
-    fn packs(&self) -> usize {
-        self.inner.packs
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
-    }
-
-    fn __repr__(&self) -> String {
-        let r = &self.inner;
-        format!(
-            "PackReport(packed={}, joined={}, packs={})",
-            r.packed, r.joined, r.packs
-        )
-    }
-}
-
-/// What ``Repository.verify`` has found.
-#[pyclass(name = "VerifyReport", module = "chronograph", frozen, eq)]
-#[derive(PartialEq)]
-pub(crate) struct PyVerifyReport {
-    inner: core::VerifyReport,
-}
-
-#[pymethods]
-impl PyVerifyReport {
-    /// Whether nothing is missing or damaged.
-    #[getter]
-    fn ok(&self) -> bool {
-        self.inner.is_ok()
-    }
-
-    /// The number of commits that are intact.
-    #[getter]
-    fn intact(&self) -> usize {
-        self.inner.intact
-    }
-
-    /// The IDs of the commits that are not stored although a commit or a ref leads to them, sorted.
-    #[getter]
-    fn missing(&self) -> Vec<String> {
-        self.inner.missing.iter().map(ToString::to_string).collect()
-    }
-
-    /// The IDs of the commits whose files are damaged, sorted, each with what is wrong with it.
-    #[getter]
-    fn damaged<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let damaged = self.inner.damaged.iter();
-        cancel::dict(py, damaged.map(|(id, why)| (id.to_string(), why.as_str())))
-    }
-
-    /// The refs whose histories lead to missing or damaged commits, sorted, each with the IDs of those
-    /// commits.
-    #[getter]
-    fn refs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let ids = |ids: &[core::CommitId]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let refs = self.inner.refs.iter();
-        cancel::dict(py, refs.map(|(name, broken)| (name.as_str(), ids(broken))))
-    }
-
-    /// The damaged files from which no commit is lost, sorted, each with what is wrong with it: packs whose
-    /// index is damaged, for example, and second copies of commits that are intact elsewhere. A name is
-    /// relative to the directory of the repository and has ``/`` between its parts.
-    #[getter]
-    fn files<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let files = self.inner.files.iter();
-        cancel::dict(py, files.map(|(name, why)| (name.as_str(), why.as_str())))
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
-    }
-
-    fn __repr__(&self) -> String {
-        let r = &self.inner;
-        format!(
-            "VerifyReport(intact={}, missing=<{} commits>, damaged=<{} commits>, refs=<{} refs>, \
-             files=<{} files>)",
-            r.intact,
-            r.missing.len(),
-            r.damaged.len(),
-            r.refs.len(),
-            r.files.len(),
-        )
-    }
-}
-
-/// What ``Repository.repair`` has done.
-#[pyclass(name = "RepairReport", module = "chronograph", frozen, eq)]
-#[derive(PartialEq)]
-pub(crate) struct PyRepairReport {
-    inner: core::RepairReport,
-}
-
-#[pymethods]
-impl PyRepairReport {
-    /// The IDs of the commits whose files were put back or replaced, sorted.
-    #[getter]
-    fn mended(&self) -> Vec<String> {
-        self.inner.mended.iter().map(ToString::to_string).collect()
-    }
-
-    /// The names of the files among ``VerifyReport.files`` that were replaced, sorted. A pack is replaced by
-    /// one with another name.
-    #[getter]
-    fn files(&self) -> Vec<&str> {
-        self.inner.files.iter().map(String::as_str).collect()
-    }
-
-    /// What ``Repository.verify`` finds now: the commits that the source does not have intact, either.
-    #[getter]
-    fn left(&self) -> PyVerifyReport {
-        PyVerifyReport {
-            inner: self.inner.left.clone(),
-        }
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "RepairReport(mended=<{} commits>, files=<{} files>, left={})",
-            self.inner.mended.len(),
-            self.inner.files.len(),
-            self.left().__repr__(),
-        )
     }
 }
 
@@ -786,11 +488,26 @@ impl PyRepository {
     /// whoever can connect can read and write. ``read_token`` is a second token that allows
     /// reading only (a ``push`` with it raises RepositoryError); given alone, nobody can write.
     /// ``GET /healthz`` answers without a token whether the server is ready. The default
-    /// host accepts local connections only; ``"0.0.0.0"`` or ``"::"`` accepts any. There is no
-    /// TLS: across untrusted networks, put a TLS-terminating proxy or an SSH tunnel in front.
+    /// host accepts local connections only; ``"0.0.0.0"`` or ``"::"`` accepts any. The server itself
+    /// has no TLS: across untrusted networks, put a proxy that terminates TLS in front, which clients
+    /// reach by its https:// URL, or use an SSH tunnel.
+    ///
+    /// ``check(name, held, next)`` is asked before a client moves a ref: ``held`` is the Snapshot
+    /// that ref ``name`` holds, or None, and ``next`` the one that it would get. The push is accepted
+    /// if it returns None or True. If it raises a ValueError or a ChronographError, the ref stays
+    /// and the client gets a PushRejectedError with the text; False does the same without a
+    /// reason. Every other exception, and RepositoryError, LimitExceededError and
+    /// ComputationCancelledError, which say nothing about the graph, stop the push, too, but
+    /// their text stays on the server (``sys.unraisablehook`` gets them). No lock is held
+    /// meanwhile, and the check runs in several threads at once; it is asked again if the ref has
+    /// moved by then. The client's ``timeout`` has to be longer than the check: a client that gives
+    /// up does not stop it, and the ref still moves if it accepts. Only what comes through the
+    /// server is checked: other handles of this repository have the files.
+    ///
     /// Returns the running RepositoryServer (a context manager; ``stop()`` ends it).
     /// InvalidValueError for an empty host, RepositoryError if the address cannot be bound.
-    #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None, read_token = None))]
+    #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None, read_token = None, check = None))]
+    #[allow(clippy::too_many_arguments)]
     fn serve(
         &self,
         py: Python<'_>,
@@ -798,8 +515,10 @@ impl PyRepository {
         #[pyo3(from_py_with = arg::port)] port: u16,
         token: Option<String>,
         read_token: Option<String>,
+        check: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRepositoryServer> {
         cancel::check(py)?;
+        let check = function("check", check)?;
         if host.is_empty() {
             return Err(core::Error::InvalidArgument(
                 "host must not be empty".into(),
@@ -811,6 +530,10 @@ impl PyRepository {
         let mut options = core::ServerOptions::new();
         options.token = token;
         options.read_token = read_token;
+        if let Some(check) = check {
+            options =
+                options.with_check(move |name, held, next| server::ask(&check, name, held, next));
+        }
         let server = py
             .detach(move || {
                 let repo = core::Repository::open(&path)?.with_lock_timeout(duration);
@@ -1025,260 +748,6 @@ fn commit_id_in(key: &Bound<'_, PyAny>) -> PyResult<Option<core::CommitId>> {
     Ok(id.to_str()?.parse().ok())
 }
 
-/// A repository served by ``Repository.serve``, reached over HTTP:
-/// ``RemoteRepository("http://host:port", token=...)``. Pass it to ``Repository.push``,
-/// ``fetch``, ``pull`` and ``clone_from`` like a local Repository. ``url`` is
-/// ``http://host[:port][/prefix]`` (port 80 by default, IPv6 hosts in brackets; no ``https``:
-/// put a TLS-terminating proxy or an SSH tunnel in front of the server). ``token`` is sent with
-/// every request; ``timeout`` (seconds) is how long a request waits for the server, all pauses
-/// together (every KiB moved earns a second of it back, so large transfers may take longer, but
-/// a server that sends a byte now and then cannot hold a client). Network
-/// failures, a wrong token and unexpected replies raise RepositoryError; the errors the server
-/// reports (NotFastForwardError, CommitNotFoundError, ...) are raised as such. Creating one
-/// does not connect. Pickles with its URL, token and timeout; the token is in the pickle in plain
-/// text, so keep it as secret as the token itself.
-#[pyclass(name = "RemoteRepository", module = "chronograph", frozen, weakref)]
-pub(crate) struct PyRemoteRepository {
-    inner: core::RemoteRepository,
-    token: Option<String>,
-    timeout: f64,
-}
-
-#[pymethods]
-impl PyRemoteRepository {
-    #[new]
-    #[pyo3(signature = (url, *, token = None, timeout = 30.0))]
-    fn new(
-        url: &str,
-        token: Option<String>,
-        #[pyo3(from_py_with = arg::timeout)] timeout: f64,
-    ) -> PyResult<Self> {
-        let duration = seconds("timeout", timeout, true)?;
-        let mut inner = core::RemoteRepository::new(url)
-            .py()?
-            .with_timeout(duration);
-        if let Some(t) = &token {
-            inner = inner.with_token(t.clone()).py()?;
-        }
-        Ok(PyRemoteRepository {
-            inner,
-            token,
-            timeout,
-        })
-    }
-
-    /// The URL (without the token).
-    #[getter]
-    fn url(&self) -> String {
-        self.inner.url()
-    }
-
-    /// Seconds a request waits for the server (see the class documentation).
-    #[getter]
-    fn timeout(&self) -> f64 {
-        self.timeout
-    }
-
-    /// ``{ref name: commit ID}`` for every ref of the remote repository, sorted by name.
-    fn refs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let remote = &self.inner;
-        let refs = py.compute(move || remote.remote_refs()).py()?;
-        let out = PyDict::new(py);
-        for (name, id) in refs {
-            out.set_item(name, id.to_string())?;
-        }
-        Ok(out)
-    }
-
-    /// The commit ID the remote ref ``name`` points to, None if there is no such ref.
-    fn get_ref(&self, py: Python<'_>, name: &str) -> PyResult<Option<String>> {
-        let remote = &self.inner;
-        Ok(py
-            .compute(move || remote.remote_ref(name))
-            .py()?
-            .map(|id| id.to_string()))
-    }
-
-    /// Whether commit ``commit_id`` (and therefore its whole history) is stored in the remote
-    /// repository. The server looks at its disk for every question.
-    fn __contains__(&self, py: Python<'_>, commit_id: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let Some(id) = commit_id_in(commit_id)? else {
-            return Ok(false);
-        };
-        let remote = &self.inner;
-        Ok(py.compute(move || remote.remote_has(&[id])).py()? == [true])
-    }
-
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<ReducedRemote<'py>> {
-        let reopen = py
-            .import("chronograph._native")?
-            .getattr("_open_remote_repository")?;
-        Ok((reopen, (self.inner.url(), self.token.clone(), self.timeout)))
-    }
-
-    fn __repr__(&self) -> String {
-        format!("RemoteRepository({:?})", self.inner.url())
-    }
-}
-
-/// `(reopen, (url, token, timeout))` for pickling.
-type ReducedRemote<'py> = (Bound<'py, PyAny>, (String, Option<String>, f64));
-
-/// Recreates a pickled RemoteRepository.
-#[pyfunction]
-pub(crate) fn _open_remote_repository(
-    url: &str,
-    token: Option<String>,
-    #[pyo3(from_py_with = arg::timeout)] timeout: f64,
-) -> PyResult<PyRemoteRepository> {
-    PyRemoteRepository::new(url, token, timeout)
-}
-
-/// A running ``Repository.serve`` server. ``url`` is what clients pass to
-/// ``RemoteRepository``; ``stop()``, leaving a ``with`` block, or garbage collection stops it
-/// (requests in progress complete on their own threads), and ``drain()`` stops it and waits for
-/// the requests in progress. ``wait()`` blocks until another thread stops it, so a program whose
-/// only job is to serve can end with ``server.wait()`` (Ctrl+C interrupts it) followed by
-/// ``server.drain()``.
-#[pyclass(name = "RepositoryServer", module = "chronograph", frozen, weakref)]
-pub(crate) struct PyRepositoryServer {
-    server: Mutex<Option<core::RepositoryServer>>,
-    url: String,
-    address: (String, u16),
-}
-
-impl PyRepositoryServer {
-    fn is_running(&self) -> bool {
-        self.server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-    }
-}
-
-#[pymethods]
-impl PyRepositoryServer {
-    /// ``http://host:port`` of the server (the loopback address if it listens on every
-    /// interface).
-    #[getter]
-    fn url(&self) -> &str {
-        &self.url
-    }
-
-    /// The bound ``(host, port)``.
-    #[getter]
-    fn address(&self) -> (String, u16) {
-        self.address.clone()
-    }
-
-    /// Whether the server is still accepting connections.
-    #[getter]
-    fn running(&self) -> bool {
-        self.is_running()
-    }
-
-    /// Stops accepting connections (idempotent). Requests in progress complete on their own
-    /// threads; see ``drain`` to wait for them.
-    fn stop(&self, py: Python<'_>) {
-        let server = self
-            .server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(server) = server {
-            py.detach(move || server.stop());
-        }
-    }
-
-    /// Stops gracefully, for example before the process exits: stops accepting connections,
-    /// refuses the requests that are not being executed yet (clients retry them; idle
-    /// connections are closed and not waited for), and waits up to ``timeout`` seconds for the
-    /// requests being executed to complete, with their replies, ref updates and lock files.
-    /// Returns whether they all completed in time. A server stopped already (by ``stop()``,
-    /// which does not wait) returns True at once. Ctrl+C ends the wait and leaves the server
-    /// stopped.
-    #[pyo3(signature = (timeout = 30.0))]
-    fn drain(
-        &self,
-        py: Python<'_>,
-        #[pyo3(from_py_with = arg::timeout)] timeout: f64,
-    ) -> PyResult<bool> {
-        let timeout = seconds("timeout", timeout, false)?;
-        cancel::check(py)?;
-        let server = self
-            .server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        match server {
-            Some(server) => py.compute(move || server.drain(timeout)),
-            None => Ok(true),
-        }
-    }
-
-    /// Blocks until the server is stopped (by another thread), or for at most ``timeout``
-    /// seconds. Returns whether it stopped.
-    #[pyo3(signature = (timeout = None))]
-    fn wait(
-        &self,
-        py: Python<'_>,
-        #[pyo3(from_py_with = arg::timeout)] timeout: Option<f64>,
-    ) -> PyResult<bool> {
-        // A deadline beyond what `Instant` can represent means no deadline.
-        let deadline = match timeout {
-            Some(t) => Instant::now().checked_add(seconds("timeout", t, false)?),
-            None => None,
-        };
-        loop {
-            cancel::check(py)?;
-            if !self.is_running() {
-                return Ok(true);
-            }
-            let pause = match deadline {
-                Some(d) => {
-                    let left = d.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Ok(false);
-                    }
-                    left.min(Duration::from_millis(50))
-                }
-                None => Duration::from_millis(50),
-            };
-            py.detach(move || std::thread::sleep(pause));
-        }
-    }
-
-    fn __enter__(slf: Py<Self>) -> Py<Self> {
-        slf
-    }
-
-    #[pyo3(signature = (exc_type, exc_value, traceback))]
-    fn __exit__(
-        &self,
-        py: Python<'_>,
-        exc_type: &Bound<'_, PyAny>,
-        exc_value: &Bound<'_, PyAny>,
-        traceback: &Bound<'_, PyAny>,
-    ) -> bool {
-        let _ = (exc_type, exc_value, traceback);
-        self.stop(py);
-        false
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __repr__(&self) -> String {
-        let state = if self.is_running() {
-            "running"
-        } else {
-            "stopped"
-        };
-        format!("RepositoryServer({:?}, {state})", self.url)
-    }
-}
-
 /// The argument `name`, which must be a function if it is given.
 fn function(name: &str, value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Py<PyAny>>> {
     match value {
@@ -1325,224 +794,5 @@ impl Check {
                 ))),
             }
         })
-    }
-}
-
-enum TxState {
-    Ready,
-    Open {
-        base: Option<core::Snapshot>,
-        graph: Py<PyGraph>,
-    },
-    /// The block has ended, and its version is on the way to the ref.
-    Publishing,
-    /// After a normal exit: the published version, or the unchanged tip (`None` if the ref
-    /// does not exist and the block changed nothing).
-    Committed(Option<core::Snapshot>),
-    /// After the block raised, or publishing failed.
-    Aborted,
-}
-
-/// One change of a repository ref as a context manager (see ``Repository.transaction``).
-#[pyclass(name = "Transaction", module = "chronograph", frozen, weakref)]
-pub(crate) struct PyTransaction {
-    repo: Py<PyRepository>,
-    name: String,
-    message: String,
-    timestamp: Option<i64>,
-    directed: Option<bool>,
-    multigraph: Option<bool>,
-    implied_nodes: bool,
-    resolve: Resolve,
-    times: core::Times,
-    check: Check,
-    /// Locked only to read or to replace it, never while other code runs: the check, a resolver and
-    /// other threads may look at the transaction.
-    state: Mutex<TxState>,
-}
-
-impl PyTransaction {
-    fn state(&self) -> MutexGuard<'_, TxState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Begins the block with what `open` makes. There is one block, however many threads try.
-    fn enter(
-        &self,
-        py: Python<'_>,
-        open: impl FnOnce() -> PyResult<(Option<core::Snapshot>, Py<PyGraph>)>,
-    ) -> PyResult<Py<PyGraph>> {
-        let only_once = || PyRuntimeError::new_err("a Transaction can be entered only once");
-        if !matches!(*self.state(), TxState::Ready) {
-            return Err(only_once());
-        }
-        let (base, graph) = open()?;
-        let entered = graph.clone_ref(py);
-        let mut state = self.state();
-        if !matches!(*state, TxState::Ready) {
-            return Err(only_once());
-        }
-        *state = TxState::Open { base, graph };
-        Ok(entered)
-    }
-
-    /// Ends the block: what it began with, and its graph.
-    fn leave(&self) -> PyResult<(Option<core::Snapshot>, Py<PyGraph>)> {
-        let mut state = self.state();
-        match std::mem::replace(&mut *state, TxState::Publishing) {
-            TxState::Open { base, graph } => Ok((base, graph)),
-            other => {
-                *state = other;
-                Err(PyRuntimeError::new_err("the Transaction is not active"))
-            }
-        }
-    }
-
-    fn finish(&self, end: TxState) {
-        *self.state() = end;
-    }
-
-    /// `InvalidArgument` if the tip is a graph of another kind than the one asked for.
-    fn check_kind(&self, tip: &core::Snapshot) -> core::Result<()> {
-        let kinds = [
-            (
-                self.directed,
-                tip.is_directed(),
-                ["an undirected graph", "a directed graph"],
-            ),
-            (
-                self.multigraph,
-                tip.is_multigraph(),
-                ["a simple graph", "a multigraph"],
-            ),
-        ];
-        for (asked, held, names) in kinds {
-            if let Some(asked) = asked.filter(|asked| *asked != held) {
-                return Err(core::Error::InvalidArgument(format!(
-                    "ref {:?} holds {}, not {}",
-                    self.name,
-                    names[usize::from(held)],
-                    names[usize::from(asked)]
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
-#[pymethods]
-impl PyTransaction {
-    fn __enter__(&self, py: Python<'_>) -> PyResult<Py<PyGraph>> {
-        self.enter(py, || {
-            let base = self.repo.get().tip(py, &self.name)?;
-            let graph = match &base {
-                Some(tip) => {
-                    self.check_kind(tip).py()?;
-                    tip.branch()
-                }
-                None if self.multigraph == Some(true) => {
-                    core::Graph::new_multi(self.directed.unwrap_or(true))
-                }
-                None => core::Graph::new(self.directed.unwrap_or(true)),
-            };
-            Ok((base, Py::new(py, PyGraph::wrap(graph))?))
-        })
-    }
-
-    #[pyo3(signature = (exc_type, exc_value, traceback))]
-    fn __exit__(
-        &self,
-        py: Python<'_>,
-        exc_type: &Bound<'_, PyAny>,
-        exc_value: &Bound<'_, PyAny>,
-        traceback: &Bound<'_, PyAny>,
-    ) -> PyResult<bool> {
-        let _ = (exc_value, traceback);
-        let (base, graph) = self.leave()?;
-        if !exc_type.is_none() {
-            self.finish(TxState::Aborted);
-            return Ok(false);
-        }
-        let repo = &self.repo.get().inner;
-        let (name, message, timestamp) = (&self.name, &self.message, self.timestamp);
-        let (resolve, check, times) = (&self.resolve, &self.check, self.times);
-        let publish = |workspace: &mut core::Graph| {
-            let multi = workspace.is_multigraph();
-            resolve.run_with(py, self.implied_nodes, multi, move |options| {
-                // A new ref whose block neither edited nor committed: nothing to publish.
-                if base.is_none()
-                    && workspace.parent_id().is_none()
-                    && !workspace.has_uncommitted_edits()
-                {
-                    return Ok(None);
-                }
-                let publish = |next: &core::Snapshot| match &base {
-                    Some(b) if b.version_id() == next.version_id() => Ok(next.clone()),
-                    base => {
-                        let base = base.as_ref().map(core::Snapshot::commit_id);
-                        let options = options.with_times(times);
-                        repo.publish_checked(name, next, base, options, |v| check.ask(v))
-                    }
-                };
-                // If it is not published, the graph of the block has not been committed either.
-                let published = match workspace.head() {
-                    Some(head) => publish(&head)?,
-                    None => workspace.commit_if(message, timestamp, times, publish)?,
-                };
-                Ok(Some(published))
-            })
-        };
-        let published = graph.get().taken(py, publish);
-        self.finish(match &published {
-            Ok(version) => TxState::Committed(version.clone()),
-            Err(_) => TxState::Aborted,
-        });
-        published.map(|_| false)
-    }
-
-    /// The published version after a successful ``with`` block. If the block neither edited nor
-    /// committed, nothing is written, and this is the tip as it was, or None for a ref that does not
-    /// exist. None before the end of the block, too, and if it raised.
-    #[getter]
-    fn snapshot(&self) -> Option<PySnapshot> {
-        match &*self.state() {
-            TxState::Committed(Some(s)) => Some(PySnapshot::from(s.clone())),
-            _ => None,
-        }
-    }
-
-    /// The ref this transaction changes.
-    #[getter]
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Without a ``__clear__``: a cycle through ``check`` or ``resolve`` is broken at the other objects
-    /// in it.
-    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.repo)?;
-        visit.call(&self.check.function)?;
-        if let Resolve::Ask(function) = &self.resolve {
-            visit.call(function)?;
-        }
-        match self.state.try_lock().as_deref() {
-            Ok(TxState::Open { graph, .. }) => visit.call(graph),
-            _ => Ok(()),
-        }
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __repr__(&self) -> String {
-        let state = match *self.state() {
-            TxState::Ready => "ready",
-            TxState::Open { .. } => "open",
-            TxState::Publishing => "publishing",
-            TxState::Committed(_) => "committed",
-            TxState::Aborted => "aborted",
-        };
-        format!("Transaction(ref={:?}, state={state})", self.name)
     }
 }

@@ -189,6 +189,14 @@ pub enum Error {
         /// The commit that does not descend from it.
         new: String,
     },
+    /// A server took the commits of a push but refuses to move the ref to them (see
+    /// [crate::ServerOptions::with_check]). The ref has not moved.
+    PushRejected {
+        /// The ref name.
+        name: String,
+        /// What the check of the server says.
+        reason: String,
+    },
     /// A lock file (the path) is held by another writer, or was left behind by one that stopped.
     Locked(String),
     /// The edges of a multigraph change through their parallel edges (see
@@ -433,6 +441,9 @@ impl fmt::Display for Error {
                 "ref {name:?} holds {current}, from which {new} does not descend (not a \
                  fast-forward)"
             ),
+            Error::PushRejected { name, reason } => {
+                write!(f, "the server refuses to move ref {name:?}: {reason}")
+            }
             Error::Locked(path) => write!(
                 f,
                 "{path} is locked by another writer; if none is running, delete the lock file"

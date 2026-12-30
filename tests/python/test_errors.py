@@ -66,6 +66,7 @@ class Hierarchy(unittest.TestCase):
             cg.RefNotFoundError: KeyError,
             cg.RefConflictError: ValueError,
             cg.NotFastForwardError: ValueError,
+            cg.PushRejectedError: ValueError,
             cg.ParallelEdgeExistsError: ValueError,
             cg.ParallelEdgeNotFoundError: KeyError,
             cg.QuerySyntaxError: ValueError,

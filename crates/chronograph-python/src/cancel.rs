@@ -217,6 +217,9 @@ fn stopped_by(token: &CancelToken) -> PyErr {
 
 /// Lets the interpreter handle signals; whether the computation may go on.
 fn ask() -> bool {
+    if RAISED.with_borrow(Option::is_some) {
+        return false;
+    }
     Python::attach(|py| match py.check_signals() {
         Ok(()) => true,
         Err(e) => {
@@ -224,6 +227,19 @@ fn ask() -> bool {
             false
         }
     })
+}
+
+/// What the handler of a signal has raised while the main thread ran code of the standard library in the
+/// middle of a computation: it ends the computation. Gives it back in other threads, where no handler
+/// runs.
+pub(crate) fn raised(py: Python<'_>, e: PyErr) -> Option<PyErr> {
+    if !handles_signals(py).unwrap_or(false) {
+        return Some(e);
+    }
+    RAISED.with_borrow_mut(|raised| {
+        raised.get_or_insert(e);
+    });
+    None
 }
 
 /// What stopped a computation: an exception of a signal handler, or else a token.
@@ -281,8 +297,12 @@ impl Compute for Python<'_> {
         if tokens.is_empty() && !main {
             return Ok(self.detach(f));
         }
-        self.detach(|| cancel::run_while(&tokens, PAUSE, move || !main || ask(), f))
-            .map_err(reason)
+        let done = self.detach(|| cancel::run_while(&tokens, PAUSE, move || !main || ask(), f));
+        // A handler can also have raised just before the end (see [`raised`]).
+        match RAISED.take() {
+            Some(e) => Err(e),
+            None => done.map_err(reason),
+        }
     }
 
     fn look_up<T: Send>(self, count: usize, f: impl FnOnce() -> T + Send) -> PyResult<T> {

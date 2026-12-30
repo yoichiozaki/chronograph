@@ -4,16 +4,17 @@
 #[allow(dead_code)]
 mod packs;
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime};
 
 use chronograph_core::{
-    CommitId, Error, GcOptions, Graph, Remote, RemoteRepository, Repository, RepositoryServer,
-    ServerOptions, Snapshot, merge, revert,
+    CommitId, Connection, Connector, Error, GcOptions, Graph, Remote, RemoteRepository, Repository,
+    RepositoryServer, ServerOptions, Snapshot, merge, revert,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1665,6 +1666,213 @@ fn large_objects_travel_after_the_server_agrees() {
     assert_eq!(origin.push(&remote, "main").unwrap(), next);
     let copy = Repository::clone_from(&remote, tmp.join("copy")).unwrap();
     assert_eq!(copy.checkout("main").unwrap().node_count(), 120_000);
+    server.stop();
+}
+
+/// Counts its connections to `to`, and fails with `error` instead of the first `failures` ones.
+struct Tunnel {
+    to: SocketAddr,
+    attempts: Arc<AtomicUsize>,
+    failures: usize,
+    error: io::ErrorKind,
+}
+
+impl Connector for Tunnel {
+    fn connect(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn Connection>> {
+        assert_eq!((host, port), ("graphs.example.org", 443));
+        if self.attempts.fetch_add(1, Ordering::SeqCst) < self.failures {
+            return Err(io::Error::new(self.error, "no handshake"));
+        }
+        Ok(Box::new(TcpStream::connect_timeout(&self.to, timeout)?))
+    }
+}
+
+/// Like [`serve`], with a check of what is pushed. The last one is a handle of the served repository.
+fn serve_checked(
+    tmp: &TempDir,
+    check: impl Fn(&str, Option<&Snapshot>, &Snapshot) -> Result<(), String> + Send + Sync + 'static,
+) -> (RepositoryServer, RemoteRepository, Repository) {
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    origin.publish("main", &base(), None).unwrap();
+    let options = ServerOptions::new().with_check(check);
+    let server = RepositoryServer::start_with(origin, "127.0.0.1:0", options).unwrap();
+    let origin = Repository::open(tmp.join("origin")).unwrap();
+    let remote = RemoteRepository::new(&server.url()).unwrap();
+    (server, remote, origin)
+}
+
+#[test]
+fn a_server_checks_what_is_pushed() {
+    let tmp = TempDir::new();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    let (server, remote, origin) = serve_checked(&tmp, move |name, held, next| {
+        let held = held.map(Snapshot::node_count);
+        seen.lock()
+            .unwrap()
+            .push((name.to_string(), held, next.node_count()));
+        match next.node_count() {
+            3 => Ok(()),
+            4 => Err("four nodes\nare too many\n".into()),
+            5 => Err("é".repeat(20_000)),
+            _ => panic!("a bug with /a/path"),
+        }
+    });
+    let v1 = origin.get_ref("main").unwrap();
+    let a = Repository::clone_from(&remote, tmp.join("a")).unwrap();
+    // What the ref holds already is not asked about.
+    a.push(&remote, "main").unwrap();
+    assert!(asked.lock().unwrap().is_empty());
+
+    let v2 = commit_on_main(&a, "v2", |g| g.add_node("c").unwrap());
+    assert_eq!(a.push(&remote, "main").unwrap(), v2);
+    let v3 = commit_on_main(&a, "v3", |g| g.add_node("d").unwrap());
+    match a.push(&remote, "main") {
+        Err(Error::PushRejected { name, reason }) => {
+            assert_eq!((&*name, &*reason), ("main", "four nodes\nare too many"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        origin.contains(v3),
+        "the commits are stored before the check"
+    );
+    commit_on_main(&a, "v4", |g| g.add_node("e").unwrap());
+    match a.push(&remote, "main") {
+        Err(Error::PushRejected { name, reason }) => {
+            assert_eq!(name, "main");
+            assert!(reason.starts_with('é') && reason.ends_with("é…"));
+        }
+        other => panic!("{other:?}"),
+    }
+    commit_on_main(&a, "v5", |g| g.add_node("f").unwrap());
+    let failed = a.push(&remote, "main").unwrap_err().to_string();
+    assert!(
+        failed.contains("the check of the server failed"),
+        "{failed}"
+    );
+    assert!(!failed.contains("path"), "{failed}");
+    assert_eq!(origin.get_ref("main").unwrap(), Some(v2));
+    assert_ne!(v1, Some(v2));
+    // The server goes on, and a new ref holds nothing.
+    let empty = Repository::init(tmp.join("b")).unwrap();
+    empty.pull(&remote, "main").unwrap();
+    empty.update_ref("team/x", Some(v2), None).unwrap();
+    empty.push(&remote, "team/x").unwrap();
+    let main = |held, next| ("main".to_string(), Some(held), next);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            main(2, 3),
+            main(3, 4),
+            main(3, 5),
+            main(3, 6),
+            ("team/x".to_string(), None, 3)
+        ]
+    );
+    // A handle of the same directory has the files, and is not checked.
+    a.push(&origin, "main").unwrap();
+    server.stop();
+}
+
+/// A check that takes long holds up neither other refs nor local writers, and is asked again if one of
+/// them has moved the ref meanwhile. A client that gives up earlier finds out by another push.
+#[test]
+fn a_check_may_take_long() {
+    let tmp = TempDir::new();
+    let (started, starts) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let (started, wait) = (Mutex::new(started), Mutex::new(wait));
+    let (server, remote, origin) = serve_checked(&tmp, move |name, held, _| {
+        if name == "main" {
+            let held = held.map(Snapshot::commit_id);
+            started.lock().unwrap().send(held).unwrap();
+            wait.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    });
+    let long = Duration::from_secs(60);
+    let a = Repository::clone_from(&remote, tmp.join("a")).unwrap();
+    let v1 = a.get_ref("main").unwrap();
+    let v2 = commit_on_main(&a, "v2", |g| g.add_node("c").unwrap());
+    let v3 = commit_on_main(&a, "v3", |g| g.add_node("d").unwrap());
+    std::thread::scope(|scope| {
+        let push = scope.spawn(|| a.push(&remote, "main"));
+        assert_eq!(starts.recv_timeout(long).unwrap(), v1);
+        a.update_ref("other", Some(v2), None).unwrap();
+        a.push(&remote, "other").unwrap();
+        origin.update_ref("main", Some(v2), v1).unwrap();
+        go.send(()).unwrap();
+        assert_eq!(starts.recv_timeout(long).unwrap(), Some(v2));
+        go.send(()).unwrap();
+        assert_eq!(push.join().unwrap().unwrap(), v3);
+    });
+    assert_eq!(origin.get_ref("main").unwrap(), Some(v3));
+
+    let v4 = commit_on_main(&a, "v4", |g| g.add_node("e").unwrap());
+    let hasty = remote.clone().with_timeout(Duration::from_secs(1));
+    let given_up = a.push(&hasty, "main");
+    assert!(matches!(given_up, Err(Error::Io { .. })), "{given_up:?}");
+    // It was one attempt, which the server has not given up.
+    assert_eq!(starts.recv_timeout(long).unwrap(), Some(v3));
+    assert_eq!(origin.get_ref("main").unwrap(), Some(v3));
+    go.send(()).unwrap();
+    assert!(server.drain(long));
+    assert_eq!(origin.get_ref("main").unwrap(), Some(v4));
+    assert!(starts.try_recv().is_err());
+}
+
+#[test]
+fn https_goes_over_the_connections_of_a_connector() {
+    let url = "https://graphs.example.org/team";
+    match RemoteRepository::new(url) {
+        Err(Error::InvalidArgument(why)) => assert!(why.contains("with_connector"), "{why}"),
+        other => panic!("https:// without TLS: {other:?}"),
+    }
+    let tmp = TempDir::new();
+    let (server, _, v1) = serve(&tmp, Some("t0ken"));
+    let through = |url: &str, failures, error| {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let tunnel = Tunnel {
+            to: server.local_addr(),
+            attempts: Arc::clone(&attempts),
+            failures,
+            error,
+        };
+        let remote = RemoteRepository::with_connector(url, tunnel)
+            .and_then(|remote| remote.with_token("t0ken"));
+        (remote, attempts)
+    };
+    // The proxy that would take the prefix away is missing here.
+    let url = url.trim_end_matches("/team");
+    let (remote, _) = through(url, 0, io::ErrorKind::Other);
+    let remote = remote.unwrap();
+    assert_eq!(remote.url(), url);
+    let copy = Repository::clone_from(&remote, tmp.join("copy")).unwrap();
+    assert_eq!(copy.get_ref("main").unwrap(), Some(v1));
+    // More than 1 MiB, after `100 Continue`.
+    let big = commit_on_main(&copy, "big", |g| {
+        for i in 0..60_000 {
+            g.add_node(&format!("a-rather-long-node-name-{i:06}"))
+                .unwrap();
+        }
+    });
+    assert_eq!(copy.push(&remote, "main").unwrap(), big);
+
+    // A connection that breaks during the handshake is worth another attempt, a refusal is not.
+    let (remote, attempts) = through(url, 2, io::ErrorKind::ConnectionReset);
+    assert_eq!(remote.unwrap().remote_refs().unwrap()[0].1, big);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    let (remote, attempts) = through(url, 2, io::ErrorKind::Other);
+    let failed = remote.unwrap().remote_refs();
+    assert!(
+        matches!(&failed, Err(Error::Io { message, .. }) if message.contains("no handshake")),
+        "{failed:?}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    let (plain, _) = through("http://graphs.example.org", 0, io::ErrorKind::Other);
+    assert!(matches!(plain, Err(Error::InvalidArgument(_))));
     server.stop();
 }
 

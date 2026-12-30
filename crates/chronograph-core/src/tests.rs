@@ -3531,6 +3531,14 @@ fn every_error_has_a_binding_class_and_a_specific_message() {
             "not a fast-forward",
         ),
         (
+            Error::PushRejected {
+                name: "main".into(),
+                reason: "no".into(),
+            },
+            InvalidValue,
+            "the server refuses to move ref \"main\": no",
+        ),
+        (
             Error::RequiresSimpleGraph,
             InvalidValue,
             "its parallel edges (add_parallel_edge, remove_parallel_edge, set_parallel_edge)",

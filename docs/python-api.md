@@ -1206,7 +1206,7 @@ with tempfile.TemporaryDirectory() as tmp:
 | `update(name, edit)` | `edit(tip) -> Snapshot`, re-run when the ref moved meanwhile: serializable updates. |
 | `transaction(name, *, message="", timestamp=None, directed=None, multigraph=None, implied_nodes=False, resolve=None, check=None, times="keep")` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result), with `resolve`, `check` and `times` as for `publish`. `directed` and `multigraph` choose the graph for a ref that does not exist yet. |
 | `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)`, `Repository.clone_from(remote, path, *, lock_timeout=10.0)` | Replication with another `Repository` or a `RemoteRepository`, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). Cloning into a repository that exists checks every ref before it moves the first ([details](semantics.md#repositories)). |
-| `serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. The host must not be empty. `read_token` allows reading only; `GET /healthz` tells without a token whether the server is ready. |
+| `serve(host="127.0.0.1", port=0, *, token=None, read_token=None, check=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. The host must not be empty. `read_token` allows reading only; `check(name, held, pushed)` is called before a client moves a ref and [refuses](semantics.md#a-server-that-checks-what-is-pushed) with a `ValueError` or a `ChronographError`; `GET /healthz` tells without a token whether the server is ready. |
 | `verify(*, commit_id=None, progress=None)` | Read and check every commit that a ref (or `commit_id`) reaches, and change nothing. Returns a `VerifyReport`: `ok`, `intact` (a number), `missing` (commit IDs), `damaged` (commit ID to what is wrong), `refs` (ref to the commits it lacks), `files` (damaged files from which no commit is lost, to what is wrong). `progress(n)` is told how many were looked at ([details](semantics.md#check-and-repair)). |
 | `repair(source)` | Put back what `verify` finds and `source` has intact: a `Repository`, a `RemoteRepository` or a `Snapshot`. Returns a `RepairReport`: `mended` (commit IDs), `files` (names of the damaged files that were replaced) and `left`, the `VerifyReport` afterwards. |
 | `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` | Delete the commits that no ref reaches, while others go on reading and writing. Returns a `GcReport`: `removed` (commit IDs), `freed_bytes`, `reachable`, `recent`, `left_in_packs`, `temporary_files`, `dry_run` ([what stays](semantics.md#garbage-collection)). |
@@ -1217,9 +1217,10 @@ with tempfile.TemporaryDirectory() as tmp:
 Repositories pickle by path. Use `publish` (or `transaction`) when concurrent changes should
 combine and `update` when a change depends on everything before it.
 
-`RemoteRepository(url, *, token=None, timeout=30.0)` is a repository served by `serve`
-(`http://host[:port][/prefix]`; `url`, `timeout` properties; `refs()`, `get_ref(name)`, `commit_id in remote`); it pickles
-with its URL, token (in plain text: treat the pickle like the token) and timeout.
+`RemoteRepository(url, *, token=None, timeout=30.0, context=None)` is a repository served by `serve`
+(`http://host[:port][/prefix]`, or `https://` if a proxy with TLS is in front of it, with an `ssl.SSLContext`
+as `context` or that of `ssl.create_default_context()`; `url`, `timeout` properties; `refs()`, `get_ref(name)`, `commit_id in remote`); it pickles
+with its URL, token (in plain text: treat the pickle like the token) and timeout, but not with a `context`.
 `RepositoryServer` has `url`, `address` (`(host, port)`), `running`, `stop()` (stops accepting
 connections), `drain(timeout=30.0)` (stops, then waits for the requests being executed; returns
 whether they all completed) and `wait(timeout=None)` (returns whether the server stopped; Ctrl+C
@@ -1232,8 +1233,8 @@ It refuses to start (status 2) when `--token-env` names a variable
 that is not set, when the token is empty, and on addresses that other machines can reach when there
 is no token, unless `--allow-no-token` is given. `python -m chronograph gc /data/graphs` deletes
 the commits that no ref reaches, also while the server runs; `--dry-run` only says what it would
-delete. There is no TLS: put a TLS-terminating proxy or an SSH tunnel in front of servers reachable
-from untrusted networks ([protocol and limits](format.md#replication-protocol)).
+delete. The server has no TLS: put [a proxy with TLS](semantics.md#a-proxy-with-tls-in-front-of-a-server) or
+an SSH tunnel in front of servers reachable from untrusted networks ([protocol and limits](format.md#replication-protocol)).
 
 ### Repository commands
 
@@ -1258,7 +1259,7 @@ for example `python -m chronograph branch --delete graphs -- -trial`.
 | `push REPO REMOTE [REF ...]` | Fast-forward the named remote refs, by default all names in `REPO`. |
 | `fetch REPO REMOTE [REF ...]` | Copy objects and print the fetched IDs **without moving refs**. Default: all names in `REMOTE`. |
 | `pull REPO REMOTE REF` | Fetch and fast-forward one local ref. |
-| `serve REPO` | Serve over HTTP as described above; `--help` lists the options. |
+| `serve REPO` | Serve over HTTP as described above; `--shapes FILE` refuses pushed graphs that do not conform to SHACL shapes, and `--help` lists the options. |
 | `gc REPO [--dry-run]` | Report what was or would be deleted; `--keep COMMIT` and `--min-age SECONDS` protect histories and recent objects. |
 | `pack REPO` | Move commits into few files; print how many. `--min-age SECONDS` leaves recent ones as they are. |
 | `verify REPO [--commit COMMIT]` | Check every commit that a ref (or `COMMIT`) reaches; print what is `missing` or `damaged` and the refs concerned. |
@@ -1268,8 +1269,9 @@ If the graph is already at the tip, `import` prints `nothing changed` and succee
 even if the message or timestamp differs. Use `--allow-empty` to commit anyway. With `--json`,
 `changed` says whether a commit was made and `commit_id` is the new or unchanged tip.
 
-`FROM` and `REMOTE` are paths or `http://` URLs. For `clone`, `push`, `fetch`, `pull` and `repair`,
-`--timeout SECONDS` sets the HTTP timeout (default 30). For HTTP, use only a trusted endpoint: the
+`FROM` and `REMOTE` are paths, `http://` or `https://` URLs. For `clone`, `push`, `fetch`, `pull` and `repair`,
+`--timeout SECONDS` sets the HTTP timeout (default 30), and `--ca-file FILE` names the certificates (PEM) of the authorities to
+trust for an `https://` URL instead of those of the system. For `http://`, use only a trusted endpoint: the
 client sends `CHRONOGRAPH_TOKEN` if set, or the variable named by `--token-env NAME`, as for
 `serve`. Never pass the token itself. Multiple pushes or fetches run one ref at a time; earlier
 successes stand if a later one fails.
@@ -1346,6 +1348,7 @@ built-in exception that matches, if there is one:
 | `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |
 | `RefConflictError` | `ValueError` | a ref compare-and-swap whose expectation failed | `.name`, `.expected`, `.actual` |
 | `NotFastForwardError` | `ValueError` | `push`, `pull` or `clone_to` onto a diverged ref | `.name`, `.current`, `.new` |
+| `PushRejectedError` | `ValueError` | a `push` that the `check` of the server refused | `.name`, `.reason` |
 | `ComputationCancelledError` | `RuntimeError` | a call that a [`cancellation`](#stopping-long-calls) stopped | `.timed_out` |
 | `ComputationTimeoutError` | `TimeoutError` | the same when its time was up (a `ComputationCancelledError`) | `.timed_out` |
 
