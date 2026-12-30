@@ -44,13 +44,29 @@ fn told(py: Python<'_>, e: &PyErr) -> PyResult<String> {
     let value = e.value(py);
     let class = value.get_type().qualname()?;
     let text = match str_of(value) {
-        // The class of the exception fails to say it. (A signal is handled once.)
-        Err(e) if e.is_instance_of::<PyException>(py) && str_of(value).is_err() => {
-            "<exception str() failed>".into()
-        }
+        Err(e) if e.is_instance_of::<PyException>(py) => untold(py, value, e)?,
         text => text?,
     };
     Ok(format!("{}: {text}", class.to_string_lossy()))
+}
+
+/// The text for an exception whose ``str()`` has raised `first`, unless a handler of a signal has raised that, or
+/// does so now. A signal is handled once, and a class that fails to say something fails again.
+fn untold(py: Python<'_>, value: &Bound<'_, PyAny>, first: PyErr) -> PyResult<String> {
+    let ends = |e: &PyErr| !e.is_instance_of::<PyException>(py);
+    let same = |a: &PyErr, b: &PyErr| a.get_type(py).is(b.get_type(py));
+    let second = match str_of(value) {
+        Ok(_) => return Err(first),
+        Err(e) if ends(&e) => return Err(e),
+        Err(e) if same(&e, &first) => return Ok("<exception str() failed>".into()),
+        Err(e) => e,
+    };
+    // One of the two is that of a handler.
+    match str_of(value) {
+        Err(e) if ends(&e) => Err(e),
+        Err(e) if same(&e, &first) => Err(second),
+        _ => Err(first),
+    }
 }
 
 pub(super) struct Outside {
@@ -107,7 +123,10 @@ impl Outside {
 
 fn wrong(function: &str, expected: &str, got: &Bound<'_, PyAny>) -> PyErr {
     match got.get_type().name() {
-        Ok(name) => PyTypeError::new_err(format!("{function} must return {expected}, not {name}")),
+        Ok(name) => PyTypeError::new_err(format!(
+            "{function} must return {expected}, not {}",
+            name.to_string_lossy()
+        )),
         Err(e) => e,
     }
 }

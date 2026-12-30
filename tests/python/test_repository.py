@@ -219,6 +219,33 @@ class RepositoryCommands(RepoTest):
         self.assertIn("a.nt", error)
         self.assertNotIn(".chronograph-", error)
 
+    def test_wrong_tokens_are_invalid_arguments(self) -> None:
+        self.repo()
+        same = ("--token-env", "SAME", "--read-token-env", "SAME")
+        with mock.patch.dict(os.environ, BAD="with spaces", SAME="s3cret", CHRONOGRAPH_TOKEN="with spaces"):
+            self.assertIn("visible ASCII", self.cli("serve", "repo", status=2))
+            self.assertIn("visible ASCII", self.cli("serve", "repo", "--token-env", "BAD", status=2))
+            self.assertIn("must differ", self.cli("serve", "repo", *same, status=2))
+            self.assertIn("visible ASCII", self.cli("clone", "http://127.0.0.1:9", "copy", status=2))
+            self.cli("serve", "gone", "--token-env", "SAME", status=1)
+
+    def test_names_that_collide_are_no_wrong_arguments(self) -> None:
+        for number, (theirs, ours) in enumerate({"MAIN": "main", "a": "a/b"}.items()):
+            other, path = self.repo(f"other{number}"), f"mine{number}"
+            other.publish(theirs, cg.Graph().commit("theirs"), base=None)
+            self.repo(path).publish(ours, cg.Graph().commit("ours"), base=None)
+            for command in (
+                ("clone", str(other.path), path),
+                ("pull", path, str(other.path), theirs),
+                ("fetch", path, str(other.path), theirs),
+                ("push", path, str(other.path)),
+                ("push", path, str(other.path), ours),
+            ):
+                with self.subTest(command=command[0], theirs=theirs):
+                    # (A fetch moves no ref.)
+                    self.cli(*command, status=0 if command[0] == "fetch" else 1)
+            self.cli("push", path, str(other.path), "no//name", status=2)
+
     def test_failed_ref_listing_does_not_create_clone(self) -> None:
         with self.repo().serve(token="required") as server, mock.patch.dict(os.environ, CHRONOGRAPH_TOKEN="wrong"):
             self.cli("clone", server.url, "copy", status=1)
@@ -1921,6 +1948,8 @@ class Https(RepoTest):
                 for each in (again, remote, again):
                     self.assertEqual(each.refs(), self.origin.refs())
                 self.assertEqual(proxy.connections, 2)
+                self.assertEqual(copy.deepcopy(remote).refs(), self.origin.refs())
+                self.assertEqual(proxy.connections, 3)
 
     def test_a_proxy_that_closes_after_every_answer(self) -> None:
         for tls, says in itertools.product((False, True), (b"close", b"keep-alive")):
@@ -2133,6 +2162,27 @@ class Https(RepoTest):
             cg.RemoteRepository(proxy.url).refs()
         self.assertIsNone(failed.exception.errno)  # a certificate, of which only OpenSSL has an opinion
 
+    def test_exceptions_of_a_context_come_out_in_every_thread(self) -> None:
+        raised = [RuntimeError("own"), KeyboardInterrupt("own")]
+
+        class Context(ssl.SSLContext):
+            def wrap_socket(self, *_: Any, **__: Any) -> ssl.SSLSocket:
+                raise error
+
+        def cancellable() -> None:
+            with cg.cancellation(timeout=600):
+                remote.refs()
+
+        remote = self.remote(self.proxy(), context=Context(ssl.PROTOCOL_TLS_CLIENT))
+        for error in raised:
+            for call in (remote.refs, cancellable):
+                with self.subTest(error=error, call=call.__name__):
+                    with self.assertRaises(type(error)) as caught:
+                        call()
+                    self.assertIs(caught.exception, error)
+                    with ThreadPoolExecutor(1) as pool:
+                        self.assertIs(pool.submit(call).exception(60), error)
+
     def test_an_exception_that_another_thread_sends_comes_out(self) -> None:
         class Stop(BaseException):
             pass
@@ -2167,6 +2217,7 @@ class Https(RepoTest):
         self.assertEqual((again.url, again.timeout), ("https://localhost/team", 5))
         remote = cg.RemoteRepository("https://localhost/team", context=context)
         self.assertEqual(copy.copy(remote).url, remote.url)
+        self.assertEqual(copy.deepcopy({"origin": remote})["origin"].url, remote.url)
         with self.assertRaisesRegex(TypeError, "SSLContext"):
             pickle.dumps(remote)
 
@@ -2689,7 +2740,8 @@ class CheckedPushes(RepoTest):
         command = [*PYTHON, "-m", "chronograph"]
         path = self.root / "served"
         proc = subprocess.Popen(
-            [*command, "serve", str(path), "--init", "--shapes", str(shapes)],
+            [*command, "serve", str(path), "--init", "--shapes", str(shapes), "--user-token-env", "ann=ANN"],
+            env={**os.environ, "ANN": "hers"},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             encoding="utf-8",
@@ -2699,7 +2751,11 @@ class CheckedPushes(RepoTest):
         def push(graph: cg.Snapshot, name: str) -> tuple[int, str]:
             clone.publish(name, graph, base=None)
             err = io.StringIO()
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            with (
+                mock.patch.dict(os.environ, CHRONOGRAPH_TOKEN="hers"),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err),
+            ):
                 return command_line.main(["push", str(clone.path), url, name]), err.getvalue()
 
         try:
@@ -2728,9 +2784,11 @@ class CheckedPushes(RepoTest):
         self.assertEqual(list(cg.Repository(path).refs()), ["good"])
         refusals = [line for line in told_owner.splitlines() if line.startswith("refused")]
         self.assertEqual(
-            [line.split(":")[0] for line in refusals], [f"refused a push to {n}" for n in ("bad", *"abcd")]
+            [line.split(":")[0] for line in refusals], [f"refused a push to {n} by ann" for n in ("bad", *"abcd")]
         )
-        self.assertRegex(refusals[0], "^refused a push to bad: the graph does not conform to the shapes: .*i0.*missing")
+        self.assertRegex(
+            refusals[0], "^refused a push to bad by ann: the graph does not conform to the shapes: .*i0.*missing"
+        )
         self.assertIn("only RDF is taken here", refusals[1])
         # A file that cannot be read is told before the server listens.
         with contextlib.redirect_stderr(io.StringIO()) as told:
@@ -2748,7 +2806,7 @@ class CheckedPushes(RepoTest):
             return f"PREFIX ex: <http://example.org/> ex:{name} a ex:Item {more} ."
 
         origin = self.repo("origin")
-        check = _serve.conformity(shacl.Shapes(self.PRICES, "turtle"))
+        check = _serve.conformity(shacl.Shapes(self.PRICES, "turtle"), origin)
         with (
             mock.patch.object(shacl, "validator", wraps=shacl.validator) as made,
             origin.serve(check=check) as server,
@@ -2789,6 +2847,42 @@ class CheckedPushes(RepoTest):
                 push("h", "; ex:price 8")
                 self.assertEqual(made.call_count, 5)
 
+    def test_the_validation_of_the_commit_at_the_ref_is_kept(self) -> None:
+        def item(price: int) -> cg.Snapshot:
+            return rdf.parse(f"PREFIX ex: <http://example.org/> ex:a a ex:Item ; ex:price {price} .", "turtle")
+
+        origin = self.repo("origin")
+        first = item(1)
+        origin.publish("main", first, base=None)
+        check = _serve.conformity(shacl.Shapes(self.PRICES, "turtle"), origin)
+        versions = []
+        for text in ("second", "slow", "third"):
+            work = (versions[0] if text == "third" else first).branch()
+            rdf.append_into(work, f"<urn:{text}> <urn:p> 1 .", "turtle")
+            versions.append(work.commit(text))
+        second, slow, third = versions
+        slow_push, quick_push = (
+            mock.Mock(spec_set=["name", "held", "pushed"], held=first, pushed=pushed) for pushed in (slow, second)
+        )
+        slow_push.name = quick_push.name = "main"
+        plain = _serve._rdf_check
+
+        def overtaken(graph: cg.Snapshot, base: cg.Snapshot | None) -> None:
+            plain(graph, base)
+            if graph is slow:
+                check(quick_push)
+                origin.publish("main", second, base=first.commit_id)
+
+        with (
+            mock.patch.object(shacl, "validator", wraps=shacl.validator) as made,
+            mock.patch.object(_serve, "_rdf_check", overtaken),
+        ):
+            check(slow_push)
+            self.assertEqual(made.call_count, 2)
+            quick_push.held, quick_push.pushed = second, third
+            check(quick_push)
+            self.assertEqual(made.call_count, 2)
+
     def test_shapes_of_a_server_in_several_files(self) -> None:
         shapes, prices = self.root / "shapes.data", self.root / "prices.ttl"
         shapes.write_text(
@@ -2814,7 +2908,7 @@ class CheckedPushes(RepoTest):
         self.assertEqual((status, err), (1, "error: would listen\n"))
         bad = rdf.parse("PREFIX ex: <http://example.org/> ex:a a ex:Item .", "turtle")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "does not conform"):
-            call.kwargs["check"](types.SimpleNamespace(name="main", held=None, pushed=bad))
+            call.kwargs["check"](types.SimpleNamespace(name="main", held=None, pushed=bad, user=None))
         # JSON-LD with a context of its own, and options without anything to read.
         context, document = self.root / "context.json", self.root / "shapes.jsonld"
         context.write_text(
@@ -3107,6 +3201,7 @@ class RemoteReplication(RepoTest):
 
         # The other decisions, with a stand-in for the library that only records what would be served.
         served: list[tuple[str, str | None, str | None]] = []
+        users: list[dict[str, str] | None] = []
 
         class Server:
             url = "http://stand-in"
@@ -3125,9 +3220,17 @@ class RemoteReplication(RepoTest):
                     self.path = path
 
                 def serve(
-                    self, host: str, port: int, *, token: str | None, read_token: str | None, check: None
+                    self,
+                    host: str,
+                    port: int,
+                    *,
+                    token: str | None,
+                    read_token: str | None,
+                    tokens: dict[str, str] | None,
+                    check: None,
                 ) -> Server:
                     served.append((host, token, read_token))
+                    users.append(tokens)
                     return Server()
 
         everywhere = ["--host", "0.0.0.0"]
@@ -3158,6 +3261,14 @@ class RemoteReplication(RepoTest):
             ([*everywhere, "--read-token-env", "OTHER"], {"OTHER": "o"}, 0, None),
             (["--read-token-env", "MISSING"], secret, 2, None),
             (["--read-token-env", "EMPTY"], secret, 2, None),
+            # So is that of a user.
+            ([*everywhere, "--user-token-env", "a=b=OTHER"], {"OTHER": "o"}, 0, None),
+            (["--user-token-env", "ann=MISSING"], secret, 2, None),
+            (["--user-token-env", "ann=EMPTY"], secret, 2, None),
+            (["--user-token-env", "OTHER"], secret, 2, None),
+            (["--user-token-env", "=OTHER"], secret, 2, None),
+            (["--user-token-env", "ann="], secret, 2, None),
+            (["--user-token-env", "ann=OTHER", "--user-token-env", "ann=CHRONOGRAPH_TOKEN"], secret, 2, None),
         ]
         for args, env, status, token in cases:
             with (
@@ -3168,12 +3279,16 @@ class RemoteReplication(RepoTest):
                 contextlib.redirect_stderr(io.StringIO()) as err,
             ):
                 served.clear()
+                users.clear()
                 self.assertEqual(command_line.main(["serve", path, *args]), status, err.getvalue())
                 host = args[1] if args[:1] == ["--host"] else "127.0.0.1"
                 read_token = "o" if "--read-token-env" in args else None
                 self.assertEqual(served, [(host, token, read_token)] if status == 0 else [])
                 if status == 0:
-                    self.assertIn("a token is required" if token or read_token else "no token", err.getvalue())
+                    named = {"a=b": "o"} if "--user-token-env" in args else None
+                    self.assertEqual(users, [named])
+                    protected = token or read_token or named
+                    self.assertIn("a token is required" if protected else "no token", err.getvalue())
         with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
             command_line.main(["serve", path, "--token-env", "OTHER", "--allow-no-token"])
         self.assertEqual(stop.exception.code, 2)

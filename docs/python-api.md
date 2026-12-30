@@ -1224,7 +1224,8 @@ combine and `update` when a change depends on everything before it.
 (`http://host[:port][/prefix]`, or `https://` if a proxy with TLS is in front of it, with an `ssl.SSLContext`
 as `context` or that of `ssl.create_default_context()`; `url`, `timeout` properties; `refs()`, `get_ref(name)`, `commit_id in remote`); it pickles
 with its URL, token (in plain text: treat the pickle like the token) and timeout, but not with a `context`.
-It keeps the connection of its last request open for the next one within 10 seconds, until the object goes.
+`copy.copy` and `copy.deepcopy` make one with the same `context` and connections of its own.
+It keeps up to four connections open for the next requests within 10 seconds, until the object goes.
 `RepositoryServer` has `url`, `address` (`(host, port)`), `running`, `stop()` (stops accepting
 connections and closes idle ones), `drain(timeout=30.0)` (stops, then waits for the requests being executed; returns
 whether they all completed) and `wait(timeout=None)` (returns whether the server stopped; Ctrl+C
@@ -1238,8 +1239,10 @@ On a server machine,
 a repository (`--init` creates it; the first output line is the URL). On Ctrl+C, SIGTERM or,
 on Windows, Ctrl+Break or console close, it waits up to 30 seconds for requests in progress
 to finish. Windows may end the process sooner on console close.
-It refuses to start (status 2) when `--token-env` names a variable
-that is not set, when the token is empty, and on addresses that other machines can reach when there
+`--user-token-env ann=ANN_TOKEN` gives a user a token of their own, as `tokens` does, and can be given several times; what
+the command tells of a refused push names the user.
+It refuses to start (status 2) when `--token-env`, `--read-token-env` or `--user-token-env` names a variable
+that is not set, when a token is empty, has spaces or is given twice, and on addresses that other machines can reach when there
 is no token, unless `--allow-no-token` is given. `python -m chronograph gc /data/graphs` deletes
 the commits that no ref reaches, also while the server runs; `--dry-run` only says what it would
 delete. The server has no TLS: put [a proxy with TLS](semantics.md#a-proxy-with-tls-in-front-of-a-server) or
@@ -1293,7 +1296,9 @@ Output is UTF-8. Add `--json` to the commands above except `serve` for one objec
 branch), `file` and `commit_id` for export, the five `CommitInfo` fields for log, `nodes` and
 `edges` for counts, `line` for each text or diff line, the `GcReport` fields for gc, the `PackReport` fields for pack, or the `VerifyReport` fields
 for verify and repair (which has `mended` and `mended_files`, too).
-Success exits with 0, an operation that failed with 1, invalid arguments with 2. `verify` and `repair` exit
+Success exits with 0, an operation that failed with 1, invalid arguments with 2. (That a ref of
+the other repository cannot stand beside one of this repository, such as `MAIN` beside `main` or `a` beside `a/b`, is
+a failure, not an invalid argument.) `verify` and `repair` exit
 with 1 if something is wrong at the end. For `diff`,
 1 means different and 2 means an error.
 Ctrl+C ends a command without a message: on POSIX by the signal itself, which a shell reports as 130 and which stops a

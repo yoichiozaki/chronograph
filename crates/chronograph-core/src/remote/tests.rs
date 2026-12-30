@@ -385,6 +385,34 @@ fn a_server_forgets_what_its_checks_have_loaded() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Two pushes to one ref can end in the other order than they moved it.
+#[test]
+fn a_server_keeps_what_the_ref_holds() {
+    let dir = std::env::temp_dir().join(format!("chronograph-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = Repository::init(&dir).unwrap();
+    let old = Graph::directed().commit("old");
+    let mut g = old.branch();
+    g.add_node("a").unwrap();
+    let new = g.commit("new");
+    let first = repo.publish("main", &old, None).unwrap().commit_id();
+    let server = RepositoryServer::start(repo, "127.0.0.1:0", None).unwrap();
+    let shared = &server.shared;
+    let kept = || {
+        let kept = shared.kept.lock().unwrap();
+        let tips = kept.tips.iter().map(|(_, tip)| tip.commit_id());
+        tips.collect::<Vec<_>>()
+    };
+    shared.settle("main", old.clone());
+    assert_eq!(kept(), [first]);
+    shared.repo.publish("main", &new, Some(first)).unwrap();
+    shared.settle("main", new.clone());
+    shared.settle("main", old);
+    assert_eq!(kept(), [new.commit_id()]);
+    server.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_pending_signal_stops_the_request_that_moves_the_ref() {
     let dir = std::env::temp_dir().join(format!("chronograph-signal-{}", std::process::id()));

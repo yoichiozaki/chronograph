@@ -380,7 +380,10 @@ fn repr_of(obj: &Bound<'_, PyAny>) -> PyResult<String> {
 /// and only loading fails.
 fn cannot_pickle<T>(obj: &Bound<'_, T>) -> PyErr {
     match obj.as_any().get_type().fully_qualified_name() {
-        Ok(name) => PyTypeError::new_err(format!("cannot pickle '{name}' object")),
+        Ok(name) => {
+            let name = name.to_string_lossy();
+            PyTypeError::new_err(format!("cannot pickle '{name}' object"))
+        }
         Err(e) => e,
     }
 }

@@ -194,9 +194,9 @@ pub(super) enum Access {
 
 /// What checks have left in the memory of a server.
 #[derive(Default)]
-pub(super) struct Kept {
+pub(in crate::remote) struct Kept {
     /// What each ref held after its last check, the latest one at the end.
-    tips: Vec<(String, Snapshot)>,
+    pub(in crate::remote) tips: Vec<(String, Snapshot)>,
     /// How many checks there were since everything else was forgotten.
     checks: usize,
 }
@@ -237,13 +237,21 @@ impl Shared {
         Ok((held, self.repo.load_aside(next)?))
     }
 
-    /// Remembers `tip`, which ref `name` holds after a check. From time to time, everything else is forgotten: how the
+    /// Remembers `tip`, which ref `name` held after a check, unless a later push has come first with what it holds
+    /// now. From time to time, everything else is forgotten: how the
     /// versions before the tips were stored in memory, and the refs that are too much (see [`MAX_KEPT`]).
-    pub(super) fn settle(&self, name: &str, tip: Snapshot) {
+    pub(in crate::remote) fn settle(&self, name: &str, tip: Snapshot) {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        self.repo.remember(&tip);
-        kept.tips.retain(|(other, _)| other != name);
-        kept.tips.push((name.into(), tip));
+        let id = tip.commit_id();
+        let overtaken = kept.tips.iter().any(|(other, last)| {
+            let last = || last.commit_id();
+            other == name && last() != id && self.repo.get_ref(name) == Ok(Some(last()))
+        });
+        if !overtaken {
+            self.repo.remember(&tip);
+            kept.tips.retain(|(other, _)| other != name);
+            kept.tips.push((name.into(), tip));
+        }
         kept.checks += 1;
         if kept.checks < CHECKS_KEPT.max(self.repo.remembered() / 1000) {
             return;

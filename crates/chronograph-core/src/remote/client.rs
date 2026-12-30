@@ -48,11 +48,15 @@ const IDLE_TIME: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
+/// Connections that are kept for the next requests.
+const MAX_IDLE: usize = 4;
 /// Some services in front of a site refuse requests that do not say who sends them.
 const USER_AGENT: &str = concat!("chronograph/", env!("CARGO_PKG_VERSION"));
 
 /// Why one attempt of a request failed.
 pub(super) enum Failure {
+    /// The attempt to connect broke, so nothing was sent: worth another attempt.
+    Unsent(Error),
     /// The connection broke before the response was complete (reset, aborted, closed early):
     /// worth another attempt.
     Broken(Error),
@@ -105,6 +109,12 @@ struct Idle {
     process: u32,
 }
 
+/// Takes out the connections that must not be used any more.
+fn expired(idle: &mut Vec<Idle>) -> Vec<Idle> {
+    let usable = |idle: &Idle| idle.process == process::id() && idle.since.elapsed() < IDLE_TIME;
+    idle.extract_if(.., |idle| !usable(idle)).collect()
+}
+
 /// Waits for the first byte of an answer.
 fn begins(reader: &mut Reader) -> io::Result<()> {
     loop {
@@ -127,8 +137,8 @@ fn unusable(url: &str, why: &str) -> Error {
 
 /// A repository served by a [`RepositoryServer`], reached over HTTP. A [`Remote`]: pass it to
 /// [`Repository::push`], [`Repository::fetch`], [`Repository::pull`] or
-/// [`Repository::clone_from`]. Cheap to clone. It keeps one idle connection, together with its clones,
-/// for the next request within 10 seconds; requests at the same time have connections of their own.
+/// [`Repository::clone_from`]. Cheap to clone. It keeps up to four idle connections, together with its
+/// clones, for the next requests within 10 seconds; requests at the same time have connections of their own.
 ///
 /// The library has no TLS. For `https://` URLs, an application gives it a [`Connector`] that uses the
 /// TLS library of its choice. This one shows the parts, but without encryption:
@@ -179,7 +189,8 @@ pub struct RemoteRepository {
     pub(super) prefix: String,
     token: Option<String>,
     timeout: Duration,
-    idle: Arc<Mutex<Option<Idle>>>,
+    /// The one used last is at the end.
+    idle: Arc<Mutex<Vec<Idle>>>,
 }
 
 impl fmt::Debug for RemoteRepository {
@@ -340,20 +351,33 @@ impl RemoteRepository {
         } else {
             attempt()
         };
-        stream.map_err(|e| Failure::io(&self.url(), e))
+        stream.map_err(
+            |e| match Failure::io(&self.url(), self.connector.failed(e)) {
+                Failure::Broken(e) => Failure::Unsent(e),
+                other => other,
+            },
+        )
     }
 
-    /// The connection that is kept, unless it is too old or has ended, or something has arrived that
-    /// nobody asked for.
+    /// The connection used last of those that are kept, unless it is too old or has ended, or something has
+    /// arrived that nobody asked for: then the one before it.
     ///
     /// Nobody waits for the lock: a process forked at the wrong moment would wait for ever. And
     /// connections are closed without it, because that may run foreign code.
     fn take_idle(&self) -> Option<Reader> {
-        let taken = self.idle.try_lock().ok().and_then(|mut idle| idle.take());
-        let mut idle = taken
-            .filter(|idle| idle.process == process::id() && idle.since.elapsed() < IDLE_TIME)?;
-        let silent = idle.reader.get_mut().read_within(&mut [0], Duration::ZERO);
-        matches!(silent, Ok(None)).then_some(idle.reader)
+        loop {
+            let (newest, old) = {
+                let mut idle = self.idle.try_lock().ok()?;
+                let old = expired(&mut idle);
+                (idle.pop(), old)
+            };
+            drop(old);
+            let mut reader = newest?.reader;
+            let silent = reader.get_mut().read_within(&mut [0], Duration::ZERO);
+            if matches!(silent, Ok(None)) {
+                return Some(reader);
+            }
+        }
     }
 
     /// Keeps a connection for the next request.
@@ -363,7 +387,14 @@ impl RemoteRepository {
             since: Instant::now(),
             process: process::id(),
         };
-        let old = self.idle.try_lock().ok().map(|mut idle| idle.replace(new));
+        let old = self.idle.try_lock().ok().map(|mut idle| {
+            let mut old = expired(&mut idle);
+            idle.push(new);
+            if idle.len() > MAX_IDLE {
+                old.push(idle.remove(0));
+            }
+            old
+        });
         drop(old);
     }
 
@@ -391,8 +422,9 @@ impl RemoteRepository {
                     sent_again = true;
                     continue;
                 }
+                Err(Failure::Unsent(_)) if !last => {}
                 Err(Failure::Broken(_)) if !last => sent_again = true,
-                Err(Failure::Broken(e) | Failure::Final(e)) => return Err(e),
+                Err(Failure::Unsent(e) | Failure::Broken(e) | Failure::Final(e)) => return Err(e),
             }
             cancel::sleep(pause);
             pause *= 2;
@@ -578,7 +610,7 @@ impl RemoteRepository {
                 raw_os_error: None,
             }))
         };
-        if let (301 | 302 | 307 | 308, Some(location)) = (status, location) {
+        if let (301 | 302 | 303 | 307 | 308, Some(location)) = (status, location) {
             return refused(format!(
                 "the server refers to {location:?}, which is not followed, because the token would go \
                  there, too"

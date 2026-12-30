@@ -145,7 +145,15 @@ def _parser() -> argparse.ArgumentParser:
         "--read-token-env",
         metavar="NAME",
         help="environment variable holding a second token, which allows reading only; it must be set. "
-        "Without the other token nobody can write",
+        "Without another token nobody can write",
+    )
+    server.add_argument(
+        "--user-token-env",
+        metavar="USER=VARIABLE",
+        action="append",
+        default=[],
+        help="environment variable holding the token of one user, which allows reading and writing; it must be set. "
+        "What the server tells of a push names the user. Can be given several times",
     )
     _add_shapes(
         server,
@@ -573,6 +581,15 @@ def _remote(args: argparse.Namespace) -> cg.Repository | cg.RemoteRepository:
     return cg.RemoteRepository(args.remote, token=token, timeout=timeout, context=context)
 
 
+def _collision(exc: cg.InvalidValueError) -> Failed:
+    """The failure of a transfer whose arguments are right: a name of the other repository cannot be a ref here, or
+    the other way round, beside those that are there."""
+    failed = Failed(exc, 1)
+    for note in getattr(exc, "__notes__", ()):
+        failed.add_note(note)
+    return failed
+
+
 def _clone(args: argparse.Namespace) -> int:
     remote, path = _remote(args), Path(args.path)
     is_new = not path.exists()
@@ -581,6 +598,8 @@ def _clone(args: argparse.Namespace) -> int:
     except Exception as exc:
         if is_new and path.exists():
             exc.add_note(f"What was copied so far stays in {path}, and the same command goes on from there.")
+        if isinstance(exc, cg.InvalidValueError):
+            raise _collision(exc) from exc
         raise
     _emit(args, str(repo.path), path=str(repo.path))
     return 0
@@ -590,8 +609,13 @@ def _transfer(args: argparse.Namespace) -> int:
     remote = _remote(args)
     repo = cg.Repository(args.path)
     source = repo if args.command == "push" else remote
+    for name in args.refs:
+        repo.get_ref(name)  # An invalid name is a wrong argument.
     for name in args.refs or sorted(source.refs()):
-        commit = getattr(repo, args.command)(remote, name)
+        try:
+            commit = getattr(repo, args.command)(remote, name)
+        except cg.InvalidValueError as exc:
+            raise _collision(exc) from exc
         _emit(args, f"{name} {commit}", name=name, commit_id=commit)
     return 0
 

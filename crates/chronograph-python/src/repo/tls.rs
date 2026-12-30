@@ -1,5 +1,6 @@
 //! Connections with TLS, which the modules ``socket`` and ``ssl`` of Python make.
 
+use std::convert::Infallible;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -55,6 +56,24 @@ impl Tls {
 
 impl Connector for Tls {
     fn connect(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn Connection>> {
+        // An exception that is to end the call goes along with the error: this can be a thread of its own.
+        self.open(host, port, timeout)
+            .map_err(|e| cancel::raised().map_or(e, io::Error::other))
+    }
+
+    fn failed(&self, error: io::Error) -> io::Error {
+        match error.downcast::<PyErr>() {
+            Ok(raised) => {
+                let Err(error) = attached::<Infallible>(|_| Err(raised));
+                error
+            }
+            Err(error) => error,
+        }
+    }
+}
+
+impl Tls {
+    fn open(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Box<dyn Connection>> {
         // Without the interpreter, so that the end of the process does not wait for an address that is silent.
         let (stream, family) = self.tcp.open_with((host, port), |address| {
             let stream = TcpStream::connect_timeout(&address, timeout)?;
@@ -94,7 +113,13 @@ impl Connector for Tls {
         };
         secure
             .patiently(|socket| socket.call_method0("do_handshake").map(drop))
-            .map_err(gone)?;
+            .map_err(|e| match e.kind() {
+                // The time was over between two slices.
+                io::ErrorKind::WouldBlock => {
+                    io::Error::new(io::ErrorKind::TimedOut, "the TLS handshake timed out")
+                }
+                _ => gone(e),
+            })?;
         Ok(Box::new(secure))
     }
 }

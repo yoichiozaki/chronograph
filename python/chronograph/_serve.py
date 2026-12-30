@@ -65,23 +65,37 @@ def _only_local(host: str) -> bool:
         raise Failed(f"cannot resolve --host {host!r}: {exc}") from exc
 
 
-def _tokens(args: argparse.Namespace) -> tuple[str | None, str | None]:
-    """The token that allows everything and the one that allows reading only, None for those to do without."""
-    read_token = secret("--read-token-env", args.read_token_env)
+def _users(given: list[str]) -> dict[str, str]:
+    """The tokens of the users that ``--user-token-env`` names."""
+    users: dict[str, str] = {}
+    for entry in given:
+        user, _, variable = entry.rpartition("=")
+        if not user or not variable:
+            raise Failed(f"--user-token-env must be USER=VARIABLE, not {entry!r}")
+        if user in users:
+            raise Failed(f"--user-token-env names {user!r} twice")
+        users[user] = secret("--user-token-env", variable) or ""
+    return users
+
+
+def _tokens(args: argparse.Namespace) -> tuple[str | None, str | None, dict[str, str]]:
+    """The token that allows everything and the one that allows reading only, None for those to do without, and those
+    of the users."""
+    read_token, users = secret("--read-token-env", args.read_token_env), _users(args.user_token_env)
     if args.allow_no_token:
-        return os.environ.get(TOKEN_VARIABLE) or None, read_token
+        return os.environ.get(TOKEN_VARIABLE) or None, read_token, users
     token = secret("--token-env", args.token_env, TOKEN_VARIABLE)
-    if token is None and read_token is None and not _only_local(args.host):
+    if token is None and read_token is None and not users and not _only_local(args.host):
         raise Failed(
             f"--host {args.host} lets other machines connect, which needs a token: set {TOKEN_VARIABLE} (or name "
             "another variable with --token-env), or pass --allow-no-token to let whoever connects read and write "
             "the repository"
         )
-    return token, read_token
+    return token, read_token, users
 
 
-def conformity(shapes: shacl.Shapes) -> Check:
-    """A check for ``Repository.serve`` that takes only graphs that conform to ``shapes`` with their default graph.
+def conformity(shapes: shacl.Shapes, repo: cg.Repository) -> Check:
+    """A check for ``repo.serve`` that takes only graphs that conform to ``shapes`` with their default graph.
     It follows each ref: the validation of the version accepted last moves on to the next one."""
     lock = threading.Lock()
     kept: dict[str, tuple[shacl.Validator, int]] = {}  # the ref that was pushed to last at the end
@@ -92,12 +106,12 @@ def conformity(shapes: shacl.Shapes) -> Check:
         name, held, graph = push.name, push.held, push.pushed
         with lock:
             last = kept.get(name)
-        valid = None if last is None or held is None or last[0].version_id != held.version_id else last[0]
+        known = None if last is None or held is None or last[0].version_id != held.version_id else last[0]
         try:
-            _rdf_check(graph, None if valid is None else valid.snapshot)
+            _rdf_check(graph, None if known is None else known.snapshot)
         except cg.InvalidValueError as exc:
             raise ValueError(f"only RDF is taken here, and the graph holds something else: {exc}") from exc
-        valid = shacl.validator(graph, shapes, policy="dynamic") if valid is None else valid.at(graph)
+        valid = shacl.validator(graph, shapes, policy="dynamic") if known is None else known.at(graph)
         if not valid.conforms:
             count = valid.result_count
             first = [
@@ -108,6 +122,10 @@ def conformity(shapes: shacl.Shapes) -> Check:
             raise ValueError("\n  ".join(["the graph does not conform to the shapes:", *first, *more]))
         size = graph.node_count + graph.edge_count
         with lock:
+            other = kept.get(name)
+            # Another push has ended in the meantime, and the ref is there.
+            if other and other[0] is not known and other[0].snapshot.commit_id == repo.get_ref(name):
+                return
             total += size - kept.pop(name, (valid, 0))[1]
             kept[name] = valid, size
             while total > _MAX_KEPT and len(kept) > 1:
@@ -126,7 +144,9 @@ def _told(check: Check) -> Check:
             raise
         except ValueError as exc:
             reason = " ".join(line.strip() for line in str(exc).splitlines()[:2])
-            line = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in f"refused a push to {push.name}: {reason}")
+            who = "" if push.user is None else f" by {push.user}"
+            told = f"refused a push to {push.name}{who}: {reason}"
+            line = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in told)
             with suppress(Exception):  # the client gets its answer even if nobody reads this
                 sys.stderr.write(line + "\n")
                 sys.stderr.flush()
@@ -195,29 +215,28 @@ def serve(args: argparse.Namespace) -> int:
         raise Failed("--host must not be empty")
     if not 0 <= args.port <= 65535:
         raise Failed(f"--port must be between 0 and 65535, not {args.port}")
-    token, read_token = _tokens(args)
-    check = None
+    token, read_token, users = _tokens(args)
+    shapes = None
     if args.shapes is not None:
-        check = _told(conformity(_shapes(args)))
+        shapes = _shapes(args)
     elif (
         args.shapes_import or args.contexts or any(o is not None for o in (args.expand_context, args.format, args.iri))
     ):
         raise Failed(
             "--shapes-import, --contexts, --expand-context, --format and --base are for the shapes of --shapes"
         )
-    if token is None and read_token is None:
+    if token is None and read_token is None and not users:
         note = f"no token (set {TOKEN_VARIABLE} to require one)"
     else:
         note = "a token is required"
         if read_token is not None:
-            note += ", and nobody can write" if token is None else "; another one allows reading only"
+            nobody = token is None and not users
+            note += ", and nobody can write" if nobody else "; another one allows reading only"
     with ExitStack() as stack:
-        try:
-            repo = cg.Repository.init(args.path) if args.init else cg.Repository(args.path)
-            stopping = _shutdown_handlers(stack)
-            server = repo.serve(args.host, args.port, token=token, read_token=read_token, check=check)
-        except (cg.ChronographError, OSError) as exc:
-            raise Failed(exc, 1) from exc
+        repo = cg.Repository.init(args.path) if args.init else cg.Repository(args.path)
+        check = None if shapes is None else _told(conformity(shapes, repo))
+        stopping = _shutdown_handlers(stack)
+        server = repo.serve(args.host, args.port, token=token, read_token=read_token, tokens=users or None, check=check)
         try:
             print(server.url, flush=True)
             print(f"serving {repo.path} ({note}); press Ctrl+C to stop", file=sys.stderr, flush=True)

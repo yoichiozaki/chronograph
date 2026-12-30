@@ -28,6 +28,7 @@ import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.util import find_spec
+from numbers import Integral
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, TypeVar, cast
@@ -1042,6 +1043,47 @@ class Arguments(unittest.TestCase):
                                 self.assertIn(caught, raised)
         self.assertEqual(found.keys(), arguments.keys())
         self.assertGreater(found.total(), 1500)
+
+    @unittest.skipIf(nx is None, "networkx is not installed")
+    def test_exceptions_of_distances_come_through_the_backend(self) -> None:
+        """NetworkX computes the answer itself if a backend raises NotImplementedError: nothing else may become one."""
+
+        class OwnError(Exception):
+            pass
+
+        def standing_for(result: Callable[[], int]) -> Any:
+            methods = {"__index__": lambda _: result(), "__lt__": lambda *_: False, "__gt__": lambda *_: False}
+            return Integral.register(type("Distance", (), methods))()  # What is no Integral is refused before.
+
+        graph = nx.DiGraph([("a", "b", {"weight": 5})])
+        for error in (KeyboardInterrupt, OwnError, OverflowError, TypeError):
+
+            def fail(error: type[BaseException] = error) -> int:
+                raise error("own")
+
+            for kind, g in {"DiGraph": graph, "Snapshot": cg.from_networkx(graph)}.items():
+                distance = standing_for(fail)
+                calls: dict[str, Callable[[], object]] = {
+                    "cutoff": lambda g=g, d=distance: nx.single_source_dijkstra_path_length(
+                        g, "a", cutoff=d, backend="chronograph"
+                    ),
+                    "heuristic": lambda g=g, d=distance: nx.astar_path(
+                        g, "a", "b", heuristic=lambda *_: d, backend="chronograph"
+                    ),
+                }
+                for name, call in calls.items():
+                    with (
+                        self.subTest(name, kind=kind, error=error.__name__),
+                        self.assertRaisesRegex(error, "own"),
+                    ):
+                        call()
+        snapshot = cg.from_networkx(graph)
+        for limit, found in ((5, {"a": 0, "b": 5}), (4, {"a": 0})):
+            cutoff = standing_for(lambda limit=limit: limit)
+            self.assertEqual(nx.single_source_dijkstra_path_length(snapshot, "a", cutoff=cutoff), found)
+        for beyond in (standing_for(lambda: 2**127), 2**127, decimal.Decimal(5)):
+            with self.assertRaises(NotImplementedError):
+                nx.single_source_dijkstra_path_length(snapshot, "a", cutoff=beyond)
 
     def test_a_container_may_make_its_values_in_one_object(self) -> None:
         """Whatever reads a mapping or a sequence converts each value before it asks for the next one.
