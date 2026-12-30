@@ -622,10 +622,7 @@ pub(crate) fn replace_content(g: &mut Graph, target: &Content) -> Result<()> {
 }
 
 /// The quads of the dataset a snapshot holds (see [`unfold_quads`]).
-pub(crate) fn snapshot_quads(
-    snapshot: &Snapshot,
-    selection: GraphSelection<'_>,
-) -> Result<Vec<Quad>> {
+pub(crate) fn snapshot_quads(snapshot: &Snapshot, selection: GraphSelection) -> Result<Vec<Quad>> {
     require_rdf_graph(snapshot.is_directed(), snapshot.is_multigraph())?;
     unfold_quads(snapshot.state(), &snapshot.names(), selection)
 }
@@ -635,7 +632,7 @@ pub(crate) fn snapshot_quads(
 fn unfold_quads(
     state: &GraphState,
     names: &NamesView,
-    selection: GraphSelection<'_>,
+    selection: GraphSelection,
 ) -> Result<Vec<Quad>> {
     let mut terms: HashMap<Handle, Term> = HashMap::with_capacity(state.node_count());
     let mut handles: Vec<Handle> = Vec::with_capacity(state.node_count());

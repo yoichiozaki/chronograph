@@ -140,6 +140,7 @@ __all__ = [
     "_rdf_from_terms",
     "_rdf_graphs",
     "_rdf_iri",
+    "_rdf_jsonld",
     "_rdf_literal",
     "_rdf_load_into",
     "_rdf_parse",
@@ -1908,11 +1909,20 @@ def _rdf_append_into(
     *,
     dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> None: ...
+def _rdf_jsonld(
+    data: str | Buffer,
+    base: str | None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None,
+    context: str | None = None,
+    compact_arrays: bool = True,
+    compact_to_relative: bool = True,
+) -> str: ...
 def _rdf_serialize(
     snapshot: Snapshot,
     format: str,
     prefixes: Sequence[tuple[str, str]],
     ld: tuple[bool, bool, str | None, str | None, Sequence[tuple[str, str]], bool] | None = None,
+    graph: str | list[str | None] | None = None,
 ) -> str: ...
 def _rdf_canonicalize(
     source: Snapshot | str | Buffer,
@@ -1922,6 +1932,7 @@ def _rdf_canonicalize(
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
     *,
+    graph: str | list[str | None] | None = None,
     dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> str: ...
 def _rdf_format(name: str) -> str: ...

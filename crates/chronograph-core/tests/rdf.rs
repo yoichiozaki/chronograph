@@ -187,7 +187,7 @@ fn selected_graphs_write_each_triple_once_and_keep_their_reifiers() {
         vec![None, Some("urn:g")],
     ] {
         let selection = rdf::Graphs::union(names.iter().copied()).unwrap();
-        let graph = rdf::GraphSelection::Selected(&selection);
+        let graph = rdf::GraphSelection::Selected(selection);
         let expected = Dataset::from_quads(dataset.quads().iter().filter_map(|q| {
             let name = q.graph().map(Term::to_node_id);
             names.contains(&name.as_deref()).then(|| {
@@ -202,14 +202,14 @@ fn selected_graphs_write_each_triple_once_and_keep_their_reifiers() {
         }));
         let canonical = expected.canonicalize(&options).unwrap();
         assert_eq!(
-            rdf::canonicalize_graph(&s, &options, graph)
+            rdf::canonicalize_graph(&s, &options, graph.clone())
                 .unwrap()
                 .nquads(),
             canonical.nquads()
         );
         assert_eq!(
             dataset
-                .canonicalize_graph(&options, graph)
+                .canonicalize_graph(&options, graph.clone())
                 .unwrap()
                 .nquads(),
             canonical.nquads()
@@ -221,8 +221,8 @@ fn selected_graphs_write_each_triple_once_and_keep_their_reifiers() {
             Format::RdfXml,
         ] {
             for text in [
-                rdf::serialize_graph(&s, format, &prefixes, graph).unwrap(),
-                rdf::write_graph(&dataset, format, &prefixes, graph).unwrap(),
+                rdf::serialize_graph(&s, format, &prefixes, graph.clone()).unwrap(),
+                rdf::write_graph(&dataset, format, &prefixes, graph.clone()).unwrap(),
             ] {
                 if matches!(format, Format::NTriples | Format::NQuads) {
                     assert_eq!(text, expected.to_nquads());

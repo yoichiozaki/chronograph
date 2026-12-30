@@ -445,13 +445,14 @@ class Mapping(unittest.TestCase):
     def test_write_selected_graphs_as_one(self) -> None:
         doc = "PREFIX : <urn:> :s :p :o . :g { :s :p :o ; :q :o } :h { :s :r :o }"
         s = rdf.parse(doc, "trig")
-        for graph, names in [
+        cases: list[tuple[rdf.GraphSelection, set[str | None]]] = [
             (None, {None}),
             ("urn:g", {"urn:g"}),
             ("urn:absent", set()),
             ([None, "urn:g", "urn:g"], {None, "urn:g"}),
             ("union", {None, "urn:g", "urn:h"}),
-        ]:
+        ]
+        for graph, names in cases:
             lines = {f"<{a}> <{p}> <{b}> .\n" for a, p, b, g in rdf.quads(s) if g in names}
             expected = rdf.parse("".join(lines), "nt")
             self.assertEqual(rdf.canonicalize(s, graph=graph), rdf.canonicalize(expected))
@@ -459,7 +460,7 @@ class Mapping(unittest.TestCase):
             for fmt in ("ttl", "xml", "nq", "jsonld"):
                 text = rdf.serialize(s, fmt, graph=graph)
                 self.assertEqual(rdf.quads(rdf.parse(text, fmt)), rdf.quads(expected))
-        for bad in ([], "relative"):
+        for bad in (list[str](), "relative", ["union"]):
             with self.assertRaises(cg.InvalidValueError):
                 rdf.serialize(s, graph=bad)
 

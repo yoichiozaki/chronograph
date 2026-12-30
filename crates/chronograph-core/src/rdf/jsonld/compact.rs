@@ -70,6 +70,19 @@ fn same_nodes(left: &[Json], right: &[Json]) -> bool {
                 })
         })
 }
+
+pub(super) fn write_expanded(nodes: Vec<Json>) -> Result<String> {
+    let doc = array(nodes);
+    if !doc.fits(json::MAX_DEPTH) {
+        return Err(Error::LimitExceeded(
+            "JSON-LD expansion nesting limit exceeded".into(),
+        ));
+    }
+    let mut out = String::new();
+    write(&doc, &mut out);
+    Ok(out)
+}
+
 fn write(value: &Json, out: &mut String) {
     cancel::poll();
     match &value.value {

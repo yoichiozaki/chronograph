@@ -545,7 +545,7 @@ pub fn to_dataset(snapshot: &Snapshot) -> Result<Dataset> {
 
 /// Like [`to_dataset`], optionally merging selected graphs into the default graph.
 /// Each annotation unfolds into a reifier in its original graph before merging.
-pub fn to_dataset_graph(snapshot: &Snapshot, graph: GraphSelection<'_>) -> Result<Dataset> {
+pub fn to_dataset_graph(snapshot: &Snapshot, graph: GraphSelection) -> Result<Dataset> {
     Ok(Dataset::from_quads(mapping::snapshot_quads(
         snapshot, graph,
     )?))
@@ -579,7 +579,7 @@ pub fn write_graph(
     dataset: &Dataset,
     format: Format,
     prefixes: &Prefixes,
-    graph: GraphSelection<'_>,
+    graph: GraphSelection,
 ) -> Result<String> {
     write(&dataset.select_graph(graph), format, prefixes)
 }
@@ -595,7 +595,7 @@ pub fn serialize_graph(
     snapshot: &Snapshot,
     format: Format,
     prefixes: &Prefixes,
-    graph: GraphSelection<'_>,
+    graph: GraphSelection,
 ) -> Result<String> {
     if matches!(graph, GraphSelection::Dataset)
         && matches!(format, Format::NTriples | Format::NQuads)
@@ -629,7 +629,7 @@ pub fn canonicalize(snapshot: &Snapshot, options: &CanonicalOptions) -> Result<C
 pub fn canonicalize_graph(
     snapshot: &Snapshot,
     options: &CanonicalOptions,
-    graph: GraphSelection<'_>,
+    graph: GraphSelection,
 ) -> Result<Canonical> {
     to_dataset_graph(snapshot, graph)?.canonicalize(options)
 }

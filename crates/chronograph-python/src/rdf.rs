@@ -235,6 +235,33 @@ fn jsonld_options(
     Ok(options)
 }
 
+/// Expands JSON-LD and optionally compacts it without converting it to RDF.
+#[pyfunction]
+#[pyo3(signature = (data, base, ld, context=None, compact_arrays=true, compact_to_relative=true))]
+fn _rdf_jsonld(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    base: Option<String>,
+    ld: Option<JsonLdRead>,
+    context: Option<String>,
+    compact_arrays: bool,
+    compact_to_relative: bool,
+) -> PyResult<String> {
+    let document = Document::new(py, data, "jsonld")?;
+    py.compute(move || {
+        let mut options = jsonld(Format::JsonLd, ld)?.unwrap_or_default();
+        if context.is_some() {
+            options.context = context;
+            options.compact_arrays = Some(compact_arrays);
+            options.compact_to_relative = Some(compact_to_relative);
+            options.compact(&document.text, base.as_deref())
+        } else {
+            options.expand(&document.text, base.as_deref())
+        }
+    })?
+    .map_err(to_py_err)
+}
+
 fn prefixes_arg(prefixes: Vec<(String, String)>) -> PyResult<Prefixes> {
     let mut p = Prefixes::new();
     for (prefix, namespace) in prefixes {
@@ -350,21 +377,38 @@ fn _rdf_append_into(
     import_into(graph, data, format, options, ld, dropped, true)
 }
 
-/// Serializes RDF, optionally compacting JSON-LD with a caller-supplied context.
+fn output_graph(graph: Option<&Bound<'_, PyAny>>) -> PyResult<rdf::GraphSelection> {
+    let Some(graph) = graph else {
+        return Ok(rdf::GraphSelection::Dataset);
+    };
+    let graphs = if let Ok(name) = graph.cast::<PyString>() {
+        match name.to_str()? {
+            "union" => return Ok(rdf::GraphSelection::Union),
+            id => Graphs::named(id).map_err(to_py_err)?,
+        }
+    } else {
+        graphs_arg(&graph.extract()?)?
+    };
+    Ok(rdf::GraphSelection::Selected(graphs))
+}
+
+/// Serializes RDF, optionally selecting graphs and compacting JSON-LD with a caller-supplied context.
 #[pyfunction]
-#[pyo3(signature = (snapshot, format, prefixes, ld=None))]
+#[pyo3(signature = (snapshot, format, prefixes, ld=None, graph=None))]
 fn _rdf_serialize(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     format: &str,
     prefixes: Vec<(String, String)>,
     ld: Option<JsonLdWrite>,
+    graph: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<String> {
     let (s, format, prefixes) = (
         snapshot.inner.clone(),
         format_arg(format)?,
         prefixes_arg(prefixes)?,
     );
+    let graph = output_graph(graph)?;
     py.compute(move || {
         if let Some((use_native_types, use_rdf_type, mode, context, contexts, compact)) = ld {
             JsonLd {
@@ -374,17 +418,18 @@ fn _rdf_serialize(
                 compact_arrays: Some(compact),
                 ..jsonld_options(format, mode.as_deref(), contexts)?
             }
-            .serialize(&s)
+            .write(&rdf::to_dataset_graph(&s, graph)?)
         } else {
-            rdf::serialize(&s, format, &prefixes)
+            rdf::serialize_graph(&s, format, &prefixes, graph)
         }
     })?
     .map_err(to_py_err)
 }
 
 /// Canonicalizes a snapshot or document, reporting omissions for documents only.
+#[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (source, format=None, base=None, hash="sha256", work_limit=None, ld=None, *, dropped))]
+#[pyo3(signature = (source, format=None, base=None, hash="sha256", work_limit=None, ld=None, *, graph=None, dropped))]
 fn _rdf_canonicalize(
     source: &Bound<'_, PyAny>,
     format: Option<&str>,
@@ -392,10 +437,12 @@ fn _rdf_canonicalize(
     hash: &str,
     #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
     ld: Option<JsonLdRead>,
+    graph: Option<&Bound<'_, PyAny>>,
     dropped: &Bound<'_, PyAny>,
 ) -> PyResult<String> {
     let py = source.py();
     let parse = options(base, work_limit, dropped)?;
+    let graph = output_graph(graph)?;
     let hash = HashAlgorithm::from_name(hash).ok_or_else(|| {
         invalid(format!(
             "unknown hash algorithm {hash:?} (expected \"sha256\" or \"sha384\")"
@@ -410,7 +457,9 @@ fn _rdf_canonicalize(
         }
         let s = s.get().inner.clone();
         return py
-            .compute(move || rdf::canonicalize(&s, &options).map(|c| c.nquads().to_owned()))?
+            .compute(move || {
+                rdf::canonicalize_graph(&s, &options, graph).map(|c| c.nquads().to_owned())
+            })?
             .map_err(to_py_err);
     }
     let format_str = format.ok_or_else(|| invalid("format is required for RDF text".into()))?;
@@ -419,7 +468,7 @@ fn _rdf_canonicalize(
         .compute(|| {
             document
                 .dataset(&parse, ld)?
-                .canonicalize(&options)
+                .canonicalize_graph(&options, graph)
                 .map(|c| c.nquads().to_owned())
         })?
         .map_err(to_py_err)?;
@@ -914,6 +963,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_rdf_load_into, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_append_into, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_serialize, m)?)?;
+    m.add_function(wrap_pyfunction!(_rdf_jsonld, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_canonicalize, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_parse_quads, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_prefixes, m)?)?;

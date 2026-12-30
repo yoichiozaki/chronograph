@@ -13,19 +13,19 @@ use crate::version::VersionMeta;
 
 /// What to write or canonicalize. Merging graphs keeps each triple once and
 /// preserves the identity of blank nodes shared by several graphs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum GraphSelection<'a> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GraphSelection {
     /// Keep the whole dataset, including graph names.
     #[default]
     Dataset,
     /// Merge every graph into the default graph.
     Union,
     /// Merge just these graphs into the default graph.
-    Selected(&'a Graphs),
+    Selected(Graphs),
 }
 
-impl GraphSelection<'_> {
-    pub(super) fn contains(self, name: Option<&super::Term>) -> bool {
+impl GraphSelection {
+    pub(super) fn contains(&self, name: Option<&super::Term>) -> bool {
         let Self::Selected(graphs) = self else {
             return true;
         };

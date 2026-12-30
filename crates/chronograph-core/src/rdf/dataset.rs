@@ -116,7 +116,7 @@ impl Dataset {
     }
 
     /// Keep this dataset or merge the selected graphs into one default graph.
-    pub fn select_graph(&self, graph: GraphSelection<'_>) -> Cow<'_, Dataset> {
+    pub fn select_graph(&self, graph: GraphSelection) -> Cow<'_, Dataset> {
         if matches!(graph, GraphSelection::Dataset) {
             return Cow::Borrowed(self);
         }
@@ -140,7 +140,7 @@ impl Dataset {
     pub fn canonicalize_graph(
         &self,
         options: &CanonicalOptions,
-        graph: GraphSelection<'_>,
+        graph: GraphSelection,
     ) -> Result<Canonical> {
         self.select_graph(graph).canonicalize(options)
     }
