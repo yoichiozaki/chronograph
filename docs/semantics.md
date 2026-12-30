@@ -929,7 +929,7 @@ are not exposed. The flow itself may differ, too, and only `MaxFlow.flow()` show
   insertions and rebuilds, with the first such change as the reason, on any removal or change of
   a weight or attribute the query reads; dynamic maintains every change. Pattern
   predicates, `EXISTS`, `COUNT { ... }` and pattern comprehensions are followed through the variables that they
-  take from outside. Queries with shortest paths, or with a subquery that has more than `MATCH` and `WHERE`
+  take from outside. Queries with shortest paths, or with a subquery that has more than `MATCH`, `WHERE`, a plain `RETURN` and `UNION`
   inside, are evaluated from scratch on every version that has
   changed in what they read (`maintained` is `False`,
   such an `at` a rebuild with the reason; otherwise the result is kept), and so are the versions on which a step has more complete

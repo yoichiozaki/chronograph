@@ -1382,13 +1382,17 @@ Versioned knowledge graphs, live queries and exact optimization
   could fail or not, depending on the lookups that earlier ones had left ([what counts](docs/query.md#results-and-errors)).
 - **Who pushes**: `Repository.serve(tokens={"ann": ..., "build": ...})` gives each user a token of their own, and the check of a server gets one
   argument, a `Push` with `name`, `held`, `pushed` and `user`, so it can say who may push where. In Rust, `ServerOptions::with_user`
-  ([recipe](docs/recipes.md#several-teams-one-server), #968).
+  ([recipe](docs/recipes.md#several-teams-one-server), #968). From a shell: `serve REPO --user-token-env ann=ANN_TOKEN`, once for each user (#986).
 - **One connection for many requests**: a `RemoteRepository` keeps its connection for the next request, over `http://` and `https://`, so
-  a push, a fetch or a clone does not wait for a new one, with its TLS handshake, again and again. Clients and servers of version 0.4 go on as before.
+  a push, a fetch or a clone does not wait for a new one, with its TLS handshake, again and again. It keeps up to four for threads that share it, and a
+  full server ends those that have said nothing since they came. Clients and servers of version 0.4 go on as before.
   A client says who it is (`User-Agent: chronograph/VERSION`), names the address of a redirection, which it does not follow, and
   refuses a compressed answer by the name of its encoding (#969).
 - **Ctrl+C is never swallowed**: Python runs the handlers of signals while it finds out whether an argument is a mapping or a sequence and
-  while it makes the text of an object. If a signal arrived just then, what the handler raised was printed and the call went on.
+  while it makes the text of an object. If a signal arrived just then, what the handler raised was printed and the call went on. The same
+  holds for limits of distances in `chronograph.networkx`, for `SILENT` in SPARQL and for a connection that is being made (#986).
+- **A push that did not go through says so**: if the connection for it broke before anything was sent, the next attempt could be refused because the
+  ref was ahead, and the push reported success (#986).
 - **The end of a process** waits for the checks of a server that are running. Before Python 3.14, a process that ended during one, or while a
   daemon thread was in an `https://` request, could abort (#968).
 - **`serve --shapes` follows the change**: a push takes the time of what it changes, not that of the whole graph. `--shapes-import`, `--contexts`,
@@ -1421,6 +1425,9 @@ Versioned knowledge graphs, live queries and exact optimization
   take `progress=`, and the commands say in a terminal how far they are. A commit that was stored while a clock was ahead stays young only
   until it comes into a pack. `forget` drops what the handle knows of packs, too
   ([guide](docs/semantics.md#check-and-repair), #966).
+- **Damage in one place costs nothing that is intact in another**: a wrong bit in the last bytes of a pack does not hide its commits, a repository that is open
+  finds the intact copy of a commit in a pack that somebody has written since, and a directory in the place of a file is named by the error at once, and is no error
+  if a pack has the commit (#985).
 - **Algorithms, fourth check**: when memory runs out, `simple_cycles`, `all_topological_sorts`, matrices, products, line graphs,
   complements and generators raise `LimitExceededError` instead of ending the process; in Rust, `simple_cycles` returns a `Result`.
   `weisfeiler_lehman_subgraph_hashes`, `biconnected_components` and the first question about a whole version, which puts its nodes in

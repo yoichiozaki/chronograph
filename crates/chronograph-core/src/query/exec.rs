@@ -376,7 +376,7 @@ pub(crate) enum Op<'q> {
 
 impl Op<'_> {
     /// Whether the operator needs every row before it produces any.
-    fn blocking(&self) -> bool {
+    pub(crate) fn blocking(&self) -> bool {
         match self {
             Op::Project(p) => !p.streamed,
             Op::Write(_) => true,

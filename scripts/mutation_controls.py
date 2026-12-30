@@ -640,7 +640,7 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
-        "with max_rows, a pattern is searched backwards over trails, and those of the starts that this leaves out do not count",
+        "with max_rows, a pattern is searched backwards over trails, and those that this leaves out do not count",
         QUERY_SEEK_PLAN,
         "            if self.limited && rel.hops.is_some() {\n",
         "            if false && self.limited && rel.hops.is_some() {\n",
@@ -656,7 +656,7 @@ MUTATIONS = [
         target="standing_queries",
     ),
     Mutation(
-        "an update does not follow a change through the list of a comprehension if another subquery has the element, too",
+        "an update does not follow a change through the list of a comprehension if another subquery has its element",
         STANDING_SUBQUERIES,
         "                self.changed.node(key.0)\n",
         "                self.changed.node(key.0) || self.found.nodes.contains(&key.0)\n",
@@ -996,7 +996,7 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
-        "a look for many commits compares the lists of packs by their place in memory (a list for each that is missing)",
+        "a look for many commits compares lists of packs by their place in memory (one for each that is missing)",
         OBJECTS,
         "            if now.is_as(&packs) || !there.contains(&false) {\n",
         "            if Arc::ptr_eq(&now, &packs) || !there.contains(&false) {\n",

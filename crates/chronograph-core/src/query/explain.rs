@@ -450,6 +450,10 @@ impl Walk<'_, '_> {
                     _ => ("exists", format!("EXISTS {{ {part} }}")),
                 }
             };
+            // (Without a projection at the end that needs all rows first.)
+            let mut parts = sub.parts.iter();
+            let ends = parts.all(|plan| plan.ops.last().is_none_or(|op| !op.blocking()));
+            let enough = sub.enough.filter(|_| ends);
             let at_most = |n| match n {
                 1 => "at most 1 row".to_owned(),
                 n => format!("at most {n} rows"),
@@ -457,8 +461,8 @@ impl Walk<'_, '_> {
             out.push(PlanStep {
                 kind,
                 part,
-                access: sub.enough.map(|_| "at most"),
-                lookup: sub.enough.map_or_else(String::new, at_most),
+                access: enough.map(|_| "at most"),
+                lookup: enough.map_or_else(String::new, at_most),
                 rows,
                 tried: asked.map(|r| r.tried),
                 steps,

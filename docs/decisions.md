@@ -4086,6 +4086,11 @@ order.
      - **One place knows where the copies of a commit are** (#965): in a file, in packs, and both in the trash, and in which order to look
        while others move them. Each function had its own way through these places before, and most mistakes after a loss or a damage came
        from one that had missed one of them. If the copies differ, the intact one counts, wherever it is.
+     - **The end of a damaged pack is a hint** (#985). Its last bytes say where the records stop, and one wrong bit there made readers stop too early and
+       `repair` delete the rest. Now the records are read for as long as records follow, whatever the end says.
+     - **A walk through a history looks for new packs once, when it begins.** It reads only the headers of files, and compares each with a copy in a pack, if there is
+       one. With an old list of packs, a handle that was open believed a damaged file. Rejected: to check the hash of every file, which costs as
+       much as loading the history.
      - **What begins again because others move files has an end.** After a hundred turns there is an error with the name of the file: a state that
        nobody has thought of must not become an endless loop with a lock in its hands.
      - **`gc` works in rounds** (#966). The first one deletes files, packs that are garbage as a whole, and what is in the trash. Each later one
@@ -4125,8 +4130,11 @@ order.
        calls into Python takes a tenth of a second at most, and the next one is refused.
      - **A client keeps one connection for ten seconds, and a server fifteen** (#969). The server waits longer, so that it seldom closes a connection just
        when a request is on its way. If it does, the request goes over a new one and does not count as an attempt: every request can be
-       sent twice. An idle connection gives its place to a new client, so 64 clients that say nothing keep nobody out. A pool of connections would
-       help only programs that push from many threads.
+       sent twice. An idle connection gives its place to a new client, and so does one that has said nothing for a second since it came, so
+       64 clients that are silent keep nobody out. Threads that share a client have up to four idle connections (#986): more would only take
+       places at the server.
+     - **A request may have arrived only if its first byte was sent** (#986). Then a refusal because the ref is ahead can be the answer to the second of two
+       deliveries, and the push has succeeded if its commit is in the history there. If no connection came about, the refusal is the answer.
      - **Redirections are not followed.** The token would go wherever an answer says. The error names the address, and its owner can use it.
      - **Only a judgment refuses.** A `ValueError` or an error of the library about the graph is one, and its text goes to the client. Everything else that
        a check raises is a mistake of the server's owner: the ref stays, the text stays on the server, and the client learns

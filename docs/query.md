@@ -509,7 +509,10 @@ order.
 - `CREATE` creates its patterns for each row in turn: the new nodes, in pattern order, then the
   relationships. A node variable bound before can only be the end of a new relationship (with
   no labels or properties there); a relationship needs exactly one type and a direction, also
-  in an undirected graph, where the direction only orders its endpoints.
+  in an undirected graph, where the direction only orders its endpoints. The properties of each are evaluated right before it is
+  created. So a `COUNT { ... }`, an `EXISTS` or a `degree(n)` among them sees what the clause has created before, also for earlier rows:
+  `UNWIND [1, 2] AS i CREATE (:N {n: COUNT { (m:N) }})` stores 0 and 1. Compute the value in a `WITH` before the clause to have it for
+  every row as the graph was.
 - `MERGE` works row by row: a row binds every match of the pattern in the graph as the earlier
   rows left it, and where there is none creates the whole pattern like `CREATE`, so a value
   that occurs on several rows is created once and then matched. `ON MATCH SET` applies to the
@@ -534,7 +537,8 @@ order.
   `MERGE (j:Job {state: 'new'}) ON CREATE SET j.state = 'taken'` creates a job for every row and
   every time, because it never finds a new one.
 - `SET` is atomic: every item is evaluated for every row on the graph before the clause, then
-  all changes apply at once, so `SET a.x = b.x, b.x = a.x` swaps. Two different values for one
+  all changes apply at once, so `SET a.x = b.x, b.x = a.x` swaps. (Where the element is null, from an `OPTIONAL MATCH`, there is nothing to
+  set and nothing is evaluated.) Two different values for one
   property of one element are an error, the same value twice is not. Setting a property to
   `null` removes it; `x = map` replaces all properties (keeping the `label` and `labels` of a
   node, the `type` and weight of a relationship) and `x += map` updates the properties the map
@@ -667,9 +671,9 @@ A query that is asked again on every version can be registered once:
 `StandingQuery` whose `at(target)` evaluates only the matches that involve changed elements and
 whose `result` always equals `query` on the version; `changes(other)` and `timeline(versions)`
 list the rows that appeared and disappeared. Every clause that reads is maintained, and so
-are subqueries that consist of `MATCH` and `WHERE`; queries with `shortestPath`, `allShortestPaths` or other
-subqueries are evaluated from scratch on every version that has changed in what they read. See
-[standing queries](standing-queries.md).
+are subqueries that consist of `MATCH`, `WHERE`, a plain `RETURN` and `UNION`; queries with `shortestPath`, `allShortestPaths` or
+other subqueries are evaluated from scratch on every version that has changed in what they read. See
+[standing queries](standing-queries.md#what-is-maintained).
 
 `cg.query_history(snapshot, text, params=None, *, since=None, max_rows=None)` looks back instead: every row that the query
 has had along the history of `snapshot`, with the versions in which it came and went

@@ -4102,6 +4102,14 @@ fn a_count_stops_when_its_comparison_is_settled() {
         );
         assert_eq!(step.steps.last().unwrap().rows, Some(rows), "{text}");
     }
+    // A projection that needs all rows first takes them all.
+    for end in ["DISTINCT b", "b ORDER BY id(b)", "count(b) AS n"] {
+        let text = format!("RETURN COUNT {{ MATCH (a)-->(b) RETURN {end} }} > 0 AS found");
+        let plan = explain_with(&snap, &text, &BTreeMap::new(), &options).unwrap();
+        let step = &plan.steps[0].steps[0];
+        assert_eq!((step.access, &*step.lookup), (None, ""), "{text}");
+        assert_eq!(step.steps[0].rows, Some(5), "{text}");
+    }
 
     // As with `EXISTS`, what a later match would raise is not raised, unless all are counted.
     let failing = "COUNT { UNWIND [1, 0] AS x RETURN 1 / x }";

@@ -425,9 +425,9 @@ the tests of deep nesting, which make do with a stack of 1 MiB otherwise, have 1
 | DELETE refuses a part of a list for what the rest of the list holds | `delete_refuses_by_form_only_what_a_row_refuses` (`tests/query_updates.rs`) |
 | a failing statement applies the changes made before the error | `execute_errors_leave_the_workspace_unchanged` |
 | a lookup keeps a statement from the nodes on which an earlier condition raises an error | `query::seek::tests::a_lookup_does_not_hide_the_errors_of_other_nodes` (core unit) |
-| with max_rows, a pattern is searched backwards over trails, and those of the starts that this leaves out do not count | `query::seek::tests::a_row_limit_counts_the_same_whatever_is_looked_up` (core unit) |
+| with max_rows, a pattern is searched backwards over trails, and those that this leaves out do not count | `query::seek::tests::a_row_limit_counts_the_same_whatever_is_looked_up` (core unit) |
 | a subquery does not know what the variables are that it takes from outside, and tries every node | `a_subquery_is_searched_from_its_variables_from_outside` (`tests/standing_queries.rs`) |
-| an update does not follow a change through the list of a comprehension if another subquery has the element, too | `a_change_leads_back_through_the_lists_that_it_is_in` (`tests/standing_queries.rs`) |
+| an update does not follow a change through the list of a comprehension if another subquery has its element | `a_change_leads_back_through_the_lists_that_it_is_in` (`tests/standing_queries.rs`) |
 | an update forgets that rows have asked a subquery whose answer is the same for all | `a_subquery_without_outer_variables_is_asked_once` (`tests/standing_queries.rs`) |
 | a lookup takes a list with a node in it for a value that nothing is ordered with | `query::seek::tests::ranges_of_lists_leave_none_out` (core unit) |
 | IN goes through its list for every row | `query::seek::tests::lists_are_gone_through_once` (core unit) |
@@ -471,7 +471,7 @@ the tests of deep nesting, which make do with a stack of 1 MiB otherwise, have 1
 | a garbage collection does not look at the refs again (a ref loses its commit) | `repo::gc::tests::a_ref_can_be_pointed_at_an_unreachable_commit_during_a_collection` (core unit) |
 | a garbage collection looks for packs again when it chooses, and deletes one that has come since it began | `repo::gc::tests::a_pack_that_comes_during_a_collection_stays_with_its_history` (core unit) |
 | a garbage collection writes all packs anew before it deletes the first | `repo::gc::tests::space_is_freed_before_it_is_needed` (core unit) |
-| a look for many commits compares the lists of packs by their place in memory (a list for each that is missing) | `repo::objects::tests::commits_that_are_missing_cost_no_lists_of_the_packs` (core unit) |
+| a look for many commits compares lists of packs by their place in memory (one for each that is missing) | `repo::objects::tests::commits_that_are_missing_cost_no_lists_of_the_packs` (core unit) |
 | a garbage collection does not check the commits that stay | `garbage_collection_deletes_nothing_when_something_that_stays_is_damaged` (repository) |
 | a stored merge does not name the version it merged (nobody can revert that after a reload) | `what_a_merge_brought_in_can_be_reverted_after_a_reload` (repository) |
 | a repository stores a merge without the version it merged | `repo::object::tests::malformed_merges_are_rejected` (core unit) |

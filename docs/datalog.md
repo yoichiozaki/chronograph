@@ -294,7 +294,7 @@ abandoned update, both):
 | `derivations` | rule instances (matches of a rule body) enumerated |
 | `iterations` | semi-naive rounds of the recursive strata |
 | `work` | work units: tuples read by scans, probes of negated atoms and of aggregate groups, facts written |
-| `copied_blocks` | tree nodes the update copied or allocated (0 for builds and rebuilds) |
+| `copied_blocks` | tree nodes the update copied or allocated, without those of an index that only a new plan needs (0 for builds and rebuilds) |
 
 ### When an update gives up
 

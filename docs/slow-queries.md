@@ -76,7 +76,7 @@ a triple term), `"filter"`, `"join"`, `"optional"`, `"minus"`, `"union"` and its
 | `"ends"` | the relationships between two nodes that are both bound, or the ends of a relationship that is |
 | `"bound"` | the node or the relationship that an earlier step has bound |
 | `"per row"` | decided for each row, because the value comes from the row |
-| `"at most"` | of a `"count"`: `at most 3 rows` are counted, because the number that it is compared with needs no more |
+| `"at most"` | of a `"count"`: `at most 3 rows` are counted, because the number that it is compared with needs no more (not if it ends with `RETURN DISTINCT`, `ORDER BY` or an aggregate, which need all rows) |
 
 `shortestPath` and `allShortestPaths` have the access `"neighbors"` too, and say `a shortest path from a to b`, or
 `to every node` if nothing before them has bound the end. A search to one node stops when it is there, a search to
@@ -228,7 +228,7 @@ MATCH (a:Person), (b:Person) WHERE a.age = 20 AND b.age = 21 AND (a)-[:KNOWS]->(
   (b:Person)  <- attribute age = 21, 6 candidates  [6 rows from 36]
   EXISTS { (a)-[:KNOWS]->(b) }  [6 rows from 36]
     (a)  <- a, bound before  [36 rows from 36]
-    -[:KNOWS]->(b)  <- neighbors of a  [6 rows from 72]
+    -[:KNOWS]->(b)  <- between a and b  [6 rows from 6]
 RETURN a, b  [6 rows]
 standing query: maintained
 ```
