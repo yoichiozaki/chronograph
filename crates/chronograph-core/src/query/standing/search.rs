@@ -121,13 +121,9 @@ impl Changed {
         }
     }
 
-    /// These and the elements `more`.
-    pub(crate) fn with(&self, more: &Changed, target: &Snapshot) -> Self {
-        Changed::new(
-            &self.node_set | &more.node_set,
-            &self.edge_set | &more.edge_set,
-            target,
-        )
+    /// The nodes, and the storage keys of the edges.
+    pub(crate) fn sets(&self) -> (&HashSet<u32>, &HashSet<(u32, u32)>) {
+        (&self.node_set, &self.edge_set)
     }
 
     pub(crate) fn is_empty(&self) -> bool {

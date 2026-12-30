@@ -726,7 +726,6 @@ fn degrees(s: &GraphState, h: u32) -> (usize, usize) {
 /// The elements that the commits on `path` touched and whose state, as far as the query reads
 /// it, differs between `old` and `new`.
 fn changed(old: &Snapshot, new: &Snapshot, path: &[&VersionMeta], reads: &Reads) -> Changed {
-    let ticker = Ticker::new();
     let mut nodes = HashSet::new();
     let mut edges = HashSet::new();
     for meta in path {
@@ -750,6 +749,17 @@ fn changed(old: &Snapshot, new: &Snapshot, path: &[&VersionMeta], reads: &Reads)
             }
         }
     }
+    still_changed((nodes, edges), [old, new], reads)
+}
+
+/// Those of the `nodes` and `edges` (by their storage keys) whose state, as far as `reads` says, differs
+/// between the two versions.
+fn still_changed(
+    (nodes, edges): (HashSet<u32>, HashSet<(u32, u32)>),
+    [old, new]: [&Snapshot; 2],
+    reads: &Reads,
+) -> Changed {
+    let ticker = Ticker::new();
     let (a, b) = (old.state(), new.state());
     let names = new.names();
     let nodes = nodes.into_iter().filter(|&h| {
@@ -1032,8 +1042,8 @@ impl StandingQuery {
             params: &query.params,
             program: Some(programs[i]),
         });
-        let marked =
-            subqueries::mark([&old_cx, &new_cx], &query.stmt.kinds, changed, target, work)?;
+        let versions = [source, target];
+        let marked = subqueries::mark([&old_cx, &new_cx], query, changed, versions, work)?;
         let changed = marked.as_ref().unwrap_or(changed);
         // The answers that are the same for all rows are those from before: it would have stopped otherwise.
         program.keep(&old.answers);

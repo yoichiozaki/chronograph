@@ -2,7 +2,7 @@
 //! stages of a query with their instructions, what the query reads of nodes and edges, and the
 //! aggregates.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::super::analysis::{DEGREES, children, has_aggregate, is_aggregate, parts};
@@ -20,6 +20,9 @@ use crate::attrs::Value;
 /// (a relationship with the node after it), `UNWIND` and `WITH`. The standing matcher recurses once
 /// per step, unlike the matcher of queries, so that patterns of any length would run out of stack.
 const MAX_STEPS: usize = 128;
+
+const TOO_LONG: &str = "more than 128 steps in its patterns (the start and each hop count one, like an \
+                        UNWIND or a WITH)";
 
 /// The construct that makes a query unmaintainable, or `None` when standing queries maintain it:
 /// its expressions read only the elements that its patterns match and subqueries that can be
@@ -45,10 +48,7 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
             }
         }
         if steps > MAX_STEPS {
-            return Some(
-                "more than 128 steps in its patterns (the start and each hop count one, like an \
-                 UNWIND or a WITH)",
-            );
+            return Some(TOO_LONG);
         }
     }
     None
@@ -56,10 +56,7 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
 
 /// The construct of a subquery that makes a query unmaintainable, if it has one.
 fn unfollowed(query: &SingleQuery) -> Option<&'static str> {
-    fn asks(e: &Expr) -> bool {
-        matches!(e, Expr::Exists(..) | Expr::Count(..) | Expr::Collect(..))
-            || parts(e).into_iter().any(|(_, x)| asks(x))
-    }
+    let mut steps = 0;
     for clause in &query.clauses {
         match &clause.kind {
             ClauseKind::Match { optional: true, .. } => {
@@ -69,26 +66,34 @@ fn unfollowed(query: &SingleQuery) -> Option<&'static str> {
                 if patterns.iter().any(|p| p.shortest.is_some()) {
                     return Some("shortestPath or allShortestPaths");
                 }
+                steps += patterns.iter().map(|p| 1 + p.steps.len()).sum::<usize>();
             }
-            ClauseKind::Return(p) => {
-                let plain = !p.distinct
-                    && p.order.is_empty()
-                    && p.skip.is_none()
-                    && p.limit.is_none()
-                    && !p.items.iter().any(|(e, _)| has_aggregate(e));
-                if !plain {
-                    return Some("an aggregate, DISTINCT, ORDER BY, SKIP or LIMIT in a subquery");
-                }
-            }
+            // (Whatever it makes of the matches is the same if they are.)
+            ClauseKind::Return(_) => {}
             ClauseKind::With(_) => return Some("a WITH in a subquery"),
             ClauseKind::Unwind { .. } => return Some("an UNWIND in a subquery"),
             _ => return Some("a clause that changes the graph"),
         }
     }
+    (steps > MAX_STEPS).then_some(TOO_LONG)
+}
+
+/// The numbers of the subqueries that `parts` ask, in ascending order, without those within these.
+pub(crate) fn asked_in(query: &[SingleQuery]) -> Vec<usize> {
     let mut exprs = Vec::new();
-    clause_exprs(&query.clauses, &mut exprs);
-    let nested = exprs.into_iter().any(asks);
-    nested.then_some("a subquery within a subquery")
+    for part in query {
+        clause_exprs(&part.clauses, &mut exprs);
+    }
+    let mut out = BTreeSet::new();
+    while let Some(e) = exprs.pop() {
+        match e {
+            Expr::Exists(k, _) | Expr::Count(k, _) | Expr::Collect(k, _) => {
+                out.insert(k.0);
+            }
+            _ => exprs.extend(parts(e).into_iter().map(|(_, x)| x)),
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// The least numbers of edges of the trails that a query looks for only in graphs with so many
@@ -128,6 +133,13 @@ impl Keys {
         }
     }
 
+    fn extend(&mut self, more: &Keys) {
+        match (&mut *self, more) {
+            (Keys::Some(set), Keys::Some(more)) => set.extend(more.iter().cloned()),
+            _ => *self = Keys::All,
+        }
+    }
+
     pub(crate) fn reads(&self, key: &str) -> bool {
         match self {
             Keys::Some(set) => set.contains(key),
@@ -145,6 +157,8 @@ pub(crate) struct Reads {
     pub(crate) weights: bool,
     /// `degree`, `in_degree`, `out_degree`: a node's degree is part of what the query reads.
     pub(crate) degrees: bool,
+    /// The same of each subquery alone, by its number.
+    pub(crate) within: BTreeMap<usize, Reads>,
 }
 
 /// What a value is, as far as the statement says: whose attributes `.key` reads.
@@ -193,16 +207,29 @@ impl Reads {
     /// What a statement reads, also outside of what standing queries maintain: every part of a
     /// `UNION`, every clause and every subquery.
     pub(crate) fn of(stmt: &Statement) -> Reads {
-        let mut r = Reads {
-            node_keys: Keys::Some(BTreeSet::new()),
-            edge_keys: Keys::Some(BTreeSet::new()),
-            weights: false,
-            degrees: false,
-        };
+        let mut r = Reads::nothing();
         for part in &stmt.parts {
             r.query(part, Scope::new());
         }
         r
+    }
+
+    fn nothing() -> Reads {
+        Reads {
+            node_keys: Keys::Some(BTreeSet::new()),
+            edge_keys: Keys::Some(BTreeSet::new()),
+            weights: false,
+            degrees: false,
+            within: BTreeMap::new(),
+        }
+    }
+
+    /// Adds what `more` reads.
+    fn extend(&mut self, more: &Reads) {
+        self.node_keys.extend(&more.node_keys);
+        self.edge_keys.extend(&more.edge_keys);
+        self.weights |= more.weights;
+        self.degrees |= more.degrees;
     }
 
     /// Adds what `query` reads, which starts with the variables in `scope`.
@@ -336,10 +363,14 @@ impl Reads {
                 name if is_aggregate(name) => scopes = scopes.rows.into(),
                 _ => {}
             },
-            Expr::Exists(_, query) | Expr::Count(_, query) | Expr::Collect(_, query) => {
+            Expr::Exists(k, query) | Expr::Count(k, query) | Expr::Collect(k, query) => {
+                let mut asked = Reads::nothing();
                 for part in &query.parts {
-                    self.query(part, scopes.outer.clone());
+                    asked.query(part, scopes.outer.clone());
                 }
+                self.within.append(&mut asked.within);
+                self.extend(&asked);
+                self.within.insert(k.0, asked);
             }
             _ => {}
         }
