@@ -3627,6 +3627,73 @@ fn a_query_with_too_many_matches_is_asked_as_a_fresh_one() {
     }
 }
 
+/// What a comprehension lists is read outside of it, also by other subqueries. So a change of an answer about one of its
+/// elements leads back to the rows that have the list, through as many lists as there are, and no further.
+#[test]
+fn a_change_leads_back_through_the_lists_that_it_is_in() {
+    let town = |n: usize| {
+        let mut g = people(n);
+        for i in 0..n {
+            g.set_node_attr(&format!("p{i}"), "n", i as i64).unwrap();
+        }
+        for i in (0..n).step_by(10) {
+            let team = format!("t{i:04}");
+            g.add_node_with_attrs(&team, [("label", Value::from("Team"))])
+                .unwrap();
+            for k in 0..10 {
+                let p = format!("p{}", i + k);
+                g.add_edge(&p, &team, 1).unwrap();
+                g.set_edge_attr(&p, &team, "type", "IN_TEAM").unwrap();
+            }
+        }
+        g
+    };
+    let team = "[(t)<-[:IN_TEAM]-(p) | p]";
+    for text in [
+        "MATCH (t:Team)<-[:IN_TEAM]-(p) WITH t, collect(p) AS ps UNWIND ps AS p \
+         RETURN t, p, [(p)-[:KNOWS]->(m) | m] AS friends"
+            .to_owned(),
+        format!(
+            "MATCH (t:Team) UNWIND {team} AS p RETURN t, p, [(p)-[:KNOWS]->(m) | m] AS friends"
+        ),
+        format!(
+            "MATCH (t:Team) RETURN t, [x IN {team} | size([(x)-[:KNOWS]->(m) | m])] AS friends"
+        ),
+        format!("MATCH (t:Team) RETURN t, [x IN {team} | [(x)-[:KNOWS]->(m) | m.n]] AS friends"),
+        // A list in a list in a list, and a path.
+        format!(
+            "MATCH (t:Team) RETURN t, [x IN {team} | \
+             [y IN [(x)-[:KNOWS]->(m) | m] | COUNT {{ (y)-[:KNOWS]->() }}]] AS friends"
+        ),
+        "MATCH (t:Team) RETURN t, [q IN [q = (t)<-[:IN_TEAM]-(p) | q] | \
+         [x IN nodes(q) | [(x)-[:KNOWS]->(m) | m]]] AS friends"
+            .to_owned(),
+        // p19 leads another team, so its own answer changes as that of a variable, too: the list that it is in still
+        // has to be found.
+        format!(
+            "MATCH (t:Team) OPTIONAL MATCH (t)<-[:LEADS]-(l) \
+             RETURN t, COUNT {{ (l)-[:KNOWS]->()-[:KNOWS]->(:Company) }} AS n, \
+             [x IN {team} | [y IN [(x)-[:KNOWS]->(m) | m] | EXISTS {{ (y)-[:KNOWS]->(:Company) }}]] AS e"
+        ),
+    ] {
+        let work = [100, 1000].map(|n| {
+            let mut g = town(n);
+            g.add_edge("p19", "t0050", 1).unwrap();
+            g.set_edge_attr("p19", "t0050", "type", "LEADS").unwrap();
+            let sq = standing(&g.commit(""), &text, UpdatePolicy::Dynamic);
+            g.add_edge("p20", "Acme", 1).unwrap();
+            g.set_edge_attr("p20", "Acme", "type", "KNOWS").unwrap();
+            let next = sq.at(&g.commit("")).unwrap();
+            let stats = next.stats();
+            assert_eq!(next.mode(), UpdateMode::Incremental, "{text}: {stats:?}");
+            assert_fresh(&next);
+            assert_ne!(rows(&next), rows(&sq), "{text}");
+            stats.work
+        });
+        assert!(work[0] == work[1] || work[1] < 1500, "{text}: {work:?}");
+    }
+}
+
 /// A subquery ends as soon as the standing query has done all the work that it may, and not only when it has found
 /// everything. Without a `LIMIT`, `query` runs the same subqueries, so they are no reason to give up.
 #[test]

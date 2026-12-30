@@ -19,7 +19,7 @@
 //! a whole ([`Stop::Everywhere`]). A subquery without imports has one answer for all rows: that
 //! is compared first.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::super::eval::{Cx, Scope};
 use super::super::exec::{self, MatchOp, Op, Plan, Program, SubPlan};
@@ -395,12 +395,15 @@ impl Walk<'_, '_> {
 struct Marks<'s, 'v> {
     cx: [&'s View<'v>; 2],
     work: &'s mut Work,
+    /// What has changed by itself.
+    changed: &'s Changed,
     /// The most that an evaluation of the second version from scratch does in subqueries.
     most: u64,
     nodes: HashSet<u32>,
     edges: HashSet<(u32, u32)>,
-    /// Those of them that an expression can have taken from the list of another subquery.
-    loose: (HashSet<u32>, HashSet<(u32, u32)>),
+    /// Those of them that an expression can have taken from the list of another subquery, by the number of the
+    /// subquery that asks about them.
+    loose: BTreeMap<usize, (HashSet<u32>, HashSet<(u32, u32)>)>,
 }
 
 /// The elements that count as changed besides `changed` in an update to `target` from the version of
@@ -425,48 +428,45 @@ pub(crate) fn mark(
     if asked.is_empty() || changed.is_empty() {
         return Ok(None);
     }
-    let mut all: Option<Changed> = None;
-    let mut seeds: Option<Changed> = None;
-    loop {
-        let known = all.as_ref().unwrap_or(changed);
-        let mut marks = Marks {
-            cx,
-            work: &mut *work,
-            most,
-            nodes: HashSet::new(),
-            edges: HashSet::new(),
-            loose: Default::default(),
-        };
-        for asked in &asked {
-            // The elements of a list are read outside of its subquery, and what is asked about them
-            // there as well. All else in a subquery depends on what it matches alone.
-            if seeds.is_none() || asked.kind == SubqueryKind::Comprehension {
-                marks.ask(asked, seeds.as_ref().unwrap_or(changed), known)?;
-            }
-        }
-        let Marks {
-            nodes,
-            edges,
-            loose,
-            ..
-        } = marks;
-        if nodes.is_empty() && edges.is_empty() {
-            return Ok(all);
-        }
-        let more = Changed::new(nodes, edges, target);
-        all = Some(known.with(&more, target));
-        let (nodes, edges) = loose;
-        if nodes.is_empty() && edges.is_empty() {
-            return Ok(all);
-        }
-        seeds = Some(Changed::new(nodes, edges, target));
+    let mut marks = Marks {
+        cx,
+        work,
+        changed,
+        most,
+        nodes: HashSet::new(),
+        edges: HashSet::new(),
+        loose: BTreeMap::new(),
+    };
+    for asked in &asked {
+        marks.ask(asked, changed)?;
     }
+    // The elements of a list are read outside of its subquery, and what other subqueries ask about them there as
+    // well: those that come later in the text, which have the higher numbers. (All else in a subquery depends on what
+    // it matches alone.)
+    let lists = asked.iter().rev();
+    for asked in lists.filter(|asked| asked.kind == SubqueryKind::Comprehension) {
+        let (mut nodes, mut edges) = (HashSet::new(), HashSet::new());
+        for (more_nodes, more_edges) in marks.loose.range(asked.k + 1..).map(|(_, found)| found) {
+            nodes.extend(more_nodes);
+            edges.extend(more_edges);
+        }
+        if !nodes.is_empty() || !edges.is_empty() {
+            let seeds = Changed::new(nodes, edges, target);
+            marks.ask(asked, &seeds)?;
+        }
+    }
+    let Marks { nodes, edges, .. } = marks;
+    if nodes.is_empty() && edges.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        changed.with(&Changed::new(nodes, edges, target), target),
+    ))
 }
 
 impl Marks<'_, '_> {
-    /// Marks an import of `asked` for every one of `seeds` that it can bind. `changed` has what is
-    /// marked or changed already.
-    fn ask(&mut self, asked: &Asked<'_, '_>, seeds: &Changed, changed: &Changed) -> Res<()> {
+    /// Marks an import of `asked` for every one of `seeds` that it can bind, unless that has changed by itself.
+    fn ask(&mut self, asked: &Asked<'_, '_>, seeds: &Changed) -> Res<()> {
         let mut ways: HashMap<(usize, Role), Ways> = HashMap::new();
         let mut done: HashSet<(usize, bool, (u32, u32))> = HashSet::new();
         for i in [0, 1] {
@@ -508,7 +508,7 @@ impl Marks<'_, '_> {
                             .filter(|&v| asked.labels_fit(view, near, link.from, v))
                             .collect();
                         if !starts.is_empty() {
-                            self.found(asked, s, i, ways, (&starts, &ends), changed, &mut done)?;
+                            self.found(asked, s, i, ways, (&starts, &ends), seeds, &mut done)?;
                         }
                     }
                 }
@@ -524,7 +524,7 @@ impl Marks<'_, '_> {
                         let ways = ways
                             .entry((s, Role::Node))
                             .or_insert_with(|| asked.ways(s, Role::Node));
-                        self.found(asked, s, i, ways, (&[], &[v]), changed, &mut done)?;
+                        self.found(asked, s, i, ways, (&[], &[v]), seeds, &mut done)?;
                     }
                     let Some(link) = &place.link else { continue };
                     let back = link.rel.dir.reverse();
@@ -538,7 +538,7 @@ impl Marks<'_, '_> {
                         };
                         let (starts, _) = walk.follow(&[v], link.rel, back, None)?;
                         if !starts.is_empty() {
-                            self.found(asked, s, i, ways, (&starts, &[]), changed, &mut done)?;
+                            self.found(asked, s, i, ways, (&starts, &[]), seeds, &mut done)?;
                         }
                     }
                     if link.held && link.rel.hops.is_some() {
@@ -546,7 +546,7 @@ impl Marks<'_, '_> {
                             .entry((s, Role::Within))
                             .or_insert_with(|| asked.ways(s, Role::Within));
                         let (starts, ends) = around(cx, self.work, (v, v), link.rel)?;
-                        self.found(asked, s, i, ways, (&starts, &ends), changed, &mut done)?;
+                        self.found(asked, s, i, ways, (&starts, &ends), seeds, &mut done)?;
                     }
                 }
             }
@@ -564,7 +564,7 @@ impl Marks<'_, '_> {
         i: usize,
         ways: &Ways,
         (starts, ends): (&[u32], &[u32]),
-        changed: &Changed,
+        seeds: &Changed,
         done: &mut HashSet<(usize, bool, (u32, u32))>,
     ) -> Res<()> {
         let view = self.cx[i].view;
@@ -574,7 +574,7 @@ impl Marks<'_, '_> {
         };
         walk.count(1)?;
         let Some((import, values)) = walk.values(asked, s, ways, starts, ends)? else {
-            return self.everywhere(asked, changed);
+            return self.everywhere(asked, seeds);
         };
         for value in values {
             let (edge, key) = match value {
@@ -583,36 +583,33 @@ impl Marks<'_, '_> {
                 _ => continue,
             };
             let known = if edge {
-                changed.edge(key)
+                self.changed.edge(key)
             } else {
-                changed.node(key.0)
+                self.changed.node(key.0)
             };
             if known || !done.insert((import, edge, key)) {
                 continue;
             }
             if let [(name, _)] = &asked.sub.imports[..] {
                 let row = HashMap::from([(name.clone(), value)]);
-                if !self.differs(asked, &row, changed)? {
+                if !self.differs(asked, &row, seeds)? {
                     continue;
                 }
             }
+            let loose = asked.loose.then(|| self.loose.entry(asked.k).or_default());
             if edge {
                 self.edges.insert(key);
-                if asked.loose {
-                    self.loose.1.insert(key);
-                }
+                loose.map(|(_, edges)| edges.insert(key));
             } else {
                 self.nodes.insert(key.0);
-                if asked.loose {
-                    self.loose.0.insert(key.0);
-                }
+                loose.map(|(nodes, _)| nodes.insert(key.0));
             }
         }
         Ok(())
     }
 
-    /// What a change means that leads to no import.
-    fn everywhere(&mut self, asked: &Asked<'_, '_>, changed: &Changed) -> Res<()> {
+    /// What `seeds` mean that lead to no import.
+    fn everywhere(&mut self, asked: &Asked<'_, '_>, seeds: &Changed) -> Res<()> {
         if !asked.sub.imports.is_empty() {
             return Err(Stop::Everywhere(
                 "a change in a subquery can concern every row: no relationship of its patterns \
@@ -634,7 +631,7 @@ impl Marks<'_, '_> {
         program.allowed.set(allowed);
         // (An evaluation from scratch goes on with the answer, so the budget is not for that.)
         self.work.add_beside(program.work.take());
-        if self.is_another(&Ok(old), &new, changed) {
+        if self.is_another(&Ok(old), &new, seeds) {
             return Err(Stop::Everywhere(
                 "the answer of a subquery that is the same for all rows has changed",
             ));
@@ -643,12 +640,12 @@ impl Marks<'_, '_> {
     }
 
     /// Whether the answer of a subquery to a row with the variables `row` may be another one on the
-    /// second version than on the first, or holds something that changed.
+    /// second version than on the first, or holds one of `seeds`.
     fn differs(
         &mut self,
         asked: &Asked<'_, '_>,
         row: &HashMap<String, V>,
-        changed: &Changed,
+        seeds: &Changed,
     ) -> Res<bool> {
         let slots = Slots::default();
         let scope = Scope {
@@ -660,15 +657,15 @@ impl Marks<'_, '_> {
             answers.push(exec::answer(cx, asked.kind, asked.k, &scope));
             self.work.subqueries(cx)?;
         }
-        Ok(self.is_another(&answers[0], &answers[1], changed))
+        Ok(self.is_another(&answers[0], &answers[1], seeds))
     }
 
-    /// Whether `new`, the answer of the second version, is another one than `old`, or holds something that changed.
-    fn is_another(&self, old: &Result<V>, new: &Result<V>, changed: &Changed) -> bool {
+    /// Whether `new`, the answer of the second version, is another one than `old`, or holds one of `seeds`.
+    fn is_another(&self, old: &Result<V>, new: &Result<V>, seeds: &Changed) -> bool {
         match (old, new) {
             (Ok(old), Ok(new)) => {
                 rows(std::slice::from_ref(old), std::slice::from_ref(new)).is_ne()
-                    || touches(old, changed, self.cx[1].view)
+                    || touches(old, seeds, self.cx[1].view)
             }
             (old, new) => old.is_ok() != new.is_ok(),
         }

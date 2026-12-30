@@ -175,6 +175,7 @@ STANDING_API = "crates/chronograph-core/src/query/standing/mod.rs"
 STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
 STANDING_SHAPE = "crates/chronograph-core/src/query/standing/shape.rs"
 STANDING_VIEW = "crates/chronograph-core/src/query/standing/view.rs"
+STANDING_SUBQUERIES = "crates/chronograph-core/src/query/standing/subqueries.rs"
 SHACL_API = "crates/chronograph-core/src/shacl/mod.rs"
 SHACL_SHAPES = "crates/chronograph-core/src/shacl/shapes.rs"
 SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
@@ -652,6 +653,14 @@ MUTATIONS = [
         "            let kind = visible.kind(outer, locals);\n",
         "            let kind = visible.kind(outer, locals).filter(|_| false);\n",
         "a_subquery_is_searched_from_its_variables_from_outside",
+        target="standing_queries",
+    ),
+    Mutation(
+        "an update does not follow a change through the list of a comprehension if another subquery has the element, too",
+        STANDING_SUBQUERIES,
+        "                self.changed.node(key.0)\n",
+        "                self.changed.node(key.0) || self.nodes.contains(&key.0)\n",
+        "a_change_leads_back_through_the_lists_that_it_is_in",
         target="standing_queries",
     ),
     Mutation(

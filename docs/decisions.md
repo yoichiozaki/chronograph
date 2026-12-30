@@ -4149,7 +4149,9 @@ order.
        takes from outside counts as changed, and the rows that hold it are evaluated again. The relationships of the pattern lead from the change to
        this variable. If they do not, the change can concern every row, and the version is evaluated from scratch. Rejected for now: to keep the number
        of matches for every row that asks. It would save the look at a node's other relationships when the last match of an `EXISTS` goes, and take
-       memory for each row, also for those that nothing ever changes.
+       memory for each row, also for those that nothing ever changes. What a comprehension lists is read outside of it, also by other subqueries,
+       which come later in the text. So a change goes back from the last subquery to the first, once, through every list that holds a node with
+       another answer. (Rounds until nothing new came up led through the whole graph, and stopped at a node that had been marked for another reason.)
      - **`COUNT { ... }` stops when the comparison is settled** (#978), so an error that only a later match raises is not raised, as with `EXISTS`. A query
        that wants to hear of every error asks for the number itself.
      - **Cypher has its own index of types** (#970). A type is the attribute `type` of an edge, and a predicate of SPARQL is the key of a parallel edge, so
