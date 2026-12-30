@@ -8,8 +8,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ptr;
 
-use super::analysis::{is_fixed, parts};
-use super::eval::{Cx, Scope};
+use super::analysis::parts;
+use super::eval::Cx;
 use super::exec::{self, Layout, Op, Plan, Program, Reading};
 use super::matcher::{ClausePlan, Step};
 use super::seek::{Access, Choice, Seek, Way, types_in_words};
@@ -261,9 +261,7 @@ impl Words<'_> {
 
     /// The value of `e` if it is the same for every row, and otherwise `e` itself.
     pub(crate) fn value(&self, e: &Expr) -> String {
-        let none = Slots::default();
-        let value = is_fixed(e).then(|| self.cx.eval(e, &Scope::new(&[], &none), None));
-        match value {
+        match exec::constant(e, self.cx.params) {
             Some(Ok(v)) => match self.cx.to_value(&v) {
                 Value::List(ref items) if items.len() > 5 => {
                     format!(
@@ -464,7 +462,8 @@ impl Walk<'_, '_> {
             // (Without a projection at the end that needs all rows first.)
             let mut parts = sub.parts.iter();
             let ends = parts.all(|plan| plan.ops.last().is_none_or(|op| !op.blocking()));
-            let enough = sub.enough.filter(|_| ends);
+            let counts = matches!(e, Expr::Count(..));
+            let enough = sub.enough.filter(|_| ends && counts);
             let at_most = |n| match n {
                 1 => "at most 1 row".to_owned(),
                 n => format!("at most {n} rows"),

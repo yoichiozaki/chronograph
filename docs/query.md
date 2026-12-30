@@ -226,8 +226,8 @@ assert every.rows == ((["a", "b", "d"], 2), (["a", "c", "d"], 2))
   `COUNT { MATCH ... RETURN ... }` how many rows the clauses give (with `RETURN DISTINCT` the different ones), also those
   of a `UNION`, without duplicates, or of a `UNION ALL`. It is written, reads
   the variables of the row and may stand like `EXISTS { ... }`. It says the same as `size([(a)-->(b) WHERE b.x > 1 | 1])` without
-  making the list. Where it is compared with a number (`COUNT { ... } > 0`, `3 <= COUNT { ... }`, also a parameter), it stops as soon
-  as the answer is certain, and like `EXISTS` does not raise an error that only a later match raises. (`count(...)` with parentheses is the aggregate.)
+  making the list. Where it is compared with a number that is the same for every row (`COUNT { ... } > 0`, `3 <= COUNT { ... }`,
+  `COUNT { ... } > $k + 1`), it stops as soon as the answer is certain, and like `EXISTS` does not raise an error that only a later match raises. (`count(...)` with parentheses is the aggregate.)
 - **Pattern comprehensions**: `[(a)-->(b) WHERE b.x > 1 | b.name]` evaluates the pattern for the row, as a subquery does, and
   lists the expression after `|` for its matches, in their order (`[]` without a match). `WHERE` is optional and `|` is not. The
   pattern has at least one relationship, may bring new variables, which exist only between the brackets, and may have a name
@@ -380,7 +380,11 @@ evaluated by `RETURN`, and the rows after the page are not looked for. So
 graph are put in the order of their IDs once, by the first query that asks for it; later
 versions use that order.) `ORDER BY`,
 `DISTINCT` and aggregates need every row, so with them every row is found and evaluated before
-the page is taken.
+the page is taken. (Only the `RETURN DISTINCT` of an `EXISTS`, or of a `COUNT` that is compared with a number, gives its
+rows as they come: the search stops once there are enough different ones.)
+
+A subquery that takes nothing from outside, such as `COUNT { (q:Person) WHERE q.age > 40 }`, has the same answer for every
+row and is asked once. In a statement that changes the graph it is asked again after each clause that does so.
 
 **Limiting intermediate rows.** `max_rows` is a nonnegative integer or `None` (no limit).
 It bounds each step separately, not the sum of the steps. Count the rows each clause passes

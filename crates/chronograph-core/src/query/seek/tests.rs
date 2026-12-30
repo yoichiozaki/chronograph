@@ -1415,7 +1415,7 @@ fn a_page_gets_an_index_of_types_only_if_it_is_not_full_soon() {
     let each = "MATCH (x) WHERE x.x < 50 AND EXISTS { MATCH (a)-[:RARE]->(b) WHERE b.x + 0 = x.x } RETURN x.x";
     for text in [
         each,
-        "MATCH (x) WHERE x.x < 50 RETURN EXISTS { (a)-[:NONE]->(b) }",
+        "MATCH (x) WHERE x.x < 50 RETURN EXISTS { (a)-[:NONE]->(b) WHERE b <> x }",
     ] {
         let s = graph();
         take();
@@ -1425,6 +1425,13 @@ fn a_page_gets_an_index_of_types_only_if_it_is_not_full_soon() {
         execute(&mut graph().branch(), text, &params()).unwrap();
         assert_eq!(take().0, 2);
     }
+    // One that takes nothing from the row is asked once, and that is one pass.
+    let once = "MATCH (x) WHERE x.x < 50 RETURN EXISTS { (a)-[:NONE]->(b) }";
+    let s = graph();
+    take();
+    let (_, tried) = tried(&s, once);
+    assert!(tried < 2 * n, "{once}: {tried}");
+    assert_eq!(take().0, 1, "the values of x");
     // The plan says so, and takes nothing with it.
     let s = graph();
     let plan = |run| {

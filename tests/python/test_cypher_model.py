@@ -191,12 +191,14 @@ class AgainstTheGuide(unittest.TestCase):
                     cg.explain(snapshot, text, run=True)
                 self.assertEqual(str(caught.exception), want[1], f"{context}\n{text}")
                 continue
-            planned = cg.explain(snapshot, text)
+            # (On a version of its own: a query can leave an index, and then the plan is another one.)
+            other = stored(graph).commit()
+            planned = cg.explain(other, text)
             self.assertIsNone(planned.steps[-1].rows)
-            self.assertEqual(cg.explain(snapshot, text, run=True).steps[-1].rows, len(want), f"{context}\n{text}")
+            self.assertEqual(cg.explain(other, text, run=True).steps[-1].rows, len(want), f"{context}\n{text}")
             # What explaining needed is not there for the queries after it.
-            self.assertEqual(answer(snapshot, text), want, f"{context}\n{text}")
-            self.assertEqual(cg.explain(snapshot, text), planned, f"{context}\n{text}")
+            self.assertEqual(cg.explain(other, text), planned, f"{context}\n{text}")
+            self.assertEqual(answer(other, text), want, f"{context}\n{text}")
 
     def follow(self, cases: int, *, failing: bool, limited: bool = False) -> collections.Counter[str]:
         """Moves standing queries through random histories, and counts how they got to the answers.

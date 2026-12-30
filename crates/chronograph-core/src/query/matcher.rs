@@ -442,8 +442,11 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 rel_sure: true,
                 node_sure: true,
                 ..
-            } if self.ends_at_null([*rel_slot, *node_slot], row)
-                && (rel.hops.is_none() && shortest.is_none() || !self.limited()) =>
+            } if ends_at_null(
+                row,
+                [*rel_slot, *node_slot],
+                rel.hops.is_none() && shortest.is_none() || !self.limited(),
+            ) =>
             {
                 Candidates::Node(None)
             }
@@ -553,16 +556,6 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             before,
         });
         Ok(())
-    }
-
-    /// Whether one of `slots` holds the null of an `OPTIONAL MATCH`, which no candidate equals.
-    fn ends_at_null(&self, slots: [Option<usize>; 2], row: &Row) -> bool {
-        #[cfg(test)]
-        if super::seek::probes::SCAN.get() {
-            return false;
-        }
-        let mut slots = slots.into_iter().flatten();
-        slots.any(|s| matches!(row[s], Some(V::Null)))
     }
 
     /// Whether the statement runs with `max_rows`, which counts every trail and every path.
@@ -1099,6 +1092,18 @@ impl<G: GraphView> Cx<'_, G> {
 pub(crate) fn type_fits(pat: &RelPat, attrs: Option<&Attrs>) -> bool {
     pat.types.is_empty()
         || matches!(attrs.and_then(|m| m.get("type")), Some(Value::Str(t)) if pat.types.iter().any(|x| **x == **t))
+}
+
+/// Whether a step whose relationship and node have these `slots` ends at the null of an `OPTIONAL MATCH`,
+/// which no candidate equals. Only if there is `nothing_to_check` can that be said without a look at the
+/// candidates: no condition that can raise an error, and no trails that `max_rows` counts.
+pub(crate) fn ends_at_null(row: &Row, slots: [Option<usize>; 2], nothing_to_check: bool) -> bool {
+    #[cfg(test)]
+    if super::seek::probes::SCAN.get() {
+        return false;
+    }
+    let mut slots = slots.into_iter().flatten();
+    nothing_to_check && slots.any(|s| matches!(row[s], Some(V::Null)))
 }
 
 /// Counters of the matcher's work, for tests.
