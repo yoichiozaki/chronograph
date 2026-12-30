@@ -435,7 +435,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 333 new mutation controls (385 in all), each caught by a named test, and
+- **Verification in 0.5**: 336 new mutation controls (388 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with

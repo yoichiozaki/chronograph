@@ -590,13 +590,13 @@ impl Repository {
     /// [`Repository::load`] for a commit that nobody may ever need again: it is not remembered, so its memory
     /// is gone with the snapshot.
     pub(crate) fn load_aside(&self, id: CommitId) -> Result<Snapshot> {
-        let mut objects = HashMap::new();
+        let mut read = HashMap::new();
         loop {
             let known = self.loaded().get(&id).cloned();
             if let Some((snapshot, version)) = known {
                 return Ok(snapshot.rewind(&version));
             }
-            if let Some(tip) = self.rebuild(id, &mut objects)? {
+            if let Some(tip) = self.rebuild(id, &mut read)? {
                 return Ok(tip);
             }
         }

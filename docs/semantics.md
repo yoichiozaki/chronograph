@@ -1669,7 +1669,8 @@ ref, the snapshot that it holds (`None` for a new ref) and the one that it would
 - It sees the version that is pushed, not each commit on the way to it. It is not asked if the ref already
   holds the commit.
 - **The client waits for the check**, and its `timeout` (and that of a proxy) must be longer than the check
-  takes: nothing is sent in between to keep the connection alive. A client that gives up earlier raises
+  takes: nothing is sent in between to keep the connection alive. A `with cg.cancellation(timeout=...)` in the
+  check limits its time; then it has failed, and the ref stays. A client that gives up earlier raises
   `RepositoryError` and does not know the outcome, while the check goes on, and the ref moves if it accepts.
   Pushing again tells, and asks no second time if the ref has moved.
 - The commits of a push that was refused stay in the repository, without a ref, until `gc` deletes them.

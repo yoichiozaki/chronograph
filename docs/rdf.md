@@ -651,6 +651,11 @@ They return JSON text and preserve blank node labels and `@index` values without
 Both accept `base`, `contexts` and `expand_context` as above. Compaction also accepts
 `compact_arrays` and `compact_to_relative` (set the latter to `False`, `Some(false)` in Rust,
 to keep identifiers absolute). The context, nesting and work limits apply as on input.
+`jsonld_compact` returns what the algorithm of the standard gives. With a few contexts that says something
+else than the document: a JSON literal that is no array becomes one with `compact_arrays=False`, an empty list
+can go under a shorter `@reverse` term with the same IRI (and cannot be read there), and a container
+`["@graph", "@index"]` drops the `@index` of the node inside. `rdf.serialize(..., context=...)` reads its
+result again and writes such a node in full.
 
 By default, numbers keep their lexical forms as typed
 strings. A noncanonical `rdf:JSON` string keeps its explicit datatype so reading it back
