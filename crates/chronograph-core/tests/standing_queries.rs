@@ -1241,7 +1241,7 @@ fn poor_history(
             let (sq, twin) = match before.nth(usize::from(rng.chance(20))) {
                 Some(((Ok(sq), twin), _)) => {
                     // (What an update that is stopped has begun with is not there for the next one.)
-                    let left = std::cell::Cell::new(rng.below(4));
+                    let left = std::cell::Cell::new(rng.below(12));
                     let go_on = move || left.replace(left.get().saturating_sub(1)) > 0;
                     let pause = std::time::Duration::ZERO;
                     match cancel::run_while(&[], pause, go_on, || sq.at(s)) {
