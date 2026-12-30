@@ -2283,6 +2283,38 @@ fn a_predicate_or_a_property_of_a_bound_node_hides_no_lookup() {
     }
 }
 
+/// An aggregate counts the values that fail, since the query needs them only if it is evaluated. That a subquery has no
+/// work left is no such failure: the values that the group loses are those that it has.
+#[test]
+fn an_update_gives_up_within_the_subqueries_of_an_aggregate() {
+    let ids: Vec<String> = (0..1000).map(|i| format!("p{i}")).collect();
+    for text in [
+        "MATCH (h {hub: true}), (p) RETURN h.x, count(COUNT { (p)-->() }) AS n",
+        "MATCH (h {hub: true}), (p) RETURN h.x, sum(COUNT { (p)-->() }) AS n",
+        "MATCH (h {hub: true}), (p) WITH h.x AS x, p WHERE COUNT { (p)-->() } > 2 RETURN x, p",
+    ] {
+        let mut g = Graph::directed();
+        let hub = [("hub", Value::from(true)), ("x", Value::from(1))];
+        g.add_node_with_attrs("hub", hub).unwrap();
+        g.add_nodes(&ids).unwrap();
+        // The budget is the work on this graph, in which there is little to count.
+        let mut sq = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
+        for k in 0..200 {
+            for i in 25 * k..25 * (k + 1) {
+                let to = (i + 1 + k / 40) % ids.len();
+                g.add_edge(&ids[i % ids.len()], &ids[to], 1).unwrap();
+            }
+            sq = sq.at(&g.commit("")).unwrap();
+            assert_eq!(sq.mode(), UpdateMode::Incremental, "{:?}", sq.stats());
+        }
+        g.set_node_attr("hub", "x", 2).unwrap();
+        let moved = sq.at(&g.commit("")).unwrap();
+        assert_fresh(&moved);
+        let why = moved.stats().reason.clone().unwrap_or_default();
+        assert!(why.contains("exceeded its budget"), "{text}: {why}");
+    }
+}
+
 /// Subqueries raise the errors that they have raised before, whatever stands beside them in the condition.
 #[test]
 fn errors_in_subqueries_stay_where_they_are() {

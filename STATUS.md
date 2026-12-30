@@ -46,10 +46,12 @@ subqueries along random histories were compared with fresh ones before the merge
 
 **Seventh round** (2026-12-31), about the code of the sixth. Gemini looked at repositories on disk and at connections, Opus at the answers of queries; the content filter
 of gpt-6.3-astra stopped every attempt with that model. Seven mistakes in the first part (#985 and #986): one wrong bit at the end of a pack could cost the commits
-behind it, and a push whose connection broke at the wrong moment said that it had gone through. Six in the second, among them `max_rows`, which counted
+behind it, and a push whose connection broke at the wrong moment said that it had gone through. Nine in the second, among them `max_rows`, which counted
 other trails after an earlier statement had left an index, and a standing query that never came back because of one expensive subquery behind its page. While one of
-them was corrected, a seventh came up: a standing query with lists in lists could keep an old answer. The random comparisons find each of these in the old state now
-(18 times in 1,113 histories, and 21 times in 45), and nothing in 200,000 answers of the new one. What was missing is in work as #989 and #990.
+them was corrected, another came up: a standing query with lists in lists could keep an old answer. The random comparisons find each of these in the old state now
+(18 times in 1,113 histories, and 21 times in 45), and nothing in 200,000 answers of the new one. What was missing is done as #989 (subqueries within
+subqueries in standing queries) and #990 (subqueries that are asked once). The comparisons ran again on all of it, with more than 350,000 answers. They found one more mistake, in a
+correction of this round: an update that ran out of work inside the subquery of an aggregate counted that as a value that fails, and a debug build stopped there.
 
 ## Beside other tools (2026-12-29)
 

@@ -1377,6 +1377,8 @@ Versioned knowledge graphs, live queries and exact optimization
   the rest of the query reads makes no subquery look for changes. `explain` has `rebuilds`: the steps of subqueries after whose changes a
   maintained query has to evaluate everything (#989).
 - **Subqueries of Cypher**: `COUNT { ... } >= 3` stops at the third match, and like `EXISTS` raises no error of a match that it does not need.
+  It does so for every number that is the same for all rows (`> $k + 1`), and with a `RETURN DISTINCT` at the end; `1 < COUNT { ... } <= 3` asks once. A
+  subquery that takes nothing from outside is asked once for a whole query, and in a statement that writes once until the next clause that does (#990).
   `EXISTS { ... }` and `COUNT { ... }` take several queries with `UNION`. A subquery is searched from the variable that it takes from outside, also if a
   condition compares with that (`COUNT { (q)-[:KNOWS]->(p) WHERE q.age > p.age }`). A pattern predicate or a subquery that can raise no error keeps
   no condition beside it from being looked up or followed, and what is cheaper to check is checked first. A pattern that leads to a null ends at once. A Datalog index

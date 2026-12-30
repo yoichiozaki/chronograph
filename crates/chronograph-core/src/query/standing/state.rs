@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use super::super::analysis::has_aggregate;
 use super::super::eval::{Cx, Members, Scope, path_value};
-use super::super::exec::{ProjectOp, Row};
+use super::super::exec::{Program, ProjectOp, Row};
 use super::super::links::{Joined, Link, Links};
 use super::super::lists::List;
 use super::super::syntax::Expr;
@@ -125,17 +125,29 @@ pub(crate) struct Ctx<'p> {
     pub(crate) order: Arc<Order>,
 }
 
+/// The `value`, or `None` for an error that the query raises only if it needs the value. (That a subquery has done
+/// all the work that it may says nothing about the value.)
+fn if_needed<T>(cx: &Cx<'_, HandleView<'_>>, value: crate::error::Result<T>) -> Res<Option<T>> {
+    match value {
+        Ok(value) => Ok(Some(value)),
+        Err(_) if cx.program.is_some_and(Program::is_spent) => Err(Stop::Budget),
+        Err(_) => Ok(None),
+    }
+}
+
 impl Ctx<'_> {
     /// What the `WHERE` of the projection says of a row, whose columns and other variables
     /// `scope` has: true, false, or null for an error, which the query raises only if it takes the
     /// row into its page. (`None` without a `WHERE`.)
-    fn verdict(&self, cx: &Cx<'_, HandleView<'_>>, scope: &Scope<'_>) -> Option<V> {
-        let filter = self.ret.filter.as_ref()?;
+    fn verdict(&self, cx: &Cx<'_, HandleView<'_>>, scope: &Scope<'_>) -> Res<Option<V>> {
+        let Some(filter) = &self.ret.filter else {
+            return Ok(None);
+        };
         let value = cx.eval(filter, scope, None);
-        Some(match value.and_then(|v| truth(&v, "WHERE")) {
-            Ok(holds) => V::Bool(holds == Some(true)),
-            Err(_) => V::Null,
-        })
+        let holds = if_needed(cx, value.and_then(|v| truth(&v, "WHERE")))?;
+        Ok(Some(
+            holds.map_or(V::Null, |holds| V::Bool(holds == Some(true))),
+        ))
     }
 
     /// The position of a plain stage's row from its match, evaluating only what the position
@@ -179,7 +191,7 @@ impl Ctx<'_> {
             for (e, _) in &self.ret.order {
                 sort.push(cx.eval(e, &scope, None)?);
             }
-            values.extend(self.verdict(cx, &scope));
+            values.extend(self.verdict(cx, &scope)?);
         }
         Ok((
             OutKey {
@@ -213,13 +225,13 @@ impl Ctx<'_> {
 
     /// The arguments of the counted aggregates for one member (`None` where the argument
     /// raised an error, which the query raises only if it evaluates that aggregate).
-    pub(crate) fn arguments(&self, cx: &Cx<'_, HandleView<'_>>, row: &Row) -> Vec<Option<V>> {
+    pub(crate) fn arguments(&self, cx: &Cx<'_, HandleView<'_>>, row: &Row) -> Res<Vec<Option<V>>> {
         let scope = Scope::new(row, self.slots);
         self.aggs
             .iter()
             .map(|(e, kind)| match (kind, argument(e)) {
-                (Agg::NonNull | Agg::Sum, Some(arg)) => cx.eval(arg, &scope, None).ok(),
-                _ => Some(V::Null),
+                (Agg::NonNull | Agg::Sum, Some(arg)) => if_needed(cx, cx.eval(arg, &scope, None)),
+                _ => Ok(Some(V::Null)),
             })
             .collect()
     }
@@ -281,7 +293,7 @@ impl Ctx<'_> {
             for (e, _) in &self.ret.order {
                 sort.push(cx.eval(e, &scope, group)?);
             }
-            values.extend(self.verdict(cx, &scope));
+            values.extend(self.verdict(cx, &scope)?);
         }
         Ok((
             OutKey {
@@ -546,7 +558,7 @@ impl Body {
             let mut counts = vec![Count::default(); ctx.aggs.len()];
             for (_, row) in &members {
                 ticker.tick();
-                ctx.count(&mut counts, &ctx.arguments(cx, row), 1);
+                ctx.count(&mut counts, &ctx.arguments(cx, row)?, 1);
             }
             let mut group = Group {
                 members: PMap::from_sorted(
@@ -620,7 +632,7 @@ impl Body {
         for (key, row) in lost {
             ticker.tick();
             let values = ctx.group_key(old, &row)?;
-            let args = ctx.arguments(old, &row);
+            let args = ctx.arguments(old, &row)?;
             touched
                 .entry(Key(values.to_vec()))
                 .or_insert_with(|| (values, Vec::new(), Vec::new()))
@@ -661,7 +673,7 @@ impl Body {
             }
             for (mut key, mut row) in added {
                 ticker.tick();
-                ctx.count(&mut group.counts, &ctx.arguments(new, &row), 1);
+                ctx.count(&mut group.counts, &ctx.arguments(new, &row)?, 1);
                 if Sharing::pays(&key, &row) {
                     sharing.follow(&mut key, &mut row);
                     let members = &group.members;

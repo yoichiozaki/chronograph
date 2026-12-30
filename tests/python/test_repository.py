@@ -46,7 +46,7 @@ from unittest import mock
 import chronograph as cg
 from _interpreter import others_run_during
 from chronograph import __main__ as command_line
-from chronograph import _serve, rdf, shacl, sparql
+from chronograph import _native, _serve, rdf, shacl, sparql
 
 # Child processes write UTF-8, whatever the locale and the mode of this process: an isolated
 # interpreter (``-I``) does not even see PYTHONUTF8.
@@ -2855,7 +2855,7 @@ class CheckedPushes(RepoTest):
         first = item(1)
         origin.publish("main", first, base=None)
         check = _serve.conformity(shacl.Shapes(self.PRICES, "turtle"), origin)
-        versions = []
+        versions: list[cg.Snapshot] = []
         for text in ("second", "slow", "third"):
             work = (versions[0] if text == "third" else first).branch()
             rdf.append_into(work, f"<urn:{text}> <urn:p> 1 .", "turtle")
@@ -2865,7 +2865,7 @@ class CheckedPushes(RepoTest):
             mock.Mock(spec_set=["name", "held", "pushed"], held=first, pushed=pushed) for pushed in (slow, second)
         )
         slow_push.name = quick_push.name = "main"
-        plain = _serve._rdf_check
+        plain = _native._rdf_check
 
         def overtaken(graph: cg.Snapshot, base: cg.Snapshot | None) -> None:
             plain(graph, base)

@@ -1053,7 +1053,9 @@ class Arguments(unittest.TestCase):
 
         def standing_for(result: Callable[[], int]) -> Any:
             methods = {"__index__": lambda _: result(), "__lt__": lambda *_: False, "__gt__": lambda *_: False}
-            return Integral.register(type("Distance", (), methods))()  # What is no Integral is refused before.
+            distance: Any = type("Distance", (), methods)
+            Integral.register(distance)  # What is no Integral is refused before.
+            return distance()
 
         graph = nx.DiGraph([("a", "b", {"weight": 5})])
         for error in (KeyboardInterrupt, OwnError, OverflowError, TypeError):
@@ -1063,23 +1065,19 @@ class Arguments(unittest.TestCase):
 
             for kind, g in {"DiGraph": graph, "Snapshot": cg.from_networkx(graph)}.items():
                 distance = standing_for(fail)
-                calls: dict[str, Callable[[], object]] = {
-                    "cutoff": lambda g=g, d=distance: nx.single_source_dijkstra_path_length(
-                        g, "a", cutoff=d, backend="chronograph"
-                    ),
-                    "heuristic": lambda g=g, d=distance: nx.astar_path(
-                        g, "a", "b", heuristic=lambda *_: d, backend="chronograph"
-                    ),
-                }
-                for name, call in calls.items():
-                    with (
-                        self.subTest(name, kind=kind, error=error.__name__),
-                        self.assertRaisesRegex(error, "own"),
-                    ):
-                        call()
+
+                def estimate(*_: object, distance: object = distance) -> object:
+                    return distance
+
+                with self.subTest("cutoff", kind=kind, error=error.__name__), self.assertRaisesRegex(error, "own"):
+                    nx.single_source_dijkstra_path_length(g, "a", cutoff=distance, backend="chronograph")
+                with self.subTest("heuristic", kind=kind, error=error.__name__), self.assertRaisesRegex(error, "own"):
+                    nx.astar_path(g, "a", "b", heuristic=estimate, backend="chronograph")
         snapshot = cg.from_networkx(graph)
-        for limit, found in ((5, {"a": 0, "b": 5}), (4, {"a": 0})):
-            cutoff = standing_for(lambda limit=limit: limit)
+        for cutoff, found in (
+            (standing_for(lambda: 5), {"a": 0, "b": 5}),
+            (standing_for(lambda: 4), {"a": 0}),
+        ):
             self.assertEqual(nx.single_source_dijkstra_path_length(snapshot, "a", cutoff=cutoff), found)
         for beyond in (standing_for(lambda: 2**127), 2**127, decimal.Decimal(5)):
             with self.assertRaises(NotImplementedError):

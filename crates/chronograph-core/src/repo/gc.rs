@@ -1279,7 +1279,11 @@ pub(super) mod tests {
     /// The steps at which a test stops an operation, until that comes to its end: on Windows one in three, too, and
     /// other ones in each `round`.
     pub(in crate::repo) fn steps(round: usize) -> impl Iterator<Item = usize> {
-        (round % ORDERS_IN..).step_by(ORDERS_IN)
+        let first = match ORDERS_IN {
+            1 => 0,
+            n => round % n,
+        };
+        (first..).step_by(ORDERS_IN)
     }
 
     /// The same with another `operation` in the place of the collection, and on the `scene` as it is.

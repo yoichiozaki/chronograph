@@ -4139,7 +4139,7 @@ order.
      - **Only a judgment refuses.** A `ValueError` or an error of the library about the graph is one, and its text goes to the client. Everything else that
        a check raises is a mistake of the server's owner: the ref stays, the text stays on the server, and the client learns
        only that the check failed.
-137. **Queries look only where an answer can be, fifth part (0.5, #959, #960, #961, #970, #977, #978, #981, #982, #989).**
+137. **Queries look only where an answer can be, fifth part (0.5, #959, #960, #961, #970, #977, #978, #981, #982, #989, #990).**
      - **A lookup is chosen by what it takes, not by what it leaves.** The nodes of a label come in the order of their IDs, those of a range have
        to be sorted. One function says what each lookup costs, and what does not pay is no candidate.
      - **A lookup never hides an error.** `MATCH (h)-[:R {x: 1 / 0}]->(n)` fails if `h` has any relationship of this type. So the edge between two
@@ -4180,7 +4180,10 @@ order.
        subqueries read it from the plan. They had two rules, and one found an error that the other did not look for. It knows what each variable
        holds, so a property of a node, a pattern predicate and a subquery of such checks count as safe. Everything that it does not know can fail.
      - **An answer that is the same for all rows belongs to the version**, with the rows of a standing query. An update that needs the new one does not pay for it from its budget,
-       because an evaluation from scratch goes on with it.
+       because an evaluation from scratch goes on with it. `query` keeps it for its run, and a statement that writes until the next clause that
+       changes the graph (#990).
+     - **A chain of comparisons stays several conditions**, since `1 < COUNT { ... } <= b.x` can leave out rows before `b` is bound. What stands in the
+       middle is evaluated once for those that are checked together.
      - **There is more than one way back to the start of a pattern.** The one that begins with the fewest nodes is tried first, and the next one if it
        leads through a node that very many are connected to. Together they may take twice the work of trying all nodes.
      - **A trail is a link to the one before it,** with a hash and a jump back, so that matches of any length compare and hash in no time and share
