@@ -986,6 +986,8 @@ struct Tally {
     /// With a row limit: updates, and versions evaluated from scratch.
     limited: u64,
     over_the_limit: u64,
+    /// With small budgets: versions evaluated from scratch.
+    poor: u64,
 }
 
 thread_local! {
@@ -1117,6 +1119,73 @@ fn limited_history(
                 }
                 moved.push(sq);
             }
+        }
+    }
+    Ok(())
+}
+
+/// Follows `versions` with updates and full evaluations that may do little work, down to none. A version
+/// evaluated from scratch then has to be the one that a build makes, and the next update from it as well.
+fn poor_history(
+    rng: &mut Rng,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+    versions: &[Snapshot],
+) -> Result<(), String> {
+    let rich = 1 << 40;
+    let full = StandingQuery::build(&versions[0], text, params).map_or(64, |sq| sq.stats().work);
+    let some = |rng: &mut Rng, most: u64| rng.below(most + 2);
+    for (update, bound) in [
+        (rng.below(8), rich),
+        (some(rng, full / 4), rich),
+        (some(rng, full), rich),
+        (some(rng, 2 * full), some(rng, 2 * full)),
+        (rich, some(rng, 2 * full)),
+    ] {
+        let options = StandingOptions::new()
+            .with_policy(UpdatePolicy::Dynamic)
+            .with_max_rows(rng.chance(30).then_some(1000))
+            .with_budgets(update, bound);
+        let label = format!("with the budgets {update} and {bound}");
+        let fresh = |s: &Snapshot| {
+            let max_rows = options.max_rows;
+            query_with(s, text, params, &QueryOptions { max_rows })
+        };
+        let build = |s: &Snapshot| StandingQuery::build_with(s, text, params, options);
+        // (With the version that a build made where the last one was evaluated from scratch.)
+        let mut moved: Vec<(Indexed, Option<StandingQuery>)> = Vec::new();
+        for (i, s) in versions.iter().enumerate() {
+            let before = moved.iter().zip(versions).rev();
+            let mut before = before.filter(|((sq, _), v)| sq.is_ok() && v.is_ancestor_of(s));
+            let (sq, twin) = match before.nth(usize::from(rng.chance(20))) {
+                Some(((Ok(sq), twin), _)) => (sq.at(s), twin.as_ref().map(|sq| sq.at(s))),
+                _ => (build(s), None),
+            };
+            check(&label, &sq, &fresh(s))?;
+            if let Some(twin) = twin {
+                check(&label, &twin, &fresh(s))?;
+                if let (Ok(sq), Ok(twin)) = (&sq, &twin)
+                    && sq.stats() != twin.stats()
+                {
+                    return Err(format!(
+                        "{label}: version {i} from one evaluated from scratch {:?}, from a build {:?}",
+                        sq.stats(),
+                        twin.stats()
+                    ));
+                }
+            }
+            let mut built = None;
+            if let Ok(sq) = &sq
+                && sq.mode() == UpdateMode::Rebuild
+            {
+                let new = build(s).map_err(|e| format!("{label}: {e}"))?;
+                if sq.is_maintained() != new.is_maintained() {
+                    return Err(format!("{label}: version {i} is maintained or not"));
+                }
+                TALLY.with(|t| t.borrow_mut().poor += 1);
+                built = Some(new);
+            }
+            moved.push((sq, built));
         }
     }
     Ok(())
@@ -1268,6 +1337,7 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
     }
     let snapshots: Vec<Snapshot> = versions.iter().map(|(s, ..)| s.clone()).collect();
     limited_history(&mut rng, &text, &params, &snapshots).map_err(|e| ctx(&e))?;
+    poor_history(&mut rng, &text, &params, &snapshots).map_err(|e| ctx(&e))?;
     // What the statement says of its columns, at every version. (Of a UNION, one part may give
     // nodes and the other, which gives something else, no rows.)
     for (_, result, ..) in &versions {
@@ -1338,7 +1408,7 @@ fn campaign(name: &str, directed: bool, default_seed: u64) {
         eprintln!(
             "[standing campaign] {name}: seed={seed} histories={} versions={} maintained={} \
              incremental={} rebuilds={} errors={} feeds={} changed_rows={} limited={} \
-             over_the_limit={}",
+             over_the_limit={} poor={}",
             t.histories,
             t.versions,
             t.maintained,
@@ -1348,7 +1418,8 @@ fn campaign(name: &str, directed: bool, default_seed: u64) {
             t.feeds,
             t.changed_rows,
             t.limited,
-            t.over_the_limit
+            t.over_the_limit,
+            t.poor
         );
     });
     if let Err(e) = result {
@@ -4150,4 +4221,61 @@ fn the_work_of_an_evaluation_does_not_depend_on_an_earlier_one() {
     let first = work();
     assert!(first > 0);
     assert_eq!((work(), work()), (first, first));
+}
+
+/// The outer answer stays the same while the inner one changes with something else that it reads. Only the inner
+/// one changes back then.
+#[test]
+fn an_answer_within_one_that_stays_the_same_is_kept_as_it_is_now() {
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("label", "A".into()), ("k", Value::from(1))])
+        .unwrap();
+    g.add_node_with_attrs("b", [("label", Value::from("B"))])
+        .unwrap();
+    let text = "MATCH (n:A) RETURN n, COUNT { MATCH (x:A) WHERE x.k = COUNT { MATCH (y:B) } } AS c";
+    let one = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
+    g.add_node_with_attrs("c", [("label", Value::from("B"))])
+        .unwrap();
+    g.set_node_attr("a", "k", 2).unwrap();
+    let two = one.at(&g.commit("")).unwrap();
+    assert_fresh(&two);
+    g.remove_node("c").unwrap();
+    let back = two.at(&g.commit("")).unwrap();
+    assert_fresh(&back);
+}
+
+/// What fails is needed only later: by then the answer that is the same for all rows does not fail any more.
+#[test]
+fn an_answer_that_fails_is_asked_for_again() {
+    let mut g = Graph::directed();
+    for (id, label, k) in [("a", "A", 0), ("b", "A", 1), ("x", "X", 0)] {
+        g.add_node_with_attrs(id, [("label", label.into()), ("k", Value::from(k))])
+            .unwrap();
+    }
+    let fails = "COUNT { MATCH (x:X) WHERE 1 / x.k > 0 }";
+    let texts = [
+        format!("MATCH (n:A) WITH n ORDER BY n.k LIMIT 1 WHERE n.k = 0 OR {fails} > 0 RETURN n"),
+        format!("MATCH (n:A) RETURN CASE WHEN count(*) < 2 THEN sum({fails}) ELSE 0 END AS s"),
+    ];
+    let mut each: Vec<_> = {
+        let s = g.commit("");
+        let build = |text: &String| standing(&s, text, UpdatePolicy::Dynamic);
+        texts.iter().map(build).collect()
+    };
+    g.set_node_attr("x", "k", 1).unwrap();
+    let mended = g.commit("");
+    g.remove_node("a").unwrap();
+    let fewer = g.commit("");
+    g.add_node_with_attrs("c", [("label", "A".into()), ("k", Value::from(3))])
+        .unwrap();
+    let more = g.commit("");
+    g.remove_node("b").unwrap();
+    for s in [mended, fewer, more, g.commit("")] {
+        for sq in &mut each {
+            *sq = sq.at(&s).unwrap();
+            assert_fresh(sq);
+            let reason = sq.stats().reason.clone().unwrap_or_default();
+            assert!(!reason.contains("met an error"), "{}: {reason}", sq.text());
+        }
+    }
 }

@@ -200,7 +200,69 @@ pub(crate) struct Program<'q> {
     pub(crate) trace: Option<Box<Trace>>,
     /// The answers of the subqueries that take nothing from outside, if they are kept: the program
     /// may run on one graph only then, and on one view of it, whose numbers the nodes in them have.
-    pub(crate) kept: Option<Vec<OnceCell<V>>>,
+    pub(crate) kept: Option<Kept>,
+}
+
+/// What a subquery that takes nothing from outside has answered: `None` if that was an error.
+pub(crate) type Answer = Option<V>;
+
+/// An answer with what it took to find it.
+pub(crate) struct Found {
+    answer: V,
+    /// Without what the subqueries in it did that it asked.
+    work: u64,
+    asked: Vec<usize>,
+}
+
+/// The answers of the subqueries that take nothing from outside, by their numbers.
+#[derive(Default)]
+pub(crate) struct Kept {
+    answers: Vec<OnceCell<Answer>>,
+    /// What an update has found on the version, for an evaluation from scratch, which takes an answer and its
+    /// work when it asks for it.
+    found: RefCell<Vec<Option<Found>>>,
+    /// Whether the answers are noted there.
+    notes: Cell<bool>,
+    /// The work of the answers found within the one that is looked for, and which that has asked for.
+    within: Cell<u64>,
+    asked: RefCell<Vec<usize>>,
+    /// The work of the answers taken from `found`.
+    pub(crate) spared: Cell<u64>,
+}
+
+impl Kept {
+    /// Those that are known `answers`, and none yet of the other ones of `n` subqueries.
+    pub(crate) fn new(n: usize, answers: &[Option<Answer>]) -> Kept {
+        let known = answers.iter().cloned().chain(std::iter::repeat(None));
+        let answers = known.map(|answer| answer.map_or_else(OnceCell::new, OnceCell::from));
+        Kept {
+            answers: answers.take(n).collect(),
+            ..Kept::default()
+        }
+    }
+
+    /// Has the answers that are found from now on noted for an evaluation from scratch.
+    pub(crate) fn note(&self) {
+        let n = self.answers.len();
+        *self.found.borrow_mut() = (0..n).map(|_| None).collect();
+        self.notes.set(true);
+    }
+
+    /// Takes over what `other` has noted.
+    pub(crate) fn take_found(&self, other: &Kept) {
+        *self.found.borrow_mut() = other.found.take();
+    }
+
+    /// Takes the answer of subquery `k`, and those that it has asked for, from what was found. Gives their work.
+    fn take(&self, k: usize) -> u64 {
+        let found = self.found.borrow_mut().get_mut(k).and_then(Option::take);
+        let Some(found) = found else {
+            return 0;
+        };
+        self.answers[k].get_or_init(|| Some(found.answer));
+        let within = found.asked.into_iter().map(|k| self.take(k));
+        found.work + within.sum::<u64>()
+    }
 }
 
 impl Program<'_> {
@@ -216,24 +278,27 @@ impl Program<'_> {
     }
 
     /// Room for the answers of all subqueries, none of which was asked yet (see `kept`).
-    pub(crate) fn unasked(&self) -> Option<Vec<OnceCell<V>>> {
-        Some(self.subs.iter().map(|_| OnceCell::new()).collect())
+    pub(crate) fn unasked(&self) -> Option<Kept> {
+        Some(Kept::new(self.subs.len(), &[]))
     }
 
-    /// The answer that is kept of subquery `k`.
-    pub(crate) fn kept_answer(&self, k: usize) -> Option<V> {
-        self.kept.as_ref()?[k].get().cloned()
+    /// The answer that is kept of subquery `k`, if it was asked.
+    pub(crate) fn kept_answer(&self, k: usize) -> Option<Answer> {
+        self.kept.as_ref()?.answers[k].get().cloned()
     }
 
     /// All answers that are kept, by the numbers of the subqueries.
-    pub(crate) fn answers(&self) -> Vec<Option<V>> {
-        let kept = self.kept.iter().flatten();
+    pub(crate) fn answers(&self) -> Vec<Option<Answer>> {
+        let kept = self.kept.iter().flat_map(|kept| &kept.answers);
         kept.map(|answer| answer.get().cloned()).collect()
     }
 
-    /// Keeps these answers, too, where there is none yet.
-    pub(crate) fn keep(&self, answers: &[Option<V>]) {
-        for (kept, answer) in self.kept.iter().flatten().zip(answers) {
+    /// Keeps these answers, too, where there is none yet. They are from another version, so what is found
+    /// from now on is not noted.
+    pub(crate) fn keep(&self, answers: &[Option<Answer>]) {
+        let Some(kept) = &self.kept else { return };
+        kept.notes.set(false);
+        for (kept, answer) in kept.answers.iter().zip(answers) {
             if let Some(answer) = answer {
                 kept.get_or_init(|| answer.clone());
             }
@@ -2141,6 +2206,50 @@ impl<G: GraphView> Projection<'_, '_, G> {
     }
 }
 
+/// The answer that `kept` has of subquery `k`, or else the one that `find` gives.
+fn kept_or(
+    program: &Program<'_>,
+    kept: &Kept,
+    k: usize,
+    find: impl FnOnce() -> Result<V>,
+) -> Result<V> {
+    if kept.answers[k].get().is_none() {
+        let spared = kept.take(k);
+        if spared > 0 {
+            kept.spared.update(|work| work + spared);
+            program.work.update(|work| work + spared);
+            if program.is_spent() {
+                return Err(err("this takes more work than allowed"));
+            }
+        }
+    }
+    if kept.notes.get() && !kept.asked.borrow().contains(&k) {
+        kept.asked.borrow_mut().push(k);
+    }
+    if let Some(Some(answer)) = kept.answers[k].get() {
+        return Ok(answer.clone());
+    }
+    let before = program.work.get();
+    let (around, others) = (kept.within.take(), kept.asked.take());
+    let answer = find();
+    let work = program.work.get() - before;
+    let own = work - kept.within.replace(around + work);
+    let asked = kept.asked.replace(others);
+    if !program.is_spent() {
+        kept.answers[k].get_or_init(|| answer.as_ref().ok().cloned());
+        if kept.notes.get()
+            && let Ok(answer) = &answer
+        {
+            kept.found.borrow_mut()[k] = Some(Found {
+                answer: answer.clone(),
+                work: own,
+                asked,
+            });
+        }
+    }
+    answer
+}
+
 /// What subquery `k`, one of the `kind`, answers on the row of `scope`: once, if the answer is the same for all
 /// rows and the program keeps it.
 #[inline(never)]
@@ -2150,25 +2259,23 @@ pub(crate) fn answer<G: GraphView>(
     k: usize,
     scope: &Scope<'_>,
 ) -> Result<V> {
-    let kept = cx.program.and_then(|program| {
-        let sub = program.subs[k].as_ref()?;
-        let kept = program.kept.as_ref()?;
-        sub.imports.is_empty().then(|| &kept[k])
+    let program = cx.program.filter(|program| {
+        let sub = program.subs[k].as_ref();
+        sub.is_some_and(|sub| sub.imports.is_empty())
     });
-    let answer = if let Some(answer) = kept.and_then(OnceCell::get) {
-        answer.clone()
-    } else {
-        let answer = match kind {
+    let kept = program.and_then(|program| Some((program, program.kept.as_ref()?)));
+    let find = || {
+        Ok(match kind {
             SubqueryKind::Exists | SubqueryKind::Predicate => {
                 V::Bool(count(cx, k, scope, "EXISTS")? > 0)
             }
             SubqueryKind::Count => V::Int(count(cx, k, scope, "COUNT")?),
             SubqueryKind::Comprehension => collect(cx, k, scope)?,
-        };
-        if let Some(kept) = kept {
-            kept.get_or_init(|| answer.clone());
-        }
-        answer
+        })
+    };
+    let answer = match kept {
+        Some((program, kept)) => kept_or(program, kept, k, find)?,
+        None => find()?,
     };
     if let Some(program) = cx.program
         && let (Some(trace), Some(sub)) = (&program.trace, &program.subs[k])
