@@ -373,7 +373,12 @@ impl<'g> Compiler<'g> {
     }
 
     /// Compiles the next shape.
-    fn compile(&mut self, Ordered { node, cycle }: &Ordered) -> Result<Shape> {
+    fn compile(&mut self, shape: &Ordered) -> Result<Shape> {
+        let Ordered {
+            node,
+            siblings,
+            cycle,
+        } = shape;
         let g = self.g;
         self.check_kind(node)?;
         let deactivated = match self.one(node, DEACTIVATED)? {
@@ -434,7 +439,7 @@ impl<'g> Compiler<'g> {
             can_fail: false,
         };
         if used {
-            shape.constraints = self.constraints(node, entry, value)?;
+            shape.constraints = self.constraints(node, siblings, entry, value)?;
             self.queries(&mut shape)?;
         }
         Ok(shape)

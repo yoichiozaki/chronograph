@@ -3,7 +3,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::recursion::siblings;
 use super::{
     Bound, Compiler, Constraint, KIND_BLANK, KIND_IRI, KIND_LITERAL, ShapeId, invalid, iri,
     is_resource, literal_parts,
@@ -102,6 +101,7 @@ impl Compiler<'_> {
     pub(super) fn constraints(
         &mut self,
         node: &Arc<str>,
+        siblings: &[Arc<str>],
         entry: u32,
         value: u32,
     ) -> Result<Vec<Constraint>> {
@@ -223,7 +223,7 @@ impl Compiler<'_> {
         for s in g.objects(node, PROPERTY) {
             out.push(Constraint::Property(self.refer(node, PROPERTY, &s, value)?));
         }
-        self.qualified(node, value, &mut out)?;
+        self.qualified(node, siblings, value, &mut out)?;
         let mut ignored = Vec::new();
         if let Some(list) = self.one(node, IGNORED_PROPERTIES)? {
             for p in self.list(node, &list)? {
@@ -256,7 +256,13 @@ impl Compiler<'_> {
     }
 
     /// `sh:qualifiedValueShape` with `sh:qualifiedMinCount` and/or `sh:qualifiedMaxCount`.
-    fn qualified(&mut self, node: &Arc<str>, value: u32, out: &mut Vec<Constraint>) -> Result<()> {
+    fn qualified(
+        &mut self,
+        node: &Arc<str>,
+        siblings: &[Arc<str>],
+        value: u32,
+        out: &mut Vec<Constraint>,
+    ) -> Result<()> {
         let min = match self.one(node, QUALIFIED_MIN_COUNT)? {
             Some(v) => Some(count(node, QUALIFIED_MIN_COUNT, &v)?),
             None => None,
@@ -272,7 +278,7 @@ impl Compiler<'_> {
             return Ok(());
         };
         let mut sibling_ids = Vec::new();
-        for s in &self.g.sorted(siblings(self.g, node)) {
+        for s in &self.g.sorted(siblings.iter().cloned()) {
             sibling_ids.push(self.refer(node, QUALIFIED_VALUE_SHAPE, s, value)?);
         }
         let shape = self.refer(node, QUALIFIED_VALUE_SHAPE, &shape, value)?;
