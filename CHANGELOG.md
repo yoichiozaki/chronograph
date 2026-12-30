@@ -1461,6 +1461,9 @@ defaults; the stubs of both versions were compared.
 - **Damage in one place costs nothing that is intact in another**: a wrong bit in the last bytes of a pack does not hide its commits, a repository that is open
   finds the intact copy of a commit in a pack that somebody has written since, and a directory in the place of a file is named by the error at once, and is no error
   if a pack has the commit (#985).
+- **Locks of killed processes, on Linux**: a process that was killed in the moment in which it took a lock left one without a holder, which
+  nobody could take over. The holder is in the file now before the lock is there. The help of a command into a pipe that closes ends with
+  status 0, and `verify --commit REF --unreachable` is an error of usage also if there is no such ref (#994).
 - **Algorithms, fourth check**: when memory runs out, `simple_cycles`, `all_topological_sorts`, matrices, products, line graphs,
   complements and generators raise `LimitExceededError` instead of ending the process; in Rust, `simple_cycles` returns a `Result`.
   `weisfeiler_lehman_subgraph_hashes`, `biconnected_components` and the first question about a whole version, which puts its nodes in
