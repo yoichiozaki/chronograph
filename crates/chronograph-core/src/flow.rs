@@ -47,15 +47,15 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::cancel::{self, Ticker};
-use crate::diff::{ValueChange, changed_values, compose};
+use crate::diff::{ValueChange, changed_values, compose, first_loss};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot, bucket_find};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec};
 use crate::slots::Numbers;
-use crate::sssp::{UpdateMode, UpdatePolicy, first_loss};
+use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::{Handle, NamesView};
-use crate::version::{VersionId, VersionMeta, descendant_path};
+use crate::version::{VersionId, VersionMeta};
 
 /// Net flows from one node to its neighbors, sorted by neighbor handle, all nonzero.
 type FlowBucket = Arc<[(Handle, i128)]>;
@@ -511,21 +511,12 @@ impl<'a> Solver<'a> {
         }
         // Collected from `end` back to `start`: for a forward search that is the reversed path;
         // for a backward search it is already in arc direction (end → ... → start).
-        let mut path: Vec<(Handle, u64)> = Vec::with_capacity(nodes.len());
         if forward {
             nodes.reverse();
             caps.reverse();
-            path.push((nodes[0], 0));
-            for (i, &n) in nodes.iter().enumerate().skip(1) {
-                path.push((n, caps[i - 1]));
-            }
-        } else {
-            path.push((nodes[0], 0));
-            for (i, &n) in nodes.iter().enumerate().skip(1) {
-                path.push((n, caps[i - 1]));
-            }
         }
-        Ok(Some(path))
+        let into = std::iter::once(0).chain(caps);
+        Ok(Some(nodes.into_iter().zip(into).collect()))
     }
 
     /// Whether the previous flow stays feasible under `reductions` (no pair carries more than its
@@ -844,17 +835,9 @@ impl MaxFlow {
     /// removed; reductions are handled as described by the index's [`UpdatePolicy`].
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let state = target.state();
         if !state.contains(self.inner.source) {
             return Err(Error::SourceMissing(self.source().to_string()));
@@ -1202,4 +1185,35 @@ impl MaxFlow {
 /// Builds a [`MaxFlow`] index with the conservative policy (same as [`MaxFlow::build`]).
 pub fn max_flow(snapshot: &Snapshot, source: &str, sink: &str) -> Result<MaxFlow> {
     MaxFlow::build(snapshot, source, sink)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Graph;
+
+    #[test]
+    fn a_path_is_told_in_the_direction_of_its_arcs_whichever_end_it_starts_at() {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b", "c", "d"]).unwrap();
+        g.add_edges([("a", "b", 5), ("b", "c", 3), ("c", "d", 9)])
+            .unwrap();
+        let view = g.commit("path");
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|id| view.resolve(id).unwrap());
+        let empty = PVec::new();
+        let stats = FlowStats::new(UpdateMode::Build);
+        let mut solver = Solver::new(&view, (a, d), &empty, &[], stats, u64::MAX);
+        let path = vec![(a, 0), (b, 5), (c, 3), (d, 9)];
+        for (start, forward, end) in [(a, true, d), (d, false, a)] {
+            let found = solver.find_path(start, forward, |h| h == end);
+            assert_eq!(found.ok().flatten().as_ref(), Some(&path), "{forward}");
+        }
+        assert_eq!(solver.augment(&path, i128::MAX), 3);
+        // The other way round, only what flows by now can be taken back.
+        let path = vec![(c, 0), (b, 0), (a, 0)];
+        for (start, forward, end) in [(c, true, a), (a, false, c)] {
+            let found = solver.find_path(start, forward, |h| h == end);
+            assert_eq!(found.ok().flatten().as_ref(), Some(&path), "{forward}");
+        }
+    }
 }

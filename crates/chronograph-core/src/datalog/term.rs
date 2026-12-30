@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
 use crate::cancel;
+use crate::fnv;
 use crate::pvec::{CopyStats, PVec};
 
 use super::tree::Tree;
@@ -344,13 +345,11 @@ struct Hasher(u64);
 
 impl Hasher {
     fn new() -> Self {
-        Hasher(0xcbf2_9ce4_8422_2325)
+        Hasher(fnv::EMPTY)
     }
 
     fn bytes(&mut self, data: &[u8]) {
-        for &b in data {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        self.0 = fnv::extend(self.0, data);
     }
 
     fn tag(&mut self, t: u8) {
@@ -670,6 +669,14 @@ impl Dict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashes_decide_how_trees_look_and_never_change() {
+        assert_eq!(hash_str("ada"), 0x93e5_afbb_f7b5_9d31);
+        let mut h = Hasher::new();
+        h.value(&vec![Value::Int(-1), Value::from("ada"), Value::Float(0.5)].into());
+        assert_eq!(h.finish(), 0x78d9_5fac_1134_3ce2);
+    }
 
     #[test]
     fn unused_label_ids_form_one_range_below_the_last_label() {

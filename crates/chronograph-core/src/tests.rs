@@ -1,6 +1,6 @@
 //! Internal tests that need access to private storage (pointer identity, lineage metadata).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 use crate::graph::Snapshot;
@@ -1660,6 +1660,81 @@ fn encoding_searches_for_both_endpoints_but_digest_uses_names() {
         assert_eq!(take(&ENDPOINT_SEARCHES), 0);
         assert_eq!(decoded.to_bytes(), bytes);
     }
+}
+
+#[test]
+fn a_batch_of_edges_fails_at_the_first_wrong_edge_as_it_was_given() {
+    const IDS: [&str; 6] = ["a", "b", "c", "d", "e", "gone"];
+    let mut state = 7u64;
+    let mut below = |n: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) % n
+    };
+    let (mut done, mut refused) = (0, [0; 4]);
+    for round in 0..3000 {
+        let directed = round % 2 == 0;
+        let key = |(u, v): (&'static str, &'static str)| {
+            if directed || u <= v { (u, v) } else { (v, u) }
+        };
+        let mut pair = || (IDS[below(6) as usize], IDS[below(6) as usize]);
+        let mut model = BTreeSet::new();
+        let mut g = Graph::new(directed);
+        g.add_nodes(&IDS[..5]).unwrap();
+        // Every fifth graph has no edges.
+        for _ in 0..(round % 5) * 4 {
+            let (u, v) = pair();
+            if u != "gone" && v != "gone" && model.insert(key((u, v))) {
+                g.add_edge(u, v, 1).unwrap();
+            }
+        }
+        let base = g.commit("base");
+        let batch: Vec<_> = (0..round % 4 + 1).map(|_| pair()).collect();
+        for adds in [true, false] {
+            let mut seen = BTreeSet::new();
+            let expected = batch.iter().try_for_each(|&(u, v)| {
+                if let Some(end) = [u, v].into_iter().find(|&end| end == "gone") {
+                    refused[0] += 1;
+                    return Err(Error::NodeNotFound(end.into()));
+                }
+                if model.contains(&key((u, v))) == adds {
+                    let error = if adds {
+                        Error::EdgeExists
+                    } else {
+                        Error::EdgeNotFound
+                    };
+                    refused[1 + usize::from(adds)] += 1;
+                    return Err(error(u.into(), v.into()));
+                }
+                if !seen.insert(key((u, v))) {
+                    refused[3] += 1;
+                    return Err(Error::DuplicateEdge(u.into(), v.into()));
+                }
+                Ok(())
+            });
+            let weighted = batch.iter().map(|&(u, v)| (u, v, 2));
+            let mut h = base.branch();
+            if adds {
+                assert_eq!(h.add_edges(weighted), expected, "{batch:?}");
+            } else {
+                assert_eq!(h.set_weights(weighted), expected, "{batch:?}");
+                assert_eq!(h.remove_edges(batch.iter().copied()), expected, "{batch:?}");
+            }
+            let changed = if expected.is_ok() { batch.len() } else { 0 };
+            done += changed;
+            let count = if adds {
+                model.len() + changed
+            } else {
+                model.len() - changed
+            };
+            assert_eq!(h.edge_count(), count);
+        }
+    }
+    assert!(
+        done > 100 && refused.iter().all(|&n| n > 100),
+        "{done} {refused:?}"
+    );
 }
 
 #[test]

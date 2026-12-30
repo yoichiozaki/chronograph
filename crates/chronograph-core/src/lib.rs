@@ -82,6 +82,7 @@ mod dsu;
 mod error;
 mod extension;
 mod flow;
+mod fnv;
 mod graph;
 pub mod incremental;
 mod lookup;

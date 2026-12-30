@@ -95,7 +95,7 @@ use crate::graph::{GraphState, Snapshot};
 use crate::order::end_ids;
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::NamesView;
-use crate::version::{VersionId, VersionMeta, descendant_path};
+use crate::version::{VersionId, VersionMeta};
 
 use keys::{MatchKey, Order, Part, Values};
 use search::{Changed, Rows, Search, Side, Stop, Work};
@@ -789,17 +789,9 @@ impl StandingQuery {
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let inner = &self.inner;
         let me = &inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let query = &inner.query;
         let changed = changed(me, target, &path, &query.reads);
         let mut stats = StandingStats::new(UpdateMode::Incremental);

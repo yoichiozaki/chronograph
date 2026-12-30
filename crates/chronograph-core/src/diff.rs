@@ -6,7 +6,8 @@
 //! never touched the key. Cost: `O(P + K log K)` where `P` is the number of delta entries on
 //! both paths and `K` the number of reported changes (output sorting). No graph is scanned.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+use crate::order::end_ids;
 use crate::pvec::{PVec, Slot};
 use crate::symbols::Handle;
 use crate::version::{
@@ -262,6 +264,35 @@ pub(crate) fn changed_values<S: Slot, T: PartialEq>(
     Ok(out)
 }
 
+/// An element of two sorted lists, see [`join`].
+enum Joined<A, B> {
+    Left(A),
+    Right(B),
+    Both(A, B),
+}
+
+/// Walks two lists once that are sorted by `order` and without duplicates, and pairs up what is
+/// equal. Compares once for each step.
+fn join<A, B>(
+    a: impl IntoIterator<Item = A>,
+    b: impl IntoIterator<Item = B>,
+    order: impl Fn(&A, &B) -> Ordering,
+) -> impl Iterator<Item = Joined<A, B>> {
+    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
+    std::iter::from_fn(move || {
+        let order = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) => order(x, y),
+            (_, None) => Ordering::Less,
+            (None, _) => Ordering::Greater,
+        };
+        match order {
+            Ordering::Less => a.next().map(Joined::Left),
+            Ordering::Greater => b.next().map(Joined::Right),
+            Ordering::Equal => a.next().zip(b.next()).map(|(x, y)| Joined::Both(x, y)),
+        }
+    })
+}
+
 /// Walks both change sets once, in the order of their keys, and hands on what is left of them together.
 fn merge_entries<K: Ord, V: PartialEq>(
     first: BTreeMap<K, (V, V)>,
@@ -269,24 +300,12 @@ fn merge_entries<K: Ord, V: PartialEq>(
     mismatch: impl Fn(&K, &V, &V) -> String,
     mut emit: impl FnMut(K, (V, V)),
 ) -> Result<()> {
-    use std::cmp::Ordering;
     let ticker = Ticker::new();
-    let mut a = first.into_iter().peekable();
-    let mut b = second.into_iter().peekable();
-    loop {
-        let order = match (a.peek(), b.peek()) {
-            (Some(x), Some(y)) => x.0.cmp(&y.0),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => break,
-        };
+    for entry in join(first, second, |x, y| x.0.cmp(&y.0)) {
         ticker.tick();
-        let (key, span) = match order {
-            Ordering::Less => a.next().unwrap(),
-            Ordering::Greater => b.next().unwrap(),
-            Ordering::Equal => {
-                let (key, (start, held)) = a.next().unwrap();
-                let (_, (expected, end)) = b.next().unwrap();
+        let (key, span) = match entry {
+            Joined::Left(change) | Joined::Right(change) => change,
+            Joined::Both((key, (start, held)), (_, (expected, end))) => {
                 if held != expected {
                     return Err(Error::IncompatibleDiffs(mismatch(&key, &held, &expected)));
                 }
@@ -426,10 +445,10 @@ fn entries(d: &GraphDiff, directed: bool, multigraph: bool) -> Result<Entries> {
     })
 }
 
-type NodeSide = HashMap<Handle, (bool, bool)>;
-type EdgeSide = HashMap<(Handle, Handle), (Option<u64>, Option<u64>)>;
-type NodeAttrSide = HashMap<(Handle, Arc<str>), AttrSpan>;
-type EdgeAttrSide = HashMap<((Handle, Handle), Arc<str>), AttrSpan>;
+pub(crate) type NodeSide = HashMap<Handle, (bool, bool)>;
+pub(crate) type EdgeSide = HashMap<(Handle, Handle), (Option<u64>, Option<u64>)>;
+pub(crate) type NodeAttrSide = HashMap<(Handle, Arc<str>), AttrSpan>;
+pub(crate) type EdgeAttrSide = HashMap<((Handle, Handle), Arc<str>), AttrSpan>;
 /// Net change of one edge: `((u, v), before, after)`.
 type EdgeNet = ((Handle, Handle), Option<u64>, Option<u64>);
 
@@ -469,59 +488,153 @@ impl Composed {
 /// Composes commit deltas along a path into first-before / last-after pairs per node and edge
 /// (the structural part, which the incremental indexes need).
 pub(crate) fn compose(path: &[&VersionMeta]) -> (NodeSide, EdgeSide) {
-    let c = compose_parts(path, false);
-    (c.nodes, c.edges)
-}
-
-/// [`compose`] including attribute changes.
-pub(crate) fn compose_all(path: &[&VersionMeta]) -> Composed {
-    compose_parts(path, true)
-}
-
-fn compose_parts(path: &[&VersionMeta], attributes: bool) -> Composed {
     let ticker = Ticker::new();
-    let mut out = Composed::default();
+    let (mut nodes, mut edges) = (NodeSide::new(), EdgeSide::new());
     for meta in path {
         for c in meta.delta.nodes.iter() {
             ticker.tick();
-            out.nodes
+            nodes
                 .entry(c.node)
                 .and_modify(|e| e.1 = c.after)
                 .or_insert((c.before, c.after));
         }
         for c in meta.delta.edges.iter() {
             ticker.tick();
-            out.edges
+            edges
                 .entry((c.u, c.v))
                 .and_modify(|e| e.1 = c.after)
                 .or_insert((c.before, c.after));
         }
-        if !attributes {
-            continue;
-        }
+    }
+    (nodes, edges)
+}
+
+/// The same for the attributes of nodes and edges.
+pub(crate) fn compose_attrs(path: &[&VersionMeta]) -> (NodeAttrSide, EdgeAttrSide) {
+    let ticker = Ticker::new();
+    let (mut nodes, mut edges) = (NodeAttrSide::new(), EdgeAttrSide::new());
+    for meta in path {
         for c in meta.delta.node_attrs().iter() {
             ticker.tick();
-            match out.node_attrs.get_mut(&(c.node, c.key.clone())) {
-                Some(e) => e.1 = c.after.clone(),
-                None => {
-                    out.node_attrs
-                        .insert((c.node, c.key.clone()), (c.before.clone(), c.after.clone()));
-                }
-            }
+            extend_attr(&mut nodes, (c.node, c.key.clone()), &c.before, &c.after);
         }
         for c in meta.delta.edge_attrs().iter() {
             ticker.tick();
             let key = ((c.u, c.v), c.key.clone());
-            match out.edge_attrs.get_mut(&key) {
-                Some(e) => e.1 = c.after.clone(),
-                None => {
-                    out.edge_attrs
-                        .insert(key, (c.before.clone(), c.after.clone()));
-                }
+            extend_attr(&mut edges, key, &c.before, &c.after);
+        }
+    }
+    (nodes, edges)
+}
+
+fn extend_attr<K: Eq + Hash>(
+    side: &mut HashMap<K, AttrSpan>,
+    key: K,
+    before: &Option<Value>,
+    after: &Option<Value>,
+) {
+    match side.get_mut(&key) {
+        Some(span) => span.1 = after.clone(),
+        None => {
+            side.insert(key, (before.clone(), after.clone()));
+        }
+    }
+}
+
+/// [`compose`] and [`compose_attrs`] together.
+pub(crate) fn compose_all(path: &[&VersionMeta]) -> Composed {
+    let (nodes, edges) = compose(path);
+    let (node_attrs, edge_attrs) = compose_attrs(path);
+    Composed {
+        nodes,
+        edges,
+        node_attrs,
+        edge_attrs,
+    }
+}
+
+/// Classification of the commits between two versions for insertion-only algorithms.
+pub(crate) struct PathChanges {
+    /// Changed edge keys with their final weight (insertions and non-increasing reweights),
+    /// sorted by key; empty when `reason` is set.
+    pub(crate) arcs: BTreeMap<(Handle, Handle), u64>,
+    /// Nodes added on the path (in path order, deduplicated).
+    pub(crate) added_nodes: Vec<Handle>,
+    /// Distinct changed logical edges of any kind.
+    pub(crate) changed_edges: u64,
+    /// First unsupported change, if any (see [`first_loss`]).
+    pub(crate) reason: Option<String>,
+}
+
+/// The change that a conservative update cannot follow in the commit `meta` on the way to `target`,
+/// as a rebuild reason: the removed node with the smallest ID, or else the smallest edge that was
+/// removed or whose weight changed in a way that `worse` holds for, `change` being its name.
+pub(crate) fn first_loss(
+    meta: &VersionMeta,
+    target: &Snapshot,
+    worse: impl Fn(u64, u64) -> bool,
+    [what, change]: [&str; 2],
+) -> Option<String> {
+    let (names, directed) = (target.names(), target.is_directed());
+    let removed = meta.delta.nodes.iter().filter(|c| c.before && !c.after);
+    if let Some(node) = removed.map(|c| names.get(c.node)).min() {
+        return Some(format!("node {node:?} removed in version {}", meta.id()));
+    }
+    let lost = meta.delta.edges.iter().filter_map(|c| {
+        let before = c.before?;
+        if c.after.is_some_and(|after| !worse(before, after)) {
+            return None;
+        }
+        Some((end_ids(&names, directed, (c.u, c.v)), before, c.after))
+    });
+    lost.min().map(|((u, v), before, after)| match after {
+        None => format!("edge ({u:?}, {v:?}) removed in version {}", meta.id()),
+        Some(after) => format!(
+            "{what} of edge ({u:?}, {v:?}) {change} from {before} to {after} in version {}",
+            meta.id()
+        ),
+    })
+}
+
+/// Scans the path once. `weights_matter = false` treats reweights as irrelevant (connectivity).
+pub(crate) fn classify(
+    path: &[&VersionMeta],
+    target: &Snapshot,
+    weights_matter: bool,
+) -> PathChanges {
+    let mut arcs = BTreeMap::new();
+    let mut all = HashSet::new();
+    let mut added_nodes = Vec::new();
+    let mut seen_nodes = HashSet::new();
+    let mut reason: Option<String> = None;
+    for meta in path {
+        if reason.is_none() {
+            let heavier = |before, after| weights_matter && after > before;
+            reason = first_loss(meta, target, heavier, ["weight", "increased"]);
+        }
+        for c in meta.delta.nodes.iter() {
+            if !c.before && c.after && seen_nodes.insert(c.node) {
+                added_nodes.push(c.node);
+            }
+        }
+        for c in meta.delta.edges.iter() {
+            all.insert((c.u, c.v));
+            if let Some(after) = c.after
+                && (c.before.is_none() || weights_matter)
+            {
+                arcs.insert((c.u, c.v), after);
             }
         }
     }
-    out
+    if reason.is_some() {
+        arcs.clear();
+    }
+    PathChanges {
+        arcs,
+        added_nodes,
+        changed_edges: all.len() as u64,
+        reason,
+    }
 }
 
 /// Keys whose values differ between two sides composed from a common ancestor, as
@@ -630,113 +743,46 @@ pub fn diff_by_content(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
         });
     }
     let mut d = GraphDiff::default();
-    let (a, b) = (old.nodes(), new.nodes());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
+    for node in join(old.nodes(), new.nodes(), Ord::cmp) {
         ticker.tick();
-        match (a.get(i), b.get(j)) {
-            (Some(x), Some(y)) if x == y => {
-                i += 1;
-                j += 1;
-            }
-            (Some(x), Some(y)) if x < y => {
-                d.removed_nodes.push(x.clone());
-                i += 1;
-            }
-            (Some(x), None) => {
-                d.removed_nodes.push(x.clone());
-                i += 1;
-            }
-            (_, Some(y)) => {
-                d.added_nodes.push(y.clone());
-                j += 1;
-            }
-            (None, None) => unreachable!("loop condition"),
+        match node {
+            Joined::Left(x) => d.removed_nodes.push(x),
+            Joined::Right(y) => d.added_nodes.push(y),
+            Joined::Both(..) => {}
         }
     }
-    let (a, b) = (old.edges(), new.edges());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
+    for edge in join(old.edges(), new.edges(), |x, y| {
+        (&x.0, &x.1).cmp(&(&y.0, &y.1))
+    }) {
         ticker.tick();
-        let key = |e: &(Arc<str>, Arc<str>, u64)| (e.0.clone(), e.1.clone());
-        match (a.get(i), b.get(j)) {
-            (Some(x), Some(y)) if key(x) == key(y) => {
-                if x.2 != y.2 {
-                    d.weight_changes.push((x.0.clone(), x.1.clone(), x.2, y.2));
-                }
-                i += 1;
-                j += 1;
-            }
-            (Some(x), Some(y)) if key(x) < key(y) => {
-                d.removed_edges.push(x.clone());
-                i += 1;
-            }
-            (Some(x), None) => {
-                d.removed_edges.push(x.clone());
-                i += 1;
-            }
-            (_, Some(y)) => {
-                d.added_edges.push(y.clone());
-                j += 1;
-            }
-            (None, None) => unreachable!("loop condition"),
+        match edge {
+            Joined::Left(x) => d.removed_edges.push(x),
+            Joined::Right(y) => d.added_edges.push(y),
+            Joined::Both(x, y) if x.2 != y.2 => d.weight_changes.push((x.0, x.1, x.2, y.2)),
+            Joined::Both(..) => {}
         }
     }
     if old.has_attributes() || new.has_attributes() {
-        // Both lists are sorted by node, so a merge walk pairs them up.
-        let (a, b) = (old.nodes_with_attrs(), new.nodes_with_attrs());
         let empty = Attrs::new();
-        let (mut i, mut j) = (0, 0);
-        while i < a.len() || j < b.len() {
+        let (a, b) = (old.nodes_with_attrs(), new.nodes_with_attrs());
+        for node in join(&a, &b, |x, y| x.0.cmp(&y.0)) {
             ticker.tick();
-            let (node, before, after) = match (a.get(i), b.get(j)) {
-                (Some(x), Some(y)) if x.0 == y.0 => {
-                    i += 1;
-                    j += 1;
-                    (&x.0, &*x.1, &*y.1)
-                }
-                (Some(x), Some(y)) if x.0 < y.0 => {
-                    i += 1;
-                    (&x.0, &*x.1, &empty)
-                }
-                (Some(x), None) => {
-                    i += 1;
-                    (&x.0, &*x.1, &empty)
-                }
-                (_, Some(y)) => {
-                    j += 1;
-                    (&y.0, &empty, &*y.1)
-                }
-                (None, None) => unreachable!("loop condition"),
+            let (node, before, after) = match node {
+                Joined::Left(x) => (&x.0, &*x.1, &empty),
+                Joined::Right(y) => (&y.0, &empty, &*y.1),
+                Joined::Both(x, y) => (&x.0, &*x.1, &*y.1),
             };
             for (k, x, y) in map_changes(before, after) {
                 d.node_attr_changes.push((node.clone(), k, x, y));
             }
         }
         let (a, b) = (old.edges_with_attrs(), new.edges_with_attrs());
-        let (mut i, mut j) = (0, 0);
-        while i < a.len() || j < b.len() {
+        for edge in join(&a, &b, |x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1))) {
             ticker.tick();
-            let key = |e: &crate::graph::AttributedEdge| (e.0.clone(), e.1.clone());
-            let (edge, before, after) = match (a.get(i), b.get(j)) {
-                (Some(x), Some(y)) if key(x) == key(y) => {
-                    i += 1;
-                    j += 1;
-                    (key(x), &*x.3, &*y.3)
-                }
-                (Some(x), Some(y)) if key(x) < key(y) => {
-                    i += 1;
-                    (key(x), &*x.3, &empty)
-                }
-                (Some(x), None) => {
-                    i += 1;
-                    (key(x), &*x.3, &empty)
-                }
-                (_, Some(y)) => {
-                    j += 1;
-                    (key(y), &empty, &*y.3)
-                }
-                (None, None) => unreachable!("loop condition"),
+            let (edge, before, after) = match edge {
+                Joined::Left(x) => (x, &*x.3, &empty),
+                Joined::Right(y) => (y, &empty, &*y.3),
+                Joined::Both(x, y) => (x, &*x.3, &*y.3),
             };
             for (k, x, y) in map_changes(before, after) {
                 d.edge_attr_changes
@@ -750,31 +796,17 @@ pub fn diff_by_content(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
 /// The keys whose values differ between two attribute maps, in key order.
 fn map_changes(a: &Attrs, b: &Attrs) -> Vec<(Arc<str>, Option<Value>, Option<Value>)> {
     let mut out = Vec::new();
-    let (mut x, mut y) = (a.iter().peekable(), b.iter().peekable());
-    loop {
-        match (x.peek(), y.peek()) {
-            (Some((ka, va)), Some((kb, vb))) if ka == kb => {
-                if va != vb {
-                    out.push(((*ka).clone(), Some((*va).clone()), Some((*vb).clone())));
-                }
-                x.next();
-                y.next();
+    for entry in join(a, b, |x, y| x.0.cmp(y.0)) {
+        match entry {
+            Joined::Left((k, x)) => out.push((k.clone(), Some(x.clone()), None)),
+            Joined::Right((k, y)) => out.push((k.clone(), None, Some(y.clone()))),
+            Joined::Both((k, x), (_, y)) if x != y => {
+                out.push((k.clone(), Some(x.clone()), Some(y.clone())));
             }
-            (Some((ka, va)), Some((kb, _))) if ka < kb => {
-                out.push(((*ka).clone(), Some((*va).clone()), None));
-                x.next();
-            }
-            (Some((ka, va)), None) => {
-                out.push(((*ka).clone(), Some((*va).clone()), None));
-                x.next();
-            }
-            (_, Some((kb, vb))) => {
-                out.push(((*kb).clone(), None, Some((*vb).clone())));
-                y.next();
-            }
-            (None, None) => return out,
+            Joined::Both(..) => {}
         }
     }
+    out
 }
 
 /// Net changes made on the `theirs` side since its lowest common ancestor with `ours`
@@ -935,7 +967,6 @@ mod tests {
     #[test]
     fn sorted_inverse_merge_is_linear() {
         use std::cell::Cell;
-        use std::cmp::Ordering;
 
         #[derive(Eq, PartialEq)]
         struct Key(usize);
