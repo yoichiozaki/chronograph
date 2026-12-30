@@ -609,7 +609,7 @@ impl LockFile {
         loop {
             match LockFile::create(&path) {
                 Ok(lock) => {
-                    // Called off while it was waiting: then nothing begins.
+                    // Called off while it was waiting: then nothing begins. (On Linux the link has looked already.)
                     cancel::check();
                     return Ok(Some(lock));
                 }

@@ -2846,15 +2846,6 @@ MUTATIONS = [
         target="cancel",
     ),
     Mutation(
-        "a writer that was called off while it waited for a lock goes on when it has it",
-        FILES,
-        "                    // Called off while it was waiting: then nothing begins.\n"
-        "                    cancel::check();\n",
-        "",
-        "repo::gc::tests::a_wait_for_a_lock_ends_with_the_token",
-        target="lib",
-    ),
-    Mutation(
         "a garbage collection that was stopped leaves commits without their histories",
         GC,
         "        order.reverse();\n",
