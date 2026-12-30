@@ -47,7 +47,7 @@ use super::files::{
 };
 use super::object::{links_in, read_header};
 use super::objects::{cyclic, oldest_first};
-use super::pack::{Pack, copies_in};
+use super::pack::{Pack, copies_in, is_in_another};
 use super::{CommitId, MARKER, Repository};
 use crate::cancel::poll;
 use crate::error::{Error, Result};
@@ -536,7 +536,10 @@ impl Repository {
     ) -> Result<()> {
         step("gc: rewrite");
         let stay = pack.oldest_first().into_iter();
-        let stay: Vec<_> = stay.filter(|entry| kept.contains(&entry.id)).collect();
+        let packs = self.current_packs()?;
+        let stay: Vec<_> = stay
+            .filter(|entry| kept.contains(&entry.id) && !is_in_another(&packs, pack, *entry))
+            .collect();
         if !stay.is_empty() {
             self.write_pack(
                 || Ok(()),

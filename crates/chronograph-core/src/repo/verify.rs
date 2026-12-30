@@ -26,7 +26,7 @@ use super::files::{
 use super::gc::step;
 use super::object::{check_object, encode_object, known_id, sha256};
 use super::objects::{Stored, cyclic, oldest_first, unless_gone};
-use super::pack::{Pack, copies_in, is_damage};
+use super::pack::{Pack, copies_in, is_damage, is_in_another};
 use super::{COLLECTED_ATTEMPTS, CommitId, Links, MAX_BATCH, Remote, Repository};
 use crate::cancel;
 use crate::codec::invalid;
@@ -506,6 +506,9 @@ impl Repository {
             || Ok(()),
             |new| {
                 for entry in pack.oldest_first() {
+                    if is_in_another(&packs, pack, entry) {
+                        continue;
+                    }
                     let bytes = match pack.read(entry) {
                         Ok(bytes) if sha256(&bytes) == entry.id.0 => bytes,
                         _ if self.read_checked(entry.id).is_ok() => continue,

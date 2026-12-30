@@ -150,6 +150,9 @@ else:
 [Constellation](constellation.md) runs like this in a browser, with tens of thousands of events per
 second.
 
+If you publish every event to a repository instead, each is a file there: run `repo.pack()` from time to
+time, for example with `repo.gc()` ([packs for long histories](semantics.md#packs-for-long-histories)).
+
 ## Distances to a destination (reverse index)
 
 For "how far is every node from the airport" in a directed graph, index the reversed direction

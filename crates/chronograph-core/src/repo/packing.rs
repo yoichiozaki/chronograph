@@ -14,11 +14,11 @@ use std::fs;
 use std::io;
 use std::time::{Duration, SystemTime};
 
-use super::files::{LockFile, deleting, io_error, no_directory, read_retrying, retrying};
+use super::files::{LockFile, deleting, io_error, no_directory, read_retrying, retrying, sync_dir};
 use super::gc::{Held, is_young, observe, step, time_and_size};
 use super::object::{links_in, read_header, sha256};
 use super::objects::{cyclic, oldest_first};
-use super::pack::{Entry, Pack, is_damage};
+use super::pack::{Entry, Pack, copies_in, is_damage};
 use super::{CommitId, Repository};
 use crate::cancel::Aside;
 use crate::error::Result;
@@ -75,7 +75,8 @@ pub struct PackReport {
 
 /// The packs to join when `files` objects are packed: so many that every one that stays holds more objects
 /// than all smaller ones together. Then every pack is more than twice as large as the next but one, and an
-/// object is copied only when its pack becomes at least twice as large.
+/// object is copied only when its pack becomes at least twice as large. A pack that is still there although
+/// another one has all its objects, because it could not be deleted, is joined with that one.
 fn to_join(packs: &[Pack], files: usize) -> Vec<&Pack> {
     // One that is damaged is left to a repair.
     let mut packs: Vec<&Pack> = (packs.iter())
@@ -84,7 +85,7 @@ fn to_join(packs: &[Pack], files: usize) -> Vec<&Pack> {
     packs.sort_by_key(|pack| pack.len());
     let (mut smaller, mut join) = (files, 0);
     for (i, pack) in packs.iter().enumerate() {
-        if pack.len() <= smaller {
+        if pack.len() <= smaller || packs[..i].iter().any(|small| pack.has_all_of(small)) {
             join = i + 1;
         }
         smaller += pack.len();
@@ -150,7 +151,24 @@ impl Repository {
             }
         }
         step("pack: listed");
-        self.pack_files(files, &mut Held::new(&lock))
+        let mut held = Held::new(&lock);
+        // What another one has moved and could not delete.
+        let trash = self.stored(Repository::trash_path)?;
+        let packs = self.current_packs()?;
+        if !trash.is_empty() && !packs.is_empty() {
+            sync_dir(&self.packs_dir())?;
+        }
+        for id in trash.into_keys() {
+            let packed = copies_in(&packs, id).into_iter().find(|copy| !copy.0.trash);
+            if let Some((pack, entry)) = packed
+                && pack.read_intact(entry).is_some()
+            {
+                step("pack: delete");
+                held.check()?;
+                self.delete_trash(id, entry.time())?;
+            }
+        }
+        self.pack_files(files, &mut held)
     }
 
     /// Joins packs if there are too many and nobody holds the lock. If that fails, all is as well as before.
@@ -218,7 +236,7 @@ impl Repository {
                 for pack in &joined {
                     step("pack: delete");
                     held.check()?;
-                    // One that Windows does not delete now is joined again the next time.
+                    // One that Windows does not delete now is joined with the new one the next time.
                     if deleting(&pack.path, || fs::remove_file(&pack.path)).is_ok() {
                         observe(false, &pack.path);
                     }
@@ -317,7 +335,14 @@ impl Repository {
         }
         observe(true, &to);
         step("pack: moved");
-        if time_and_size(&to)?.is_some_and(|(now, _)| now != time) {
+        self.delete_trash(id, time)
+    }
+
+    /// Deletes the file of object `id` in the trash, which is in a pack by now with `time`.
+    fn delete_trash(&self, id: CommitId, time: SystemTime) -> Result<()> {
+        let _finish = Aside::new();
+        let to = self.trash_path(id);
+        if time_and_size(&to)?.is_some_and(|(now, _)| now > time) {
             self.touch(id)?;
         }
         step("pack: compared");
@@ -333,6 +358,7 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::path::PathBuf;
 
     use super::super::gc::tests::*;
     use super::*;
@@ -392,6 +418,116 @@ mod tests {
                     break;
                 }
             }
+        }
+    }
+
+    fn only_pack(repo: &Repository) -> PathBuf {
+        let packs = repo.current_packs().unwrap();
+        assert_eq!(packs.len(), 1);
+        packs[0].path.clone()
+    }
+
+    /// What is there after a file could not be deleted, because on Windows somebody has it open.
+    #[test]
+    fn what_could_not_be_deleted_is_deleted_by_the_next_run() {
+        let mut scene = Scene::new("pack-left");
+        scene.packed = true;
+        // A pack that was joined.
+        let repo = scene.repository();
+        add_files(&repo, &scene);
+        let stored = outside(&repo);
+        let old = only_pack(&repo);
+        let bytes = fs::read(&old).unwrap();
+        assert_eq!(pack(&repo).unwrap().packs, 1);
+        fs::write(&old, bytes).unwrap();
+        intact(&repo, &stored, "joined");
+        assert_eq!(collect(&repo, HOUR).removed, []);
+        let report = pack(&open(&repo)).unwrap();
+        assert_eq!((report.packed, report.joined, report.packs), (0, 2, 1));
+        intact(&repo, &stored, "joined");
+        check(&repo, "joined");
+
+        // A pack that a collection has written anew.
+        let repo = scene.repository();
+        let old = only_pack(&repo);
+        let bytes = fs::read(&old).unwrap();
+        assert_eq!(collect(&repo, Duration::ZERO).removed.len(), 2);
+        let new = only_pack(&repo);
+        fs::write(&old, bytes).unwrap();
+        assert_eq!(collect(&open(&repo), Duration::ZERO).removed.len(), 2);
+        assert_eq!(only_pack(&repo), new);
+        check(&repo, "collected");
+
+        // One that a repair has.
+        let repo = scene.repository();
+        let old = only_pack(&repo);
+        let mut bytes = fs::read(&old).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&old, &bytes).unwrap();
+        assert_eq!(repo.repair(&repo).unwrap().files.len(), 1);
+        let new = only_pack(&repo);
+        fs::write(&old, bytes).unwrap();
+        assert_eq!(open(&repo).repair(&repo).unwrap().files.len(), 1);
+        assert_eq!(only_pack(&repo), new);
+        check(&repo, "mended");
+
+        // The file of a commit that was packed, which somebody has used since.
+        scene.packed = false;
+        let repo = scene.repository();
+        let id = scene.old.commit_id();
+        let bytes = fs::read(repo.object_path(id)).unwrap();
+        assert_eq!(pack(&repo).unwrap().packed, 4);
+        fs::write(repo.trash_path(id), bytes).unwrap();
+        assert_eq!(pack(&open(&repo)).unwrap().packed, 0);
+        assert!(repo.stored(Repository::trash_path).unwrap().is_empty());
+        assert_eq!(collect(&repo, HOUR).recent, 2); // With its parent.
+        check(&repo, "packed");
+    }
+
+    /// Somebody who has the old pack open as this library does is in nobody's way. Somebody who does not
+    /// allow it to be deleted is waited for, and then the old pack stays until the next run.
+    #[test]
+    fn a_pack_that_is_open_is_deleted_as_soon_as_it_can_be() {
+        let mut scene = Scene::new("pack-open");
+        scene.packed = true;
+        let repo = scene.repository();
+        add_files(&repo, &scene);
+        let old = only_pack(&repo);
+        let reading = fs::File::open(&old).unwrap();
+        assert_eq!(pack(&repo).unwrap().packs, 1);
+        let old = only_pack(&repo);
+        let moving = fs::File::open(&old).unwrap();
+        assert_eq!(collect(&repo, Duration::ZERO).removed.len(), 6);
+        assert_ne!(only_pack(&repo), old);
+        drop((reading, moving));
+        check(&repo, "shared");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            let keep = |path: &std::path::Path| {
+                let mut options = fs::OpenOptions::new();
+                let options = options.read(true).share_mode(FILE_SHARE_READ);
+                options.open(path).unwrap()
+            };
+            let repo = scene.repository();
+            add_files(&repo, &scene);
+            let stored = outside(&repo);
+            let scanning = keep(&only_pack(&repo));
+            assert_eq!(pack(&repo).unwrap().packs, 2);
+            intact(&repo, &stored, "kept from packing");
+            drop(scanning);
+            assert_eq!(pack(&repo).unwrap().packs, 1);
+            intact(&repo, &stored, "packed");
+
+            let scanning = keep(&only_pack(&repo));
+            let options = crate::GcOptions::new().with_min_age(Duration::ZERO);
+            assert!(matches!(repo.gc(&options), Err(Error::Io { .. })));
+            intact(&repo, &stored, "kept from collecting");
+            drop(scanning);
+            assert_eq!(collect(&repo, Duration::ZERO).removed.len(), 6);
+            check(&repo, "collected");
         }
     }
 

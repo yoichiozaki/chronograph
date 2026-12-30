@@ -1378,10 +1378,13 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   reaches, and the temporary files that interrupted writers left behind. It returns a `GcReport`:
   the IDs `removed` (sorted), the `freed_bytes` of their objects, how many commits refs and
   `keep_commits` reach (`reachable`), how many others were kept for their age (`recent`) or
-  because they are in packs with little garbage (`left_in_packs`), and how many `temporary_files` were deleted. With `dry_run=True` it changes nothing and reports what it
-  would delete; both wait for writers that are at work, for at most `lock_timeout` after a temporary file
+  because they are in packs with little garbage (`left_in_packs`), and how many `temporary_files` were deleted.
+  With `dry_run=True` it changes nothing and reports what it would delete; both wait for writers that are at work, for at most `lock_timeout` after a temporary file
   has last changed. The same from a shell:
   `python -m chronograph gc PATH [--min-age SECONDS] [--keep COMMIT] [--dry-run] [--json]`.
+- **Pack, too.** Every commit that was stored alone is a file, and thousands of them make copies and collections
+  slow. Run [`pack`](#packs-for-long-histories) from time to time, for example with `gc`: nothing else does it
+  for a history that grows by a few commits at a time.
 - **What stays.** The histories of all refs and of `keep_commits` (a sequence of commit IDs; one ID
   alone raises `TypeError`) stay, with all that was merged into them, and so does every commit
   younger than `min_age_seconds`, with its history. The age of a commit counts from when it was last

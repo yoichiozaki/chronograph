@@ -2,10 +2,29 @@
 //! every commit. `docs/format.md` ("Packs") specifies them; how they are made and joined is in
 //! [`packing`](super::packing).
 //!
-//! A handle keeps the indexes of the packs that it knows, but no open files, so nothing keeps a pack from
-//! being deleted (on Windows either). The name of a pack never comes back with another content. What the handle
-//! knows is therefore right for as long as the file is there, and to say that an object is in no pack it lists
-//! the directory again.
+//! A handle keeps the indexes of the packs that it knows, but no open files. The name of a pack never comes
+//! back with another content. What the handle knows is therefore right for as long as the file is there, and
+//! to say that an object is in no pack it lists the directory again.
+//!
+//! # On Windows
+//!
+//! An open file can be renamed and deleted there only if everybody who has it open has allowed that
+//! (`FILE_SHARE_DELETE`), and a deleted one can keep its name until the last of them closes it. This is how a
+//! reader, a `pack` and a `gc` get along:
+//!
+//! - A reader opens a pack for one read at a time, with `std::fs::File`, which allows both. So it keeps
+//!   nobody from deleting the pack, and its read ends well. The next one does not find the file or is denied
+//!   it, and the reader looks for the object in the packs that there are now.
+//! - `pack`, `gc` and `repair` exclude each other by `gc.lock`. They write the new pack first, under a
+//!   random name, so no name that is still taken is in the way.
+//! - Other programs, such as a virus scanner, may not allow it. [`retrying`] waits for them. If
+//!   that is not enough, the old pack stays beside the new one. Both hold the same objects, so nobody reads
+//!   anything wrong. `pack` goes on, and the next one joins the two; `gc` and `repair` fail, and the next one
+//!   deletes the old pack without writing its objects again (see [`is_in_another`]).
+//! - A pack that `gc` has moved into the trash and cannot delete is deleted by the next `gc`. Until then it is
+//!   the last place where objects are looked for.
+//! - What is deleted and still has its name can be listed but not opened. [`Repository::list_packs`]
+//!   leaves it out.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -393,6 +412,11 @@ impl Pack {
         self.content.find(id)
     }
 
+    /// Whether it holds every object of `other`.
+    pub(super) fn has_all_of(&self, other: &Pack) -> bool {
+        other.entries().all(|entry| self.find(entry.id).is_some())
+    }
+
     /// What is wrong with its index, if anything is.
     pub(super) fn damage(&self) -> Option<&str> {
         self.content.damage.as_deref()
@@ -460,6 +484,19 @@ pub(super) fn copies_in(packs: &[Pack], id: CommitId) -> Vec<(&Pack, Entry)> {
     let mut copies: Vec<_> = copies.collect();
     copies.sort_by_key(|(pack, _)| pack.trash);
     copies
+}
+
+/// Whether one of `packs` outside of the trash, other than `pack`, holds the object that `pack` has at
+/// `entry`, intact and with no earlier time. So it is after somebody has written `pack` anew and could not
+/// delete it.
+pub(super) fn is_in_another(packs: &[Pack], pack: &Pack, entry: Entry) -> bool {
+    copies_in(packs, entry.id).into_iter().any(|(other, copy)| {
+        !other.trash
+            && other.name != pack.name
+            && other.damage().is_none()
+            && copy.time >= entry.time
+            && other.read_intact(copy).is_some()
+    })
 }
 
 /// The temporary file of a pack, deleted if its writer is stopped.
@@ -567,6 +604,8 @@ impl Repository {
                     && !is_dir
                     && stem.len() == 32
                     && let Some(trash) = [EXTENSION, "pack.trash"].iter().position(|e| *e == end)
+                    // One that is deleted can still be in the list there.
+                    && (cfg!(not(windows)) || dir.join(&*name).exists())
                 {
                     names.push((stem.to_owned(), trash == 1));
                 }
