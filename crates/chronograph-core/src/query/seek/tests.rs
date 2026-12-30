@@ -115,7 +115,12 @@ struct Writer {
     single: Vec<String>,
     values: Vec<String>,
     count: usize,
+    /// Every how many operands and conditions have a subquery that takes nothing from outside (0: none).
+    alone: usize,
 }
+
+/// See [`Writer::alone`]: a comment, so that nothing is asked of a row.
+const OWN: &str = "/*own*/";
 
 const KEYS: [&str; 3] = ["x", "x", "y"];
 const LABELS: [&str; 6] = ["L", "L", "L", "M", "M", "Rare"];
@@ -249,6 +254,9 @@ impl Writer {
     }
 
     fn operand(&mut self) -> String {
+        if self.alone > 0 && self.chance(self.alone) {
+            return self.alone(1).1;
+        }
         if self.chance(12)
             && let Some(x) = self.around_an_element()
         {
@@ -269,6 +277,66 @@ impl Writer {
             return format!("{a}.{}", self.rng.pick(&KEYS));
         }
         self.rng.pick(&OPERANDS).to_owned()
+    }
+
+    /// A subquery that takes nothing from outside, as a condition and as a value. Every `OWN` is a place for a
+    /// condition that takes something.
+    fn alone(&mut self, depth: usize) -> (String, String) {
+        let q = self.fresh();
+        let (label, key) = (self.rng.pick(&LABELS), self.rng.pick(&KEYS));
+        let x = self.rng.pick(&["0", "1", "2", "'ab'", "$list", "null"]);
+        let pattern = self
+            .rng
+            .pick(&[
+                "(?:L)",
+                "(?:L)",
+                "(?)",
+                "(?)-->()",
+                "(?)-[:T]->(:M)",
+                "()-[?]->()",
+            ])
+            .replace(":L", &format!(":{label}"))
+            .replace('?', &q);
+        let condition = match self.rng.below(12) {
+            // These raise an error for some values, maybe only after the first match.
+            0 => format!("{q}.{key} + 1 > 1"),
+            1 => format!("10 / {q}.{key} > 2"),
+            2 | 3 => format!("{q}.{key} = {x}"),
+            4 | 5 if depth > 0 => self.alone(depth - 1).0,
+            6 if depth > 0 => format!("{q}.{key} = {}", self.alone(depth - 1).1),
+            7 if !pattern.starts_with("()") => format!("EXISTS {{ ({q})--(:M) WHERE true {OWN} }}"),
+            _ => "true".to_owned(),
+        };
+        let matches = format!("MATCH {pattern} WHERE {condition} {OWN}");
+        let n = self.rng.below(4);
+        let op = self.rng.pick(&["=", "<>", "<", "<=", ">", ">="]);
+        let end = self.rng.pick(&["", "DISTINCT "]);
+        match self.rng.below(6) {
+            0 | 1 => {
+                let not = self.rng.pick(&["", "NOT "]);
+                let exists = format!("EXISTS {{ {matches} }}");
+                (format!("{not}{exists}"), exists)
+            }
+            2 | 3 => {
+                let count = format!("COUNT {{ {matches} RETURN {end}{q}.{key} AS u }}");
+                (format!("{count} {op} {n}"), count)
+            }
+            4 => {
+                let count = format!(
+                    "COUNT {{ {matches} RETURN {q}.{key} AS u UNION MATCH ({q}:M) WHERE true {OWN} \
+                     RETURN {q}.x AS u }}"
+                );
+                (format!("{count} {op} {n}"), count)
+            }
+            _ => {
+                let list = format!("[{pattern}-->() WHERE {condition} {OWN} | {q}.{key}]");
+                let list = match pattern.ends_with("->()") || pattern.ends_with("(:M)") {
+                    true => list.replacen("-->() WHERE", " WHERE", 1),
+                    false => list,
+                };
+                (format!("size({list}) {op} {n}"), list)
+            }
+        }
     }
 
     /// The checks of a pattern node; `created` leaves out what cannot be created.
@@ -361,6 +429,9 @@ impl Writer {
     }
 
     fn condition(&mut self, a: &str) -> String {
+        if self.alone > 0 && self.chance(self.alone) {
+            return self.alone(1).0;
+        }
         let key = self.rng.pick(&KEYS);
         let (x, y) = (self.operand(), self.operand());
         let label = self.rng.pick(&LABELS);
@@ -492,10 +563,7 @@ impl Writer {
             ),
             11 => format!("COUNT {{ ({a})-->(q) WHERE {} }}", self.truth("q", d)),
             12 => format!("[({a})-[t]-(q) | {}]", self.part("q", d)),
-            _ => format!(
-                "COLLECT {{ MATCH ({a})<--(q) WHERE {} RETURN q.x }}",
-                self.truth(a, d)
-            ),
+            _ => format!("[({a})<--(q) WHERE {} | q.x]", self.truth(a, d)),
         }
     }
 
@@ -597,7 +665,13 @@ impl Writer {
     }
 
     fn writing(&mut self) -> String {
+        // (What `MERGE` asks for cannot have a subquery.)
+        let alone = std::mem::take(&mut self.alone);
         let checks = self.checks(true);
+        self.alone = alone;
+        if alone > 0 && self.chance(3) {
+            return self.writing_alone(&checks);
+        }
         let (x, y) = (self.operand(), self.operand());
         let (key, label) = (self.rng.pick(&KEYS), self.rng.pick(&LABELS));
         let bound = self.node();
@@ -632,6 +706,33 @@ impl Writer {
                 };
                 self.nodes.push(var.clone());
                 format!("MERGE ({var}{checks}) {set}")
+            }
+        }
+    }
+
+    /// Clauses that change what the subqueries in them ask for.
+    fn writing_alone(&mut self, checks: &str) -> String {
+        let (key, label) = (self.rng.pick(&KEYS), self.rng.pick(&LABELS));
+        let ((_, x), (is, y)) = (self.alone(1), self.alone(1));
+        let var = self.fresh();
+        match self.rng.below(6) {
+            0 => format!("CREATE (:{label} {{{key}: {x}}})-[:T]->(:M {{x: {y}}}) "),
+            1 => format!("FOREACH (i IN [{x}, 1, {y}] | CREATE (:{label} {{{key}: i, y: {x}}})) "),
+            2 => format!(
+                "FOREACH (i IN CASE WHEN {is} THEN [1, 2] ELSE [3] END | \
+                 MERGE (m:{label} {{{key}: i}}) ON CREATE SET m.y = {x} ON MATCH SET m:M, m.x = {y}) "
+            ),
+            3 => match self.node() {
+                Some(a) => format!("SET {a}.{key} = {x} SET {a}.y = {y}, {a}:{label} "),
+                None => format!("CREATE (:{label}) CREATE (:M {{{key}: {y}}}) "),
+            },
+            i => {
+                self.nodes.push(var.clone());
+                let set = match i {
+                    4 => format!("ON CREATE SET {var}.{key} = {x} ON MATCH SET {var}.{key} = {y}"),
+                    _ => format!("ON MATCH SET {var}:{label}, {var}.{key} = {x}"),
+                };
+                format!("MERGE ({var}{checks}) {set} ")
             }
         }
     }
@@ -776,8 +877,10 @@ fn queries_with_lookups_answer_like_scans() {
             single: Vec::new(),
             values: Vec::new(),
             count: 0,
+            alone: 0,
         };
         for i in 0..25 {
+            writer.alone = if i % 3 == 0 { 6 } else { 0 };
             let text = writer.statement(false);
             // (What a limit counts is the same, too, whatever is looked up.)
             let limit = (i % 4 == 3).then(|| rng.below(80) as u64);
@@ -787,6 +890,8 @@ fn queries_with_lookups_answer_like_scans() {
                 way.run(|| answer(s, &text, &params, limit))
             });
             let expected = answers.next().unwrap();
+            // (What is not read compares nothing.)
+            assert!(!expected.contains("Syntax"), "{text}: {expected}");
             for (way, answer) in WAYS[1..].iter().zip(answers) {
                 assert_eq!(answer, expected, "seed {seed}, {way:?}, {limit:?}: {text}");
             }
@@ -830,9 +935,11 @@ fn statements_with_lookups_change_the_graph_like_scans() {
             single: Vec::new(),
             values: Vec::new(),
             count: 0,
+            alone: 0,
         };
         for i in 0..12 {
             let writes = rng.below(5) > 0;
+            writer.alone = if i % 3 == 0 { 6 } else { 0 };
             let text = writer.statement(writes);
             let mut answers = WAYS.iter().zip(&mut workspaces).map(|(way, g)| {
                 let answer = way.run(|| execute(g, &text, &params));
@@ -843,6 +950,8 @@ fn statements_with_lookups_change_the_graph_like_scans() {
                 }
             });
             let expected = answers.next().unwrap();
+            // (What is not read compares nothing.)
+            assert!(!expected.contains("Syntax"), "{text}: {expected}");
             for (way, answer) in WAYS[1..].iter().zip(answers) {
                 assert_eq!(answer, expected, "seed {seed}, {way:?}: {text}");
             }
@@ -873,6 +982,110 @@ fn statements_with_lookups_change_the_graph_like_scans() {
     assert!(
         changed > 1500 / ONE_IN && errors > 500 / ONE_IN && found > 5000 / ONE_IN,
         "{changed} changes, {errors} errors, {found} lookups"
+    );
+}
+
+/// The answer of a subquery that takes nothing from outside is kept while the graph stays as it is. It is that of the
+/// same subquery with a condition that takes something from the row, which changes nothing but is asked for every row.
+#[test]
+fn kept_answers_are_those_of_every_row() {
+    let params = params();
+    let (mut changed, mut errors, mut asked) = (0, 0, 0);
+    for seed in 1..=cases(400) {
+        let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407));
+        let state = rng.0;
+        // (One graph for the subqueries that keep their answers, and one for the others.)
+        let mut pairs = WAYS.map(|_| [0, 1].map(|_| graph(&mut Rng(state))));
+        let mut writer = Writer {
+            rng: Rng(rng.0 ^ 0x9696),
+            nodes: Vec::new(),
+            rels: Vec::new(),
+            single: Vec::new(),
+            values: Vec::new(),
+            count: 0,
+            alone: 3,
+        };
+        for i in 0..12 {
+            let writes = rng.below(4) > 0;
+            let union = rng.below(6) == 0;
+            let parts = (0..1 + usize::from(union)).map(|_| {
+                let rows = writer.rng.pick(&["[1]", "[1, 2]", "[1, 2, 3]"]);
+                let part = writer.statement(writes);
+                let part = match (union, part.rfind("RETURN")) {
+                    (true, Some(end)) => format!("{}RETURN count(*) AS c", &part[..end]),
+                    _ => part,
+                };
+                format!("UNWIND {rows} AS z {part}")
+            });
+            let parts: Vec<String> = parts.collect();
+            let kept = parts.join(writer.rng.pick(&[" UNION ", " UNION ALL "]));
+            // (Some keep an inner one's answer, or that of one beside it.)
+            let places = kept.matches(OWN).count();
+            let only = (rng.below(3) == 0 && places > 0).then(|| rng.below(places));
+            let mut every = String::new();
+            for (at, part) in kept.split(OWN).enumerate() {
+                if at > 0 && only.is_none_or(|only| only == at - 1) {
+                    every += "AND [z] IS NOT NULL";
+                }
+                every += part;
+            }
+            asked += usize::from(places > 0);
+            let max_rows = (i % 4 == 3).then(|| rng.below(80) as u64);
+            let options = QueryOptions { max_rows };
+            for (way, [with, without]) in WAYS.iter().zip(&mut pairs) {
+                let run = |g: &mut Graph, text: &str| {
+                    let answer = way.run(|| super::super::execute_with(g, text, &params, &options));
+                    match answer {
+                        Ok(r) => format!("{:?} {:?} {:?}", r.columns, r.rows, r.counters),
+                        Err(e) => format!("{e:?}"),
+                    }
+                };
+                let (a, b) = (run(with, &kept), run(without, &every));
+                // (What is not read compares nothing.)
+                assert!(!a.contains("Syntax"), "{kept}: {a}");
+                assert_eq!(a, b, "seed {seed}, {way:?}, {max_rows:?}: {kept}\n{every}");
+                changed += usize::from(writes && a.starts_with('['));
+                errors += usize::from(!a.starts_with('['));
+                if writes {
+                    continue;
+                }
+                let s = with.commit("step");
+                let expected = way.run(|| answer(&s, &every, &params, max_rows));
+                let explained = way.run(|| {
+                    let options = ExplainOptions {
+                        run: true,
+                        max_rows,
+                    };
+                    explain_with(&s, &kept, &params, &options)
+                });
+                let queried = way.run(|| answer(&s, &kept, &params, max_rows));
+                let standing = way.run(|| standing_answer(&s, &kept, &params, max_rows));
+                for found in [queried, standing] {
+                    assert_eq!(
+                        found, expected,
+                        "seed {seed}, {way:?}, {max_rows:?}: {kept}"
+                    );
+                }
+                if let Err(e) = explained {
+                    assert_eq!(format!("{e:?}"), expected, "seed {seed}, {way:?}: {kept}");
+                } else {
+                    assert!(expected.starts_with('['), "seed {seed}, {way:?}: {kept}");
+                }
+            }
+            if i % 4 == 3 {
+                let digests = pairs.each_mut().map(|pair| {
+                    let versions = pair.each_mut().map(|g| g.commit("step"));
+                    versions.map(|s| s.content_digest())
+                });
+                let first = &digests[0][0];
+                let same = digests.iter().flatten().all(|d| d == first);
+                assert!(same, "seed {seed}: {kept}");
+            }
+        }
+    }
+    assert!(
+        changed > 5000 / ONE_IN && errors > 2000 / ONE_IN && asked > 2000 / ONE_IN,
+        "{changed} changes, {errors} errors, {asked} statements with subqueries"
     );
 }
 
@@ -941,6 +1154,7 @@ fn standing_queries_with_lookups_follow_changes() {
             single: Vec::new(),
             values: Vec::new(),
             count: 0,
+            alone: 0,
         };
         let texts: Vec<(String, Option<u64>)> = (0..10)
             .map(|i| {
