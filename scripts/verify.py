@@ -66,7 +66,7 @@ PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t")
 # The version whose installed-wheel tests require these packages (requirements-test.txt installs them
 # there; docs/verification.md, "Test requirements by interpreter").
 NUMPY_PYTHON = "3.13"
-ONE_PYTHON = ("NumPy", "SciPy", "PyArrow", "Polars", "pandas")
+ONE_PYTHON = ("NumPy", "SciPy", "PyArrow", "Polars", "pandas", "DuckDB")
 # The random cases are the same in every run, so a wheel is tried with all of them on one interpreter only.
 ONE_CASE_IN_FOUR = {"CHRONOGRAPH_ONE_CASE_IN": "4"}
 # What the builds and the checks read, for the evidence fingerprint: fingerprint_inputs() adds the

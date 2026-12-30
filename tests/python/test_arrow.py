@@ -409,7 +409,7 @@ class Import(ArrowCase):
         attrs = {(u, v): a for u, v, _, a in s.edges(data=True)}
         return [attrs[ends].get("x", "not set") for ends in zip(ENDS["source"], ENDS["target"], strict=True)]
 
-    @unittest.skipUnless(has("duckdb"), "duckdb is not installed")
+    @unittest.skipUnless(has("duckdb") or REQUIRE_ARROW, "duckdb is not installed")
     def test_duckdb_relations_on_one_connection(self) -> None:
         duckdb = importlib.import_module("duckdb")
         with duckdb.connect() as connection:

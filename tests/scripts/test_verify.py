@@ -292,7 +292,7 @@ class TestRequirements(unittest.TestCase):
             installed = {name for name, test, bound in pins if test is None or holds[test](minor, int(bound))}
             for row in self.rows:
                 for package in re.findall(
-                    r"\b(NetworkX|rdflib|owlrl|pyshacl|NumPy|SciPy|PyArrow|Polars|pandas|pytest)\b", row[0]
+                    r"\b(NetworkX|rdflib|owlrl|pyshacl|NumPy|SciPy|PyArrow|Polars|pandas|DuckDB|pytest)\b", row[0]
                 ):
                     with self.subTest(version, package=package):
                         self.assertEqual(row[column] == "required", package.lower() in installed)
@@ -311,8 +311,14 @@ class TestRequirements(unittest.TestCase):
     def test_the_python_tests_skip_for_no_other_reason(self) -> None:
         reasons = set()
         for file in (REAL_ROOT / "tests" / "python").glob("*.py"):
-            skips = re.findall(r'\bskip(?:Test|If|Unless)?\((?:[^"]*, )?"([^"]+)"\)', file.read_text(encoding="utf-8"))
-            reasons.update(skips)
+            for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("skip", "skipTest", "skipIf", "skipUnless")
+                    and isinstance(node.args[-1], ast.Constant)
+                ):
+                    reasons.add(node.args[-1].value)
         self.assertGreater(len(reasons), 6)
         packages = {word.lower() for row in self.rows for word in re.findall(r"\w+", row[0])}
         listed = {reason for row in self.rows for cell in row[1:] for reason in re.findall(r"`([^`]+)`", cell)}
