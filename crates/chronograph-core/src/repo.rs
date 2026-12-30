@@ -37,7 +37,7 @@
 //! <repository>/refs/<name>              the commit ID a ref points to, in hex
 //! <repository>/refs/<name>.lock         held while the ref is updated
 //! <repository>/objects/ab/cdef….trash   an object that a garbage collection may delete
-//! <repository>/gc.lock                  held by a garbage collection
+//! <repository>/gc.lock                  held by a garbage collection or a repair
 //! ```
 //!
 //! Files are written to a temporary file, synced and renamed into place (on POSIX their directory
@@ -47,7 +47,8 @@
 //! so concurrent writers in different processes never lose an update: [`Repository::publish`]
 //! replays its commits on the new tip ([`crate::rebase`]) when another writer got there first.
 //! Reading needs no lock. Only [`Repository::gc`] deletes objects, those that no ref reaches; readers
-//! and writers can go on meanwhile.
+//! and writers can go on meanwhile. What a disk has lost or changed is found by [`Repository::verify`]
+//! and put back by [`Repository::repair`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -70,6 +71,7 @@ mod refs;
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod verify;
 
 pub(crate) use files::name_below;
 use files::{absolute, create_dirs, write_atomic};
@@ -81,6 +83,7 @@ use objects::Remembered;
 pub(crate) use refs::{check_ref_name, refusal};
 pub use transfer::Remote;
 pub(crate) use transfer::{BATCH_BYTES, MAX_BATCH, history_holds};
+pub use verify::{RepairReport, VerifyReport};
 
 const MARKER: &str = "CHRONOGRAPH-REPOSITORY";
 const MARKER_TEXT: &str = "chronograph repository, format 1\n";

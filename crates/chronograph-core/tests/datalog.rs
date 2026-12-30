@@ -3334,6 +3334,21 @@ fn explanations_stay_well_founded_after_rederivation() {
 }
 
 #[test]
+fn negated_changes_skip_wildcards_and_check_repeated_columns() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let d = dynamic(&g.commit(""), "p(X, X) :- node(X), !edge(X, X, _).");
+    g.add_edge("a", "b", 7).unwrap();
+    let d = d.at(&g.commit("ordinary edge")).unwrap();
+    let pair = |x: &str| vec![Term::from(x), Term::from(x)];
+    assert_eq!(d.relation("p").unwrap(), [pair("a"), pair("b")]);
+    g.add_edge("a", "a", 9).unwrap();
+    let d = d.at(&g.commit("loop")).unwrap();
+    assert_eq!(d.stats().mode, UpdateMode::Incremental);
+    assert_eq!(d.relation("p").unwrap(), [pair("b")]);
+}
+
+#[test]
 fn work_counters_are_exact_on_a_tiny_graph() {
     let mut g = Graph::directed();
     g.add_nodes(["a", "b", "c", "d"]).unwrap();

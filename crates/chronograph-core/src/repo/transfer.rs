@@ -53,6 +53,9 @@ impl Repository {
     /// tip, publish the result and push again. Of the two merges, `merge(&remote_tip, &local, ..)`
     /// is a child of the remote tip, so indexes of that version can follow; the other one is
     /// accepted, too. Returns the commit pushed.
+    ///
+    /// Like every transfer, it copies nothing that a stored commit builds on. If the disk of one side
+    /// has lost or damaged a commit there, [`Repository::repair`] puts it back.
     pub fn push<R: Remote + ?Sized>(&self, remote: &R, name: &str) -> Result<CommitId> {
         let id = self
             .get_ref(name)?

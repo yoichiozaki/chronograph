@@ -154,6 +154,26 @@ pub(crate) fn parts(e: &Expr) -> Vec<(Option<&str>, &Expr)> {
     }
 }
 
+fn with_local<'e, T>(
+    bound: &mut Vec<&'e str>,
+    var: Option<&'e str>,
+    visit: impl FnOnce(&mut Vec<&'e str>) -> T,
+) -> T {
+    let outer = bound.len();
+    bound.extend(var);
+    let result = visit(bound);
+    bound.truncate(outer);
+    result
+}
+
+fn reads<'e>(e: &'e Expr, imports: &'e [Vec<String>]) -> &'e [String] {
+    match e {
+        Expr::Var(v) => std::slice::from_ref(v),
+        Expr::Exists(k, _) | Expr::Collect(k, _) => imports.get(k.0).map_or(&[], Vec::as_slice),
+        _ => &[],
+    }
+}
+
 /// The first aggregate function that `e` calls.
 fn aggregate_in(e: &Expr) -> Option<&str> {
     match e {
@@ -201,12 +221,9 @@ pub(crate) fn is_fixed(e: &Expr) -> bool {
             Expr::Var(v) => bound.contains(&v.as_str()),
             Expr::Exists(..) | Expr::Collect(..) => false,
             Expr::Call { name, .. } if is_aggregate(name) => false,
-            _ => parts(e).into_iter().all(|(var, x)| {
-                bound.extend(var);
-                let fixed = walk(x, bound);
-                bound.truncate(bound.len() - usize::from(var.is_some()));
-                fixed
-            }),
+            _ => parts(e)
+                .into_iter()
+                .all(|(var, x)| with_local(bound, var, |b| walk(x, b))),
         }
     }
     walk(e, &mut Vec::new())
@@ -225,20 +242,14 @@ pub(crate) fn free_vars<'e>(
         bound: &mut Vec<&'e str>,
         read: &mut dyn FnMut(&'e str),
     ) {
-        let names = match e {
-            Expr::Var(v) => std::slice::from_ref(v),
-            Expr::Exists(k, _) | Expr::Collect(k, _) => {
-                imports.get(k.0).map_or(&[][..], Vec::as_slice)
-            }
-            _ => &[],
-        };
-        for v in names.iter().filter(|v| !bound.contains(&v.as_str())) {
+        for v in reads(e, imports)
+            .iter()
+            .filter(|v| !bound.contains(&v.as_str()))
+        {
             read(v);
         }
         for (var, x) in parts(e) {
-            bound.extend(var);
-            walk(x, imports, bound, read);
-            bound.truncate(bound.len() - usize::from(var.is_some()));
+            with_local(bound, var, |b| walk(x, imports, b, read));
         }
     }
     walk(e, imports, &mut Vec::new(), read);
@@ -511,17 +522,16 @@ pub(crate) fn ungrouped<'e>(
         {
             return None;
         }
-        let free = |v: &'e str, bound: &[&'e str]| {
-            let key = Expr::Var(v.to_owned());
-            (!bound.contains(&v) && !allowed(v) && !keys.contains(&&key)).then_some(v)
-        };
         match e {
-            Expr::Var(v) => free(v, bound),
-            Expr::Exists(k, _) | Expr::Collect(k, _) => imports
-                .get(k.0)
-                .into_iter()
-                .flatten()
-                .find_map(|v| free(v, bound)),
+            Expr::Var(_) | Expr::Exists(..) | Expr::Collect(..) => {
+                reads(e, imports).iter().find_map(|v| {
+                    let v = v.as_str();
+                    (!bound.contains(&v)
+                        && !allowed(v)
+                        && !keys.contains(&&Expr::Var(v.to_owned())))
+                    .then_some(v)
+                })
+            }
             Expr::Call { name, args, .. } => {
                 if is_aggregate(name) {
                     None
@@ -545,10 +555,7 @@ pub(crate) fn ungrouped<'e>(
                     .find_map(|x| walk(x, keys, allowed, imports, bound))
             }
             _ => parts(e).into_iter().find_map(|(var, x)| {
-                bound.extend(var);
-                let found = walk(x, keys, allowed, imports, bound);
-                bound.truncate(bound.len() - usize::from(var.is_some()));
-                found
+                with_local(bound, var, |b| walk(x, keys, allowed, imports, b))
             }),
         }
     }
@@ -626,32 +633,26 @@ fn rewrite(e: &Expr, items: &[(Expr, String)], imports: &[Vec<String>], bound: &
             list,
             filter,
             map,
-        } => {
-            let mut locals = bound.to_vec();
-            locals.push(var);
-            let body = |x: &Expr| Box::new(rewrite(x, items, imports, &locals));
+        } => with_local(&mut bound.to_vec(), Some(var), |locals| {
+            let body = |x: &Expr| Box::new(rewrite(x, items, imports, locals));
             Expr::ListComp {
                 var: var.clone(),
                 list: sub(list),
                 filter: filter.as_deref().map(body),
                 map: map.as_deref().map(body),
             }
-        }
+        }),
         Expr::Quantified {
             kind,
             var,
             list,
             pred,
-        } => {
-            let mut locals = bound.to_vec();
-            locals.push(var);
-            Expr::Quantified {
-                kind: *kind,
-                var: var.clone(),
-                list: sub(list),
-                pred: Box::new(rewrite(pred, items, imports, &locals)),
-            }
-        }
+        } => with_local(&mut bound.to_vec(), Some(var), |locals| Expr::Quantified {
+            kind: *kind,
+            var: var.clone(),
+            list: sub(list),
+            pred: Box::new(rewrite(pred, items, imports, locals)),
+        }),
         Expr::Call { .. }
         | Expr::Lit(_)
         | Expr::Null

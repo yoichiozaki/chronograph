@@ -215,7 +215,7 @@ pub use crate::plan::{PlanStep, QueryPlan};
 pub use explain::{ExplainOptions, explain, explain_with};
 pub use standing::{HistoryStats, QueryHistory, RowSpan, query_history, query_history_with};
 pub use standing::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};
-pub(crate) use value::{cmp_values, node_labels, value_prefix};
+pub(crate) use value::{cmp_values, value_prefix};
 
 /// The order of attribute values as an `ORDER BY` has it, for tests.
 #[cfg(test)]

@@ -270,8 +270,9 @@ result gives the size of a number of more than 256 bits, not its digits.
 
 `max_pivots` limits the pivots of a call, floating-point and exact ones together (`float_pivots +
 exact_pivots`). A call that needs more ends with a `ConvergenceError`, whose `iterations` is the limit,
-and returns no unproved answer. By default there is no limit. With 0, only a program whose first basis
-is optimal already is solved. The number of pivots is the same on every machine, unlike a time: to limit
+and returns no unproved answer. By default there is no limit. With 0, any answer that needs no pivot
+is possible: the first basis may already be optimal, an improving ray may have no blocking bound, or a
+row may be impossible. The number of pivots is the same on every machine, unlike a time: to limit
 that, see [stopping long calls](python-api.md#stopping-long-calls). For an [integer program](#limits) it limits
 the pivots of the whole search.
 
@@ -317,7 +318,7 @@ assert costs == {10: 375, 15: 385, 20: None}            # 70 units cannot serve 
 | `LinearProgram(objective, constraints=None, *, bounds=None, maximize=False, integers=None)` | the program, described as for `linear_program` |
 | `set_cost(variable, cost)`, `set_bounds(variable, lower, upper)`, `set_rhs(constraint, rhs)` | change numbers of it, by position or [name](#names) |
 | `set_integer(variable, integer)` | say whether a variable has to be an [integer](#integer-programs) |
-| `add_variable(cost, lower=0, upper=None, *, name=None, integer=False)`, `add_constraint(coefficients, relation, rhs, *, name=None)` | extend it and return the position of what is new |
+| `add_variable(cost, lower=0, upper=None, name=None, integer=False)`, `add_constraint(coefficients, relation, rhs, name=None)` | extend it and return the position of what is new |
 | `solve(*, basis=None, float_guidance=True, max_pivots=None, max_nodes=None)` | a `LinearProgramResult` for the program as it is now |
 | `cost(variable)`, `bounds(variable)`, `is_integer(variable)`, `constraint(constraint)`, `variable_count`, `constraint_count`, `variable_names`, `constraint_names`, `maximize` | read it; `constraint` gives the coefficients by position |
 | `copy()` | an independent program with the same contents, in constant time |
@@ -482,9 +483,17 @@ is feasible and has its integers; each node but the root is the child of one bra
 points; and in each leaf the multipliers prove, over the bounds that the branches above leave, that
 the part is empty or its bound no better than the answer.
 
-The tree has at most `stats["nodes"]` nodes: what lies below a node whose own bound is enough is left out. A
-node keeps the multipliers that are not zero, at most one for each constraint, and no solution. So
-the size is at most that of `nodes` times the number of constraints; the numbers can be long.
+The tree has at most `max(1, stats["nodes"])` nodes. What lies below a node whose own bound is enough
+is left out. Each node keeps only the nonzero multipliers, at most one per constraint, and no solution.
+If rounding the bounds inward leaves no integer, the root alone proves infeasibility without solving
+even one relaxation:
+
+```python
+half = Fraction(1, 2)
+empty = alg.linear_program([0], bounds=(half, half), integers=[0], max_nodes=0)
+assert empty.status == "infeasible" and empty.stats["nodes"] == 0
+assert empty.tree == [{"kind": "infeasible", "duals": {}}]
+```
 
 ### Where it ends
 

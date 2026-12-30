@@ -4,6 +4,7 @@
 //! ``Fraction`` on output; integers of any size travel as bytes, so no digit limit applies.
 
 use std::collections::HashMap;
+use std::fmt::{self, Display};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chronograph_core::algorithms::{
@@ -55,8 +56,9 @@ fn big_to_int<'py>(py: Python<'py>, value: &BigInt) -> PyResult<Bound<'py, PyAny
 }
 
 /// A number given as an ``int`` (not ``bool``) or what Python takes for one, a finite ``float`` (its exact
-/// value) or a ``fractions.Fraction`` (any object with such a ``numerator`` and ``denominator``).
-fn rational(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Rational> {
+/// value) or a ``fractions.Fraction`` (any object with such a ``numerator`` and ``denominator``). ``what``
+/// is written for an error only, because there can be millions of numbers.
+fn rational(obj: &Bound<'_, PyAny>, what: impl Display) -> PyResult<Rational> {
     if obj.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(format!(
             "{what} must be a number, not bool"
@@ -90,7 +92,7 @@ fn rational(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Rational> {
     )))
 }
 
-fn optional_rational(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Option<Rational>> {
+fn optional_rational(obj: &Bound<'_, PyAny>, what: impl Display) -> PyResult<Option<Rational>> {
     if obj.is_none() {
         Ok(None)
     } else {
@@ -124,7 +126,7 @@ enum Key {
 impl Key {
     fn read(
         obj: &Bound<'_, PyAny>,
-        what: &str,
+        what: impl Display,
         position: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<usize>,
     ) -> PyResult<Self> {
         if obj.is_instance_of::<PyString>() {
@@ -162,6 +164,18 @@ impl Key {
             Key::Position(i) => format!("{what} {i} (there are {there})"),
             Key::Name(name) => format!("{what} {}", quoted(name)),
         },))
+    }
+}
+
+/// How an error writes a variable: by its name, or else by its position.
+struct Shown<'a>(usize, Option<&'a str>);
+
+impl Display for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.1 {
+            Some(name) => f.write_str(&quoted(name)),
+            None => write!(f, "{}", self.0),
+        }
     }
 }
 
@@ -366,7 +380,7 @@ fn read_relation(obj: &Bound<'_, PyAny>, row: usize) -> PyResult<Relation> {
 /// The bound pair ``(lower, upper)`` (``None`` for no bound).
 fn bound_pair(
     obj: &Bound<'_, PyAny>,
-    what: &str,
+    what: impl Display,
 ) -> PyResult<(Option<Rational>, Option<Rational>)> {
     let pair = obj.is_instance_of::<PyTuple>() || obj.is_instance_of::<PyList>();
     if !pair || obj.len()? != 2 {
@@ -376,8 +390,8 @@ fn bound_pair(
         )));
     }
     Ok((
-        optional_rational(&obj.get_item(0)?, &format!("{what} lower bound"))?,
-        optional_rational(&obj.get_item(1)?, &format!("{what} upper bound"))?,
+        optional_rational(&obj.get_item(0)?, format_args!("{what} lower bound"))?,
+        optional_rational(&obj.get_item(1)?, format_args!("{what} upper bound"))?,
     ))
 }
 
@@ -948,8 +962,8 @@ pub(crate) fn _linear_program_result(
 }
 
 /// A variable as a key of a mapping, where a number that no variable can have is an unknown one.
-fn key_of_mapping(key: &Bound<'_, PyAny>, place: &str) -> PyResult<Key> {
-    Key::read(key, &format!("{place}: a variable"), |key| {
+fn key_of_mapping(key: &Bound<'_, PyAny>, place: impl Display) -> PyResult<Key> {
+    Key::read(key, format_args!("{place}: a variable"), |key| {
         let index = arg::index(key)?;
         index.extract().map_err(|_| {
             // Not every int has a decimal form: Python limits the digits.
@@ -974,17 +988,17 @@ fn read_coefficients(
         let mut entries = entries_of(coefs, "sparse coefficients must be a mapping")?;
         while let Some(entry) = objects.read(coefs.py(), &mut entries)? {
             let (key, value) = entry?;
-            let key = key_of_mapping(&key, &format!("constraint {i}"))?;
+            let key = key_of_mapping(&key, format_args!("constraint {i}"))?;
             read.push((
                 key,
-                rational(&value, &format!("constraint {i} coefficient"))?,
+                rational(&value, format_args!("constraint {i} coefficient"))?,
             ));
         }
         return Ok((read, None));
     }
     let mut len = 0;
     for v in iterate(coefs, &format!("constraint {i} coefficients"))? {
-        let a = rational(&v?, &format!("constraint {i} coefficient"))?;
+        let a = rational(&v?, format_args!("constraint {i} coefficient"))?;
         if !a.is_zero() {
             read.push((Key::Position(len), a));
         }
@@ -1060,7 +1074,10 @@ fn with_names<'py>(
     let mut entries = entries_of(obj, "names must be the keys of a mapping")?;
     while let Some(entry) = objects.read(obj.py(), &mut entries)? {
         let (name, value) = entry?;
-        each(Some(check_id(&name, &format!("a name in {what}"))?), value)?;
+        each(
+            Some(check_id(&name, format_args!("a name in {what}"))?),
+            value,
+        )?;
     }
     Ok(())
 }
@@ -1080,7 +1097,7 @@ fn read_bounds(bounds: Option<&Bound<'_, PyAny>>, names: &[Option<String>]) -> P
     if bounds.cast::<PyMapping>().is_err() {
         let pairs: Vec<_> = iterate(bounds, "bounds")?
             .enumerate()
-            .map(|(j, p)| bound_pair(&p?, &format!("bounds[{j}]")))
+            .map(|(j, p)| bound_pair(&p?, format_args!("bounds[{j}]")))
             .collect::<PyResult<_>>()?;
         if pairs.len() != n {
             return Err(exc::InvalidValueError::new_err((format!(
@@ -1101,11 +1118,15 @@ fn read_bounds(bounds: Option<&Bound<'_, PyAny>>, names: &[Option<String>]) -> P
     while let Some(entry) = objects.read(bounds.py(), &mut entries)? {
         let (key, pair) = entry?;
         let key = key_of_mapping(&key, "bounds")?;
-        let (j, shown) = match &key {
-            Key::Position(j) => (Some(*j), j.to_string()),
-            Key::Name(name) => (positions.get(&**name).copied(), quoted(name)),
+        let j = match &key {
+            Key::Position(j) => Some(*j),
+            Key::Name(name) => positions.get(&**name).copied(),
         };
-        let pair = bound_pair(&pair, &format!("bounds[{shown}]"))?;
+        let shown = match &key {
+            Key::Position(j) => Shown(*j, None),
+            Key::Name(name) => Shown(0, Some(name)),
+        };
+        let pair = bound_pair(&pair, format_args!("bounds[{shown}]"))?;
         let place = j.and_then(|j| pairs.get_mut(j));
         let place = place.ok_or_else(|| key.unknown("bounds: unknown variable", n))?;
         if place.replace(pair).is_some() {
@@ -1130,8 +1151,8 @@ fn read_program(
 ) -> PyResult<LinearProgram> {
     let (mut names, mut costs) = (Vec::new(), Vec::new());
     with_names(objective, "objective", |name, c| {
-        let shown = name.as_deref().map_or(names.len().to_string(), quoted);
-        costs.push(rational(&c, &format!("objective[{shown}]"))?);
+        let shown = Shown(names.len(), name.as_deref());
+        costs.push(rational(&c, format_args!("objective[{shown}]"))?);
         names.push(name);
         Ok(())
     })?;
@@ -1167,7 +1188,7 @@ fn read_program(
         let relation = read_relation(&row.get_item(1)?, i)?;
         let rhs = rational(
             &row.get_item(2)?,
-            &format!("constraint {i} right-hand side"),
+            format_args!("constraint {i} right-hand side"),
         )?;
         add_constraint(&mut lp, name.as_deref(), coefficients, relation, rhs).map(drop)
     })?;
@@ -1779,7 +1800,7 @@ fn read_commodities(commodities: &Bound<'_, PyAny>) -> PyResult<Vec<Commodity>> 
             )));
         }
         let demand = if len == 3 {
-            optional_rational(&item.get_item(2)?, &format!("commodity {k} demand"))?
+            optional_rational(&item.get_item(2)?, format_args!("commodity {k} demand"))?
         } else {
             None
         };

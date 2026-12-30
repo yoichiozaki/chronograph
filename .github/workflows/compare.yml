@@ -45,14 +45,16 @@ jobs:
       - name: Build both wheels
         run: |
           git worktree add ../old "$(git rev-parse --verify --end-of-options "origin/$OLD^{commit}" 2>/dev/null || git rev-parse --verify --end-of-options "$OLD^{commit}")"
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
           for side in old new; do
             source=$([ "$side" = old ] && echo ../old || echo .)
+            # One of their own for each, because Cargo goes by the age of a file and would take the first library for both.
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$side"
             uv build --wheel --python 3.13 --out-dir "$RUNNER_TEMP/$side" "$source"
             uv venv --python 3.13 "$RUNNER_TEMP/venv-$side"
             uv pip install --no-cache --python "$RUNNER_TEMP/venv-$side" "$RUNNER_TEMP/$side"/*.whl
           done
       - name: Compare
         run: |
+          set -o pipefail
           python scripts/bench_versions.py "$RUNNER_TEMP/venv-old/bin/python" "$RUNNER_TEMP/venv-new/bin/python" \
             --rounds "$ROUNDS" --only "$ONLY" | tee "$GITHUB_STEP_SUMMARY"

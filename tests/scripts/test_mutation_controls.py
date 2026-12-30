@@ -27,7 +27,10 @@ class Mutations(unittest.TestCase):
         for m in MUTATIONS:
             with self.subTest(m.name):
                 text = (ROOT / m.file).read_text(encoding="utf-8")
-                for part in (m.old, *m.about):
+                self.assertEqual(text.count(m.old), 1, f"{m.file}: {m.old}")
+                modules = sorted((ROOT / m.file).with_suffix("").rglob("*.rs")) if m.about else []
+                text += "".join(module.read_text(encoding="utf-8") for module in modules)
+                for part in m.about:
                     self.assertEqual(text.count(part), 1, f"{m.file}: {part}")
                 self.assertNotEqual(m.old, m.new)
 

@@ -833,7 +833,7 @@ pub fn merge(ours: &Snapshot, theirs: &Snapshot, message: &str) -> Result<Snapsh
 }
 
 /// [`merge`] with a caller-supplied timestamp for the merge commit ([`Graph::commit_at`]:
-/// `InvalidArgument` if it is earlier than the time of `ours`).
+/// [`crate::Error::TimeOrder`] if it is earlier than the time of `ours`).
 pub fn merge_at(
     ours: &Snapshot,
     theirs: &Snapshot,

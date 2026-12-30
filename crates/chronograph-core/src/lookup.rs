@@ -29,11 +29,11 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use crate::attrs::{Attrs, Value};
+use crate::attrs::{Attrs, Value, node_labels};
 use crate::cancel::{self, Ticker};
 use crate::graph::GraphState;
 use crate::pmap::{Iter, PMap};
-use crate::query::{cmp_values, node_labels, value_prefix};
+use crate::query::{cmp_values, value_prefix};
 use crate::symbols::{Handle, NamesView};
 use crate::version::{Lineage, VersionMeta};
 

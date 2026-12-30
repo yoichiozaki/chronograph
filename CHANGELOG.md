@@ -1286,6 +1286,27 @@ Versioned knowledge graphs, live queries and exact optimization
   the command line, `merge --shapes` takes `--shapes-import IRI=FILE` and names those that are missing.
   Reports say `sh:shapesGraphWellFormed true`. Compiled shapes keep the snapshot or the triples that they come from
   ([guide](docs/shacl.md), #903).
+- **Deeply nested SPARQL** is prepared much sooner, because the variables in scope are computed once: forty `OPTIONAL` in each other
+  with 4,000 variables took 2.6 seconds and take 18 milliseconds (#883).
+- **Tidied up, with the same behaviour:** repositories (`repo/`), the graph and its indexes, the walks through structure, Cypher,
+  Datalog, RDF, SPARQL and the Python bindings say things once that they said several times, and long modules are several ones
+  (#880 to #883, #891).
+- **More classes that can have no member**: if every member of a class needs a value (`owl:someValuesFrom`, `owl:hasValue`), the reasoner follows
+  it along subproperties, equivalent and symmetric properties and inverses, and holds the domains, ranges and disjoint classes
+  that it meets against each other. So it finds more unsatisfiable classes and more subclasses, for `repair` too. `triples()` stays the
+  closure of OWL 2 RL ([rules, and why each is sound](docs/ontology.md#class-level-rules), #853).
+- **Check and repair repositories**: `Repository.verify` reads every commit that a ref reaches and says what is missing or damaged and which
+  refs that concerns. `repair(source)` puts it back from another repository, a server or a snapshot. Both are commands, too. `store` and
+  the transfers stop at the first commit that is stored, so they say nothing about a file that the disk has lost further back
+  ([guide](docs/semantics.md#check-and-repair), #895).
+- **Times of several writers**: `publish`, `transaction` and `rebase` take `times="move"`, which gives a replayed commit that is earlier than its
+  new parent the time of that parent. By default this is an error as before, now a `TimeOrderError` (an `InvalidValueError`) with the
+  `version_id`, the `timestamp` and the `parent_time`; in Rust `Error::TimeOrder` instead of `Error::InvalidArgument` (#895).
+- **Linear and integer programs, checked again**: `verify` refuses a ray that leaves the integers, for example after `set_integer`, and
+  names a reduced cost of a maximum with its own sign. A program from Python is built without a text for each coefficient, which
+  had made large ones slower (#936).
+- **Two builds side by side**: `scripts/bench_versions.py` runs a hundred operations with two builds in turn and says which became slower or
+  faster, and a workflow does it on GitHub for any two commits ([how](docs/performance.md#reproduce)).
 - **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as
   before then. The six formats of RDF can be opened and saved (#832). Every index of the library and standing queries can follow a
   branch, the conflicts of a merge can be settled one by one, by a side or a value of your own, and half characters are refused where

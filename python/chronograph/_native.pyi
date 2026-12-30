@@ -44,6 +44,7 @@ from chronograph._types import (
     StandingSparqlStats,
     StandingStats,
     StrongStats,
+    Times,
     TriangleStats,
     TspMethod,
 )
@@ -70,6 +71,7 @@ __all__ = [
     "PageRankIndex",
     "Paths",
     "RemoteRepository",
+    "RepairReport",
     "Repository",
     "RepositoryServer",
     "Snapshot",
@@ -77,6 +79,7 @@ __all__ = [
     "StrongComponents",
     "Transaction",
     "Triangles",
+    "VerifyReport",
     "_ArrowColumn",
     "_Attribute",
     "_CheapestPaths",
@@ -1134,6 +1137,40 @@ class GcReport:
     def __ne__(self, value: object, /) -> bool: ...
 
 @final
+class VerifyReport:
+    """What :meth:`Repository.verify` has found."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def ok(self) -> bool: ...
+    @property
+    def intact(self) -> int: ...
+    @property
+    def missing(self) -> list[str]: ...
+    @property
+    def damaged(self) -> dict[str, str]: ...
+    @property
+    def refs(self) -> dict[str, list[str]]: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object, /) -> Self: ...
+    def __eq__(self, value: object, /) -> bool: ...
+    def __ne__(self, value: object, /) -> bool: ...
+
+@final
+class RepairReport:
+    """What :meth:`Repository.repair` has done."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def mended(self) -> list[str]: ...
+    @property
+    def left(self) -> VerifyReport: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object, /) -> Self: ...
+    def __eq__(self, value: object, /) -> bool: ...
+    def __ne__(self, value: object, /) -> bool: ...
+
+@final
 class Repository:
     """Version histories on disk under content-addressed commit IDs, with compare-and-swap refs."""
 
@@ -1162,6 +1199,7 @@ class Repository:
         implied_nodes: bool = False,
         resolve: Resolve | None = None,
         check: Callable[[Snapshot], bool | None] | None = None,
+        times: Times = "keep",
     ) -> Snapshot: ...
     def update(self, name: str, edit: Callable[[Snapshot | None], Snapshot]) -> Snapshot: ...
     def transaction(
@@ -1175,6 +1213,7 @@ class Repository:
         implied_nodes: bool = False,
         resolve: Resolve | None = None,
         check: Callable[[Snapshot], bool | None] | None = None,
+        times: Times = "keep",
     ) -> Transaction: ...
     def push(self, remote: Repository | RemoteRepository, name: str) -> str: ...
     def fetch(self, remote: Repository | RemoteRepository, name: str) -> str: ...
@@ -1195,6 +1234,10 @@ class Repository:
     def gc(
         self, *, keep_commits: Iterable[str] = (), min_age_seconds: FloatInput = 3600.0, dry_run: bool = False
     ) -> GcReport: ...
+    def verify(
+        self, *, commit_id: str | None = None, progress: Callable[[int], object] | None = None
+    ) -> VerifyReport: ...
+    def repair(self, source: Repository | RemoteRepository | Snapshot) -> RepairReport: ...
     def compact_ref(self, name: str, *, keep_last: SupportsIndex = 0) -> Snapshot: ...
     def forget(self) -> None: ...
     def __reduce__(self) -> tuple[Callable[[pathlib.Path, float], Repository], tuple[pathlib.Path, float]]: ...
@@ -1352,7 +1395,12 @@ def merge_changes(
     ours: Snapshot, theirs: Snapshot, *, implied_nodes: bool = False, resolve: Resolve | None = None
 ) -> Diff: ...
 def rebase(
-    snapshot: Snapshot, onto: Snapshot, *, implied_nodes: bool = False, resolve: Resolve | None = None
+    snapshot: Snapshot,
+    onto: Snapshot,
+    *,
+    implied_nodes: bool = False,
+    resolve: Resolve | None = None,
+    times: Times = "keep",
 ) -> Snapshot: ...
 def amend(
     snapshot: Snapshot,

@@ -45,16 +45,15 @@ use std::sync::Arc;
 
 use super::super::eval::{Cx, Scope};
 use super::super::exec::{self, ProjectOp, Row, UnwindOp};
-use super::super::matcher::{Condition, type_fits};
+use super::super::matcher::{Condition, bind, type_fits};
 use super::super::seek::Found;
-use super::super::syntax::{Dir, Expr, NodePat, RelPat};
-use super::super::value::{Slots, V, equal, err, has_label};
+use super::super::syntax::{Dir, RelPat};
+use super::super::value::{Slots, V, err, has_label};
 use super::super::view::GraphView;
 use super::keys::{END, MatchKey, OutKey, Values};
 use super::shape::{Instr, NodeStep, Place, RelStep, Stage};
 use super::state::Untouched;
 use super::view::HandleView;
-use crate::attrs::Attrs;
 use crate::cancel;
 use crate::error::Error;
 use crate::graph::Snapshot;
@@ -286,24 +285,8 @@ pub(crate) struct Prefix {
     path: Vec<Option<Choice>>,
 }
 
-/// Binds `slot` to `value` in `row`, or checks it against an earlier binding (as the query
-/// matcher does).
-fn bind(row: &mut Row, slot: Option<usize>, value: V) -> Option<Option<V>> {
-    let Some(s) = slot else {
-        return Some(None);
-    };
-    match &row[s] {
-        Some(existing) => (equal(existing, &value) == Some(true)).then_some(Some(existing.clone())),
-        None => {
-            row[s] = Some(value);
-            Some(None)
-        }
-    }
-}
-
-/// Undoes a [`bind`] that gave `previous`.
-fn unbind(row: &mut Row, slot: Option<usize>, previous: Option<V>) {
-    if let (Some(s), None) = (slot, previous) {
+fn unbind(row: &mut Row, bound: Option<usize>) {
+    if let Some(s) = bound {
         row[s] = None;
     }
 }
@@ -1128,7 +1111,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             if self.used.contains(&(step.clause, edge)) || !self.edge_fits(step, rel, edge, row)? {
                 continue;
             }
-            let Some(previous) = bind(row, rel.slot, V::Edge(edge.0, edge.1)) else {
+            let Some(bound) = bind(row, rel.slot, V::Edge(edge.0, edge.1)) else {
                 continue;
             };
             self.used.insert((step.clause, edge));
@@ -1142,7 +1125,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             let outcome = self.try_node(t, step, next, row, emit);
             self.choices.truncate(len);
             self.used.remove(&(step.clause, edge));
-            unbind(row, rel.slot, previous);
+            unbind(row, bound);
             outcome?;
         }
         Ok(())
@@ -1254,11 +1237,11 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         row: &mut Row,
         emit: &mut Emit<'_>,
     ) -> Res<()> {
-        let mut previous = None;
+        let mut bound = None;
         if rel.slot.is_some() {
             let trail = V::List(hops.iter().map(|(_, (a, b))| V::Edge(*a, *b)).collect());
             match bind(row, rel.slot, trail) {
-                Some(bound) => previous = bound,
+                Some(slot) => bound = slot,
                 None => return Ok(()),
             }
         }
@@ -1269,7 +1252,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         }
         let outcome = self.try_node(t, step, end, row, emit);
         self.choices.truncate(len);
-        unbind(row, rel.slot, previous);
+        unbind(row, bound);
         outcome
     }
 
@@ -1282,10 +1265,10 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         emit: &mut Emit<'_>,
     ) -> Res<()> {
         self.tick()?;
-        if !self.node_fits(step.pat, step.slots, v, row)? {
+        if !self.cx.node_fits(step.pat, v, row, step.slots)? {
             return Ok(());
         }
-        let Some(previous) = bind(row, step.slot, V::Node(v)) else {
+        let Some(bound) = bind(row, step.slot, V::Node(v)) else {
             return Ok(());
         };
         let len = self.choices.len();
@@ -1302,7 +1285,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             Ok(())
         };
         self.choices.truncate(len);
-        unbind(row, step.slot, previous);
+        unbind(row, bound);
         outcome
     }
 
@@ -1313,34 +1296,6 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             Instr::Clause { op, next, .. } if !op.optional && *next == t + 1)
     }
 
-    fn props_fit(
-        &self,
-        props: &[(String, Expr)],
-        attrs: Option<&Attrs>,
-        slots: &Slots,
-        row: &Row,
-    ) -> Res<bool> {
-        let scope = Scope::new(row, slots);
-        for (key, expr) in props {
-            let want = self.cx.eval(expr, &scope, None)?;
-            let have = attrs
-                .and_then(|m| m.get(key.as_str()))
-                .map_or(V::Null, V::from_value);
-            if equal(&have, &want) != Some(true) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    fn node_fits(&self, pat: &NodePat, slots: &Slots, v: u32, row: &Row) -> Res<bool> {
-        let attrs = self.cx.view.node_attrs(v);
-        if !pat.labels.iter().all(|l| has_label(attrs, l)) {
-            return Ok(false);
-        }
-        self.props_fit(&pat.props, attrs, slots, row)
-    }
-
     fn edge_fits(
         &self,
         step: &NodeStep<'_, '_>,
@@ -1348,11 +1303,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         edge: (u32, u32),
         row: &Row,
     ) -> Res<bool> {
-        let attrs = self.cx.view.edge_attrs(edge.0, edge.1);
-        if !type_fits(rel.pat, attrs) {
-            return Ok(false);
-        }
-        self.props_fit(&rel.pat.props, attrs, step.slots, row)
+        Ok(self.cx.edge_fits(rel.pat, edge, row, step.slots, false)?)
     }
 }
 

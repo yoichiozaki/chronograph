@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use crate::attrs::Value;
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
+use crate::graph::Snapshot;
 use crate::lookup::Recent;
 use crate::merge::Nodes;
 use crate::symbols::{Claims, Handle, SymbolTable};
@@ -582,6 +583,28 @@ pub(crate) fn descendant_path<'a>(
     }
     path.reverse();
     Some(path)
+}
+
+impl Snapshot {
+    /// The commits that an index of this version follows to `target` ([`descendant_path`]), or `None`
+    /// if `target` is this very version and there is nothing to do. An empty path is something else:
+    /// it leads over a cut history ([`Snapshot::without_history`]) to another version with the same
+    /// content. `UnrelatedLineage` comes before `NotDescendant`.
+    pub(crate) fn path_to<'a>(&self, target: &'a Snapshot) -> Result<Option<Vec<&'a VersionMeta>>> {
+        if !self.same_lineage(target) {
+            return Err(Error::UnrelatedLineage);
+        }
+        if self.same_version(target) {
+            return Ok(None);
+        }
+        match descendant_path(self.meta(), target.meta()) {
+            Some(path) => Ok(Some(path)),
+            None => Err(Error::NotDescendant {
+                from: self.version_id().to_string(),
+                to: target.version_id().to_string(),
+            }),
+        }
+    }
 }
 
 /// Whether `to` is `from` or a descendant of it, by walking parent links: `O(depth(to) -

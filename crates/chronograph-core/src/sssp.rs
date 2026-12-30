@@ -46,20 +46,20 @@
 //! block with the previous index and is identical either way.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
 use crate::algo::{ByName, ByRank, Dist, Heap, Label, TieOrder, Work, dijkstra_dense, settle};
 use crate::cancel::Ticker;
-use crate::diff::{ValueChange, changed_values, compose};
+use crate::diff::{ValueChange, changed_values, classify, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
-use crate::order::{IdOrder, end_ids};
+use crate::order::IdOrder;
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{All, PerNode, with_slots};
 use crate::symbols::{Handle, NO_HANDLE};
-use crate::version::{VersionId, VersionMeta, descendant_path};
+use crate::version::VersionId;
 
 /// One changed distance reported by [`ShortestPaths::diff`]: `(node, old, new)`, where `None`
 /// means unreachable.
@@ -280,90 +280,6 @@ impl fmt::Debug for ShortestPaths {
     }
 }
 
-/// Classification of the commits between two versions for insertion-only algorithms.
-pub(crate) struct PathChanges {
-    /// Changed edge keys with their final weight (insertions and non-increasing reweights),
-    /// sorted by key; empty when `reason` is set.
-    pub(crate) arcs: BTreeMap<(Handle, Handle), u64>,
-    /// Nodes added on the path (in path order, deduplicated).
-    pub(crate) added_nodes: Vec<Handle>,
-    /// Distinct changed logical edges of any kind.
-    pub(crate) changed_edges: u64,
-    /// First unsupported change, if any (see [`first_loss`]).
-    pub(crate) reason: Option<String>,
-}
-
-/// The change that a conservative update cannot follow in the commit `meta` on the way to `target`,
-/// as a rebuild reason: the removed node with the smallest ID, or else the smallest edge that was
-/// removed or whose weight changed in a way that `worse` holds for, `change` being its name.
-pub(crate) fn first_loss(
-    meta: &VersionMeta,
-    target: &Snapshot,
-    worse: impl Fn(u64, u64) -> bool,
-    [what, change]: [&str; 2],
-) -> Option<String> {
-    let (names, directed) = (target.names(), target.is_directed());
-    let removed = meta.delta.nodes.iter().filter(|c| c.before && !c.after);
-    if let Some(node) = removed.map(|c| names.get(c.node)).min() {
-        return Some(format!("node {node:?} removed in version {}", meta.id()));
-    }
-    let lost = meta.delta.edges.iter().filter_map(|c| {
-        let before = c.before?;
-        if c.after.is_some_and(|after| !worse(before, after)) {
-            return None;
-        }
-        Some((end_ids(&names, directed, (c.u, c.v)), before, c.after))
-    });
-    lost.min().map(|((u, v), before, after)| match after {
-        None => format!("edge ({u:?}, {v:?}) removed in version {}", meta.id()),
-        Some(after) => format!(
-            "{what} of edge ({u:?}, {v:?}) {change} from {before} to {after} in version {}",
-            meta.id()
-        ),
-    })
-}
-
-/// Scans the path once. `weights_matter = false` treats reweights as irrelevant (connectivity).
-pub(crate) fn classify(
-    path: &[&VersionMeta],
-    target: &Snapshot,
-    weights_matter: bool,
-) -> PathChanges {
-    let mut arcs = BTreeMap::new();
-    let mut all = HashSet::new();
-    let mut added_nodes = Vec::new();
-    let mut seen_nodes = HashSet::new();
-    let mut reason: Option<String> = None;
-    for meta in path {
-        if reason.is_none() {
-            let heavier = |before, after| weights_matter && after > before;
-            reason = first_loss(meta, target, heavier, ["weight", "increased"]);
-        }
-        for c in meta.delta.nodes.iter() {
-            if !c.before && c.after && seen_nodes.insert(c.node) {
-                added_nodes.push(c.node);
-            }
-        }
-        for c in meta.delta.edges.iter() {
-            all.insert((c.u, c.v));
-            if let Some(after) = c.after
-                && (c.before.is_none() || weights_matter)
-            {
-                arcs.insert((c.u, c.v), after);
-            }
-        }
-    }
-    if reason.is_some() {
-        arcs.clear();
-    }
-    PathChanges {
-        arcs,
-        added_nodes,
-        changed_edges: all.len() as u64,
-        reason,
-    }
-}
-
 /// Adjacency of one version seen in an index's orientation.
 #[derive(Clone, Copy)]
 struct View<'a> {
@@ -518,17 +434,9 @@ impl ShortestPaths {
     /// identical).
     pub(crate) fn at_with_threshold(&self, target: &Snapshot, dense_at: usize) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         if !target.state().contains(self.inner.source) {
             return Err(Error::SourceMissing(self.source().to_string()));
         }

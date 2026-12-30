@@ -211,8 +211,8 @@ the [search starts](linear-programming.md#a-flow-from-an-earlier-result); only i
 `NotFound`, `Overflow` or `Io`. Details carry the structured fields: `node`, `edge`, `key`,
 `cycle`, `iterations`, `conflicts` (each with `kind` = `edge`, `node_in_use`, `missing_endpoint`,
 `attribute`, `missing_attribute_target` or `attributes_in_use`, the values involved and a
-`message`), `version`, the failing edit's `index` (in `advance` with the entry's `commit`), for
-query syntax errors the `position` (in
+`message`), `version`, for a `TimeOrderError` the `timestamp` and the `parent_time`, the failing
+edit's `index` (in `advance` with the entry's `commit`), for query syntax errors the `position` (in
 `query`, or `update` for `sparql_update`) as a UTF-16 offset (a JavaScript string index), and
 for `RdfSyntaxError` the `line`, the `column` (UTF-16 code units, 1-based) and the `offset`
 (UTF-16 code units from the start of `data`). For a mistake in `expand_context` they

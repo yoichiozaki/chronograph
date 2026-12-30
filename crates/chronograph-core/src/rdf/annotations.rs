@@ -32,7 +32,7 @@ use std::sync::Arc;
 use super::dataset::{key_of_one, parse_stable_label, quad_has_blank, stable_label};
 use super::iri;
 use super::mapping::{annotation, edge_key, graph_name, plain_record, reifier_triples, split_key};
-use super::term::{Iri, Quad, RDF_REIFIES, Term, Triple, write_iri};
+use super::term::{Iri, Quad, RDF_REIFIES, Term, Triple, triple_id};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Ticker, poll};
 use crate::diff::{EdgeAttrDiff, GraphDiff};
@@ -78,7 +78,7 @@ impl Statement {
             return Statement::new(s.clone(), p.clone(), o.clone(), graph);
         }
         let is_triple = !blank(u) && !blank(v) && iri::is_absolute(predicate);
-        if !is_triple || !known(&term_of(u, predicate, v)) {
+        if !is_triple || !known(&triple_id([u, predicate, v])?) {
             return None;
         }
         let [s, o] = [u, v].map(|id| Term::from_node_id(id).ok());
@@ -325,27 +325,6 @@ pub(crate) fn is_reification(u: &str, v: &str, key: &str) -> bool {
         && split_key(key).0 == RDF_REIFIES
         && u.starts_with("_:")
         && v.starts_with("<<(")
-}
-
-/// The node ID of the triple term with these node IDs and this predicate.
-fn term_of(u: &str, predicate: &str, v: &str) -> String {
-    let mut out = String::with_capacity(u.len() + predicate.len() + v.len() + 16);
-    let term = |out: &mut String, id: &str| {
-        // The others are in the form that they have in a triple.
-        if id.starts_with(['"', '<']) {
-            out.push_str(id);
-        } else {
-            write_iri(out, id);
-        }
-    };
-    out.push_str("<<( ");
-    term(&mut out, u);
-    out.push(' ');
-    write_iri(&mut out, predicate);
-    out.push(' ');
-    term(&mut out, v);
-    out.push_str(" )>>");
-    out
 }
 
 /// What a version says about a statement: whether it is asserted, and its annotations, wherever the

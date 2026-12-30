@@ -59,7 +59,7 @@ class Mutation:
     # The test binary: a `--test` target of `package`, or "lib" for its unit tests.
     package: str = "chronograph-core"
     target: str = "controls"
-    # What else the file must contain, because `new` changes it while the program runs.
+    # What else the file or its modules must contain, because `new` changes it while the program runs.
     about: tuple[str, ...] = ()
 
     @property
@@ -161,7 +161,7 @@ RDF_TERM = "crates/chronograph-core/src/rdf/term.rs"
 RDF_LEX = "crates/chronograph-core/src/rdf/lex.rs"
 RDF_IRI = "crates/chronograph-core/src/rdf/iri.rs"
 RDF_XSD = "crates/chronograph-core/src/rdf/xsd.rs"
-RDF_WRITER = "crates/chronograph-core/src/rdf/writer.rs"
+RDF_LAYOUT = "crates/chronograph-core/src/rdf/layout.rs"
 RDF_TURTLE = "crates/chronograph-core/src/rdf/turtle.rs"
 JSONLD = "crates/chronograph-core/src/rdf/jsonld"
 RDF_XML = "crates/chronograph-core/src/rdf/xml.rs"
@@ -1510,9 +1510,9 @@ MUTATIONS = [
     ),
     Mutation(
         "the Turtle writer nests brackets and triple terms deeper together than the parser reads",
-        RDF_WRITER,
-        "        if d > MAX_INLINE || d + w.term_levels(b) > MAX_NESTING {",
-        "        if d > MAX_INLINE {",
+        RDF_LAYOUT,
+        "        d > MAX_INLINE || max.is_some_and(|max| d + self.term_levels(b) > max)",
+        "        d > MAX_INLINE",
         "rdf::tests::documents_at_the_nesting_limit_can_be_read_back",
         target="lib",
     ),
@@ -1956,9 +1956,9 @@ MUTATIONS = [
     Mutation(
         "a filter in a group inside an OPTIONAL sees the solutions before it",
         SPARQL_ALGEBRA,
-        "                let (a, filters) = self.parts(p)?;\n",
-        "                let (a, filters) = match self.parts(p)? {\n"
-        "                    (Op::Filter(fs, a), own) if own.is_empty() => (*a, fs),\n"
+        "                let (a, filters, scope) = self.parts(p)?;\n",
+        "                let (a, filters, scope) = match self.parts(p)? {\n"
+        "                    (Op::Filter(fs, a), own, scope) if own.is_empty() => (*a, fs, scope),\n"
         "                    parts => parts,\n"
         "                };\n",
         "a_filter_in_a_group_of_its_own_does_not_see_the_solutions_before_an_optional",

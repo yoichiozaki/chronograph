@@ -1788,17 +1788,7 @@ impl<'a> XmlParser<'a> {
 
     fn pop_element_scope(&mut self) {
         let scope = self.elements.pop().expect("open element");
-        while self.ns_undo.len() > scope.ns_mark {
-            let (prefix, prev) = self.ns_undo.pop().expect("undo entry");
-            match prev {
-                Some(uri) => {
-                    self.ns_map.insert(prefix, uri);
-                }
-                None => {
-                    self.ns_map.remove(&prefix);
-                }
-            }
-        }
+        take_back(&mut self.ns_map, &mut self.ns_undo, scope.ns_mark);
         if self.elements.is_empty() {
             self.finished_root = true;
         }
@@ -1893,17 +1883,7 @@ impl<'a> XmlParser<'a> {
                 out.push('>');
                 self.pop_element_scope();
                 let mark = rendered_marks.pop().expect("rendered mark");
-                while rendered_undo.len() > mark {
-                    let (k, prev) = rendered_undo.pop().expect("undo");
-                    match prev {
-                        Some(v) => {
-                            rendered_map.insert(k, v);
-                        }
-                        None => {
-                            rendered_map.remove(&k);
-                        }
-                    }
-                }
+                take_back(&mut rendered_map, &mut rendered_undo, mark);
                 continue;
             }
             self.pop_exhausted_frames()?;
@@ -1952,17 +1932,7 @@ impl<'a> XmlParser<'a> {
                     out.push_str(&qname);
                     out.push('>');
                     let mark = rendered_marks.pop().expect("rendered mark");
-                    while rendered_undo.len() > mark {
-                        let (k, prev) = rendered_undo.pop().expect("undo");
-                        match prev {
-                            Some(v) => {
-                                rendered_map.insert(k, v);
-                            }
-                            None => {
-                                rendered_map.remove(&k);
-                            }
-                        }
-                    }
+                    take_back(&mut rendered_map, &mut rendered_undo, mark);
                     continue;
                 }
                 if self.starts_with("<!") {
@@ -2050,6 +2020,20 @@ impl<'a> XmlParser<'a> {
             self.read_plain_text_chunk(&mut chunk)?;
             write_c14n_text(&mut out, &chunk);
         }
+    }
+}
+
+/// Takes the latest changes of `map` back until `undo` has `mark` of them.
+fn take_back(
+    map: &mut HashMap<String, String>,
+    undo: &mut Vec<(String, Option<String>)>,
+    mark: usize,
+) {
+    for (prefix, previous) in undo.drain(mark..).rev() {
+        match previous {
+            Some(uri) => map.insert(prefix, uri),
+            None => map.remove(&prefix),
+        };
     }
 }
 

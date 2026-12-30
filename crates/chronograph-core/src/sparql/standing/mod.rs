@@ -17,7 +17,7 @@ use super::store::{Store, term_of};
 use super::{Bindings, QueryOptions, QueryResult, Solutions, ast, parser};
 use crate::cancel;
 use crate::rdf::{Term, mapping::require_rdf_graph};
-use crate::version::{VersionMeta, descendant_path};
+use crate::version::VersionMeta;
 use crate::{Error, Result, Snapshot, UpdateMode, UpdatePolicy, VersionId};
 use data::{Data, Edits};
 use flow::{Delta, State, Values};
@@ -586,18 +586,9 @@ impl StandingQuery {
     /// rebuilds. Errors are those of a fresh evaluation and leave this index untouched.
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let old = &self.version;
-        if !old.snapshot.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if old.snapshot.same_version(target) {
+        let Some(path) = old.snapshot.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path = descendant_path(old.snapshot.meta(), target.meta()).ok_or_else(|| {
-            Error::NotDescendant {
-                from: old.snapshot.version_id().to_string(),
-                to: target.version_id().to_string(),
-            }
-        })?;
+        };
         let q = &old.query;
         let mut stats = StandingStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;

@@ -214,7 +214,11 @@ impl Repository {
 
     /// Reads object `id` with `read`, from the trash if it is there. It can be stored again and
     /// deleted from the trash in between, so its own name is tried again.
-    fn find_object<T>(&self, id: CommitId, read: impl Fn(&Path) -> io::Result<T>) -> Result<T> {
+    pub(super) fn find_object<T>(
+        &self,
+        id: CommitId,
+        read: impl Fn(&Path) -> io::Result<T>,
+    ) -> Result<T> {
         let object = self.object_path(id);
         for path in [&object, &self.trash_path(id), &object] {
             match read(path) {
@@ -336,8 +340,10 @@ impl Repository {
         self.loaded().clear();
     }
 
-    /// Stores every commit of `snapshot`'s history that is not stored yet, those of the versions
-    /// merged into it included (each after the commits it builds on), and returns its commit ID.
+    /// Stores the commits of `snapshot`'s history that are not stored yet, those of the versions
+    /// merged into it included (each after the commits it builds on), and returns its commit ID. What a
+    /// stored commit builds on is taken to be stored, too, so a file that the disk has lost or damaged
+    /// further back stays as it is: [`Repository::repair_from`] puts it back.
     /// After the commit IDs are known, this takes time for the commits that the repository lacks and
     /// for those that this handle does not remember yet, but not for the rest of the history. No ref
     /// reaches the commit yet: [`Repository::gc`] keeps it for its minimum age, counted from now.

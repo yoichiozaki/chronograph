@@ -30,6 +30,13 @@ pub(crate) const NO_HANDLE: Handle = u32::MAX;
 /// Usable handles are `0..MAX_HANDLES`.
 pub(crate) const MAX_HANDLES: usize = u32::MAX as usize;
 
+/// The key of the undirected edge between two handles: the smaller handle comes first. The public
+/// order is another one, by ID (see [`crate::order::end_ids`]).
+#[inline]
+pub(crate) fn pair(a: Handle, b: Handle) -> (Handle, Handle) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
 const CHUNK_BITS: u32 = 12;
 const CHUNK: usize = 1 << CHUNK_BITS;
 

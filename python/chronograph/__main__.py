@@ -111,6 +111,30 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the report as a JSON object, with the IDs of the commits deleted",
     )
+    verify = commands.add_parser(
+        "verify",
+        help="check every commit that a ref reaches",
+        description=(
+            "Read every commit that a ref of a repository reaches and check it. Changes nothing. Prints what is "
+            "missing or damaged and which refs that concerns. The exit status is 1 if there is something."
+        ),
+    )
+    repair = commands.add_parser(
+        "repair",
+        help="put back commits that are missing or damaged",
+        description=(
+            "Put back the commits that verify finds missing or damaged, as far as another repository has them. "
+            "Prints what was mended and what is still wrong. The exit status is 1 if there is something."
+        ),
+    )
+    for command in (verify, repair):
+        command.add_argument("path", help="the repository directory")
+        command.add_argument("--json", action="store_true", help="print the report as a JSON object")
+    verify.add_argument("--commit", metavar="COMMIT", help="check this commit and its history, not those of the refs")
+    repair.add_argument("remote", metavar="SOURCE", help="the path or HTTP URL of the other repository")
+    repair.add_argument(
+        "--token-env", metavar="NAME", help=f"environment variable holding the HTTP token (default: {TOKEN_VARIABLE})"
+    )
     reading = _Parser(add_help=False)
     reading.add_argument(
         "--format", metavar="NAME", help="the format of the files, if their names do not tell: turtle, ntriples, ..."
@@ -323,6 +347,31 @@ def _gc(args: argparse.Namespace) -> int:
     return 0
 
 
+def _verify(args: argparse.Namespace) -> int:
+    fields: dict[str, object] = {}
+    lines = []
+    try:
+        repo = cg.Repository(args.path)
+        if args.command == "verify":
+            report = repo.verify(commit_id=args.commit)
+        else:
+            repaired = repo.repair(_remote(args))
+            report = repaired.left
+            fields["mended"] = repaired.mended
+            lines += [f"mended {commit}" for commit in repaired.mended]
+    except cg.ChronographError as exc:
+        raise _Failed(exc, 2 if isinstance(exc, cg.InvalidValueError) else 1) from exc
+    fields |= {field: getattr(report, field) for field in ("ok", "intact", "missing", "damaged", "refs")}
+    lines += [f"missing {commit}" for commit in report.missing]
+    lines += [f"damaged {commit} {why}" for commit, why in report.damaged.items()]
+    lines += [f"ref {name} {' '.join(commits)}" for name, commits in report.refs.items()]
+    lines.append(
+        f"{_count(report.intact, 'intact commit')}, {len(report.missing)} missing, {len(report.damaged)} damaged"
+    )
+    _print(_lines([json.dumps(fields)] if args.json else lines))
+    return 0 if report.ok else 1
+
+
 def _print(data: bytes) -> None:
     """Text for Git and other programs: UTF-8 with the line ends as they are, also on Windows."""
     if not hasattr(sys.stdout, "buffer"):
@@ -388,13 +437,15 @@ def _export(repo: cg.Repository, args: argparse.Namespace) -> None:
     _emit(args, f"{graph.commit_id} {path}", commit_id=graph.commit_id, file=str(path))
 
 
-def _replicate(args: argparse.Namespace) -> int:
-    remote: cg.Repository | cg.RemoteRepository
+def _remote(args: argparse.Namespace) -> cg.Repository | cg.RemoteRepository:
     if "://" in args.remote:
         token = _secret("--token-env", args.token_env, TOKEN_VARIABLE)
-        remote = cg.RemoteRepository(args.remote, token=token)
-    else:
-        remote = cg.Repository(args.remote)
+        return cg.RemoteRepository(args.remote, token=token)
+    return cg.Repository(args.remote)
+
+
+def _replicate(args: argparse.Namespace) -> int:
+    remote = _remote(args)
     if args.command == "clone":
         repo = cg.Repository.clone_from(remote, args.path)
         _emit(args, str(repo.path), path=str(repo.path))
@@ -561,6 +612,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _with_files(args)
         if args.command in ("gc", "serve"):
             return _gc(args) if args.command == "gc" else _serve(args)
+        if args.command in ("verify", "repair"):
+            return _verify(args)
         if args.command in ("clone", "push", "fetch", "pull"):
             return _replicate(args)
         return _repository(args)

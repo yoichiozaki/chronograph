@@ -215,8 +215,9 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   a caller-supplied `int` (any `i64` scale, for example Unix milliseconds) on the commit;
   `snapshot.timestamp` reads it (`None` without one). The **time** of a commit is its timestamp
   or, without one, the time of its nearest timestamped ancestor. Times never decrease along
-  history: a timestamp earlier than the parent's time raises `InvalidValueError` and leaves the
-  workspace (including its pending edits) unchanged.
+  history: a timestamp earlier than the parent's time raises `TimeOrderError` (an `InvalidValueError`) and
+  leaves the workspace (including its pending edits) unchanged. Programs that publish to one ref at the same
+  time can [let the times move](#repositories).
 - A snapshot keeps the deltas of its history, and each delta records the state before and after
   every change, so any ancestor can be rebuilt exactly. `snapshot.ancestor(version_id)` returns
   the version `version_id` of this history (itself or an ancestor) as a snapshot of **that same
@@ -275,12 +276,14 @@ edges](#nodes-implied-by-their-edges)). `resolve` [settles](#settling-conflicts)
   nothing new for it when they are replayed. The call returns the new tip (`onto` itself when there
   is nothing to replay).
   `ReplayConflictError` (a `MergeConflictError` with `.version_id` and `.conflicts`) names the first
-  commit that does not apply; `InvalidValueError` if a replayed timestamp would precede the new base.
+  commit that does not apply; `TimeOrderError` (`.version_id`, `.timestamp`, `.parent_time`) the first one
+  whose timestamp would precede the time of the version that it follows now. With `times="move"` it gets
+  that time instead, as in [`publish`](#repositories).
 - `amend(snapshot, version_id, changes, message="amend")` corrects an earlier version (the root
   included): a new commit on top of `version_id` applies the change set `changes`, and the later
   commits up to `snapshot` are replayed on it with `rebase`. Every replayed version therefore
   differs from its original exactly by the correction when the two do not interact. The
-  correction commit takes the time of `version_id`.
+  correction commit takes the time of `version_id`, so no commit after it is too early.
 - `revert(snapshot, version_id, message="revert")` undoes one commit with a new commit on top of
   `snapshot` that applies the inverse of that commit's own changes, `diff(commit, parent)`, with
   the three-way rule (later changes to the same elements are conflicts, `MergeConflictError`). The
@@ -1156,8 +1159,8 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
   objects of the pickle are shared after loading as well. (In a plain `dict` or `list`, Python's protocol 0
   writes every NaN as `nan`, also in one that such a result inside it shares.)
 - `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes, exact optimization
-  results and the records `DatalogChanges`, `CommitInfo` and `GcReport` return the same object (they
-  are immutable), also inside a container.
+  results and the records `DatalogChanges`, `CommitInfo`, `GcReport`, `VerifyReport` and `RepairReport`
+  return the same object (they are immutable), also inside a container.
 
 ## Repositories
 
@@ -1181,9 +1184,11 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   `repo.path` is absolute, and the handle, its pickles and its servers keep addressing that
   directory when the working directory changes. The
   [layout and object encoding](format.md#repositories) are documented.
-- `store(snapshot)` writes every commit of the snapshot's history that the repository lacks, each
+- `store(snapshot)` writes the commits of the snapshot's history that the repository lacks, each
   after those it builds on, as an immutable object file named by its commit ID, and returns the
-  commit ID. `load(commit_id)` reads a version back, checking every object it reads against its ID
+  commit ID. It goes back only to the first commit that is stored, because a stored commit has its whole
+  history; if the disk has lost a file, [`repair`](#check-and-repair) puts it back, and `store` does not.
+  `load(commit_id)` reads a version back, checking every object it reads against its ID
   and every rebuilt commit against its object (`SnapshotFormatError` for corrupted data,
   `CommitNotFoundError` for a missing commit). It reads only what the handle does not remember (see
   below): a version stored or loaded through the handle is returned from memory, and a history is
@@ -1202,7 +1207,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   the history of `b` holds `a`, by reading only the headers of the objects in between, without
   checking their hashes; headers that lead round in circles, which only corruption can make them do,
   raise `SnapshotFormatError` here, in replication and from a server. Objects are never modified,
-  and only [garbage collection](#garbage-collection) deletes them.
+  only [garbage collection](#garbage-collection) deletes them, and only [`repair`](#check-and-repair)
+  replaces one that is damaged.
 - A handle remembers the versions it stored or loaded and keeps **one lineage per history**: loading
   a version that shares a stored commit with a remembered one continues the remembered lineage
   (newer commits are rebuilt on it), so versions loaded through one handle can be diffed, merged and
@@ -1264,8 +1270,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   case, are left there by programs that show directories. They are no refs, unless they hold a commit ID.
   Any other file there with a name that a ref can have, but no commit ID in it, is a damaged ref: `refs`,
   `gc` and clones raise an error that names the file.
-- `publish(name, snapshot, *, base, implied_nodes=False, resolve=None, check=None)` stores the snapshot and
-  moves the ref from `base` (the commit the snapshot was built from) to it. If another writer moved the ref first, the
+- `publish(name, snapshot, *, base, implied_nodes=False, resolve=None, check=None, times="keep")` stores
+  the snapshot and moves the ref from `base` (the commit the snapshot was built from) to it. If another writer
+  moved the ref first, the
   writer's own commits are replayed on the new tip (by the three-way rule of `rebase`) and the update
   is retried: disjoint changes combine, identical changes agree, conflicting changes raise
   `ReplayConflictError`, and no update is lost. [`resolve`](#settling-conflicts) settles them instead:
@@ -1284,6 +1291,17 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   **deleted**, there is no tip to replay on: `publish` raises `RefConflictError` with the `base` given
   as `.expected` and `.actual` `None`, and the ref stays deleted until someone publishes with
   `base=None`.
+- **Times of several writers.** Whoever records when a commit was made (`timestamp=now`) and is not alone
+  finds, sooner or later, that a writer who has begun later was faster. After the replay the commit would be
+  earlier than its new parent, and times [never go back](#timestamps-and-time-travel). By default
+  (`times="keep"`) that raises `TimeOrderError`, whose `.version_id` names the commit, and the ref stays.
+  With `times="move"`, in `publish`, `transaction` and `rebase`, such a commit gets the time of its
+  new parent, and one that is late enough keeps its own. A commit without a timestamp stays without one.
+  A time then means **not before this moment**: the ref has named the commit at that time at the
+  earliest, and it may have been made earlier. `as_of` and `Timeline` read these times as all others. What the
+  graph holds does not depend on `times`. In `transaction`, `"move"` holds for `timestamp` as well, if the tip
+  has a later time already when the block begins (a clock that is behind). Commits that the block makes itself,
+  and those of `update`, are made with `commit`, which moves nothing.
 - **Checks.** Two changes can each be right and wrong together: a link that closes a cycle, the second of two
   values that must be one. `check=` of `publish` and `transaction` takes a function that gets the version
   which is about to become the tip. If it raises, or returns `False` (`InvalidValueError`), nothing is
@@ -1298,7 +1316,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   Every update sees all earlier ones, so counters and checks across the whole graph are safe; with
   `publish`, two concurrent increments of the same value would agree and collapse into one.
 - `transaction(name, *, message="", timestamp=None, directed=None, multigraph=None,
-  implied_nodes=False, resolve=None, check=None)` is a context manager around `publish`: the block edits a workspace branched
+  implied_nodes=False, resolve=None, check=None, times="keep")` is a context manager around `publish`: the
+  block edits a workspace branched
   from the tip, which is committed and published on a normal exit. If the ref does not exist, that is a
   new graph, directed unless `directed=False` and a multigraph if `multigraph=True`; otherwise the two
   must match the tip when they are given (`InvalidValueError`). Nothing is written if the block raises, or
@@ -1319,7 +1338,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   The remote is another `Repository` (a directory on a local, shared or network file system) or
   a `RemoteRepository` reached over HTTP (see [below](#replication-over-http)). Every copied
   object is checked against its ID and against the history the source listed, and objects
-  arrive after those they build on. A ref moves only to a commit whose history holds the one it
+  arrive after those they build on. Nothing is copied that a stored commit builds on, so a transfer does not
+  mend a [damaged repository](#check-and-repair). A ref moves only to a commit whose history holds the one it
   points to (a **fast-forward**), so nothing that was published gets lost; any other move raises
   `NotFastForwardError` (`.current`, `.new`): load the fetched tip, then merge the two or
   `rebase(local, remote_tip)`, publish and push again. `merge(remote_tip, local)` is a child of the
@@ -1413,6 +1433,40 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   shorten every ref whose history holds it, and collect with `min_age_seconds=0`; then do the same
   in every copy of the repository. This deletes files and does not overwrite the storage they were
   in.
+
+### Check and repair
+
+A stored commit has its whole history, and `store`, `publish` and all transfers rely on that: they stop at the
+first commit that is there. A disk can lose a file or change it all the same. Then these functions report
+success, and the hole stays until somebody reads that commit.
+
+- `verify(*, commit_id=None, progress=None)` reads every commit that a ref reaches, or the history of
+  `commit_id`, and checks each: its content against its ID, its format, and whether the commits that it
+  builds on are stored. It changes nothing and returns a `VerifyReport`: `ok`, the number of `intact`
+  commits, the IDs that are `missing` (sorted), the `damaged` ones (a dict from the ID to what is wrong), and
+  in `refs` which refs lead to which of them. A `commit_id` that is not stored is one that is missing.
+  A check takes as long as reading all these files. `progress(n)` is called after each commit with the number
+  of commits looked at so far, and its exception ends the call, as does a
+  [cancelled block](#cancellation).
+- **What is behind a hole is not known.** Nothing tells what a missing or damaged commit builds on. What only
+  that leads to is neither counted nor checked until the commit is mended.
+- **What it does not check.** A commit can be intact and still not fit its parent, if a program has forged
+  it: only `load` through a fresh handle tries that. Commits that no ref reaches are checked only with
+  `commit_id`. A damaged ref raises `SnapshotFormatError`, and a file that cannot be read for a reason that says
+  nothing about its content (a missing right) raises `RepositoryError`.
+- `repair(source)` puts back what `verify` finds on the histories of the refs and `source` has: another
+  `Repository`, a `RemoteRepository`, or a `Snapshot`, which has its own history. The refs of `source` do not
+  matter, and it may be damaged itself, in other places. Every commit is checked before it is written, and
+  then the commits it builds on are checked and mended, too, so one call mends what is behind a hole. The
+  file of a damaged commit is replaced in one step and never deleted before the good one is there. No
+  ref moves. The `RepairReport` has the IDs in `mended`, and in `left` the report of what is still missing or
+  damaged.
+- Others can read and write during both. A repair and a garbage collection wait for each other
+  (`RepositoryLockedError` after `lock_timeout`): `gc` deletes nothing while a commit that it needs is
+  missing or damaged. A repair that is stopped has mended a part, and the next one does the rest.
+- From a shell: `python -m chronograph verify PATH [--commit COMMIT] [--json]` and
+  `python -m chronograph repair PATH SOURCE [--json]`, where `SOURCE` is a path or a URL. The exit status is 1 if
+  something is wrong and stays wrong.
 
 ### Replication over HTTP
 
@@ -1674,7 +1728,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Empty node ID where a node is created or named by a change set (lookups treat `""` as an unknown ID) | `EmptyNodeId` | `InvalidNodeIdError` (`ValueError`) |
 | Negative weight | (type system: `u64`) | `InvalidWeightError` (`ValueError`) |
 | Weight above `2**64 - 1`, attribute integer outside 64 bits, and every other number that the type of its argument cannot hold: a timestamp outside 64 bits, a negative size, limit or seed, an `int` too large for a `float`. (`InvalidValueError` for `max_iterations` of `pagerank` and `label_propagation`, a variable index of `linear_program` and a degree of `havel_hakimi_graph`) | (type system) | `LimitExceededError` (`OverflowError`) |
-| Null attribute, attribute value nested more than 32 levels, other invalid argument values (for example a decreasing timestamp or a parameter outside its range) | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
+| Null attribute, attribute value nested more than 32 levels, other invalid argument values (for example a parameter outside its range) | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
 | Existing node / edge | `NodeExists`, `EdgeExists` | `NodeExistsError`, `EdgeExistsError` (`ValueError`; `.node` / `.edge`) |
 | Existing parallel edge key | `ParallelEdgeExists { u, v, key }` | `ParallelEdgeExistsError` (`EdgeExistsError`; `.edge`, `.key`) |
 | Duplicate inside a batch | `DuplicateNode`, `DuplicateEdge`, `DuplicateAttribute` | `DuplicateNodeError`, `DuplicateEdgeError`, `DuplicateAttributeError` (`ValueError`) |
@@ -1705,6 +1759,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Library function with a dense matrix that there is no memory for | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
+| Commit whose timestamp is earlier than the time of its parent, also after a replay | `TimeOrder { version, timestamp, parent }` | `TimeOrderError` (`InvalidValueError`; `.version_id`, `.timestamp`, `.parent_time`) |
 | Path that is not a repository, file-system failure, unreachable remote, wrong token | `Io { path, message, raw_os_error }` | `RepositoryError` (`OSError`, with `errno` when the OS supplies an error code) |
 | Ref lock held longer than `lock_timeout` | `Locked(path)` | `RepositoryLockedError` (`RepositoryError`, `TimeoutError`) |
 | Commit not in the repository | `CommitNotFound(id)` | `CommitNotFoundError` (`KeyError`; `.commit_id`) |

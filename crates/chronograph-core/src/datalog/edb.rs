@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::attrs::{Attrs, Value};
+use crate::attrs::{Attrs, Value, node_labels};
 use crate::cancel::{self, Ticker};
 use crate::diff::compose_all;
 use crate::graph::Snapshot;
@@ -68,28 +68,6 @@ impl<'g> Used<'g> {
     }
 }
 
-/// The labels of a node: its `label` attribute if it is a string, and the string elements of
-/// its `labels` attribute if it is a list (the convention of the query language).
-fn labels(label: Option<&Value>, list: Option<&Value>) -> Vec<Arc<str>> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(Value::Str(s)) = label {
-        seen.insert(s.as_ref());
-        out.push(s.clone());
-    }
-    if let Some(Value::List(items)) = list {
-        for item in items.iter() {
-            cancel::poll();
-            if let Value::Str(s) = item
-                && seen.insert(s.as_ref())
-            {
-                out.push(s.clone());
-            }
-        }
-    }
-    out
-}
-
 /// The facts about node `h` (if present in `s`): `node`, `attr` and `label`.
 pub(crate) fn node_facts(s: &Snapshot, h: Handle, used: Used, out: &mut Vec<Fact>) {
     let state = s.state();
@@ -120,7 +98,7 @@ pub(crate) fn node_facts(s: &Snapshot, h: Handle, used: Used, out: &mut Vec<Fact
         }
     }
     if used.has(Builtin::Label) {
-        for l in labels(attrs.get("label"), attrs.get("labels")) {
+        for l in node_labels(attrs.get("label"), attrs.get("labels")) {
             out.push((
                 Builtin::Label,
                 vec![Cell::Node(h), Cell::Term(Term::Str(l))],
@@ -410,12 +388,12 @@ impl Labels<'_> {
             });
             before
                 .entry(c.node)
-                .or_insert_with(|| labels(now[0].as_ref(), now[1].as_ref()));
+                .or_insert_with(|| node_labels(now[0].as_ref(), now[1].as_ref()));
             now[slot] = c.after.clone();
         }
         let lost = before.into_iter().filter_map(|(h, before)| {
             let now = &self.now[&h];
-            let after: HashSet<_> = labels(now[0].as_ref(), now[1].as_ref())
+            let after: HashSet<_> = node_labels(now[0].as_ref(), now[1].as_ref())
                 .into_iter()
                 .inspect(|_| cancel::poll())
                 .collect();

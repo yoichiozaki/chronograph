@@ -675,6 +675,22 @@ class Scenarios(HighsTestCase):
         self.assertEqual(len(seen), 6, seen)
         self.assertGreaterEqual(min(seen.values()), 10, seen)
 
+    def test_a_rejection_reports_the_original_reduced_cost_sign(self) -> None:
+        cases = ((False, 1, "lower"), (False, -1, "upper"), (True, 1, "upper"), (True, -1, "lower"))
+        for maximize, cost, bound in cases:
+            with self.subTest(maximize=maximize, cost=cost):
+                lp = alg.LinearProgram([cost], bounds=(0, 1), maximize=maximize)
+                result = lp.solve()
+                self.assertEqual(result.reduced_costs, [cost])
+                if bound == "lower":
+                    lp.set_bounds(0, -1, 1)
+                else:
+                    lp.set_bounds(0, 0, 2)
+                sign = "positive" if cost > 0 else "negative"
+                message = f"variable 0: {sign} reduced cost but not at its {bound} bound$"
+                with self.assertRaisesRegex(cg.InvalidValueError, message):
+                    result.verify(lp)
+
     def test_a_rejection_names_the_condition(self) -> None:
         lp = alg.LinearProgram([2], [([1], "<=", 3)], maximize=True)
         res = lp.solve()
@@ -701,6 +717,15 @@ class Scenarios(HighsTestCase):
         for objective in (b"\0", saved[1][:-1], saved[1] * 2, saved[1][:-1] + b"\0" * 9):
             with self.assertRaisesRegex(cg.InvalidValueError, "this is not a saved result$"):
                 restore(saved[0], objective, *saved[2:])
+
+    def test_zero_pivots_can_prove_unboundedness_or_infeasibility(self) -> None:
+        for lp, status in (
+            (alg.LinearProgram([-1]), "unbounded"),
+            (alg.LinearProgram([0], [([0], ">=", 1)]), "infeasible"),
+        ):
+            result = lp.solve(max_pivots=0)
+            self.assertEqual(result.status, status)
+            self.assertEqual((result.stats["float_pivots"], result.stats["exact_pivots"]), (0, 0))
 
     def test_a_budget_of_pivots(self) -> None:
         rng = random.Random(8580)
@@ -1188,6 +1213,20 @@ def check_tree(
 
 
 class IntegerPrograms(HighsTestCase):
+    def test_a_ray_must_keep_new_integer_variables_integral(self) -> None:
+        lp = alg.LinearProgram([-1, 0], [([2, -1], "==", 0)])
+        old = lp.solve()
+        self.assertTrue(old.verify(lp))
+        lp.set_integer(0, True)
+        fresh = lp.solve()
+        for result in (old, pickle.loads(pickle.dumps(old))):
+            self.assertEqual(result.ray, [Fraction(1, 2), 1])
+            with self.assertRaisesRegex(cg.InvalidValueError, "ray.*variable 0.*not an integer"):
+                result.verify(lp)
+        for result in (fresh, pickle.loads(pickle.dumps(fresh))):
+            self.assertEqual(result.ray, [1, 2])
+            self.assertTrue(result.verify(lp))
+
     def random_program(self, rng: random.Random) -> tuple[list[Fraction], list[Row], list[Bound], bool, int]:
         """A program whose first variables, as many as the last number says, are integers with bounds."""
         n = rng.randint(2, 4)

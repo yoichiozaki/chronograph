@@ -45,12 +45,13 @@ use std::sync::Arc;
 
 use crate::attrs::Value;
 use crate::cancel;
-use crate::diff::{compose, compose_all};
-use crate::error::{Error, Result};
+use crate::diff::{EdgeAttrSide, EdgeSide, NodeAttrSide, NodeSide, compose, compose_attrs};
+use crate::error::Result;
 use crate::graph::Snapshot;
+use crate::once::Once;
 use crate::sssp::UpdateMode;
 use crate::symbols::NamesView;
-use crate::version::{VersionId, VersionMeta, descendant_path};
+use crate::version::{VersionId, VersionMeta};
 
 /// A node membership change: `before`/`after` tell whether the node is present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,6 +208,9 @@ pub struct DeltaPath<'a> {
     steps: Vec<&'a VersionMeta>,
     names: NamesView,
     directed: bool,
+    /// What the steps come to, composed when a net list is first asked for.
+    net: Once<(NodeSide, EdgeSide)>,
+    net_attrs: Once<(NodeAttrSide, EdgeAttrSide)>,
 }
 
 impl fmt::Debug for DeltaPath<'_> {
@@ -242,12 +246,12 @@ impl DeltaPath<'_> {
     /// Net node changes from the index version to the target (intermediate states that cancel
     /// out are dropped), in unspecified order.
     pub fn net_nodes(&self) -> Vec<NodeChange<'_>> {
-        compose(&self.steps)
-            .0
-            .into_iter()
+        let (nodes, _) = self.net.get_or_init(|| compose(&self.steps));
+        nodes
+            .iter()
             .inspect(|_| cancel::poll())
             .filter(|(_, (b, a))| b != a)
-            .map(|(h, (before, after))| NodeChange {
+            .map(|(&h, &(before, after))| NodeChange {
                 id: self.names.get(h),
                 before,
                 after,
@@ -257,12 +261,12 @@ impl DeltaPath<'_> {
 
     /// Net edge changes from the index version to the target, in unspecified order.
     pub fn net_edges(&self) -> Vec<EdgeChange<'_>> {
-        compose(&self.steps)
-            .1
-            .into_iter()
+        let (_, edges) = self.net.get_or_init(|| compose(&self.steps));
+        edges
+            .iter()
             .inspect(|_| cancel::poll())
             .filter(|(_, (b, a))| b != a)
-            .map(|((u, v), (before, after))| EdgeChange {
+            .map(|(&(u, v), &(before, after))| EdgeChange {
                 u: self.names.get(u),
                 v: self.names.get(v),
                 before,
@@ -274,29 +278,28 @@ impl DeltaPath<'_> {
     /// Net attribute changes from the index version to the target (node attributes have `v:
     /// None`), in unspecified order.
     pub fn net_attrs(&self) -> Vec<AttrChange<'_>> {
-        let composed = compose_all(&self.steps);
-        let nodes = composed
-            .node_attrs
-            .into_iter()
+        let (nodes, edges) = self.net_attrs.get_or_init(|| compose_attrs(&self.steps));
+        let nodes = nodes
+            .iter()
             .filter(|(_, (b, a))| b != a)
             .map(|((h, key), (before, after))| AttrChange {
-                u: self.names.get(h),
+                u: self.names.get(*h),
                 v: None,
-                key,
-                before,
-                after,
+                key: key.clone(),
+                before: before.clone(),
+                after: after.clone(),
             });
-        let edges = composed
-            .edge_attrs
-            .into_iter()
-            .filter(|(_, (b, a))| b != a)
-            .map(|(((u, v), key), (before, after))| AttrChange {
-                u: self.names.get(u),
-                v: Some(self.names.get(v)),
-                key,
-                before,
-                after,
-            });
+        let edges =
+            edges
+                .iter()
+                .filter(|(_, (b, a))| b != a)
+                .map(|(((u, v), key), (before, after))| AttrChange {
+                    u: self.names.get(*u),
+                    v: Some(self.names.get(*v)),
+                    key: key.clone(),
+                    before: before.clone(),
+                    after: after.clone(),
+                });
         nodes.chain(edges).inspect(|_| cancel::poll()).collect()
     }
 }
@@ -420,22 +423,15 @@ impl<A: IncrementalAlgorithm> Index<A> {
     /// Index for `target`: the same version (returns a clone) or a strict descendant in the
     /// same lineage (`UnrelatedLineage` / `NotDescendant` otherwise).
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
-        if !self.snapshot.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if self.snapshot.same_version(target) {
+        let Some(steps) = self.snapshot.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let steps = descendant_path(self.snapshot.meta(), target.meta()).ok_or_else(|| {
-            Error::NotDescendant {
-                from: self.snapshot.version_id().to_string(),
-                to: target.version_id().to_string(),
-            }
-        })?;
+        };
         let delta = DeltaPath {
             steps,
             names: target.names(),
             directed: target.is_directed(),
+            net: Once::default(),
+            net_attrs: Once::default(),
         };
         let version_steps = delta.version_steps() as u64;
         let updated = self.algorithm.advance(&self.state, &delta, target)?;

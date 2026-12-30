@@ -26,15 +26,15 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::cancel::Ticker;
-use crate::diff::{ValueChange, changed_values, compose};
+use crate::diff::{ValueChange, changed_values, classify, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec};
 use crate::slots::{Slots, with_slots};
-use crate::sssp::{UpdateMode, UpdatePolicy, classify};
-use crate::symbols::{Handle, NamesView};
-use crate::version::{VersionId, descendant_path};
+use crate::sssp::{UpdateMode, UpdatePolicy};
+use crate::symbols::{Handle, NamesView, pair};
+use crate::version::VersionId;
 
 /// Counters describing how one [`Triangles`] version was produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,11 +121,6 @@ impl fmt::Debug for Triangles {
     }
 }
 
-#[inline]
-fn key(a: Handle, b: Handle) -> (Handle, Handle) {
-    if a <= b { (a, b) } else { (b, a) }
-}
-
 /// Whether edge `{a, b}` exists in `state` and is not hidden by `skip`.
 #[inline]
 fn present(
@@ -135,7 +130,7 @@ fn present(
     a: Handle,
     b: Handle,
 ) -> bool {
-    !skip.contains(&key(a, b)) && state.edge_weight(a, b, names).is_some()
+    !skip.contains(&pair(a, b)) && state.edge_weight(a, b, names).is_some()
 }
 
 /// Common neighbors `w ∉ {u, v}` of `u` and `v` in `state` without the edges in `skip`, or `None`
@@ -163,7 +158,7 @@ fn common_neighbors(
         .iter()
         .map(|a| a.node)
         .filter(|&w| w != u && w != v)
-        .filter(|&w| !skip.contains(&key(small, w)) && present(state, names, skip, large, w));
+        .filter(|&w| !skip.contains(&pair(small, w)) && present(state, names, skip, large, w));
     Some(common.collect())
 }
 
@@ -292,17 +287,9 @@ impl Triangles {
     /// [`UpdatePolicy`].
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let me = &self.inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
-        }
-        if me.same_version(target) {
+        let Some(path) = me.path_to(target)? else {
             return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        };
         let mut stats = TriangleStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
         let (mut removed_nodes, mut added_nodes) = (Vec::new(), Vec::new());
@@ -357,7 +344,7 @@ impl Triangles {
             let Some(common) = common_neighbors(old, &names, &gone, u, v, scanned, budget) else {
                 return self.rebuild(target, stats, OVER_BUDGET.to_string());
             };
-            gone.insert(key(u, v));
+            gone.insert(pair(u, v));
             stats.removed_edges += 1;
             stats.changed_triangles += common.len() as u64;
             total -= common.len() as i128;
@@ -369,13 +356,13 @@ impl Triangles {
         }
         // Insertions against the target minus the insertions not processed yet.
         let proper = inserted.iter().filter(|(u, v)| u != v);
-        let mut pending: HashSet<_> = proper.map(|&(u, v)| key(u, v)).collect();
+        let mut pending: HashSet<_> = proper.map(|&(u, v)| pair(u, v)).collect();
         for &(u, v) in &inserted {
             ticker.tick();
             if u == v {
                 continue;
             }
-            pending.remove(&key(u, v));
+            pending.remove(&pair(u, v));
             let scanned = &mut stats.scanned_edges;
             let Some(common) = common_neighbors(state, &names, &pending, u, v, scanned, budget)
             else {

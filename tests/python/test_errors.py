@@ -51,6 +51,7 @@ class Hierarchy(unittest.TestCase):
             cg.GraphKindError: ValueError,
             cg.NotAcyclicError: ValueError,
             cg.SnapshotFormatError: ValueError,
+            cg.TimeOrderError: ValueError,
             cg.MergeConflictError: ValueError,
             cg.ReplayConflictError: ValueError,
             cg.NegativeCycleError: ValueError,
@@ -104,6 +105,11 @@ class Hierarchy(unittest.TestCase):
                 lambda: cg.sssp(base, "Tokyo").diff(cg.sssp(base, "Tokyo", direction="reverse")),
                 cg.IndexMismatchError,
                 {},
+            ),
+            (
+                lambda: base.branch().commit(timestamp=5).branch().commit(timestamp=4),
+                cg.TimeOrderError,
+                {"version_id": None, "timestamp": 4, "parent_time": 5},
             ),
             (lambda: cg.Snapshot.from_bytes(b"not a snapshot"), cg.SnapshotFormatError, {}),
             (lambda: cg.sssp(base, "Tokyo", policy="eager"), cg.InvalidValueError, {}),  # type: ignore[arg-type]

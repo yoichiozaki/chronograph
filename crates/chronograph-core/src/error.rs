@@ -146,6 +146,16 @@ pub enum Error {
         /// Its conflicts.
         conflicts: Vec<Conflict>,
     },
+    /// A commit would be earlier than its parent, and times must not decrease along history.
+    TimeOrder {
+        /// The version that was to be replayed ([`crate::rebase`], [`crate::Repository::publish`]), or
+        /// `None` for a new commit.
+        version: Option<String>,
+        /// The timestamp of the commit.
+        timestamp: i64,
+        /// The time of the version that it was to follow.
+        parent: i64,
+    },
     /// A repository file or directory could not be read or written.
     Io {
         /// The file or directory.
@@ -281,6 +291,14 @@ impl Error {
     }
 }
 
+/// What is wrong with a commit at `timestamp` on a version whose time is `parent`.
+pub(crate) fn too_early(timestamp: i64, parent: i64) -> String {
+    format!(
+        "timestamp {timestamp} is earlier than {parent}, the time of the parent version; timestamps \
+         must not decrease along history"
+    )
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -380,6 +398,19 @@ impl fmt::Display for Error {
                     conflicts.len()
                 )?;
                 write_conflicts(f, conflicts)
+            }
+            Error::TimeOrder {
+                version,
+                timestamp,
+                parent,
+            } => {
+                match version {
+                    Some(version) => {
+                        write!(f, "version {version} is too early for the new base: ")?
+                    }
+                    None => write!(f, "invalid argument: ")?,
+                }
+                f.write_str(&too_early(*timestamp, *parent))
             }
             Error::Io { path, message, .. } => write!(f, "{path}: {message}"),
             Error::CommitNotFound(id) => write!(f, "commit {id} is not in the repository"),

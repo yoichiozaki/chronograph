@@ -6,6 +6,7 @@
 //! native reference it needs has been cloned into owned values. Errors map to the exception
 //! hierarchy defined in pure Python in `chronograph._errors`.
 
+use std::fmt::Display;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -78,6 +79,7 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, ConvergenceError);
     pyo3::import_exception!(chronograph._errors, NegativeCycleError);
     pyo3::import_exception!(chronograph._errors, ReplayConflictError);
+    pyo3::import_exception!(chronograph._errors, TimeOrderError);
     pyo3::import_exception!(chronograph._errors, RepositoryError);
     pyo3::import_exception!(chronograph._errors, RepositoryLockedError);
     pyo3::import_exception!(chronograph._errors, CommitNotFoundError);
@@ -159,6 +161,11 @@ fn to_py_err(e: core::Error) -> PyErr {
             let details: Vec<ConflictTuple> = conflicts.into_iter().map(conflict_tuple).collect();
             exc::ReplayConflictError::new_err((msg, details, version))
         }
+        E::TimeOrder {
+            version,
+            timestamp,
+            parent,
+        } => exc::TimeOrderError::new_err((msg, version, timestamp, parent)),
         E::Io {
             raw_os_error: Some(code),
             ..
@@ -391,7 +398,7 @@ fn check_weight(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
     ),)))
 }
 
-fn check_id(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
+fn check_id(obj: &Bound<'_, PyAny>, what: impl Display) -> PyResult<String> {
     match obj.cast::<PyString>() {
         Ok(s) => Ok(s.to_str()?.to_owned()),
         Err(_) => Err(PyTypeError::new_err(format!(
@@ -722,6 +729,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<repo::PyTransaction>()?;
     m.add_class::<repo::PyCommitInfo>()?;
     m.add_class::<repo::PyGcReport>()?;
+    m.add_class::<repo::PyVerifyReport>()?;
+    m.add_class::<repo::PyRepairReport>()?;
     m.add_class::<repo::PyRemoteRepository>()?;
     m.add_class::<repo::PyRepositoryServer>()?;
     m.add_class::<cancel::PyCancellationToken>()?;

@@ -125,6 +125,7 @@ class Types(unittest.TestCase):
             "Direction": lambda x: cg.sssp(d, "a", direction=x),
             "DegreeKind": lambda x: alg.average_neighbor_degree(d, source=x),
             "ColoringStrategy": lambda x: alg.greedy_color(s, x),
+            "Times": lambda x: cg.rebase(s, s, times=x),
             "TspMethod": lambda x: alg.traveling_salesman_problem(s, method=x),
             "RelationKind": lambda x: alg.linear_program([1], [([1], x, 4)], bounds=(0, 9)),
             "FlowObjectiveKind": lambda x: alg.multicommodity_flow(d, [("a", "c", 1)], objective=x),

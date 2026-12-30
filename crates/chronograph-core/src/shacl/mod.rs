@@ -179,6 +179,7 @@ use crate::cancel;
 use crate::datalog::tree::Tree;
 use crate::diff::compose_all;
 use crate::error::{Error, Result};
+use crate::fnv;
 use crate::graph::Snapshot;
 use crate::once::Once;
 use crate::ontology::Reasoner;
@@ -189,7 +190,7 @@ use crate::rdf::{self, Dataset, Format, Graphs, RDF_TYPE, RdfView};
 use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::Handle;
-use crate::version::{VersionId, VersionMeta, descendant_path};
+use crate::version::{VersionId, VersionMeta};
 
 use data::{Asserted, Data, Entailed};
 use eval::Eval;
@@ -561,11 +562,7 @@ type Bucket = Arc<[(Arc<str>, Results)]>;
 
 /// The key of a (root shape, focus node) pair: the root's index and the focus node's hash.
 fn key(root: usize, focus: &str) -> [u32; 3] {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in focus.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
+    let h = fnv::extend(fnv::EMPTY, focus.as_bytes());
     [root as u32, (h >> 32) as u32, h as u32]
 }
 
@@ -1197,7 +1194,7 @@ impl Validator {
         let inner = &self.inner;
         inner.source.check_same(&target)?;
         let (me, to) = (inner.source.snapshot(), &target.snapshot().clone());
-        if me.same_version(to) {
+        let Some(path) = me.path_to(to)? else {
             return Ok(match target {
                 Source::Asserted(..) => self.clone(),
                 // The reasoner may have another policy than the one before.
@@ -1208,11 +1205,7 @@ impl Validator {
                     }),
                 },
             });
-        }
-        let path = descendant_path(me.meta(), to.meta()).ok_or_else(|| Error::NotDescendant {
-            from: me.version_id().to_string(),
-            to: to.version_id().to_string(),
-        })?;
+        };
         let edges = changed_edges(&path);
         let hazards = inner.shapes.inner.compiled.hazards.as_ref().map(|queries| {
             let graphs = target.graphs();

@@ -254,12 +254,20 @@ the reasoner applies the instance rules that type an individual to one fresh ins
 named class (the `class:` rules of the tables), and `a ⊑ b` holds when the fresh instance of `a`
 becomes a member of `b`. A class is unsatisfiable when its fresh instance violates a rule that
 concludes `false`: it is a subclass of two disjoint classes, of `owl:Nothing`, of a class and
-its complement, or its values contradict a cardinality of 0 or disjoint properties. This is
-sound (every subsumption and every unsatisfiable class it reports is entailed) but not complete:
-it does not follow how a fresh instance would interact with other individuals (`owl:sameAs`, the
-types of the values of `owl:hasValue` restrictions), and OWL 2 RL itself omits inferences such
-as subsumptions by existential restrictions (`∃eats.⊤ ⊑ Animal` from a domain). With the RDFS
-profile only `rdfs:subClassOf` counts, and no class is ever unsatisfiable.
+its complement, or its values contradict a cardinality of 0 or disjoint properties.
+
+A subclass of a restriction `P some D` has a value in `D`, although OWL 2 RL creates none. The
+class-level rules follow the pair of the instance and this value along the subproperties,
+equivalent properties and inverses of `P`: domains and ranges type both ends, wider restrictions
+hold for the instance (`∃eats.Cat ⊑ ∃consumes.Animal`, `∃eats.⊤ ⊑ Animal` from a domain), and
+where there can be no such value, the class is unsatisfiable. These conclusions are about named
+classes only: they are no triples, and `triples()` stays the closure of OWL 2 RL.
+
+All of this is sound (every subsumption and every unsatisfiable class it reports is entailed) but
+not complete: it does not follow how a fresh instance would interact with other individuals
+(`owl:sameAs`, the types of the values of `owl:hasValue` restrictions), and it does not hold a
+required value against `owl:allValuesFrom` or a maximum cardinality. With the RDFS profile only
+`rdfs:subClassOf` counts, and no class is ever unsatisfiable.
 
 **Inconsistencies.** `inconsistencies()` lists the instances of the rules that conclude `false`:
 members of `owl:Nothing` (`cls-nothing2`), members of disjoint classes (`cax-dw`, `cax-adc`),
@@ -360,6 +368,10 @@ of other relations show how list and class-level rules got there:
 | `class` | `(c,)` | a named class |
 | `ptype`, `pval`, `pall` | `(c, d)`, `(c, p, y)`, `(c, l)` | the fresh instance of `c` is a member of `d`, has the value `y` for `p`, is a member of every class from list cell `l` on |
 | `unsat` | `(c,)` | `c` is unsatisfiable |
+| `psub`, `pinv` | `(p, q)` | what `p` relates, `q` relates too; what `p` relates, `q` relates the other way round (for the properties `p` of restrictions with a value) |
+| `some` | `(r, p, d)` | `r` is the restriction `p some d` |
+| `vtype`, `vnone` | `(p, d, e)`, `(p, d)` | the value that `p some d` requires is a member of `e`; there can be no such value |
+| `rtype`, `rnone` | `(r, e)`, `(r,)` | the members of the restriction `r` are members of `e`; it can have no member |
 | `inconsistent` | `(rule, terms...)` | an inconsistency, padded with `""` to five values |
 
 A relation that [rules of your own](#rules-of-your-own) define has the name that they give it.
@@ -689,6 +701,39 @@ others.
 | `class:cls-maxqc1` | covered | unsatisfiable: a value of a class with maximum qualified cardinality 0 |
 | `class:cls-maxqc2` | covered | unsatisfiable: a value with maximum qualified cardinality 0 on owl:Thing |
 | `class:prp-pdw` | covered | unsatisfiable: one value for two disjoint properties |
+
+The rules for restrictions with a value follow these, so an explanation uses them only where the
+others do not lead to the conclusion as early. They hold in the Direct Semantics of OWL 2: take any model, a member of
+`P some D` and its value in `D`; the last column says why the rule is right about this pair.
+Their arguments are nodes of the graph, so they create nothing and end. An equivalent property is
+a subproperty in both directions (`scm-eqp1`).
+
+| Rule | Coverage | What it does | Why it is sound |
+|---|---|---|---|
+| `class:properties` | covered | the properties of restrictions with a value | every property is a subproperty of itself |
+| `class:scm-spo` | covered | scm-spo for them and for their inverses | a pair of `P` is one of `Q`, turned round or not, and so one of every property above `Q` |
+| `class:prp-inv1` | covered | prp-inv1 for the pairs of these properties | a pair of `Q` turned round is one of its inverse; turned round twice it is the same pair |
+| `class:prp-inv2` | covered | prp-inv2 for the pairs of these properties | the same, since `owl:inverseOf` holds in both directions |
+| `class:prp-symp` | covered | prp-symp for the pairs of these properties | a symmetric property is its own inverse |
+| `class:prp-inv` | covered | a value of the fresh instance along two inverses | a pair of `P` is one of `Q` |
+| `class:prp-rng` | covered | prp-rng of an inverse for the fresh instance | the instance is a value of `Q`, so it is in the range of `Q` |
+| `class:value` | covered | the value that P some D requires is a member of D | the meaning of `owl:someValuesFrom` |
+| `class:value-cax-sco` | covered | cax-sco for the required value | a member of a class is one of its superclasses |
+| `class:value-prp-rng` | covered | prp-rng for the required value | it is a value of every `Q` above `P` |
+| `class:value-prp-dom` | covered | prp-dom of an inverse for the required value | it has the instance as its value for `Q` |
+| `class:value-cls-svf2` | covered | cls-svf2 of an inverse for the required value | it has a value for `Q`, and everything is in `owl:Thing` |
+| `class:value-some` | covered | a required value that is a member of P some D itself | what holds for every member of a restriction holds for this one |
+| `class:some-prp-dom` | covered | prp-dom for the members of P some D | a member has a value for `P`, and so for every `Q` above it |
+| `class:some-prp-rng` | covered | prp-rng of an inverse for the members of P some D | a member is a value of `Q` |
+| `class:some-cls-svf1` | covered | cls-svf1 for the members of P some D | the same value is one for `Q`, and in the class `E` of the wider restriction |
+| `class:some-cls-svf2` | covered | cls-svf2 for the members of P some D | the same value is one for `Q`, and everything is in `owl:Thing` |
+| `class:some` | covered | a fresh instance that is a member of P some D | what holds for every member of a restriction holds for this one |
+| `class:value-cls-nothing2` | covered | no value: a member of owl:Nothing | `owl:Nothing` is empty |
+| `class:value-cax-dw` | covered | no value: a member of two disjoint classes | they have no common member |
+| `class:value-cax-adc` | covered | no value: a member of two members of owl:AllDisjointClasses | they have no common member |
+| `class:value-cls-com` | covered | no value: a member of a class and its complement | they have no common member |
+| `class:value-unsat` | covered | no value: a member of an unsatisfiable class or restriction | it is empty in every model |
+| `class:some-unsat` | covered | unsatisfiable: a subclass of P some D that can have no value | every member would need the value |
 
 ## Alignment
 
@@ -1047,8 +1092,9 @@ let with_rules = Reasoner::build_with_rules(&dataset, &graphs, Profile::OwlRl, r
   and property hierarchies, every OWL 2 RL construct, individuals) and compares the reasoner
   with [owlrl] 7.6.2 on rdflib, a pinned test dependency: the RDFS entailments of 150 ontologies,
   the OWL 2 RL entailments and inconsistencies of 150 more, and the types owlrl derives for a
-  fresh individual of each class against `is_subclass` (60 ontologies, equal; 15 more with
-  `owl:hasValue`, where the reasoner must be sound). The comparisons leave out what owlrl does
+  fresh individual of each class against `is_subclass` (62 ontologies, equal; 15 more with
+  `owl:hasValue`, where the reasoner must be sound). As owlrl creates no individuals, the fresh
+  ones get the values that their restrictions require, and these values theirs. The comparisons leave out what owlrl does
   differently and check it separately: it adds `rdf:type rdfs:Resource` only for the triples of
   its first round, and skips the last list member in `prp-key`, `eq-diff2`, `eq-diff3` and
   `prp-adp`. The tests skip when owlrl is not installed.
@@ -1088,7 +1134,11 @@ let with_rules = Reasoner::build_with_rules(&dataset, &graphs, Profile::OwlRl, r
 
 - OWL 2 RL is a rule profile: it is sound for OWL 2 but leaves out inferences that need
   reasoning by cases or existential individuals, and the class-level rules add a fresh instance
-  per class without following its interactions with other individuals (above).
+  per class without following its interactions with other individuals (above). Of the value that a
+  restriction requires they know the types that follow from its class, the hierarchy of properties
+  and inverses, but not those from `owl:allValuesFrom`, from an intersection that it is a member of
+  by its conjuncts, from the existence of a value for an inverse in a class other than `owl:Thing`, or
+  from its being the same as another value of a functional property or under a maximum cardinality.
 - The datatype rules cover the datatypes that `chronograph.rdf` supports; nothing is concluded about
   the values of literals of others. The class-level rules do not follow the types of literals: a
   class whose instances need a value of two disjoint datatypes is not reported as unsatisfiable.
