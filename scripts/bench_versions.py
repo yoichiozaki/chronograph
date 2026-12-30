@@ -602,9 +602,7 @@ def large_forest(algorithms: Any, _: Any) -> Any:
 
     rng = random.Random(4)
     weights = {tuple(sorted(rng.sample(range(20_000), 2))): rng.randint(1, 999) for _ in range(120_000)}
-    g = cg.Graph(directed=False)
-    g.add_edges([(f"n{u}", f"n{v}", w) for (u, v), w in weights.items()])
-    s = g.commit()
+    s = cg.from_edges([(f"n{u}", f"n{v}", w) for (u, v), w in weights.items()], directed=False)
     return lambda: algorithms.minimum_spanning_forest(s)
 
 
