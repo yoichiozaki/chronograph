@@ -377,6 +377,8 @@ fn plan_merge<'q>(
     seek::Planner {
         seg,
         params: planner.params,
+        imports: &planner.imports,
+        paths: &[],
         slots: &rows.slots,
         bound,
         weights: true,

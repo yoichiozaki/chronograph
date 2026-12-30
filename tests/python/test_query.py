@@ -170,6 +170,36 @@ class Basics(unittest.TestCase):
 
 
 class Plans(unittest.TestCase):
+    def test_lookup_operands_must_be_bound_before_the_step(self) -> None:
+        s = cg.from_edges([("a", "b", 1)])
+        for run in (False, True):
+            for condition in ("id(n) = id(n)", "n.x = n.y", "n.x = size([(n)-->(m) | m])"):
+                text = f"MATCH (n) WHERE {condition} RETURN n"
+                start = cg.explain(s, text, run=run).steps[0].steps[0]
+                self.assertEqual((start.access, start.lookup), ("all nodes", "all nodes"))
+                self.assertEqual(start.tried, 2 if run else None)
+            text = "UNWIND ['a'] AS k MATCH (n) WHERE id(n) = k RETURN n"
+            start = cg.explain(s, text, run=run).steps[1].steps[0]
+            self.assertEqual((start.access, start.lookup), ("id", "id = k"))
+            self.assertEqual(start.tried, 1 if run else None)
+
+    def test_lookup_names_beyond_64_checks(self) -> None:
+        g = cg.Graph()
+        for n in "ab":
+            g.add_node(n, {"x": 1, "y": int(n == "a")})
+        s = g.commit()
+        for count in (63, 64, 65):
+            prefix = "MATCH (n) WHERE " + "n.x = 1 AND " * count
+            for condition, kind, lookup in (
+                ("id(n) = 'a'", "id", 'id = "a"'),
+                ("n.y = 1", "attribute", "attribute y = 1"),
+            ):
+                start = cg.explain(s, prefix + condition + " RETURN n", run=True).steps[0].steps[0]
+                self.assertEqual((start.access, start.lookup, start.estimate, start.tried), (kind, lookup, 1, 1))
+            text = prefix + "n.y >= 1 AND n.y < 2 RETURN n"
+            start = cg.explain(s, text, run=True).steps[0].steps[0]
+            self.assertIn("attribute y >= 1 and attribute y < 2", start.lookup or "")
+
     def test_a_plan_is_a_frozen_value(self) -> None:
         g = cg.Graph()
         g.add_node("a", {"label": "City"})

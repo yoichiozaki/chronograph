@@ -1011,6 +1011,8 @@ impl<'q> Planner<'q, '_> {
         seek::Planner {
             seg,
             params: self.params,
+            imports: &self.imports,
+            paths: &paths,
             slots: &layout.slots,
             bound,
             weights: false,
