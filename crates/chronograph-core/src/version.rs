@@ -20,7 +20,7 @@ use crate::attrs::Value;
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::lookup::Recent;
+use crate::lookup::{Recent, Shelf};
 use crate::merge::Nodes;
 use crate::symbols::{Claims, Handle, SymbolTable};
 
@@ -67,6 +67,8 @@ pub(crate) struct Lineage {
     pub(crate) symbols: SymbolTable,
     /// Indexes for lookups by label and attribute that later versions can start from.
     pub(crate) recent: Recent,
+    /// The same for the indexes of SPARQL.
+    pub(crate) recent_sparql: Mutex<Shelf<Arc<crate::sparql::index::Index>>>,
     next_seq: AtomicU64,
     /// The [`VersionMeta::order`] of the last commit that took the next one.
     newest: AtomicU64,
@@ -84,6 +86,7 @@ impl Lineage {
             multi,
             symbols: SymbolTable::default(),
             recent: Recent::default(),
+            recent_sparql: Mutex::default(),
             next_seq: AtomicU64::new(0),
             newest: AtomicU64::new(0),
         });

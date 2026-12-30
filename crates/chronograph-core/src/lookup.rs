@@ -35,7 +35,7 @@ use crate::graph::GraphState;
 use crate::pmap::{Iter, PMap};
 use crate::query::{cmp_values, value_prefix};
 use crate::symbols::{Handle, NamesView};
-use crate::version::{Lineage, VersionMeta};
+use crate::version::{CommitDelta, Lineage, VersionMeta};
 
 /// What an index finds nodes by.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -432,62 +432,98 @@ pub(crate) fn of_workspace<'p, I>(
 const HELD: usize = 4;
 
 /// An index with the version it describes.
-struct Held {
+struct Held<I> {
     version: Weak<VersionMeta>,
-    index: Index,
+    index: I,
 }
 
-/// The indexes that versions of a lineage used last, from which later versions start. They do not
-/// keep the versions alive, and are dropped after them.
+/// The indexes of one kind that versions of a lineage used last, from which later versions start. They do
+/// not keep the versions alive, and are dropped after them.
+pub(crate) struct Shelf<I>(Vec<Held<I>>);
+
+impl<I> Default for Shelf<I> {
+    fn default() -> Shelf<I> {
+        Shelf(Vec::new())
+    }
+}
+
+impl<I: Clone> Shelf<I> {
+    /// The index of the nearest version at hand that `version` is or descends from, with the
+    /// commits since then, newest first. `None` without one, or if it is more than `limit` changes
+    /// away: a commit counts as one and `changes` of it.
+    pub(crate) fn nearest<'v>(
+        &mut self,
+        version: &'v VersionMeta,
+        limit: usize,
+        changes: impl Fn(&CommitDelta) -> usize,
+    ) -> Option<(I, Vec<&'v VersionMeta>)> {
+        let held = &mut self.0;
+        let mut path = Vec::new();
+        let mut spent = 0;
+        let mut cur = version;
+        let found = loop {
+            // (No version that is gone is met: a version keeps its ancestors.)
+            if let Some(i) = held
+                .iter()
+                .position(|h| std::ptr::eq(h.version.as_ptr(), cur))
+            {
+                break i;
+            }
+            let Some(parent) = cur.parent.as_deref() else {
+                // A history that was started anew has the content of the version it continues.
+                let continued = |h: &Held<I>| {
+                    let old = h.version.upgrade();
+                    old.is_some_and(|v| cur.continues.is_some() && cur.continues == v.successor())
+                };
+                break held.iter().position(continued)?;
+            };
+            spent += 1 + changes(&cur.delta);
+            if spent > limit {
+                return None;
+            }
+            path.push(cur);
+            cur = parent;
+        };
+        // The last one is the one used last.
+        let found = held.remove(found);
+        let index = found.index.clone();
+        held.push(found);
+        Some((index, path))
+    }
+
+    /// Keeps the index of `version` at hand, if need be in place of the one that has not been
+    /// used for the longest time.
+    pub(crate) fn keep(&mut self, version: &Arc<VersionMeta>, index: &I) {
+        let held = &mut self.0;
+        held.retain(|h| {
+            h.version.strong_count() > 0 && !std::ptr::eq(h.version.as_ptr(), Arc::as_ptr(version))
+        });
+        if held.len() == HELD {
+            held.remove(0);
+        }
+        held.push(Held {
+            version: Arc::downgrade(version),
+            index: index.clone(),
+        });
+    }
+}
+
+/// A shelf for each kind of index.
 #[derive(Default)]
-pub(crate) struct Recent(Mutex<Vec<(Kind, Vec<Held>)>>);
+pub(crate) struct Recent(Mutex<Vec<(Kind, Shelf<Index>)>>);
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Recent {
-    /// The index of the nearest version at hand that `version` is or descends from, with the
-    /// values that it differs in. `None` without one, or if it is `limit` changes away or more
-    /// (a commit counts as one, too).
+    /// [`Shelf::nearest`], with the values that `version` differs in.
     fn nearest(&self, kind: &Kind, version: &VersionMeta, limit: usize) -> Option<(Index, Before)> {
         let ticker = Ticker::new();
-        let mut path: Vec<&VersionMeta> = Vec::new();
-        let index = {
+        let (index, path) = {
             let mut all = lock(&self.0);
-            let (_, held) = all.iter_mut().find(|(k, _)| k == kind)?;
-            let mut spent = 0;
-            let mut cur = version;
-            let found = loop {
-                // (No version that is gone is met: a version keeps its ancestors.)
-                if let Some(i) = held
-                    .iter()
-                    .position(|h| std::ptr::eq(h.version.as_ptr(), cur))
-                {
-                    break i;
-                }
-                let Some(parent) = cur.parent.as_deref() else {
-                    // A history that was started anew has the content of the version it continues.
-                    let continued = |h: &Held| {
-                        let old = h.version.upgrade();
-                        old.is_some_and(|v| {
-                            cur.continues.is_some() && cur.continues == v.successor()
-                        })
-                    };
-                    break held.iter().position(continued)?;
-                };
-                spent += 1 + cur.delta.node_attrs().len();
-                if spent > limit {
-                    return None;
-                }
-                path.push(cur);
-                cur = parent;
-            };
-            // The last one is the one used last.
-            let found = held.remove(found);
-            let index = found.index.clone();
-            held.push(found);
-            index
+            let (_, shelf) = all.iter_mut().find(|(k, _)| k == kind)?;
+            shelf.nearest(version, limit, |delta| delta.node_attrs().len())?
         };
         let mut before = Before::default();
         for meta in path.into_iter().rev() {
@@ -504,25 +540,13 @@ impl Recent {
         Some((index, before))
     }
 
-    /// Keeps the index of `version` at hand, if need be in place of the one that has not been
-    /// used for the longest time.
     fn keep(&self, kind: &Kind, version: &Arc<VersionMeta>, index: &Index) {
         let mut all = lock(&self.0);
         let i = all.iter().position(|(k, _)| k == kind).unwrap_or_else(|| {
-            all.push((kind.clone(), Vec::new()));
+            all.push((kind.clone(), Shelf::default()));
             all.len() - 1
         });
-        let held = &mut all[i].1;
-        held.retain(|h| {
-            h.version.strong_count() > 0 && !std::ptr::eq(h.version.as_ptr(), Arc::as_ptr(version))
-        });
-        if held.len() == HELD {
-            held.remove(0);
-        }
-        held.push(Held {
-            version: Arc::downgrade(version),
-            index: index.clone(),
-        });
+        all[i].1.keep(version, index);
     }
 }
 

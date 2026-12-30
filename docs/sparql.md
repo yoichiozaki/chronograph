@@ -123,7 +123,11 @@ or `+`, the elements of a group, the branches of a `UNION`) has no limit.
 
 Queries release the GIL; a snapshot is immutable, so threads can query it in parallel. The
 first query that reads a predicate without a subject or object (`?s :age ?a`) builds an index of
-the snapshot's edge keys, which is kept with the snapshot for the next queries.
+the snapshot's edge keys, which is kept with the snapshot for the next queries. The history keeps the
+last index too: the first such query on a later version only reads what the commits in between have
+changed (after a commit that changes a large part of the graph, or on a version that does not come
+after the last one that was asked, it reads all edges again). A merge of several `FROM` graphs also needs
+the blank nodes that these graphs share, and finds them anew after a change of a named graph.
 
 `sparql.explain(snapshot, text, ...)` takes the arguments of `query` and shows the plan: the order in which the
 patterns are matched, how each finds its triples, and what a [`SERVICE`](#other-endpoints-service) is asked for. [Slow queries](slow-queries.md) says how to read it.
@@ -723,7 +727,7 @@ triples. The size of the workspace does not matter, except for two indexes:
 
 - The index of edge keys, which a pattern needs whose subject is unbound, unless its object is an IRI
   or a blank node, and which `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY` need. A snapshot
-  keeps it for later queries, but every operation that needs it builds its own.
+  keeps it for later queries, on later versions too, but every operation that needs it builds its own.
 - The index of the blank nodes inside triple terms and in the names of graphs, which an update needs
   that involves a blank node or an annotation. The first such update reads every node ID and edge key.
   The workspace, its versions and their branches keep the index, and later updates read only what has
@@ -955,7 +959,7 @@ take about 10 ms, a chain of three joins over every entity (200,000 solutions) 0
 closure from one node over the whole graph 0.57 s, and a ground update of 4,000 quads 38 ms. The
 first query that reads a predicate alone or creates blank nodes (whose labels must occur nowhere in
 the data) builds an index of the snapshot's edge keys (0.18 s here), which later queries on the
-same version reuse. An update that creates 2,000 blank nodes took 0.2 s, most of it for the index
+same version reuse and later versions bring up to date. An update that creates 2,000 blank nodes took 0.2 s, most of it for the index
 of blank nodes that the workspace keeps from then on, and a later one that creates a single one
 0.1 ms. `LIMIT 10` of that chain took 0.03 ms and `ASK` 0.01 ms, and both 1.1 s before the engine stopped
 early. See [the measurements](performance.md#sparql-05).
