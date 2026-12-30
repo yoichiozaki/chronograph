@@ -234,8 +234,8 @@ Versioned knowledge graphs, live queries and exact optimization
   and integer `sum` through counts, the others recomputed for the groups whose matches changed),
   `ORDER BY`, `SKIP` and `LIMIT`, `UNION` and `UNION ALL`, across node, edge, weight, attribute, label
   and degree changes, and so are pattern predicates, `EXISTS { ... }`, `COUNT { ... }` and pattern
-  comprehensions with `MATCH` and `WHERE` inside. Other subqueries and shortest paths are evaluated from
-  scratch, with the reason. `changes(other)` and
+  comprehensions, also within each other. Subqueries with `OPTIONAL MATCH`, `WITH` or `UNWIND` inside and shortest
+  paths are evaluated from scratch, with the reason. `changes(other)` and
   `timeline(versions)` return `QueryChanges` change feeds (added and removed rows, a multiset
   difference) between any two versions. Results live in persistent B+ trees shared between
   versions; updates follow the conservative and dynamic policies and a work budget like the other
@@ -1372,7 +1372,10 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Standing Cypher queries watch for what is missing**: `WHERE NOT (a)-[:PAID_BY]->()`, `EXISTS { ... }`, `COUNT { ... } > 3` and pattern
   comprehensions follow the changes, where every version was evaluated from scratch. An update asks a subquery again only for the
   nodes that a change leads to ([guide](docs/standing-queries.md#what-is-maintained), #977). An answer that is the same for all rows is found once for
-  each version, and a subquery ends as soon as the standing query has done all the work that it may.
+  each version, and a subquery ends as soon as the standing query has done all the work that it may. Subqueries within subqueries are followed, too:
+  `EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE NOT (q)-[:KNOWS]->(p) }`; so are those that end with `DISTINCT`, aggregates or a page. What only
+  the rest of the query reads makes no subquery look for changes. `explain` has `rebuilds`: the steps of subqueries after whose changes a
+  maintained query has to evaluate everything (#989).
 - **Subqueries of Cypher**: `COUNT { ... } >= 3` stops at the third match, and like `EXISTS` raises no error of a match that it does not need.
   `EXISTS { ... }` and `COUNT { ... }` take several queries with `UNION`. A subquery is searched from the variable that it takes from outside, also if a
   condition compares with that (`COUNT { (q)-[:KNOWS]->(p) WHERE q.age > p.age }`). A pattern predicate or a subquery that can raise no error keeps

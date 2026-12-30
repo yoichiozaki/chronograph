@@ -672,8 +672,8 @@ A query that is asked again on every version can be registered once:
 `StandingQuery` whose `at(target)` evaluates only the matches that involve changed elements and
 whose `result` always equals `query` on the version; `changes(other)` and `timeline(versions)`
 list the rows that appeared and disappeared. Every clause that reads is maintained, and so
-are subqueries that consist of `MATCH`, `WHERE`, a plain `RETURN` and `UNION`; queries with `shortestPath`, `allShortestPaths` or
-other subqueries are evaluated from scratch on every version that has changed in what they read. See
+are subqueries of `MATCH`, `WHERE`, `RETURN` and `UNION`, also within each other; queries with `shortestPath`,
+`allShortestPaths` or other subqueries are evaluated from scratch on every version that has changed in what they read. See
 [standing queries](standing-queries.md#what-is-maintained).
 
 `cg.query_history(snapshot, text, params=None, *, since=None, max_rows=None)` looks back instead: every row that the query

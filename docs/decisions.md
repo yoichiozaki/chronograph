@@ -4139,7 +4139,7 @@ order.
      - **Only a judgment refuses.** A `ValueError` or an error of the library about the graph is one, and its text goes to the client. Everything else that
        a check raises is a mistake of the server's owner: the ref stays, the text stays on the server, and the client learns
        only that the check failed.
-137. **Queries look only where an answer can be, fifth part (0.5, #959, #960, #961, #970, #977, #978, #981, #982).**
+137. **Queries look only where an answer can be, fifth part (0.5, #959, #960, #961, #970, #977, #978, #981, #982, #989).**
      - **A lookup is chosen by what it takes, not by what it leaves.** The nodes of a label come in the order of their IDs, those of a range have
        to be sorted. One function says what each lookup costs, and what does not pay is no candidate.
      - **A lookup never hides an error.** `MATCH (h)-[:R {x: 1 / 0}]->(n)` fails if `h` has any relationship of this type. So the edge between two
@@ -4160,6 +4160,9 @@ order.
        memory for each row, also for those that nothing ever changes. What a comprehension lists is read outside of it, also by other subqueries,
        which come later in the text. So a change goes back from the last subquery to the first, once, through every list that holds a node with
        another answer. (Rounds until nothing new came up led through the whole graph, and stopped at a node that had been marked for another reason.)
+     - **A subquery is a query with changes of its own** (#989). It begins with what differs in the things that it reads itself, and with the elements
+       that the subqueries inside it have found: a node that an inner one takes from the outer one has changed for the outer one. If both take
+       it from outside, it goes on to whoever asks. What its `RETURN` makes of the matches is not looked at, because it changes only with them.
      - **`COUNT { ... }` stops when the comparison is settled** (#978), so an error that only a later match raises is not raised, as with `EXISTS`. A query
        that wants to hear of every error asks for the number itself.
      - **Cypher has its own index of types** (#970). A type is the attribute `type` of an edge, and a predicate of SPARQL is the key of a parallel edge, so
