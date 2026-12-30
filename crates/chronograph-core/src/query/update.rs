@@ -1511,10 +1511,11 @@ fn foreach_rows(
 /// Runs every part of a planned statement on `store`, clause by clause: the reading clauses of
 /// a part stream rows (see [`run_reads`](super::exec::run_reads)), and each clause that changes
 /// the graph receives every row before it applies its changes, so the clauses after it read the
-/// changed graph. Returns the values of `RETURN`.
+/// changed graph. Answers of subqueries are kept while clauses read, and forgotten when one changes the
+/// graph. Returns the values of `RETURN`.
 pub(crate) fn run(
     store: &mut Store,
-    program: &Program<'_>,
+    program: &mut Program<'_>,
     params: &BTreeMap<String, Value>,
 ) -> Result<Vec<Vec<V>>> {
     let mut results = Large::new(Vec::new());
@@ -1522,10 +1523,11 @@ pub(crate) fn run(
         let mut rows = vec![super::exec::unit_row(part)];
         let mut start = 0;
         loop {
+            program.kept = program.unasked();
             let cx = Cx {
                 view: &*store,
                 params,
-                program: Some(program),
+                program: Some(&*program),
             };
             let (end, reached) =
                 super::exec::run_reads(&cx, part, start, rows, &mut results, Wanted::All)?;
@@ -1534,6 +1536,7 @@ pub(crate) fn run(
             };
             #[cfg(test)]
             probes::REACHED.set(reached.clone());
+            program.kept = None;
             rows = apply(store, program, params, part, op, reached)?;
             start = end + 1;
         }

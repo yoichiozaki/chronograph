@@ -4034,6 +4034,7 @@ fn a_count_stops_when_its_comparison_is_settled() {
         ("half", Value::Float(1.5)),
         ("nan", Value::Float(f64::NAN)),
         ("nothing", Value::Null),
+        ("list", Value::from(vec![Value::Int(7), Value::Int(8)])),
     ];
     // What it finds until then is enough for every comparison, on either side.
     let (count, list) = ("COUNT { (a)-->(b) }", "size([(a)-->(b) | 1])");
@@ -4056,6 +4057,11 @@ fn a_count_stops_when_its_comparison_is_settled() {
         "9223372036854775807",
         "1e300",
         "-1e300",
+        "$two + 1",
+        "1 + 2",
+        "+3",
+        "size($list)",
+        "$nothing + 1",
     ] {
         for op in ["=", "<>", "<", "<=", ">", ">="] {
             comparisons.push(format!("# {op} {number}"));
@@ -4089,10 +4095,16 @@ fn a_count_stops_when_its_comparison_is_settled() {
         (format!("{edges} < 5"), "at most 5 rows", 5),
         (format!("1 < {edges} < 4"), "at most 4 rows", 4),
         (format!("{edges} >= 0"), "at most 0 rows", 0),
+        (format!("{edges} > $two + 1"), "at most 4 rows", 4),
+        (format!("1 + 2 > {edges}"), "at most 3 rows", 3),
+        (format!("{edges} >= +3"), "at most 3 rows", 3),
+        (format!("{edges} > size($list)"), "at most 3 rows", 3),
         (format!("{edges} + 1 > 0"), "", 5),
+        (format!("{edges} > COUNT {{ (a) }}"), "", 5),
     ] {
         let text = format!("RETURN {comparison} AS found");
-        let plan = explain_with(&snap, &text, &BTreeMap::new(), &options).unwrap();
+        let params = params.iter().map(|(k, v)| (k.to_string(), v.clone()));
+        let plan = explain_with(&snap, &text, &params.collect(), &options).unwrap();
         let step = &plan.steps[0].steps[0];
         let access = (!lookup.is_empty()).then_some("at most");
         assert_eq!(
@@ -4103,7 +4115,7 @@ fn a_count_stops_when_its_comparison_is_settled() {
         assert_eq!(step.steps.last().unwrap().rows, Some(rows), "{text}");
     }
     // A projection that needs all rows first takes them all.
-    for end in ["DISTINCT b", "b ORDER BY id(b)", "count(b) AS n"] {
+    for end in ["b ORDER BY id(b)", "DISTINCT b ORDER BY b", "count(b) AS n"] {
         let text = format!("RETURN COUNT {{ MATCH (a)-->(b) RETURN {end} }} > 0 AS found");
         let plan = explain_with(&snap, &text, &BTreeMap::new(), &options).unwrap();
         let step = &plan.steps[0].steps[0];
@@ -4119,10 +4131,80 @@ fn a_count_stops_when_its_comparison_is_settled() {
             [[Value::Bool(true)]]
         );
     }
-    for text in [format!("RETURN {failing}"), format!("RETURN {failing} > 1")] {
-        let error = query(&snap, &text, &BTreeMap::new()).unwrap_err();
+    // (What it is compared with fails after it, and only if a row gets there.)
+    for text in [
+        format!("RETURN {failing}"),
+        format!("RETURN {failing} > 1"),
+        format!("RETURN {failing} > $two + 'x'"),
+        format!("RETURN {edges} > 1 / 0"),
+    ] {
+        let params = BTreeMap::from([("two".to_owned(), Value::Int(2))]);
+        let error = query(&snap, &text, &params).unwrap_err();
         assert!(error.to_string().contains("zero"), "{text}: {error}");
     }
+    let nobody = format!("MATCH (x:Nobody) RETURN {edges} > 1 / 0");
+    assert_eq!(run(&snap, &nobody).rows, Vec::<Vec<Value>>::new());
+}
+
+/// `RETURN DISTINCT` in a `COUNT` that is compared gives its rows as they come, and they are those that it
+/// gives if all are counted.
+#[test]
+fn different_rows_are_counted_as_they_come() {
+    let ends = [
+        "MATCH (a)--(b) RETURN DISTINCT b",
+        "MATCH (a)--()--(b) RETURN DISTINCT b.x AS x, a.x = b.x AS same",
+        "MATCH (a)--(b) RETURN DISTINCT b SKIP 1",
+        "MATCH (a)--(b) RETURN DISTINCT b SKIP 1 LIMIT 2",
+        "MATCH (a)--(b) RETURN DISTINCT b LIMIT 0",
+        "MATCH (a)--(b) RETURN DISTINCT b UNION ALL MATCH (a)-->(b) RETURN DISTINCT b",
+        "MATCH (a)--(b) RETURN DISTINCT b UNION MATCH (b) RETURN DISTINCT b",
+    ];
+    for seed in 0..12 {
+        let snap = random_graph(seed);
+        for end in ends {
+            for n in 0..5 {
+                let text = format!(
+                    "MATCH (a) WITH a, COUNT {{ {end} }} AS n \
+                     RETURN n > {n} AS a, COUNT {{ {end} }} > {n} AS b, n > 0 AS c, EXISTS {{ {end} }} AS d"
+                );
+                for row in run(&snap, &text).rows {
+                    assert_eq!((&row[0], &row[2]), (&row[1], &row[3]), "{seed}: {text}");
+                }
+            }
+        }
+    }
+    // Of 1, 1, 2, 2, ... the first 7 have 4 different ones.
+    let end = "UNWIND range(2, 99) AS i RETURN DISTINCT i / 2 AS half";
+    let options = ExplainOptions {
+        run: true,
+        max_rows: Some(7),
+    };
+    let text = format!("RETURN COUNT {{ {end} }} > 3 AS found");
+    let plan = explain_with(&diamond(), &text, &BTreeMap::new(), &options).unwrap();
+    let count = &plan.steps[0].steps[0];
+    let rows: Vec<_> = count.steps.iter().map(|step| step.rows).collect();
+    assert_eq!((&*count.lookup, count.rows), ("at most 4 rows", Some(4)));
+    assert_eq!(rows, [Some(7), Some(4)]);
+}
+
+#[test]
+fn a_chain_of_comparisons_asks_once() {
+    let snap = diamond();
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let text = "MATCH (a) WHERE 0 < COUNT { (a)-->(b) } <= 1 RETURN id(a)";
+    let plan = explain_with(&snap, text, &BTreeMap::new(), &options).unwrap();
+    let count = plan.steps[0].steps.last().unwrap();
+    assert_eq!(
+        (count.kind, count.rows, count.tried),
+        ("count", Some(5), Some(4))
+    );
+    assert_eq!(run(&snap, text).rows, [[s("b")], [s("c")], [s("d")]]);
+    // The first comparison that is not true ends it.
+    let text = "MATCH (a) WHERE null < COUNT { (a)-->(b) } < 1 / 0 RETURN a";
+    assert_eq!(run(&snap, text).rows, Vec::<Vec<Value>>::new());
 }
 
 #[test]

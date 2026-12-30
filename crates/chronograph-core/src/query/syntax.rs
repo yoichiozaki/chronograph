@@ -326,7 +326,8 @@ pub(crate) enum Expr {
     /// Operators of one precedence, applied from left to right: `a + b - c`, `a OR b OR c`.
     Chain(Box<Expr>, Vec<(BinOp, Expr)>),
     /// Comparisons of neighbors, joined like with `AND`: `a < b <= c` is `a < b AND b <= c`,
-    /// with `b` evaluated once.
+    /// with `b` evaluated once. (In the `WHERE` of a `MATCH` they are conditions of their own, each checked
+    /// as soon as its variables are bound: `b` is evaluated once for those checked together.)
     Compare(Box<Expr>, Vec<(BinOp, Expr)>),
     IsNull(Box<Expr>, bool),
     /// `x:Label:...`: whether a node has every label.

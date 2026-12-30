@@ -544,14 +544,7 @@ fn lookups_of<'q>(c: &Condition<'q>, of: Of<'_>) -> Vec<Lookup<'q>> {
         },
         Condition::True(_) => Vec::new(),
         Condition::Related(a, op, b) => {
-            let flipped = match op {
-                BinOp::Lt => BinOp::Gt,
-                BinOp::Le => BinOp::Ge,
-                BinOp::Gt => BinOp::Lt,
-                BinOp::Ge => BinOp::Le,
-                same => *same,
-            };
-            let found = lookup(a, *op, b).or_else(|| lookup(b, flipped, a));
+            let found = lookup(a, *op, b).or_else(|| lookup(b, op.turned(), a));
             found.into_iter().collect()
         }
     }

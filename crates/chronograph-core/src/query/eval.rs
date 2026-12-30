@@ -235,12 +235,20 @@ impl<'a, G: GraphView> Cx<'a, G> {
         slots: &Slots,
     ) -> Result<bool> {
         let scope = Scope::new(row, slots);
+        // The right side of the last comparison: in a chain, it is the left side of the next one.
+        let mut last: Option<(&Expr, V)> = None;
         for c in conditions {
             let holds = match c {
                 Condition::True(e) => truth(&self.eval(e, &scope, None)?, "WHERE")?,
                 Condition::Related(a, op, b) => {
-                    let a = self.eval(a, &scope, None)?;
-                    related(*op, &a, &self.eval(b, &scope, None)?)
+                    let left = match last.take() {
+                        Some((e, value)) if std::ptr::eq(e, *a) => value,
+                        _ => self.eval(a, &scope, None)?,
+                    };
+                    let right = self.eval(b, &scope, None)?;
+                    let holds = related(*op, &left, &right);
+                    last = Some((*b, right));
+                    holds
                 }
             };
             if holds != Some(true) {

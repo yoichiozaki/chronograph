@@ -1629,6 +1629,24 @@ fn foreach_and_clauses_read_earlier_writes() {
     assert_eq!((r.rows.len(), r.counters.nodes_created), (1, 3));
 }
 
+/// A subquery that takes nothing from the row is asked again once the graph is another one.
+#[test]
+fn subqueries_count_what_was_written_before() {
+    let mut g = Graph::directed();
+    let r = x(
+        &mut g,
+        "FOREACH (k IN range(1, 3) | CREATE (:K {n: COUNT { (o:K) }})) \
+         WITH 1 AS one MATCH (k:K) RETURN k.n, COUNT { (o:K) }",
+    );
+    assert_eq!(r.rows, [[i(0), i(3)], [i(1), i(3)], [i(2), i(3)]]);
+    let r = x(
+        &mut g,
+        "MATCH (k:K) WITH k, COUNT { (o:K) } AS before CREATE (:K) \
+         WITH before, COUNT { (o:K) } AS after RETURN before, after",
+    );
+    assert_eq!(r.rows, vec![vec![i(3), i(6)]; 3]);
+}
+
 /// What an iteration of FOREACH deletes is null in everything after it: the later iterations of
 /// its row and of the other rows, the elements still to come, and the rows after the clause. A
 /// relationship created again between the same nodes is another one.
