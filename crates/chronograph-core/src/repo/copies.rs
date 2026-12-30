@@ -88,7 +88,9 @@ impl<'a> Copies<'a> {
             }
             let packs = match self.packs {
                 Some(packs) => packs.clone(),
-                None => self.repo.packs_with(self.id)?,
+                None if before.is_none() => self.repo.packs_with(self.id)?,
+                // No copy that the handle knew would do, but others can have written a pack since.
+                None => self.repo.current_packs()?,
             };
             for (pack, at) in packs.copies_outside(self.id) {
                 if let Some(found) = look(Stored::Packed(pack, at), false) {

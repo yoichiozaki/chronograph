@@ -399,9 +399,8 @@ fn scan_records(path: &Path, size: u64, found: &mut Scanned) -> io::Result<()> {
             let first = map.keys().next();
             first.is_some_and(|first| head[..32] == first.0[..])
         };
-        let is_index = (counted && told == Some(at))
-            || is_first(&found.intact)
-            || is_first(&found.entries);
+        let is_index =
+            (counted && told == Some(at)) || is_first(&found.intact) || is_first(&found.entries);
         if !search && !is_record && is_index {
             return Ok(());
         }
@@ -798,7 +797,7 @@ impl Repository {
     fn allow_packs(&self) -> std::result::Result<(), Unwritten> {
         self.check()?;
         let marker = self.root.join(MARKER);
-        let text = retrying(&marker, || fs::read_to_string(&marker));
+        let text = reading(&marker, || fs::read_to_string(&marker));
         if text.map_err(|e| io_error(&marker, e))? == MARKER_TEXT {
             let text = PACKS_TEXT.as_bytes();
             try_write_atomic(&marker, text, false, None, || Ok(()), || Ok(()))?;

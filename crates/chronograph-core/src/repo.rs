@@ -81,7 +81,7 @@ mod transfer;
 mod verify;
 
 pub(crate) use files::name_below;
-use files::{absolute, create_dirs, retrying, write_atomic};
+use files::{absolute, create_dirs, reading, write_atomic};
 pub use gc::{GcOptions, GcReport};
 pub use object::{CommitId, Links};
 pub(crate) use object::{MERGE_FORMAT, sha256};
@@ -188,7 +188,7 @@ impl Repository {
     /// Checks that the directory is there and holds a repository of a format this version reads.
     pub(crate) fn check(&self) -> Result<()> {
         let marker = self.root.join(MARKER);
-        match retrying(&marker, || fs::read_to_string(&marker)) {
+        match reading(&marker, || fs::read_to_string(&marker)) {
             Ok(text) if [MARKER_TEXT, PACKS_TEXT].contains(&&*text) => Ok(()),
             Ok(_) => Err(Error::Io {
                 path: marker.display().to_string(),
@@ -196,7 +196,10 @@ impl Repository {
                 raw_os_error: None,
             }),
             Err(e) => Err(Error::Io {
-                path: self.root.display().to_string(),
+                path: match marker.is_dir() {
+                    true => marker.display().to_string(),
+                    false => self.root.display().to_string(),
+                },
                 message: format!("not a chronograph repository ({e})"),
                 raw_os_error: e.raw_os_error(),
             }),
