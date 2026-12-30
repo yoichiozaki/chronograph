@@ -303,7 +303,9 @@ def merge(
             if found
         )
         result = "is lost" if text.kept is None else f"is as in {text.kept}"
-        print(f"warning: {ours.name}: what has no meaning in RDF is not merged and {result} ({places})", file=sys.stderr)
+        print(
+            f"warning: {ours.name}: what has no meaning in RDF is not merged and {result} ({places})", file=sys.stderr
+        )
     return Merged(text.data, conflicts)
 
 

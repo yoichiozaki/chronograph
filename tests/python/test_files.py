@@ -705,7 +705,9 @@ class Files(unittest.TestCase):
         noted, renamed = base.replace("old", "new"), base.replace('"Leo"', '"Leopold"')
         aged = noted.replace('"Leo"', '"Leo",\n  "age": "7"')
         near = "what has no meaning in RDF is not merged and"
-        both = "(ours has 1, first at 4:3: unmapped_property 'note'; theirs has 1, first at 4:3: unmapped_property 'note')"
+        both = (
+            "(ours has 1, first at 4:3: unmapped_property 'note'; theirs has 1, first at 4:3: unmapped_property 'note')"
+        )
         cases = {
             "theirs": (noted, renamed, "old", [f"{near} is as in theirs {both}"]),
             "ours": (renamed, noted, "old", [f"{near} is as in ours {both}"]),
@@ -720,7 +722,8 @@ class Files(unittest.TestCase):
                 ours = self.write("ours.jsonld", mine)
                 _, message = run("merge", ours, self.write("base", base), self.write("theirs", other))
                 self.assertEqual(
-                    [line.removeprefix("warning: ") for line in message.splitlines()], [f"{ours}: {m}" for m in messages]
+                    [line.removeprefix("warning: ") for line in message.splitlines()],
+                    [f"{ours}: {m}" for m in messages],
                 )
                 self.assertEqual(json.loads(ours.read_bytes()).get("note"), note)
 

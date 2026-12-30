@@ -1203,6 +1203,10 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   first: start at `commit_id` and follow links breadth first, parent before the version merged,
   listing each commit once. This is the order of a history page, not timestamp order or, for
   merges, necessarily the reverse of the full log. Zero reads nothing; `None` means no limit.
+  `after=commit` (Rust: `log_page`) continues in page order after that ID, even without a limit.
+  It follows the headers through that commit to recover the pending links on both sides of
+  merges, without checking the skipped objects again. Even for a zero limit, an ID outside
+  the history raises `InvalidValueError`.
   `is_ancestor(a, b)` tells whether
   the history of `b` holds `a`, by reading only the headers of the objects in between, without
   checking their hashes; headers that lead round in circles, which only corruption can make them do,
@@ -1335,7 +1339,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   `clone_to(path)` copies every ref, and `Repository.clone_from(remote, path, *, lock_timeout=10)`
   creates a repository from every ref of `remote` (the returned handle's lock timeout, the one
   given or the source handle's for `clone_to`, already applies to the ref updates of the copy).
-  The remote is another `Repository` (a directory on a local, shared or network file system) or
+  `clone_from` lists the remote refs before creating the destination. If a later transfer fails,
+  the destination may remain. The remote is another `Repository` (a directory on a local, shared or network file system) or
   a `RemoteRepository` reached over HTTP (see [below](#replication-over-http)). Every copied
   object is checked against its ID and against the history the source listed, and objects
   arrive after those they build on. Nothing is copied that a stored commit builds on, so a transfer does not

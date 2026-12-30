@@ -1005,7 +1005,8 @@ first omission, or a callable. It receives one dictionary for each of the first 
 processing order. `reason` and `value` are strings; `line` and `column` count from one, `offset`
 counts bytes from zero, and `count` gives the total, even above 100. If the callable raises,
 `load_into` and `append_into` do not apply the import. `python -m chronograph` warns on standard
-error with the total and the first omission, and continues.
+error with the total and the first omission, and continues. A [merge](git.md#json-ld) warns
+once if it falls back to one side's text or writes the graph anew.
 
 ```python
 omissions = []
@@ -1185,7 +1186,7 @@ with tempfile.TemporaryDirectory() as tmp:
 |---|---|
 | `Repository(path, *, lock_timeout=10.0)`, `Repository.init(path, *, lock_timeout=10.0)` | Open an existing repository; create one (or open the one there). `path`, `lock_timeout` are properties. The timeout in seconds must satisfy `0 <= lock_timeout < 2**64`. |
 | `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history, with those of merged versions, back to the first commit that is stored (returns the commit ID); load a version, verifying every object that is read (what the handle remembers comes from memory); whether a commit is on disk now, whatever the handle remembers ([how long the answer holds](semantics.md#garbage-collection)). |
-| `log(commit_id, *, limit=None)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) including merged commits. Without a limit, the whole history, oldest first. With a nonnegative limit, read and check only up to that many commits, newest first (nearest by number of links, parent before the version merged). |
+| `log(commit_id, *, limit=None, after=None)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) including merged commits. With neither option, the whole history, oldest first. With a nonnegative limit, read and check up to that many commits, newest first (nearest by number of links, parent before the version merged). `after` resumes this newest-first order after the given commit ID, even without a limit. An ID outside the history raises `InvalidValueError`. |
 | `is_ancestor(ancestor, descendant)` | Whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
 | `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
 | `update_ref(name, commit_id, *, expected)` | Compare-and-swap (`commit_id=None` deletes); `RefConflictError` if the ref does not hold `expected`. Names that differ only in letter case cannot coexist (`InvalidValueError`). |
@@ -1232,15 +1233,15 @@ for example `python -m chronograph branch --delete graphs -- -trial`.
 |---|---|
 | `init PATH` | Create or open the repository and print its path. |
 | `refs REPO` | List names and commit IDs in name order. |
-| `log REPO VERSION [--limit N]` | Commit ID, timestamp (`-` if absent), merged commit if any, and message. Newest first as in a limited `Repository.log`, parent before merged side, even without a limit. Zero prints nothing. |
+| `log REPO VERSION [--limit N] [--after COMMIT]` | Commit ID, timestamp (`-` if absent), merged commit if any, and message. Newest first as in a limited `Repository.log`, parent before merged side, even without a limit. Zero prints nothing. Give the last ID printed to continue; use the same tip ID for `VERSION` across pages. |
 | `show REPO VERSION [--text]` | Node and edge counts, or the lines `text` would print for the exported snapshot. |
 | `diff REPO A B` | Removed (`-`) and added (`+`) lines, just as for `diff OLD NEW` on snapshot files. |
 | `branch REPO NAME [COMMIT]` | Create a ref at a commit or ref (default `main`); never replace an existing name. |
 | `branch --delete REPO NAME [COMMIT]` | Delete only if the ref still holds the given ID, or the ID read at the start of the command. |
-| `compact REPO REF --yes` | Replace the history by one root with the same content. This can change **all commit IDs**; without confirmation nothing changes. Other refs stay put. Use `gc` separately to reclaim space. |
-| `import REPO REF FILE` | Commit the difference from the tip, or start a history. Refuse to overwrite a concurrent change. Read snapshots by their header, keeping the message and timestamp (which cannot go backwards). Read RDF by extension (`--format` and `--base` as for `text`), using `rdf.load_into`, not append. |
-| `export REPO REF FILE` | Write a snapshot (`.chrono`) or RDF by extension. Override with `--format snapshot` or an RDF format. `rdf.serialize` refuses content the format cannot represent. |
-| `clone FROM TO` | Copy every ref and its history and print the local path. |
+| `compact REPO REF --yes [--keep-last N]` | Keep a root and the last N commits (default zero). This can change **all commit IDs**; without confirmation nothing changes. Other refs stay put. Use `gc` separately to reclaim space. |
+| `import REPO REF FILE [--allow-empty] [--message TEXT] [--timestamp N]` | Commit the difference from the tip, or start a history. Refuse to overwrite a concurrent change. Read snapshots by their header, keeping the message and timestamp unless overridden. Timestamps cannot go backwards. Read RDF by extension (`--format` and `--base` as for `text`), using `rdf.load_into`, not append. |
+| `export REPO VERSION FILE` | Write a snapshot (`.chrono`) or RDF by extension. Override with `--format snapshot` or an RDF format. `rdf.serialize` refuses content the format cannot represent. |
+| `clone FROM TO` | Copy every ref and its history and print the local path. List the source refs before creating `TO`. |
 | `push REPO REMOTE [REF ...]` | Fast-forward the named remote refs, by default all names in `REPO`. |
 | `fetch REPO REMOTE [REF ...]` | Copy objects and print the fetched IDs **without moving refs**. Default: all names in `REMOTE`. |
 | `pull REPO REMOTE REF` | Fetch and fast-forward one local ref. |
@@ -1249,7 +1250,12 @@ for example `python -m chronograph branch --delete graphs -- -trial`.
 | `verify REPO [--commit COMMIT]` | Check every commit that a ref (or `COMMIT`) reaches; print what is `missing` or `damaged` and the refs concerned. |
 | `repair REPO REMOTE` | Put back what `verify` finds and `REMOTE` has; print what was `mended` and what is still wrong. |
 
-`FROM` and `REMOTE` are paths or `http://` URLs. For HTTP, use only a trusted endpoint: the
+If the graph is already at the tip, `import` prints `nothing changed` and succeeds without a commit,
+even if the message or timestamp differs. Use `--allow-empty` to commit anyway. With `--json`,
+`changed` says whether a commit was made and `commit_id` is the new or unchanged tip.
+
+`FROM` and `REMOTE` are paths or `http://` URLs. For `clone`, `push`, `fetch`, `pull` and `repair`,
+`--timeout SECONDS` sets the HTTP timeout (default 30). For HTTP, use only a trusted endpoint: the
 client sends `CHRONOGRAPH_TOKEN` if set, or the variable named by `--token-env NAME`, as for
 `serve`. Never pass the token itself. Multiple pushes or fetches run one ref at a time; earlier
 successes stand if a later one fails.
