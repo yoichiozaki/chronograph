@@ -197,7 +197,8 @@ across untrusted networks, keep it on the loopback behind
 
 **Can a server refuse what others push?** Yes: with `repo.serve(check=...)`, or for SHACL shapes with
 `python -m chronograph serve REPO --shapes FILE`
-([a server that checks what is pushed](semantics.md#a-server-that-checks-what-is-pushed)).
+([a server that checks what is pushed](semantics.md#a-server-that-checks-what-is-pushed)). With `tokens={name: token}`
+the check also knows [who pushes](recipes.md#several-teams-one-server).
 
 **How do I stop the command-line server?** Press Ctrl+C or send SIGTERM. On Windows, Ctrl+Break
 also works. The server stops accepting connections and waits up to 30 seconds for requests in

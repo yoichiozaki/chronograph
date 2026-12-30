@@ -465,10 +465,11 @@ def _expect_rdf(graph: cg.Snapshot) -> None:
         rdf.term(node)
 
 
-def conformity(shapes: shacl.Shapes) -> Callable[[str, cg.Snapshot | None, cg.Snapshot], None]:
+def conformity(shapes: shacl.Shapes) -> Callable[[cg.Push], None]:
     """A check for ``Repository.serve`` that takes only graphs that conform to ``shapes`` with their default graph."""
 
-    def check(_name: str, _held: cg.Snapshot | None, graph: cg.Snapshot) -> None:
+    def check(push: cg.Push) -> None:
+        graph = push.pushed
         try:
             rdf.serialize(graph, "nquads")
         except (cg.GraphKindError, cg.InvalidValueError) as exc:

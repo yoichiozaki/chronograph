@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime};
 
 use chronograph_core::{
-    CommitId, Connection, Connector, Error, GcOptions, Graph, Remote, RemoteRepository, Repository,
-    RepositoryServer, ServerOptions, Snapshot, merge, revert,
+    CommitId, Connection, Connector, Error, GcOptions, Graph, Push, Remote, RemoteRepository,
+    Repository, RepositoryServer, ServerOptions, Snapshot, merge, revert,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -262,6 +262,94 @@ fn read_tokens_read_and_cannot_write() {
             RepositoryServer::start_with(repo, "127.0.0.1:0", options),
             Err(Error::InvalidArgument(_))
         ));
+    }
+}
+
+/// Each user has a token, by which the check knows who pushes.
+#[test]
+fn the_check_knows_who_pushes() {
+    let tmp = TempDir::new();
+    let options = ServerOptions::new()
+        .with_token("shared")
+        .with_read_token("public")
+        .with_user("ann", "wrong")
+        .with_user("ann", "anns")
+        .with_user("build", "builds")
+        .with_check(|push| {
+            if push.name.starts_with("releases/") && push.user != Some("build") {
+                return Err(format!("not {:?}", push.user));
+            }
+            Ok(())
+        });
+    let shown = format!("{options:?}");
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    origin.publish("main", &base(), None).unwrap();
+    let server = RepositoryServer::start_with(origin, "127.0.0.1:0", options).unwrap();
+    for shown in [shown, format!("{server:?}")] {
+        assert!(shown.contains("ann") && shown.contains("build"), "{shown}");
+        for token in ["shared", "public", "anns", "builds"] {
+            assert!(!shown.contains(&format!("\"{token}\"")), "{shown}");
+        }
+    }
+    let client = |token: &str| {
+        let remote = RemoteRepository::new(&server.url()).unwrap();
+        remote.with_token(token).unwrap()
+    };
+    let local = Repository::clone_from(&client("public"), tmp.join("local")).unwrap();
+    let v1 = local.get_ref("main").unwrap();
+    for (name, token) in [("a", "anns"), ("b", "builds"), ("c", "shared")] {
+        local.update_ref(name, v1, None).unwrap();
+        local.push(&client(token), name).unwrap();
+    }
+    local.update_ref("releases/1", v1, None).unwrap();
+    for (token, user) in [("anns", "not Some(\"ann\")"), ("shared", "not None")] {
+        match local.push(&client(token), "releases/1") {
+            Err(Error::PushRejected { reason, .. }) => assert_eq!(reason, user),
+            other => panic!("{other:?}"),
+        }
+    }
+    local.push(&client("builds"), "releases/1").unwrap();
+    // The name is no token, and neither is what was replaced.
+    for token in ["ann", "wrong"] {
+        assert!(client(token).remote_refs().is_err());
+    }
+    assert!(
+        client("public")
+            .remote_fast_forward("d", v1.unwrap())
+            .is_err()
+    );
+    server.stop();
+
+    // With users alone, nobody else can read.
+    let start = |options| {
+        let origin = Repository::open(tmp.join("origin")).unwrap();
+        RepositoryServer::start_with(origin, "127.0.0.1:0", options)
+    };
+    let server = start(ServerOptions::new().with_user("ann", "anns")).unwrap();
+    let remote = RemoteRepository::new(&server.url()).unwrap();
+    assert!(remote.remote_refs().is_err());
+    assert_eq!(
+        remote
+            .with_token("anns")
+            .unwrap()
+            .remote_refs()
+            .unwrap()
+            .len(),
+        5
+    );
+    server.stop();
+    let twice = ServerOptions::new().with_user("ann", "s3cret");
+    for options in [
+        twice.clone().with_user("build", "s3cret"),
+        twice.clone().with_token("s3cret"),
+        twice.with_read_token("s3cret"),
+        ServerOptions::new().with_user("", "s3cret"),
+        ServerOptions::new().with_user("ann", "s3cret two"),
+    ] {
+        match start(options) {
+            Err(Error::InvalidArgument(why)) => assert!(!why.contains("s3cret"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 }
 
@@ -1690,7 +1778,7 @@ impl Connector for Tunnel {
 /// Like [`serve`], with a check of what is pushed. The last one is a handle of the served repository.
 fn serve_checked(
     tmp: &TempDir,
-    check: impl Fn(&str, Option<&Snapshot>, &Snapshot) -> Result<(), String> + Send + Sync + 'static,
+    check: impl Fn(&Push<'_>) -> Result<(), String> + Send + Sync + 'static,
 ) -> (RepositoryServer, RemoteRepository, Repository) {
     let origin = Repository::init(tmp.join("origin")).unwrap();
     origin.publish("main", &base(), None).unwrap();
@@ -1706,8 +1794,10 @@ fn a_server_checks_what_is_pushed() {
     let tmp = TempDir::new();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&asked);
-    let (server, remote, origin) = serve_checked(&tmp, move |name, held, next| {
-        let held = held.map(Snapshot::node_count);
+    let (server, remote, origin) = serve_checked(&tmp, move |push| {
+        let (name, next) = (push.name, push.pushed);
+        assert_eq!(push.user, None);
+        let held = push.held.map(Snapshot::node_count);
         seen.lock()
             .unwrap()
             .push((name.to_string(), held, next.node_count()));
@@ -1783,9 +1873,9 @@ fn a_check_may_take_long() {
     let (started, starts) = mpsc::channel();
     let (go, wait) = mpsc::channel::<()>();
     let (started, wait) = (Mutex::new(started), Mutex::new(wait));
-    let (server, remote, origin) = serve_checked(&tmp, move |name, held, _| {
-        if name == "main" {
-            let held = held.map(Snapshot::commit_id);
+    let (server, remote, origin) = serve_checked(&tmp, move |push| {
+        if push.name == "main" {
+            let held = push.held.map(Snapshot::commit_id);
             started.lock().unwrap().send(held).unwrap();
             wait.lock().unwrap().recv().unwrap();
         }

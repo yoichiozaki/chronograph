@@ -1,5 +1,6 @@
 //! Who may use a server, and what may be pushed to it.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, PoisonError, TryLockError};
 
@@ -29,8 +30,22 @@ pub(in crate::remote) fn same_secret(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-type CheckFn =
-    dyn Fn(&str, Option<&Snapshot>, &Snapshot) -> std::result::Result<(), String> + Send + Sync;
+/// What a client pushes to a server, for the function of [`ServerOptions::with_check`]. A later version may
+/// say more about it.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct Push<'a> {
+    /// The name of the ref.
+    pub name: &'a str,
+    /// What the ref holds (`None`: there is no such ref).
+    pub held: Option<&'a Snapshot>,
+    /// What the ref would hold.
+    pub pushed: &'a Snapshot,
+    /// The name of the token that the client has used, if it is one of [`ServerOptions::with_user`].
+    pub user: Option<&'a str>,
+}
+
+type CheckFn = dyn Fn(&Push<'_>) -> std::result::Result<(), String> + Send + Sync;
 
 /// The function of [`ServerOptions::with_check`]. Only the same one is equal.
 #[derive(Clone)]
@@ -54,6 +69,9 @@ impl Eq for Check {}
 /// | yes | yes | with either | with `token` |
 /// | no | yes | with `read_token` | nobody |
 ///
+/// Each token of [`ServerOptions::with_user`] allows reading and writing, like `token`, and tells the check who
+/// pushes.
+///
 /// ```
 /// use chronograph_core::ServerOptions;
 ///
@@ -67,6 +85,8 @@ pub struct ServerOptions {
     pub token: Option<String>,
     /// A token that allows reading only.
     pub read_token: Option<String>,
+    /// The tokens of [`ServerOptions::with_user`] by the names.
+    pub(super) users: BTreeMap<String, String>,
     pub(super) check: Option<Check>,
 }
 
@@ -75,6 +95,7 @@ impl fmt::Debug for ServerOptions {
         f.debug_struct("ServerOptions")
             .field("token", &self.token.as_ref().map(|_| "<hidden>"))
             .field("read_token", &self.read_token.as_ref().map(|_| "<hidden>"))
+            .field("users", &self.users.keys())
             .field("check", &self.check.as_ref().map(|_| "<function>"))
             .finish()
     }
@@ -98,10 +119,18 @@ impl ServerOptions {
         self
     }
 
-    /// Returns these options with a function that is asked before a client moves a ref: with the name of
-    /// the ref, the snapshot that it holds (`None`: there is no such ref) and the one that it would get. An
-    /// `Err` leaves the ref where it is, and the client gets the text (up to 32 KiB of it) with
-    /// [`Error::PushRejected`].
+    /// Returns these options with a token of its own for `name`, which allows reading and writing. The check
+    /// learns the name ([`Push::user`]); whoever uses the other tokens has none. Without the token of one user,
+    /// a server that is started again locks out only that one. A second token for the same name replaces the
+    /// first.
+    pub fn with_user(mut self, name: impl Into<String>, token: impl Into<String>) -> Self {
+        self.users.insert(name.into(), token.into());
+        self
+    }
+
+    /// Returns these options with a function that is asked before a client moves a ref: it gets the [`Push`],
+    /// with the name of the ref, what it holds, what it would hold, and who pushes. An `Err` leaves the ref
+    /// where it is, and the client gets the text (up to 32 KiB of it) with [`Error::PushRejected`].
     ///
     /// The commits are stored by then, and stay until [`Repository::gc`] removes them. A push can bring
     /// several commits, of which `check` gets the last: the others are in its history. No lock is held
@@ -127,8 +156,8 @@ impl ServerOptions {
     /// };
     ///
     /// let dir = std::env::temp_dir().join(format!("chronograph-check-doc-{}", std::process::id()));
-    /// let options = ServerOptions::new().with_check(|name, _held, next| {
-    ///     if name != "main" || next.node_count() <= 1 {
+    /// let options = ServerOptions::new().with_check(|push| {
+    ///     if push.name != "main" || push.pushed.node_count() <= 1 {
     ///         return Ok(());
     ///     }
     ///     Err("main takes only small graphs".into())
@@ -148,10 +177,7 @@ impl ServerOptions {
     /// ```
     pub fn with_check(
         mut self,
-        check: impl Fn(&str, Option<&Snapshot>, &Snapshot) -> std::result::Result<(), String>
-        + Send
-        + Sync
-        + 'static,
+        check: impl Fn(&Push<'_>) -> std::result::Result<(), String> + Send + Sync + 'static,
     ) -> Self {
         self.check = Some(Check(Arc::new(check)));
         self
@@ -176,19 +202,27 @@ pub(super) struct Kept {
 }
 
 impl Shared {
-    /// What the `Authorization` header of a request allows. Both tokens are always compared.
-    pub(super) fn access(&self, authorization: Option<&str>) -> Access {
-        if self.token.is_none() && self.read_token.is_none() {
-            return Access::Write;
+    /// What the `Authorization` header of a request allows, and the name of the token in it. All tokens are
+    /// always compared.
+    pub(super) fn access(&self, authorization: Option<&str>) -> (Access, Option<&str>) {
+        if self.token.is_none() && self.read_token.is_none() && self.users.is_empty() {
+            return (Access::Write, None);
         }
         let given = sha256(authorization.unwrap_or("").as_bytes());
         let write = self.token.is_some_and(|t| same_secret(&given, &t));
         let read = self.read_token.is_some_and(|t| same_secret(&given, &t));
-        match (write, read) {
+        let mut user = None;
+        for (name, token) in &self.users {
+            if same_secret(&given, token) {
+                user = Some(name.as_str());
+            }
+        }
+        let access = match (write || user.is_some(), read) {
             (true, _) => Access::Write,
             (false, true) => Access::Read,
             (false, false) => Access::Nothing,
-        }
+        };
+        (access, user)
     }
 
     /// The snapshots for a check: of the commit that the ref holds and of the one that is pushed, which is not

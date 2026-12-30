@@ -30,6 +30,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -1875,8 +1876,9 @@ class CheckedPushes(RepoTest):
         calls: list[tuple[str, list[str] | None, list[str]]] = []
         answer: Any = None
 
-        def check(name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> Any:
-            calls.append((name, None if held is None else held.nodes(), pushed.nodes()))
+        def check(push: cg.Push) -> Any:
+            held = push.held
+            calls.append((push.name, None if held is None else held.nodes(), push.pushed.nodes()))
             if isinstance(answer, BaseException):
                 raise answer
             return answer
@@ -1932,12 +1934,76 @@ class CheckedPushes(RepoTest):
         with self.assertRaisesRegex(TypeError, "check"):
             origin.serve(check="shapes")  # type: ignore[arg-type]
 
+    def test_a_check_knows_who_pushes(self) -> None:
+        pushes: list[cg.Push] = []
+
+        def check(push: cg.Push) -> None:
+            pushes.append(push)
+            if push.name.startswith("releases/") and push.user != "build":
+                raise ValueError(f"only the build pushes releases, not {push.user}")
+
+        origin = self.repo("origin")
+        # Any mapping will do.
+        tokens = types.MappingProxyType({"ann": "anns-token", "build": "builds-token"})
+        clone = self.repo("clone")
+        tip = clone.publish("releases/1", cg.Graph().commit("one"), base=None)
+        clone.update_ref("main", tip.commit_id, expected=None)
+        with origin.serve(token="shared", read_token="reader", tokens=tokens, check=check) as server:
+            for token, user in [("anns-token", "ann"), ("shared", None)]:
+                remote = cg.RemoteRepository(server.url, token=token)
+                with self.assertRaises(cg.PushRejectedError) as refused:
+                    clone.push(remote, "releases/1")
+                self.assertEqual(refused.exception.reason, f"only the build pushes releases, not {user}")
+            for token in ("reader", "other"):
+                with self.assertRaises(cg.RepositoryError):
+                    clone.push(cg.RemoteRepository(server.url, token=token), "releases/1")
+            clone.push(cg.RemoteRepository(server.url, token="builds-token"), "releases/1")
+            clone.push(cg.RemoteRepository(server.url, token="anns-token"), "main")
+            self.assertNotIn("token", repr(server))
+        self.assertEqual(origin.refs(), clone.refs())
+        self.assertEqual([push.user for push in pushes], ["ann", None, "build", "ann"])
+        push = pushes[-1]
+        self.assertEqual((push.name, push.held, push.pushed.commit_id), ("main", None, tip.commit_id))
+        self.assertIs(push.pushed, push.pushed)
+        self.assertEqual(repr(push), f"Push(name='main', held=None, pushed=<commit {tip.commit_id}>, user='ann')")
+        with self.assertRaises(AttributeError):
+            push.user = "build"  # type: ignore[misc]
+
+    def test_tokens_with_names_that_a_server_refuses(self) -> None:
+        origin = self.repo("origin")
+
+        class Name(str):
+            __hash__ = object.__hash__
+
+            def __eq__(self, other: object) -> bool:
+                return self is other
+
+        secret = "a-secret-token"
+        refused: list[tuple[dict[str, Any], str]] = [
+            ({"tokens": {}}, "must not be empty"),
+            ({"tokens": {"": secret}}, "empty"),
+            ({"tokens": {"ann": secret, "ben": secret}}, "different"),
+            ({"tokens": {"ann": secret}, "token": secret}, "different"),
+            ({"tokens": {"ann": secret}, "read_token": secret}, "different"),
+            ({"tokens": {"ann": secret + " "}}, "token"),
+            ({"tokens": {"ann": ""}}, "token"),
+            ({"tokens": {Name("ann"): secret, Name("ann"): "another"}}, "twice"),
+        ]
+        for arguments, text in refused:
+            with self.subTest(text=text), self.assertRaisesRegex(cg.InvalidValueError, text) as caught:
+                origin.serve(**arguments)
+            self.assertNotIn(secret, str(caught.exception))
+        for tokens in ([("ann", secret)], secret, {1: secret}, {"ann": secret.encode()}):
+            with self.subTest(kind=type(tokens)), self.assertRaisesRegex(TypeError, "tokens") as wrong:
+                origin.serve(tokens=tokens)  # type: ignore[arg-type]
+            self.assertNotIn(secret, str(wrong.exception))
+
     def test_a_check_may_take_longer_than_the_client_waits(self) -> None:
         go = threading.Event()
         self.addCleanup(go.set)
 
-        def check(name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> None:
-            if name == "main":
+        def check(push: cg.Push) -> None:
+            if push.name == "main":
                 go.wait(60)
 
         origin, clone, server = self.served(check)
@@ -1957,8 +2023,8 @@ class CheckedPushes(RepoTest):
     def test_a_server_that_has_lost_a_commit_says_so(self) -> None:
         asked: list[str] = []
 
-        def check(name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> None:
-            asked.append(name)
+        def check(push: cg.Push) -> None:
+            asked.append(push.name)
 
         origin = self.repo("origin")
         root = origin.publish("main", cg.Graph().commit("root"), base=None).commit_id
@@ -1982,7 +2048,7 @@ class CheckedPushes(RepoTest):
             def __init__(self, repo: cg.Repository) -> None:
                 self.server = repo.serve(check=self.check)
 
-            def check(self, name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> bool:
+            def check(self, _push: cg.Push) -> bool:
                 return self.server.running
 
         catalog = Catalog(self.repo("origin"))
@@ -1998,9 +2064,9 @@ class CheckedPushes(RepoTest):
         base = origin.publish("main", cg.Graph().commit("base"), base=None)
         asked: list[str | None] = []
 
-        def check(name: str, held: cg.Snapshot | None, pushed: cg.Snapshot) -> None:
-            assert held is not None
-            asked.append(held.message)
+        def check(push: cg.Push) -> None:
+            assert push.held is not None
+            asked.append(push.held.message)
             if len(asked) == 1:
                 # The ref moves, so the server asks again.
                 origin.update_ref("main", between.commit_id, expected=base.commit_id)

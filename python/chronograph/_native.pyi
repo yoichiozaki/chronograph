@@ -72,6 +72,7 @@ __all__ = [
     "PackReport",
     "PageRankIndex",
     "Paths",
+    "Push",
     "RemoteRepository",
     "RepairReport",
     "Repository",
@@ -1254,7 +1255,8 @@ class Repository:
         *,
         token: str | None = None,
         read_token: str | None = None,
-        check: Callable[[str, Snapshot | None, Snapshot], bool | None] | None = None,
+        tokens: Mapping[str, str] | None = None,
+        check: Callable[[Push], bool | None] | None = None,
     ) -> RepositoryServer: ...
     def gc(
         self, *, keep_commits: Iterable[str] = (), min_age_seconds: FloatInput = 3600.0, dry_run: bool = False
@@ -1293,6 +1295,22 @@ class RemoteRepository:
         Callable[..., RemoteRepository],
         tuple[str, str | None, float] | tuple[str, str | None, float, ssl.SSLContext],
     ]: ...
+
+@final
+class Push:
+    """What a client pushes to a server: the argument of the ``check`` of :meth:`Repository.serve`."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def held(self) -> Snapshot | None: ...
+    @property
+    def pushed(self) -> Snapshot: ...
+    @property
+    def user(self) -> str | None: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object, /) -> Self: ...
 
 @final
 class RepositoryServer:

@@ -35,9 +35,10 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   HTTP without TLS: require a token, and across untrusted networks keep the default host and put
   [a proxy that terminates TLS](docs/semantics.md#a-proxy-with-tls-in-front-of-a-server) in front of it, or
   use an SSH tunnel.
-- **What is pushed.** Who has the token can push any graph to any ref. The `check` of `Repository.serve`, or
-  `--shapes` of the command, [refuses](docs/semantics.md#a-server-that-checks-what-is-pushed) what does not
-  follow your rules. It holds for clients only: whoever can write to the directory is not checked.
+- **What is pushed.** Who has a token that allows writing can push any graph to any ref. The `check` of
+  `Repository.serve`, or `--shapes` of the command, [refuses](docs/semantics.md#a-server-that-checks-what-is-pushed)
+  what does not follow your rules. With `tokens`, a token for each user, it also knows who pushes. It holds for
+  clients only: whoever can write to the directory is not checked.
 - **Tokens.** A token travels in `Authorization: Bearer`, is compared in constant time and never
   appears in `repr` or logs. Give those who only read the `read_token`, which cannot change
   anything. Without any token, whoever can connect can read and write.

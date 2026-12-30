@@ -335,8 +335,9 @@ does not hold a commit ID is reported the same way.
 
 `Repository.serve` (Rust: `RepositoryServer`) speaks HTTP/1.1 to `RemoteRepository` clients, one
 request per connection (`Connection: close`). Requests and the server's answers carry a
-`Content-Length`; transfer encodings of requests are refused (`501`). Commit IDs are 64 lowercase
-hex digits; *ID lists* are IDs one per line.
+`Content-Length`; transfer encodings of requests are refused (`501`). A server can have several tokens, one for each
+user. Requests look the same then: the token is all that a client sends, and the server knows whose it is. Commit
+IDs are 64 lowercase hex digits; *ID lists* are IDs one per line.
 
 | Request | Body | Response |
 |---|---|---|

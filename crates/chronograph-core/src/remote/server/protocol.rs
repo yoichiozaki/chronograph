@@ -12,7 +12,7 @@ use super::super::framing::{
 use super::super::paced::Paced;
 use super::connections::{SERVER_TIMEOUT, Shared};
 use super::http::{Head, Reply, read_head};
-use super::options::{Access, Check};
+use super::options::{Access, Check, Push};
 use crate::error::{Error, Result};
 use crate::repo::{CommitId, MAX_BATCH, Remote, Repository, check_ref_name, name_below, refusal};
 
@@ -74,7 +74,7 @@ pub(super) fn handle(
     };
     let method = head.method.clone();
     let rest_read = head.length == 0;
-    let access = shared.access(head.authorization.as_deref());
+    let (access, user) = shared.access(head.authorization.as_deref());
     if access == Access::Nothing && head.path != HEALTH {
         let reply = Reply::text(401, "Unauthorized\nmissing or wrong token");
         return (method, reply, rest_read);
@@ -114,7 +114,7 @@ pub(super) fn handle(
             true,
         );
     }
-    let reply = execute(action, &body, shared).unwrap_or_else(|e| Reply::error(&e));
+    let reply = execute(action, &body, shared, user).unwrap_or_else(|e| Reply::error(&e));
     (method, reply, true)
 }
 
@@ -199,7 +199,12 @@ impl From<Error> for Refused {
 }
 
 /// Moves ref `name` to the stored commit `id` if that is a fast-forward and the check accepts it.
-fn move_ref(shared: &Shared, name: &str, id: CommitId) -> std::result::Result<CommitId, Refused> {
+fn move_ref(
+    shared: &Shared,
+    name: &str,
+    id: CommitId,
+    user: Option<&str>,
+) -> std::result::Result<CommitId, Refused> {
     let repo = &shared.repo;
     let Some(Check(check)) = &shared.check else {
         return Ok(Repository::fast_forward(repo, name, id)?);
@@ -211,7 +216,13 @@ fn move_ref(shared: &Shared, name: &str, id: CommitId) -> std::result::Result<Co
             Error::CommitNotFound(lost) if repo.contains(id) => Refused::Lost(lost),
             e => Refused::Error(e),
         })?;
-        let answer = catch_unwind(AssertUnwindSafe(|| check(name, held.as_ref(), &next)));
+        let push = Push {
+            name,
+            held: held.as_ref(),
+            pushed: &next,
+            user,
+        };
+        let answer = catch_unwind(AssertUnwindSafe(|| check(&push)));
         (before, after) = (held, Some(next));
         match answer {
             Ok(Ok(())) => Ok(()),
@@ -228,7 +239,8 @@ fn move_ref(shared: &Shared, name: &str, id: CommitId) -> std::result::Result<Co
     moved
 }
 
-fn execute(action: Action, body: &[u8], shared: &Shared) -> Result<Reply> {
+/// Does what `user` asks for, who may have no name.
+fn execute(action: Action, body: &[u8], shared: &Shared, user: Option<&str>) -> Result<Reply> {
     let repo = &shared.repo;
     match action {
         // The cause of a failure stays in the server: anybody may ask.
@@ -252,7 +264,7 @@ fn execute(action: Action, body: &[u8], shared: &Shared) -> Result<Reply> {
             if !repo.contains(id) {
                 return Err(Error::CommitNotFound(id.to_string()));
             }
-            let moved = match move_ref(shared, &name, id) {
+            let moved = match move_ref(shared, &name, id, user) {
                 Ok(id) => Ok(id),
                 Err(Refused::Error(e)) => Err(e),
                 Err(Refused::CheckFailed) => {

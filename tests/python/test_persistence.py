@@ -250,8 +250,12 @@ class Pickling(unittest.TestCase):
             cg.merge(left.commit(), right.commit())
         repository = cg.Repository.init(self.directory / "repository.cgr")
         repository.publish("main", s, base=None)
-        server = repository.serve()
+        pushes: list[cg.Push] = []
+        server = repository.serve(check=pushes.append)
         self.addCleanup(server.stop)
+        clone = cg.Repository.init(self.directory / "clone.cgr")
+        clone.publish("other", sample(), base=None)
+        clone.push(cg.RemoteRepository(server.url), "other")
         executed = cg.execute(edited, "CREATE (n {id: 'new', x: $x}) RETURN n.x AS x", {"x": {"y": NAN}})
         owl = "@prefix : <http://ex/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . "
         a = rdf.parse(owl + ":X a owl:Class ; owl:disjointWith :Y . :Y a owl:Class .", "turtle")
@@ -274,7 +278,7 @@ class Pickling(unittest.TestCase):
             algorithms.linear_program([1, 1], [([2, 2], ">=", 3)], integers=[0, 1]),
             *(algorithms.linear_program([1]), algorithms.multicommodity_flow(s, [("a", "b")])),
             *(algorithms.LinearProgram([1, 2], [([1, 1], ">=", 3)]), algorithms.LinearProgramBasis("BL", "L")),
-            *(repository, *repository.log(s.commit_id), repository.gc(dry_run=True), server),
+            *(repository, *repository.log(s.commit_id), repository.gc(dry_run=True), server, *pushes),
             *(repository.pack(), repository.verify(), repository.repair(s)),
             *(repository.transaction("main"), cg.RemoteRepository("http://127.0.0.1:1/", token="secret", timeout=5)),
             *(cg.CancellationToken(), cg.cancellation(timeout=1.5)),
@@ -301,7 +305,7 @@ class Pickling(unittest.TestCase):
     def unpicklable(self) -> set[type]:
         """The classes whose objects nothing can make again."""
         return {type(index) for index in self.indexes()} | {
-            *(cg.Graph, cg.DatalogChanges, cg.CommitInfo, cg.RepositoryServer, cg.Transaction),
+            *(cg.Graph, cg.DatalogChanges, cg.CommitInfo, cg.Push, cg.RepositoryServer, cg.Transaction),
             *(cg.GcReport, cg.PackReport, cg.VerifyReport, cg.RepairReport),
             *(cg.CancellationToken, cg.cancellation),
             *(algorithms.LinearProgram, shacl.Shapes),

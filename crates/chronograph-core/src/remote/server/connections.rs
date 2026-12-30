@@ -46,6 +46,8 @@ pub(in crate::remote) struct Shared {
     /// The [`credential`]s of the two tokens.
     pub(super) token: Option<[u8; 32]>,
     pub(super) read_token: Option<[u8; 32]>,
+    /// The names and [`credential`]s of [`ServerOptions::with_user`].
+    pub(super) users: Vec<(String, [u8; 32])>,
     pub(super) check: Option<Check>,
     /// Shared by the checks that are loading their two snapshots, which have to belong together.
     pub(super) loading: RwLock<()>,
@@ -125,11 +127,13 @@ pub struct RepositoryServer {
 
 impl fmt::Debug for RepositoryServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let users = self.shared.users.iter().map(|(name, _)| name);
         f.debug_struct("RepositoryServer")
             .field("address", &self.addr)
             .field("repository", &self.shared.repo.path())
             .field("token", &self.shared.token.map(|_| "<hidden>"))
             .field("read_token", &self.shared.read_token.map(|_| "<hidden>"))
+            .field("users", &users.collect::<Vec<_>>())
             .finish()
     }
 }
@@ -160,7 +164,8 @@ impl RepositoryServer {
     }
 
     /// [`RepositoryServer::start`] with the tokens of `options`, one of which may allow reading
-    /// only, and with their check of what is pushed. `InvalidArgument` if both are the same.
+    /// only, and with their check of what is pushed. `InvalidArgument` also if two tokens are the same, or
+    /// a user has an empty name.
     pub fn start_with(
         repo: Repository,
         addr: impl ToSocketAddrs,
@@ -169,9 +174,14 @@ impl RepositoryServer {
         let ServerOptions {
             token,
             read_token,
+            users,
             check,
         } = options;
-        for t in [&token, &read_token].into_iter().flatten() {
+        for t in [&token, &read_token]
+            .into_iter()
+            .flatten()
+            .chain(users.values())
+        {
             check_token(t)?;
         }
         if token.is_some() && token == read_token {
@@ -179,6 +189,20 @@ impl RepositoryServer {
                 "the token that allows reading only must differ from the one that allows writing"
                     .into(),
             ));
+        }
+        let mut others: Vec<_> = [&token, &read_token].into_iter().flatten().collect();
+        for (name, t) in &users {
+            if name.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "the name of a user must not be empty".into(),
+                ));
+            }
+            if others.contains(&t) {
+                return Err(Error::InvalidArgument(format!(
+                    "all tokens must be different, but the one of {name:?} is there twice"
+                )));
+            }
+            others.push(t);
         }
         let listener = TcpListener::bind(addr).map_err(|e| io_err("server address", e))?;
         let addr = listener
@@ -188,6 +212,10 @@ impl RepositoryServer {
             repo,
             token: token.as_deref().map(credential),
             read_token: read_token.as_deref().map(credential),
+            users: users
+                .into_iter()
+                .map(|(name, t)| (name, credential(&t)))
+                .collect(),
             check,
             loading: RwLock::default(),
             kept: Mutex::default(),

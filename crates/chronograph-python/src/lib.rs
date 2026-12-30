@@ -737,6 +737,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<repo::PyRepairReport>()?;
     m.add_class::<repo::PyRemoteRepository>()?;
     m.add_class::<repo::PyRepositoryServer>()?;
+    m.add_class::<repo::PyPush>()?;
     m.add_class::<cancel::PyCancellationToken>()?;
     m.add_class::<cancel::PyCancellation>()?;
     m.add_function(wrap_pyfunction!(repo::_open_repository, m)?)?;

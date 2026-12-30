@@ -7,11 +7,78 @@ use chronograph_core as core;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
-use pyo3::types::{PyWeakrefMethods, PyWeakrefReference};
+use pyo3::types::{PyString, PyWeakrefMethods, PyWeakrefReference};
 
 use super::seconds;
 use crate::cancel::{self, Compute};
 use crate::{PySnapshot, arg, cannot_pickle, exc, type_name};
+
+/// What a client pushes to a server: the argument of the ``check`` of ``Repository.serve``.
+#[pyclass(name = "Push", module = "chronograph", frozen)]
+pub(crate) struct PyPush {
+    /// The name of the ref.
+    #[pyo3(get)]
+    name: String,
+    /// The Snapshot that the ref holds, or None for a new ref.
+    #[pyo3(get)]
+    held: Option<Py<PySnapshot>>,
+    /// The Snapshot that the ref would hold.
+    #[pyo3(get)]
+    pushed: Py<PySnapshot>,
+    /// Whose token the client has used: a name in ``tokens``, or None for one that has no name.
+    #[pyo3(get)]
+    user: Option<String>,
+}
+
+impl PyPush {
+    fn new(py: Python<'_>, push: &core::Push<'_>) -> PyResult<PyPush> {
+        let snapshot = |of: &core::Snapshot| Py::new(py, PySnapshot::from(of.clone()));
+        Ok(PyPush {
+            name: push.name.to_owned(),
+            held: push.held.map(snapshot).transpose()?,
+            pushed: snapshot(push.pushed)?,
+            user: push.user.map(str::to_owned),
+        })
+    }
+}
+
+#[pymethods]
+impl PyPush {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.held)?;
+        visit.call(&self.pushed)
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
+    /// With the commit IDs in place of the graphs.
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let quoted = |text: &String| Ok::<_, PyErr>(PyString::new(py, text).repr()?.to_string());
+        let id = |of: &Py<PySnapshot>| format!("<commit {}>", of.get().inner.commit_id());
+        let none = || "None".to_owned();
+        Ok(format!(
+            "Push(name={}, held={}, pushed={}, user={})",
+            quoted(&self.name)?,
+            self.held.as_ref().map_or_else(none, id),
+            id(&self.pushed),
+            self.user
+                .as_ref()
+                .map(quoted)
+                .transpose()?
+                .unwrap_or_else(none),
+        ))
+    }
+}
 
 /// The function that a server asks. The `PyRepositoryServer` owns it, and the garbage collector sees that: so a
 /// server that only its own check refers to is garbage.
@@ -56,18 +123,13 @@ impl CheckLink {
         Some(check.get().function.bind(py).clone())
     }
 
-    /// Asks the check whether ref `name` may move from `held` to `next`: `Err` with its reason if not. If it
-    /// fails instead, the interpreter reports that, and the server learns of it by a panic.
-    pub(super) fn ask(
-        &self,
-        name: &str,
-        held: Option<&core::Snapshot>,
-        next: &core::Snapshot,
-    ) -> Result<(), String> {
+    /// Asks the check whether a ref may move as `push` says: `Err` with its reason if not. If it fails
+    /// instead, the interpreter reports that, and the server learns of it by a panic.
+    pub(super) fn ask(&self, push: &core::Push<'_>) -> Result<(), String> {
         // (A server thread can outlive the interpreter, and the server object.)
         let answer = Python::try_attach(|py| {
             let check = self.function(py).ok_or(())?;
-            judge(&check, name, held, next).map_err(|e| e.write_unraisable(py, Some(&check)))
+            judge(&check, push).map_err(|e| e.write_unraisable(py, Some(&check)))
         });
         match answer {
             Some(Ok(judgment)) => judgment,
@@ -77,16 +139,10 @@ impl CheckLink {
     }
 }
 
-fn judge(
-    check: &Bound<'_, PyAny>,
-    name: &str,
-    held: Option<&core::Snapshot>,
-    next: &core::Snapshot,
-) -> PyResult<Result<(), String>> {
+fn judge(check: &Bound<'_, PyAny>, push: &core::Push<'_>) -> PyResult<Result<(), String>> {
     let py = check.py();
-    let snapshot = |of: &core::Snapshot| PySnapshot::from(of.clone());
     let silent = || Err("the check of the server gives no reason".to_string());
-    match check.call1((name, held.map(snapshot), snapshot(next))) {
+    match check.call1((PyPush::new(py, push)?,)) {
         Ok(answer) if answer.is_none() => Ok(Ok(())),
         Ok(answer) => match answer.extract::<bool>() {
             Ok(true) => Ok(Ok(())),

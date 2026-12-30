@@ -290,7 +290,8 @@ fn a_server_forgets_what_its_checks_have_loaded() {
     // How often the version that `main` holds was another one than the version accepted before.
     let anew = Arc::new(AtomicUsize::new(0));
     let (counter, accepted) = (Arc::clone(&anew), Mutex::new(None));
-    let options = ServerOptions::new().with_check(move |name, held, next| {
+    let options = ServerOptions::new().with_check(move |push| {
+        let (name, held, next) = (push.name, push.held, push.pushed);
         // The two belong to one history.
         assert!(held.is_none_or(|held| next.ancestor(held.version_id()).is_ok()));
         if name == "main" {
