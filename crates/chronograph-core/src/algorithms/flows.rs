@@ -66,7 +66,7 @@ impl Network {
             }
             ticker.tick_by(1 + row.len());
             // (An even arc runs along its edge, an odd one back.)
-            let key = |e: usize| (self.to[e], if e % 2 == 0 { x } else { self.to[e] });
+            let key = |e: usize| (self.to[e], if e.is_multiple_of(2) { x } else { self.to[e] });
             cancel::sort_by(&mut row, |&a, &b| key(a).cmp(&key(b)));
             self.head[x] = END;
             for e in row.drain(..).rev() {
@@ -915,7 +915,10 @@ mod tests {
                 let mut e = net.head[x];
                 while e != END {
                     let (u, v) = ends[e];
-                    assert_eq!((x, net.to[e]), if e % 2 == 0 { (u, v) } else { (v, u) });
+                    assert_eq!(
+                        (x, net.to[e]),
+                        if e.is_multiple_of(2) { (u, v) } else { (v, u) }
+                    );
                     row.push((net.to[e], u));
                     e = net.next[e];
                 }

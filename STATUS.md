@@ -2,7 +2,7 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
-## Checks of the whole library (in progress, 2026-12-30)
+## Checks of the whole library (complete, 2026-12-31)
 
 The owner asked for a hunt for mistakes by three models (gpt-6.3-astra, Claude Opus 5.6, Gemini 4 Carbon), for what is missing and
 what could be simpler, and for all of it to be done. Each reviewer had a part of the library and later that of another one: the
@@ -16,15 +16,14 @@ people and cloud agents can work at the same time.
   #909. Fewer and smaller ones: most of them concern limits, arguments of the wrong kind and unusual directories.
 - **What is missing, and what could be simpler:** #831 to #834, #839 to #843, #849 to #863, #870, #903 to #906, and the refactorings #880 to #886
   and #891. Decisions 130 to 133 say which way was taken where a choice was open.
-- **How it is done:** a cloud agent (Claude Opus 5.6 or gpt-6.3-astra) works on each issue. The changes are read, some are corrected, and
-  they are merged into the branch `more-checks`, whose pull requests start no CI. From time to time a branch with all of them goes
-  through the whole CI into `main`.
+- **How it was done:** a cloud agent (Claude Opus 5.6 or gpt-6.3-astra) worked on each issue. The changes were read, some corrected, and
+  merged into a branch whose pull requests start no CI. Twice a branch with all of them went through the whole CI into `main` (#932, #1007).
 - Two naive interpreters, for SPARQL and for Cypher, came out of the first round and are tests now (decision 127).
 
 **First batch,** in `main` since 2026-12-30 (#932): the issues #827, #828, #831 to #834, #839 to #843, #849 to #852, #854 to #866, #870, #884, #886 to #890, #897 to
 #899, #905 and #907 to #909.
 
-**Second batch,** on `more-checks`: #853, #880 to #883, #885, #891, #895, #896, #903, #904, #906 and #936. A fourth round of the hunt looked at what
+**Second batch,** in `main` since 2026-12-31 (#1007): #853, #880 to #883, #885, #891, #895, #896, #903, #904, #906 and #936. A fourth round of the hunt looked at what
 had been written since the third, and found few wrong results but some work that grew with the graph: #938 to #940, #945 to #947, #950, #953,
 #954 and #959 to #961 (plans of queries) are done, and so is #957 (`https://`, and servers that check a push). The benchmark of #7, a million
 vertices on every workload, ran on GitHub in one hour (run 52683125543: 360 processes, no failure, no mismatch;
@@ -62,6 +61,10 @@ and 320,000 comparisons of `COUNT` with a model (#1001). 84 mistakes were plante
 other six change nothing (#1005). The public API was read as a whole, and got one name for one thing (#995). A workflow makes everything that a release would
 consist of, for eight platforms, and installs it in clean systems, without publishing anything (#999). Its first run (52820285198) made 24 wheels, the sdist and the
 crate, and all of them passed their checks, on Linux with glibc 2.28 and musl 1.2, macOS 15 and Windows Server 2022, on x86-64 and ARM.
+
+**What is left:** no issue is open. #7 has run on GitHub. #3 asked for a build with MSVC on the owner's machine; it is closed without that, because this machine
+has crashed under large builds and CI builds and tests with MSVC for every change. Whether and when there is a release is for the owner to decide. Next commands:
+`gh workflow run release-candidate.yml`, and then the steps of the [checklist](docs/release-checklist.md) that only he can take.
 
 ## Beside other tools (2026-12-29)
 
@@ -197,7 +200,7 @@ All of them are closed, and so are those that came up on the way: a merge after 
 version (#462), merges of RDF versions left terms without triples or found conflicts that RDF does not have (#611), on a
 busy Windows machine an operation on a repository could fail with "Access is denied" (#612), ten during the fourth round
 (#680, #685 to #691, #693, #694), and one beside the closing check (#713).
-#3 and #7 stay BLOCKED: they need a machine with Microsoft's C++ tools, and one that nobody else uses.
+#3 and #7 stayed BLOCKED then: they need a machine with Microsoft's C++ tools, and one that nobody else uses. (Both are closed since 2026-12-31, see above.)
 
 - **How far the reviews have converged.** In the engines and the query languages the fourth round found two defects (#623,
   and a sentence about blank nodes, #650) and the closing check one, in their newest part: after two crossed merges of RDF,
