@@ -369,17 +369,19 @@ fn kruskal(slots: impl Slots, snapshot: &Snapshot) -> Vec<WeightedEdge> {
         x
     }
     let mut forest = Vec::new();
-    for (w, _, _, u, v) in edges {
+    for (w, a, b, u, v) in edges {
         ticker.tick();
         let (ru, rv) = (root(&mut parent, u), root(&mut parent, v));
         if ru != rv {
             parent[ru as usize] = rv;
-            let [u, v] = [u, v].map(|slot| names.arc(slots.handle(slot as usize)));
-            forest.push((u, v, w));
+            forest.push((a, b, w, u, v));
         }
     }
-    cancel::sort_by(&mut forest, |a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    forest
+    // The ranks are in the order of the IDs, and sort faster.
+    cancel::sort(&mut forest);
+    let id = |slot: u32| names.arc(slots.handle(slot as usize));
+    let edges = forest.into_iter();
+    edges.map(|(_, _, w, u, v)| (id(u), id(v), w)).collect()
 }
 
 /// Low-link DFS of an undirected graph: bridges (as handle pairs) and articulation points.
