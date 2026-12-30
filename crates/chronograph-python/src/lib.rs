@@ -6,6 +6,7 @@
 //! native reference it needs has been cloned into owned values. Errors map to the exception
 //! hierarchy defined in pure Python in `chronograph._errors`.
 
+use std::fmt::Display;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -391,7 +392,7 @@ fn check_weight(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
     ),)))
 }
 
-fn check_id(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
+fn check_id(obj: &Bound<'_, PyAny>, what: impl Display) -> PyResult<String> {
     match obj.cast::<PyString>() {
         Ok(s) => Ok(s.to_str()?.to_owned()),
         Err(_) => Err(PyTypeError::new_err(format!(
