@@ -309,7 +309,9 @@ impl Writer {
             } else {
                 String::new()
             };
-            let types = self.rng.pick(&["", "", ":T", ":T", ":S", ":T|S"]);
+            let types = self
+                .rng
+                .pick(&["", "", ":T", ":R", ":S", ":T|S", ":R|None", ":R|R"]);
             let hops = self.rng.pick(&["", "", "", "", "*1..2", "*0..1", "*2"]);
             self.rels.extend((!name.is_empty()).then(|| name.clone()));
             let props = self.rng.pick(&["", "", "", "", "", "", " {w: 1}"]);
@@ -524,7 +526,7 @@ fn graph(rng: &mut Rng) -> Graph {
         if g.has_edge(u, v) {
             continue;
         }
-        let mut attrs = vec![("type", Value::from(rng.pick(&["T", "S"])))];
+        let mut attrs = vec![("type", Value::from(rng.pick(&["T", "S", "T", "S", "R"])))];
         if rng.below(3) == 0 {
             attrs.push(("w", Value::Int(1)));
         }
@@ -872,6 +874,77 @@ fn lookups_try_only_what_they_find() {
         ("MATCH (a) WHERE a.x >= 100 RETURN a", (900, 1000)),
     ] {
         assert_eq!(tried(&s, text), expected, "{text}");
+    }
+}
+
+/// Relationships of a rare type are found by it, wherever a pattern stands, and hubs do not cost more.
+#[test]
+fn relationships_are_found_by_their_type() {
+    let run = |n: i64| {
+        let mut g = Graph::directed();
+        for i in 0..n {
+            g.add_node_with_attrs(&format!("n{i}"), [("x", Value::Int(i))])
+                .unwrap();
+        }
+        for i in 0..n {
+            let ty = if i == n / 2 { "RARE" } else { "KNOWS" };
+            let to = format!("n{}", (i + 1) % n);
+            g.add_edge_with_attrs(&format!("n{i}"), &to, 1, [("type", ty.into())])
+                .unwrap();
+            let (from, hub) = (format!("n{i}"), format!("n{}", n / 2));
+            if !g.has_edge(&hub, &from) {
+                g.add_edge_with_attrs(&hub, &from, 1, [("type", "KNOWS".into())])
+                    .unwrap();
+            }
+        }
+        g.commit("ring and hub")
+    };
+    let (small, large) = (run(500), run(1000));
+    // (rows, nodes tried)
+    for (text, expected) in [
+        ("MATCH (a)-[:RARE]->(b) RETURN a, b", (1, 2)),
+        ("MATCH ()-[r:RARE]->() RETURN count(r)", (1, 2)),
+        ("MATCH (a)<-[:RARE]-(b) RETURN a, b", (1, 2)),
+        ("MATCH (a)-[:RARE]-(b) RETURN a, b", (2, 4)),
+        ("MATCH (a)-[:RARE|OTHER]->(b) RETURN a, b", (1, 2)),
+        ("MATCH (a)-[:OTHER]->(b) RETURN a, b", (0, 0)),
+        ("OPTIONAL MATCH (a)-[:OTHER]->(b) RETURN a, b", (1, 0)),
+        ("RETURN EXISTS { (a)-[:RARE]->(b) }", (1, 2)),
+        ("RETURN COUNT { (a)-[:RARE]->(b) }", (1, 2)),
+        ("RETURN [(a)-[:RARE]->(b) | b.x]", (1, 2)),
+        ("MATCH (a)-[:RARE*1..2]->(b) RETURN a, b", (1, 2)),
+        ("MATCH (a)-[:RARE]->(b) RETURN a LIMIT 1", (1, 2)),
+    ] {
+        for s in [&small, &large] {
+            assert_eq!(tried(s, text), expected, "{text}");
+            TRIED.set(0);
+            let rows = execute(&mut s.branch(), text, &params()).unwrap().rows;
+            assert_eq!((rows.len(), TRIED.get()), expected, "execute: {text}");
+        }
+    }
+    // An empty trail has no type, so every node starts one.
+    let text = "MATCH (a)-[:RARE*0..1]->(b) RETURN count(*)";
+    assert!(tried(&small, text).1 >= 500);
+    for n in [&small, &large] {
+        let text = "MATCH (a)-[:RARE]->(b) RETURN a, b";
+        let q = StandingQuery::build(n, text, &Params::new()).unwrap();
+        assert!(q.stats().work < 20, "{}", q.stats().work);
+        // What a statement has written so far counts.
+        let mut g = n.branch();
+        let text = "MATCH (a {x: 1}), (b {x: 3}) CREATE (a)-[:RARE]->(b) \
+                    WITH a MATCH (c)-[:RARE]->(d) RETURN c.x, d.x";
+        TRIED.set(0);
+        let rows = execute(&mut g, text, &Params::new()).unwrap().rows;
+        assert_eq!((rows.len(), TRIED.get()), (2, 6));
+        let text = "MATCH (a)-[r:RARE]->(b) DELETE r WITH count(*) AS n \
+                    MATCH (c)-[:RARE]->(d) RETURN c";
+        assert!(
+            execute(&mut g, text, &Params::new())
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        verify(&mut g);
     }
 }
 

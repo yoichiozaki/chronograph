@@ -26,6 +26,7 @@ use std::sync::Arc;
 use super::super::analysis::has_aggregate;
 use super::super::eval::{Cx, Members, Scope, path_value};
 use super::super::exec::{ProjectOp, Row};
+use super::super::links::{Link, Links};
 use super::super::syntax::Expr;
 use super::super::value::{Key, Slots, V, cmp_total, err, truth};
 
@@ -243,6 +244,7 @@ impl Ctx<'_> {
         let nothing = || MatchKey {
             input: None,
             choices: Vec::new().into(),
+            trails: Links::default(),
         };
         let at = first.map_or_else(nothing, |(k, _)| k.clone());
         let members = group.members.len();
@@ -338,7 +340,10 @@ pub(crate) fn strict(a: &V, b: &V) -> Ordering {
         }
         (V::Node(x), V::Node(y)) => x.cmp(y),
         (V::Edge(a1, b1), V::Edge(a2, b2)) => (a1, b1).cmp(&(a2, b2)),
-        (V::Path(x), V::Path(y)) => (&x.nodes, &x.edges).cmp(&(&y.nodes, &y.edges)),
+        (V::Path(x), V::Path(y)) => x.start.cmp(&y.start).then_with(|| {
+            let order = |a: &Link, b: &Link| (a.node, a.edge).cmp(&(b.node, b.edge));
+            x.links.cmp_by(&y.links, order)
+        }),
         _ => rank(a).cmp(&rank(b)),
     }
 }

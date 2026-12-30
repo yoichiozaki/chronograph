@@ -94,8 +94,7 @@ fn hash<H: Hasher>(v: &V, state: &mut H) {
         }
         V::Path(path) => {
             state.write_u8(10);
-            path.nodes.hash(state);
-            path.edges.hash(state);
+            path.hash(state);
         }
     }
 }

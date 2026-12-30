@@ -472,6 +472,10 @@ impl GraphView for EmptyView {
         None
     }
 
+    fn is_directed(&self) -> bool {
+        true
+    }
+
     fn edge_count(&self) -> usize {
         0
     }

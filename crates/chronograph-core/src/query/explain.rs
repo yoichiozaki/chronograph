@@ -548,8 +548,11 @@ impl Walk<'_, '_> {
         if let [made] = &record.choices[..] {
             let (kind, mut lookup) = access.describe(&made.way, &self.words);
             if let Some((way, left)) = &made.passed {
-                let (_, other) = access.describe(way, &self.words);
+                let (kind, other) = access.describe(way, &self.words);
                 lookup = match way {
+                    Way::Back(..) if kind == "type" => {
+                        format!("{lookup} ({other} has {left} relationships)")
+                    }
                     Way::Back(..) => {
                         format!("{lookup} (going back from the {other} is no shorter)")
                     }

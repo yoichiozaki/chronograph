@@ -4,15 +4,16 @@
 //! The search keeps its own stack, a [`Frame`] per step of the patterns, because a statement
 //! may have any number of steps and the thread's stack may be small.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::eval::{Cx, Scope};
 use super::exec::Row;
 use super::explain::Trace;
-use super::seek::{Access, Found};
+use super::links::Paths;
+use super::seek::{Access, Found, typed_neighbors};
 use super::syntax::{BinOp, Expr, NodePat, Pattern, RelPat, Shortest};
 use super::update::{WEIGHT, stored, weight_of};
-use super::value::{Slots, Trail, V, equal, err, has_label};
+use super::value::{Slots, V, equal, err, has_label};
 use super::view::{GraphView, Neighbor, Walk};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::Ticker;
@@ -121,6 +122,15 @@ impl ClausePlan<'_> {
             _ => None,
         };
         self.wanted.is_none() && first.is_some_and(Access::is_none)
+    }
+
+    /// The same if no lookup pays off at step `i`, where relationships could have been found by their
+    /// types.
+    fn traverses_all_then(&self, i: usize, access: &Access<'_>) -> bool {
+        i == 0
+            && self.wanted.is_none()
+            && access.has_only_types()
+            && matches!(self.steps.get(1), Some(Step::Expand { .. }))
     }
 }
 
@@ -264,11 +274,12 @@ fn edges_value(path: &[(u32, u32)]) -> V {
     V::List(path.iter().map(|&(a, b)| V::Edge(a, b)).collect())
 }
 
-/// The path along the frames `before` and `last`, whose candidate uses `edge`.
+/// The next of `paths`: along the frames `before` and `last`, whose candidate uses `edge`.
 fn path_along<'a, G: GraphView + 'a>(
     before: &[Frame<'a, G>],
     last: &Frame<'a, G>,
     edge: Option<(u32, u32)>,
+    paths: &mut Paths,
 ) -> V {
     let mut edges = Vec::new();
     for frame in before {
@@ -278,7 +289,7 @@ fn path_along<'a, G: GraphView + 'a>(
     edges.extend(edge);
     edges.extend(last.trail());
     let start = before.first().unwrap_or(last).node;
-    V::Path(Trail::new(start, edges).into())
+    V::Path(paths.path(start, edges).into())
 }
 
 /// Finds the matches of one clause plan for a row, one per call of [`Matcher::next`].
@@ -296,6 +307,8 @@ struct Search<'c, 'a, 'q, G> {
     slots: &'c Slots,
     /// The edges bound so far (relationship uniqueness): `O(1)` to test, add and remove.
     used: HashSet<(u32, u32)>,
+    /// The paths that have a name, by slot.
+    paths: BTreeMap<usize, Paths>,
     ticker: Ticker,
     /// Counts what each step does, if the statement is explained.
     trace: Option<&'c Trace>,
@@ -324,6 +337,7 @@ impl<'c, 'a, 'q, G: GraphView> Matcher<'c, 'a, 'q, G> {
                 plan,
                 slots,
                 used: HashSet::new(),
+                paths: BTreeMap::new(),
                 ticker: Ticker::new(),
                 trace: cx.program.and_then(|program| program.trace.as_deref()),
             },
@@ -491,12 +505,16 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
     /// The nodes to try at step `i`, which `access` finds.
     fn start(&self, i: usize, access: &Access<'_>, row: &Row) -> Option<Found<'a>> {
         let wanted = self.plan.wanted;
-        match self.trace {
+        let found = match self.trace {
             None => access.find(self.cx, row, self.slots, wanted, false),
             Some(trace) => trace.note_choice(self.plan, i, |why| {
                 access.choose(self.cx, row, self.slots, wanted, false, Some(why))
             }),
+        };
+        if found.is_none() && self.plan.traverses_all_then(i, access) {
+            self.cx.view.give_up();
         }
+        found
     }
 
     /// Counts a candidate of step `i`: a node to start with, or a relationship to follow.
@@ -540,7 +558,10 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
 
     /// The neighbors of `v` in the direction of `rel`.
     fn neighbors(&self, v: u32, rel: &RelPat) -> Result<Walk<'a>> {
-        let neighbors = self.cx.view.walk(v, rel.dir);
+        let neighbors = match typed_neighbors(self.cx.view, v, rel) {
+            Some(few) => Box::new(few.into_iter()),
+            None => self.cx.view.walk(v, rel.dir),
+        };
         self.check_exhausted()?;
         Ok(neighbors)
     }
@@ -647,7 +668,8 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 frame.slots[1] = bound;
                 frame.node = node;
                 if let Some(path) = self.plan.paths.iter().find(|p| p.last == i) {
-                    row[path.slot] = Some(path_along(&before[path.first..], frame, edge));
+                    let paths = self.paths.entry(path.slot).or_default();
+                    row[path.slot] = Some(path_along(&before[path.first..], frame, edge, paths));
                     frame.slots[2] = Some(path.slot);
                 }
                 let conditions = &self.plan.after[i][checked.unwrap_or(0)..];

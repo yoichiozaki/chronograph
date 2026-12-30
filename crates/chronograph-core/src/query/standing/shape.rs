@@ -436,7 +436,7 @@ impl<'q> Stage<'_, 'q> {
                 Instr::End(_) => out[optional] = Part::Matched(out.len() - optional - 1),
                 Instr::Unwind { .. } => out.push(Part::Number),
                 Instr::Node(step) => match &step.rel {
-                    Some(rel) if rel.pat.hops.is_some() => out.push(Part::Trail { bit: rel.bit }),
+                    Some(rel) if rel.pat.hops.is_some() => out.push(Part::Trail),
                     Some(rel) => {
                         out.push(Part::Node);
                         out.extend(rel.bit.then_some(Part::Number));

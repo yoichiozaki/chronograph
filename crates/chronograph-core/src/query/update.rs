@@ -12,7 +12,7 @@ use super::matcher::{ClausePlan, Matcher, NamedPath, Step};
 use super::seek;
 use super::store::{EdgeState, Store};
 use super::syntax::{BinOp, Clause, ClauseKind, Dir, Expr, NodePat, Pattern, RemoveItem, SetItem};
-use super::value::{Slots, Trail, V, equal, err, labels};
+use super::value::{Slots, V, equal, err, labels};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value, check_value};
 use crate::cancel::{Large, Ticker, poll};
@@ -1159,7 +1159,9 @@ fn create_row(
         edges.push(key);
     }
     if let Some(s) = pattern.path {
-        row[s] = Some(V::Path(Trail::new(ends[0], edges).into()));
+        row[s] = Some(V::Path(
+            super::links::Paths::default().path(ends[0], edges).into(),
+        ));
     }
     Ok(())
 }
@@ -1211,8 +1213,11 @@ impl Forget {
             V::Node(n) if !store.node_alive(*n) => *v = V::Null,
             V::Edge(a, b) if store.edge_deleted_since((*a, *b), self.since) => *v = V::Null,
             V::Path(path)
-                if !path.nodes.iter().all(|&n| store.node_alive(n))
-                    || (path.edges.iter()).any(|&e| store.edge_deleted_since(e, self.since)) =>
+                if !store.node_alive(path.start)
+                    || path.links.back().any(|link| {
+                        !store.node_alive(link.node)
+                            || store.edge_deleted_since(link.edge, self.since)
+                    }) =>
             {
                 *v = V::Null;
             }
@@ -1266,10 +1271,11 @@ fn deleted_in(v: &V, nodes: &mut RowNodes<()>, edges: &mut BTreeSet<(u32, u32)>)
             Ok(())
         }
         V::Path(path) => {
-            for &n in &path.nodes {
-                nodes.record(n);
+            nodes.record(path.start);
+            for link in path.links.back() {
+                nodes.record(link.node);
+                edges.insert(link.edge);
             }
-            edges.extend(&path.edges);
             Ok(())
         }
         other => Err(err(format!(
