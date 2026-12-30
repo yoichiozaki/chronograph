@@ -997,6 +997,7 @@ class Arguments(unittest.TestCase):
         raised: list[Exception] = []
         found: collections.Counter[str] = collections.Counter()
         kinds: list[type[Exception]] = [LookupError, OverflowError, TypeError, ValueError]
+        container = ("__getitem__", "__iter__", "__len__")
         for kind in kinds:
 
             def fail(*_: object, kind: type[Exception] = kind, **__: object) -> object:
@@ -1006,9 +1007,7 @@ class Arguments(unittest.TestCase):
             def raising(*methods: str, base: type = object) -> Any:
                 return type("Raising", (base,), dict.fromkeys(methods, fail))()
 
-            container = ("__getitem__", "__iter__", "__len__")
-
-            def nameless(base: type) -> Any:
+            def nameless(base: type, fail: Callable[..., object] = fail) -> Any:
                 """Fails when an abstract class looks at it, as it does if a signal arrives just then."""
                 methods = dict.fromkeys((*container, "items", "keys"), fail)
                 return type("Nameless", (base,), {**methods, "__class__": property(fail)})()
