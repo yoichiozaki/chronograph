@@ -705,7 +705,7 @@ impl<'a> Listed<'a> {
         };
         match value {
             V::Null => Some(Listed::Items(Vec::new().into())),
-            V::List(items) => Some(Listed::Items(items)),
+            V::List(items) => Some(Listed::Items(items.into_items())),
             _ => None,
         }
     }

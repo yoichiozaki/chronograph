@@ -1285,7 +1285,7 @@ fn touches(v: &V, changed: &Changed, view: &HandleView<'_>) -> bool {
                     changed.node(link.node) || changed.edge(view.key(link.edge.0, link.edge.1))
                 })
         }
-        V::List(items) => items.iter().any(|x| touches(x, changed, view)),
+        V::List(items) => items.items().iter().any(|x| touches(x, changed, view)),
         V::Map(map) => map.values().any(|x| touches(x, changed, view)),
         _ => false,
     }
@@ -1373,12 +1373,21 @@ mod tests {
         }
         for (text, trails) in [
             ("MATCH (a {k: 0})-[*]->(b) RETURN b", 1),
-            ("MATCH p = (a {k: 0})-[*]->(b) RETURN p", 2),
+            // The path and the list are the links of the key.
+            ("MATCH p = (a {k: 0})-[*]->(b) RETURN p", 1),
+            ("MATCH (a {k: 0})-[r*]->(b) RETURN r, tail(r)", 1),
+            ("MATCH p = (a {k: 0})-[r*]->(b) RETURN r, p", 1),
             ("MATCH (a {k: 0})-[*]->(b) RETURN count(b)", 1),
-            ("MATCH p = (a {k: 0})-[*]->(b) RETURN count(p), count(b)", 2),
+            ("MATCH p = (a {k: 0})-[*]->(b) RETURN count(p), count(b)", 1),
+            ("MATCH (a {k: 0})-[r*]->(b) RETURN count(r), count(b)", 1),
             (
                 "MATCH p = (a {k: 0})-[*]->(b) RETURN p ORDER BY length(p) DESC",
-                2,
+                1,
+            ),
+            // A `WITH` has no key of its own, and the list of the stage before stays the same.
+            (
+                "MATCH (a {k: 0})-[r*]->(b) WITH r, b RETURN r ORDER BY size(r) DESC",
+                1,
             ),
         ] {
             let before = links::probes::links();
@@ -1401,6 +1410,24 @@ mod tests {
         }
     }
 
+    /// The key begins behind the first relationship of this pattern, and a path cannot: two chains.
+    #[test]
+    fn a_path_that_begins_before_the_trail_has_links_of_its_own() {
+        let n = 200;
+        let mut g = Graph::directed();
+        g.add_node_with_attrs("n000", [("k", 0.into())]).unwrap();
+        for i in 0..n {
+            g.add_node(&format!("n{:03}", i + 1)).unwrap();
+            g.add_edge(&format!("n{i:03}"), &format!("n{:03}", i + 1), 1)
+                .unwrap();
+        }
+        let before = links::probes::links();
+        let text = "MATCH p = (a {k: 0})-->(c)-[*0..]->(b) RETURN p";
+        let built = StandingQuery::build(&g.commit(""), text, &BTreeMap::new()).unwrap();
+        assert_eq!(built.row_count(), n);
+        assert_eq!(links::probes::links() - before, (n + n - 1) as isize);
+    }
+
     /// The matches of a chain hold a link for every relationship, not all of their trails.
     #[test]
     fn matches_share_the_beginnings_of_their_trails() {
@@ -1420,7 +1447,12 @@ mod tests {
             let second = g.commit("");
             for (text, trails) in [
                 ("MATCH (a {k: 0})-[*]->(b) RETURN b", 1),
-                ("MATCH p = (a {k: 0})-[*]->(b) RETURN p", 2),
+                ("MATCH p = (a {k: 0})-[*]->(b) RETURN p", 1),
+                ("MATCH (a {k: 0})-[r*]->(b) RETURN r", 1),
+                (
+                    "MATCH p = (a {k: 0})-[r*]->(b) RETURN r, relationships(p)",
+                    1,
+                ),
             ] {
                 let before = links::probes::links();
                 let built = StandingQuery::build(&first, text, &BTreeMap::new()).unwrap();

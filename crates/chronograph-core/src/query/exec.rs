@@ -1578,7 +1578,7 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
         let scope = Scope::new(row, &self.plan.layouts[u.layout].slots);
         let items = match self.cx.eval(u.expr, &scope, None)? {
             V::Null => Vec::new(),
-            V::List(items) => items.into_inner(),
+            V::List(items) => items.into_items().into_inner(),
             other => vec![other],
         };
         stages.push(Stage::Unwind {
@@ -2215,6 +2215,7 @@ mod tests {
     use std::cell::Cell;
     use std::collections::BTreeMap;
 
+    use super::super::links;
     use super::super::matcher::probes::{KEPT, MATERIALIZED, TRIED};
     use crate::graph::Graph;
 
@@ -2271,29 +2272,73 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_trails_copy_no_prefix() {
-        let n = 300;
-        let ids: Vec<String> = (0..=n).map(|i| format!("v{i:04}")).collect();
-        let mut g = Graph::directed();
-        g.add_nodes(&ids).unwrap();
-        for pair in ids.windows(2) {
-            g.add_edge(&pair[0], &pair[1], 1).unwrap();
+    fn trails_are_linked_once_and_copied_only_where_a_list_is_read() {
+        for n in [300, 600] {
+            let ids: Vec<String> = (0..=n).map(|i| format!("v{i:04}")).collect();
+            let mut g = Graph::directed();
+            g.add_nodes(&ids).unwrap();
+            for pair in ids.windows(2) {
+                g.add_edge(&pair[0], &pair[1], 1).unwrap();
+            }
+            let snap = g.commit("chain");
+            // Relationships that were linked, and those that were written into lists. There are n
+            // trails, one of each length.
+            for (pattern, out, expected) in [
+                ("(s)-[*]->(t)", "t", (0, 0)),
+                ("(s)-[r*]->(t)", "t", (n, 0)),
+                (
+                    "(s)-[r*]->(t)",
+                    "size(r), head(r), last(r), r[0], r[-2]",
+                    (n, 0),
+                ),
+                ("(s)-[r*]->(t)", "size(tail(r)), size(r[1..3])", (n, 0)),
+                ("(s)-[r*]->(t)", "size(r + [1])", (n, n * (n + 1) / 2)),
+                ("p = (s)-[*]->(t)", "length(p)", (n, 0)),
+                ("p = (s)-[*]->(t)", "size(relationships(p))", (n, 0)),
+                ("p = (s)-[r*]->(t)", "length(p), size(r)", (n, 0)),
+                ("(s)-[r*]->(t)", "collect(r)[0][0]", (n, 0)),
+                // A single relationship is linked once it has an end that fits.
+                ("p = (s)-->()-[*0..]->(t)", "length(p)", (n, 0)),
+            ] {
+                let text = format!("MATCH {pattern} WHERE id(s) = 'v0000' RETURN {out}");
+                let (made, alive) = (links::probes::made(), links::probes::links());
+                MATERIALIZED.with(|m| m.set(0));
+                crate::query::query(&snap, &text, &BTreeMap::new()).unwrap();
+                let made = links::probes::made() - made;
+                assert_eq!(
+                    (made, MATERIALIZED.with(Cell::get)),
+                    expected,
+                    "{text}, {n}"
+                );
+                assert_eq!(links::probes::links(), alive, "{text}");
+            }
+            // An end that does not fit costs no path.
+            let text = "MATCH p = (s)-->(t:Nothing) RETURN p";
+            let made = links::probes::made();
+            crate::query::query(&snap, text, &BTreeMap::new()).unwrap();
+            assert_eq!(links::probes::made(), made);
         }
-        let snap = g.commit("chain");
-        let run = |text: String| {
-            MATERIALIZED.with(|m| m.set(0));
-            let rows = crate::query::query(&snap, &text, &BTreeMap::new())
-                .unwrap()
-                .rows
-                .len();
-            (rows, MATERIALIZED.with(Cell::get))
-        };
-        // n trails, one per length; an anonymous pattern needs none of them as a value.
-        let anonymous = format!("MATCH (s)-[*1..{n}]->(t) WHERE id(s) = 'v0000' RETURN t");
-        assert_eq!(run(anonymous), (n, 0));
-        // A relationship variable needs each trail: 1 + 2 + ... + n edges.
-        let named = format!("MATCH (s)-[p*1..{n}]->(t) WHERE id(s) = 'v0000' RETURN t");
-        assert_eq!(run(named), (n, n * (n + 1) / 2));
+    }
+
+    /// The shortest paths that come one after the other share what they have in common.
+    #[test]
+    fn shortest_paths_share_their_beginnings() {
+        for n in [100, 200] {
+            let ids: Vec<String> = (0..=n).map(|i| format!("v{i:04}")).collect();
+            let mut g = Graph::directed();
+            g.add_nodes(&ids).unwrap();
+            for pair in ids.windows(2) {
+                g.add_edge(&pair[0], &pair[1], 1).unwrap();
+            }
+            let snap = g.commit("chain");
+            let text = "MATCH p = shortestPath((s)-[r*]->(t)) WHERE id(s) = 'v0000' \
+                        RETURN length(p), size(r)";
+            // (The first run ends in the middle, for want of the adjacency, and starts again.)
+            crate::query::query(&snap, text, &BTreeMap::new()).unwrap();
+            let made = links::probes::made();
+            let out = crate::query::query(&snap, text, &BTreeMap::new()).unwrap();
+            assert_eq!((out.rows.len(), links::probes::made() - made), (n, n));
+        }
     }
 
     #[test]

@@ -66,7 +66,10 @@ pub(crate) trait GraphView {
     }
     /// [`GraphView::neighbors`] one by one: what is not asked for costs nothing.
     fn walk(&self, v: u32, dir: Dir) -> Walk<'_>;
-    /// The edge from `tail` to `head` (undirected: between them), if there is one.
+    /// The edge from `tail` to `head` (undirected: between them), if there is one, as
+    /// [`GraphView::walk`] gives it: `(tail, head)` in a directed graph, and in every view of an
+    /// undirected one the end with the smaller ID first, whichever comes first here. What tells whether
+    /// an edge is used or bound already compares these pairs.
     fn edge_between(&self, tail: u32, head: u32) -> Option<(u32, u32)>;
     /// The edges by which [`GraphView::neighbors`] reaches `b` from `a`, in the same order.
     fn between(&self, a: u32, b: u32, dir: Dir) -> [Option<(u32, u32)>; 2] {

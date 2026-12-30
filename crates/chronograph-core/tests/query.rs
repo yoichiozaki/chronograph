@@ -4192,3 +4192,252 @@ fn subqueries_take_whole_queries_with_union() {
         }
     }
 }
+
+/// The list of a variable-length relationship is the one that is written out relationship by relationship,
+/// for every operator that reads it, and so is the one of a path; standing queries give the same.
+#[test]
+fn lists_of_relationships_are_equal_to_lists_that_are_written_out() {
+    let patterns = [
+        "(a)-[r*]->(b)",
+        "(a)-[r*0..3]-(b)",
+        "(a)-[r*2..3]->(b)",
+        "(a)-->(c)-[r*0..2]-(b)",
+        "(b)<-[r*1..3]-(c)<--(a)",
+        "shortestPath((a)-[r*]-(b))",
+        "allShortestPaths((a)-[r*]->(b))",
+    ];
+    // `w` is `r` written out.
+    let same = [
+        "r = w",
+        "w = r",
+        "NOT r <> w",
+        // (Relationships have no order for `<`: null, unless the lists are empty.)
+        "coalesce(r <= w, 0) = coalesce(w <= w, 0) AND coalesce(r < w, 0) = coalesce(w < w, 0)",
+        "r IN [w] AND w IN [r]",
+        "size(r) = size(w)",
+        "[head(r), last(r), r[0], r[-1], r[1], r[-2], coalesce(r[9], 0)]
+         = [head(w), last(w), w[0], w[-1], w[1], w[-2], coalesce(w[9], 0)]
+         OR size(w) < 2",
+        "coalesce(head(r) = head(w), size(w) = 0)",
+        "coalesce(last(r) = last(w), size(w) = 0)",
+        "tail(r) = tail(w) AND tail(tail(r)) = tail(tail(w))",
+        "r[1..] = w[1..] AND r[..-1] = w[..-1] AND r[-2..5] = w[-2..5] AND r[2..1] = w[2..1]",
+        "r[1..][0..1] = w[1..][0..1]",
+        "reverse(r) = reverse(w)",
+        "r + w = w + r",
+        "r + 1 = w + 1",
+        "all(x IN r WHERE x IN w) AND all(x IN w WHERE x IN r)",
+        "[x IN r | startNode(x)] = [x IN w | startNode(x)]",
+    ];
+    for seed in 0..12 {
+        let snap = random_graph(seed);
+        for pattern in patterns {
+            let written = format!("MATCH p = {pattern} WITH p, r, [x IN r | x] AS w");
+            for test in same {
+                let text = format!("{written} WHERE NOT coalesce({test}, false) RETURN r, w");
+                let Ok(out) = query(&snap, &text, &BTreeMap::new()) else {
+                    panic!("{text}: {:?}", query(&snap, &text, &BTreeMap::new()));
+                };
+                assert_eq!(out.rows, Vec::<Vec<Value>>::new(), "{text}");
+            }
+            // Results, their order, and what counts as the same value.
+            for (mine, plain) in [
+                ("r ORDER BY r", "w ORDER BY w"),
+                ("r ORDER BY r DESC", "w ORDER BY w DESC"),
+                ("DISTINCT r", "DISTINCT w"),
+                ("DISTINCT tail(r) AS t", "DISTINCT tail(w) AS t"),
+                ("r, count(*) AS n", "w, count(*) AS n"),
+                (
+                    "min(r), max(r), count(DISTINCT r)",
+                    "min(w), max(w), count(DISTINCT w)",
+                ),
+                ("collect(DISTINCT r)", "collect(DISTINCT w)"),
+                ("relationships(p) AS r", "[x IN relationships(p) | x] AS r"),
+                (
+                    "tail(relationships(p)) AS r",
+                    "[x IN tail(relationships(p)) | x] AS r",
+                ),
+            ] {
+                let (mine, plain) = (
+                    format!("{written} RETURN {mine}"),
+                    format!("{written} RETURN {plain}"),
+                );
+                let expected = run(&snap, &plain).rows;
+                assert_eq!(run(&snap, &mine).rows, expected, "{mine}");
+                let sq = StandingQuery::build(&snap, &mine, &BTreeMap::new()).unwrap();
+                assert_eq!(sq.result().rows, expected, "standing: {mine}");
+            }
+            let both = format!("{written} UNWIND [r, w] AS x WITH DISTINCT p, x RETURN count(*)");
+            let one = format!("{written} WITH DISTINCT p, r RETURN count(*)");
+            assert_eq!(run(&snap, &both).rows, run(&snap, &one).rows, "{both}");
+        }
+    }
+}
+
+/// Paths have the nodes and relationships that the pattern has, whichever steps it is made of.
+#[test]
+fn paths_have_the_nodes_and_relationships_of_their_pattern() {
+    for seed in 0..12 {
+        let snap = random_graph(seed);
+        for (pattern, nodes, rels) in [
+            ("(a)-[x]->(b)", "[a, b]", "[x]"),
+            ("(a)-[x]-(b)-[y]-(c)", "[a, b, c]", "[x, y]"),
+            ("(a)<-[x]-(b)-[y]->(c)", "[a, b, c]", "[x, y]"),
+            (
+                "(a)-[x]-(b)-[y*0..2]-(c)-[z]-(d)",
+                "[a, b] + inner + [d]",
+                "[x] + y + [z]",
+            ),
+            (
+                "(a)-[x*1..2]-(b)-[y*1..2]-(c)",
+                "[a] + inner + [c]",
+                "x + y",
+            ),
+        ] {
+            // From the end, from a node in the middle, and from what is bound already.
+            for before in ["", "MATCH (b) ", "MATCH (c) ", "MATCH (a), (b) "] {
+                if before.contains("(c)") && !pattern.contains("(c)") {
+                    continue;
+                }
+                let test = match nodes.contains("inner") {
+                    false => format!("nodes(p) = {nodes} AND relationships(p) = {rels}"),
+                    // Each relationship joins the nodes beside it.
+                    true => format!(
+                        "relationships(p) = {rels} AND head(nodes(p)) = a AND b IN nodes(p)
+                         AND all(i IN range(0, length(p) - 1) WHERE
+                             [nodes(p)[i], nodes(p)[i + 1]] IN
+                             [[startNode(relationships(p)[i]), endNode(relationships(p)[i])],
+                              [endNode(relationships(p)[i]), startNode(relationships(p)[i])]])"
+                    ),
+                };
+                let text = format!(
+                    "{before}MATCH p = {pattern} WITH *, {test} AS ok WHERE NOT ok RETURN p"
+                );
+                assert_eq!(run(&snap, &text).rows, Vec::<Vec<Value>>::new(), "{text}");
+                let text =
+                    format!("{before}MATCH p = {pattern} RETURN p, nodes(p), relationships(p)");
+                let sq = StandingQuery::build(&snap, &text, &BTreeMap::new()).unwrap();
+                assert_eq!(sq.result(), run(&snap, &text), "{text}");
+            }
+        }
+    }
+}
+
+/// The chain n0 -> n1 -> ... of `n` relationships, with the `k` of its first node 0 and of its last 1.
+fn chain(n: usize) -> Graph {
+    let ids: Vec<String> = (0..=n).map(|i| format!("n{i}")).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(&ids).unwrap();
+    g.set_node_attr(&ids[0], "k", 0).unwrap();
+    g.set_node_attr(&ids[n], "k", 1).unwrap();
+    let edges = ids.windows(2).map(|w| (&*w[0], &*w[1], 1));
+    g.add_edges(edges).unwrap();
+    g
+}
+
+/// A long trail is a long chain of links: nothing that is done with one goes down it by recursion.
+#[test]
+fn long_trails_need_no_stack() {
+    let ask = || {
+        let n = 300_000;
+        let mut g = chain(n);
+        let first = g.commit("");
+        g.remove_edge("n0", "n1").unwrap();
+        let second = g.commit("");
+        let length = Value::Int(n as i64);
+        // Two trails that share no link are compared to their first relationship.
+        let two = "MATCH p = (a {k: 0})-[r*]->(b {k: 1}) MATCH q = (a)-[s*]->(b)";
+        for (text, expected) in [
+            (
+                "RETURN p = q AND r = s AND (r <= s) IS NULL",
+                Value::Bool(true),
+            ),
+            (
+                "RETURN r IN [s] AND relationships(p) = s",
+                Value::Bool(true),
+            ),
+            ("UNWIND [r, s] AS x RETURN count(DISTINCT x)", Value::Int(1)),
+            ("UNWIND [p, q] AS x RETURN count(DISTINCT x)", Value::Int(1)),
+            ("RETURN size(tail(r)) + 1", length.clone()),
+            ("RETURN size([x IN s | 1])", length.clone()),
+        ] {
+            let text = format!("{two} {text}");
+            assert_eq!(run(&first, &text).rows, [[expected]], "{text}");
+        }
+        for text in [
+            "MATCH p = (a {k: 0})-[*]->(b {k: 1}) RETURN p, length(p)",
+            "MATCH (a {k: 0})-[r*]->(b {k: 1}) RETURN r, size(r)",
+        ] {
+            let out = run(&first, text);
+            assert_eq!(out.rows[0][1], length, "{text}");
+            let built = StandingQuery::build(&first, text, &BTreeMap::new()).unwrap();
+            assert!(built.result() == out, "{text}");
+            let moved = built.at(&second).unwrap();
+            assert_eq!(moved.row_count(), 0, "{text}");
+            drop(moved);
+        }
+    };
+    small_stack(1).spawn(ask).unwrap().join().unwrap();
+}
+
+/// A property that raises an error does so at the same row with a path or a list as without.
+#[test]
+fn errors_come_at_the_same_row_with_and_without_a_path() {
+    let mut g = chain(12);
+    for i in 0..=12 {
+        g.set_node_attr(&format!("n{i}"), "z", i64::from(i != 7))
+            .unwrap();
+        for j in ["x", "y"] {
+            let leaf = format!("{j}{i}");
+            g.add_node(&leaf).unwrap();
+            g.add_edge(&format!("n{i}"), &leaf, 1).unwrap();
+        }
+    }
+    let snap = g.commit("");
+    for (plain, named, all) in [
+        // Behind the trail.
+        (
+            "(a {k: 0})-[*]->(c)-[{w: 1 / c.z}]->(d)",
+            "p = (a {k: 0})-[r*]->(c)-[{w: 1 / c.z}]->(d)",
+            "d",
+        ),
+        (
+            "(a {k: 0})-[*]->(c {w: 1 / a.k})",
+            "p = (a {k: 0})-[r*]->(c {w: 1 / a.k})",
+            "c",
+        ),
+        // Before it.
+        (
+            "(a)-[{w: 1 / a.z}]->(c)-[*]->(d)",
+            "p = (a)-[{w: 1 / a.z}]->(c)-[r*]->(d)",
+            "d",
+        ),
+        // On it.
+        (
+            "(a)-[*1..3 {w: 1 / a.z}]->(d)",
+            "p = (a)-[r*1..3 {w: 1 / a.z}]->(d)",
+            "d",
+        ),
+        (
+            "shortestPath((a)-[*]->(d {w: 1 / a.z}))",
+            "p = shortestPath((a)-[r*]->(d {w: 1 / a.z}))",
+            "d",
+        ),
+    ] {
+        let mut seen = BTreeSet::new();
+        for limit in 0..60 {
+            let ask = |pattern: &str| {
+                let text = format!("MATCH {pattern} RETURN {all} LIMIT {limit}");
+                let error = |e: Error| e.to_string();
+                let fresh = query(&snap, &text, &BTreeMap::new()).map_err(error);
+                let built = StandingQuery::build(&snap, &text, &BTreeMap::new());
+                assert_eq!(built.map(|b| b.result()).map_err(error), fresh, "{text}");
+                fresh.map(|out| out.rows)
+            };
+            let expected = ask(plain);
+            seen.insert(expected.is_ok());
+            assert_eq!(ask(named), expected, "{named} LIMIT {limit}");
+        }
+        assert!(seen.contains(&false), "{named} raises no error");
+    }
+}

@@ -8,6 +8,8 @@ use std::sync::Arc;
 use super::analysis::{connections_in, mentioned};
 use super::eval::{Cx, Scope};
 use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment, Wanted};
+use super::links::Trail;
+use super::lists::List;
 use super::matcher::{ClausePlan, Matcher, NamedPath, Step};
 use super::seek::{self, Asked};
 use super::store::{EdgeState, Store};
@@ -1158,9 +1160,7 @@ fn create_row(
         edges.push(key);
     }
     if let Some(s) = pattern.path {
-        row[s] = Some(V::Path(
-            super::links::Paths::default().path(ends[0], edges).into(),
-        ));
+        row[s] = Some(V::Path(Trail::along(ends[0], edges)));
     }
     Ok(())
 }
@@ -1172,7 +1172,7 @@ struct Forget {
     since: u64,
     /// The lists and maps that several values share, by address, and what has become of them, so that
     /// the values share that, too. (As long as an old one is kept, nothing else gets its address.)
-    renewed: HashMap<usize, (V, V)>,
+    renewed: HashMap<(usize, u32), (V, V)>,
     /// How many deletions there were then.
     at: u64,
 }
@@ -1242,6 +1242,10 @@ impl Forget {
 
     fn parts(&mut self, v: &mut V, store: &Store) {
         match v {
+            V::List(List::Trail(part))
+                if !part
+                    .back()
+                    .any(|link| store.edge_deleted_since(link.edge, self.since)) => {}
             V::List(items) => {
                 let items = items.make_mut();
                 items.iter_mut().for_each(|x| self.within(x, store));
@@ -1260,7 +1264,10 @@ impl Forget {
 fn deleted_in(v: &V, nodes: &mut RowNodes<()>, edges: &mut BTreeSet<(u32, u32)>) -> Result<()> {
     match v {
         V::Null => Ok(()),
-        V::List(items) => items.iter().try_for_each(|x| deleted_in(x, nodes, edges)),
+        V::List(items) => {
+            let items = items.items();
+            items.iter().try_for_each(|x| deleted_in(x, nodes, edges))
+        }
         V::Node(n) => {
             nodes.record(*n);
             Ok(())
@@ -1473,7 +1480,7 @@ fn foreach_rows(
             .eval(list, &Scope::new(row, at.slots()), None)?
         {
             V::Null => Vec::new(),
-            V::List(items) => items.into_inner(),
+            V::List(items) => items.into_items().into_inner(),
             other => {
                 return Err(err(format!(
                     "FOREACH needs a list, got a {}",

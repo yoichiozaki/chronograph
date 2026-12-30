@@ -5,6 +5,9 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+/// A relationship of a trail: the node that it leads to, and its edge.
+pub(crate) type Hop = (u32, (u32, u32));
+
 /// Relationships one after the other. A copy costs nothing, and what goes on from the same
 /// beginning has it once.
 #[derive(Clone, Default)]
@@ -83,6 +86,10 @@ impl Links {
         }
     }
 
+    pub(crate) fn last(&self) -> Option<&Link> {
+        self.0.as_deref()
+    }
+
     /// The first `n` relationships, of which there are not fewer.
     pub(crate) fn first(&self, n: u32) -> &Links {
         let mut at = self;
@@ -126,7 +133,7 @@ impl Links {
     }
 
     /// Whether both are the same links, not only equal ones.
-    fn is(&self, other: &Self) -> bool {
+    pub(crate) fn is(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
@@ -264,6 +271,16 @@ pub(crate) struct Trail {
 }
 
 impl Trail {
+    /// The path from the node `start` along `edges`, each of which has the node before it as an end.
+    pub(crate) fn along(start: u32, edges: impl IntoIterator<Item = (u32, u32)>) -> Self {
+        let (mut at, mut links) = (start, Links::default());
+        for (tail, head) in edges {
+            at = if tail == at { head } else { tail };
+            links.push(at, (tail, head));
+        }
+        Trail { start, links }
+    }
+
     /// The nodes in the order of travel.
     pub(crate) fn nodes(&self) -> Vec<u32> {
         let mut nodes: Vec<u32> = self.links.back().map(|link| link.node).collect();
@@ -272,42 +289,158 @@ impl Trail {
         nodes
     }
 
-    /// The edges between each node and the next.
-    pub(crate) fn edges(&self) -> Vec<(u32, u32)> {
-        let mut edges: Vec<_> = self.links.back().map(|link| link.edge).collect();
-        edges.reverse();
-        edges
+    /// Its relationships as a list.
+    pub(crate) fn edges(&self) -> Part {
+        Part::new(self.links.clone(), 0)
     }
 }
 
-/// Makes paths one after the other, each of which shares its beginning with the one before.
+/// The relationships of a trail behind the first `from`: what a variable-length relationship takes of a
+/// match.
+#[derive(Clone, Debug)]
+pub(crate) struct Part {
+    links: Links,
+    from: u32,
+}
+
+impl Part {
+    /// `links` behind the first `from`, of which there are not fewer.
+    pub(crate) fn new(links: Links, from: u32) -> Self {
+        Part { links, from }
+    }
+
+    /// The trail along `hops`.
+    pub(crate) fn along(hops: impl IntoIterator<Item = Hop>) -> Self {
+        let mut links = Links::default();
+        for (node, edge) in hops {
+            links.push(node, edge);
+        }
+        Part { links, from: 0 }
+    }
+
+    pub(crate) fn len(&self) -> u32 {
+        self.links.len() - self.from
+    }
+
+    /// The trail that it is a part of.
+    pub(crate) fn whole(&self) -> &Links {
+        &self.links
+    }
+
+    pub(crate) fn whole_mut(&mut self) -> &mut Links {
+        &mut self.links
+    }
+
+    /// Whether both are the same links, not only equal ones.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        self.from == other.from && self.links.is(&other.links)
+    }
+
+    /// Where its last link is, if something else has that, too.
+    pub(crate) fn shared_at(&self) -> Option<(usize, u32)> {
+        let link = self.links.0.as_ref();
+        let link = link.filter(|link| Arc::strong_count(link) > 1);
+        link.map(|link| (Arc::as_ptr(link).addr(), self.from))
+    }
+
+    /// The links from the last to the first.
+    pub(crate) fn back(&self) -> impl Iterator<Item = &Link> {
+        self.links.back().take(self.len() as usize)
+    }
+
+    /// The relationships in the order of travel, each with the node that it leads to.
+    pub(crate) fn hops(&self) -> Vec<Hop> {
+        let mut hops: Vec<Hop> = self.back().map(|link| (link.node, link.edge)).collect();
+        hops.reverse();
+        hops
+    }
+
+    /// Relationship number `i`, which takes the logarithm of the length.
+    pub(crate) fn get(&self, i: usize) -> Option<(u32, u32)> {
+        let n = u32::try_from(i).ok().filter(|i| *i < self.len())? + 1;
+        self.links.first(self.from + n).last().map(|link| link.edge)
+    }
+
+    /// The relationships from number `from` on and before `to`, of which there are not fewer.
+    pub(crate) fn slice(&self, from: u32, to: u32) -> Part {
+        let links = self.links.first(self.from + to);
+        Part::new(links.clone(), self.from + from)
+    }
+
+    /// The first relationships in which two parts of the same length differ.
+    fn first_difference(&self, other: &Self) -> Option<[(u32, u32); 2]> {
+        if self.is(other) {
+            return None;
+        }
+        let first = [self.get(0)?, other.get(0)?];
+        if first[0] != first[1] {
+            return Some(first);
+        }
+        if self.from == 0 && other.from == 0 {
+            match self.links.first_difference(&other.links) {
+                None => return None,
+                Some((a, b)) if a.edge != b.edge => return Some([a.edge, b.edge]),
+                // The same relationship to its other end, which a list does not tell.
+                Some(_) => {}
+            }
+        }
+        let mut found = None;
+        for (a, b) in self.back().zip(other.back()) {
+            if std::ptr::eq(a, b) {
+                break;
+            }
+            if a.edge != b.edge {
+                found = Some([a.edge, b.edge]);
+            }
+        }
+        found
+    }
+
+    /// The order of two lists of relationships: that of the first ones that differ, or else the shorter
+    /// one first.
+    pub(crate) fn cmp_by(
+        &self,
+        other: &Self,
+        order: impl FnOnce((u32, u32), (u32, u32)) -> Ordering,
+    ) -> Ordering {
+        let (n, m) = (self.len(), other.len());
+        let both = n.min(m);
+        let first = self.slice(0, both).first_difference(&other.slice(0, both));
+        first.map_or(n.cmp(&m), |[a, b]| order(a, b))
+    }
+}
+
+/// Lists of the same relationships are equal, whichever way an undirected one was followed.
+impl PartialEq for Part {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.first_difference(other).is_none()
+    }
+}
+
+/// Puts trails that were found as a whole on links, each on those of the one before as far as they are the
+/// same.
 #[derive(Default)]
-pub(crate) struct Paths {
-    start: u32,
-    edges: Vec<(u32, u32)>,
+pub(crate) struct Consecutive {
+    hops: Vec<Hop>,
     links: Links,
 }
 
-impl Paths {
-    /// The path from the node `start` along `edges`, each of which has the node before it as an end.
-    pub(crate) fn path(&mut self, start: u32, edges: Vec<(u32, u32)>) -> Trail {
-        let same = if start == self.start {
-            let pairs = edges.iter().zip(&self.edges);
-            pairs.take_while(|(a, b)| a == b).count()
+impl Consecutive {
+    /// `before`, which is the same every time, and `hops` behind it.
+    pub(crate) fn next(&mut self, before: &Links, hops: &[Hop]) -> Links {
+        let same = hops.iter().zip(&self.hops);
+        let same = same.take_while(|(a, b)| a == b).count();
+        if same == 0 {
+            self.links = before.clone();
         } else {
-            0
-        };
-        self.links = self.links.first(same as u32).clone();
-        let mut at = self.links.0.as_ref().map_or(start, |link| link.node);
-        for &(tail, head) in &edges[same..] {
-            at = if tail == at { head } else { tail };
-            self.links.push(at, (tail, head));
+            self.links = self.links.first(before.len() + same as u32).clone();
         }
-        (self.start, self.edges) = (start, edges);
-        Trail {
-            start,
-            links: self.links.clone(),
+        for &(node, edge) in &hops[same..] {
+            self.links.push(node, edge);
         }
+        self.hops.clear();
+        self.hops.extend(hops);
+        self.links.clone()
     }
 }
 
@@ -317,10 +450,17 @@ pub(crate) mod probes {
 
     thread_local! {
         static LINKS: Cell<isize> = const { Cell::new(0) };
+        static MADE: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn count(by: isize) {
         LINKS.set(LINKS.get() + by);
+        MADE.set(MADE.get() + usize::from(by > 0));
+    }
+
+    /// The links that this thread made, also those that are gone.
+    pub(crate) fn made() -> usize {
+        MADE.get()
     }
 
     /// The links that this thread made and that are still there.
@@ -358,6 +498,48 @@ mod tests {
             for (b, y) in all.iter().zip(&links) {
                 assert_eq!(x == y, a == b);
                 assert_eq!(x.cmp_by(y, |l, m| l.node.cmp(&m.node)), a.cmp(b));
+            }
+        }
+    }
+
+    /// Lists with links in common, some of a relationship in both directions, are compared, read and cut
+    /// like lists that are written out.
+    #[test]
+    fn parts_are_lists_of_their_relationships() {
+        let mut state = 11u32;
+        let mut below = |n: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % n
+        };
+        let mut trails = vec![(Vec::new(), Links::default())];
+        for _ in 0..60 {
+            let (mut edges, mut links) = trails[below(trails.len() as u32) as usize].clone();
+            for _ in 0..=below(4) {
+                let edge = (0, below(2));
+                edges.push(edge);
+                links.push(if below(4) == 0 { edge.0 } else { edge.1 }, edge);
+            }
+            trails.push((edges, links));
+        }
+        let mut parts = Vec::new();
+        for (edges, links) in &trails {
+            for from in [0, below(links.len() + 1), below(links.len() + 1)] {
+                let part = Part::new(links.clone(), from);
+                parts.push((&edges[from as usize..], part));
+            }
+        }
+        for (a, x) in &parts {
+            let edges: Vec<(u32, u32)> = x.hops().iter().map(|(_, edge)| *edge).collect();
+            assert_eq!(edges, *a);
+            for i in 0..=a.len() {
+                assert_eq!(x.get(i), a.get(i).copied());
+                let cut = x.slice(i as u32 / 2, i as u32);
+                let cut: Vec<_> = cut.hops().iter().map(|(_, edge)| *edge).collect();
+                assert_eq!(cut, a[i / 2..i]);
+            }
+            for (b, y) in &parts {
+                assert_eq!(x == y, a == b, "{a:?} {b:?}");
+                assert_eq!(x.cmp_by(y, |l, m| l.cmp(&m)), a.cmp(b), "{a:?} {b:?}");
             }
         }
     }

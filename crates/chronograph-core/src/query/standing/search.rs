@@ -46,12 +46,13 @@
 //! trail counts before the node at its end is tested, as in the query's own matcher, and so it is
 //! a changed one at its own step only if one of its edges changed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::super::eval::{Cx, Scope};
 use super::super::exec::{self, ProjectOp, Row, UnwindOp};
-use super::super::links::{Links, Paths};
+use super::super::links::{Hop, Links, Part, Trail};
+use super::super::lists::List;
 use super::super::matcher::{Condition, bind, type_fits};
 use super::super::seek::{Found, typed_neighbors};
 use super::super::syntax::{Dir, RelPat};
@@ -187,9 +188,6 @@ impl Rows {
     }
 }
 
-/// A relationship of a trail: the node after it and the edge `(tail, head)`.
-type Hop = (u32, (u32, u32));
-
 /// What an instruction chooses.
 #[derive(Clone, Debug)]
 enum Choice {
@@ -197,7 +195,7 @@ enum Choice {
     /// The next node and the edge to it.
     Edge(Hop),
     /// The trail of a variable-length relationship, or its first hops if it may go on (`true`).
-    Trail(Arc<[Hop]>, bool),
+    Trail(Part, bool),
     /// An element of an `UNWIND`.
     Element(u32),
     /// Whether an `OPTIONAL MATCH` matches.
@@ -400,10 +398,11 @@ pub(crate) struct Search<'s, 'a, 'p, 'q> {
     trails: Links,
     /// The edges bound so far, by the instruction of their clause.
     used: HashSet<(usize, (u32, u32))>,
-    /// What the instructions so far chose, while they are kept (see [`Search::keeps`]).
+    /// The path of the pattern so far, if the stage has named ones. As long as nothing else is before it
+    /// in `trails`, they are the same links.
+    walk: Trail,
+    /// What the instructions so far chose, while an `OPTIONAL MATCH` is watched.
     path: Vec<Option<Choice>>,
-    /// The paths that have a name, by slot.
-    paths: BTreeMap<usize, Paths>,
     /// What instructions must choose.
     forced: Vec<Option<Choice>>,
     /// The nodes that relationships must lead to, by instruction.
@@ -451,9 +450,9 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             input: None,
             choices: Vec::new(),
             trails: Links::default(),
+            walk: Trail::along(0, []),
             used: HashSet::new(),
             path: vec![None; n],
-            paths: BTreeMap::new(),
             forced: vec![None; n],
             ends: vec![None; n],
             clean: 0,
@@ -482,12 +481,12 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         Ok(())
     }
 
-    /// Counts the trail `hops` of step `t`. If the search starts from a change at this very step,
+    /// Counts the `trail` of step `t`. If the search starts from a change at this very step,
     /// the trail is in both versions unless one of its edges changed.
-    fn count_trail(&mut self, t: usize, hops: &[Hop]) -> Res<()> {
+    fn count_trail(&mut self, t: usize, trail: &Part) -> Res<()> {
         let (view, changed) = (self.cx.view, self.changed);
-        let new = |(_, (a, b)): &Hop| changed.edge(view.key(*a, *b));
-        if self.forced[t].is_none() || hops.iter().any(new) {
+        let new = |(a, b)| changed.edge(view.key(a, b));
+        if self.forced[t].is_none() || trail.back().any(|link| new(link.edge)) {
             self.count(t, t)?;
         }
         Ok(())
@@ -611,7 +610,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                     continue;
                 }
                 self.trails(s, w, from, (min, max), &mut |me, start, hops| {
-                    let trail = Choice::Trail(turned(w, hops).into(), held);
+                    let trail = Choice::Trail(Part::along(turned(w, hops)), held);
                     me.seed(s, &back, trail, Some(start), inputs, emit)
                 })?;
             }
@@ -653,12 +652,12 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         let before = (0, max.map(|max| max - 1));
         let from = HandleView::reverse(rel.pat.dir);
         self.trails(s, cur, from, before, &mut |me, start, hops| {
-            let mut hops = turned(cur, hops);
-            hops.push((next, edge));
+            let mut trail = Part::along(turned(cur, hops));
+            trail.whole_mut().push(next, edge);
             me.seed(
                 s,
                 back,
-                Choice::Trail(hops.into(), true),
+                Choice::Trail(trail, true),
                 Some(start),
                 inputs,
                 emit,
@@ -800,11 +799,11 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         let rel = self.stage.step(s).rel.as_ref();
         match seed {
             Choice::Node(v) | Choice::Edge((v, _)) => Ok(vec![*v]),
-            Choice::Trail(hops, more) => {
+            Choice::Trail(trail, more) => {
                 let rel = rel.expect("a trail is one of a relationship");
                 let (min, max) = rel.pat.hops.expect("a variable length");
-                let (cur, n) = (fixed.node(rel.src), hops.len() as u64);
-                let v = hops.last().map(|(v, _)| *v).or(cur);
+                let (cur, n) = (fixed.node(rel.src), u64::from(trail.len()));
+                let v = trail.back().next().map(|link| link.node).or(cur);
                 let v = v.expect("a trail starts from a node");
                 let max = if *more {
                     max.map(|max| max.saturating_sub(n))
@@ -963,12 +962,12 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                     return Ok(());
                 }
                 let trail = if from_src {
-                    hops.to_vec()
+                    Part::along(hops.iter().copied())
                 } else {
-                    turned(start, hops)
+                    Part::along(turned(start, hops))
                 };
                 fixed.set(to, Some(end));
-                fixed.choices[t] = Some(Choice::Trail(trail.into(), false));
+                fixed.choices[t] = Some(Choice::Trail(trail, false));
                 let r = me.prefixes(s, back, fixed, seed, inputs, emit);
                 fixed.choices[t] = None;
                 fixed.set(to, None);
@@ -994,25 +993,9 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
     }
 
     /// The relationships from `a` to `b`.
-    fn between(&self, a: u32, b: u32, dir: Dir) -> Vec<Hop> {
-        let view = self.cx.view;
-        let mut out = Vec::with_capacity(2);
-        let mut arc = |tail: u32, head: u32| {
-            if view.edge_weight(tail, head).is_some() {
-                out.push((b, view.edge(tail, head)));
-            }
-        };
-        match (view.directed, dir) {
-            (false, _) | (true, Dir::Out) => arc(a, b),
-            (true, Dir::In) => arc(b, a),
-            (true, Dir::Both) => {
-                arc(a, b);
-                if a != b {
-                    arc(b, a);
-                }
-            }
-        }
-        out
+    fn between(&self, a: u32, b: u32, dir: Dir) -> impl Iterator<Item = Hop> + use<> {
+        let edges = self.cx.view.between(a, b, dir);
+        edges.into_iter().flatten().map(move |edge| (b, edge))
     }
 
     fn edge_type_fits(&self, rel: &RelPat, edge: (u32, u32)) -> bool {
@@ -1034,7 +1017,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         !fixed.choices.iter().enumerate().any(|(u, choice)| {
             let bound = match choice {
                 Some(Choice::Edge((_, e))) => *e == edge,
-                Some(Choice::Trail(hops, _)) => hops.iter().any(|(_, e)| *e == edge),
+                Some(Choice::Trail(trail, _)) => trail.back().any(|link| link.edge == edge),
                 _ => false,
             };
             bound && u != t && self.stage.step(u).clause == step.clause
@@ -1163,15 +1146,10 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         }
     }
 
-    /// Whether the choices are kept: for a prefix that is noted, or for a path that has a name.
-    #[inline]
-    fn keeps(&self) -> bool {
-        self.watched.is_some() || self.stage.paths
-    }
-
+    /// Keeps a choice for the prefixes that are noted.
     #[inline]
     fn note(&mut self, t: usize, choice: Choice) {
-        if self.keeps() {
+        if self.watched.is_some() {
             self.path[t] = Some(choice);
         }
     }
@@ -1263,7 +1241,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
     ) -> Res<()> {
         let items = match self.cx.eval(op.expr, &Scope::new(row, slots), None)? {
             V::Null => Vec::new(),
-            V::List(items) => items.into_inner(),
+            V::List(items) => items.into_items().into_inner(),
             other => vec![other],
         };
         let only = match self.forced[t] {
@@ -1372,9 +1350,11 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         };
         let free = match (forced, self.ends[t]) {
             (Some(_), _) => Vec::new(),
-            (None, Some(end)) => self.between(cur, end, rel.pat.dir),
+            (None, Some(end)) => self.between(cur, end, rel.pat.dir).collect(),
             (None, None) => match step.slot.and_then(|slot| row[slot].as_ref()) {
-                Some(V::Node(end)) if step.returns() => self.between(cur, *end, rel.pat.dir),
+                Some(V::Node(end)) if step.returns() => {
+                    self.between(cur, *end, rel.pat.dir).collect()
+                }
                 _ => typed_neighbors(view, cur, rel.pat, false)
                     .unwrap_or_else(|| view.arcs(cur, rel.pat.dir)),
             },
@@ -1404,7 +1384,13 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 self.choices.push(u32::from(edge.0 != cur));
             }
             self.note(t, Choice::Edge((next, edge)));
+            if self.stage.paths {
+                self.walk.links.push(next, edge);
+            }
             let outcome = self.try_node(t, step, next, row, emit);
+            if self.stage.paths {
+                self.walk.links.pop();
+            }
             self.choices.truncate(len);
             self.used.remove(&(step.clause, edge));
             unbind(row, bound);
@@ -1430,26 +1416,27 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             return Ok(());
         }
         let (first, more) = match &self.forced[t] {
-            Some(Choice::Trail(hops, more)) => (Some(hops.clone()), *more),
+            Some(Choice::Trail(trail, more)) => (Some(trail.hops()), *more),
             _ => (None, true),
         };
-        let fixed = first.as_ref().map_or(0, |hops| hops.len());
+        let fixed = first.as_ref().map_or(0, Vec::len);
         let clean = t < self.clean && first.is_none();
-        let mut hops: Vec<Hop> = Vec::new();
+        // How many of the trails are of the relationships before.
+        let from = self.trails.len();
         let mut open: Vec<std::vec::IntoIter<Hop>> = Vec::new();
         let mut end = Some(cur);
         loop {
             if let Some(v) = end.take() {
-                let n = hops.len();
+                let n = (self.trails.len() - from) as usize;
                 let found = n as u64 >= min && n >= fixed;
                 if found && self.rows.is_some() {
-                    self.count_trail(t, &hops)?;
+                    self.count_trail(t, &Part::new(self.trails.clone(), from))?;
                 }
                 let given = found
                     && self.ends[t].is_none_or(|end| end == v)
                     && !(clean && step.new && self.changed.node(v));
                 if given {
-                    self.give(t, step, rel, &hops, v, row, emit)?;
+                    self.give(t, step, rel, from, v, row, emit)?;
                 }
                 if (n < fixed || more) && max.is_none_or(|max| (n as u64) < max) {
                     let next = match &first {
@@ -1460,7 +1447,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                     };
                     open.push(next.into_iter());
                 } else {
-                    self.step_back(step, &mut hops);
+                    self.step_back(step, from);
                 }
             }
             let Some(next) = open.last_mut() else {
@@ -1468,7 +1455,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             };
             let Some((v, edge)) = next.next() else {
                 open.pop();
-                self.step_back(step, &mut hops);
+                self.step_back(step, from);
                 continue;
             };
             self.tick()?;
@@ -1481,45 +1468,51 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 continue;
             }
             self.used.insert((step.clause, edge));
+            let one = self.stage.paths && self.walk.links.is(&self.trails);
             self.trails.push(v, edge);
-            hops.push((v, edge));
+            if one {
+                self.walk.links = self.trails.clone();
+            } else if self.stage.paths {
+                self.walk.links.push(v, edge);
+            }
             end = Some(v);
         }
     }
 
-    /// Takes back the last of `hops`, if there is one.
-    fn step_back(&mut self, step: &NodeStep<'_, '_>, hops: &mut Vec<Hop>) {
-        if let Some((_, edge)) = hops.pop() {
-            self.used.remove(&(step.clause, edge));
+    /// Takes back the last relationship of the trails behind the first `from`, if there is one.
+    fn step_back(&mut self, step: &NodeStep<'_, '_>, from: u32) {
+        if let Some(link) = self.trails.last().filter(|_| self.trails.len() > from) {
+            self.used.remove(&(step.clause, link.edge));
             self.trails.pop();
+            if self.stage.paths {
+                self.walk.links.pop();
+            }
         }
     }
 
-    /// Goes on with the trail `hops` to `end`.
+    /// Goes on with the trail behind the first `from` relationships to `end`.
     #[allow(clippy::too_many_arguments)]
     fn give(
         &mut self,
         t: usize,
         step: &'s NodeStep<'p, 'q>,
         rel: &RelStep<'q>,
-        hops: &[Hop],
+        from: u32,
         end: u32,
         row: &mut Row,
         emit: &mut Emit<'_>,
     ) -> Res<()> {
         let mut bound = None;
+        let trail = Part::new(self.trails.clone(), from);
         if rel.slot.is_some() {
-            let trail = V::List(hops.iter().map(|(_, (a, b))| V::Edge(*a, *b)).collect());
-            match bind(row, rel.slot, trail) {
+            match bind(row, rel.slot, V::List(List::Trail(trail.clone()))) {
                 Some(slot) => bound = slot,
                 None => return Ok(()),
             }
         }
         let len = self.choices.len();
-        self.choices.push(hops.len() as u32);
-        if self.keeps() {
-            self.note(t, Choice::Trail(hops.into(), false));
-        }
+        self.choices.push(trail.len());
+        self.note(t, Choice::Trail(trail, false));
         let outcome = self.try_node(t, step, end, row, emit);
         self.choices.truncate(len);
         unbind(row, bound);
@@ -1548,8 +1541,13 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 self.choices.push(v);
             }
         }
-        if let Some(path) = &step.path {
-            row[path.slot] = Some(self.path_from(path.slot, path.first, t));
+        let start = step.rel.is_none() && self.stage.paths;
+        let before = start.then(|| {
+            let start = Trail::along(v, []);
+            std::mem::replace(&mut self.walk, start)
+        });
+        if let Some(slot) = step.path {
+            row[slot] = Some(V::Path(self.walk.clone()));
         }
         let outcome = if self.holds(step.after, step.slots, row)? {
             if self.rows.is_some() && self.ends_match(t, step) {
@@ -1559,32 +1557,13 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         } else {
             Ok(())
         };
+        if let Some(before) = before {
+            self.walk = before;
+        }
         self.choices.truncate(len);
-        unbind(row, step.path.as_ref().map(|path| path.slot));
+        unbind(row, step.path);
         unbind(row, bound);
         outcome
-    }
-
-    /// The path in `slot` along the choices of the steps from `first` to `last`.
-    fn path_from(&mut self, slot: usize, first: usize, last: usize) -> V {
-        let Some(Choice::Node(start)) = self.path[first] else {
-            unreachable!("a pattern starts with a node")
-        };
-        let mut edges = Vec::new();
-        for choice in &self.path[first + 1..=last] {
-            match choice {
-                Some(Choice::Edge((_, edge))) => edges.push(*edge),
-                Some(Choice::Trail(hops, _)) => edges.extend(hops.iter().map(|(_, edge)| *edge)),
-                _ => unreachable!("every other step has a relationship"),
-            }
-        }
-        V::Path(
-            self.paths
-                .entry(slot)
-                .or_default()
-                .path(start, edges)
-                .into(),
-        )
     }
 
     /// Whether step `t` is the last one of a `MATCH` (an `OPTIONAL MATCH` has an instruction for its

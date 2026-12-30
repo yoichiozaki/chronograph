@@ -4,12 +4,13 @@
 //! The search keeps its own stack, a [`Frame`] per step of the patterns, because a statement
 //! may have any number of steps and the thread's stack may be small.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use super::eval::{Cx, Scope};
 use super::exec::Row;
 use super::explain::Trace;
-use super::links::Paths;
+use super::links::{Consecutive, Links, Part, Trail};
+use super::lists::List;
 use super::seek::{Access, Asked, Found, typed_neighbors};
 use super::syntax::{BinOp, Expr, NodePat, Pattern, RelPat, Shortest};
 use super::update::{WEIGHT, stored, weight_of};
@@ -106,6 +107,11 @@ impl RelPat {
 }
 
 impl ClausePlan<'_> {
+    /// The named path that step `i` belongs to.
+    pub(crate) fn path_at(&self, i: usize) -> Option<&NamedPath> {
+        self.paths.iter().find(|p| (p.first..=p.last).contains(&i))
+    }
+
     /// Adds the indexes that the lookups of the clause can use.
     pub(crate) fn kinds(&self, out: &mut Asked) {
         let wanted = self.wanted.filter(|_| !out.all);
@@ -174,6 +180,7 @@ struct ShortestPaths {
     /// The edges of the path given last, from the start, if `needed`. They are in `Matcher::used`
     /// too, unless the path is `alone`.
     path: Vec<(u32, u32)>,
+    links: Consecutive,
     needed: bool,
     alone: bool,
     /// How many conditions are checked, with the end itself, before a path to it is put together.
@@ -204,10 +211,20 @@ impl ShortestPaths {
             tried: 0,
             back: Vec::new(),
             path: Vec::new(),
+            links: Consecutive::default(),
             needed: true,
             alone: false,
             first: None,
         }
+    }
+
+    /// The path given last, behind `before`.
+    fn links(&mut self, before: &Links) -> Links {
+        let back = self.back.iter().rev();
+        let hops: Vec<_> = back
+            .map(|&(node, choice)| (node, self.reached[&node].from[choice].1))
+            .collect();
+        self.links.next(before, &hops)
     }
 
     /// Goes on to the next path to the current end; `false` without one.
@@ -256,6 +273,11 @@ struct Frame<'a, G: GraphView + 'a> {
     node: u32,
     /// The edge that the current candidate uses (those of a trail are with the candidates).
     edge: Option<(u32, u32)>,
+    /// Whether a path or a list takes the relationships of the step. The others are not linked.
+    linked: bool,
+    /// The relationships of the path before the step, and with those of the current candidate.
+    before: Links,
+    links: Links,
 }
 
 impl<'a, G: GraphView + 'a> Frame<'a, G> {
@@ -267,31 +289,6 @@ impl<'a, G: GraphView + 'a> Frame<'a, G> {
             _ => &[],
         }
     }
-}
-
-/// The edges `path`, as the value of a relationship variable.
-fn edges_value(path: &[(u32, u32)]) -> V {
-    #[cfg(test)]
-    probes::count_materialized(path.len());
-    V::List(path.iter().map(|&(a, b)| V::Edge(a, b)).collect())
-}
-
-/// The next of `paths`: along the frames `before` and `last`, whose candidate uses `edge`.
-fn path_along<'a, G: GraphView + 'a>(
-    before: &[Frame<'a, G>],
-    last: &Frame<'a, G>,
-    edge: Option<(u32, u32)>,
-    paths: &mut Paths,
-) -> V {
-    let mut edges = Vec::new();
-    for frame in before {
-        edges.extend(frame.edge);
-        edges.extend(frame.trail());
-    }
-    edges.extend(edge);
-    edges.extend(last.trail());
-    let start = before.first().unwrap_or(last).node;
-    V::Path(paths.path(start, edges).into())
 }
 
 /// Finds the matches of one clause plan for a row, one per call of [`Matcher::next`].
@@ -312,8 +309,6 @@ struct Search<'c, 'a, 'q, G> {
     /// By step, whether its pattern is searched without an index of types that would spare it much
     /// ([`Access::lacks_types`]). Empty if none is.
     untyped: Vec<bool>,
-    /// The paths that have a name, by slot.
-    paths: BTreeMap<usize, Paths>,
     ticker: Ticker,
     /// Counts what each step does, if the statement is explained.
     trace: Option<&'c Trace>,
@@ -343,7 +338,6 @@ impl<'c, 'a, 'q, G: GraphView> Matcher<'c, 'a, 'q, G> {
                 slots,
                 used: HashSet::new(),
                 untyped: Vec::new(),
-                paths: BTreeMap::new(),
                 ticker: Ticker::new(),
                 trace: cx.program.and_then(|program| program.trace.as_deref()),
             },
@@ -495,11 +489,22 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 }),
             },
         };
+        let in_path = self.plan.path_at(i).is_some();
+        let before = match frames.last() {
+            Some(frame) if in_path && matches!(self.plan.steps[i], Step::Expand { .. }) => {
+                frame.links.clone()
+            }
+            _ => Links::default(),
+        };
+        let is_list = |step: &Step<'_>| matches!(step, Step::Expand { rel, rel_slot, .. } if rel.hops.is_some() && rel_slot.is_some());
         frames.push(Frame {
             candidates,
             slots: [None; 3],
             node: 0,
             edge: None,
+            linked: in_path || is_list(&self.plan.steps[i]),
+            links: before.clone(),
+            before,
         });
         Ok(())
     }
@@ -540,10 +545,9 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         {
             return;
         }
-        let named = |p: &NamedPath| (p.first..=p.last).contains(&i);
         paths.first = Some(conditions);
         paths.alone = alone;
-        paths.needed = !alone || rel_slot.is_some() || self.plan.paths.iter().any(named);
+        paths.needed = !alone || rel_slot.is_some() || self.plan.path_at(i).is_some();
     }
 
     /// The nodes to try at step `i`, which `access` finds.
@@ -675,21 +679,30 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 }
                 (Candidates::Trails(_) | Candidates::Shortest(_), Some(rel)) => {
                     let end = match &mut frame.candidates {
-                        Candidates::Trails(trails) => self.next_trail(i, trails, rel, row)?,
+                        Candidates::Trails(trails) => {
+                            let links = frame.linked.then_some(&mut frame.links);
+                            self.next_trail(i, trails, links, rel, row)?
+                        }
                         Candidates::Shortest(s) => {
                             checked = s.first;
-                            self.next_shortest(i, s, rel, row, paths)?
+                            let end = self.next_shortest(i, s, rel, row, paths)?;
+                            if end.is_some() && frame.linked {
+                                frame.links = s.links(&frame.before);
+                            }
+                            end
                         }
                         _ => None,
                     };
                     if end.is_some() && checked.is_none() {
                         self.count_path(i, paths)?;
                     }
-                    // Only a relationship variable needs the trail as a value.
                     if end.is_some() && rel_slot.is_some() {
                         let value = match (rel.hops, frame.trail()) {
                             (None, &[(tail, head)]) => V::Edge(tail, head),
-                            (_, trail) => edges_value(trail),
+                            _ => {
+                                let from = frame.before.len();
+                                V::List(List::Trail(Part::new(frame.links.clone(), from)))
+                            }
                         };
                         let Some(bound) = bind(row, rel_slot, value) else {
                             continue;
@@ -719,9 +732,17 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             {
                 frame.slots[1] = bound;
                 frame.node = node;
-                if let Some(path) = self.plan.paths.iter().find(|p| p.last == i) {
-                    let paths = self.paths.entry(path.slot).or_default();
-                    row[path.slot] = Some(path_along(&before[path.first..], frame, edge, paths));
+                if let Some(edge) = edge
+                    && frame.linked
+                {
+                    frame.links = frame.before.clone();
+                    frame.links.push(node, edge);
+                }
+                if let Some(path) = self.plan.path_at(i).filter(|p| p.last == i) {
+                    row[path.slot] = Some(V::Path(Trail {
+                        start: before.get(path.first).unwrap_or(frame).node,
+                        links: frame.links.clone(),
+                    }));
                     frame.slots[2] = Some(path.slot);
                 }
                 let conditions = &self.plan.after[i][checked.unwrap_or(0)..];
@@ -777,11 +798,13 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         holds
     }
 
-    /// Goes on to the next trail of step `i` and returns the node where it ends.
+    /// Goes on to the next trail of step `i`, with `links` if they are wanted, and returns the node
+    /// where it ends.
     fn next_trail(
         &mut self,
         i: usize,
         t: &mut Trails<'a>,
+        mut links: Option<&mut Links>,
         rel: &RelPat,
         row: &Row,
     ) -> Result<Option<u32>> {
@@ -795,8 +818,8 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 // it may be.
                 if t.max.is_none_or(|max| (t.path.len() as u64) < max) {
                     t.open.push(self.neighbors(i, end, rel)?);
-                } else if let Some(edge) = t.path.pop() {
-                    self.used.remove(&edge);
+                } else {
+                    self.shorten(t, links.as_deref_mut());
                 }
             }
             let Some(neighbors) = t.open.last_mut() else {
@@ -804,9 +827,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             };
             let Some((next, edge)) = neighbors.next() else {
                 t.open.pop();
-                if let Some(edge) = t.path.pop() {
-                    self.used.remove(&edge);
-                }
+                self.shorten(t, links.as_deref_mut());
                 continue;
             };
             self.count_candidate(i);
@@ -815,9 +836,22 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             }
             t.path.push(edge);
             self.used.insert(edge);
+            if let Some(links) = links.as_deref_mut() {
+                links.push(next, edge);
+            }
             t.end = Some(next);
             if t.path.len() as u64 >= t.min {
                 return Ok(Some(next));
+            }
+        }
+    }
+
+    /// Takes back the last relationship of a trail, if it has one.
+    fn shorten(&mut self, t: &mut Trails<'a>, links: Option<&mut Links>) {
+        if let Some(edge) = t.path.pop() {
+            self.used.remove(&edge);
+            if let Some(links) = links {
+                links.pop();
             }
         }
     }

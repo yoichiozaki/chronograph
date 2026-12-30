@@ -417,16 +417,8 @@ pub(crate) struct NodeStep<'p, 'q> {
     /// How to find the start of a pattern that is not bound.
     pub(crate) access: Option<&'p Access<'q>>,
     pub(crate) rel: Option<RelStep<'q>>,
-    /// The path that ends here if its pattern has a name.
-    pub(crate) path: Option<PathEnd>,
-}
-
-/// The end of a pattern with a name.
-pub(crate) struct PathEnd {
-    /// The slot of the path.
-    pub(crate) slot: usize,
-    /// The instruction of its first node.
-    pub(crate) first: usize,
+    /// The slot of the path that ends here if its pattern has a name.
+    pub(crate) path: Option<usize>,
 }
 
 /// The relationship of a step.
@@ -561,17 +553,12 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                 code.push(Instr::Clause { op: m, slots, next });
                 // Where the node of the step before comes from.
                 let mut last = Place::Value;
-                let mut first = code.len();
                 for (i, (step, after)) in m.plan.steps.iter().zip(&m.plan.after).enumerate() {
                     // The path that has this step, if its pattern has a name.
-                    let mut paths = m.plan.paths.iter();
-                    let path = paths.find(|p| (p.first..=p.last).contains(&i));
+                    let path = m.plan.path_at(i);
                     let here = Place::Step(code.len());
                     let (pat, slot, access, rel) = match step {
-                        Step::Start { pat, slot, access } => {
-                            first = code.len();
-                            (*pat, *slot, Some(access), None)
-                        }
+                        Step::Start { pat, slot, access } => (*pat, *slot, Some(access), None),
                         Step::Expand {
                             rel,
                             node,
@@ -611,10 +598,7 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                         sure: m.sure[i],
                         access,
                         rel,
-                        path: path.filter(|p| p.last == i).map(|p| PathEnd {
-                            slot: p.slot,
-                            first,
-                        }),
+                        path: path.filter(|p| p.last == i).map(|p| p.slot),
                     }));
                 }
                 if m.optional {

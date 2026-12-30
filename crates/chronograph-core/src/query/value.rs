@@ -7,7 +7,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use super::links::Trail;
-use super::lists::contains;
+use super::lists::{List, contains};
 use super::syntax::{BinOp, MAX_DEPTH};
 use crate::algorithms::portable::{pow, times_pow2};
 use crate::attrs::{Attrs, Value, node_labels};
@@ -27,11 +27,11 @@ pub(crate) enum V {
     Int(i64),
     Float(f64),
     Str(Arc<str>),
-    List(Shared<Vec<V>>),
+    List(List),
     Map(Shared<BTreeMap<Arc<str>, V>>),
     Node(u32),
     Edge(u32, u32),
-    Path(Shared<Trail>),
+    Path(Trail),
 }
 
 /// A list or a map, which a copy of the value does not copy: every row that a clause makes of one
@@ -45,7 +45,8 @@ impl<T> Shared<T> {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    fn shared_at(&self) -> Option<usize> {
+    /// Where it is, if something else has it, too.
+    pub(crate) fn shared_at(&self) -> Option<usize> {
         (Arc::strong_count(&self.0) > 1).then(|| Arc::as_ptr(&self.0).addr())
     }
 }
@@ -175,12 +176,12 @@ impl V {
         }
     }
 
-    /// Where the list or map is, if something else has it, too. (While that is so, nothing else is
-    /// there.)
-    pub(crate) fn shared_at(&self) -> Option<usize> {
+    /// Where the list or map is, if something else has it, too, and where in the trail there a list
+    /// starts. (While that is so, nothing else is there.)
+    pub(crate) fn shared_at(&self) -> Option<(usize, u32)> {
         match self {
             V::List(items) => items.shared_at(),
-            V::Map(map) => map.shared_at(),
+            V::Map(map) => map.shared_at().map(|at| (at, 0)),
             _ => None,
         }
     }
@@ -189,7 +190,8 @@ impl V {
     /// relationships.)
     pub(crate) fn depth(&self) -> usize {
         let deepest = match self {
-            V::List(items) => items.iter().map(V::depth).max(),
+            V::List(List::Items(items)) => items.iter().map(V::depth).max(),
+            V::List(List::Trail(_)) => return 1,
             V::Map(map) => map.values().map(V::depth).max(),
             V::Path(_) => return 2,
             _ => return 0,
@@ -221,6 +223,7 @@ impl V {
             V::Str(s) => Value::Str(s.clone()),
             V::List(items) => Value::from(
                 items
+                    .items()
                     .iter()
                     .map(V::to_attr)
                     .collect::<Option<Vec<Value>>>()?,
@@ -504,7 +507,7 @@ fn cmp_numbers(a: &V, b: &V) -> Ordering {
     }
 }
 
-fn cmp_lists<T>(x: &[T], y: &[T], compare: impl Fn(&T, &T) -> Ordering) -> Ordering {
+pub(super) fn cmp_lists<T>(x: &[T], y: &[T], compare: impl Fn(&T, &T) -> Ordering) -> Ordering {
     x.iter()
         .zip(y)
         .map(|(a, b)| compare(a, b))
@@ -552,7 +555,7 @@ pub(crate) fn cmp_with(a: &V, b: &V, nodes: &impl Fn(u32, u32) -> Ordering) -> O
                 edges.then_with(|| nodes(a.node, b.node))
             })
         }),
-        (V::List(x), V::List(y)) => cmp_lists(x, y, |a, b| cmp_with(a, b, nodes)),
+        (V::List(x), V::List(y)) => x.cmp_by(y, |a, b| cmp_with(a, b, nodes)),
         (V::Str(x), V::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
         (V::Bool(x), V::Bool(y)) => x.cmp(y),
         (V::Int(_) | V::Float(_), V::Int(_) | V::Float(_)) => cmp_numbers(a, b),
@@ -668,13 +671,14 @@ pub(crate) fn equal(a: &V, b: &V) -> Option<bool> {
         (V::Str(x), V::Str(y)) => Some(x == y),
         (V::Node(x), V::Node(y)) => Some(x == y),
         (V::Edge(a1, b1), V::Edge(a2, b2)) => Some((a1, b1) == (a2, b2)),
-        (V::Path(x), V::Path(y)) => Some(**x == **y),
+        (V::Path(x), V::Path(y)) => Some(x == y),
+        (V::List(List::Trail(x)), V::List(List::Trail(y))) => Some(x == y),
         (V::List(x), V::List(y)) => {
             if x.len() != y.len() {
                 return Some(false);
             }
             let mut unknown = false;
-            for (p, q) in x.iter().zip(y) {
+            for (p, q) in x.items().iter().zip(&*y.items()) {
                 match equal(p, q) {
                     Some(false) => return Some(false),
                     None => unknown = true,
@@ -727,7 +731,7 @@ fn compare(a: &V, b: &V) -> Option<Order> {
         (V::Str(x), V::Str(y)) => Some(Order::Is(x.as_bytes().cmp(y.as_bytes()))),
         (V::Bool(x), V::Bool(y)) => Some(Order::Is(x.cmp(y))),
         (V::List(x), V::List(y)) => {
-            for (p, q) in x.iter().zip(y) {
+            for (p, q) in x.items().iter().zip(&*y.items()) {
                 match compare(p, q)? {
                     Order::Is(Ordering::Equal) => {}
                     decided => return Some(decided),
@@ -862,7 +866,7 @@ pub(crate) fn among(x: &V, list: &V) -> Result<V> {
         V::Null => Ok(V::Null),
         V::List(items) => {
             poll_by(items.len() / 8);
-            Ok(bool_or_null(contains(x, items)))
+            Ok(bool_or_null(contains(x, &items.items())))
         }
         other => Err(err(format!("IN needs a list, got a {}", other.type_name()))),
     }
@@ -885,7 +889,7 @@ fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
     Ok(match (op, a, b) {
         (_, V::Null, _) | (_, _, V::Null) => V::Null,
         (BinOp::Add, V::List(mut x), V::List(y)) => {
-            x.make_mut().extend(y.into_inner());
+            x.make_mut().extend(y.into_items().into_inner());
             V::List(x)
         }
         (BinOp::Add, V::List(mut x), y) => {
