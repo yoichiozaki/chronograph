@@ -120,6 +120,10 @@ impl GraphView for HandleView<'_> {
         self.state.lookups.get(kind)
     }
 
+    fn is_directed(&self) -> bool {
+        self.directed
+    }
+
     #[inline]
     fn edge_count(&self) -> usize {
         self.state.edge_count

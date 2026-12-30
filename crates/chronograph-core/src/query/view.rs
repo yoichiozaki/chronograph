@@ -44,6 +44,7 @@ pub(crate) trait GraphView {
     fn indexed(&self, entry: u32) -> u32 {
         entry
     }
+    fn is_directed(&self) -> bool;
     /// Number of logical edges (a bound for variable-length patterns).
     fn edge_count(&self) -> usize;
     /// Neighbors of `v` along `dir` as `(next node, edge)`, in neighbor ID order (on a directed
@@ -83,6 +84,9 @@ pub(crate) trait GraphView {
     fn exhausted(&self) -> bool {
         false
     }
+    /// Exhausts the view, if it is one that can be: the statement is sure to follow the relationships
+    /// of every node.
+    fn give_up(&self) {}
 }
 
 /// The content of a version, or of a workspace as a statement finds it, read in one of two ways.
@@ -439,6 +443,10 @@ impl GraphView for StateView {
         }
     }
 
+    fn is_directed(&self) -> bool {
+        self.lineage.directed
+    }
+
     #[inline]
     fn edge_count(&self) -> usize {
         self.state.edge_count
@@ -559,6 +567,16 @@ impl GraphView for StateView {
         match &self.way {
             Way::Dense(_) => false,
             Way::Handles(h) => h.read.get() > h.limit,
+        }
+    }
+
+    fn give_up(&self) {
+        #[cfg(test)]
+        if super::seek::probes::DENSE.get() == Some(false) {
+            return;
+        }
+        if let Way::Handles(h) = &self.way {
+            h.read.set(h.read.get().max(h.limit.saturating_add(1)));
         }
     }
 }

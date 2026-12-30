@@ -70,6 +70,7 @@ a triple term), `"filter"`, `"join"`, `"optional"`, `"minus"`, `"union"` and its
 |---|---|
 | `"all nodes"` | every node |
 | `"id"`, `"label"`, `"attribute"` | the nodes with this ID, label or value of a property ([lookups](query.md#results-and-errors)) |
+| `"type"` | the nodes at that end of the relationships with this type, where no node of the pattern is known and few relationships have it ([lookups](query.md#results-and-errors)) |
 | `"neighbors"` | the neighbors of a node that is bound or was looked up |
 | `"ends"` | the relationships between two nodes that are both bound, or the ends of a relationship that is |
 | `"bound"` | the node or the relationship that an earlier step has bound |
@@ -124,6 +125,34 @@ had a value, the plan adds `where they can be sent`. Inside `EXISTS` the values 
 `tried` is the number of requests. Without a function, `explain` fails as the query does, and `SERVICE SILENT` is a step
 with one solution and no request. A standing query asks no service: `reason` is the error that it gives, and with `SILENT` it is maintained,
 with that one solution.
+
+## A type that few relationships have
+
+A pattern that says nothing about its nodes begins with the relationships of its type:
+
+```python
+g = cg.Graph()
+g.add_nodes(f"p{i}" for i in range(5001))
+for i in range(5000):
+    g.add_edge(f"p{i}", f"p{i + 1}", 1, {"type": "KNOWS"})
+g.add_edge("p7", "p9", 1, {"type": "REPORTS_TO"})
+company = g.commit("company")
+plan = cg.explain(company, "MATCH (a)-[:REPORTS_TO]->(b) RETURN a, b", run=True)
+start = plan.steps[0].steps[0]
+assert (start.access, start.estimate, start.tried) == ("type", 1, 1)
+plan = cg.explain(company, "MATCH (a)-[:KNOWS]->(b) RETURN count(*)", run=True)
+start = plan.steps[0].steps[0]
+assert (start.access, start.tried) == ("all nodes", 5001)
+print(start.lookup)
+```
+
+```text
+all nodes (type KNOWS has 5000 relationships)
+```
+
+The index of the types is made by the first query that has a pattern like these, whether it pays off or not, and holds
+an entry for every relationship that has a type. Later versions share it but for what they change. A version keeps its indexes as
+long as it lives.
 
 ## A condition that hides a lookup
 

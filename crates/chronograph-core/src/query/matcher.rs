@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use super::eval::{Cx, Scope};
 use super::exec::Row;
 use super::explain::Trace;
-use super::seek::{Access, Found};
+use super::seek::{Access, Found, typed_neighbors};
 use super::syntax::{BinOp, Expr, NodePat, Pattern, RelPat, Shortest};
 use super::update::{WEIGHT, stored, weight_of};
 use super::value::{Slots, Trail, V, equal, err, has_label};
@@ -121,6 +121,15 @@ impl ClausePlan<'_> {
             _ => None,
         };
         self.wanted.is_none() && first.is_some_and(Access::is_none)
+    }
+
+    /// The same if no lookup pays off at step `i`, where relationships could have been found by their
+    /// types.
+    fn traverses_all_then(&self, i: usize, access: &Access<'_>) -> bool {
+        i == 0
+            && self.wanted.is_none()
+            && access.has_only_types()
+            && matches!(self.steps.get(1), Some(Step::Expand { .. }))
     }
 }
 
@@ -491,12 +500,16 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
     /// The nodes to try at step `i`, which `access` finds.
     fn start(&self, i: usize, access: &Access<'_>, row: &Row) -> Option<Found<'a>> {
         let wanted = self.plan.wanted;
-        match self.trace {
+        let found = match self.trace {
             None => access.find(self.cx, row, self.slots, wanted, false),
             Some(trace) => trace.note_choice(self.plan, i, |why| {
                 access.choose(self.cx, row, self.slots, wanted, false, Some(why))
             }),
+        };
+        if found.is_none() && self.plan.traverses_all_then(i, access) {
+            self.cx.view.give_up();
         }
+        found
     }
 
     /// Counts a candidate of step `i`: a node to start with, or a relationship to follow.
@@ -540,7 +553,10 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
 
     /// The neighbors of `v` in the direction of `rel`.
     fn neighbors(&self, v: u32, rel: &RelPat) -> Result<Walk<'a>> {
-        let neighbors = self.cx.view.walk(v, rel.dir);
+        let neighbors = match typed_neighbors(self.cx.view, v, rel) {
+            Some(few) => Box::new(few.into_iter()),
+            None => self.cx.view.walk(v, rel.dir),
+        };
         self.check_exhausted()?;
         Ok(neighbors)
     }

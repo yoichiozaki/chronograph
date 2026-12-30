@@ -321,6 +321,9 @@ evaluates it on, which is why errors agree too.
 - For a **later stage**, the search back from a seed may end at a node in a column of the rows it goes
   on from. An index of these columns finds the rows.
 
+**The first evaluation**, and every one from scratch, begins with the [lookups](query.md#results-and-errors) of `query`:
+the nodes of an ID, a label, a value or a range, or the relationships of a type.
+
 **Cost.** An update costs the work of the delta queries — proportional to the partial matches
 through changed elements, not to the graph — plus `O(log n)` per changed row or group member in
 the persistent result, plus the groups recomputed for `min`, `max`, `avg`, `collect` and

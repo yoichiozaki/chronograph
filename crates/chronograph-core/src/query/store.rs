@@ -148,6 +148,25 @@ impl Store {
         self.lookups = lookups;
     }
 
+    /// Lets the indexes follow a change of the attributes of the edge `key` of a simple graph.
+    fn reindex_edge(&mut self, key: (u32, u32), new: Option<&Attrs>) {
+        if !self.lookups.of_edges() {
+            return;
+        }
+        let mut lookups = std::mem::take(&mut self.lookups);
+        // (The attributes of an undirected edge have the smaller handle first.)
+        let (a, b) = (self.entry(key.0), self.entry(key.1));
+        let edge = match self.base.directed() || a <= b {
+            true => (a, b),
+            false => (b, a),
+        };
+        let old = self.edge_alive(key).then(|| self.edge_attrs(key.0, key.1));
+        lookups.change_edge(edge, old.flatten(), new, &|a, b| {
+            self.entry_name(a).cmp(self.entry_name(b))
+        });
+        self.lookups = lookups;
+    }
+
     /// The key of the edge from `tail` to `head`: the pair itself if directed, otherwise the
     /// endpoints in ID order.
     pub(crate) fn key(&self, tail: u32, head: u32) -> (u32, u32) {
@@ -377,6 +396,7 @@ impl Store {
                     self.id(head).to_string(),
                 ));
             }
+            self.reindex_edge(key, Some(&attrs));
             EdgeState { weight, attrs }
         };
         if !alive {
@@ -402,6 +422,7 @@ impl Store {
     /// Replaces the weight and attributes of a live edge of a simple graph.
     pub(crate) fn set_edge(&mut self, key: (u32, u32), state: EdgeState) {
         debug_assert!(self.edge_alive(key), "a deleted edge would come back");
+        self.reindex_edge(key, Some(&state.attrs));
         self.edges.insert(key, Some(state));
     }
 
@@ -422,6 +443,7 @@ impl Store {
         let parallel = if self.multigraph() {
             self.edge_attrs(key.0, key.1).map_or(0, Attrs::len) as u64
         } else {
+            self.reindex_edge(key, None);
             1
         };
         if self.in_base(key) {
@@ -627,6 +649,14 @@ impl GraphView for Store {
 
     fn exhausted(&self) -> bool {
         self.base.exhausted()
+    }
+
+    fn give_up(&self) {
+        self.base.give_up();
+    }
+
+    fn is_directed(&self) -> bool {
+        self.base.directed()
     }
 
     fn edge_count(&self) -> usize {

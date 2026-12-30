@@ -52,7 +52,7 @@ use std::sync::Arc;
 use super::super::eval::{Cx, Scope};
 use super::super::exec::{self, ProjectOp, Row, UnwindOp};
 use super::super::matcher::{Condition, bind, type_fits};
-use super::super::seek::Found;
+use super::super::seek::{Found, typed_neighbors};
 use super::super::syntax::{Dir, RelPat};
 use super::super::value::{Slots, Trail, V, err, has_label};
 use super::super::view::GraphView;
@@ -1322,7 +1322,8 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             (None, Some(end)) => self.between(cur, end, rel.pat.dir),
             (None, None) => match step.slot.and_then(|slot| row[slot].as_ref()) {
                 Some(V::Node(end)) if step.returns() => self.between(cur, *end, rel.pat.dir),
-                _ => view.neighbors(cur, rel.pat.dir),
+                _ => typed_neighbors(view, cur, rel.pat)
+                    .unwrap_or_else(|| view.neighbors(cur, rel.pat.dir)),
             },
         };
         // (What is forced was found among what did not change.)
