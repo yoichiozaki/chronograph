@@ -1700,8 +1700,12 @@ class Https(RepoTest):
 
     def test_silence_ends(self) -> None:
         def cancelled(remote: cg.RemoteRepository, proxy: TlsProxy) -> None:
+            def stop() -> None:
+                proxy.reached.wait(60)
+                token.cancel()
+
             with cg.cancellation() as token, ThreadPoolExecutor(1) as pool:
-                stopper = pool.submit(lambda: (proxy.reached.wait(60), token.cancel()))
+                stopper = pool.submit(stop)
                 try:
                     remote.refs()
                 finally:
