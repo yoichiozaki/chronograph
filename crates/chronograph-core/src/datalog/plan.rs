@@ -52,15 +52,26 @@ impl Sizes {
                 Arg::Var(v) => Some(*v),
                 Arg::Const(_) => None,
             });
-            sizes.need(&rule.lits, rule.nvars, head, all);
+            // What a recursion makes is not complete when its rules are planned.
+            let own = prog.rels[rule.head].stratum;
+            let complete = |rel: RelId| prog.rels[rel].stratum != own;
+            sizes.need(&rule.lits, rule.nvars, head, complete, all);
         }
         for agg in &prog.aggs {
-            sizes.need(&agg.lits, agg.nvars, agg.key.iter().copied(), all);
+            let key = agg.key.iter().copied();
+            sizes.need(&agg.lits, agg.nvars, key, |_| true, all);
         }
         sizes
     }
 
-    fn need(&mut self, lits: &[Lit], nvars: usize, outer: impl Iterator<Item = Var>, all: bool) {
+    fn need(
+        &mut self,
+        lits: &[Lit],
+        nvars: usize,
+        outer: impl Iterator<Item = Var>,
+        complete: impl Fn(RelId) -> bool,
+        all: bool,
+    ) {
         let atoms = lits.iter().filter(|l| matches!(l, Lit::Pos { .. })).count();
         if atoms < 2 && !all {
             return;
@@ -73,6 +84,9 @@ impl Sizes {
             let Lit::Pos { rel, args } = lit else {
                 continue;
             };
+            if !complete(*rel) {
+                continue;
+            }
             let found = self.fitting[*rel].entry(pattern(args)).or_default();
             found.distinct.resize(args.len(), 0);
             for (n, arg) in found.distinct.iter_mut().zip(args) {
