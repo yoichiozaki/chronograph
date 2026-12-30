@@ -10,7 +10,7 @@ use super::eval::{Cx, Scope};
 use super::exec::Row;
 use super::explain::Trace;
 use super::links::Paths;
-use super::seek::{Access, Found, typed_neighbors};
+use super::seek::{Access, Asked, Found, typed_neighbors};
 use super::syntax::{BinOp, Expr, NodePat, Pattern, RelPat, Shortest};
 use super::update::{WEIGHT, stored, weight_of};
 use super::value::{Slots, V, equal, err, has_label};
@@ -18,7 +18,7 @@ use super::view::{GraphView, Neighbor, Walk};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::Ticker;
 use crate::error::Result;
-use crate::lookup::{Kind, Nodes};
+use crate::lookup::Nodes;
 
 /// One step of a pattern: the first node, or a relationship and the node after it, with the
 /// slots of their variables.
@@ -107,10 +107,11 @@ impl RelPat {
 
 impl ClausePlan<'_> {
     /// Adds the indexes that the lookups of the clause can use.
-    pub(crate) fn kinds(&self, out: &mut Vec<Kind>) {
+    pub(crate) fn kinds(&self, out: &mut Asked) {
         for step in &self.steps {
-            if let Step::Start { access, .. } = step {
-                access.kinds(self.wanted, out);
+            match step {
+                Step::Start { access, .. } => access.kinds(self.wanted, out),
+                Step::Expand { rel, .. } => out.typed |= !rel.types.is_empty(),
             }
         }
     }

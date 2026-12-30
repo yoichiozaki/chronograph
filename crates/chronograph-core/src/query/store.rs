@@ -640,6 +640,10 @@ impl GraphView for Store {
         self.lookups.get(kind)
     }
 
+    fn note_untyped(&self, edges: usize) {
+        self.base.note_untyped(edges);
+    }
+
     fn indexed(&self, entry: u32) -> u32 {
         match (entry as usize).checked_sub(self.base.state.bound) {
             None => self.base.indexed(entry),

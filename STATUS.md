@@ -32,8 +32,15 @@ vertices on every workload, ran on GitHub in one hour (run 52683125543: 360 proc
 
 **Fifth round,** about packs, `https://`, checks of a server and plans: the mistakes about servers are corrected (memory that grew with every
 push, garbage collection, lost commits, `https://` that was slower than `http://` and lost numbers and exceptions). Done as well: #967
-(`serve --shapes` and other commands), #968 (tokens with names, the end of a process) and #970 (relationships by type). In work: #965 (packs
-after a loss), #966 (repairs in bulk) and #969 (connections that stay open).
+(`serve --shapes` and other commands), #968 (tokens with names, the end of a process), #970 (relationships by type), #965 (packs
+after a loss) and #969 (connections that stay open). In work: #966 (repairs in bulk).
+
+**Sixth round,** about the code of the fifth: ten mistakes in queries, all corrected. Four of them gave wrong or old answers: standing queries that
+use a name again behind a projection, that merge graphs with blank nodes in common, and on undirected graphs that come to a relationship by a
+lookup. The random histories of the tests cover these cases now. A run of the whole CI on the branch (52733576481, 2026-12-30, commit 0e4546a3) found four more:
+a construct that Rust 1.88 does not know, Ctrl+C that was swallowed while an exception was looked at, reading on Windows that waited ten seconds
+for a directory in the place of a file, and a test that macOS cannot do. What the reviewers found missing is in work as #977
+(`EXISTS` and `COUNT` in standing Cypher queries) and #978 (smaller things of the query languages).
 
 ## Beside other tools (2026-12-29)
 

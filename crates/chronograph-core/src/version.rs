@@ -69,6 +69,8 @@ pub(crate) struct Lineage {
     pub(crate) recent: Recent,
     /// The same for the indexes of SPARQL.
     pub(crate) recent_sparql: Mutex<Shelf<Arc<crate::sparql::index::Index>>>,
+    /// See [`Lineage::note_untyped`].
+    untyped: AtomicU64,
     next_seq: AtomicU64,
     /// The [`VersionMeta::order`] of the last commit that took the next one.
     newest: AtomicU64,
@@ -87,6 +89,7 @@ impl Lineage {
             symbols: SymbolTable::default(),
             recent: Recent::default(),
             recent_sparql: Mutex::default(),
+            untyped: AtomicU64::new(0),
             next_seq: AtomicU64::new(0),
             newest: AtomicU64::new(0),
         });
@@ -96,6 +99,16 @@ impl Lineage {
             }
         });
         lineage
+    }
+
+    /// Notes that a statement goes through so many relationships for want of an index of types.
+    pub(crate) fn note_untyped(&self, edges: usize) {
+        self.untyped.fetch_add(edges as u64, Ordering::Relaxed);
+    }
+
+    /// How many relationships were noted so.
+    pub(crate) fn untyped(&self) -> u64 {
+        self.untyped.load(Ordering::Relaxed)
     }
 
     pub(crate) fn next_seq(&self) -> u64 {

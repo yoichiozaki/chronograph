@@ -44,6 +44,8 @@ pub(crate) trait GraphView {
     fn indexed(&self, entry: u32) -> u32 {
         entry
     }
+    /// Notes that a statement goes through so many relationships because it has no index of types.
+    fn note_untyped(&self, _: usize) {}
     fn is_directed(&self) -> bool;
     /// Number of logical edges (a bound for variable-length patterns).
     fn edge_count(&self) -> usize;
@@ -433,6 +435,10 @@ impl GraphView for StateView {
 
     fn index(&self, kind: &Kind) -> Option<&Index> {
         self.state.lookups.get(kind)
+    }
+
+    fn note_untyped(&self, edges: usize) {
+        self.lineage.note_untyped(edges);
     }
 
     #[inline]

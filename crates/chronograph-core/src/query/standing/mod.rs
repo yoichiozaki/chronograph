@@ -467,7 +467,8 @@ fn maintained(
     let limit = query.options.max_rows;
     let program = query.plan()?;
     let names = snapshot.names();
-    let content = snapshot.with_lookups(&program.kinds());
+    let kinds = program.kinds(&snapshot.inner.lineage, snapshot.state().edge_count);
+    let content = snapshot.with_lookups(&kinds);
     let view = HandleView::new(snapshot, &content, &names);
     let cx = Cx {
         view: &view,
@@ -951,7 +952,8 @@ impl StandingQuery {
     ) -> std::result::Result<(State, Delta), Stop> {
         let (source, query) = (&self.inner.snapshot, &self.inner.query);
         let program = query.plan()?;
-        let (kinds, names) = (program.kinds(), target.names());
+        let kinds = program.kinds(&target.inner.lineage, target.state().edge_count);
+        let names = target.names();
         let (before, after) = (source.with_lookups(&kinds), target.with_lookups(&kinds));
         let views = [
             HandleView::new(source, &before, &names),

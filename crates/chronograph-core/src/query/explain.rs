@@ -98,7 +98,7 @@ pub fn explain_with(
     if snapshot.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
         return Err(Error::RequiresSimpleGraph);
     }
-    let kinds = program.kinds();
+    let kinds = program.kinds(&snapshot.inner.lineage, snapshot.state().edge_count);
     let make = |dense| StateView::apart(snapshot, &kinds, dense);
     let (view, rows) = if options.run {
         program.trace = Some(Box::default());

@@ -940,9 +940,13 @@ fn relationships_are_found_by_their_type() {
     let text = "MATCH (a)-[:RARE*0..1]->(b) RETURN count(*)";
     assert!(tried(&small, text).1 >= 500);
     for n in [&small, &large] {
-        let text = "MATCH (a)-[:RARE]->(b) RETURN a, b";
-        let q = StandingQuery::build(n, text, &Params::new()).unwrap();
-        assert!(q.stats().work < 20, "{}", q.stats().work);
+        for text in [
+            "MATCH (a)-[:RARE]->(b) RETURN a, b",
+            "MATCH (a)-[:RARE*1..2]->(b) RETURN a, b",
+        ] {
+            let q = StandingQuery::build(n, text, &Params::new()).unwrap();
+            assert!(q.stats().work < 20, "{text}: {}", q.stats().work);
+        }
         // What a statement has written so far counts.
         let mut g = n.branch();
         let text = "MATCH (a {x: 1}), (b {x: 3}) CREATE (a)-[:RARE]->(b) \
@@ -960,6 +964,94 @@ fn relationships_are_found_by_their_type() {
         );
         verify(&mut g);
     }
+}
+
+/// The way back that begins with the fewest nodes can lead through one that everybody is connected to. Then
+/// another one is taken, so to ask for more of a node costs no more.
+#[test]
+fn a_way_back_through_a_hub_gives_way_to_another_one() {
+    let run = |n: usize| {
+        let mut g = Graph::directed();
+        let company = [("label", "Company".into()), ("name", "ACME".into())];
+        g.add_node_with_attrs("hub", company).unwrap();
+        g.add_node("yard").unwrap();
+        for i in 0..n {
+            let k = Value::from((i % (n / 5)) as i64);
+            g.add_node_with_attrs(&format!("p{i:04}"), [("k", k)])
+                .unwrap();
+        }
+        for i in 0..n {
+            let person = format!("p{i:04}");
+            let ty = if i < 2 { "OWNS" } else { "WORKS_AT" };
+            g.add_edge_with_attrs(&person, "hub", 1, [("type", ty.into())])
+                .unwrap();
+            let next = format!("p{:04}", (i + 7) % n);
+            g.add_edge_with_attrs(&person, &next, 1, [("type", "KNOWS".into())])
+                .unwrap();
+        }
+        g.add_edge_with_attrs("hub", "yard", 1, [("type", "RENTS".into())])
+            .unwrap();
+        g.commit("company")
+    };
+    let sizes = [run(500), run(1000)];
+    // (rows, nodes tried)
+    for (text, expected) in [
+        ("MATCH (a)-[:OWNS]->(b) RETURN a, b", (2, 4)),
+        ("MATCH (a)-[:OWNS]->(b:Company) RETURN a, b", (2, 4)),
+        ("MATCH (a)-[:OWNS]->(b {name: 'ACME'}) RETURN a, b", (2, 4)),
+        (
+            "MATCH (a)-[:OWNS]->(b) WHERE id(b) = 'hub' RETURN a, b",
+            (2, 4),
+        ),
+        (
+            "MATCH (b:Company) MATCH (a)-[:OWNS]->(b) RETURN a, b",
+            (2, 5),
+        ),
+        // The one relationship begins at the hub, but few know somebody with this value.
+        (
+            "MATCH (a)-[:KNOWS]->(b {k: 20})-[:RENTS]->(c) RETURN a, c",
+            (0, 10),
+        ),
+    ] {
+        for s in &sizes {
+            assert_eq!(tried(s, text), expected, "{text}");
+        }
+    }
+}
+
+/// A statement that stands at a node with many relationships does not make the index of types for that, but the
+/// index is there once it would have paid.
+#[test]
+fn types_at_a_known_hub_get_an_index_once_that_pays() {
+    let graph = || {
+        let mut g = Graph::directed();
+        g.add_node("hub").unwrap();
+        for i in 0..1000 {
+            let n = format!("n{i}");
+            g.add_node(&n).unwrap();
+            let ty = if i == 500 { "OWNS" } else { "WORKS_AT" };
+            g.add_edge_with_attrs(&n, "hub", 1, [("type", ty.into())])
+                .unwrap();
+        }
+        g.commit("hub")
+    };
+    let text = "MATCH (b)<-[:OWNS]-(a) WHERE id(b) = 'hub' RETURN a";
+    let (s, twin) = (graph(), graph());
+    let ask = || {
+        READ.set(0);
+        assert_eq!(query(&s, text, &params()).unwrap().rows.len(), 1);
+        READ.get()
+    };
+    let read: Vec<usize> = (0..4).map(|_| ask()).collect();
+    assert!(read[0] >= 1000 && read[3] < 10, "{read:?}");
+    // It stays with the lineage, and other graphs know nothing of it.
+    let next = s.branch().commit("next");
+    READ.set(0);
+    query(&next, text, &params()).unwrap();
+    assert!(READ.get() < 10);
+    READ.set(0);
+    query(&twin, text, &params()).unwrap();
+    assert!(READ.get() >= 1000);
 }
 
 /// The nodes of a range or a prefix have to be sorted, those of one label or value do not.

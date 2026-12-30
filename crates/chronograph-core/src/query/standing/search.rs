@@ -1419,7 +1419,8 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                     let next = match &first {
                         Some(first) if n < fixed && starts_from(first[n], v) => vec![first[n]],
                         Some(_) if n < fixed => Vec::new(),
-                        _ => view.neighbors(v, rel.pat.dir),
+                        _ => typed_neighbors(view, v, rel.pat)
+                            .unwrap_or_else(|| view.neighbors(v, rel.pat.dir)),
                     };
                     open.push(next.into_iter());
                 } else {

@@ -21,7 +21,7 @@ use super::eval::{Cx, Members, Scope};
 use super::explain::Trace;
 use super::lists::{Lists, Recent};
 use super::matcher::{ClausePlan, Condition, Matcher, NamedPath, Step};
-use super::seek;
+use super::seek::{self, Asked};
 use super::syntax::{
     self, BinOp, Clause, ClauseKind, Dir, Expr, Pattern, RemoveItem, SetItem, SingleQuery,
     Statement, SubqueryKind,
@@ -35,6 +35,7 @@ use crate::cancel::{self, Large, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::lookup::Kind;
+use crate::version::Lineage;
 
 pub(crate) type Row = Vec<Option<V>>;
 
@@ -182,14 +183,19 @@ pub(crate) struct Plan<'q> {
 }
 
 impl Program<'_> {
-    /// The indexes that the lookups of the statement can use.
-    pub(crate) fn kinds(&self) -> Vec<Kind> {
-        let mut out = Vec::new();
+    /// The indexes that the lookups of the statement can use, in a graph of `lineage` with so many `edges`.
+    pub(crate) fn kinds(&self, lineage: &Lineage, edges: usize) -> Vec<Kind> {
+        let mut asked = Asked::default();
         let subs = self.subs.iter().flatten().map(|sub| &sub.plan);
         for plan in self.parts.iter().chain(subs) {
-            plan.kinds(&mut out);
+            plan.kinds(&mut asked);
         }
-        out
+        // To make the index takes about as long as to go through all relationships, which statements have
+        // done by now for want of it.
+        if asked.typed && lineage.untyped() > edges as u64 {
+            asked.add(&Kind::Type);
+        }
+        asked.kinds
     }
 
     /// Whether the statement is sure to follow the relationships of every node.
@@ -206,7 +212,7 @@ impl Program<'_> {
 }
 
 impl Plan<'_> {
-    pub(crate) fn kinds(&self, out: &mut Vec<Kind>) {
+    pub(crate) fn kinds(&self, out: &mut Asked) {
         for op in &self.ops {
             match op {
                 Op::Match(m) => m.plan.kinds(out),
@@ -1933,7 +1939,8 @@ pub(crate) fn run_counted_with(
 ) -> Result<(QueryResult, u64)> {
     let mut program = plan(stmt, params)?;
     program.options = *options;
-    let (kinds, dense) = (program.kinds(), program.traverses_all());
+    let kinds = program.kinds(&snapshot.inner.lineage, snapshot.state().edge_count);
+    let dense = program.traverses_all();
     let make = |dense| StateView::of_version(snapshot, &kinds, dense);
     let (_, rows) = on_a_view(&mut program, dense, make, |view, program| {
         let rows = read(program, view, params);

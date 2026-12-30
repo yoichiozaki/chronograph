@@ -151,8 +151,9 @@ all nodes (type KNOWS has 5000 relationships)
 ```
 
 The index of the types is made by the first query that has a pattern like these, whether it pays off or not, and holds
-an entry for every relationship that has a type. Later versions share it but for what they change. A version keeps its indexes as
-long as it lives.
+an entry for every relationship that has a type. (A query that comes to such a pattern with a node that is known only uses it, for
+example at a node with many relationships of other types. It makes it as soon as that would have paid.) Later versions share it but
+for what they change. A version keeps its indexes as long as it lives.
 
 ## A condition that hides a lookup
 

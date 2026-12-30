@@ -9,7 +9,7 @@ use super::analysis::{connections_in, mentioned};
 use super::eval::{Cx, Scope};
 use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment, Wanted};
 use super::matcher::{ClausePlan, Matcher, NamedPath, Step};
-use super::seek;
+use super::seek::{self, Asked};
 use super::store::{EdgeState, Store};
 use super::syntax::{BinOp, Clause, ClauseKind, Dir, Expr, NodePat, Pattern, RemoveItem, SetItem};
 use super::value::{Slots, V, equal, err, labels};
@@ -17,7 +17,6 @@ use super::view::GraphView;
 use crate::attrs::{Attrs, Value, check_value};
 use crate::cancel::{Large, Ticker, poll};
 use crate::error::{Error, Result};
-use crate::lookup::Kind;
 
 /// The attribute that holds a node's labels when a statement adds them.
 const LABELS: &str = "labels";
@@ -95,7 +94,7 @@ impl WriteOp<'_> {
     }
 
     /// Adds the indexes that the lookups of the clause can use.
-    pub(crate) fn kinds(&self, out: &mut Vec<Kind>) {
+    pub(crate) fn kinds(&self, out: &mut Asked) {
         match self {
             WriteOp::Merge { matcher, .. } => matcher.kinds(out),
             WriteOp::Foreach { body, .. } => body.kinds(out),

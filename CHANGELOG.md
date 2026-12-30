@@ -1367,6 +1367,12 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Who pushes**: `Repository.serve(tokens={"ann": ..., "build": ...})` gives each user a token of their own, and the check of a server gets one
   argument, a `Push` with `name`, `held`, `pushed` and `user`, so it can say who may push where. In Rust, `ServerOptions::with_user`
   ([recipe](docs/recipes.md#several-teams-one-server), #968).
+- **One connection for many requests**: a `RemoteRepository` keeps its connection for the next request, over `http://` and `https://`, so
+  a push, a fetch or a clone does not wait for a new one, with its TLS handshake, again and again. Clients and servers of version 0.4 go on as before.
+  A client says who it is (`User-Agent: chronograph/VERSION`), names the address of a redirection, which it does not follow, and
+  refuses a compressed answer by the name of its encoding (#969).
+- **Ctrl+C is never swallowed**: Python runs the handlers of signals while it finds out whether an argument is a mapping or a sequence and
+  while it makes the text of an object. If a signal arrived just then, what the handler raised was printed and the call went on.
 - **The end of a process** waits for the checks of a server that are running. Before Python 3.14, a process that ended during one, or while a
   daemon thread was in an `https://` request, could abort (#968).
 - **`serve --shapes` follows the change**: a push takes the time of what it changes, not that of the whole graph. `--shapes-import`, `--contexts`,
@@ -1388,7 +1394,8 @@ Versioned knowledge graphs, live queries and exact optimization
   ([measured](docs/performance.md#long-histories-in-packs)). Commit IDs, refs and all answers stay as they are, and others can
   read and write meanwhile. Versions before 0.5 cannot open a repository with a pack. `gc` writes a pack anew when a quarter of it is
   garbage (`GcReport.left_in_packs` says what stays for now), `verify` names damaged packs and `repair` replaces them
-  (`VerifyReport.files`, `RepairReport.files`; [guide](docs/semantics.md#packs-for-long-histories), #896).
+  (`VerifyReport.files`, `RepairReport.files`; [guide](docs/semantics.md#packs-for-long-histories), #896). A look for a commit is an error if
+  a pack that may hold it cannot be read (Rust: `Repository::try_contains`, #965).
 - **Algorithms, fourth check**: when memory runs out, `simple_cycles`, `all_topological_sorts`, matrices, products, line graphs,
   complements and generators raise `LimitExceededError` instead of ending the process; in Rust, `simple_cycles` returns a `Result`.
   `weisfeiler_lehman_subgraph_hashes`, `biconnected_components` and the first question about a whole version, which puts its nodes in
