@@ -210,10 +210,17 @@ pub(crate) const BATCH_BYTES: usize = 64 << 20;
 const FIRST_PAGE: usize = 16;
 /// Commits that one [`transfer`] copies at most. It has to list them all before it can copy the
 /// oldest, so without a limit a remote that never ends its listing would fill the memory.
-const MAX_TRANSFER: usize = 1 << 24;
+pub(super) const MAX_TRANSFER: usize = 1 << 24;
 /// The pages of one [`transfer`] list at most this many times as many commits. After a merge, a
 /// page can show again what was on an earlier one, but a remote may not go on with that for ever.
 const MAX_REPETITION: usize = 4;
+
+/// The error of a listing in which commit `id` leads back to itself.
+pub(super) fn comes_twice(id: CommitId) -> Error {
+    invalid(format!(
+        "a history was listed incorrectly: commit {id} comes twice on one line of descent"
+    ))
+}
 
 /// Runs `work`, which needs commit `id` of `from` in `to`: copies it there first, unless it has been
 /// (`copied`), and again whenever a garbage collection of `to` has deleted a part of its history.
@@ -235,6 +242,69 @@ fn copying<A: Remote + ?Sized, B: Remote + ?Sized, T>(
         }
     }
     Err(last)
+}
+
+/// A page of a listing: commits, each with its links.
+pub(super) type Page = Vec<(CommitId, Links)>;
+
+/// Asks a source for its histories, in pages of growing size.
+pub(super) struct Pages {
+    size: usize,
+    /// How many commits the pages have listed, and of how many different ones they may tell.
+    listed: usize,
+    limit: usize,
+}
+
+impl Pages {
+    pub(super) fn new(limit: usize) -> Pages {
+        Pages {
+            size: FIRST_PAGE,
+            listed: 0,
+            limit,
+        }
+    }
+
+    /// The commits that the next page begins with: as many of `open` as it can hold, without those that are
+    /// not `wanted` any more.
+    pub(super) fn starts(
+        &self,
+        open: &mut VecDeque<CommitId>,
+        wanted: impl Fn(CommitId) -> bool,
+    ) -> Vec<CommitId> {
+        let mut starts = Vec::new();
+        while starts.len() < self.size
+            && let Some(c) = open.pop_front()
+        {
+            if wanted(c) {
+                starts.push(c);
+            }
+        }
+        starts
+    }
+
+    /// The next page, which begins with `starts`, as [`Remote::remote_chains`] gives it, and its links.
+    pub(super) fn read(
+        &mut self,
+        starts: &[CommitId],
+        page: impl FnOnce(&[CommitId], usize) -> Result<Page>,
+    ) -> Result<(Page, HashMap<CommitId, Links>)> {
+        if self.listed / MAX_REPETITION > self.limit {
+            return Err(Error::LimitExceeded(format!(
+                "the pages that list the history of {} repeat its commits too often",
+                starts[0]
+            )));
+        }
+        let commits = page(starts, self.size)?;
+        let links = check_page(starts, self.size, &commits).map_err(|why| {
+            let from = starts[0];
+            invalid(format!(
+                "the history of {from} was listed incorrectly: {why}"
+            ))
+        })?;
+        self.listed += commits.len();
+        self.size = (self.size * 2).min(MAX_BATCH);
+        Ok((commits, links))
+    }
 }
 
 /// What [`transfer`] knows about a commit.
@@ -268,31 +338,18 @@ fn transfer_at_most<A: Remote + ?Sized, B: Remote + ?Sized>(
     to: &B,
     id: CommitId,
 ) -> Result<bool> {
-    let bad = |why: String| invalid(format!("the history of {id} was listed incorrectly: {why}"));
     let mut found = HashMap::from([(id, Found::Linked)]);
     let mut missing = 0;
     // The commits that are linked to and were on no page yet, among others.
     let mut open = VecDeque::from([id]);
-    let mut page = FIRST_PAGE;
-    let mut listed = 0;
+    let mut pages = Pages::new(limit);
     loop {
-        let mut starts = Vec::new();
-        while starts.len() < page
-            && let Some(c) = open.pop_front()
-        {
-            if found.get(&c) == Some(&Found::Linked) {
-                starts.push(c);
-            }
-        }
+        let starts = pages.starts(&mut open, |c| found.get(&c) == Some(&Found::Linked));
         if starts.is_empty() {
             break;
         }
-        let commits = match starts[..] {
-            [start] => from.remote_chain(start, page)?,
-            _ => from.remote_chains(&starts, page)?,
-        };
-        let links = check_page(&starts, page, &commits).map_err(bad)?;
-        listed += commits.len();
+        let (commits, links) =
+            pages.read(&starts, |starts, size| from.remote_page(starts, size))?;
         let unknown = |c: &CommitId| matches!(found.get(c), None | Some(Found::Linked));
         let new: Vec<CommitId> = commits.iter().map(|&(c, _)| c).filter(unknown).collect();
         let present = to.remote_has(&new)?;
@@ -330,20 +387,13 @@ fn transfer_at_most<A: Remote + ?Sized, B: Remote + ?Sized>(
                  transfer copies"
             )));
         }
-        if listed / MAX_REPETITION > limit {
-            return Err(Error::LimitExceeded(format!(
-                "the pages that list the history of {id} repeat its commits too often"
-            )));
-        }
-        page = (page * 2).min(MAX_BATCH);
     }
     let links = |c| match found.get(&c) {
         Some(&Found::Missing(links)) => Ok(Some(links)),
         _ => Ok(None),
     };
     // A commit's ID covers those it links to, so nobody can make one that leads back to itself.
-    let circle = |c| bad(format!("commit {c} comes twice on one line of descent"));
-    let missing = oldest_first(&[id], links, circle)?;
+    let missing = oldest_first(&[id], links, comes_twice)?;
     let mut done = 0;
     while done < missing.len() {
         let wanted = &missing[done..missing.len().min(done + MAX_BATCH)];
@@ -506,6 +556,14 @@ pub trait Remote: sealed::Sealed {
     /// A page of the histories of `ids` together, which come first.
     #[doc(hidden)]
     fn remote_chains(&self, ids: &[CommitId], limit: usize) -> Result<Vec<(CommitId, Links)>>;
+    /// [`Remote::remote_chains`], in the older way if there is one start.
+    #[doc(hidden)]
+    fn remote_page(&self, ids: &[CommitId], limit: usize) -> Result<Vec<(CommitId, Links)>> {
+        match ids {
+            [id] => self.remote_chain(*id, limit),
+            _ => self.remote_chains(ids, limit),
+        }
+    }
     /// For each of `ids`, whether it is stored.
     #[doc(hidden)]
     fn remote_has(&self, ids: &[CommitId]) -> Result<Vec<bool>>;
@@ -573,11 +631,7 @@ impl Remote for Repository {
     }
 
     fn remote_write(&self, objects: &[(CommitId, Vec<u8>)]) -> Result<()> {
-        let objects: Vec<_> = objects
-            .iter()
-            .map(|(id, bytes)| (*id, &bytes[..]))
-            .collect();
-        self.receive_objects(&objects)
+        self.receive_objects(objects)
     }
 
     fn remote_ref(&self, name: &str) -> Result<Option<CommitId>> {

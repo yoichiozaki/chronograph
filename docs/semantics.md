@@ -1461,7 +1461,11 @@ function returns are the same with packs and without them; reading, copying and 
 take much less time.
 
 - `store`, `publish`, `fetch`, `pull`, `clone_to`, `clone_from` and a server that receives a `push` write a
-  pack themselves if they store 64 commits or more at once, with one sync for all.
+  pack themselves if they store 64 commits or more at once, with one sync for all, and so does
+  [`repair`](#check-and-repair).
+- **Rights.** The directory `packs` belongs to whoever writes the first pack. Run `pack`, `gc` and `repair` under
+  the account of the service that writes the repository, not as an administrator or under another account of a
+  scheduled task. Who may not write into `packs` stores many commits as files, one by one, which takes longer.
 - `pack(*, min_age_seconds=3600.0)` is for a history that grows by a few commits at a time. It writes the
   commits that have files of their own into a new pack, except those younger than `min_age_seconds` (the
   age is that of the [garbage collection](#garbage-collection), and a commit keeps it). It returns a
@@ -1504,8 +1508,9 @@ success, and the hole stays until somebody reads that commit.
   nothing about its content (a missing right) raises `RepositoryError`.
 - `repair(source)` puts back what `verify` finds on the histories of the refs and `source` has: another
   `Repository`, a `RemoteRepository`, or a `Snapshot`, which has its own history. The refs of `source` do not
-  matter, and it may be damaged itself, in other places. Every commit is checked before it is written, and
-  then the commits it builds on are checked and mended, too, so one call mends what is behind a hole. The
+  matter, and it may be damaged itself, in other places. It lists the history of what is broken, so a lost
+  pack comes back in a few requests and as a pack. Every commit is checked before it is written, and
+  the commits it builds on are checked and mended, too, so one call mends what is behind a hole. The
   file of a damaged commit is replaced in one step and never deleted before the good one is there. A pack is
   never changed: a new one takes its place, and the damaged one is deleted then, unless it may still hold
   something that is missing. No ref moves. The `RepairReport` has the IDs in `mended`, the names of the

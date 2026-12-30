@@ -554,7 +554,8 @@ impl Repository {
                         new.put(id, Some(found[&id].0), &bytes)
                     })
                 },
-            )?;
+            )
+            .map_err(|e| e.error)?;
         }
         step("gc: rewritten");
         held.check()?;
@@ -708,7 +709,7 @@ pub(super) mod tests {
 
     use super::super::PackOptions;
     use super::super::object::encode_object;
-    use super::super::tests::{Event, TempDir, interleaved, traced};
+    use super::super::tests::{Event, KILLED, TempDir, interleaved, traced};
     use super::*;
     use crate::cancel::{self, CancelToken, run_until};
     use crate::error::Error;
@@ -1469,11 +1470,14 @@ pub(super) mod tests {
         let mut left = at;
         let hook = move |_: &str| {
             if left == 0 {
+                KILLED.set(true);
                 std::panic::resume_unwind(Box::new("crashed"));
             }
             left -= 1;
         };
-        catch_unwind(AssertUnwindSafe(|| interleaved(hook, f))).is_err()
+        let crashed = catch_unwind(AssertUnwindSafe(|| interleaved(hook, f))).is_err();
+        KILLED.set(false);
+        crashed
     }
 
     #[test]

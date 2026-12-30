@@ -260,7 +260,7 @@ impl Repository {
 
     /// Writes `files`, objects with the times of their files, and what is in the packs to be joined into a
     /// new pack, and then deletes them.
-    fn pack_files(
+    pub(super) fn pack_files(
         &self,
         files: HashMap<CommitId, SystemTime>,
         held: &mut Held<'_>,
@@ -286,7 +286,8 @@ impl Repository {
                     }
                     Ok(())
                 },
-            )?;
+            );
+            let written = written.map_err(|e| e.error)?;
             step("pack: written");
             if written {
                 for &(id, time) in &done {

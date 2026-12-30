@@ -4587,6 +4587,106 @@ fn packs_stay_few_and_a_handle_notices_new_ones() {
     assert!(written <= line.len() * 10, "{written}");
 }
 
+/// Packs only save time where many commits are stored at once, so that works without the right to write them.
+#[test]
+fn many_commits_are_stored_without_the_right_to_write_packs() {
+    let tmp = TempDir::new("pack-denied");
+    let line = line(100);
+    let source = Repository::init(tmp.path("source")).unwrap();
+    source.publish("main", &line[99], None).unwrap();
+    let repo = Repository::init(tmp.path("repo")).unwrap();
+    let dir = repo.path().join("packs");
+    std::fs::create_dir(&dir).unwrap();
+    closed(&dir, true);
+    if std::fs::write(dir.join("probe"), "").is_ok() {
+        return closed(&dir, false); // This user may do everything.
+    }
+    let published = repo.publish("main", &line[69], None);
+    let pulled = repo.pull(&source, "main");
+    let served = RepositoryServer::start(fresh(&repo), "127.0.0.1:0", None).unwrap();
+    let remote = RemoteRepository::new(&served.url()).unwrap();
+    let mut other = line[99].clone();
+    for n in 0..70 {
+        other = grow(&other, &format!("other {n}"));
+    }
+    source.publish("other", &other, None).unwrap();
+    let pushed = source.push(&remote, "other");
+    served.stop();
+    closed(&dir, false);
+    published.unwrap();
+    pulled.unwrap();
+    pushed.unwrap();
+    assert_eq!(packs::packs(repo.path()), [] as [PathBuf; 0]);
+    assert_eq!(files(&repo.path().join("objects")).len(), 170);
+    assert!(fresh(&repo).verify(None).unwrap().is_ok());
+}
+
+/// A repair lists what is lost and stores it as a transfer does: many commits in one pack.
+#[test]
+fn a_lost_pack_is_put_back_as_a_pack() {
+    let tmp = TempDir::new("repair-bulk");
+    let line = line(200);
+    let tip = &line[199];
+    let id = |n: usize| line[n].commit_id();
+    let source = Repository::init(tmp.path("source")).unwrap();
+    source.publish("main", tip, None).unwrap();
+    pack(&source);
+    let new = |name: &str| {
+        let repo = source.clone_to(tmp.path(name)).unwrap();
+        pack(&repo);
+        repo
+    };
+    let all: BTreeSet<CommitId> = (0..200).map(id).collect();
+    let check = |repo: &Repository, mended: &[CommitId], expected: &BTreeSet<CommitId>| {
+        assert_eq!(&mended.iter().copied().collect::<BTreeSet<_>>(), expected);
+        assert!(fresh(repo).verify(None).unwrap().is_ok());
+        let loose = files(&repo.path().join("objects")).len();
+        assert!(packs::packs(repo.path()).len() <= 2 && loose == 0);
+    };
+
+    let without = |repo: &Repository, keep: &dyn Fn(CommitId) -> bool| {
+        let (file, bytes) = only_pack(repo);
+        let mut objects = packs::read(&bytes);
+        objects.retain(|object| keep(object.id));
+        std::fs::write(file, packs::write(&objects)).unwrap();
+    };
+
+    let served = RepositoryServer::start(fresh(&source), "127.0.0.1:0", None).unwrap();
+    let remote = RemoteRepository::new(&served.url()).unwrap();
+    for way in 0..3 {
+        let repo = new(&format!("whole {way}"));
+        std::fs::remove_file(only_pack(&repo).0).unwrap();
+        let report = match way {
+            0 => repo.repair(&source),
+            1 => repo.repair(&remote),
+            _ => repo.repair_from(tip),
+        };
+        check(&repo, &report.unwrap().mended, &all);
+    }
+    served.stop();
+
+    // Between those that are lost, others are intact or damaged.
+    let repo = new("holes");
+    let lost = |id: CommitId| (0..200).position(|n| line[n].commit_id() == id).unwrap() % 3 != 0;
+    let expected: BTreeSet<_> = all.iter().copied().filter(|&id| lost(id)).collect();
+    without(&repo, &|id| !lost(id));
+    let report = repo.repair(&source).unwrap();
+    check(&repo, &report.mended, &expected);
+
+    // What the source has lost as well stays lost, and only that.
+    let holed = new("holed source");
+    without(&holed, &|other| other != id(100));
+    let repo = new("above a hole");
+    std::fs::remove_file(only_pack(&repo).0).unwrap();
+    let report = repo.repair(&fresh(&holed)).unwrap();
+    assert_eq!(report.mended.len(), 99);
+    assert_eq!(report.left.missing, [id(100)]);
+    // (The commits below come to light with it.)
+    let report = repo.repair(&source).unwrap();
+    assert_eq!(report.mended.len(), 101);
+    assert!(fresh(&repo).verify(None).unwrap().is_ok());
+}
+
 /// From 64 commits on, everything that stores a history writes one pack.
 #[test]
 fn many_commits_at_once_are_one_pack() {

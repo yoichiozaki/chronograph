@@ -35,8 +35,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::copies::Turns;
 use super::files::{
-    create_temp, entries_in, flush, io_error, is_lost, no_directory, retrying, sync_dir,
-    try_create_dirs, write_atomic,
+    Unfinished, Unwritten, entries_in, flush, io_error, is_lost, no_directory, retrying, sync_dir,
+    try_create_dirs, try_write_atomic,
 };
 use super::object::{LONGEST_HEADER, OBJECT_MAGIC, decode_object, sha256};
 use super::{CommitId, MARKER, MARKER_TEXT, PACKS_TEXT, Repository};
@@ -548,17 +548,6 @@ pub(super) fn is_in_another(packs: &[Pack], pack: &Pack, entry: Entry) -> bool {
     })
 }
 
-/// The temporary file of a pack, deleted if its writer is stopped.
-struct Unfinished(Option<PathBuf>);
-
-impl Drop for Unfinished {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 /// Whether no pack has come, moved or gone between two looks. Only then what was in none of them, and nowhere
 /// else in between, is not stored.
 pub(super) fn same_packs(before: Option<&Arc<Vec<Pack>>>, now: &[Pack]) -> bool {
@@ -756,12 +745,13 @@ impl Repository {
     }
 
     /// Tells versions of the library that do not know packs to keep their hands off.
-    fn allow_packs(&self) -> Result<()> {
+    fn allow_packs(&self) -> std::result::Result<(), Unwritten> {
         self.check()?;
         let marker = self.root.join(MARKER);
         let text = retrying(&marker, || fs::read_to_string(&marker));
         if text.map_err(|e| io_error(&marker, e))? == MARKER_TEXT {
-            write_atomic(&marker, PACKS_TEXT.as_bytes(), false, || Ok(()), || Ok(()))?;
+            let text = PACKS_TEXT.as_bytes();
+            try_write_atomic(&marker, text, false, None, || Ok(()), || Ok(()))?;
         }
         Ok(())
     }
@@ -774,19 +764,19 @@ impl Repository {
         &self,
         ready: impl Fn() -> Result<()>,
         mut fill: impl FnMut(&mut PackWriter<'_>) -> Result<()>,
-    ) -> Result<bool> {
+    ) -> std::result::Result<bool, Unwritten> {
         self.allow_packs()?;
         let objects = self.root.join("objects");
         if !objects.is_dir() {
-            return Err(no_directory(&objects));
+            return Err(no_directory(&objects).into());
         }
         let dir = self.packs_dir();
-        try_create_dirs(&dir, &self.root).map_err(|(at, e)| io_error(at, e))?;
+        try_create_dirs(&dir, &self.root).map_err(|(at, e)| Unwritten::new(at, e))?;
         let mut turns = Turns::new();
         loop {
             let aside = Aside::new(); // Nothing stops this before it is known what to delete.
-            let (tmp, file) = create_temp(&dir.join(EXTENSION)).map_err(|e| io_error(&dir, e))?;
-            let mut unfinished = Unfinished(Some(tmp.clone()));
+            let created = Unfinished::create(&dir.join(EXTENSION));
+            let (tmp, file) = created.map_err(|e| Unwritten::new(&dir, e))?;
             drop(aside);
             #[cfg(test)]
             super::tests::step("write: begun");
@@ -796,7 +786,7 @@ impl Repository {
             let begun = file.metadata().and_then(|m| m.modified());
             let begun = begun.unwrap_or_else(|_| SystemTime::now());
             let mut pack = PackWriter {
-                path: &tmp,
+                path: tmp.path(),
                 out: BufWriter::with_capacity(LONGEST, &file),
                 at: 0,
                 entries: Vec::new(),
@@ -812,16 +802,14 @@ impl Repository {
             let _finish = Aside::new();
             pack.finish()?;
             drop(file);
-            let name = format!("{}{:?}", tmp.display(), SystemTime::now());
+            let name = format!("{}{:?}", tmp.path().display(), SystemTime::now());
             let name = &hex(&sha256(name.as_bytes()))[..32];
             let path = dir.join(name).with_extension(EXTENSION);
-            match retrying(&tmp, || fs::rename(&tmp, &path)) {
-                Ok(()) => unfinished.0 = None,
-                Err(e) if e.kind() == io::ErrorKind::NotFound && !tmp.exists() && turns.again() => {
-                    continue;
-                }
-                Err(e) => return Err(io_error(&path, e)),
+            match tmp.rename(&mut turns, |tmp| fs::rename(tmp, &path)) {
+                None => continue,
+                Some(renamed) => renamed.map_err(|e| Unwritten::new(&path, e))?,
             }
+            tmp.done();
             #[cfg(test)]
             super::tests::observe(super::tests::Event::Renamed(path));
             #[cfg(test)]

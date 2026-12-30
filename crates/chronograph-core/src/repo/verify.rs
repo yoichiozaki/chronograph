@@ -4,17 +4,20 @@
 //! first commit that is stored, and that is what makes them fast. If the disk has lost a file or
 //! changed it, that is not true any more, and only a walk over all objects finds it.
 //!
-//! The links of a damaged object may lead anywhere, so a check ends there. A repair goes on: once the
-//! object is mended, its links are known, and what they lead to is checked and mended as well. So it
-//! writes a commit before those that it links to, which nothing else does. That makes nothing worse: a
-//! ref reaches the commit, so its history was incomplete before, and the next repair begins with a check of
-//! everything, too, whatever has stopped this one. No garbage collection runs meanwhile (they share a lock).
+//! The links of a damaged object may lead anywhere, so a check ends there. A repair goes on: its source lists
+//! the history of the commit, and what is broken there is put back, oldest first and many at once. A source
+//! that is damaged itself may not be able to list. Then the repair gets the commit alone and looks where it
+//! leads. So it can write a commit before those that it links to, which nothing else does. That makes nothing
+//! worse: a ref reaches the commit, so its history was incomplete before, and the next repair begins with a
+//! check of everything, too, whatever has stopped this one. No garbage collection runs meanwhile (they share a
+//! lock).
 //!
 //! There can be several copies of an object, in packs and in a file of its own, and a pack can be damaged where
 //! no object is. A commit is intact if one of its copies is. The files with the other damages are reported
 //! by their names. A repair writes a pack anew after it has mended the commits, and then deletes the old one.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -24,16 +27,17 @@ use super::files::{
     LockFile, deleting, io_error, is_lost, no_directory, sync_dir, try_create_dirs,
     try_write_atomic,
 };
-use super::gc::step;
-use super::object::{check_object, encode_object, known_id, sha256};
+use super::gc::{Held, step};
+use super::object::{check_object, encode_object, known_id, known_links, sha256};
 use super::objects::{cyclic, oldest_first, unless_gone};
 use super::pack::{Pack, copies_in, is_damage, is_in_another};
+use super::transfer::{BATCH_BYTES, MAX_TRANSFER, Page, Pages, comes_twice, page_of};
 use super::{COLLECTED_ATTEMPTS, CommitId, Links, MAX_BATCH, Remote, Repository};
-use crate::cancel;
+use crate::cancel::{self, poll};
 use crate::codec::invalid;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::version::contained_until;
+use crate::version::{VersionMeta, contained_until};
 
 /// What [`Repository::verify`] has found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -107,14 +111,15 @@ impl Found {
         Ok(())
     }
 
-    /// Looks at `starts` and all that they lead to, as far as that is not known yet. `each` is called
-    /// after every commit.
+    /// Looks at `starts` and all that they lead to, as far as that is not known yet, and returns what is broken
+    /// there. `each` is called after every commit.
     fn walk<E: From<Error>>(
         &mut self,
         repo: &Repository,
         starts: impl IntoIterator<Item = CommitId>,
         each: &mut dyn FnMut() -> Result<(), E>,
-    ) -> Result<(), E> {
+    ) -> Result<Vec<CommitId>, E> {
+        let mut broken = Vec::new();
         let mut open: Vec<CommitId> = starts.into_iter().collect();
         while let Some(id) = open.pop() {
             if self.intact.contains_key(&id) || self.broken.contains_key(&id) {
@@ -128,14 +133,93 @@ impl Found {
                 }
                 State::Missing => {
                     self.broken.insert(id, None);
+                    broken.push(id);
                 }
                 State::Damaged(why) => {
                     self.broken.insert(id, Some(why));
+                    broken.push(id);
                 }
             }
             each()?;
         }
-        Ok(())
+        Ok(broken)
+    }
+
+    /// The commits that are broken on the histories of `starts`, which are, as far as `source` can list them,
+    /// each after those that it links to. (Those that are not listed come to light once `starts` are mended.)
+    /// It goes past those that are intact only if something is broken there that was not `asked` for yet.
+    fn broken_from<E: From<Error>>(
+        &mut self,
+        repo: &Repository,
+        source: &mut dyn Source,
+        starts: &[CommitId],
+        asked: &HashSet<CommitId>,
+        each: &mut dyn FnMut() -> Result<(), E>,
+    ) -> Result<Vec<CommitId>, E> {
+        let mut listed: HashMap<CommitId, Links> = HashMap::new();
+        let there = source.has(starts)?;
+        let there = starts.iter().zip(there).filter(|(_, has)| *has);
+        let mut open: VecDeque<CommitId> = there.map(|(&id, _)| id).collect();
+        let mut pages = Pages::new(MAX_TRANSFER);
+        loop {
+            let starts = pages.starts(&mut open, |id| !listed.contains_key(&id));
+            if starts.is_empty() {
+                break;
+            }
+            let page = pages.read(&starts, |starts, limit| source.page(starts, limit));
+            let (commits, links) = match page {
+                Ok(page) => page,
+                Err(e @ Error::LimitExceeded(_)) => return Err(e.into()),
+                // Damage of the source has many faces. If it cannot be read at all, the next step says so.
+                Err(_) => {
+                    let unlisted = starts.into_iter().chain(open);
+                    for id in unlisted {
+                        listed.entry(id).or_default();
+                    }
+                    break;
+                }
+            };
+            let unknown =
+                |id: &CommitId| !self.intact.contains_key(id) && !self.broken.contains_key(id);
+            let unknown: Vec<CommitId> = commits.iter().map(|c| c.0).filter(unknown).collect();
+            let missing = unknown.iter().zip(repo.contains_all(&unknown)?);
+            let missing: HashSet<CommitId> = missing.filter(|c| !c.1).map(|c| *c.0).collect();
+            let mut next = VecDeque::from(starts);
+            while let Some(id) = next.pop_front() {
+                poll();
+                if listed.contains_key(&id) || asked.contains(&id) {
+                    continue;
+                }
+                if missing.contains(&id) {
+                    self.broken.entry(id).or_insert(None);
+                }
+                if !self.broken.contains_key(&id) {
+                    next.extend(self.walk(repo, [id], each)?);
+                    continue;
+                }
+                match links.get(&id) {
+                    Some(&links) => {
+                        listed.insert(id, links);
+                        next.extend(links.iter());
+                    }
+                    // On another page.
+                    None => open.push_back(id),
+                }
+            }
+            if listed.len() > MAX_TRANSFER {
+                return Err(Error::LimitExceeded(format!(
+                    "more than {MAX_TRANSFER} commits are missing, the most that one repair puts back"
+                ))
+                .into());
+            }
+        }
+        let mut starts: Vec<CommitId> = listed.keys().copied().collect();
+        starts.sort_unstable();
+        Ok(oldest_first(
+            &starts,
+            |id| Ok(listed.get(&id).copied()),
+            comes_twice,
+        )?)
     }
 
     /// The `broken` commits that each of `refs` leads to, without the refs that lead to none.
@@ -242,6 +326,165 @@ impl Found {
 
 /// Takes an object that was read from the source of a repair.
 type Put<'a> = dyn FnMut(CommitId, Vec<u8>) -> Result<()> + 'a;
+
+/// Where a repair gets objects from.
+trait Source {
+    /// For each of `ids`, whether it is there.
+    fn has(&mut self, ids: &[CommitId]) -> Result<Vec<bool>>;
+    /// As [`Remote::remote_chains`].
+    fn page(&mut self, starts: &[CommitId], limit: usize) -> Result<Page>;
+    /// Gives `put` those of `ids` that are there.
+    fn read(&mut self, ids: &[CommitId], put: &mut Put<'_>) -> Result<()>;
+}
+
+/// Another repository.
+struct Elsewhere<'a, R: ?Sized>(&'a R);
+
+impl<R: Remote + ?Sized> Source for Elsewhere<'_, R> {
+    fn has(&mut self, ids: &[CommitId]) -> Result<Vec<bool>> {
+        let has = self.0.remote_has(ids)?;
+        match has.len() == ids.len() {
+            true => Ok(has),
+            false => Err(invalid(
+                "the presence check answered for the wrong number of commits",
+            )),
+        }
+    }
+
+    fn page(&mut self, starts: &[CommitId], limit: usize) -> Result<Page> {
+        self.0.remote_page(starts, limit)
+    }
+
+    fn read(&mut self, ids: &[CommitId], put: &mut Put<'_>) -> Result<()> {
+        read_from(self.0, ids, put)
+    }
+}
+
+/// The commits that a version contains.
+struct InMemory<'a> {
+    snapshot: &'a Snapshot,
+    versions: Option<HashMap<CommitId, &'a Arc<VersionMeta>>>,
+}
+
+impl<'a> InMemory<'a> {
+    fn versions(&mut self) -> &HashMap<CommitId, &'a Arc<VersionMeta>> {
+        self.versions.get_or_insert_with(|| {
+            let all = contained_until(&self.snapshot.inner.meta, |_| false);
+            all.into_iter().map(|meta| (known_id(meta), meta)).collect()
+        })
+    }
+}
+
+impl Source for InMemory<'_> {
+    fn has(&mut self, ids: &[CommitId]) -> Result<Vec<bool>> {
+        let versions = self.versions();
+        Ok(ids.iter().map(|id| versions.contains_key(id)).collect())
+    }
+
+    fn page(&mut self, starts: &[CommitId], limit: usize) -> Result<Page> {
+        let versions = self.versions();
+        page_of(starts, limit, |id| {
+            let version = versions.get(&id);
+            let version = version.ok_or_else(|| Error::CommitNotFound(id.to_string()))?;
+            Ok(known_links(version))
+        })
+    }
+
+    fn read(&mut self, ids: &[CommitId], put: &mut Put<'_>) -> Result<()> {
+        let snapshot = self.snapshot;
+        let versions = self.versions();
+        for id in ids {
+            if let Some(meta) = versions.get(id) {
+                put(*id, encode_object(snapshot, meta))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the source of a repair has given and is not stored yet.
+struct Mending<'a> {
+    repo: &'a Repository,
+    lock: &'a LockFile,
+    objects: Vec<(CommitId, Links, Vec<u8>)>,
+    size: usize,
+    /// The commits that were put back.
+    done: Vec<CommitId>,
+    /// Whether that has made packs.
+    packed: bool,
+}
+
+impl Mending<'_> {
+    /// Takes those of `wanted` that are damaged and have an intact copy in the trash, which does as well.
+    /// (What is missing is not there either.)
+    fn take_here(
+        &mut self,
+        found: &Found,
+        wanted: &mut Vec<CommitId>,
+        asked: &mut HashSet<CommitId>,
+    ) -> Result<()> {
+        let mut elsewhere = Vec::with_capacity(wanted.len());
+        for id in wanted.drain(..) {
+            if found.broken[&id].is_some()
+                && let Ok(bytes) = self.repo.read_checked(id)
+                && check_object(id, &bytes).is_ok()
+            {
+                asked.insert(id);
+                self.put(id, bytes)?;
+            } else {
+                elsewhere.push(id);
+            }
+        }
+        *wanted = elsewhere;
+        Ok(())
+    }
+
+    /// Takes an object, unless it is damaged there, too.
+    fn put(&mut self, id: CommitId, bytes: Vec<u8>) -> Result<()> {
+        cancel::check();
+        if let Ok(links) = check_object(id, &bytes) {
+            self.size += bytes.len();
+            self.objects.push((id, links, bytes));
+        }
+        match self.size >= BATCH_BYTES {
+            true => self.store(),
+            false => Ok(()),
+        }
+    }
+
+    /// Stores what was taken. A pack does not replace a damaged file, so what has one gets another one.
+    fn store(&mut self) -> Result<()> {
+        self.size = 0;
+        let mut objects: HashMap<_, _> = (self.objects.drain(..))
+            .map(|(id, links, bytes)| (id, (links, bytes)))
+            .collect();
+        let mut ids: Vec<CommitId> = objects.keys().copied().collect();
+        ids.sort_unstable();
+        // (The source has listed another order if it lies about the links.)
+        let links = |id| Ok(objects.get(&id).map(|object| object.0));
+        let order = oldest_first(&ids, links, comes_twice)?;
+        let order = order.into_iter().map(|id| (id, objects.remove(&id)));
+        let order = order.filter_map(|(id, object)| Some((id, object?.1)));
+        let (replaced, new): (Vec<_>, Vec<_>) =
+            order.partition(|(id, _)| self.repo.object_path(*id).exists());
+        let replace = |&(id, _): &(CommitId, Vec<u8>), bytes: &[u8]| {
+            self.repo.replace_object(id, bytes, self.lock)
+        };
+        self.packed |= self.repo.store_together(
+            &new,
+            |object| object.0,
+            |object| Cow::Borrowed(&object.1),
+            || Ok(()),
+            replace,
+        )?;
+        for object in &replaced {
+            cancel::check();
+            replace(object, &object.1)?;
+        }
+        self.done.extend(ids);
+        Ok(())
+    }
+}
 
 /// Gives `put` the objects among `ids` that `source` has. It may be damaged as well, and then a batch with
 /// a damaged object fails as a whole.
@@ -367,79 +610,85 @@ impl Repository {
     /// waiting, and waits for them: `Locked` after the lock timeout, as for [`Repository::gc`]. One that fails or is
     /// stopped has mended a part, and the next one does the rest.
     pub fn repair<R: Remote + ?Sized>(&self, source: &R) -> Result<RepairReport> {
-        self.repair_with(|ids, put| read_from(source, ids, put))
+        self.repair_with(source, |_| Ok::<_, Error>(()))
+    }
+
+    /// [`Repository::repair`], which calls `progress` with the number of commits that it has looked at,
+    /// after each of them, those that it has put back included. Its error ends the call.
+    pub fn repair_with<R: Remote + ?Sized, E: From<Error>>(
+        &self,
+        source: &R,
+        progress: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<RepairReport, E> {
+        self.mend(&mut Elsewhere(source), progress)
     }
 
     /// [`Repository::repair`] with the commits that `snapshot` contains as the source.
     pub fn repair_from(&self, snapshot: &Snapshot) -> Result<RepairReport> {
-        snapshot.commit_id();
-        let mut versions = None;
-        self.repair_with(|ids, put| {
-            let versions = versions.get_or_insert_with(|| {
-                let all = contained_until(&snapshot.inner.meta, |_| false);
-                let all = all.into_iter().map(|meta| (known_id(meta), meta));
-                all.collect::<HashMap<_, _>>()
-            });
-            for id in ids {
-                if let Some(meta) = versions.get(id) {
-                    put(*id, encode_object(snapshot, meta))?;
-                }
-            }
-            Ok(())
-        })
+        self.repair_from_with(snapshot, |_| Ok::<_, Error>(()))
     }
 
-    fn repair_with(
+    /// [`Repository::repair_from`] with the `progress` of [`Repository::repair_with`].
+    pub fn repair_from_with<E: From<Error>>(
         &self,
-        mut read: impl FnMut(&[CommitId], &mut Put<'_>) -> Result<()>,
-    ) -> Result<RepairReport> {
+        snapshot: &Snapshot,
+        progress: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<RepairReport, E> {
+        snapshot.commit_id();
+        let versions = None;
+        self.mend(&mut InMemory { snapshot, versions }, progress)
+    }
+
+    fn mend<E: From<Error>>(
+        &self,
+        source: &mut dyn Source,
+        mut progress: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<RepairReport, E> {
         let lock = LockFile::acquire(self.root.join("gc.lock"), self.lock_timeout)?;
         let lock = lock.ok_or_else(|| no_directory(&self.root))?;
-        let mut each = || Ok::<_, Error>(());
+        let mut looked = 0;
+        let mut each = || {
+            looked += 1;
+            progress(looked)
+        };
         self.forget_packs();
         let refs = self.refs()?;
         let mut found = Found::default();
         found.look_at_packs(self)?;
         found.walk(self, refs.iter().map(|r| r.1), &mut each)?;
         let mut mended = BTreeSet::new();
-        let mut asked = BTreeSet::new();
+        let mut asked = HashSet::new();
+        let mut mending = Mending {
+            repo: self,
+            lock: &lock,
+            objects: Vec::new(),
+            size: 0,
+            done: Vec::new(),
+            packed: false,
+        };
         loop {
             let open = found.broken.keys().filter(|id| !asked.contains(*id));
-            let wanted: Vec<CommitId> = open.take(MAX_BATCH).copied().collect();
+            let mut wanted: Vec<CommitId> = open.take(MAX_BATCH).copied().collect();
             if wanted.is_empty() {
                 break;
             }
-            // An intact copy in the trash does as well. What is missing is not there either.
-            let mut here = Vec::new();
-            for &id in &wanted {
-                if found.broken[&id].is_some()
-                    && let Ok(bytes) = self.read_checked(id)
-                    && check_object(id, &bytes).is_ok()
-                {
-                    here.push((id, bytes));
-                }
-            }
-            let mut put = |id, bytes: Vec<u8>| {
-                cancel::check();
-                // What is damaged there, too, is no help.
-                if check_object(id, &bytes).is_ok() {
-                    self.replace_object(id, &bytes, &lock)?;
-                    found.broken.remove(&id);
-                    mended.insert(id);
-                    found.walk(self, [id], &mut each)?;
-                }
-                Ok(())
-            };
-            asked.extend(here.iter().map(|(id, _)| *id));
-            here.into_iter()
-                .try_for_each(|(id, bytes)| put(id, bytes))?;
-            let wanted: Vec<_> = (wanted.into_iter())
-                .filter(|id| !asked.contains(id))
-                .collect();
+            mending.take_here(&found, &mut wanted, &mut asked)?;
             if !wanted.is_empty() {
-                read(&wanted, &mut put)?;
+                let listed = found.broken_from(self, source, &wanted, &asked, &mut each)?;
+                asked.extend(wanted);
+                wanted = listed;
+                mending.take_here(&found, &mut wanted, &mut asked)?;
             }
-            asked.extend(wanted);
+            asked.extend(&wanted);
+            for part in wanted.chunks(MAX_BATCH) {
+                source.read(part, &mut |id, bytes| mending.put(id, bytes))?;
+            }
+            mending.store()?;
+            for id in &mending.done {
+                found.broken.remove(id);
+            }
+            mended.extend(&mending.done);
+            found.walk(self, mending.done.drain(..), &mut each)?;
         }
         let mut files = Vec::new();
         for (name, (id, _)) in found.files.clone() {
@@ -455,6 +704,10 @@ impl Repository {
                 found.files.remove(&name);
                 files.push(name);
             }
+        }
+        if mending.packed && found.broken.is_empty() && found.files.is_empty() {
+            // If this fails, all is as well as before.
+            let _ = self.pack_files(HashMap::new(), &mut Held::new(&lock));
         }
         Ok(RepairReport {
             mended: mended.into_iter().collect(),
@@ -586,7 +839,8 @@ impl Repository {
                 }
                 Ok(())
             },
-        )?;
+        )
+        .map_err(|e| e.error)?;
         if lost {
             return Ok(false);
         }
