@@ -4257,7 +4257,7 @@ fn damaged_histories_are_found_and_mended() {
     }
 }
 
-/// After a clone, the newest commit is in the pack and has a file of its own. One of the two is damaged.
+/// The newest commit is in one pack and has a file of its own. One of the two is damaged.
 #[test]
 fn one_damaged_copy_of_two_changes_nothing() {
     let tmp = TempDir::new("two-copies");
@@ -4296,7 +4296,8 @@ fn one_damaged_copy_of_two_changes_nothing() {
     for (case, wrong) in cases {
         for file in [false, true] {
             let what = format!("{case}, the file: {file}");
-            let repo = good.clone_to(tmp.path(&what)).unwrap();
+            let repo = Repository::init(tmp.path(&what)).unwrap();
+            repo.publish("main", &line[4], None).unwrap();
             pack(&repo);
             if file {
                 let path = object_file(&repo, tip);
@@ -4675,7 +4676,7 @@ fn packs_that_cannot_be_read_are_errors() {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let none = std::fs::Permissions::from_mode(0);
+                    let none = std::fs::Permissions::from_mode(0o0);
                     std::fs::set_permissions(&path, none).unwrap();
                 }
                 if std::fs::read(&path).is_ok() {

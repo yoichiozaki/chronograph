@@ -503,8 +503,11 @@ impl Repository {
         }
         match damaged.into_iter().next() {
             Some((_, (_, why))) => Ok(State::Damaged(why)),
-            // It can be in the trash, or have moved.
-            None => self.state(id, self.read_unchecked(id)),
+            // It can be in the trash, or have moved. Of two copies there, too, the intact one counts.
+            None => match self.read_checked(id) {
+                Err(Error::InvalidFormat(_)) => self.state(id, self.read_unchecked(id)),
+                read => self.state(id, read),
+            },
         }
     }
 

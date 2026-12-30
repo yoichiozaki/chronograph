@@ -246,8 +246,11 @@ impl Repository {
                     // On POSIX only its owner may set the time of a file, but everybody who can
                     // write to the directory can put an equal file in its place. A pack never changes,
                     // so an object in one gets a file of its own, which has the new time.
+                    let only_packed = || Ok::<_, Error>(!path.is_file() && self.is_packed(id)?);
                     let bytes = match self.read_checked(id) {
                         Err(Error::CommitNotFound(_)) => continue, // Deleted since: look again.
+                        // Nobody would have read it if it had a file whose time can be set.
+                        Err(Error::InvalidFormat(_)) if only_packed()? => return Ok(true),
                         bytes => bytes?,
                     };
                     let links = links_in(id, &bytes)?;
@@ -270,6 +273,11 @@ impl Repository {
                             }
                             continue;
                         }
+                        // What it links to is damaged, and only in the trash.
+                        Err(Unwritten {
+                            error: Error::InvalidFormat(_),
+                            ..
+                        }) if only_packed()? => Ok(true),
                         written => written.map(|()| true).map_err(|e| e.error),
                     };
                 }
