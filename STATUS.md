@@ -56,7 +56,8 @@ correction of this round: an update that ran out of work inside the subquery of 
 **Eighth round** (2026-12-31), by cloud agents that could build and run everything, about the newest code (#993 and #994). Random histories got small budgets, updates that
 are stopped, parallel edges, and versions that are written anew. They found two more ways in which a standing query with subqueries kept something old: the answer of a subquery
 within another one, if that stayed the same, and an error whose cause was gone. On Linux, 1,470 processes were killed while they worked on one repository. A lock could stay behind
-that nobody could take over; nothing was lost. The public API was read as a whole, and got one name for one thing (#995). A workflow makes everything that a release would
+that nobody could take over; nothing was lost. Two accounts, 390 trials on full disks, file systems without hard links, proxies that end connections and 208 interruptions showed
+no further mistake (#1003). The public API was read as a whole, and got one name for one thing (#995). A workflow makes everything that a release would
 consist of, for eight platforms, and installs it in clean systems, without publishing anything (#999).
 
 ## Beside other tools (2026-12-29)
