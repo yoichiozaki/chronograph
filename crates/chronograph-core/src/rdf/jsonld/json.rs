@@ -1,6 +1,7 @@
 //! RFC 8259 with unique keys (JSON-LD 1.1 §9), source locations and unconverted
 //! numbers. A scoped or remote context can retain a subtree without copying it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -241,7 +242,7 @@ struct Reader<'a> {
     pos: usize,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
     fn error(&self, message: &str) -> Error {
         syntax_error(self.text, self.pos, format!("invalid JSON: {message}"))
     }
@@ -331,7 +332,7 @@ impl Reader<'_> {
                 if self.peek() != Some(b'"') {
                     return Err(self.error("expected a string key"));
                 }
-                let key = self.string()?;
+                let key = self.string()?.into_owned();
                 let std::collections::btree_map::Entry::Vacant(slot) = map.entry(key) else {
                     return Err(syntax_error(
                         self.text,
@@ -358,9 +359,9 @@ impl Reader<'_> {
         Ok(Value::Object(Rc::new(map)))
     }
 
-    fn string(&mut self) -> Result<String> {
+    fn string(&mut self) -> Result<Cow<'a, str>> {
         self.pos += 1;
-        let mut out = String::new();
+        let mut out = Cow::Borrowed("");
         loop {
             let start = self.pos;
             while let Some(b) = self.peek() {
@@ -370,8 +371,9 @@ impl Reader<'_> {
                 cancel::poll();
                 self.pos += 1;
             }
-            // All stops above are ASCII, hence on a character boundary.
-            out.push_str(&self.text[start..self.pos]);
+            // All stops above are ASCII, hence on a character boundary. (Nothing is copied if there is only
+            // one piece.)
+            out += &self.text[start..self.pos];
             if self.take(b'"') {
                 return Ok(out);
             }
@@ -400,13 +402,14 @@ impl Reader<'_> {
                     } else {
                         hi
                     };
-                    out.push(char::from_u32(code).ok_or_else(|| self.error("unpaired surrogate"))?);
+                    let c = char::from_u32(code).ok_or_else(|| self.error("unpaired surrogate"))?;
+                    out.to_mut().push(c);
                     continue;
                 }
                 _ => return Err(self.error("invalid escape")),
             };
             self.pos += 1;
-            out.push(c);
+            out.to_mut().push(c);
         }
     }
 

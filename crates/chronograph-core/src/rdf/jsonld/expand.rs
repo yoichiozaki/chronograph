@@ -1,7 +1,7 @@
 //! JSON-LD 1.1 expansion (§5). Keep a typed tree until graph names, reverse
 //! links, type and index maps have been resolved, independently of key order.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use super::super::{BaseDirection, iri};
@@ -162,7 +162,8 @@ impl Processor<'_> {
                 Ok(Expanded::Null)
             }
             _ => {
-                let scoped = self.scoped(ctx.clone(), ctx.scope(active), true, value, depth)?;
+                let scope = ctx.scope(active);
+                let scoped = self.scoped(Cow::Borrowed(ctx), scope, true, value, depth)?;
                 Ok(self.scalar(&scoped, active, value)?.into())
             }
         }
@@ -198,15 +199,16 @@ impl Processor<'_> {
         Ok(Some(Item::Value(v)))
     }
 
-    fn object_context(
+    /// The context of an object, and the one before the types of the object had a say.
+    fn object_context<'c>(
         &mut self,
-        outer: &Context,
+        outer: &'c Context,
         active: &str,
         source: &Json,
         map: &Object,
         from_map: bool,
         depth: usize,
-    ) -> Result<(Context, Context)> {
+    ) -> Result<(Cow<'c, Context>, Cow<'c, Context>)> {
         let mut ctx = outer;
         if !from_map && let Some(previous) = &outer.previous {
             let has = |name| {
@@ -217,9 +219,10 @@ impl Processor<'_> {
                 ctx = previous;
             }
         }
-        let mut ctx = self.scoped(ctx.clone(), outer.scope(active), true, source, depth)?;
+        let ctx = Cow::Borrowed(ctx);
+        let mut ctx = self.scoped(ctx, outer.scope(active), true, source, depth)?;
         if let Some(local) = map.get("@context") {
-            ctx = self.local(ctx, local, depth)?;
+            ctx = Cow::Owned(self.local(ctx.into_owned(), local, depth)?);
         }
         let before_types = ctx.clone();
         for (key, value) in map {
@@ -243,8 +246,7 @@ impl Processor<'_> {
         active: &str,
         depth: usize,
     ) -> Result<Vec<Entry<'a>>> {
-        let mut entries = Vec::new();
-        let mut keywords = BTreeSet::new();
+        let mut entries: Vec<Entry<'a>> = Vec::with_capacity(map.len());
         let mut pending = vec![(map, None::<Rc<Context>>)];
         while let Some((map, nested)) = pending.pop() {
             let ctx = nested.as_deref().unwrap_or(outer);
@@ -264,13 +266,9 @@ impl Processor<'_> {
                         return Err(self.error(value, "invalid @nest value"));
                     }
                     if name == "@nest" {
-                        let scope = Rc::new(self.scoped(
-                            ctx.clone(),
-                            ctx.scope(key),
-                            true,
-                            value,
-                            depth,
-                        )?);
+                        let scope = ctx.scope(key);
+                        let scope = self.scoped(Cow::Borrowed(ctx), scope, true, value, depth)?;
+                        let scope = Rc::new(scope.into_owned());
                         for inner in value.items().iter().rev() {
                             cancel::poll();
                             let inner = inner
@@ -280,8 +278,9 @@ impl Processor<'_> {
                         }
                         continue;
                     }
+                    // (There are few keywords, so this looks through the entries a few times.)
                     if !matches!(name.as_str(), "@type" | "@included")
-                        && !keywords.insert(name.clone())
+                        && entries.iter().any(|e| e.name == name)
                     {
                         return Err(self.error(value, "colliding keywords"));
                     }
@@ -614,7 +613,8 @@ impl Processor<'_> {
             } else {
                 None
             };
-            let map_context = self.scoped(map_context.clone(), scope, false, values, depth)?;
+            let map_context = Cow::Borrowed(map_context);
+            let map_context = self.scoped(map_context, scope, false, values, depth)?;
             let expanded = self.iri(ctx, index, true, false)?;
             let custom = ctx.term(key).and_then(|d| d.index.as_deref());
             let values_of = self.element(&map_context, key, values, depth + 1, true)?;

@@ -4,6 +4,7 @@
 mod expanded;
 pub(super) use expanded::expanded;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -220,14 +221,9 @@ impl Active {
         let scope = self.ctx.scope(key);
         let local;
         let active = if previous.is_some() || scope.is_some() {
-            let ctx = p.scoped(
-                previous.unwrap_or(&self.ctx).clone(),
-                scope,
-                true,
-                item,
-                depth,
-            )?;
-            local = Self::new(p, ctx)?;
+            let ctx = Cow::Borrowed(previous.unwrap_or(&self.ctx));
+            let ctx = p.scoped(ctx, scope, true, item, depth)?;
+            local = Self::new(p, ctx.into_owned())?;
             &local
         } else {
             self
@@ -265,11 +261,12 @@ impl Active {
                 .collect();
             cancel::sort_by(&mut names, |a, b| a.cmp(b));
             for name in names {
-                let ctx = scoped.take().unwrap_or_else(|| active.ctx.clone());
+                let ctx = scoped.take().unwrap_or(Cow::Borrowed(&active.ctx));
                 scoped = Some(p.scoped(ctx, active.ctx.scope(name), false, item, depth)?);
             }
         }
-        let typed = scoped.map(|ctx| Self::new(p, ctx)).transpose()?;
+        let typed = scoped.map(|ctx| Self::new(p, ctx.into_owned()));
+        let typed = typed.transpose()?;
         let current = typed.as_ref().unwrap_or(active);
         let mut result = Members::default();
         for (iri, values) in map {

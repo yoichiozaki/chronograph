@@ -1,5 +1,6 @@
 //! Context processing, term definitions and IRI expansion (§§4.1, 4.2, 5.2).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -215,22 +216,24 @@ impl Processor<'_> {
     }
 
     /// Applies the scoped context of a term, which `user` in the document needs.
-    pub(super) fn scoped(
+    pub(super) fn scoped<'c>(
         &mut self,
-        ctx: Context,
+        ctx: Cow<'c, Context>,
         scope: Option<&Scope>,
         property: bool,
         user: &Json,
         depth: usize,
-    ) -> Result<Context> {
+    ) -> Result<Cow<'c, Context>> {
         let Some(scope) = scope else { return Ok(ctx) };
+        let ctx = ctx.into_owned();
         let mode = if property { Mode::Property } else { Mode::Type };
         let apply = |p: &mut Self| p.context(ctx, &scope.context, scope.url.clone(), mode, depth);
-        if scope.supplied {
+        let ctx = if scope.supplied {
             self.in_expand_context(user.at, apply)
         } else {
             apply(self)
-        }
+        };
+        ctx.map(Cow::Owned)
     }
 
     fn url(&self, base: Option<&str>, value: &Json, name: &str) -> Result<String> {
