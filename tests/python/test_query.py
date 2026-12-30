@@ -13,8 +13,9 @@ import statistics
 import struct
 import sys
 import unittest
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from fractions import Fraction
+from itertools import permutations
 from typing import Any
 
 import chronograph as cg
@@ -457,6 +458,44 @@ class Semantics(unittest.TestCase):
             for x, y in zip(row, exact, strict=True):
                 assert isinstance(x, float)
                 self.assertLessEqual(abs(x - y), 2 * math.ulp(y))
+
+    def test_discrete_percentile_rank(self) -> None:
+        s = cg.Graph().commit()
+        for p in (1 / 3, math.nextafter(1 / 3, 1.0)):
+            rank = cg.query(s, "UNWIND [1,2,3] AS x RETURN percentileDisc(x,$p)", {"p": p}).value()
+            assert isinstance(rank, int)
+            self.assertLess(Fraction(rank - 1, 3), Fraction(p))
+            self.assertLessEqual(Fraction(p), Fraction(rank, 3))
+
+    def test_continuous_percentile_interpolates_before_rounding(self) -> None:
+        s = cg.Graph().commit()
+        for a, b in ((3.0, math.nextafter(3.0, 4.0)), (-(2**62), 2**62 + 1)):
+            previous = float(a)
+            for p in (0.0, 0.01, 0.5, math.nextafter(0.5, 1.0), 1.0):
+                x = cg.query(s, "UNWIND [$a,$b] AS x RETURN percentileCont(x,$p)", {"a": a, "b": b, "p": p}).value()
+                assert isinstance(x, float)
+                self.assertTrue(previous <= x <= float(b))
+                self.assertEqual(x, float(Fraction(a) + (Fraction(b) - Fraction(a)) * Fraction(p)))
+                previous = x
+
+    def test_deviations_round_only_the_root(self) -> None:
+        for name, values, variance in (
+            ("stDev", (0, 0, 5), Fraction(25, 3)),
+            ("stDevP", (0, 0, 0, 5, 7), Fraction(226, 25)),
+        ):
+            with localcontext() as ctx:
+                ctx.prec = 150
+                expected = float((Decimal(variance.numerator) / variance.denominator).sqrt())
+            text = f"MATCH (n) RETURN {name}(n.x)"
+            for xs in sorted(set(permutations(values))):
+                g = cg.Graph()
+                for i, x in enumerate(xs[:-1]):
+                    g.add_node(str(i), {"x": x})
+                standing = cg.standing_query(g.commit(), text)
+                g.add_node("last", {"x": xs[-1]})
+                s = g.commit()
+                self.assertEqual(cg.query(s, text).value(), expected)
+                self.assertEqual(standing.at(s).result.value(), expected)
 
     def test_averages_are_exact(self) -> None:
         for xs in ([2**62 + 1, -(2**62)], [1e308, 1e308], [2**53, 1, -(2**53)], [2**53, -(2**53), 1]):
