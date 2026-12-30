@@ -7,7 +7,9 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
-use super::{Out, ToPy, ids, integer_mapping, node_mapping, number_of, one_or_many, refs};
+use super::{
+    Out, ToPy, communities_to_py, ids, integer_mapping, node_mapping, number_of, one_or_many, refs,
+};
 use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
@@ -714,7 +716,8 @@ fn effective_diameter<'py>(
 
 /// Leiden communities (``metric``: ``"cpm"`` or ``"modularity"``).
 /// ConvergenceError if more than ``max_moves`` local changes of community are needed
-/// across all levels (unlimited by default). Refinement does not count.
+/// across all levels (unlimited by default), with those so far as ``best_communities``.
+/// Refinement does not count.
 #[pyfunction]
 #[pyo3(signature = (
     snapshot,
@@ -741,13 +744,14 @@ fn leiden_communities<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let metric = metric.to_owned();
-    py.compute(move || {
-        alg::leiden_communities_with_max_moves(
-            &g, resolution, &metric, theta, max_level, seed, weighted, max_moves,
-        )
-    })
-    .py()?
-    .to_py(py)
+    let found = py
+        .compute(move || {
+            alg::leiden_communities_so_far(
+                &g, resolution, &metric, theta, max_level, seed, weighted, max_moves,
+            )
+        })
+        .py()?;
+    communities_to_py(py, found, max_moves)
 }
 
 // ---------------------------------------------------------------------------------------------

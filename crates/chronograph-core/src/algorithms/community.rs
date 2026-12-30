@@ -324,21 +324,37 @@ impl Level {
 pub(super) struct MoveBudget {
     limit: Option<u32>,
     used: u32,
+    /// Whether a move was refused. The search ends then with the communities that it has.
+    pub(super) spent: bool,
 }
 
 impl MoveBudget {
     pub(super) fn new(limit: Option<u32>) -> Self {
-        Self { limit, used: 0 }
+        Self {
+            limit,
+            used: 0,
+            spent: false,
+        }
     }
 
-    pub(super) fn take(&mut self) -> Result<()> {
+    /// Whether one more move is allowed.
+    pub(super) fn take(&mut self) -> bool {
         if let Some(limit) = self.limit {
             if self.used == limit {
-                return Err(Error::NoConvergence(limit));
+                self.spent = true;
+                return false;
             }
             self.used += 1;
         }
-        Ok(())
+        true
+    }
+
+    /// The communities of a search that has ended, otherwise [`Error::NoConvergence`].
+    pub(super) fn only_ended(found: (Groups, bool), max_moves: Option<u32>) -> Result<Groups> {
+        match (found, max_moves) {
+            ((_, false), Some(limit)) => Err(Error::NoConvergence(limit)),
+            ((groups, _), _) => Ok(groups),
+        }
     }
 }
 
@@ -372,7 +388,7 @@ impl Patience {
 }
 
 /// One Louvain level (NetworkX's `_one_level`): moves nodes, in a random order, to the
-/// neighboring community with the largest positive modularity gain until no move helps.
+/// neighboring community with the largest positive modularity gain until no move helps or `budget` is spent.
 /// Returns the community of every node (renumbered `0..k`), `k`, and whether anything moved.
 fn one_level(
     level: &Level,
@@ -380,7 +396,7 @@ fn one_level(
     resolution: f64,
     rng: &mut Rng,
     budget: &mut MoveBudget,
-) -> Result<(Vec<usize>, usize, bool)> {
+) -> (Vec<usize>, usize, bool) {
     let n = level.n();
     let mut node2com: Vec<usize> = (0..n).collect();
     let (outd, ind) = level.degrees();
@@ -406,7 +422,7 @@ fn one_level(
     let mut weights = Tally::new(n);
     let mut patience = Patience::new();
     let ticker = Ticker::new();
-    loop {
+    'moving: loop {
         let mut moved = false;
         for &u in &order {
             ticker.tick_by(1 + nbrs[u].len() / 64);
@@ -444,7 +460,9 @@ fn one_level(
                 stot_out[target] += outd[u];
             }
             if target != current {
-                budget.take()?;
+                if !budget.take() {
+                    break 'moving;
+                }
                 node2com[u] = target;
                 moved = true;
                 improvement = true;
@@ -478,7 +496,7 @@ fn one_level(
             *renumber.entry(c).or_insert(next)
         })
         .collect();
-    Ok((com, renumber.len(), improvement))
+    (com, renumber.len(), improvement)
 }
 
 /// Louvain community detection (Blondel et al., as in NetworkX): local moving in a random
@@ -497,6 +515,7 @@ pub fn louvain_communities(
 
 /// Like [`louvain_communities`], but returns [`Error::NoConvergence`] if more than
 /// `max_moves` local changes of community are needed across all levels (`None`: unlimited).
+/// [`louvain_communities_so_far`] returns what it has then.
 pub fn louvain_communities_with_max_moves(
     snapshot: &Snapshot,
     resolution: f64,
@@ -505,6 +524,21 @@ pub fn louvain_communities_with_max_moves(
     weighted: bool,
     max_moves: Option<u32>,
 ) -> Result<Groups> {
+    let found =
+        louvain_communities_so_far(snapshot, resolution, threshold, seed, weighted, max_moves)?;
+    MoveBudget::only_ended(found, max_moves)
+}
+
+/// The communities of [`louvain_communities`] after at most `max_moves` local changes of community across
+/// all levels (`None`: unlimited), and whether the search has ended: `false` if it needs more moves.
+pub fn louvain_communities_so_far(
+    snapshot: &Snapshot,
+    resolution: f64,
+    threshold: f64,
+    seed: u64,
+    weighted: bool,
+    max_moves: Option<u32>,
+) -> Result<(Groups, bool)> {
     let g = snapshot.frozen();
     check_resolution(resolution)?;
     if !threshold.is_finite() {
@@ -515,7 +549,7 @@ pub fn louvain_communities_with_max_moves(
     let n = g.n();
     let singletons: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
     if g.edges == 0 {
-        return Ok(to_groups(&g, singletons));
+        return Ok((to_groups(&g, singletons), true));
     }
     let mut rng = Rng::new(seed);
     let mut level = Level::from_graph(&g, weighted);
@@ -525,7 +559,7 @@ pub fn louvain_communities_with_max_moves(
         .map(|(_, _, x)| w(weighted, x))
         .sum();
     if m == 0.0 {
-        return Ok(to_groups(&g, singletons));
+        return Ok((to_groups(&g, singletons), true));
     }
     // members[c] = original nodes of level node c.
     let mut members: Vec<Vec<usize>> = singletons;
@@ -533,7 +567,7 @@ pub fn louvain_communities_with_max_moves(
     let mut modularity = modularity_of(&g, &identity, n, resolution, weighted);
     let mut budget = MoveBudget::new(max_moves);
     loop {
-        let (com, k, improved) = one_level(&level, m, resolution, &mut rng, &mut budget)?;
+        let (com, k, improved) = one_level(&level, m, resolution, &mut rng, &mut budget);
         if !improved {
             break;
         }
@@ -549,13 +583,13 @@ pub fn louvain_communities_with_max_moves(
         }
         let new_mod = modularity_of(&g, &label, k, resolution, weighted);
         members = grouped;
-        if new_mod - modularity <= threshold {
+        if budget.spent || new_mod - modularity <= threshold {
             break;
         }
         modularity = new_mod;
         level = level.aggregate(&com, k);
     }
-    Ok(to_groups(&g, members))
+    Ok((to_groups(&g, members), !budget.spent))
 }
 
 /// Greedy modularity maximization (Clauset, Newman and Moore), merge for merge identical to

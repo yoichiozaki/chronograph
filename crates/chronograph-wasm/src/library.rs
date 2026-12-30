@@ -302,6 +302,20 @@ fn json<T: ToJson>(x: T) -> Output {
     Output::Value(x.to_json())
 }
 
+/// The communities of a search that has ended, otherwise an error with those that it has so far.
+fn communities(
+    (found, ended): (Vec<Vec<Arc<str>>>, bool),
+    max_moves: Option<u32>,
+) -> Result<Output, ApiError> {
+    match max_moves {
+        Some(limit) if !ended => {
+            let error = ApiError::from(Error::NoConvergence(limit));
+            Err(error.with("best_communities", found.to_json()))
+        }
+        _ => Ok(json(found)),
+    }
+}
+
 fn cut(value: u128, (left, right): alg::Halves) -> Output {
     Output::Value(obj([
         ("value", uint(value)),
@@ -469,24 +483,36 @@ pub(crate) fn run(
                 ("converged", Json::Bool(lp.converged())),
             ]))
         }
-        "louvain_communities" => json(alg::louvain_communities_with_max_moves(
-            s,
-            a.f64_or("resolution", 1.0)?,
-            a.f64_or("threshold", 1e-7)?,
-            a.u64_or("seed", 0)?,
-            weighted(false)?,
-            a.opt_u32("max_moves")?,
-        )?),
-        "leiden_communities" => json(alg::leiden_communities_with_max_moves(
-            s,
-            a.f64_or("resolution", 1.0)?,
-            a.str_or("metric", "cpm")?,
-            a.f64_or("theta", 0.01)?,
-            a.opt_usize("max_level")?,
-            a.u64_or("seed", 0)?,
-            weighted(false)?,
-            a.opt_u32("max_moves")?,
-        )?),
+        "louvain_communities" => {
+            let max_moves = a.opt_u32("max_moves")?;
+            communities(
+                alg::louvain_communities_so_far(
+                    s,
+                    a.f64_or("resolution", 1.0)?,
+                    a.f64_or("threshold", 1e-7)?,
+                    a.u64_or("seed", 0)?,
+                    weighted(false)?,
+                    max_moves,
+                )?,
+                max_moves,
+            )?
+        }
+        "leiden_communities" => {
+            let max_moves = a.opt_u32("max_moves")?;
+            communities(
+                alg::leiden_communities_so_far(
+                    s,
+                    a.f64_or("resolution", 1.0)?,
+                    a.str_or("metric", "cpm")?,
+                    a.f64_or("theta", 0.01)?,
+                    a.opt_usize("max_level")?,
+                    a.u64_or("seed", 0)?,
+                    weighted(false)?,
+                    max_moves,
+                )?,
+                max_moves,
+            )?
+        }
         "greedy_modularity_communities" => json(alg::greedy_modularity_communities(
             s,
             a.f64_or("resolution", 1.0)?,

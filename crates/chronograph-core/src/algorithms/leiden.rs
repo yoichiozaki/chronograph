@@ -29,14 +29,14 @@ impl Level {
 
 /// Moves nodes to the neighboring (or an empty) community of largest quality gain while some
 /// move helps, visiting nodes from a queue that starts in a random order and receives the
-/// neighbors of every moved node (Leiden's fast local moving).
+/// neighbors of every moved node (Leiden's fast local moving). Ends as well when `budget` is spent.
 fn move_nodes(
     level: &Level,
     comm: &mut [usize],
     gamma: f64,
     rng: &mut Rng,
     budget: &mut MoveBudget,
-) -> Result<()> {
+) {
     let k = level.n();
     let mut csize = vec![0.0f64; k];
     let mut count = vec![0usize; k];
@@ -101,7 +101,9 @@ fn move_nodes(
         csize[b] += level.size[v];
         count[b] += 1;
         if b != a {
-            budget.take()?;
+            if !budget.take() {
+                break;
+            }
             comm[v] = b;
             if count[a] == 0 {
                 empty.push(a);
@@ -114,7 +116,6 @@ fn move_nodes(
             }
         }
     }
-    Ok(())
 }
 
 /// What the gains of [`move_nodes`] add up to: the edges inside of the communities, each twice, less those
@@ -313,7 +314,7 @@ pub fn leiden_communities(
 
 /// Like [`leiden_communities`], but returns [`Error::NoConvergence`] if more than
 /// `max_moves` local changes of community are needed across all levels (`None`: unlimited).
-/// Refinement does not count.
+/// Refinement does not count. [`leiden_communities_so_far`] returns what it has then.
 #[allow(clippy::too_many_arguments)]
 pub fn leiden_communities_with_max_moves(
     snapshot: &Snapshot,
@@ -325,6 +326,26 @@ pub fn leiden_communities_with_max_moves(
     weighted: bool,
     max_moves: Option<u32>,
 ) -> Result<Vec<Vec<Arc<str>>>> {
+    let found = leiden_communities_so_far(
+        snapshot, resolution, quality, theta, max_level, seed, weighted, max_moves,
+    )?;
+    MoveBudget::only_ended(found, max_moves)
+}
+
+/// The communities of [`leiden_communities`] after at most `max_moves` local changes of community across
+/// all levels (`None`: unlimited; refinement does not count), and whether the search has ended: `false`
+/// if it needs more moves. Every one is connected in either case.
+#[allow(clippy::too_many_arguments)]
+pub fn leiden_communities_so_far(
+    snapshot: &Snapshot,
+    resolution: f64,
+    quality: &str,
+    theta: f64,
+    max_level: Option<usize>,
+    seed: u64,
+    weighted: bool,
+    max_moves: Option<u32>,
+) -> Result<(Vec<Vec<Arc<str>>>, bool)> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     check_positive("theta", theta)?;
@@ -372,7 +393,8 @@ pub fn leiden_communities_with_max_moves(
     };
     let total: f64 = size.iter().sum();
     if g.edges == 0 || (modularity && total == 0.0) {
-        return Ok(to_groups(&g, (0..n).map(|v| vec![v]).collect()));
+        let groups = to_groups(&g, (0..n).map(|v| vec![v]).collect());
+        return Ok((groups, true));
     }
     let gamma = if modularity {
         resolution / total
@@ -386,7 +408,10 @@ pub fn leiden_communities_with_max_moves(
     let mut levels = 0;
     let mut budget = MoveBudget::new(max_moves);
     loop {
-        move_nodes(&level, &mut comm, gamma, &mut rng, &mut budget)?;
+        move_nodes(&level, &mut comm, gamma, &mut rng, &mut budget);
+        if budget.spent {
+            break;
+        }
         let distinct = {
             let mut seen = vec![false; level.n()];
             comm.iter()
@@ -459,5 +484,5 @@ pub fn leiden_communities_with_max_moves(
         }
         groups.push(members);
     }
-    Ok(to_groups(&g, groups))
+    Ok((to_groups(&g, groups), !budget.spent))
 }

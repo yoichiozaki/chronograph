@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import pickle
 import random
 import sys
 import unittest
@@ -659,6 +660,10 @@ class LeidenTests(OracleCase):
                 with self.assertRaises(cg.ConvergenceError) as caught:
                     method(path, resolution=0, weighted=True, max_moves=limit)
                 self.assertEqual(caught.exception.iterations, limit)
+                so_far = [["a", "b"], ["c", "d"]] if limit else [[v] for v in "abcd"]
+                self.assertEqual(caught.exception.best_communities, so_far)
+                self.assertEqual(pickle.loads(pickle.dumps(caught.exception)).best_communities, so_far)
+                self.assertIsNone(caught.exception.best_x)
             self.assertEqual(method(path, resolution=10, max_moves=0), [[v] for v in "abcd"])
             for invalid in (-1, 2**32):
                 with self.assertRaisesRegex(cg.LimitExceededError, "max_moves"):
