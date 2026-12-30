@@ -12,7 +12,7 @@ use super::eval::{self, Body, Counters, Limits, Run, Stop, Trace, Watch};
 use super::syntax::{self, AggFn, BinOp, CmpOp};
 use crate::error::Result;
 use crate::graph::Snapshot;
-use crate::plan::{PlanStep, short};
+use crate::plan::{PlanStep, nested, short};
 
 /// How a Datalog program is evaluated: for each rule the order in which its atoms are looked up.
 ///
@@ -85,11 +85,8 @@ impl fmt::Display for RulePlan {
             }
             write!(f, "]")?;
         }
-        // (On a list of its own: an aggregate may stand in another one.)
-        let mut open: Vec<(usize, &PlanStep)> = self.steps.iter().rev().map(|s| (1, s)).collect();
-        while let Some((depth, step)) = open.pop() {
-            write!(f, "\n{:1$}{step}", "", 2 * depth)?;
-            open.extend(step.steps.iter().rev().map(|s| (depth + 1, s)));
+        for (depth, step) in nested(&self.steps) {
+            write!(f, "\n{:1$}{step}", "", 2 * (depth + 1))?;
         }
         Ok(())
     }

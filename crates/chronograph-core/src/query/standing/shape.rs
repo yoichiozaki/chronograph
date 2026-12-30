@@ -406,8 +406,12 @@ impl NodeStep<'_, '_> {
     /// Whether the step goes on only to the node that is bound already. If a check on the way can
     /// raise an error, it goes to every neighbor, like the matcher of queries.
     pub(crate) fn returns(&self) -> bool {
-        let checked = self.can_fail || self.rel.as_ref().is_some_and(|rel| rel.can_fail);
-        !self.new && !checked
+        !self.new && !self.checks()
+    }
+
+    /// Whether a property of the relationship or of the node can raise an error.
+    pub(crate) fn checks(&self) -> bool {
+        self.can_fail || self.rel.as_ref().is_some_and(|rel| rel.can_fail)
     }
 }
 
@@ -515,10 +519,8 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                 let mut first = code.len();
                 for (i, (step, after)) in m.plan.steps.iter().zip(&m.plan.after).enumerate() {
                     // The path that has this step, if its pattern has a name.
-                    let path = m.plan.paths.iter().find(|p| {
-                        let rest = m.plan.steps.get(i + 1..=p.last);
-                        rest.is_some_and(|r| !r.iter().any(|s| matches!(s, Step::Start { .. })))
-                    });
+                    let mut paths = m.plan.paths.iter();
+                    let path = paths.find(|p| (p.first..=p.last).contains(&i));
                     let here = Place::Step(code.len());
                     let (pat, slot, access, rel) = match step {
                         Step::Start { pat, slot, access } => {

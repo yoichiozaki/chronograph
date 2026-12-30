@@ -1116,6 +1116,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 }
                 Some(Instr::Node(step)) => match &step.rel {
                     None => return self.start(t, step, row, emit),
+                    Some(rel) if self.ends_at_null(step, rel, row) => return Ok(()),
                     Some(rel) if rel.pat.hops.is_some() => {
                         return self.trail(t, step, rel, cur, row, emit);
                     }
@@ -1315,6 +1316,15 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the relationship or the node of `step` is the null of an `OPTIONAL MATCH`, and nothing has
+    /// to be looked at to say that there is no match (`max_rows` counts trails).
+    fn ends_at_null(&self, step: &NodeStep<'_, '_>, rel: &RelStep<'_>, row: &Row) -> bool {
+        let null = |slot: Option<usize>| slot.is_some_and(|s| matches!(row[s], Some(V::Null)));
+        (null(rel.slot) || null(step.slot))
+            && !step.checks()
+            && (rel.pat.hops.is_none() || self.rows.is_none())
     }
 
     /// A relationship of a pattern from `cur` and the node after it.

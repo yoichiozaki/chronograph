@@ -365,8 +365,9 @@ version that was rebuilt shares nothing, and its facts are read.
 **Since when was there no way out?** `timeline` moves the index through the given descendants,
 returning one `DatalogChanges` per step. `cg.datalog_history` follows just one relation's facts
 through the [parent history](standing-queries.md#what-a-query-has-returned-query_history).
-It accepts the policy and limits of `cg.datalog` (limits apply at each version). The columns
-are numbered from `"0"`; `since` is an optional starting version ID.
+`pattern` narrows them as in `relation`: a value for each column, or `None` for any. It accepts the
+policy and limits of `cg.datalog` (limits apply at each version), but its policy is `"dynamic"` unless
+one is given. The columns are numbered from `"0"`; `since` is an optional starting version ID.
 
 ```python
 assert d.timeline([d2.snapshot])[0].added["stuck"] == [("a",), ("b",)]
@@ -374,6 +375,8 @@ past = cg.datalog_history(d2.snapshot, program, "stuck", since=d.version_id)
 assert [(s.row, s.since, s.until) for s in past.spans] == [
     (("a",), d2.version_id, None), (("b",), d2.version_id, None)
 ]
+only_a = cg.datalog_history(d2.snapshot, program, "stuck", ("a",))
+assert [s.row for s in only_a.spans] == [("a",)]
 ```
 
 ## Explanations

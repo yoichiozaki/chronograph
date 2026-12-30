@@ -55,7 +55,7 @@ pub(crate) struct EndFirst {
 
 /// The variable of a whole pattern: the slot of the path along the steps from `first` to `last`.
 pub(crate) struct NamedPath {
-    first: usize,
+    pub(crate) first: usize,
     pub(crate) last: usize,
     pub(crate) slot: usize,
 }
@@ -379,6 +379,18 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
     fn open(&self, i: usize, from: u32, row: &Row, frames: &mut Vec<Frame<'a, G>>) -> Result<()> {
         let view = self.cx.view;
         let candidates = match &self.plan.steps[i] {
+            Step::Expand {
+                rel,
+                rel_slot,
+                node_slot,
+                shortest,
+                direct: true,
+                ..
+            } if self.ends_at_null([*rel_slot, *node_slot], row)
+                && (rel.hops.is_none() && shortest.is_none() || !self.limited()) =>
+            {
+                Candidates::Node(None)
+            }
             Step::Start { pat, slot, access } => match slot.and_then(|s| row[s].as_ref()) {
                 Some(V::Node(n)) => Candidates::Node(Some(*n)),
                 // A variable that an OPTIONAL MATCH left null matches nothing.
@@ -472,6 +484,22 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         Ok(())
     }
 
+    /// Whether one of `slots` holds the null of an `OPTIONAL MATCH`, which no candidate equals.
+    fn ends_at_null(&self, slots: [Option<usize>; 2], row: &Row) -> bool {
+        #[cfg(test)]
+        if super::seek::probes::SCAN.get() {
+            return false;
+        }
+        let mut slots = slots.into_iter().flatten();
+        slots.any(|s| matches!(row[s], Some(V::Null)))
+    }
+
+    /// Whether the statement runs with `max_rows`, which counts every trail and every path.
+    fn limited(&self) -> bool {
+        let program = self.cx.program;
+        program.is_some_and(|p| p.options.max_rows.is_some())
+    }
+
     /// Lets `paths` of step `i` ask for the end first, where that changes neither what is found nor
     /// what `max_rows` counts.
     fn check_end_first(
@@ -486,13 +514,9 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         if super::seek::probes::SCAN.get() {
             return;
         }
-        let limited = self
-            .cx
-            .program
-            .is_some_and(|p| p.options.max_rows.is_some());
         // (Every path counts for `max_rows`, but not one that shares an edge.)
         if rel_slot.is_some_and(|s| row[s].is_some())
-            || limited && !(alone && paths.which == Shortest::One)
+            || self.limited() && !(alone && paths.which == Shortest::One)
         {
             return;
         }

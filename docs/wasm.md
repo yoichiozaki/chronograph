@@ -67,12 +67,17 @@ in a plain object or a `Map`. Results are the same as for `call`.
 | `jsonldExpand(data, options)` | `{data}`: expanded JSON-LD text |
 | `jsonldCompact(data, context, options)` | `{data}`: compact JSON-LD text |
 | `sparqlQuery(snapshot, query, params, options)` | Query results or a graph, according to the query and options |
+| `sparqlExplain(snapshot, query, params, run, options)` | How the query is evaluated, with the numbers of a run for `run` (default: false) |
+| `sparqlReadResults(data, format)` | A `SELECT` or `ASK` result that another program has written, as `sparqlQuery` gives one |
 | `sparqlUpdate(parent, update, params, options)` | Child snapshot with `operations`, `deleted` and `inserted` |
 | `sparqlQueryHistory(snapshot, query, params, since, options)` | Solution spans from `since` (default: the beginning) |
 | `shaclValidate(data, options)` | `{conforms, results, missing_imports}` for a data snapshot and `options.shapes` or `options.shapes_data`, with `options.shapes_imports` for what these import; pass `undefined` for `data` with `options.reasoner` |
 | `shaclHistory(snapshot, options)` | `spans` of the validation results along the history of a snapshot, with the shapes as for `shaclValidate` |
 | `shaclReport(index, options)` | Snapshot of the report graph of a `shacl` index, with `sh:detail` for `{ details: true }` |
 | `datalog(snapshot, program, options)` | `{relations}` with the facts of each relation |
+| `datalogExplain(snapshot, program, run, options)` | How the program is evaluated, with the numbers of a run for `run` (default: false) |
+| `datalogHistory(snapshot, program, relation, pattern, since, options)` | Spans of the facts of a relation that fit `pattern` (a value or `null` for each column; default: all) from `since` (default: the beginning) |
+| `ontologyHistory(snapshot, subject, predicate, object, since, options)` | Spans of the triples that hold or follow; omit a subject, predicate or object for all node IDs there |
 | `linearProgram(objective, constraints, options)` | Status and exact solution of the program (default: no constraints) |
 
 `exchange(text)` takes a whole request as JSON text and returns the response as JSON text, an error too, for a worker
