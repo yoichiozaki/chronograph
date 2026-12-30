@@ -17,6 +17,10 @@ use crate::graph::{Graph, Snapshot};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::tests::ONE_IN;
 
+#[path = "../../../tests/common/failing.rs"]
+mod failing;
+use failing::{CAN_FAIL, named};
+
 type Params = BTreeMap<String, Value>;
 
 struct Rng(u64);
@@ -102,6 +106,16 @@ impl Way {
         EAGER.set(false);
         out
     }
+}
+
+/// Marks around a condition that a [`twin`] evaluates in another way.
+const CHECK: [&str; 2] = ["/*(*/", "/*)*/"];
+
+/// The same statement, but none of its conditions counts as safe, so each waits for those before it. (Arithmetic can
+/// fail, and to a filter null is false.) Whatever the statement evaluates, the twin does, too.
+fn twin(text: &str) -> String {
+    let text = text.replace(CHECK[0], "coalesce(");
+    text.replace(CHECK[1], ", 1 + 1 = 3)")
 }
 
 /// Writes statements. Many raise an error on some nodes, so that it shows whether a lookup keeps
@@ -631,10 +645,52 @@ impl Writer {
             let at = self.rng.below(all.len() + 1);
             all.insert(at, self.rel_condition(&r));
         }
+        if self.chance(4) {
+            all.extend(self.guarded());
+        }
         if all.is_empty() {
             return String::new();
         }
-        format!(" WHERE {}", all.join(" AND "))
+        let all = all.iter().map(|c| format!("{}{c}{}", CHECK[0], CHECK[1]));
+        format!(" WHERE {}", all.collect::<Vec<_>>().join(" AND "))
+    }
+
+    /// A condition that holds for few nodes or none, and one after it that can fail.
+    fn guarded(&mut self) -> Vec<String> {
+        let [.., last] = &self.nodes[..] else {
+            return Vec::new();
+        };
+        let guard = self
+            .rng
+            .pick(&["?.x = 'none'", "?.x = 'none'", "?:None", "id(?) = 'n3'"])
+            .replace('?', last);
+        let others = self.nodes.iter().filter(|a| *a != last);
+        let others: Vec<&String> = others.collect();
+        let trails = self.rels.iter().filter(|r| !self.single.contains(r));
+        let values: Vec<&String> = self.values.iter().chain(trails).collect();
+        let mut one = |from: &[&String]| {
+            let n = from.len();
+            (n > 0).then(|| from[self.rng.below(n)].clone())
+        };
+        let (a, u) = (one(&others), one(&values));
+        let r = one(&self.single.iter().collect::<Vec<_>>());
+        let names = [("a", &a), ("r", &r), ("u", &u), ("p", &u)];
+        let names = names.map(|(name, other)| (name, other.as_deref()));
+        let form = self.rng.pick(&CAN_FAIL);
+        let Some(form) = named(form, &names) else {
+            return vec![guard];
+        };
+        let around = self.rng.pick(&[
+            "?",
+            "?",
+            "NOT (?)",
+            "(?) IS NULL",
+            "(true OR (?))",
+            "coalesce(?, true)",
+            "any(o IN [1] WHERE ?)",
+            "CASE WHEN ? THEN true ELSE false END",
+        ]);
+        vec![guard, around.replace('?', &form)]
     }
 
     fn reading(&mut self) -> String {
@@ -681,7 +737,10 @@ impl Writer {
                 self.nodes.push(var.clone());
                 format!("CREATE ({var}{checks}) ")
             }
-            (2, Some(a)) => format!("MERGE ({a})-[:T]->({checks}) "),
+            (2, Some(a)) => {
+                let props = ["", "", " {w: 1}", " {weight: 1}", " {weight: 'x'}"];
+                format!("MERGE ({a})-[:T{}]->({checks}) ", self.rng.pick(&props))
+            }
             (3, Some(a)) => format!("SET {a}.{key} = {x} "),
             (4, Some(a)) => format!("SET {a}:{label} "),
             (5, Some(a)) => format!("REMOVE {a}:{label} "),
@@ -861,7 +920,7 @@ fn cases(default: u64) -> u64 {
 #[test]
 fn queries_with_lookups_answer_like_scans() {
     let params = params();
-    let (mut rows, mut errors) = (0, 0);
+    let (mut rows, mut errors, mut twins) = (0, 0, 0);
     FOUND.set(0);
     for seed in 1..=cases(480) {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -895,6 +954,16 @@ fn queries_with_lookups_answer_like_scans() {
             for (way, answer) in WAYS[1..].iter().zip(answers) {
                 assert_eq!(answer, expected, "seed {seed}, {way:?}, {limit:?}: {text}");
             }
+            // All ways take the conditions in the same order. The twin shows whether one that can fail came too early.
+            let twin = twin(&text);
+            if twin != text {
+                let found = WAYS[0].run(|| answer(&versions[0], &twin, &params, limit));
+                assert!(!found.contains("Syntax"), "{twin}: {found}");
+                if found.starts_with('[') {
+                    assert_eq!(expected, found, "seed {seed}, {limit:?}: {text}\n{twin}");
+                    twins += 1;
+                }
+            }
             // A standing query has the same lookups, and reads the graph in another way.
             let standing = WAYS[2].run(|| standing_answer(&versions[2], &text, &params, limit));
             assert_eq!(
@@ -915,6 +984,7 @@ fn queries_with_lookups_answer_like_scans() {
         rows > 2500 / ONE_IN && errors > 700 / ONE_IN && found > 10_000 / ONE_IN,
         "{rows} with rows, {errors} errors, {found} lookups"
     );
+    assert!(twins > 3000 / ONE_IN, "{twins} twins without an error");
 }
 
 #[test]
@@ -2275,107 +2345,6 @@ fn a_lookup_does_not_hide_the_errors_of_other_nodes() {
     assert!(ask(text).is_err());
 }
 
-/// Conditions on `a` and `r`, and on `u`, which is 1. Each of them raises an error somewhere in the graph of the test.
-const CAN_FAIL: [&str; 90] = [
-    // What is no truth value.
-    "a.x",
-    "$text",
-    "NOT a.x",
-    "(u OR a.x = 0)",
-    "(a.x = 0 OR u)",
-    "(a.x = 0 XOR COUNT { (a)-->(q) })",
-    "(a.x = 0 OR [i IN [1] | i])",
-    "(a.x.y = 1 OR true)",
-    "(true XOR a.x.y = 1)",
-    "coalesce(5)",
-    "coalesce([a.x])",
-    "coalesce(a.x, true)",
-    "CASE WHEN a.x THEN true ELSE true END",
-    "CASE WHEN a.x = 0 THEN true WHEN $text THEN true ELSE true END",
-    "CASE WHEN a.x = 0 THEN true WHEN {k: a.x} THEN true ELSE true END",
-    "CASE WHEN true THEN a.x ELSE true END",
-    "CASE WHEN false THEN true ELSE a.x END",
-    "any(i IN [1] WHERE i)",
-    "[i IN [1] WHERE i | 1] = [1]",
-    "EXISTS { (a)-->(q) WHERE q.x }",
-    // Parts that fail, in every place.
-    "a.x.y = 1",
-    "1 = a.x.y",
-    "1 < 2 < a.x.y",
-    "a.x - 1 = 0",
-    "a.x.y IS NULL",
-    "[a.x.y] = [1]",
-    "{k: a.x.y} = 1",
-    "a.x STARTS WITH a.x.y",
-    "a.x ENDS WITH a.x.y",
-    "a.x CONTAINS a.x.y",
-    "a.x IN [a.x.y]",
-    "coalesce(true, a.x.y)",
-    "CASE a.x.y WHEN 1 THEN true ELSE true END",
-    "CASE WHEN a.x.y = 1 THEN true ELSE true END",
-    "CASE WHEN true THEN a.x.y = 1 ELSE true END",
-    "CASE WHEN false THEN true ELSE a.x.y = 1 END",
-    // What is no list.
-    "a.x IN 5",
-    "a.x IN $text",
-    "a.x IN a.x",
-    "any(i IN r.w WHERE true)",
-    "any(i IN r.w.x WHERE true)",
-    "[i IN r.w | 1] = [1]",
-    "a.x IN [i IN r.w | 1]",
-    // Variables that hold something else than what is asked for.
-    "u.x = 1",
-    "u:L",
-    "id(u) = 1",
-    "labels(r) = ['L']",
-    "degree(r) = 1",
-    "type(a) = 'T'",
-    "startNode(a) = 1",
-    "labels(endNode(a)) = []",
-    "labels(startNode(a)) IS NULL",
-    "EXISTS { ()-[t*1..2]->() WHERE t.w = 1 }",
-    "EXISTS { ()-[t*1..2]->() WHERE t:T }",
-    "EXISTS { ()-[t*1..2]->() WHERE id(t) = 1 }",
-    "EXISTS { ()-[t*1..2]->() WHERE type(t) = 'T' }",
-    "EXISTS { p = (a)-->() WHERE p.w = 1 }",
-    "EXISTS { MATCH shortestPath((a)-[t*]->(q)) WHERE t.w = 1 }",
-    "EXISTS { MATCH p = shortestPath((a)-[*]->(q)) WHERE p:T }",
-    "EXISTS { (r) }",
-    "EXISTS { (u)-->(q) }",
-    "EXISTS { ()-[a]->() }",
-    "EXISTS { ()-[u]->() }",
-    "EXISTS { MATCH shortestPath((u)-[*]->(q)) }",
-    // Variables of an expression, which can hide others.
-    "any(i IN [1] WHERE i.x = 1)",
-    "none(a IN [1] WHERE a.x = 1)",
-    "[i IN [1] WHERE i.x = 1] = []",
-    "[a IN [1] | a.x] = [1]",
-    "any(a IN [1] WHERE EXISTS { (a)-->() })",
-    "EXISTS { (a)-->(q) WHERE any(q IN [1] WHERE q.x = 1) }",
-    // The parts of a subquery.
-    "EXISTS { (a)-->(q) WHERE q.x.y = 1 }",
-    "COUNT { (a)-->(q) WHERE q.x.y = 1 } > 0",
-    "size([(a)-->(q) | q.x.y]) = 1",
-    "[(a)-->(q) | q.x.y] = [1]",
-    "EXISTS { MATCH (q) RETURN q.x.y AS u }",
-    "EXISTS { MATCH (q) RETURN sum(q.x) AS u }",
-    "EXISTS { MATCH (q) RETURN q.x AS u ORDER BY 1 - u }",
-    "COUNT { MATCH (q) RETURN q.x AS u ORDER BY 1 - u LIMIT 1 } = 1",
-    "EXISTS { MATCH (q:None) RETURN q UNION MATCH (q) WHERE q.x.y = 1 RETURN q }",
-    "EXISTS { UNWIND [1] AS i MATCH (q) WHERE i.x = 1 }",
-    "EXISTS { MATCH (q) WITH q.x AS s WHERE s.x = 1 RETURN s }",
-    // The properties of its patterns, which can read only what is bound by then.
-    "EXISTS { (q {x: a.x.y}) }",
-    "EXISTS { (s)-[{w: a.x.y}]->() }",
-    "EXISTS { (q)-->(s {x: q.x.y}) }",
-    "EXISTS { MATCH shortestPath((s)-[*]->(q {x: s.x.y})) }",
-    "EXISTS { (q {x: q}) }",
-    "EXISTS { (s {x: q.x})-->(q) }",
-    "EXISTS { ()-[t {w: t}]->() }",
-    "EXISTS { (q {x: COUNT { (q)-->() }}) }",
-    "EXISTS { (s {x: COUNT { (q)-->() }})-->(q) }",
-];
-
 /// Only a condition that cannot fail may be checked before one that is written first. Else the error comes although
 /// nothing gets there.
 #[test]
@@ -2392,7 +2361,7 @@ fn a_condition_that_can_fail_waits_for_those_before_it() {
     let s = g.commit("graph");
     let params = params();
     let all = |condition: &str| {
-        format!("UNWIND [1] AS u MATCH (a)-[r]->(b), (z) WHERE {condition} RETURN count(*)")
+        format!("UNWIND [1] AS u MATCH p = (a)-[r]->(b), (z) WHERE {condition} RETURN count(*)")
     };
     let nothing = r#"["count(*)"] [[0]]"#;
     for condition in CAN_FAIL {
@@ -2450,22 +2419,32 @@ fn a_weight_to_merge_is_not_looked_up() {
             assert_eq!(counters.edges_created, created, "{way:?}: {text}");
         }
     }
-    // One that is no weight is an error as soon as a relationship is compared with it.
-    let text = "MATCH (a {x: 1}), (b {x: 2}) MERGE (a)-[:T {weight: 'x'}]->(b)";
-    let mut g = Graph::directed();
-    for (id, x) in [("a", 1), ("b", 2), ("c", 3)] {
-        g.add_node_with_attrs(id, [("x", Value::Int(x))]).unwrap();
-    }
-    g.add_edge_with_attrs("a", "c", 1, [("type", "T".into())])
-        .unwrap();
-    for way in WAYS {
-        let e = way
-            .run(|| execute(&mut g, text, &Params::new()))
-            .unwrap_err();
-        assert!(
-            e.to_string().contains("nonnegative integer"),
-            "{way:?}: {e}"
-        );
+    // One that is no weight is an error as soon as a relationship is compared with it, whatever cannot be created then.
+    let s = g.commit("weights");
+    for (text, error) in [
+        (
+            "MERGE (a:L)-[:T {weight: 'x'}]->(b:M)",
+            "nonnegative integer",
+        ),
+        (
+            "MERGE (a:L)-[:T {weight: 'x'}]->(b {x: null})",
+            "nonnegative integer",
+        ),
+        (
+            "MERGE (a:L)-[:T {weight: 'x'}]->(b {x: 0.0 / 0.0})",
+            "nonnegative integer",
+        ),
+        (
+            "MERGE (a:L)-[:T {weight: 'x'}]->(b {x: $nan})",
+            "nonnegative integer",
+        ),
+        ("MERGE (a:L)-[:T {weight: 5}]->(b {x: null})", "`x` is null"),
+    ] {
+        for way in WAYS {
+            let e = way.run(|| execute(&mut s.branch(), text, &params()));
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains(error), "{way:?}: {text}: {e}");
+        }
     }
 }
 
