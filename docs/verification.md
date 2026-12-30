@@ -676,7 +676,7 @@ the tests of deep nesting, which make do with a stack of 1 MiB otherwise, have 1
 | a batch of edits can be stopped half way | `cancel::tests::an_edit_or_a_statement_happens_as_a_whole_or_not_at_all` (core unit) |
 | a call reports the token around another call as its own | `calls_nest_and_each_returns_the_error_for_its_own_token` (`tests/cancel.rs`) |
 | a client that waits for its server cannot be stopped | `remote::tests::a_cancelled_client_does_not_wait_for_its_server` (core unit) |
-| an operation that is stopped while it lets go of a lock leaves the lock behind | `repo::gc::tests::a_cancelled_operation_leaves_a_whole_repository` (core unit) |
+| an operation that is stopped while it lets go of a lock leaves the lock behind | `repo::gc::tests::a_cancelled_operation_leaves_no_lock` (core unit) |
 | an edit begins although its token has been cancelled | `no_edit_begins_after_a_cancellation` (`tests/cancel.rs`) |
 | a statement changes the graph before its result has been made | `what_a_change_is_made_for_can_still_prevent_it` (`tests/cancel.rs`) |
 | a workspace has been committed although its version was not published | `what_a_change_is_made_for_can_still_prevent_it` (`tests/cancel.rs`) |

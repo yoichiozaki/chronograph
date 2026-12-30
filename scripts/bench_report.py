@@ -4,6 +4,9 @@
 POSIX:       python3 scripts/bench_report.py build/bench/<run-id> [--update-docs]
 PowerShell:  python scripts\\bench_report.py build\\bench\\<run-id>
 
+A run can consist of several parts, each with some of the workloads and kinds and each measured as a whole on a
+machine of its own: name them all. Every ratio is then one of times from the same machine.
+
 Refuses to report (exit 1) when a file is not as the run wrote it (by the SHA-256 sums that the
 runner leaves), when processes are missing or failed, when any scenario disagrees
 with the independent oracle or lacks its oracle comparison, when a scenario was not compared on
@@ -25,13 +28,15 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import statistics
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bench
 import verify
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -138,6 +143,55 @@ def load(run: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
         problems.append("no measured process: nothing to report")
     manifest["_expected_processes"] = len(expected)
     return manifest, docs, problems
+
+
+# What the parts of one run have in common. (The commit and what was changed since are in the fingerprint.)
+OF_ALL_PARTS = (
+    *("profile", "seed", "reps", "warmup", "families", "methods", "policy", "generator", "verify"),
+    *("scenario_override", "peak_rss_method", "toolchain", "release_profile", "fingerprint"),
+)
+
+
+def machine(manifest: dict[str, Any]) -> str:
+    name = manifest["processor"] or manifest["machine"]
+    return f"{manifest['platform']}, {name}, {manifest['cpu_count']} logical CPUs"
+
+
+def load_parts(runs: list[Path]) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+    """The same as :func:`load`, for a run in one or several parts."""
+    if len(runs) == 1:
+        return load(runs[0])
+    parts = [load(run) for run in runs]
+    first = parts[0][0]
+    docs, problems, pairs = [], [], []
+    for run, (manifest, part, found) in zip(runs, parts, strict=True):
+        docs += part
+        problems += [f"{run.name}: {problem}" for problem in found]
+        for key in OF_ALL_PARTS:
+            if (mine := manifest.get(key)) != (other := first.get(key)):
+                problems.append(f"{run.name}: {key} {mine!r}, but {other!r} in {runs[0].name}")
+        pairs += [(kind, workload) for kind in manifest["kinds"] for workload in manifest["workloads"]]
+    kinds, workloads = (
+        [x for x in known if x in {p[i] for p in pairs}] for i, known in enumerate((bench.KINDS, bench.WORKLOADS))
+    )
+    if sorted(pairs) != sorted((kind, workload) for kind in kinds for workload in workloads):
+        problems.append(f"every kind and workload has to be in one part: {sorted(pairs)}")
+    machines = Counter(machine(manifest) for manifest, _, _ in parts)
+    limits = {
+        f"{kind}/{','.join(manifest['workloads'])}": limit
+        for manifest, _, _ in parts
+        for kind, limit in (manifest.get("retain_limit") or {}).items()
+    }
+    joined = first | {
+        "run_id": os.path.commonprefix([run.name for run in runs]).rstrip("-"),  # noqa: RUF071
+        "kinds": kinds,
+        "workloads": workloads,
+        "retain_limit": limits,
+        "machines": "; ".join(f"{name} ({n} of {len(runs)} parts)" for name, n in machines.items()),
+        "parts": len(runs),
+        "_expected_processes": sum(manifest["_expected_processes"] for manifest, _, _ in parts),
+    }
+    return joined, docs, problems
 
 
 def possible(doc: dict[str, Any], record: dict[str, Any]) -> bool:
@@ -679,10 +733,15 @@ def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, A
     generator = ", ".join(f"`{g}`" for g in a.get("generator", [])) or "unknown"
     lines.append(f"### Run `{m['run_id']}` — profile `{m['profile']}`, method C policy `{policy}`\n")
     lines.append(
-        f"- Platform: {m['platform']}, {m['processor'] or m['machine']}, {m['cpu_count']} logical CPUs; "
+        f"- Platform: {m.get('machines') or machine(m)}; "
         f"toolchain: {m['toolchain']}; generator {generator}, seed {m['seed']}; "
         f"release profile: {m['release_profile']}."
     )
+    if "parts" in m:
+        lines.append(
+            f"- Measured in {m['parts']} parts, each as a whole on a machine of its own: ratios compare times of one "
+            "machine, and times of two parts can come from two machines."
+        )
     lines.append(graphs_line(a, m["workloads"]))
     lines.append(
         f"- Processes: {m['_expected_processes']} ({m['warmup']} warm-up + {m['reps']} measured repetitions × "
@@ -1100,7 +1159,7 @@ def update_doc_section(name: str, md: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("run", type=Path)
+    ap.add_argument("run", type=Path, nargs="+", help="the directory of the run, or those of all its parts")
     ap.add_argument("--update-docs", action="store_true", help="replace the generated section of docs/performance.md")
     ap.add_argument(
         "--compare",
@@ -1115,22 +1174,25 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     if args.compare:
+        if len(args.run) > 1:
+            ap.error("--compare takes one run")
+        run = args.run[0]
         try:
             md = compare_markdown(
                 args.compare,
-                args.run,
+                run,
                 title=args.title or "Before/after the kernel optimization",
                 note=args.note or KERNEL_NOTE,
             )
         except CompareRefused as exc:
             print("REFUSING TO COMPARE:\n  " + "\n  ".join(exc.args[0][:50]), file=sys.stderr)
             return 1
-        (args.run / "compare.md").write_text(md, encoding="utf-8")
+        (run / "compare.md").write_text(md, encoding="utf-8")
         print(md)
         if args.update_docs:
             update_doc_section(args.section or "compare", md)
         return 0
-    manifest, docs, problems = load(args.run)
+    manifest, docs, problems = load_parts(args.run)
     if problems:
         print(
             "REFUSING TO REPORT: incomplete or inconsistent inputs:\n  " + "\n  ".join(problems[:50]), file=sys.stderr
@@ -1139,8 +1201,10 @@ def main(argv: list[str] | None = None) -> int:
     a = analyze(manifest, docs)
     hyps = hypotheses(a)
     md = markdown(manifest, a, hyps)
-    (args.run / "report.md").write_text(md, encoding="utf-8")
-    (args.run / "summary.json").write_text(json.dumps({"analysis": a, "hypotheses": hyps}, indent=2), encoding="utf-8")
+    out = args.run[0] if len(args.run) == 1 else args.run[0].parent / f"{manifest['run_id']}-report"
+    out.mkdir(exist_ok=True)
+    (out / "report.md").write_text(md, encoding="utf-8")
+    (out / "summary.json").write_text(json.dumps({"analysis": a, "hypotheses": hyps}, indent=2), encoding="utf-8")
     print(md)
     if args.update_docs:
         policy = manifest.get("policy", "conservative")
