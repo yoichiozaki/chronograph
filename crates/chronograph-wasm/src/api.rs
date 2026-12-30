@@ -1478,11 +1478,12 @@ impl Session {
                 let u = crate::sparql::update(&parent, a, &query_error)?;
                 Out::Executed(u.child, u.unchanged.then_some(parent), u.counts)
             }
-            op if op.starts_with("rdf_") => match crate::rdf::run(op, a, &|k| self.snapshot(a, k))?
-            {
-                crate::rdf::Output::Fields(fields) => Out::Value(Json::Obj(fields)),
-                crate::rdf::Output::Snapshot(s, extra) => Out::Executed(s, None, extra),
-            },
+            op if op.starts_with("rdf_") || op.starts_with("jsonld_") => {
+                match crate::rdf::run(op, a, &|k| self.snapshot(a, k))? {
+                    crate::rdf::Output::Fields(fields) => Out::Value(Json::Obj(fields)),
+                    crate::rdf::Output::Snapshot(s, extra) => Out::Executed(s, None, extra),
+                }
+            }
             other => return Err(ApiError::request(format!("unknown op {other:?}"))),
         })
     }

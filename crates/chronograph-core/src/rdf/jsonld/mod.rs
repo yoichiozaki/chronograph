@@ -182,12 +182,27 @@ impl Options {
         super::append_dataset(graph, data, options.work_limit)
     }
 
-    /// Expands and compacts a JSON-LD document without passing through RDF.
-    pub fn compact(&self, text: &str, base: Option<&str>) -> Result<String> {
+    fn expanded<'a>(
+        &'a self,
+        text: &'a str,
+        base: Option<&str>,
+    ) -> Result<(Processor<'a>, Vec<Json>)> {
         let mut processor = self.processor(text, base, None)?;
         let mut nodes = processor.expand(&json::parse(text)?)?;
         nodes.retain(|item| matches!(item, expand::Item::Node(n) if !n.properties.is_empty() || !n.types.is_empty() || n.graph.is_some() || !n.included.is_empty() || n.index.is_some()));
-        processor.compact(compact::expanded(nodes), false)
+        Ok((processor, compact::expanded(nodes)))
+    }
+
+    /// Expands a JSON-LD document to a JSON array without passing through RDF.
+    pub fn expand(&self, text: &str, base: Option<&str>) -> Result<String> {
+        let (_, nodes) = self.expanded(text, base)?;
+        compact::write_expanded(nodes)
+    }
+
+    /// Expands and compacts a JSON-LD document without passing through RDF.
+    pub fn compact(&self, text: &str, base: Option<&str>) -> Result<String> {
+        let (mut processor, nodes) = self.expanded(text, base)?;
+        processor.compact(nodes, false)
     }
 
     /// Writes expanded JSON-LD unless an output context is supplied.

@@ -11,12 +11,12 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::{Bound, Range};
 use std::sync::{Arc, OnceLock};
 
-use super::ATTRIBUTE_NAMESPACE;
 use super::check::Kind;
 use super::dataset::Labelled;
 use super::iri;
 use super::term::{Iri, Literal, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple, write_node_id};
 use super::xsd;
+use super::{ATTRIBUTE_NAMESPACE, GraphSelection};
 use crate::algorithms::frozen::{HandleIndex, NONE};
 use crate::attrs::{Attrs, Value};
 use crate::bulk::{Content, Edge, text_order};
@@ -622,14 +622,18 @@ pub(crate) fn replace_content(g: &mut Graph, target: &Content) -> Result<()> {
 }
 
 /// The quads of the dataset a snapshot holds (see [`unfold_quads`]).
-pub(crate) fn snapshot_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
+pub(crate) fn snapshot_quads(snapshot: &Snapshot, selection: GraphSelection) -> Result<Vec<Quad>> {
     require_rdf_graph(snapshot.is_directed(), snapshot.is_multigraph())?;
-    unfold_quads(snapshot.state(), &snapshot.names())
+    unfold_quads(snapshot.state(), &snapshot.names(), selection)
 }
 
-/// The quads of the dataset a directed multigraph holds, in no particular order (without
-/// duplicates): the inverse of parsing, with annotations unfolded into blank reifiers.
-fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
+/// The inverse of parsing, with annotations unfolded into blank reifiers. Merging
+/// graphs can introduce duplicates; `Dataset::from_quads` removes them.
+fn unfold_quads(
+    state: &GraphState,
+    names: &NamesView,
+    selection: GraphSelection,
+) -> Result<Vec<Quad>> {
     let mut terms: HashMap<Handle, Term> = HashMap::with_capacity(state.node_count());
     let mut handles: Vec<Handle> = Vec::with_capacity(state.node_count());
     state.nodes.for_each(|h, _| handles.push(h as Handle));
@@ -662,7 +666,12 @@ fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
         mark_blanks(&term, &mut labels);
         terms.insert(h, term);
     }
-    let mut quads: Vec<Quad> = Vec::with_capacity(state.edge_count);
+    let whole = matches!(selection, GraphSelection::Dataset);
+    let mut quads: Vec<Quad> = if matches!(selection, GraphSelection::Selected(_)) {
+        Vec::new()
+    } else {
+        Vec::with_capacity(state.edge_count)
+    };
     let mut annotated: Vec<(Quad, Arc<Attrs>)> = Vec::new();
     let mut graphs: HashMap<String, Term> = HashMap::new();
     for &h in &handles {
@@ -709,16 +718,26 @@ fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
                         }
                     }),
                 };
-                let quad = Quad {
+                let selected = selection.contains(graph.as_ref());
+                if !selected && attrs.is_empty() {
+                    continue;
+                }
+                let mut quad = Quad {
                     subject: terms[&h].clone(),
                     predicate: Iri::unchecked(predicate.into()),
                     object: terms[&a.node].clone(),
                     graph,
                 };
+                // Reifier labels depend on the original graph name and all occupied labels.
                 if !attrs.is_empty() {
                     annotated.push((quad.clone(), attrs));
                 }
-                quads.push(quad);
+                if selected {
+                    if !whole {
+                        quad.graph = None;
+                    }
+                    quads.push(quad);
+                }
             }
         }
     }
@@ -726,14 +745,17 @@ fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
         cancel::poll_by(16);
         let (label, triples) =
             reifier(&quad, &attrs, |label| labels.contains(label)).map_err(invalid)?;
-        let subject = Term::blank_unchecked(label.clone());
+        labels.insert(label.clone());
+        if !selection.contains(quad.graph()) {
+            continue;
+        }
+        let subject = Term::blank_unchecked(label);
         quads.extend(triples.into_iter().map(|(predicate, object)| Quad {
             subject: subject.clone(),
             predicate,
             object,
-            graph: quad.graph.clone(),
+            graph: if whole { quad.graph.clone() } else { None },
         }));
-        labels.insert(label);
     }
     Ok(quads)
 }

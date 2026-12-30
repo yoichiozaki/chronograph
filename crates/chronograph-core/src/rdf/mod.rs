@@ -107,7 +107,7 @@ pub use canon::{
     DEFAULT_WORK_BASE, DEFAULT_WORK_PER_BLANK_NODE, HashAlgorithm, default_work_limit,
 };
 pub use dataset::{Canonical, CanonicalOptions, Dataset};
-pub use graphs::Graphs;
+pub use graphs::{GraphSelection, Graphs};
 pub use iri::Prefixes;
 pub use term::{
     BaseDirection, BlankNode, Iri, Literal, LiteralRef, MAX_NESTING, Quad, RDF,
@@ -541,7 +541,15 @@ pub fn append_dataset(graph: &mut Graph, document: Dataset, work_limit: Option<u
 /// The dataset a snapshot holds (annotations unfolded into blank reifiers). See the
 /// [module documentation](self) for what is rejected.
 pub fn to_dataset(snapshot: &Snapshot) -> Result<Dataset> {
-    Ok(Dataset::from_quads(mapping::snapshot_quads(snapshot)?))
+    to_dataset_graph(snapshot, GraphSelection::Dataset)
+}
+
+/// Like [`to_dataset`], optionally merging selected graphs into the default graph.
+/// Each annotation unfolds into a reifier in its original graph before merging.
+pub fn to_dataset_graph(snapshot: &Snapshot, graph: GraphSelection) -> Result<Dataset> {
+    Ok(Dataset::from_quads(mapping::snapshot_quads(
+        snapshot, graph,
+    )?))
 }
 
 /// The prefixes [`serialize`] uses by default: `rdf`, `rdfs`, `xsd`, `owl` and `attr`
@@ -567,12 +575,34 @@ pub fn write(dataset: &Dataset, format: Format, prefixes: &Prefixes) -> Result<S
     }
 }
 
+/// Like [`write`](fn@write), optionally merging selected graphs into the default graph.
+pub fn write_graph(
+    dataset: &Dataset,
+    format: Format,
+    prefixes: &Prefixes,
+    graph: GraphSelection,
+) -> Result<String> {
+    write(&dataset.select_graph(graph), format, prefixes)
+}
+
 /// Writes the RDF a snapshot holds ([`to_dataset`], then [`write`](fn@write)); `prefixes` extend
 /// [`default_prefixes`].
 pub fn serialize(snapshot: &Snapshot, format: Format, prefixes: &Prefixes) -> Result<String> {
-    if matches!(format, Format::NTriples | Format::NQuads) {
+    serialize_graph(snapshot, format, prefixes, GraphSelection::Dataset)
+}
+
+/// Like [`serialize`], with the graph selection of [`to_dataset_graph`].
+pub fn serialize_graph(
+    snapshot: &Snapshot,
+    format: Format,
+    prefixes: &Prefixes,
+    graph: GraphSelection,
+) -> Result<String> {
+    if matches!(graph, GraphSelection::Dataset)
+        && matches!(format, Format::NTriples | Format::NQuads)
+    {
         // Canonical lines need one sort, of the lines themselves.
-        let quads = mapping::snapshot_quads(snapshot)?;
+        let quads = mapping::snapshot_quads(snapshot, graph)?;
         if format == Format::NTriples
             && let Some(q) = quads.iter().find(|q| q.graph.is_some())
         {
@@ -583,7 +613,7 @@ pub fn serialize(snapshot: &Snapshot, format: Format, prefixes: &Prefixes) -> Re
         }
         return Ok(dataset::sorted_lines(quads.iter().map(Quad::to_nquads)));
     }
-    let dataset = to_dataset(snapshot)?;
+    let dataset = to_dataset_graph(snapshot, graph)?;
     let mut all = default_prefixes();
     for (p, ns) in prefixes.iter() {
         all.insert(p, ns)?;
@@ -593,7 +623,16 @@ pub fn serialize(snapshot: &Snapshot, format: Format, prefixes: &Prefixes) -> Re
 
 /// RDFC-1.0 canonicalization of the dataset a snapshot holds.
 pub fn canonicalize(snapshot: &Snapshot, options: &CanonicalOptions) -> Result<Canonical> {
-    to_dataset(snapshot)?.canonicalize(options)
+    canonicalize_graph(snapshot, options, GraphSelection::Dataset)
+}
+
+/// RDFC-1.0 canonicalization after the graph selection of [`to_dataset_graph`].
+pub fn canonicalize_graph(
+    snapshot: &Snapshot,
+    options: &CanonicalOptions,
+    graph: GraphSelection,
+) -> Result<Canonical> {
+    to_dataset_graph(snapshot, graph)?.canonicalize(options)
 }
 
 impl Error {

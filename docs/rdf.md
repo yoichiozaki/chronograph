@@ -103,6 +103,17 @@ graph, or an iterable of them for the union. Graph names are only part of
 keys, never nodes, unless they also occur in triples. A dataset is a set of quads, so an empty
 named graph is not represented (as in N-Quads).
 
+`rdf.serialize` and `rdf.canonicalize` keep the **whole dataset** when `graph` is omitted.
+Turtle, N-Triples and RDF/XML still refuse named graphs in that case. Pass `graph=None` for
+the default graph, `graph="urn:g"` for a named graph, `graph=[None, "urn:g"]` for both,
+or `graph="union"` for all graphs together. A missing graph is empty. The result is one
+default graph, with each triple once. Blank nodes shared across graphs stay shared.
+Annotations unfold into reifiers in their original graph before selection: selecting two graphs
+with the same annotated triple keeps both reifiers, but only one copy of the triple.
+For example, `rdf.serialize(s, "turtle", graph="urn:g")` writes just that graph.
+In Rust, `rdf::serialize_graph`, `rdf::write_graph`, `rdf::canonicalize_graph` and
+`Dataset::canonicalize_graph` take `GraphSelection::Dataset`, `Selected(graphs)` or `Union`.
+
 **Annotations and edge attributes.** RDF 1.2 annotations describe a triple through a reifier:
 `:s :p :o {| :source "A" |}` is `:s :p :o` plus `_:r rdf:reifies <<( :s :p :o )>>` and
 `_:r :source "A"`. Such a reifier is folded into the **attributes of the triple's edge** when all
@@ -625,14 +636,19 @@ assert rdf.canonicalize(compact, "jsonld", contexts=contexts) == rdf.canonicaliz
 ```
 
 The writer chooses terms according to the values they describe and leaves values explicit
-when the context cannot express them. A single value is written without an array where
+when the context cannot express them. Language maps hold only strings, not native numbers
+or booleans. If a prefix shadows an IRI and `@protected` terms prevent resetting the context,
+the writer raises `InvalidValueError` rather than returning a document with another meaning.
+A single value is written without an array where
 allowed. Set `compact_arrays=False` to keep arrays (`Some(false)` in Rust).
 Compaction does not restore the layout of the original document.
 In Rust, `jsonld::Options::context` selects compaction for `write` and `serialize`.
-`Options::compact(text, base)` instead expands and compacts a JSON-LD document directly,
-preserving information such as indexes that does not survive conversion to RDF.
-Set `compact_to_relative` to `Some(false)` to keep identifiers absolute rather than
-relativizing them against the base. The context, nesting and work limits apply as on input.
+`rdf.jsonld_expand(document)` and `rdf.jsonld_compact(document, context)` (Rust
+`Options::expand(text, base)` and `Options::compact(text, base)`) work directly on JSON-LD.
+They return JSON text and preserve blank node labels and `@index` values without making triples.
+Both accept `base`, `contexts` and `expand_context` as above. Compaction also accepts
+`compact_arrays` and `compact_to_relative` (set the latter to `False`, `Some(false)` in Rust,
+to keep identifiers absolute). The context, nesting and work limits apply as on input.
 
 By default, numbers keep their lexical forms as typed
 strings. A noncanonical `rdf:JSON` string keeps its explicit datatype so reading it back

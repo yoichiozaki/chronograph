@@ -303,6 +303,12 @@ export class Chronograph {
   rdfSerialize(snapshot, format = "turtle", options = {}) {
     return this.#request({ op: "rdf_serialize", snapshot, format }, options);
   }
+  jsonldExpand(data, options = {}) {
+    return this.#request({ op: "jsonld_expand", data }, options);
+  }
+  jsonldCompact(data, context, options = {}) {
+    return this.#request({ op: "jsonld_compact", data, context }, options);
+  }
   sparqlQuery(snapshot, query, params = {}, options = {}) {
     return this.#request({ op: "sparql_query", snapshot, query, params }, options);
   }
