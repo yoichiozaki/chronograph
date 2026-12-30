@@ -1,8 +1,8 @@
 //! What a SPARQL query has returned along a history: [`query_history`].
 
-use super::{StandingQuery, difference};
+use super::{StandingQuery, feed};
 use crate::rdf::Term;
-use crate::spans::{Follow, Moved, QueryHistory, along};
+use crate::spans::{Follow, QueryHistory, along};
 use crate::sparql::QueryOptions;
 use crate::{Result, Snapshot, UpdateMode, UpdatePolicy, VersionId};
 
@@ -58,18 +58,16 @@ impl Follow for StandingQuery {
 
     fn rows(&self) -> Vec<Row> {
         let version = &self.version;
-        let rows = difference(std::iter::empty(), version.answer.values(&version.query));
+        let rows = feed(std::iter::empty(), version.answer.values(&version.query));
         version.query.solutions(rows.added.into_iter()).rows
     }
 
-    fn next(&self, version: &Snapshot) -> Result<Moved<Self>> {
-        let next = self.at(version)?;
-        let changes = self.changes(&next)?;
-        Ok(Moved {
-            query: next,
-            added: changes.added.rows,
-            removed: changes.removed.rows,
-        })
+    fn at(&self, version: &Snapshot) -> Result<Self> {
+        self.at(version)
+    }
+
+    fn changes(&self, next: &Self) -> Result<(Vec<Row>, Vec<Row>)> {
+        self.changes(next).map(|c| (c.added.rows, c.removed.rows))
     }
 
     fn effort(&self) -> (UpdateMode, Option<&String>, u64) {

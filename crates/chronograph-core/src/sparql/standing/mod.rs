@@ -17,6 +17,7 @@ use super::store::{Store, term_of};
 use super::{Bindings, QueryOptions, QueryResult, Solutions, ast, parser};
 use crate::cancel;
 use crate::rdf::{Term, mapping::require_rdf_graph};
+use crate::spans::{difference, timeline};
 use crate::version::VersionMeta;
 use crate::{Error, Result, Snapshot, UpdateMode, UpdatePolicy, VersionId};
 use data::{Data, Edits};
@@ -293,27 +294,10 @@ struct Feed {
     removed: Vec<Values>,
 }
 
-fn difference(old: impl Iterator<Item = Values>, new: impl Iterator<Item = Values>) -> Feed {
-    let mut counts = BTreeMap::<Values, i64>::new();
-    for row in old {
-        cancel::poll();
-        *counts.entry(row).or_default() -= 1;
-    }
-    for row in new {
-        cancel::poll();
-        *counts.entry(row).or_default() += 1;
-    }
-    let mut feed = Feed::default();
-    for (row, n) in counts {
-        cancel::poll();
-        let side = if n < 0 {
-            &mut feed.removed
-        } else {
-            &mut feed.added
-        };
-        side.extend(std::iter::repeat_n(row, n.unsigned_abs() as usize));
-    }
-    feed
+fn feed(old: impl Iterator<Item = Values>, new: impl Iterator<Item = Values>) -> Feed {
+    let (old, new) = (cancel::collect(old), cancel::collect(new));
+    let (added, removed) = difference(old, new, Ord::cmp);
+    Feed { added, removed }
 }
 
 struct Version {
@@ -597,9 +581,9 @@ impl StandingQuery {
             Ok((answer, delta)) => {
                 let feed = if q.select.is_some() {
                     let rows = |insert| delta.values(insert).map(|v| q.project(v));
-                    difference(rows(false), rows(true))
+                    feed(rows(false), rows(true))
                 } else {
-                    difference(old.answer.values(q), answer.values(q))
+                    feed(old.answer.values(q), answer.values(q))
                 };
                 (answer, feed, old.budget)
             }
@@ -615,7 +599,7 @@ impl StandingQuery {
                 let mut store = Store::of_snapshot(target);
                 let (plan, dataset) = super::translate(&mut store, &q.ast, &q.bindings, false)?;
                 let answer = full(q, target, &mut stats, &mut store, &plan, dataset)?;
-                let feed = difference(old.answer.values(q), answer.values(q));
+                let feed = feed(old.answer.values(q), answer.values(q));
                 (answer, feed, (stats.work - start).max(4096))
             }
         };
@@ -666,18 +650,18 @@ impl StandingQuery {
                 "the SPARQL texts, parameters or options differ".into(),
             ));
         }
-        let feed;
+        let compared;
         let (added, removed) = if Weak::ptr_eq(&b.parent, &Arc::downgrade(a)) {
             (&b.feed.added, &b.feed.removed)
         } else if Weak::ptr_eq(&a.parent, &Arc::downgrade(b)) {
             (&a.feed.removed, &a.feed.added)
         } else {
-            feed = if a.snapshot.same_version(&b.snapshot) {
+            compared = if a.snapshot.same_version(&b.snapshot) {
                 Feed::default()
             } else {
-                difference(a.answer.values(&a.query), b.answer.values(&b.query))
+                feed(a.answer.values(&a.query), b.answer.values(&b.query))
             };
-            (&feed.added, &feed.removed)
+            (&compared.added, &compared.removed)
         };
         Ok(QueryChanges {
             version_id: b.snapshot.version_id(),
@@ -687,16 +671,9 @@ impl StandingQuery {
     }
 
     /// One change feed per version, each the same as or a descendant of the preceding one.
+    /// An error names the version at which it occurred ([`Error::AtVersion`]).
     pub fn timeline(&self, versions: &[Snapshot]) -> Result<Vec<QueryChanges>> {
-        let mut current = self.clone();
-        let mut out = Vec::with_capacity(versions.len());
-        for snapshot in versions {
-            cancel::poll();
-            let next = current.at(snapshot)?;
-            out.push(current.changes(&next)?);
-            current = next;
-        }
-        Ok(out)
+        timeline(self, versions, Self::at, Self::changes)
     }
 
     /// The original SPARQL text.

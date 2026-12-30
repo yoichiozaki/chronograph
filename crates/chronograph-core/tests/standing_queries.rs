@@ -2226,7 +2226,8 @@ fn assert_moves_to_the_error(base: &Snapshot, text: &str, edit: impl FnOnce(&mut
     }
     let history = query_history(&target, text, &no_params(), None);
     let got = history.map(|h| h.spans.len()).map_err(|e| e.to_string());
-    assert_eq!(got, Err(fresh), "{text}");
+    let named = format!("version {}: {fresh}", target.version_id());
+    assert_eq!(got, Err(named), "{text}");
 }
 
 #[test]
@@ -2344,15 +2345,16 @@ fn full_evaluations_count_their_work() {
     g.add_node("a").unwrap();
     g.add_edge("a", "a", 1).unwrap();
     let first = g.commit("");
+    g.set_node_attr("a", "k", 1).unwrap();
     let second = g.commit("");
     for (text, work) in [
         // The node; then for the predicate the node, the edge and the node behind it.
-        ("MATCH (n) WHERE (n)-->() RETURN n", 1 + 3),
-        ("MATCH (n) WHERE (n)-[*]->() RETURN n", 1 + 3),
-        ("MATCH (n) WHERE EXISTS { MATCH (m) } RETURN n", 1 + 1),
+        ("MATCH (n) WHERE (n)-->() RETURN n, n.k", 1 + 3),
+        ("MATCH (n) WHERE (n)-[*]->() RETURN n, n.k", 1 + 3),
+        ("MATCH (n) WHERE EXISTS { MATCH (m) } RETURN n, n.k", 1 + 1),
     ] {
         let sq = standing(&first, text, UpdatePolicy::Dynamic);
-        assert_eq!(rows(&sq), strs(&[&["a"]]));
+        assert_eq!(rows(&sq), [[Value::from("a"), Value::Null]]);
         let next = sq.at(&second).unwrap();
         assert_eq!(next.mode(), UpdateMode::Rebuild);
         assert_eq!((sq.stats().work, next.stats().work), (work, work), "{text}");
@@ -2367,6 +2369,7 @@ fn full_evaluations_count_their_work() {
     let sq = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
     assert!(!sq.is_maintained());
     assert_eq!(sq.stats().work, 2 + 1);
+    g.add_node("c").unwrap();
     assert_eq!(sq.at(&g.commit("")).unwrap().stats().work, 2 + 1);
 }
 
@@ -2936,4 +2939,86 @@ fn a_test_of_a_type_and_the_new_aggregates_follow_the_attributes_they_read() {
     assert_eq!(rows(&spread), [expected]);
     assert_fresh(&filter);
     assert_fresh(&spread);
+}
+
+/// What a query that is evaluated from scratch reads decides whether it is evaluated again.
+#[test]
+fn a_recomputed_query_keeps_its_result_while_nothing_changes_that_it_reads() {
+    let mut g = people(20);
+    let base = g.commit("");
+    g.set_node_attr("p3", "age", 7).unwrap();
+    let aged = g.commit("");
+    g.remove_edge("p3", "p4").unwrap();
+    let cut = g.commit("");
+    for text in [
+        "MATCH p = shortestPath((a:Person)-[:KNOWS*]->(b:Person)) WHERE a <> b RETURN a, b, length(p)",
+        "MATCH (a:Person) WHERE NOT EXISTS { MATCH (a)-[:KNOWS]->(b) } RETURN a",
+    ] {
+        for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+            let sq = standing(&base, text, policy);
+            assert!(!sq.is_maintained());
+            let same = sq.at(&aged).unwrap();
+            let stats = same.stats();
+            assert_eq!(same.mode(), UpdateMode::Incremental, "{text}: {stats:?}");
+            assert_eq!((stats.work, &stats.reason), (0, &None), "{text}");
+            assert!(!same.is_maintained());
+            let feed = sq.changes(&same).unwrap();
+            assert!(feed.added.is_empty() && feed.removed.is_empty());
+            assert_fresh(&same);
+            let moved = same.at(&cut).unwrap();
+            assert_eq!(moved.mode(), UpdateMode::Rebuild, "{text}");
+            assert_fresh(&moved);
+        }
+        let params = BTreeMap::new();
+        let history = query::query_history(&aged, text, &params, None).unwrap();
+        assert_eq!((history.stats.versions, history.stats.evaluated), (2, 1));
+    }
+}
+
+/// A page can end a query that has far more matches than anybody can wait for.
+#[test]
+fn a_query_with_too_many_matches_is_asked_as_a_fresh_one() {
+    let mut g = Graph::directed();
+    let name = |i: usize| format!("n{:02}", i % 16);
+    for i in 0..16 {
+        g.add_node(&name(i)).unwrap();
+    }
+    for (i, step) in (0..16).flat_map(|i| (1..4).map(move |step| (i, step))) {
+        g.add_edge(&name(i), &name(i + step), 1).unwrap();
+    }
+    let base = g.commit("");
+    g.remove_edge("n03", "n04").unwrap();
+    let cut = g.commit("");
+    for text in [
+        "MATCH (a)-[*]->(b) RETURN a, b LIMIT 1",
+        "UNWIND range(1, 3000) AS x UNWIND range(1, 3000) AS y RETURN x, y LIMIT 1",
+    ] {
+        let sq = standing(&base, text, UpdatePolicy::Dynamic);
+        assert!(!sq.is_maintained(), "{text}");
+        assert_fresh(&sq);
+        let next = sq.at(&cut).unwrap();
+        let reason = next.stats().reason.clone().unwrap_or_default();
+        assert!(reason.contains("1000000 units of work"), "{reason}");
+        assert_fresh(&next);
+    }
+}
+
+/// A snapshot keeps the dense adjacency that the first evaluation made for itself.
+#[test]
+fn the_work_of_an_evaluation_does_not_depend_on_an_earlier_one() {
+    let mut g = Graph::directed();
+    for i in 0..100 {
+        g.add_node_with_attrs(&format!("n{i:03}"), [("k", Value::from(i as i64))])
+            .unwrap();
+    }
+    for i in 0..99 {
+        g.add_edge(&format!("n{i:03}"), &format!("n{:03}", i + 1), 1)
+            .unwrap();
+    }
+    let s = g.commit("");
+    let text = "MATCH (a {k: 0})-[*]->(b) WHERE (b)<--() RETURN count(*)";
+    let work = || standing(&s, text, UpdatePolicy::Dynamic).stats().work;
+    let first = work();
+    assert!(first > 0);
+    assert_eq!((work(), work()), (first, first));
 }

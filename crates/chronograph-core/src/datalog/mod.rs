@@ -108,7 +108,7 @@ use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::rdf::Graphs;
-use crate::spans::{Follow, Moved, QueryHistory, along};
+use crate::spans::{Follow, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::VersionId;
 
@@ -942,17 +942,16 @@ impl Follow for Relation {
         self.index.rows_of(self.rel)
     }
 
-    fn next(&self, version: &Snapshot) -> Result<Moved<Self>> {
-        let index = self.index.at(version)?;
-        let [removed, added] = self.index.compared(&index)?.difference(self.rel);
-        Ok(Moved {
-            query: Self {
-                index,
-                rel: self.rel,
-            },
-            added,
-            removed,
+    fn at(&self, version: &Snapshot) -> Result<Self> {
+        Ok(Self {
+            index: self.index.at(version)?,
+            rel: self.rel,
         })
+    }
+
+    fn changes(&self, next: &Self) -> Result<(Vec<Self::Row>, Vec<Self::Row>)> {
+        let [removed, added] = self.index.compared(&next.index)?.difference(self.rel);
+        Ok((added, removed))
     }
 
     fn effort(&self) -> (UpdateMode, Option<&String>, u64) {

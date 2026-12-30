@@ -8,6 +8,8 @@ use crate::sparql::algebra::{self, Atom, CExpr, Member, Op, Over, PTerm, Step};
 use crate::sparql::eval::Dataset;
 use crate::sparql::store::{GraphSel, Store};
 
+const TOO_LARGE: &str = "more than 128 operators and pattern steps";
+
 /// Bit `m` means there can be a scan with the positions in `m` bound (S = 1, P = 2, O = 4).
 #[derive(Default)]
 struct Scans {
@@ -196,10 +198,11 @@ impl Reads {
 
     fn op(&mut self, op: &Op, g: &Scope, store: &Store, depth: usize, outer: bool) -> Try<()> {
         self.size += 1;
-        if depth > 24 || self.size > 128 {
-            return Err(Stop::reason(
-                "more than 24 nested or 128 total operators and pattern steps",
-            ));
+        if depth > 24 {
+            return Err(Stop::reason("more than 24 nested operators"));
+        }
+        if self.size > 128 {
+            return Err(Stop::reason(TOO_LARGE));
         }
         let d = depth + 1;
         match op {
@@ -208,7 +211,7 @@ impl Reads {
                 self.size += atoms.len();
                 self.degrees |= atoms.len() > 1;
                 if self.size > 128 {
-                    return Err(Stop::reason("more than 128 operators and pattern steps"));
+                    return Err(Stop::reason(TOO_LARGE));
                 }
                 for (i, atom) in atoms.iter().enumerate() {
                     // Without an outer binding, only another atom of this BGP can bind

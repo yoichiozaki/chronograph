@@ -1831,6 +1831,29 @@ pub(crate) fn combine(program: &Program<'_>, rows: Vec<Vec<V>>) -> Vec<Vec<V>> {
         .collect()
 }
 
+/// Runs a statement on the view that `make` gives, and once more on a dense one if the first is exhausted.
+/// Only the run that ends is counted and traced, so the counters do not depend on what the version has
+/// already. Returns the view of that run as well.
+pub(crate) fn on_a_view<'p, W: GraphView, T>(
+    program: &mut Program<'p>,
+    dense: bool,
+    mut make: impl FnMut(bool) -> W,
+    mut run: impl FnMut(&mut W, &Program<'p>) -> Result<T>,
+) -> (W, Result<T>) {
+    let mut view = make(dense);
+    let mut result = run(&mut view, program);
+    if result.is_err() && view.exhausted() {
+        drop(view);
+        program.work.set(0);
+        if let Some(trace) = &mut program.trace {
+            **trace = Default::default();
+        }
+        view = make(true);
+        result = run(&mut view, program);
+    }
+    (view, result)
+}
+
 /// Runs a read-only statement and reports the number of candidate nodes and edges examined.
 pub(crate) fn run_counted_with(
     snapshot: &Snapshot,
@@ -1840,14 +1863,13 @@ pub(crate) fn run_counted_with(
 ) -> Result<(QueryResult, u64)> {
     let mut program = plan(stmt, params)?;
     program.options = *options;
-    let kinds = program.kinds();
-    let view = StateView::of_version(snapshot, &kinds, program.traverses_all());
-    let mut rows = read(&program, &view, params);
-    snapshot.note_lists_read(view.lists_read());
-    if rows.is_err() && view.exhausted() {
-        let view = StateView::of_version(snapshot, &kinds, true);
-        rows = read(&program, &view, params);
-    }
+    let (kinds, dense) = (program.kinds(), program.traverses_all());
+    let make = |dense| StateView::of_version(snapshot, &kinds, dense);
+    let (_, rows) = on_a_view(&mut program, dense, make, |view, program| {
+        let rows = read(program, view, params);
+        snapshot.note_lists_read(view.lists_read());
+        rows
+    });
     let result = QueryResult {
         columns: std::mem::take(&mut program.columns),
         rows: rows?,

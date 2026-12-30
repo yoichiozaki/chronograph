@@ -228,7 +228,6 @@ use std::collections::BTreeMap;
 use crate::attrs::Value;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
-use view::GraphView as _;
 
 /// The result of [`query`]: column names and rows of values (nodes as IDs, edges as `[u, v]`
 /// lists, `Value::Null` for null).
@@ -408,13 +407,11 @@ pub fn execute_after_with<T, E: From<Error>>(
     if graph.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
         return Err(Error::RequiresSimpleGraph.into());
     }
-    let kinds = program.kinds();
-    let mut store = store::Store::new(graph, &kinds, program.traverses_all());
-    let mut results = update::run(&mut store, &program, params);
-    if results.is_err() && store.exhausted() {
-        store = store::Store::new(graph, &kinds, true);
-        results = update::run(&mut store, &program, params);
-    }
+    let (kinds, dense) = (program.kinds(), program.traverses_all());
+    let make = |dense| store::Store::new(graph, &kinds, dense);
+    let (store, results) = exec::on_a_view(&mut program, dense, make, |store, program| {
+        update::run(store, program, params)
+    });
     let results = results?;
     let rows = {
         let cx = eval::Cx {

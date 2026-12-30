@@ -91,8 +91,10 @@ are applied when the rows are read, by the caller or by what follows a `WITH`.
 
 **Recomputed.** Pattern predicates, `EXISTS` subqueries, `shortestPath`,
 `allShortestPaths` and pattern comprehensions make a query that standing queries do
-not maintain: it is evaluated from scratch on every version, `maintained` is `False`, and every
-`at` reports `mode == "rebuild"` with the construct in `stats["reason"]`. So is a query one of whose
+not maintain: it is evaluated from scratch on every version that has changed in something that it reads,
+`maintained` is `False`, and such an `at` reports `mode == "rebuild"` with the construct in
+`stats["reason"]`. If `changed_nodes` and `changed_edges` are both 0, `at` keeps the result
+(`"incremental"`, no `work`). Evaluated like that is also a query one of whose
 parts has more than 128 steps: the start of each pattern is one, and so is each hop from there (a
 relationship together with the node after it), each `UNWIND` and each `WITH`. [`cg.explain`](slow-queries.md) says the
 same of a query without running it: `maintained`, and the construct in `reason`. `OPTIONAL MATCH` often says the same as a subquery:
@@ -109,6 +111,13 @@ same = cg.standing_query(v1, "MATCH (a) OPTIONAL MATCH (a)-->(b) WITH a, b WHERE
 assert same.result == dead_ends.result and same.result.rows == (("Kyoto",),)
 assert same.at(v2).mode == "incremental" and same.at(v2).result == moved.result
 ```
+
+A standing query goes through every match, also where `query` stops at a page: `MATCH (a)-[*]->(b)
+RETURN a, b LIMIT 1` has far more trails than anybody can wait for. A full evaluation that takes more than
+`max(1,000,000, 64 × edge_count)` units of [work](#stats) is given up. The version is then evaluated
+as `query` does it, `maintained` is `False`, and the `reason` of the next rebuild says so. Every later
+version that has changed in what the query reads tries again. This bounds the standing state and not the
+query: use `max_rows` or a [time limit](python-api.md#stopping-long-calls) for that.
 
 ### Row limits
 
@@ -168,7 +177,8 @@ lineage (`LineageError` otherwise), like the other indexes. The result is identi
 | the same, `policy="dynamic"` | `"incremental"` |
 | the graph gets as many edges as a variable-length relationship needs at least (two or more, like `*2`), and a property in its pattern can raise an error | `"rebuild"` with that reason under both policies: `query` looks at none of the edges before |
 | an update whose work exceeds that of the last full evaluation in the query's history (at least 4,096 units) | `"rebuild"` with that reason |
-| a query that standing queries recompute | `"rebuild"` with the construct as the reason |
+| a query that standing queries recompute, or one with too many matches to go through, if something that it reads has changed | `"rebuild"` with that reason |
+| the same, if nothing has changed that it reads | `"incremental"` with the result from before |
 
 An update raises an error exactly when `query` raises one on the target (an overflow, a
 division by zero, a type error), with the same message, and the standing query is unchanged.
@@ -204,7 +214,8 @@ rows of `other`'s result that this one lacks) and `removed` (the rows this one h
   results, `O(r log r)`.
 
 `timeline(versions)` moves along `versions`, each the same as or a descendant of the one before
-(the first of this version), and returns one `QueryChanges` per version, from the version before:
+(the first of this version), and returns one `QueryChanges` per version, from the version before. An
+error names the version where it happened:
 
 ```python
 g.remove_edge("Osaka", "Kyoto")
@@ -253,7 +264,8 @@ assert history.stats["versions"] == 3 and history.stats["incremental"] == 2
   about twice the square root of their number are in memory. `stats` counts the `versions`, for how many of
   them the result was moved (`incremental`) or `evaluated` from scratch, and says the `reason` of the first
   such evaluation after the first version. A query that is not [maintained](#what-is-maintained) runs on every
-  version.
+  version that has changed in something that it reads.
+- An error of a later version than the first one names it: `version 1:2: limit exceeded: ...`.
 - `max_rows` applies to every version in the requested history separately, and those on which a step
   has more rows are [evaluated from scratch](#row-limits). The limit does not bound the total number of spans. If the query fails
   on one of the versions, the call raises its error.
@@ -334,7 +346,7 @@ add up both.
 | `delta_rows` | Matches that the stages lost on the previous version plus those they gained on the target. |
 | `added_rows`, `removed_rows` | Rows of the change feed from the previous version (of the page, for a paged query); a build counts its rows as added. |
 | `affected_groups` | Groups (aggregation or `DISTINCT`) whose row was evaluated again. |
-| `work` | Candidate nodes and edges the matcher examined, and seeds: in the update, and in the evaluation of a build or rebuild, also of a query that is evaluated from scratch on every version. The update budget is the `work` of the last full evaluation. |
+| `work` | Candidate nodes and edges the matcher examined, and seeds: in the update, and in the evaluation of a build or rebuild, also of a query that is evaluated from scratch. If that started over after it had read much of the graph, only what the second attempt examined counts. The update budget is the `work` of the last full evaluation. |
 | `copied_blocks` | Nodes of the persistent result (of every stage) copied or allocated by an update; every other node is shared with the previous version. 0 for builds and rebuilds. |
 
 ## Rust and WebAssembly

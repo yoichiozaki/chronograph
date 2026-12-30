@@ -846,7 +846,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
     /// last.
     fn next_link(&self, back: &Back, fixed: &Fixed) -> Option<(Link, Option<Place>)> {
         let view = self.cx.view;
-        let mut best: Option<((bool, usize), (Link, Option<Place>))> = None;
+        let mut best = None;
         for link in &back.links {
             let step = self.stage.step(link.t);
             let dir = step.rel.as_ref().expect("a relationship").pat.dir;
@@ -869,7 +869,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 Dir::Both => view.degree(v),
             };
             let cost = (link.trail, count);
-            if best.as_ref().is_none_or(|(least, _)| cost < *least) {
+            if best.is_none_or(|(least, _)| cost < least) {
                 best = Some((cost, (*link, Some(from))));
             }
         }

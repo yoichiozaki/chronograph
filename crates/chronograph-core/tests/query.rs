@@ -3447,7 +3447,7 @@ MATCH (a:Port) WHERE EXISTS { (a)-->(:Port) } OR a.pop = 0  [1 row]
     -->(:Port)  <- neighbors of a  [0 rows from 20]
 RETURN a.pop  [1 row]
 standing query: not maintained, the query uses a pattern predicate or an EXISTS subquery, which \
-standing queries evaluate from scratch on every version"
+standing queries evaluate from scratch"
     );
     // The reason is the one that the standing query itself gives, and `max_rows` is none.
     for text in [
@@ -3467,7 +3467,11 @@ standing queries evaluate from scratch on every version"
             let plan = explain_with(&snap, text, &none, &options).unwrap();
             let standing = StandingOptions::new().with_max_rows(max_rows);
             let first = StandingQuery::build_with(&snap, text, &none, standing).unwrap();
-            let next = first.at(&snap.branch().commit("next")).unwrap();
+            let mut later = snap.branch();
+            later
+                .add_node_with_attrs("later", [("label", Value::from("Port"))])
+                .unwrap();
+            let next = first.at(&later.commit("next")).unwrap();
             assert_eq!(plan.maintained, first.is_maintained(), "{text}");
             assert_eq!(plan.reason, next.stats().reason, "{text}");
         }
@@ -3512,7 +3516,7 @@ RETURN [r = (c)-->(d) WHERE d.pop > 0 | d.pop + 1] AS near
     (c)  <- c, bound before
     -->(d)  <- neighbors of c
 standing query: not maintained, the query uses a pattern comprehension, which standing queries \
-evaluate from scratch on every version"
+evaluate from scratch"
     );
     assert_eq!(plan.steps[0].steps[1].binds, ["b", "p"]);
     assert_eq!(plan.steps[2].steps[0].steps[1].binds, ["d", "r"]);

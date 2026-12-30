@@ -4,8 +4,10 @@ mod common;
 
 use std::collections::{BTreeMap, HashMap};
 
+use chronograph_core::rdf::{self, Format, ParseOptions};
 use chronograph_core::{
-    Error, Graph, QueryHistory, Snapshot, Value, VersionId, merge, query, query_history, sparql,
+    Error, Graph, QueryHistory, Snapshot, StandingOptions, StandingQuery, UpdatePolicy, Value,
+    VersionId, merge, query, query_history, sparql,
 };
 use common::{ONE_IN, Rng};
 
@@ -138,7 +140,7 @@ fn a_history_has_the_rows_of_every_version() {
                 .iter()
                 .any(|part| text.contains(part));
             assert!(
-                !recomputed || (stats.incremental == 0 && stats.reason.is_some()),
+                !recomputed || stats.reason.is_some() == (stats.evaluated > 1),
                 "{stats:?}"
             );
 
@@ -443,7 +445,9 @@ fn the_row_limit_applies_to_each_version_in_the_history() {
     let options = QueryOptions { max_rows: Some(1) };
     let history = |text, since| query_history_with(&tip, text, &none(), since, &options);
     let count = "MATCH (n) RETURN count(*)";
-    assert!(matches!(history(count, None), Err(Error::LimitExceeded(_))));
+    let error = history(count, None).unwrap_err();
+    assert!(matches!(&error, Error::AtVersion { source, .. }
+        if matches!(**source, Error::LimitExceeded(_))));
     let last = history(count, Some(tip.version_id())).unwrap();
     assert_eq!(last.stats.versions, 1);
     let page = history("MATCH (n) RETURN n LIMIT 1", None).unwrap();
@@ -464,7 +468,10 @@ fn errors_name_what_is_wrong() {
     let other = Graph::directed().commit("");
     let sibling = first.branch().commit("");
     let history = |since| query_history(&second, "MATCH (a) RETURN a.n + 1", &none(), since);
-    assert!(matches!(history(None), Err(Error::InvalidArgument(_))));
+    assert!(
+        matches!(history(None), Err(Error::AtVersion { version, source })
+        if version == second.version_id() && matches!(*source, Error::InvalidArgument(_)))
+    );
     let text = "MATCH (a) RETURN a";
     let history =
         |since: &Snapshot| query_history(&second, text, &none(), Some(since.version_id()));
@@ -476,4 +483,40 @@ fn errors_name_what_is_wrong() {
     ));
     let e = query_history(&second, "MATCH (a", &none(), None).unwrap_err();
     assert!(matches!(e, Error::QuerySyntax { .. }));
+}
+
+/// One of a hundred versions fails: which one?
+#[test]
+fn an_error_on_the_way_names_the_version() {
+    let mut g = Graph::new_multi(true);
+    let mut text = String::new();
+    let line: Vec<_> = ["urn:a", "urn:b", "urn:c"]
+        .iter()
+        .map(|id| {
+            text += &format!("<{id}> <urn:p> <{id}> .");
+            rdf::load_into(&mut g, &text, Format::TriG, &ParseOptions::default()).unwrap();
+            g.commit("")
+        })
+        .collect();
+    let (start, rest, tip) = (&line[0], &line[1..], &line[2]);
+    let cypher = query::QueryOptions { max_rows: Some(2) };
+    let sparql_options = sparql::QueryOptions {
+        max_solutions: Some(2),
+        ..Default::default()
+    };
+    let (text, triples) = ("MATCH (n) RETURN n", "SELECT ?s { ?s <urn:p> ?o }");
+    let options = StandingOptions::new().with_max_rows(Some(2));
+    let standing = StandingQuery::build_with(start, text, &none(), options).unwrap();
+    let triple_index =
+        sparql::StandingQuery::build_with(start, triples, &sparql_options, UpdatePolicy::Dynamic)
+            .unwrap();
+    for error in [
+        standing.timeline(rest).unwrap_err(),
+        triple_index.timeline(rest).unwrap_err(),
+        query::query_history_with(tip, text, &none(), None, &cypher).unwrap_err(),
+        sparql::query_history(tip, triples, &sparql_options, None).unwrap_err(),
+    ] {
+        let expected = format!("version {}: limit exceeded: ", tip.version_id());
+        assert!(error.to_string().starts_with(&expected), "{error}");
+    }
 }
