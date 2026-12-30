@@ -1032,12 +1032,16 @@ class Updates(unittest.TestCase):
         text = f"LOAD <{EX}d> ; INSERT DATA {{ <{EX}x> <{EX}p> 1 }}"
         silent = text.replace("LOAD", "LOAD SILENT")
         g = rdf.parse("", "nt").branch()
+
+        def giving(answer: Any) -> Callable[[str], Any]:
+            return lambda _: answer
+
         for data, offset in [((b"\xff", "nt"), 0), ((b"\xff\xfe\x00", "rdfxml"), 2)]:
             with self.subTest(data), self.assertRaises(cg.RdfSyntaxError) as caught:
-                sparql.update(g, text, load=lambda _, data=data: data)
+                sparql.update(g, text, load=giving(data))
             self.assertEqual(caught.exception.offset, offset)
             self.assertEqual(g.edge_count, 0)
-            result = sparql.update(g.commit().branch(), silent, load=lambda _, data=data: data)
+            result = sparql.update(g.commit().branch(), silent, load=giving(data))
             self.assertEqual((result.operations, result.deleted, result.inserted), (2, 0, 1))
         for wrong, error in [
             ((1, "nt"), TypeError),
@@ -1045,7 +1049,7 @@ class Updates(unittest.TestCase):
             ((b"\xff", "yaml"), cg.InvalidValueError),
         ]:
             with self.subTest(wrong), self.assertRaises(error):
-                sparql.update(g, silent, load=lambda _, wrong=wrong: wrong)
+                sparql.update(g, silent, load=giving(wrong))
             self.assertEqual(g.edge_count, 0)
 
     def test_the_caller_answers_service_in_updates(self) -> None:

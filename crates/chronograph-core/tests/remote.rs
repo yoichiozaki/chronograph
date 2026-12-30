@@ -1,5 +1,9 @@
 //! Replication over HTTP: a `RepositoryServer` on the loopback and `RemoteRepository` clients.
 
+#[path = "common/packs.rs"]
+#[allow(dead_code)]
+mod packs;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -395,7 +399,10 @@ fn a_full_server_answers_busy_and_clients_retry() {
 
 /// Sends raw bytes to the server and returns the status and body.
 fn raw(addr: SocketAddr, request: &[u8]) -> (u16, String) {
-    try_raw(addr, request).unwrap()
+    try_raw(addr, request).unwrap_or_else(|e| {
+        let begin = String::from_utf8_lossy(&request[..request.len().min(80)]);
+        panic!("{begin:?}: {e}")
+    })
 }
 
 fn try_raw(addr: SocketAddr, request: &[u8]) -> std::io::Result<(u16, String)> {
@@ -900,9 +907,7 @@ fn an_upload_of_a_commit_that_is_there_renews_its_age() {
     let origin = Repository::open(tmp.join("origin")).unwrap();
     origin.update_ref("main", None, Some(id)).unwrap();
     let hex = id.to_string();
-    let file = tmp.join("origin").join("objects");
-    let file = file.join(&hex[..2]).join(&hex[2..]);
-    let object = std::fs::read(&file).unwrap();
+    let object = packs::object(origin.path(), id).unwrap();
     let mut frame: Vec<u8> = (0..64)
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
@@ -914,10 +919,8 @@ fn an_upload_of_a_commit_that_is_there_renews_its_age() {
         .with_dry_run(true);
     let one = format!("PUT /objects/{id}");
     for (what, body) in [(one.as_str(), &object), ("POST /objects", &frame)] {
-        let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
         let old = SystemTime::now() - Duration::from_secs(7200);
-        handle.set_modified(old).unwrap();
-        drop(handle);
+        packs::set_time(origin.path(), id, old);
         assert_eq!(origin.gc(&hour).unwrap().recent, 0, "{what}");
         let head = format!("{what} HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len());
         let (status, answer) = raw(server.local_addr(), &[head.as_bytes(), body].concat());
@@ -1596,12 +1599,7 @@ fn large_objects_travel_after_the_server_agrees() {
             .unwrap();
     }
     let big = origin.publish("main", &g.commit("big"), None).unwrap();
-    let path = tmp
-        .join("origin")
-        .join("objects")
-        .join(&big.commit_id().to_string()[..2])
-        .join(&big.commit_id().to_string()[2..]);
-    let size = std::fs::metadata(path).unwrap().len();
+    let size = packs::object(origin.path(), big.commit_id()).unwrap().len();
     assert!(
         size >= 1 << 20,
         "the object should need 100-continue: {size} bytes"
@@ -1908,4 +1906,19 @@ fn servers_that_do_not_know_merges_can_be_read() {
     assert_eq!(copy.fetch(&remote, "main").unwrap(), merged);
     assert!(copy.contains(theirs));
     server.stop();
+}
+
+/// Runs this program again with a library that packs after every write (see `tests/repository.rs`).
+#[test]
+fn everything_holds_with_packs() {
+    const SWITCH: &str = "CHRONOGRAPH_TEST_PACKS";
+    if std::env::var_os(SWITCH).is_some() || !cfg!(debug_assertions) {
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(SWITCH, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
 }

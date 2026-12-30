@@ -111,6 +111,24 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the report as a JSON object, with the IDs of the commits deleted",
     )
+    pack = commands.add_parser(
+        "pack",
+        help="move the commits into few files",
+        description=(
+            "Move the commits of a repository that have files of their own into a pack, and join packs so that "
+            "their number stays small. Commit IDs and refs stay as they are, and long histories are read, copied "
+            "and collected much faster. The repository can be in use meanwhile."
+        ),
+    )
+    pack.add_argument("path", help="the repository directory")
+    pack.add_argument(
+        "--min-age",
+        type=float,
+        default=3600.0,
+        metavar="SECONDS",
+        help="leave commits that were stored less than this long ago as they are (default: %(default)g)",
+    )
+    pack.add_argument("--json", action="store_true", help="print the report as a JSON object")
     verify = commands.add_parser(
         "verify",
         help="check every commit that a ref reaches",
@@ -339,14 +357,27 @@ def _gc(args: argparse.Namespace) -> int:
     repo = cg.Repository(args.path)
     report = repo.gc(keep_commits=args.keep, min_age_seconds=args.min_age, dry_run=args.dry_run)
     if args.json:
-        fields = ("reachable", "recent", "removed", "freed_bytes", "temporary_files", "dry_run")
+        fields = ("reachable", "recent", "left_in_packs", "removed", "freed_bytes", "temporary_files", "dry_run")
         print(json.dumps({field: getattr(report, field) for field in fields}))
         return 0
+    left = f", {_count(report.left_in_packs, 'commit')} left in packs" if report.left_in_packs else ""
     deleted, kept = ("would delete", "would keep") if report.dry_run else ("deleted", "kept")
     print(
         f"{deleted} {_count(len(report.removed), 'commit')} ({_count(report.freed_bytes, 'byte')}) and "
         f"{_count(report.temporary_files, 'temporary file')}; {kept} "
-        f"{_count(report.reachable, 'reachable commit')} and {_count(report.recent, 'recent one')}"
+        f"{_count(report.reachable, 'reachable commit')} and {_count(report.recent, 'recent one')}{left}"
+    )
+    return 0
+
+
+def _pack(args: argparse.Namespace) -> int:
+    report = cg.Repository(args.path).pack(min_age_seconds=args.min_age)
+    if args.json:
+        print(json.dumps({field: getattr(report, field) for field in ("packed", "joined", "packs")}))
+        return 0
+    print(
+        f"packed {_count(report.packed, 'commit')} and joined {_count(report.joined, 'pack')}; "
+        f"{_count(report.packs, 'pack')} now"
     )
     return 0
 
@@ -361,13 +392,16 @@ def _verify(args: argparse.Namespace) -> int:
         repaired = repo.repair(_remote(args))
         report = repaired.left
         fields["mended"] = repaired.mended
-        lines += [f"mended {commit}" for commit in repaired.mended]
-    fields |= {field: getattr(report, field) for field in ("ok", "intact", "missing", "damaged", "refs")}
+        fields["mended_files"] = repaired.files
+        lines += [f"mended {name}" for name in (*repaired.mended, *repaired.files)]
+    fields |= {field: getattr(report, field) for field in ("ok", "intact", "missing", "damaged", "refs", "files")}
     lines += [f"missing {commit}" for commit in report.missing]
     lines += [f"damaged {commit} {why}" for commit, why in report.damaged.items()]
+    lines += [f"damaged {name} {why}" for name, why in report.files.items()]
     lines += [f"ref {name} {' '.join(commits)}" for name, commits in report.refs.items()]
+    files = f", {_count(len(report.files), 'damaged file')} besides" if report.files else ""
     lines.append(
-        f"{_count(report.intact, 'intact commit')}, {len(report.missing)} missing, {len(report.damaged)} damaged"
+        f"{_count(report.intact, 'intact commit')}, {len(report.missing)} missing, {len(report.damaged)} damaged{files}"
     )
     _print(_lines([json.dumps(fields)] if args.json else lines))
     return 0 if report.ok else 1
@@ -635,6 +669,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _with_files(args)
         if args.command in ("gc", "serve"):
             return _gc(args) if args.command == "gc" else _serve(args)
+        if args.command == "pack":
+            return _pack(args)
         if args.command in ("verify", "repair"):
             return _verify(args)
         if args.command in ("clone", "push", "fetch", "pull"):

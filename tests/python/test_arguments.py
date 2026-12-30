@@ -1077,6 +1077,10 @@ class Arguments(unittest.TestCase):
                     return rdf.parse_dataset(doc, "jsonld", **options)
                 if method == "canonicalize":
                     return rdf.canonicalize(doc, "jsonld", **options)
+                if method == "jsonld_expand":
+                    return rdf.jsonld_expand(doc, **options)
+                if method == "jsonld_compact":
+                    return rdf.jsonld_compact(doc, {}, **options)
                 graph = cg.Graph(multigraph=True)
                 getattr(rdf, method)(graph, doc, "jsonld", **options)
                 return rdf.quads(graph.commit())
@@ -1113,9 +1117,16 @@ class Arguments(unittest.TestCase):
             ),
             **{
                 (f"rdf.{method}", name): (jsonld(method, name), content)
-                for method in ("parse", "parse_dataset", "canonicalize", "append_into", "load_into")
+                for method in (
+                    *("parse", "parse_dataset", "canonicalize", "append_into", "load_into"),
+                    *("jsonld_expand", "jsonld_compact"),
+                )
                 for name, content in (("contexts", contexts), ("expand_context", definitions))
             },
+            ("rdf.jsonld_compact", "context"): (
+                lambda x: rdf.jsonld_compact('{"@id":"urn:s","urn:p":1,"urn:q":2}', x),
+                definitions,
+            ),
             ("shacl.Shapes", "contexts"): (
                 shapes("contexts"),
                 {url: {"@context": {k: v}} for url, (k, v) in zip(contexts, constraints.items(), strict=True)},

@@ -20,7 +20,7 @@ import threading
 import unittest
 from collections import Counter
 from collections.abc import Callable
-from typing import assert_type
+from typing import Any, assert_type
 
 import chronograph as cg
 from chronograph import rdf, sparql
@@ -322,11 +322,11 @@ class DatalogTest(unittest.TestCase):
     def test_facts_that_are_asked_for_have_the_values_of_attributes(self) -> None:
         g = cg.Graph()
         nan = math.copysign(math.nan, 1.0)
-        for node, value in {"z": 0.0, "m": -0.0, "n": nan, "i": 0, "b": False, "s": "0", "l": [0]}.items():
+        asked: dict[str, Any] = {"z": 0.0, "m": -0.0, "n": nan, "i": 0, "b": False, "s": "0", "l": [0]}
+        for node, value in asked.items():
             g.add_node(node, {"p": value})
         d = cg.datalog(g.commit(), "r(N, X) :- attr(N, _, X).")
         # Floats are equal if their bits are, and values of two types never are.
-        asked = {"z": 0.0, "m": -0.0, "n": nan, "i": 0, "b": False, "s": "0", "l": [0]}
         for node, value in asked.items():
             for other in asked:
                 self.assertEqual(d.contains("r", (other, value)), node == other, (other, value))
@@ -339,7 +339,7 @@ class DatalogTest(unittest.TestCase):
         with self.assertRaisesRegex(cg.LimitExceededError, "between -2\\*\\*63 and"):
             d.contains("r", ("i", [2**63]))
         with self.assertRaisesRegex(TypeError, "^facts do not contain None$"):
-            d.contains("r", ("i", None))
+            d.contains("r", ("i", None))  # type: ignore[arg-type]
         with self.assertRaisesRegex(TypeError, "^attribute values must be .* not bytes$"):
             d.contains("r", ("i", b"0"))
 

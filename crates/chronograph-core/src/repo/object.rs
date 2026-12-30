@@ -16,7 +16,7 @@ use crate::merge::{RULES, make_merge};
 use crate::sha256::{Sha256, hex};
 use crate::version::{VersionMeta, contained_until};
 
-const OBJECT_MAGIC: &[u8; 8] = b"CHRCOMIT";
+pub(super) const OBJECT_MAGIC: &[u8; 8] = b"CHRCOMIT";
 /// The format of the objects of roots and changes.
 const OBJECT_FORMAT: u16 = 1;
 /// The format of the objects of merges. Builds that know the first format alone refuse them.
@@ -430,6 +430,9 @@ pub(super) fn read_header(path: &Path) -> io::Result<Vec<u8>> {
         Ok(header)
     })
 }
+
+/// How many bytes at the start of an object are enough for [`links_in`], whatever its kind.
+pub(super) const LONGEST_HEADER: usize = HEADER_BYTES + ID_BYTES;
 
 /// The links of commit `id`, whose object begins with `header`.
 pub(super) fn links_in(id: CommitId, header: &[u8]) -> Result<Links> {

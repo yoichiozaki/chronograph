@@ -708,14 +708,14 @@ class Files(unittest.TestCase):
         both = (
             "(ours has 1, first at 4:3: unmapped_property 'note'; theirs has 1, first at 4:3: unmapped_property 'note')"
         )
-        cases = {
+        cases: dict[str, tuple[str, str, str | None, list[str]]] = {
             "theirs": (noted, renamed, "old", [f"{near} is as in theirs {both}"]),
             "ours": (renamed, noted, "old", [f"{near} is as in ours {both}"]),
             "anew": (aged, renamed, None, ["written anew: comments and layout are lost", f"{near} is lost {both}"]),
             # Git merges the lines, so nothing is lost.
             "lines": (noted, base.replace("}\n", "}\n\n").replace("{\n", '{\n  "age": "7",\n', 1), "new", []),
             # Only the base has it.
-            "gone": (*(t.replace('  "note": "old",\n', "") for t in (base, renamed)), None, []),
+            "gone": (base.replace('  "note": "old",\n', ""), renamed.replace('  "note": "old",\n', ""), None, []),
         }
         for name, (mine, other, note, messages) in cases.items():
             with self.subTest(name):

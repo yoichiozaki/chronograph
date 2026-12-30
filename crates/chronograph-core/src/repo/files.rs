@@ -51,7 +51,7 @@ fn temp_path(path: &Path) -> PathBuf {
 /// Creates a new temporary file next to `path`, trying other names while one is taken (by
 /// another writer, or a stale file); returns its path and the open file. A name that is taken is
 /// never touched.
-fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
+pub(super) fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
     let mut attempts = 0;
     loop {
         #[cfg(test)]
@@ -80,6 +80,16 @@ pub(super) fn transient(e: &io::Error) -> bool {
     } else {
         cfg!(target_vendor = "apple") && e.raw_os_error() == Some(EINVAL)
     }
+}
+
+/// Whether the error of the system says that the disk cannot give back what was written.
+pub(super) fn is_lost(raw_os_error: Option<i32>) -> bool {
+    let codes: &[i32] = if cfg!(windows) {
+        &[23, 1117, 1392] // ERROR_CRC, ERROR_IO_DEVICE, ERROR_FILE_CORRUPT
+    } else {
+        &[5] // EIO
+    };
+    raw_os_error.is_some_and(|code| codes.contains(&code))
 }
 
 /// How long the deletion of a file can take.
@@ -338,7 +348,7 @@ pub(super) fn sync_dir(dir: &Path) -> Result<()> {
 
 /// Waits until a file is on the disk. No test can see that. The unit tests, which commit thousands of
 /// times, go without it; those in `tests/` run the library as it is.
-fn flush(file: &fs::File) -> io::Result<()> {
+pub(super) fn flush(file: &fs::File) -> io::Result<()> {
     if cfg!(test) {
         return Ok(());
     }
@@ -713,6 +723,7 @@ mod tests {
     use super::*;
     use crate::graph::Graph;
     use std::cell::RefCell;
+    use std::io::BufRead;
 
     #[test]
     fn new_entries_are_synced_into_their_directories_in_order() {
@@ -1066,7 +1077,7 @@ mod tests {
         assert!((0..1000).all(|_| !unknown.is_over(None)));
     }
 
-    /// With this variable, the test below is the process that dies with the lock that it names.
+    /// With this variable, the test below is the process that is killed with the lock that it names.
     const LOCK_OF_THE_DEAD: &str = "CHRONOGRAPH_TEST_LOCK_OF_THE_DEAD";
 
     /// A process that is killed cannot remove its lock file. The next writer does, where the system tells
@@ -1076,19 +1087,27 @@ mod tests {
         if let Some(path) = std::env::var_os(LOCK_OF_THE_DEAD) {
             let lock = LockFile::acquire(path.into(), Duration::ZERO).unwrap();
             assert!(lock.is_some());
-            std::process::abort();
+            // (Past the harness, which keeps what `println` writes.)
+            std::io::stdout().write_all(b"\nlocked\n").unwrap();
+            std::io::stdout().flush().unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            panic!("nobody has killed this process");
         }
         let tmp = TempDir::new("killed");
         let (path, guard) = (tmp.0.join("main.lock"), tmp.0.join("main.lock.lock"));
         let die_with = |lock: &Path| {
             let name = "repo::files::tests::the_lock_of_a_process_that_was_killed_is_taken_over";
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name])
                 .env(LOCK_OF_THE_DEAD, lock)
-                .output()
+                .stdout(std::process::Stdio::piped())
+                .spawn()
                 .unwrap();
-            assert!(!child.status.success());
-            assert_eq!(lock.exists(), !cfg!(windows), "{child:?}");
+            let mut lines = io::BufReader::new(child.stdout.take().unwrap()).lines();
+            assert!(lines.any(|line| line.unwrap() == "locked"));
+            child.kill().unwrap();
+            assert!(!child.wait().unwrap().success());
+            assert_eq!(lock.exists(), !cfg!(windows));
         };
         let known = cfg!(windows) || place().is_some();
         // The second time, the one before has died while it removed the lock of another one.
