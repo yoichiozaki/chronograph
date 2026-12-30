@@ -72,7 +72,8 @@ in a plain object or a `Map`. Results are the same as for `call`.
 | `linearProgram(objective, constraints, options)` | Status and exact solution of the program (default: no constraints) |
 
 `exchange(text)` takes a whole request as JSON text and returns the response as JSON text, an error too, for a worker
-that passes both on between its engine and the page. The pages of this site do so.
+that passes both on between its engine and the page. The pages of this site do so. A string with an unpaired
+surrogate, which UTF-8 cannot hold, gets a `RequestError`.
 
 `memoryBytes` is the size of the module's memory.
 In Node.js:

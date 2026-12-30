@@ -96,11 +96,12 @@ function init(D, panel) {
   // Hash routes: #replay/<scenario>, #events/<id>, #risk, #annual, #history/<quarter index>, #plan, #plan/<project>, #families, #engine.
   function route(hash) {
     const [tab, arg] = hash.replace(/^#/, "").split("/");
+    const number = /^\d+$/.test(arg) ? Number(arg) : null;
     if (tab === "replay" && scenarios.some((s) => s.id === arg)) S.scenario = arg;
-    if (tab === "events" && arg != null && eventById.has(Number(arg))) {
-      views.events.open(Number(arg));
+    if (tab === "events" && eventById.has(number)) {
+      views.events.open(number);
     }
-    if (tab === "history" && arg != null && D.quarters[Number(arg)]) S.quarter = Number(arg);
+    if (tab === "history" && D.quarters[number]) S.quarter = number;
     if (tab === "plan") S.project = arg && D.plan.projects.some((p) => p.id === arg) ? arg : null;
     show(Object.hasOwn(views, tab) ? tab : "replay");
   }

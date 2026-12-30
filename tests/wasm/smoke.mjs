@@ -40,6 +40,20 @@ check("version and algorithm list", () => {
   assert.ok(v.algorithms.includes("pagerank"));
 });
 
+check("exchange refuses half a character, which UTF-8 cannot hold", () => {
+  const request = (id) => `{"op":"create","edits":[{"op":"add_node","id":"${id}"}]}`;
+  const handles = cg.call("handles");
+  for (const id of ["\ud800", "a\udc00", "\udc00\ud800"]) {
+    const { ok, error } = JSON.parse(cg.exchange(request(id)));
+    assert.deepEqual([ok, error?.name, error?.kind], [undefined, "RequestError", "InvalidValue"]);
+  }
+  assert.throws(() => cg.exchange({ op: "version" }), TypeError);
+  assert.deepEqual(cg.call("handles"), handles);
+  const { snapshot } = JSON.parse(cg.exchange(request("\u{1f600}"))).ok;
+  assert.equal(cg.content(snapshot).nodes[0].id, "\u{1f600}");
+  cg.release([snapshot]);
+});
+
 check("RDF, SPARQL, SHACL, Datalog and linear program shorthands", () => {
   const data = "<urn:a> <urn:p> <urn:b> .";
   const { snapshot } = cg.rdfParse(data, "turtle");
