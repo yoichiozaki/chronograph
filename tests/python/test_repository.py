@@ -2013,8 +2013,9 @@ class CheckedPushes(RepoTest):
             with clone.transaction("main", message=message) as g:
                 g.add_node(message)
         last = clone.checkout("main")
-        between = last.parent()
-        assert between is not None
+        parent = last.parent()
+        assert parent is not None
+        between = parent
         self.assertEqual(clone.push(remote, "main"), last.commit_id)
         self.assertEqual((asked, server()), (["base", "between"], None))
         self.assertEqual(origin.get_ref("main"), last.commit_id)
