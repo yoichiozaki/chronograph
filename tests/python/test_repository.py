@@ -19,6 +19,7 @@ import os
 import pathlib
 import pickle
 import random
+import re
 import shlex
 import signal
 import socket
@@ -1549,7 +1550,7 @@ class TlsProxy(socketserver.ThreadingTCPServer):
         self.breaks: list[str] = []
         #: How much of an answer passes until the connection breaks off without the end that TLS has.
         self.cut: int | None = None
-        #: Answers the first request of a connection, which then ends (see ``ask``).
+        #: Answers a request (see ``ask``) and says whether the connection takes another one.
         self.answer: Callable[[socket.socket, bytes], object] | None = None
         self.reached = threading.Event()
         self.over = threading.Event()
@@ -1604,21 +1605,23 @@ class TlsConnection(socketserver.BaseRequestHandler):
                 proxy.over.wait(60)
                 return
             if proxy.answer:
-                self.complete(client, sent)
-                proxy.answer(client, bytes(sent))
+                begin = 0
+                while (end := self.complete(client, sent, begin)) and proxy.answer(client, bytes(sent[begin:end])):
+                    begin = end
                 return
             with socket.create_connection(proxy.target) as server:
                 server.sendall(first)
                 self.pump(client, server, sent)
 
-    def complete(self, client: socket.socket, sent: bytearray) -> None:
-        """Reads the rest of a request."""
-        while b"\r\n\r\n" not in sent:
-            sent += client.recv(65536)
-        head = bytes(sent).partition(b"\r\n\r\n")[0]
-        length = int(head.lower().split(b"content-length: ")[1].split(b"\r\n")[0])
-        while len(sent) < len(head) + 4 + length:
-            sent += client.recv(65536)
+    def complete(self, client: socket.socket, sent: bytearray, begin: int) -> int:
+        """Reads the request that begins there and returns where it ends, or 0 if the client has gone."""
+        head = re.compile(rb"(?is).*?\r\nContent-Length: (\d+)\r\n.*?\r\n\r\n")
+        while not (found := head.match(sent, begin)) or len(sent) < found.end() + int(found[1]):
+            data = client.recv(65536)
+            if not data:
+                return 0
+            sent += data
+        return found.end() + int(found[1])
 
     def pump(self, client: socket.socket, server: socket.socket, sent: bytearray) -> None:
         """One thread for both directions: an SSLSocket is not for two of them."""
@@ -1659,6 +1662,166 @@ class TlsConnection(socketserver.BaseRequestHandler):
             if passed == self.server.cut:
                 return
             client.setblocking(False)
+
+
+class ReplicationModel:
+    """Three repositories, one of them behind a server with a check, and what must be in their refs after random
+    commits, merges, pushes, pulls, fetches, deletions, collections and packs."""
+
+    NAMES = ("main", "dev", "team/x", "team", "Main")
+
+    def __init__(self, root: pathlib.Path, seed: int) -> None:
+        self.rng = random.Random(seed)
+        self.repos = {name: cg.Repository.init(root / name) for name in ("a", "b", "server")}
+        self.refs: dict[str, dict[str, str]] = {name: {} for name in self.repos}
+        self.remotes: dict[str, cg.Repository | cg.RemoteRepository] = {}
+        self.parents: dict[str, list[str]] = {}
+        self.bad: set[str] = set()
+        self.asked: list[tuple[str, str | None, str]] = []
+        self.log: list[tuple[object, ...]] = []
+
+    def check(self, push: cg.Push) -> None:
+        new = push.pushed.commit_id
+        self.asked.append((push.name, None if push.held is None else push.held.commit_id, new))
+        if new in self.bad:
+            raise ValueError(f"bad {new}")
+
+    def history(self, commit: str) -> set[str]:
+        seen: set[str] = set()
+        todo = [commit]
+        while todo:
+            commit = todo.pop()
+            if commit not in seen:
+                seen.add(commit)
+                todo += self.parents[commit]
+        return seen
+
+    def in_the_way(self, repo: str, name: str) -> list[str]:
+        """The refs that cannot be there together with a new one of this name."""
+        return [
+            other
+            for other in self.refs[repo]
+            if other != name
+            and (other.lower() == name.lower() or other.startswith(f"{name}/") or name.startswith(f"{other}/"))
+        ]
+
+    def move(self, repo: str, name: str, new: str, checked: bool) -> tuple[type[Exception] | None, bool]:
+        """Moves a ref of the model: the error that this must be, and whether the check is asked."""
+        held = self.refs[repo].get(name)
+        if held == new:
+            return None, False
+        if held is not None and held not in self.history(new):
+            return cg.NotFastForwardError, False
+        if checked and new in self.bad:
+            return cg.PushRejectedError, True
+        if held is None and (others := self.in_the_way(repo, name)):
+            same = any(other.lower() == name.lower() for other in others)
+            return cg.InvalidValueError if same else cg.ChronographError, checked
+        self.refs[repo][name] = new
+        return None, checked
+
+    def expect(
+        self,
+        what: tuple[str, ...],
+        error: type[Exception] | None,
+        asked: list[tuple[str, str | None, str]],
+        call: Callable[[], object],
+    ) -> object:
+        self.asked.clear()
+        result: object = None
+        try:
+            result = call()
+        except cg.ChronographError as e:
+            result = e
+        self.log.append((*what, type(result).__name__))
+        fits = not isinstance(result, Exception) if error is None else isinstance(result, error)
+        assert fits, (error, result, self.log[-8:])
+        assert self.asked == asked, (self.asked, asked, self.log[-8:])
+        return result
+
+    def commit(self, name: str) -> None:
+        repo, refs, rng = self.repos[name], self.refs[name], self.rng
+        ref = rng.choice(self.NAMES[:3])
+        held = refs.get(ref)
+        if held is None and self.in_the_way(name, ref):
+            return
+        number = len(self.parents)
+        # What has been fetched can be merged, too.
+        others = [other for other in self.parents if held is not None and self.diverged(held, other) and other in repo]
+        if held is not None and others and rng.random() < 0.5:
+            other = rng.choice(others)
+            snapshot = cg.merge(repo.load(held), repo.load(other), f"merge {number}")
+            parents = [held, other]
+        else:
+            # A new ref often begins where another one is.
+            base = held or rng.choice([None, *refs.values()])
+            graph = cg.Graph() if base is None else repo.load(base).branch()
+            graph.add_node(f"node {number}")
+            snapshot = graph.commit(f"commit {number}")
+            parents = [] if base is None else [base]
+        new = repo.store(snapshot)
+        self.parents[new] = parents
+        if rng.random() < 0.25:
+            self.bad.add(new)
+        repo.update_ref(ref, new, expected=held)
+        refs[ref] = new
+
+    def diverged(self, a: str, b: str) -> bool:
+        """Whether two commits can be merged, with a common one and none that has the other."""
+        return a not in self.history(b) and b not in self.history(a) and bool(self.history(a) & self.history(b))
+
+    def step(self) -> None:
+        rng = self.rng
+        name, peer = rng.sample(["a", "b"], 2)
+        repo = self.repos[name]
+        how = rng.choice([*self.remotes, "peer"])
+        remote = self.repos[peer] if how == "peer" else self.remotes[how]
+        there = peer if how == "peer" else "server"
+        kind = rng.choices(
+            ["commit", "push", "pull", "fetch", "delete", "gc", "pack", "open"], [35, 25, 15, 10, 5, 4, 3, 3]
+        )[0]
+        ref = rng.choice(self.NAMES)
+        source = self.refs[name if kind == "push" else there]
+        if source and rng.random() < 0.9:
+            ref = rng.choice(sorted(source))
+        commit = source.get(ref)
+        what = (name, kind, how, ref)
+        anyone = rng.choice(list(self.repos))
+        if kind == "commit":
+            self.commit(name)
+        elif kind in ("push", "pull", "fetch"):
+
+            def call() -> object:
+                return getattr(repo, kind)(remote, ref)
+
+            if commit is None:
+                self.expect(what, cg.RefNotFoundError, [], call)
+                return
+            error, asked = None, False
+            to = there if kind == "push" else name
+            held = self.refs[to].get(ref)
+            if kind != "fetch":
+                error, asked = self.move(to, ref, commit, checked=kind == "push" and how.startswith("http"))
+            result = self.expect(what, error, [(ref, held, commit)] if asked else [], call)
+            if error is None:
+                assert result == commit
+                assert all(each in self.repos[to if kind == "push" else name] for each in self.history(commit))
+            if isinstance(result, cg.PushRejectedError):
+                assert (result.name, result.reason) == (ref, f"bad {commit}")
+        elif kind == "delete":
+            self.repos[anyone].update_ref(ref, None, expected=self.refs[anyone].pop(ref, None))
+        elif kind == "gc":
+            self.repos[anyone].gc(min_age_seconds=rng.choice([0, 0, 3600]))
+        elif kind == "pack":
+            self.repos[anyone].pack(min_age_seconds=0)
+        else:
+            self.repos[name] = cg.Repository(repo.path)
+
+    def compare(self) -> None:
+        for name, repo in self.repos.items():
+            assert repo.refs() == self.refs[name], (name, self.log[-8:])
+            for commit in self.refs[name].values():
+                assert all(each in repo for each in self.history(commit)), (name, self.log[-8:])
 
 
 class Https(RepoTest):
@@ -1756,7 +1919,7 @@ class Https(RepoTest):
             remote.refs()
             return remote
 
-        def fail() -> None:
+        def fail() -> object:
             raise KeyError("while the connection is on the stack")
 
         for tls in (False, True):
@@ -1814,12 +1977,117 @@ class Https(RepoTest):
                 remote.refs()
                 proxy.silent = "second"
                 with cg.cancellation() as token, ThreadPoolExecutor(1) as pool:
-                    pool.submit(lambda proxy=proxy, token=token: (proxy.reached.wait(60), token.cancel()))
+
+                    def stop(proxy: TlsProxy = proxy, token: cg.CancellationToken = token) -> None:
+                        proxy.reached.wait(60)
+                        token.cancel()
+
+                    pool.submit(stop)
                     with self.assertRaises(cg.ComputationCancelledError):
                         remote.refs()
                 proxy.silent = ""
                 self.assertEqual(remote.refs(), self.origin.refs())
                 self.assertEqual(proxy.connections, 2)
+
+    def test_what_a_push_says_is_true(self) -> None:
+        """Through a proxy that breaks off at random places, while others push on top."""
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                self.push_and_break(tls, random.Random(969 + tls), 20)
+
+    def push_and_break(self, tls: bool, rng: random.Random, pushes: int) -> None:
+        bad: set[str] = set()
+
+        def check(push: cg.Push) -> None:
+            if push.pushed.commit_id in bad:
+                raise ValueError("bad")
+
+        def answer(client: socket.socket, request: bytes) -> bool:
+            stage = "whole"
+            if rng.random() < 0.45:
+                stage = rng.choice(["before", "no answer", "part", "reset", "on top"])
+            stages.add(stage)
+            if stage == "before":
+                return False
+            reply = proxy.ask(request).replace(b"Connection: close", b"Connection: keep-alive", 1)
+            if stage == "on top" and request.startswith(b"POST /refs") and b" 200 " in reply[:20]:
+                with cg.Repository(self.origin.path).transaction("main", message="other") as g:
+                    g.add_node(f"other {rng.random()}")
+            if stage in ("no answer", "on top"):
+                return False
+            client.sendall(reply[: rng.randrange(len(reply))] if stage == "part" else reply)
+            if stage == "reset":
+                client.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0)
+                )
+            return stage == "whole"
+
+        stages: set[str] = set()
+        outcomes: set[tuple[str, bool]] = set()
+        proxy = self.proxy(tls=tls)
+        with self.origin.serve(check=check) as server:
+            proxy.target = server.address
+            proxy.answer = answer
+            remote = self.remote(proxy, timeout=20)
+            direct = cg.RemoteRepository(server.url)
+            clone = cg.Repository.clone_from(direct, self.root / f"clone {tls}")
+            for i in range(pushes):
+                tip = clone.fetch(direct, "main")
+                if rng.random() < 0.2:
+                    tip = clone.log(tip, limit=3)[-1].commit_id  # an old one: the push diverges
+                g = clone.load(tip).branch()
+                g.add_node(f"mine {tls} {i}")
+                mine = clone.store(g.commit("mine"))
+                clone.update_ref("main", mine, expected=clone.get_ref("main"))
+                if rng.random() < 0.2:
+                    bad.add(mine)
+                try:
+                    said = clone.push(remote, "main")
+                except cg.ChronographError as error:
+                    outcome, said = type(error).__name__, ""
+                else:
+                    outcome = "pushed"
+                now = self.origin.get_ref("main")
+                assert now is not None
+                there = mine in self.origin and self.origin.is_ancestor(mine, now)
+                with self.subTest(i=i, outcome=outcome):
+                    if outcome == "pushed":
+                        self.assertEqual((said, there), (mine, True))
+                    elif outcome in ("NotFastForwardError", "PushRejectedError"):
+                        self.assertFalse(there)
+                    else:
+                        self.assertEqual(outcome, "RepositoryError")
+                outcomes.add((outcome, there))
+        self.assertEqual(stages, {"whole", "before", "no answer", "part", "reset", "on top"})
+        self.assertLessEqual({("pushed", True), ("NotFastForwardError", False), ("PushRejectedError", False)}, outcomes)
+
+    def test_random_replication_follows_a_model(self) -> None:
+        seen: set[tuple[object, ...]] = set()
+        for seed in range(3):
+            with self.subTest(seed=seed):
+                root = self.root / f"model {seed}"
+                root.mkdir()
+                model = ReplicationModel(root, seed)
+                with model.repos["server"].serve(check=model.check) as server:
+                    proxy = self.proxy()
+                    proxy.target = server.address
+                    model.remotes = {
+                        "http": cg.RemoteRepository(server.url),
+                        "https": self.remote(proxy),
+                        "directory": model.repos["server"],
+                    }
+                    for i in range(150):
+                        model.step()
+                        if i % 10 == 9:
+                            model.compare()
+                    clone = cg.Repository.clone_from(model.remotes["https"], root / "clone")
+                    self.assertEqual(clone.refs(), model.refs["server"])
+                self.assertTrue(any(len(parents) == 2 for parents in model.parents.values()))
+                seen.update((kind, how, result) for _, kind, how, _, result in model.log)
+        for how in ("http", "https", "directory", "peer"):
+            for kind in ("push", "pull"):
+                self.assertLessEqual({(kind, how, "str"), (kind, how, "NotFastForwardError")}, seen)
+        self.assertLessEqual({("push", how, "PushRejectedError") for how in ("http", "https")}, seen)
 
     def test_errors_have_the_number_of_the_system(self) -> None:
         with socket.create_server(("127.0.0.1", 0)) as listener:
