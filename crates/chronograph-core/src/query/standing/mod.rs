@@ -30,7 +30,8 @@
 //!
 //! A standing query goes through every match, also where a query stops at its `LIMIT`. A full evaluation
 //! that takes more than `max(1,000,000, 64 × edges)` units of work is given up: the version is evaluated as
-//! a fresh query, with that reason, and the next one tries again.
+//! a fresh query, with that reason, and the next one tries again. (What subqueries examine counts for that only if the
+//! query has a `LIMIT`: without one, a fresh query examines the same.)
 //!
 //! With a [`StandingOptions::max_rows`] limit, the state also has the number of complete rows of
 //! every step. A fresh query gives at most as many, so while none is above the limit it cannot
@@ -546,6 +547,17 @@ fn maintained(
     Ok(state)
 }
 
+/// What `stop` means if one of `programs` has done all the work that it may: its subqueries end with an error then. Counts
+/// what they have done since `work` was told.
+fn out_of_work(stop: Stop, programs: &[&Program<'_>], work: &mut Work) -> Stop {
+    let is_spent = programs.iter().any(|program| program.is_spent());
+    work.done += programs.iter().map(|p| p.work.take()).sum::<u64>();
+    match stop {
+        Stop::Fail(_) if is_spent => Stop::Budget,
+        stop => stop,
+    }
+}
+
 /// The rows of a fresh query on `snapshot`, as values, and its matching work.
 fn fresh(query: &Compiled, snapshot: &Snapshot) -> Result<(Arc<[Values]>, u64)> {
     let ticker = Ticker::new();
@@ -580,6 +592,16 @@ fn over_the_limit(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> 
     Ok((Data::Recomputed { rows, reason }, work))
 }
 
+/// The most work of a full evaluation of `program` on `snapshot`, and the most of its subqueries: without a
+/// `LIMIT` a query runs all of them as well, and what they match is not kept.
+fn bound(program: &Program<'_>, snapshot: &Snapshot) -> (u64, u64) {
+    let bound = (snapshot.edge_count() as u64)
+        .saturating_mul(64)
+        .max(MIN_BOUND);
+    let subqueries = if program.has_limit() { bound } else { u64::MAX };
+    (bound, subqueries)
+}
+
 /// A full evaluation of `query` on `snapshot`: maintained if possible, otherwise from scratch
 /// with the reason. Returns the data and the matching work. `program` is the query planned for this version, if
 /// somebody has begun with that.
@@ -601,17 +623,17 @@ fn evaluate(
             &own
         }
     };
-    // (What an update has done that gave up is counted.)
+    let (bound, subqueries) = bound(program, snapshot);
     program.work.set(0);
-    let bound = (snapshot.edge_count() as u64)
-        .saturating_mul(64)
-        .max(MIN_BOUND);
+    program.allowed.set(subqueries);
     let mut work = Work {
         done: 0,
         budget: bound,
         seeds: 0,
+        whole: program.has_limit(),
     };
-    match maintained(query, program, snapshot, &mut work) {
+    let state = maintained(query, program, snapshot, &mut work);
+    match state.map_err(|stop| out_of_work(stop, &[program], &mut work)) {
         Ok(state) => Ok((Data::Maintained(state), work.done)),
         Err(Stop::Rows) => {
             let (data, more) = over_the_limit(query, snapshot)?;
@@ -930,8 +952,15 @@ impl StandingQuery {
             done: 0,
             budget,
             seeds: 0,
+            whole: true,
         };
-        let moved = self.moved(old, program, target, changed, &mut work, stats);
+        // (Each version has its own answers of the subqueries that are the same for all rows.)
+        let asks = program.subs.iter().any(Option::is_some);
+        let earlier = asks.then(|| inner.query.plan(&old.answers)).transpose()?;
+        let programs = [earlier.as_ref().unwrap_or(program), program];
+        programs.iter().for_each(|p| p.allowed.set(budget));
+        let moved = self.moved(old, programs, target, changed, &mut work, stats);
+        let moved = moved.map_err(|stop| out_of_work(stop, &programs, &mut work));
         stats.work += work.done;
         stats.seeds += work.seeds;
         let (state, delta) = moved?;
@@ -979,17 +1008,18 @@ impl StandingQuery {
 
     /// The state `old` moved to `target`, and the rows of the result that it lost and gained:
     /// stage by stage, each with the rows that the one before lost and gained and with the
-    /// changed elements.
+    /// changed elements. `programs` are the query planned for the two versions.
     fn moved(
         &self,
         old: &State,
-        program: &Program<'_>,
+        programs: [&Program<'_>; 2],
         target: &Snapshot,
         changed: &Changed,
         work: &mut Work,
         stats: &mut StandingStats,
     ) -> std::result::Result<(State, Delta), Stop> {
         let (source, query) = (&self.inner.snapshot, &self.inner.query);
+        let program = programs[1];
         let kinds = program.kinds_for_all(target);
         let names = target.names();
         let (before, after) = (source.with_lookups(&kinds), target.with_lookups(&kinds));
@@ -997,10 +1027,6 @@ impl StandingQuery {
             HandleView::new(source, &before, &names),
             HandleView::new(target, &after, &names),
         ];
-        // (Each version has its own answers of the subqueries that are the same for all rows.)
-        let asks = program.subs.iter().any(Option::is_some);
-        let earlier = asks.then(|| query.plan(&old.answers)).transpose()?;
-        let programs = [earlier.as_ref().unwrap_or(program), program];
         let [old_cx, new_cx] = [0, 1].map(|i| Cx {
             view: &views[i],
             params: &query.params,

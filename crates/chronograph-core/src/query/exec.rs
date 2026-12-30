@@ -193,6 +193,8 @@ pub(crate) struct Program<'q> {
     pub(crate) recent: Recent,
     /// How many candidate nodes and edges its matchers examined.
     pub(crate) work: Cell<u64>,
+    /// How many they may, before they end with an error.
+    pub(crate) allowed: Cell<u64>,
     /// What each step does, if the statement is explained.
     pub(crate) trace: Option<Box<Trace>>,
     /// The answers of the subqueries that take nothing from outside, if they are kept: the program
@@ -201,6 +203,17 @@ pub(crate) struct Program<'q> {
 }
 
 impl Program<'_> {
+    /// Whether its matchers have examined more than they may.
+    pub(crate) fn is_spent(&self) -> bool {
+        self.work.get() > self.allowed.get()
+    }
+
+    /// Whether a clause takes only so many rows, so that a run can end long before it has seen all matches.
+    pub(crate) fn has_limit(&self) -> bool {
+        let mut ops = self.parts.iter().flat_map(|plan| &plan.ops);
+        ops.any(|op| matches!(op, Op::Project(p) if p.page.1.is_some()))
+    }
+
     /// The answer that is kept of subquery `k`.
     pub(crate) fn kept_answer(&self, k: usize) -> Option<V> {
         self.kept.as_ref()?[k].get().cloned()
@@ -892,6 +905,7 @@ pub(crate) fn plan<'q>(
         lists: Arc::new(Lists::new(stmt.lists, params)),
         recent: Recent::new(stmt.lists),
         work: Cell::new(0),
+        allowed: Cell::new(u64::MAX),
         trace: None,
         kept: None,
     })

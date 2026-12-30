@@ -134,7 +134,8 @@ A standing query goes through every match, also where `query` stops at a page: `
 RETURN a, b LIMIT 1` has far more trails than anybody can wait for. A full evaluation that takes more than
 `max(1,000,000, 64 × edge_count)` units of [work](#stats) is given up. The version is then evaluated
 as `query` does it, `maintained` is `False`, and the `reason` of the next rebuild says so. Every later
-version that has changed in what the query reads tries again. This bounds the standing state and not the
+version that has changed in what the query reads tries again. The work in subqueries counts for this only if the query has a
+`LIMIT`: without one `query` does all of it, too, and what a subquery matches is not kept. This bounds the standing state and not the
 query: use `max_rows` or a [time limit](python-api.md#stopping-long-calls) for that.
 
 ### Row limits

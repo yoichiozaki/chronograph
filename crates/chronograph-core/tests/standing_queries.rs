@@ -3627,6 +3627,58 @@ fn a_query_with_too_many_matches_is_asked_as_a_fresh_one() {
     }
 }
 
+/// A subquery ends as soon as the standing query has done all the work that it may, and not only when it has found
+/// everything. Without a `LIMIT`, `query` runs the same subqueries, so they are no reason to give up.
+#[test]
+fn a_subquery_is_given_up_only_where_a_page_would_spare_it() {
+    // A node alone, and six that all lead to each other, with more trails than anybody can wait for.
+    let mut g = Graph::directed();
+    let name = |i: usize| format!("n{i:03}");
+    g.add_nodes((0..7).map(name)).unwrap();
+    let alone = g.commit("");
+    for (a, b) in (1..7).flat_map(|a| (1..7).map(move |b| (a, b))) {
+        if a != b {
+            g.add_edge(&name(a), &name(b), 1).unwrap();
+        }
+    }
+    let all = g.commit("");
+    for text in [
+        "MATCH (n) RETURN n, COUNT { (n)-[*]->() } AS trails LIMIT 1",
+        "MATCH (n) WHERE COUNT { (n)-[*]->() } % 2 = 0 RETURN n LIMIT 1",
+        "MATCH (n) WITH n ORDER BY id(n) LIMIT 1 RETURN n, COUNT { (n)-[*]->() } AS k",
+    ] {
+        let few = !text.contains("WITH");
+        let built = standing(&all, text, UpdatePolicy::Dynamic);
+        let moved = standing(&alone, text, UpdatePolicy::Dynamic)
+            .at(&all)
+            .unwrap();
+        for sq in [&built, &moved] {
+            assert_fresh(sq);
+            assert_eq!(sq.is_maintained(), !few, "{text}");
+            assert!(sq.stats().work < 2_100_000, "{text}: {:?}", sq.stats());
+        }
+    }
+    // Four neighbors each, and so 5,460 trails from every node.
+    let mut g = Graph::directed();
+    g.add_nodes((0..100).map(name)).unwrap();
+    for (i, step) in (0..100).flat_map(|i| [1, 7, 31, 77].map(|step| (i, step))) {
+        g.add_edge(&name(i), &name((i + step) % 100), 1).unwrap();
+    }
+    for text in [
+        "MATCH (p) RETURN p, COUNT { (p)-[*1..6]->() } AS n",
+        "MATCH (p) WHERE COUNT { (p)-[*1..6]->() } > 5000 RETURN count(p) AS n",
+    ] {
+        let sq = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
+        assert!(sq.stats().work > 1_000_000, "{:?}", sq.stats());
+        assert!(sq.is_maintained(), "{text}");
+        g.add_node("one more").unwrap();
+        let next = sq.at(&g.commit("")).unwrap();
+        assert_eq!(next.mode(), UpdateMode::Incremental);
+        assert!(next.stats().work < 20, "{:?}", next.stats());
+        g.remove_node("one more").unwrap();
+    }
+}
+
 /// A snapshot keeps the dense adjacency that the first evaluation made for itself.
 #[test]
 fn the_work_of_an_evaluation_does_not_depend_on_an_earlier_one() {

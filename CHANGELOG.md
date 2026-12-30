@@ -1372,7 +1372,7 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Standing Cypher queries watch for what is missing**: `WHERE NOT (a)-[:PAID_BY]->()`, `EXISTS { ... }`, `COUNT { ... } > 3` and pattern
   comprehensions follow the changes, where every version was evaluated from scratch. An update asks a subquery again only for the
   nodes that a change leads to ([guide](docs/standing-queries.md#what-is-maintained), #977). An answer that is the same for all rows is found once for
-  each version.
+  each version, and a subquery ends as soon as the standing query has done all the work that it may.
 - **Subqueries of Cypher**: `COUNT { ... } >= 3` stops at the third match, and like `EXISTS` raises no error of a match that it does not need.
   `EXISTS { ... }` and `COUNT { ... }` take several queries with `UNION`. A subquery is searched from the variable that it takes from outside, also if a
   condition compares with that (`COUNT { (q)-[:KNOWS]->(p) WHERE q.age > p.age }`). A pattern that leads to a null ends at once. A Datalog index

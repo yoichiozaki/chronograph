@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::eval::{Cx, Scope};
-use super::exec::Row;
+use super::exec::{Program, Row};
 use super::explain::Trace;
 use super::links::{Consecutive, Links, Part, Trail};
 use super::lists::List;
@@ -423,6 +423,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         row: &Row,
         frames: &mut Vec<Frame<'a, G>>,
     ) -> Result<()> {
+        self.check()?;
         let view = self.cx.view;
         let untyped = match &self.plan.steps[i] {
             Step::Start { access, .. } => access.lacks_types(view),
@@ -643,12 +644,16 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         let edges = self.cx.view.between(v, end, rel.dir).into_iter().flatten();
         let edges = edges.filter(|e| only.is_none_or(|o| o == *e));
         let edges: Vec<Neighbor> = edges.map(|e| (end, e)).collect();
-        self.check_exhausted()?;
+        self.check()?;
         Ok(Box::new(edges.into_iter()))
     }
 
-    /// Ends the statement, which starts over on another view, if it has read too much.
-    fn check_exhausted(&self) -> Result<()> {
+    /// Ends the statement if it has read too much without an index, to start over on another view, or if it has done
+    /// all the work that it may.
+    fn check(&self) -> Result<()> {
+        if self.cx.program.is_some_and(Program::is_spent) {
+            return Err(err("this takes more work than allowed"));
+        }
         match self.cx.view.exhausted() {
             None => Ok(()),
             Some(lack) => Err(err(format!("too much was read without {lack:?}"))),
@@ -674,7 +679,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             Some((few, _)) => Box::new(few.into_iter()),
             None => self.cx.view.walk(v, rel.dir),
         };
-        self.check_exhausted()?;
+        self.check()?;
         Ok(neighbors)
     }
 
@@ -780,7 +785,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 self.count_candidate(i);
                 if self.is_untyped(i) {
                     self.cx.view.note_untyped(1);
-                    self.check_exhausted()?;
+                    self.check()?;
                 }
             } else {
                 self.count();

@@ -657,8 +657,8 @@ MUTATIONS = [
     Mutation(
         "an update forgets that rows have asked a subquery whose answer is the same for all",
         STANDING_API,
-        "        let earlier = asks.then(|| query.plan(&old.answers)).transpose()?;\n",
-        "        let earlier = asks.then(|| query.plan(&[])).transpose()?;\n",
+        "        let earlier = asks.then(|| inner.query.plan(&old.answers)).transpose()?;\n",
+        "        let earlier = asks.then(|| inner.query.plan(&[])).transpose()?;\n",
         "a_subquery_without_outer_variables_is_asked_once",
         target="standing_queries",
     ),

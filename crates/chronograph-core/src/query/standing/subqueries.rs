@@ -395,6 +395,8 @@ impl Walk<'_, '_> {
 struct Marks<'s, 'v> {
     cx: [&'s View<'v>; 2],
     work: &'s mut Work,
+    /// The most that an evaluation of the second version from scratch does in subqueries.
+    most: u64,
     nodes: HashSet<u32>,
     edges: HashSet<(u32, u32)>,
     /// Those of them that an expression can have taken from the list of another subquery.
@@ -413,6 +415,7 @@ pub(crate) fn mark(
 ) -> Res<Option<Changed>> {
     let program: &Program<'_> = cx[0].program.expect("a planned query");
     let limited = program.options.max_rows.is_some();
+    let most = super::bound(program, target).1;
     let subs = program.subs.iter().enumerate();
     let asked: Vec<Asked> = subs
         .filter_map(|(k, sub)| Some((k, sub.as_ref()?)))
@@ -429,6 +432,7 @@ pub(crate) fn mark(
         let mut marks = Marks {
             cx,
             work: &mut *work,
+            most,
             nodes: HashSet::new(),
             edges: HashSet::new(),
             loose: Default::default(),
@@ -621,8 +625,15 @@ impl Marks<'_, '_> {
             return Ok(());
         };
         let slots = Slots::default();
+        let program = after.program.expect("a planned query");
+        let allowed = program.allowed.replace(self.most);
         let new = exec::answer(after, asked.kind, asked.k, &Scope::new(&[], &slots));
-        self.work.kept(after);
+        if program.is_spent() {
+            return Err(Stop::Budget);
+        }
+        program.allowed.set(allowed);
+        // (An evaluation from scratch goes on with the answer, so the budget is not for that.)
+        self.work.add_beside(program.work.take());
         if self.is_another(&Ok(old), &new, changed) {
             return Err(Stop::Everywhere(
                 "the answer of a subquery that is the same for all rows has changed",

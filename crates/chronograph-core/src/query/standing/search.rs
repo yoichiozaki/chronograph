@@ -149,13 +149,13 @@ pub(crate) struct Work {
     pub(crate) budget: u64,
     /// Seeds the delta queries started from.
     pub(crate) seeds: u64,
+    /// Whether the budget is also for what subqueries examine.
+    pub(crate) whole: bool,
 }
 
 impl Work {
-    /// Counts what the subqueries of `cx` have examined for an answer that the program of a version keeps. An
-    /// evaluation from scratch does not have to find it again, so the budget is not for that.
-    pub(crate) fn kept(&mut self, cx: &Cx<'_, HandleView<'_>>) {
-        let units = cx.program.map_or(0, |program| program.work.take());
+    /// Counts `units` that the budget is not for.
+    pub(crate) fn add_beside(&mut self, units: u64) {
         self.done += units;
         self.budget = self.budget.saturating_add(units);
     }
@@ -173,7 +173,18 @@ impl Work {
     /// Counts what the subqueries of `cx` have examined since they were counted last.
     #[inline]
     pub(crate) fn subqueries(&mut self, cx: &Cx<'_, HandleView<'_>>) -> Res<()> {
-        self.add(cx.program.map_or(0, |program| program.work.take()))
+        let Some(program) = cx.program else {
+            return Ok(());
+        };
+        let units = program.work.take();
+        if !self.whole {
+            self.add_beside(units);
+        } else if units > 0 {
+            self.add(units)?;
+            // (A subquery ends by itself when it has done what is left.)
+            program.allowed.set(self.budget - self.done);
+        }
+        Ok(())
     }
 }
 
