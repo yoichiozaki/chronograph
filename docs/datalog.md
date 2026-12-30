@@ -200,9 +200,20 @@ The program is split into strata in dependency order. A stratum is a relation de
 facts, one non-recursive relation, a set of mutually recursive relations, or one aggregate
 literal, whose groups live in a hidden relation. Each rule is compiled to a join plan: every
 atom is read through an index on the columns bound before it (each relation keeps a primary
-index and the column orders its plans need), the atom with the most bound columns is joined
-next (a snapshot relation on ties), and filters (negated atoms, comparisons, tests, aggregates)
-run as soon as their variables are bound.
+index and the column orders its plans need), and filters (negated atoms, comparisons, tests,
+aggregates) run as soon as their variables are bound.
+
+The order of the atoms follows the sizes of the relations. A full evaluation plans the rules of a
+stratum when everything they read from earlier strata is there, and counts, in one pass over each
+relation, the facts that fit the constants of an atom and the different values of its variables. An atom
+whose columns are all bound comes first, then the one with the fewest facts to expect for a binding, among
+those that share a variable with what is bound; the others multiply what is there and wait. The order
+in which you write the atoms decides only between equals. A relation of the stratum itself is not known yet;
+it counts as large as the largest relation that the stratum reads. Values that are spread
+unevenly can still mislead a plan. An update keeps the plans of the last full evaluation, and a rebuild plans
+again; the rule sets of the [reasoner](ontology.md) have fixed plans. The order changes the
+work, never the facts, their order or the explanations.
+
 Recursive strata are evaluated semi-naively: every round joins only the facts derived by the
 previous round with the others, and a fact's **rank** is the round that first derived it.
 
@@ -404,13 +415,18 @@ assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [
 ## Costs and limits
 
 - A fresh evaluation costs the derivations its join plans enumerate, as in any semi-naive
-  engine; `max_facts` (derived facts, one per aggregate group included; 10,000,000 by default)
+  engine, and one pass over the relations that a join reads, for [their sizes](#evaluation), which `work`
+  does not count; `max_facts` (derived facts, one per aggregate group included; 10,000,000 by default)
   and `max_work` (work units; 1,000,000,000 by default) bound it, and exceeding either raises
   `LimitExceededError` (Rust `Error::LimitExceeded`). Distinct facts count as they are
   collected, not just when a relation or a recursive round is complete. In an update,
   changes can cancel out. If the new keys collected for counts or aggregate groups would
   exceed the remaining fact limit, the index rebuilds to check the actual result. An update
   that would exceed `max_work` also rebuilds, and the rebuild may raise.
+- `work` is exact: the same program, version and history cost the same number of units every time and on every
+  machine, and `max_work` is compared with it. But it depends on the join plans, and a later version of the
+  library may plan otherwise, so a program that comes close to `max_work` today may exceed it then, or
+  stay far below. Leave room, and do not write numbers of units into tests.
 - An update costs the derivations it gains or loses, the checks of the facts that lost one, and
   the rederivation and insertion of facts, plus `O(log n)` tree nodes copied per fact written.
   It is cheap when a change touches few derivations, such as inserting or deleting a few arcs of

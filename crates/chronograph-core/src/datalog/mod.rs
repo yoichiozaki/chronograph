@@ -96,10 +96,12 @@ mod demand;
 mod edb;
 mod eval;
 mod forecast;
+mod plan;
 mod syntax;
 mod term;
 pub(crate) mod tree;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -133,7 +135,8 @@ pub struct DatalogOptions {
     /// [`Error::LimitExceeded`].
     pub max_facts: u64,
     /// Work units (tuples read, facts written) one evaluation may spend; more raise
-    /// [`Error::LimitExceeded`]. An update that would exceed it rebuilds instead.
+    /// [`Error::LimitExceeded`]. An update that would exceed it rebuilds instead. The number of units is
+    /// exact, but it depends on the join plans, which may change with a version of the library.
     pub max_work: u64,
 }
 
@@ -341,27 +344,26 @@ impl fmt::Debug for Datalog {
     }
 }
 
+/// Evaluates a program from scratch; the program comes back with the plans for the snapshot.
 fn fresh(
-    prog: &Program,
+    prog: Arc<Program>,
     snapshot: &Snapshot,
     options: DatalogOptions,
-) -> Result<(Store, Counters)> {
+) -> Result<(Arc<Program>, Store, Counters)> {
     let mut c = Counters::default();
-    let mut env = Env {
-        prog,
-        limits: Limits {
-            max_facts: options.max_facts,
-            max_work: options.max_work,
-            forecast: None,
-        },
-        c: &mut c,
+    let limits = Limits {
+        max_facts: options.max_facts,
+        max_work: options.max_work,
+        forecast: None,
     };
-    match eval::evaluate(&mut env, snapshot) {
-        Ok(store) => Ok((store, c)),
-        Err(Stop::Fail(e)) => Err(e),
-        Err(Stop::Full) => Err(eval::too_many_values()),
+    let (planned, store) = match eval::evaluate(&prog, limits, &mut c, snapshot) {
+        Ok((Cow::Owned(planned), store)) => (Some(Arc::new(planned)), store),
+        Ok((Cow::Borrowed(_), store)) => (None, store),
+        Err(Stop::Fail(e)) => return Err(e),
+        Err(Stop::Full) => return Err(eval::too_many_values()),
         Err(Stop::Rebuild(_)) => unreachable!("a full evaluation is no update"),
-    }
+    };
+    Ok((planned.unwrap_or(prog), store, c))
 }
 
 impl Datalog {
@@ -395,8 +397,7 @@ impl Datalog {
         program: Program,
         options: DatalogOptions,
     ) -> Result<Self> {
-        let program = Arc::new(program);
-        let (store, c) = fresh(&program, snapshot, options)?;
+        let (program, store, c) = fresh(Arc::new(program), snapshot, options)?;
         let mut stats = DatalogStats::new(UpdateMode::Build);
         stats.add(&c);
         let full = Evaluation::new(&c, store.sizes(&program));
@@ -414,15 +415,15 @@ impl Datalog {
 
     fn rebuild(&self, target: &Snapshot, mut stats: DatalogStats, reason: String) -> Result<Self> {
         let inner = &self.inner;
-        let (store, c) = fresh(&inner.program, target, inner.options)?;
+        let (program, store, c) = fresh(inner.program.clone(), target, inner.options)?;
         stats.mode = UpdateMode::Rebuild;
         stats.reason = Some(reason);
         stats.add(&c);
         stats.copied_blocks = 0;
-        let full = Evaluation::new(&c, store.sizes(&inner.program));
+        let full = Evaluation::new(&c, store.sizes(&program));
         Ok(Datalog {
             inner: Arc::new(Inner {
-                program: inner.program.clone(),
+                program,
                 snapshot: target.clone(),
                 options: inner.options,
                 store,
@@ -495,15 +496,12 @@ impl Datalog {
             return self.rebuild(target, stats, reason);
         }
         let mut c = Counters::default();
-        let mut env = Env {
-            prog,
-            limits: Limits {
-                max_facts: inner.options.max_facts,
-                max_work: inner.options.max_work,
-                forecast: Some(forecast),
-            },
-            c: &mut c,
+        let limits = Limits {
+            max_facts: inner.options.max_facts,
+            max_work: inner.options.max_work,
+            forecast: Some(forecast),
         };
+        let mut env = Env::new(prog, limits, &mut c);
         match eval::update(&mut env, &inner.store, &deleted, &inserted) {
             Ok(store) => {
                 stats.add(&c);

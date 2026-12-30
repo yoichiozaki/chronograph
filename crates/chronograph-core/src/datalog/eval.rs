@@ -20,7 +20,8 @@ use super::compile::{
     StratumKind,
 };
 use super::edb::{self, Cell, TermFact};
-use super::forecast::{Allowance, Deletions, Forecast, Losses, Sizes};
+use super::forecast::{self, Allowance, Deletions, Forecast, Losses};
+use super::plan::{Sizes, plan_stratum};
 use super::syntax::{AggFn, BinOp, CmpOp, Func, TestFn};
 use super::term::{Dict, Full, Id, Term, UNDEFINED};
 use super::tree::Tree;
@@ -52,22 +53,29 @@ impl Rel {
 
     /// Builds a relation from `metas.len()` sorted, distinct tuples (flat) and their payloads.
     fn from_sorted(info: &RelInfo, tuples: &[Id], metas: Vec<u64>) -> Self {
-        let ar = info.arity;
-        let n = metas.len();
-        let facts = Tree::from_sorted(ar, tuples, metas);
-        let mut alt = Vec::with_capacity(info.indexes.len().saturating_sub(1));
+        let mut rel = Rel {
+            facts: Tree::from_sorted(info.arity, tuples, metas),
+            alt: Vec::with_capacity(info.indexes.len() - 1),
+        };
+        rel.add_indexes(info);
+        rel
+    }
+
+    /// Builds the indexes of `info` that are not there yet.
+    fn add_indexes(&mut self, info: &RelInfo) {
+        let (n, ar) = (self.len(), info.arity);
         let mut key = Vec::with_capacity(ar);
-        for order in &info.indexes[1..] {
+        for order in &info.indexes[1 + self.alt.len()..] {
             cancel::poll_by(n);
             let mut flat = Vec::with_capacity(n * ar);
-            for i in 0..n {
-                permute(order, &tuples[i * ar..(i + 1) * ar], &mut key);
+            self.facts.scan(&[], &mut |t, _| {
+                permute(order, t, &mut key);
                 flat.extend_from_slice(&key);
-            }
+                true
+            });
             let flat = sort_tuples(ar, flat);
-            alt.push(Tree::from_sorted(ar, &flat, vec![(); n]));
+            self.alt.push(Tree::from_sorted(ar, &flat, vec![(); n]));
         }
-        Rel { facts, alt }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -165,7 +173,7 @@ impl Store {
             .sum()
     }
 
-    pub(crate) fn sizes(&self, prog: &Program) -> Sizes {
+    pub(crate) fn sizes(&self, prog: &Program) -> forecast::Sizes {
         let (mut recursive, mut others) = (0, 0);
         for s in &prog.strata {
             match s.kind {
@@ -173,7 +181,7 @@ impl Store {
                 _ => others += stratum_size(self, s),
             }
         }
-        Sizes {
+        forecast::Sizes {
             facts: self.rels.iter().map(|r| r.len() as u64).sum(),
             recursive,
             others,
@@ -506,6 +514,7 @@ impl<'a> Ctx<'a> {
                 index,
                 prefix,
                 rest,
+                ..
             } = step
             else {
                 if !self.holds(step, b)? {
@@ -783,7 +792,11 @@ pub(crate) struct Env<'a> {
     pub(crate) c: &'a mut Counters,
 }
 
-impl Env<'_> {
+impl<'a> Env<'a> {
+    pub(crate) fn new(prog: &'a Program, limits: Limits, c: &'a mut Counters) -> Self {
+        Env { prog, limits, c }
+    }
+
     fn ctx<'b>(&'b mut self, old: &'b [Rel], new: &'b [Rel], dict: &'b mut Dict) -> Ctx<'b> {
         Ctx {
             prog: self.prog,
@@ -807,17 +820,39 @@ fn stratum_size(store: &Store, stratum: &Stratum) -> u64 {
         .sum()
 }
 
-/// Evaluates the program on `s` from scratch.
-pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
-    let prog = env.prog;
+/// Evaluates the program on `s` from scratch. The program comes back with the plans that this has
+/// used, for the updates.
+pub(crate) fn evaluate<'p>(
+    prog: &'p Program,
+    limits: Limits,
+    c: &mut Counters,
+    s: &Snapshot,
+) -> R<(Cow<'p, Program>, Store)> {
+    let (mut prog, mut sizes) = if prog.fixed {
+        (Cow::Borrowed(prog), None)
+    } else {
+        let sizes = Sizes::new(prog, false);
+        (Cow::Owned(prog.unplanned()), Some(sizes))
+    };
     let mut store = Store {
         dict: Dict::new(&prog.consts)?,
         rels: prog.rels.iter().map(Rel::new).collect(),
         next_rank: 0,
     };
-    load(env, s, &mut store)?;
+    load(&mut Env::new(&prog, limits, c), s, &mut store)?;
+    if let Some(sizes) = &mut sizes {
+        for (_, r) in &prog.builtins {
+            sizes.measure(*r, &store.rels[*r].facts);
+        }
+    }
     let mut done = 0u64;
-    for stratum in &prog.strata {
+    for i in 0..prog.strata.len() {
+        if let (Some(sizes), Cow::Owned(prog)) = (&mut sizes, &mut prog) {
+            plan_stratum(prog, i, sizes);
+        }
+        let env = &mut Env::new(&prog, limits, c);
+        let stratum = &prog.strata[i];
+        add_indexes(env, &mut store, stratum)?;
         match stratum.kind {
             StratumKind::Static => {
                 let r = stratum.rels[0];
@@ -838,9 +873,14 @@ pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
             StratumKind::Aggregate(a) => fresh_aggregate(env, &mut store, a, done)?,
         }
         done += stratum_size(&store, stratum);
-        limit_facts(env.limits, done)?;
+        limit_facts(limits, done)?;
+        if let Some(sizes) = &mut sizes {
+            for r in &stratum.rels {
+                sizes.measure(*r, &store.rels[*r].facts);
+            }
+        }
     }
-    env.c.inserted = done;
+    c.inserted = done;
     let mut uses = vec![0u64; store.dict.bound()];
     for r in &store.rels {
         r.facts.scan(&[], &mut |t, _| {
@@ -851,7 +891,23 @@ pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
         });
     }
     store.dict.settle_all(&uses);
-    Ok(store)
+    Ok((prog, store))
+}
+
+/// Builds the indexes that the plans of a stratum read. They cost what they do for a relation that has
+/// them from the start.
+fn add_indexes(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum) -> R<()> {
+    let prog = env.prog;
+    for &r in stratum.reads.iter().chain(&stratum.rels) {
+        let (info, rel) = (&prog.rels[r], &mut store.rels[r]);
+        let missing = info.indexes.len() - 1 - rel.alt.len();
+        let kind = info.stratum.map(|s| prog.strata[s].kind);
+        if matches!(kind, None | Some(StratumKind::Count)) {
+            charge(env.c, env.limits, (rel.len() * missing) as u64)?;
+        }
+        rel.add_indexes(info);
+    }
+    Ok(())
 }
 
 /// Loads the snapshot relations of `s`.

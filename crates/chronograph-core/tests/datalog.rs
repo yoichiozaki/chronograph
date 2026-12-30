@@ -2769,17 +2769,61 @@ fn an_index_that_began_empty_knows_what_its_facts_cost() {
 }
 
 #[test]
+fn joins_follow_the_sizes_of_what_they_read() {
+    // 3,200 nodes in 16 groups, and a circle of arcs. All pairs of a group are 640,000, the arcs 3,200.
+    let n = 3_200usize;
+    let group = |i: usize| i64::try_from(i * 7 % 16).unwrap();
+    let mut g = Graph::directed();
+    for i in 0..n {
+        let node = format!("n{i:04}");
+        g.add_node(&node).unwrap();
+        g.set_node_attr(&node, "k", group(i)).unwrap();
+    }
+    g.add_edges((0..n).map(|i| (format!("n{i:04}"), format!("n{:04}", (i * 5 + 16) % n), 1)))
+        .unwrap();
+    let s = g.commit("");
+    let expected: BTreeSet<Vec<Term>> = (0..n)
+        .map(|i| (i, (i * 5 + 16) % n))
+        .filter(|(i, j)| group(*i) == group(*j))
+        .map(|(i, j)| vec![format!("n{i:04}").into(), format!("n{j:04}").into()])
+        .collect();
+    assert!(!expected.is_empty());
+    let atoms = ["edge(X, Y)", "attr(X, \"k\", K)", "attr(Y, \"k\", K)"];
+    for order in [[0, 1, 2], [0, 2, 1], [1, 2, 0], [2, 0, 1]] {
+        let body = order.map(|i| atoms[i]).join(", ");
+        let d = dynamic(&s, &format!("p(X, Y) :- {body}."));
+        assert!(d.stats().work < 40_000, "{body}: {:?}", d.stats());
+        let found = d.relation("p").unwrap();
+        assert_eq!(found, expected.iter().cloned().collect::<Vec<_>>());
+        // The premises stand in the order of the rule, whatever is looked up first.
+        let steps = d.explain("p", &found[0]).unwrap().unwrap();
+        let StepKind::Rule { premises, .. } = &steps[0].kind else {
+            panic!("{steps:?}")
+        };
+        let premises: Vec<&str> = premises.iter().map(|i| &*steps[*i].relation).collect();
+        let written: Vec<&str> = order
+            .iter()
+            .map(|i| atoms[*i].split('(').next().unwrap())
+            .collect();
+        assert_eq!(premises, written);
+    }
+}
+
+#[test]
 fn an_arc_that_comes_and_goes_does_not_make_full_evaluations_dear() {
-    // The arc to the hub closes no loop, but an update reads the 3,000 arcs from there to see that.
+    // The arc to the hub closes no loop, but an update reads the 3,000 arcs from there to see that: on
+    // average, a node has fewer arcs from it than to it.
     let program = "tc(X, Y) :- edge(X, Y, 1).  tc(X, Z) :- tc(X, Y), edge(Y, Z, 1).
                    loop(X) :- edge(X, Y, 2), edge(Y, Z, 2), edge(Z, X, 2).";
     let mut g = Graph::directed();
     add_paths(&mut g, 0..100, 20);
-    g.add_nodes(["start", "hub"]).unwrap();
+    g.add_nodes(["start", "hub", "sink"]).unwrap();
+    g.add_edge("start", "sink", 2).unwrap();
     for i in 0..3_000 {
         let end = format!("end{i:04}");
         g.add_node(&end).unwrap();
         g.add_edge("hub", &end, 2).unwrap();
+        g.add_edge(&end, "sink", 2).unwrap();
     }
     let mut d = dynamic(&g.commit("paths and a hub"), program);
     for _ in 0..60 {
@@ -2799,13 +2843,19 @@ fn an_arc_that_comes_and_goes_does_not_make_full_evaluations_dear() {
 #[test]
 fn an_update_stops_when_it_reads_a_relation_for_every_change_in_vain() {
     // No node has both an arc of weight 1 and one of weight 2, so a full evaluation reads the arcs of
-    // weight 1 once and is done. An update begins with an arc of weight 3, which is connected to
-    // neither of the others, and reads all of them for each.
+    // weight 1 once, which are the fewest, and is done. An update begins with an arc of weight 3, which
+    // is connected to neither of the others, and reads all of them for each.
     let body = "edge(X, Y, 1), edge(X, _, 2), edge(Z, _, 3)";
     let mut g = Graph::directed();
     add_paths(&mut g, 0..150, 20);
     g.add_nodes(["a", "b", "c"]).unwrap();
     g.add_edges([("a", "b", 2), ("b", "c", 3)]).unwrap();
+    for i in 0..3_500 {
+        let other = format!("other{i:04}");
+        g.add_node(&other).unwrap();
+        g.add_edges([(other.as_str(), "a", 2), (&other, "b", 3)])
+            .unwrap();
+    }
     let nodes: Vec<String> = (0..100).map(|i| format!("z{i:03}")).collect();
     g.add_nodes(nodes.iter().map(String::as_str)).unwrap();
     let base = g.commit("base");
@@ -2843,11 +2893,18 @@ fn an_update_stops_when_it_reads_a_relation_for_every_change_in_vain() {
 
 /// A hub with `n` arcs of weight 2 and as many of weight 3, to `x000`... and `y000`..., and an arc of
 /// weight 1. The first `matching` of the latter nodes have an arc of weight 5 to where that begins.
+/// Away from the hub there are another arc of weight 1 and of weight 5, some of weight 4, and nodes with one arc.
 fn hub(n: usize, matching: usize) -> Graph {
     let mut g = Graph::directed();
     g.add_nodes(["hub", "a", "b", "c"]).unwrap();
     g.add_edges([("a", "b", 1), ("c", "b", 5), ("hub", "c", 8)])
         .unwrap();
+    g.add_edges([("b", "c", 1), ("a", "c", 5)]).unwrap();
+    for i in 0..100 {
+        let other = format!("other{i}");
+        g.add_node(&other).unwrap();
+        g.add_edge(&other, "a", if i < 5 { 4 } else { 10 }).unwrap();
+    }
     for (kind, weight) in [("x", 2), ("y", 3)] {
         let nodes: Vec<String> = (0..n).map(|i| format!("{kind}{i:03}")).collect();
         g.add_nodes(nodes.iter().map(String::as_str)).unwrap();
@@ -2915,7 +2972,7 @@ fn one_changed_fact_takes_an_update_no_further_than_an_evaluation() {
     let groups = "k(Y, C) :- edge(_, Y, 3),
              C = count : { edge(H, X, 2), edge(X, _, 9), edge(H, Y, 3) }.";
     let mut g = hub(1_000, 0);
-    g.add_edge("x000", "c", 9).unwrap();
+    g.add_edges([("x000", "c", 9), ("b", "a", 9)]).unwrap();
     let [before, with, without] = with_and_without(&mut g, ("x001", "c", 9));
     check(groups, &before, &with);
     check(groups, &with, &without);
@@ -2931,6 +2988,8 @@ fn one_changed_fact_takes_an_update_no_further_than_an_evaluation() {
     for (u, v, w) in simple.edges() {
         g.add_parallel_edge(&u, &v, Some("k"), w, none()).unwrap();
     }
+    // (An arc of weight 3 elsewhere, so that a node has fewer of these on average than of weight 2.)
+    g.add_parallel_edge("a", "c", Some("l"), 3, none()).unwrap();
     g.add_parallel_edge("hub", "a", Some("k"), 4, none())
         .unwrap();
     let with = g.commit("with");
