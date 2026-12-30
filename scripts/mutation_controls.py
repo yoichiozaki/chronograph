@@ -124,7 +124,9 @@ REFS = "crates/chronograph-core/src/repo/refs.rs"
 PUBLISH = "crates/chronograph-core/src/repo/publish.rs"
 TRANSFER = "crates/chronograph-core/src/repo/transfer.rs"
 GC = "crates/chronograph-core/src/repo/gc.rs"
-REMOTE = "crates/chronograph-core/src/remote.rs"
+REMOTE_CLIENT = "crates/chronograph-core/src/remote/client.rs"
+REMOTE_PACED = "crates/chronograph-core/src/remote/paced.rs"
+REMOTE_SERVER = "crates/chronograph-core/src/remote/server.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
 QUERY = "crates/chronograph-core/src/query/matcher.rs"
 QUERY_UPDATE = "crates/chronograph-core/src/query/update.rs"
@@ -790,7 +792,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a repository server accepts any token",
-        REMOTE,
+        REMOTE_SERVER,
         "    if access == Access::Nothing && head.path != HEALTH {",
         "    if false && access == Access::Nothing && head.path != HEALTH {",
         "tokens_are_enforced",
@@ -798,7 +800,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a token that allows reading only can write",
-        REMOTE,
+        REMOTE_SERVER,
         "    if action.writes() && access != Access::Write {",
         "    if false && action.writes() && access != Access::Write {",
         "read_tokens_read_and_cannot_write",
@@ -830,7 +832,7 @@ MUTATIONS = [
     ),
     Mutation(
         "every read of an answer gets the whole waiting time (a server that trickles holds its client)",
-        REMOTE,
+        REMOTE_PACED,
         "        let left = self.left()?;\n        let mut stream = self.stream;\n",
         "        let left = self.wait;\n        let mut stream = self.stream;\n",
         "servers_that_stall_are_given_up",
@@ -838,7 +840,7 @@ MUTATIONS = [
     ),
     Mutation(
         "the host of a remote URL may hold any character (header injection)",
-        REMOTE,
+        REMOTE_CLIENT,
         "            if h.is_empty() || !h.bytes().all(allowed) {",
         "            if h.is_empty() || false && !h.bytes().all(allowed) {",
         "remote::tests::urls_parse_strictly",
@@ -1057,7 +1059,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a server lists merged versions to clients that do not know them",
-        REMOTE,
+        REMOTE_SERVER,
         '            ("GET", Some(id)) if !head.knows_merges =>',
         '            ("GET", Some(id)) if false && !head.knows_merges =>',
         "listings_name_merged_versions_to_clients_that_know_them",
@@ -2618,7 +2620,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a client that waits for its server cannot be stopped",
-        REMOTE,
+        REMOTE_PACED,
         "            cancel::check();\n            // A tenth of the wait at most is due to these pauses.\n",
         "            // A tenth of the wait at most is due to these pauses.\n",
         "remote::tests::a_cancelled_client_does_not_wait_for_its_server",
