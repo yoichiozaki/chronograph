@@ -741,17 +741,17 @@ impl<'a, G: GraphView> Cx<'a, G> {
 
     #[inline(never)]
     fn exists(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
-        super::exec::exists(self, k, scope).map(V::Bool)
+        super::exec::once(self, k, || super::exec::exists(self, k, scope).map(V::Bool))
     }
 
     #[inline(never)]
     fn count(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
-        super::exec::count(self, k, scope).map(V::Int)
+        super::exec::once(self, k, || super::exec::count(self, k, scope).map(V::Int))
     }
 
     #[inline(never)]
     fn collect(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
-        super::exec::collect(self, k, scope)
+        super::exec::once(self, k, || super::exec::collect(self, k, scope))
     }
 
     #[inline(never)]

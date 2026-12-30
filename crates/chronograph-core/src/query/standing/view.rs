@@ -3,19 +3,20 @@
 //! A handle means the same node in every version of a lineage, so values (nodes, edges) and
 //! match keys computed on one version stay valid on every other, and no dense adjacency has to
 //! be built for a version: reads go straight to the persistent node trie and adjacency
-//! buckets. Unlike in the view of queries, `nodes()` enumerates in handle order, and `Both` lists
-//! outgoing arcs before incoming ones: the standing matcher orders its matches by their keys,
-//! never by the order it finds them in.
+//! buckets. The matcher of queries, which runs the subqueries, meets everything in ID order as on
+//! the view of queries: where it stops at a first match or an error, the order decides. The
+//! standing matcher orders its matches by their keys, never by the order it finds them in, so it
+//! takes what costs least: [`HandleView::handles`] and [`HandleView::arcs`].
 
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::super::syntax::Dir;
-use super::super::view::{GraphView, Walk};
+use super::super::view::{GraphView, Walk, merged};
 use crate::attrs::Attrs;
-use crate::graph::{GraphState, NODE_LEAF, NodeEntry, Snapshot};
+use crate::graph::{GraphState, Snapshot};
 use crate::lookup::{Index, Kind};
-use crate::pvec::Iter;
 use crate::symbols::{NamesView, SymbolTable};
 
 /// One version read by handles (see the module documentation).
@@ -24,10 +25,8 @@ pub(crate) struct HandleView<'a> {
     pub(crate) names: &'a NamesView,
     pub(crate) symbols: &'a SymbolTable,
     pub(crate) directed: bool,
-}
-
-fn handle_of(entry: (usize, &NodeEntry)) -> u32 {
-    entry.0 as u32
+    /// The nodes in ID order, once something has asked for them.
+    ordered: OnceCell<Vec<u32>>,
 }
 
 impl<'a> HandleView<'a> {
@@ -38,6 +37,7 @@ impl<'a> HandleView<'a> {
             names,
             symbols: &s.inner.lineage.symbols,
             directed: s.is_directed(),
+            ordered: OnceCell::new(),
         }
     }
 }
@@ -76,60 +76,14 @@ impl HandleView<'_> {
         self.state.edge_weight(tail, head, self.names)
     }
 
-    /// The ID order of two handles.
-    #[inline]
-    pub(crate) fn order(&self, a: u32, b: u32) -> Ordering {
-        if a == b {
-            Ordering::Equal
-        } else {
-            self.names.get(a).cmp(self.names.get(b))
-        }
+    /// The nodes in the order of their handles.
+    pub(crate) fn handles(&self) -> impl Iterator<Item = u32> {
+        self.state.nodes.iter().map(|(h, _)| h as u32)
     }
 
-    /// The opposite direction of a pattern relationship.
-    pub(crate) fn reverse(dir: Dir) -> Dir {
-        match dir {
-            Dir::Out => Dir::In,
-            Dir::In => Dir::Out,
-            Dir::Both => Dir::Both,
-        }
-    }
-}
-
-impl GraphView for HandleView<'_> {
-    type Nodes<'b>
-        = std::iter::Map<Iter<'b, NodeEntry, NODE_LEAF>, fn((usize, &'b NodeEntry)) -> u32>
-    where
-        Self: 'b;
-
-    /// The nodes in handle order.
-    fn nodes(&self) -> Self::Nodes<'_> {
-        self.state.nodes.iter().map(handle_of)
-    }
-
-    #[inline]
-    fn node_count(&self) -> usize {
-        self.state.node_count()
-    }
-
-    fn find(&self, id: &str) -> Option<u32> {
-        self.symbols.lookup(id).filter(|&h| self.has_node(h))
-    }
-
-    fn index(&self, kind: &Kind) -> Option<&Index> {
-        self.state.lookups.get(kind)
-    }
-
-    fn is_directed(&self) -> bool {
-        self.directed
-    }
-
-    #[inline]
-    fn edge_count(&self) -> usize {
-        self.state.edge_count
-    }
-
-    fn neighbors(&self, v: u32, dir: Dir) -> Vec<(u32, (u32, u32))> {
+    /// What [`GraphView::neighbors`] gives, but `Both` lists the outgoing arcs before the incoming
+    /// ones.
+    pub(crate) fn arcs(&self, v: u32, dir: Dir) -> Vec<(u32, (u32, u32))> {
         let out = self.state.out(v);
         if !self.directed {
             return out.iter().map(|a| (a.node, self.edge(v, a.node))).collect();
@@ -157,8 +111,69 @@ impl GraphView for HandleView<'_> {
         }
     }
 
+    /// The ID order of two handles.
+    #[inline]
+    pub(crate) fn order(&self, a: u32, b: u32) -> Ordering {
+        if a == b {
+            Ordering::Equal
+        } else {
+            self.names.get(a).cmp(self.names.get(b))
+        }
+    }
+
+    /// The opposite direction of a pattern relationship.
+    pub(crate) fn reverse(dir: Dir) -> Dir {
+        match dir {
+            Dir::Out => Dir::In,
+            Dir::In => Dir::Out,
+            Dir::Both => Dir::Both,
+        }
+    }
+}
+
+impl GraphView for HandleView<'_> {
+    type Nodes<'b>
+        = std::iter::Copied<std::slice::Iter<'b, u32>>
+    where
+        Self: 'b;
+
+    fn nodes(&self) -> Self::Nodes<'_> {
+        let sorted = || {
+            let ranks = self.state.ranks(self.symbols, false);
+            self.state.sorted_by(ranks, self.names)
+        };
+        self.ordered.get_or_init(sorted).iter().copied()
+    }
+
+    #[inline]
+    fn node_count(&self) -> usize {
+        self.state.node_count()
+    }
+
+    fn find(&self, id: &str) -> Option<u32> {
+        self.symbols.lookup(id).filter(|&h| self.has_node(h))
+    }
+
+    fn index(&self, kind: &Kind) -> Option<&Index> {
+        self.state.lookups.get(kind)
+    }
+
+    fn is_directed(&self) -> bool {
+        self.directed
+    }
+
+    #[inline]
+    fn edge_count(&self) -> usize {
+        self.state.edge_count
+    }
+
     fn walk(&self, v: u32, dir: Dir) -> Walk<'_> {
-        Box::new(self.neighbors(v, dir).into_iter())
+        if self.directed && dir == Dir::Both {
+            let outs = self.state.out(v).iter().map(|a| a.node);
+            let ins = self.state.inc(v).iter().map(|a| a.node);
+            return Box::new(merged(v, outs, ins, |a, b| self.order(a, b)));
+        }
+        Box::new(self.arcs(v, dir).into_iter())
     }
 
     fn edge_between(&self, tail: u32, head: u32) -> Option<(u32, u32)> {

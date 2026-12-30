@@ -6,12 +6,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::super::analysis::{DEGREES, children, has_aggregate, is_aggregate, parts};
-use super::super::exec::{Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp};
+use super::super::exec::{Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp, clause_exprs};
 use super::super::matcher::{Condition, Step};
 use super::super::seek::Access;
-use super::super::syntax::{
-    ClauseKind, Dir, Expr, NodePat, RelPat, SingleQuery, Statement, SubqueryKind,
-};
+use super::super::syntax::{ClauseKind, Dir, Expr, NodePat, RelPat, SingleQuery, Statement};
 use super::super::value::Slots;
 use super::keys::Part;
 use crate::attrs::Value;
@@ -22,16 +20,11 @@ use crate::attrs::Value;
 const MAX_STEPS: usize = 128;
 
 /// The construct that makes a query unmaintainable, or `None` when standing queries maintain it:
-/// its expressions read only the elements that its patterns match.
+/// its expressions read only the elements that its patterns match and subqueries that can be
+/// followed (see [`super::subqueries`]).
 pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
-    if stmt.kinds.contains(&SubqueryKind::Comprehension) {
-        return Some("a pattern comprehension");
-    }
-    if stmt.kinds.contains(&SubqueryKind::Count) {
-        return Some("a COUNT subquery");
-    }
-    if !stmt.subqueries.is_empty() {
-        return Some("a pattern predicate or an EXISTS subquery");
+    if let Some(what) = stmt.subqueries.iter().find_map(|q| unfollowed(q)) {
+        return Some(what);
     }
     for part in &stmt.parts {
         let mut steps = 0;
@@ -58,9 +51,46 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
     None
 }
 
+/// The construct of a subquery that makes a query unmaintainable, if it has one.
+fn unfollowed(query: &SingleQuery) -> Option<&'static str> {
+    fn asks(e: &Expr) -> bool {
+        matches!(e, Expr::Exists(..) | Expr::Count(..) | Expr::Collect(..))
+            || parts(e).into_iter().any(|(_, x)| asks(x))
+    }
+    for clause in &query.clauses {
+        match &clause.kind {
+            ClauseKind::Match { optional: true, .. } => {
+                return Some("an OPTIONAL MATCH in a subquery");
+            }
+            ClauseKind::Match { patterns, .. } => {
+                if patterns.iter().any(|p| p.shortest.is_some()) {
+                    return Some("shortestPath or allShortestPaths");
+                }
+            }
+            ClauseKind::Return(p) => {
+                let plain = !p.distinct
+                    && p.order.is_empty()
+                    && p.skip.is_none()
+                    && p.limit.is_none()
+                    && !p.items.iter().any(|(e, _)| has_aggregate(e));
+                if !plain {
+                    return Some("an aggregate, DISTINCT, ORDER BY, SKIP or LIMIT in a subquery");
+                }
+            }
+            ClauseKind::With(_) => return Some("a WITH in a subquery"),
+            ClauseKind::Unwind { .. } => return Some("an UNWIND in a subquery"),
+            _ => return Some("a clause that changes the graph"),
+        }
+    }
+    let mut exprs = Vec::new();
+    clause_exprs(&query.clauses, &mut exprs);
+    let nested = exprs.into_iter().any(asks);
+    nested.then_some("a subquery within a subquery")
+}
+
 /// Whether evaluating one of the properties `props` of a pattern can raise an error. (A variable can:
 /// the pattern may bind it only later.)
-fn can_fail(props: &[(String, Expr)]) -> bool {
+pub(crate) fn can_fail(props: &[(String, Expr)]) -> bool {
     fn safe(e: &Expr) -> bool {
         match e {
             Expr::Lit(_) | Expr::Null | Expr::Param(_) => true,
@@ -75,7 +105,9 @@ fn can_fail(props: &[(String, Expr)]) -> bool {
 /// edges, and whose relationships have properties that can raise an error: the edges that are there
 /// already raise it once there are enough. (With a least number of 1 there are none.)
 pub(crate) fn late_trails(stmt: &Statement) -> Vec<u64> {
-    let clauses = stmt.parts.iter().flat_map(|part| &part.clauses);
+    let subqueries = stmt.subqueries.iter().map(|query| &**query);
+    let queries = stmt.parts.iter().chain(subqueries);
+    let clauses = queries.flat_map(|query| &query.clauses);
     let patterns = clauses.flat_map(|clause| match &clause.kind {
         ClauseKind::Match { patterns, .. } => patterns.as_slice(),
         _ => &[],
@@ -120,11 +152,14 @@ pub(crate) struct Reads {
     pub(crate) weights: bool,
     /// `degree`, `in_degree`, `out_degree`: a node's degree is part of what the query reads.
     pub(crate) degrees: bool,
+    /// What the variables are that each subquery can take from outside, by its number and their
+    /// names there.
+    pub(crate) outside: HashMap<(usize, String), Base>,
 }
 
 /// What a value is, as far as the statement says: whose attributes `.key` reads.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Base {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Base {
     Node,
     Edge,
     /// A map, a list or another value without attributes in the graph.
@@ -173,6 +208,7 @@ impl Reads {
             edge_keys: Keys::Some(BTreeSet::new()),
             weights: false,
             degrees: false,
+            outside: HashMap::new(),
         };
         for part in &stmt.parts {
             r.query(part, Scope::new());
@@ -312,7 +348,13 @@ impl Reads {
                 name if is_aggregate(name) => scopes = scopes.rows.into(),
                 _ => {}
             },
-            Expr::Exists(_, query) | Expr::Count(_, query) | Expr::Collect(_, query) => {
+            Expr::Exists(k, query) | Expr::Count(k, query) | Expr::Collect(k, query) => {
+                for (v, of) in scopes.outer {
+                    let known = self.outside.entry((k.0, (*v).to_owned())).or_insert(*of);
+                    if known != of {
+                        *known = Base::Unknown;
+                    }
+                }
                 self.query(query, scopes.outer.clone());
             }
             _ => {}

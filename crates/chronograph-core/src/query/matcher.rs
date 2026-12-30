@@ -55,7 +55,7 @@ pub(crate) struct EndFirst {
 
 /// The variable of a whole pattern: the slot of the path along the steps from `first` to `last`.
 pub(crate) struct NamedPath {
-    first: usize,
+    pub(crate) first: usize,
     pub(crate) last: usize,
     pub(crate) slot: usize,
 }
