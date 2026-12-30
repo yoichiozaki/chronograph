@@ -7,6 +7,7 @@ layout and comments, among those that say what the merge says.
 from __future__ import annotations
 
 import codecs
+import io
 import json
 import re
 import subprocess
@@ -429,8 +430,13 @@ def _units(quads: Iterable[Quad], text: str = "") -> dict[str | Quad, _Unit]:
 # --- comments ---------------------------------------------------------------------------------------
 
 
+def _lines(text: str) -> list[str]:
+    """Only CR, LF and CRLF end a comment. Keep each ending as written."""
+    return io.StringIO(text, newline="").readlines()
+
+
 def _comments(text: str) -> list[str]:
-    return [line.strip() for line in text.splitlines() if line.lstrip().startswith("#")]
+    return [line.strip() for line in _lines(text) if line.lstrip().startswith("#")]
 
 
 def _merged_comments(ours: str, base: str, theirs: str) -> str:
@@ -445,7 +451,7 @@ def _merged_comments(ours: str, base: str, theirs: str) -> str:
     gone = {line for line in was if count[line] == 1} - {*other}
     new: defaultdict[str | None, list[str]] = defaultdict(list)
     place: str | None = None
-    for line in theirs.splitlines(keepends=True):
+    for line in _lines(theirs):
         stripped = line.strip()
         if not stripped.startswith("#"):
             continue
@@ -453,7 +459,7 @@ def _merged_comments(ours: str, base: str, theirs: str) -> str:
             place = stripped if stripped in mine else place
         else:
             new[place].append(line if line.endswith(("\n", "\r")) else line + "\n")
-    lines = ours.splitlines(keepends=True)
+    lines = _lines(ours)
     indent = lines.pop() if lines and not lines[-1].strip() and not lines[-1].endswith(("\n", "\r")) else ""
     out: list[str] = []
     for line in lines:
@@ -668,7 +674,7 @@ class _Statements:
         for blocks in inserted.values():
             for n, block in enumerate(blocks):
                 lines = []
-                for line in block.before.splitlines(keepends=True):
+                for line in _lines(block.before):
                     stripped = line.strip()
                     if stripped.startswith("#"):
                         if stripped in was and there[stripped] >= most[stripped]:
