@@ -13,10 +13,10 @@ use chronograph_core as core;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyMemoryView,
-    PySequence, PyString, PyTuple,
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString, PyTuple,
 };
 
+use crate::arg::{is_mapping, is_sequence};
 use crate::cancel::{Entries, Objects, entries};
 use crate::{check_weight, exc, type_name};
 
@@ -62,10 +62,10 @@ pub(crate) fn to_value(
         || obj.is_instance_of::<PyByteArray>()
         || obj.is_instance_of::<PyMemoryView>();
     if !bytes_like {
-        if obj.cast::<PyMapping>().is_ok() {
+        if is_mapping(obj)? {
             return map_value(obj, depth, objects, false);
         }
-        if obj.cast::<PySequence>().is_ok() {
+        if is_sequence(obj)? {
             return list_value(obj, depth, objects);
         }
     }
@@ -135,8 +135,11 @@ pub(crate) type AttrItems = Vec<(String, core::Value)>;
 
 /// The entries of a `dict` or any other `Mapping` (see [`entries`]); TypeError for other objects.
 pub(crate) fn entries_of<'py>(obj: &Bound<'py, PyAny>, expected: &str) -> PyResult<Entries<'py>> {
-    let mapping = obj.is_instance_of::<PyDict>() || obj.cast::<PyMapping>().is_ok();
-    let entries = if mapping { entries(obj)? } else { None };
+    let entries = if is_mapping(obj)? {
+        entries(obj)?
+    } else {
+        None
+    };
     entries.ok_or_else(|| PyTypeError::new_err(format!("{expected}, not {}", type_name(obj))))
 }
 

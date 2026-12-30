@@ -64,7 +64,7 @@ impl PyPush {
 
     /// With the commit IDs in place of the graphs.
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let quoted = |text: &String| Ok::<_, PyErr>(PyString::new(py, text).repr()?.to_string());
+        let quoted = |text: &String| crate::repr_of(&PyString::new(py, text));
         let id = |of: &Py<PySnapshot>| format!("<commit {}>", of.get().inner.commit_id());
         let none = || "None".to_owned();
         Ok(format!(
@@ -147,7 +147,7 @@ fn judge(check: &Bound<'_, PyAny>, push: &core::Push<'_>) -> PyResult<Result<(),
         Ok(true) => Ok(Ok(())),
         Ok(false) => Ok(silent()),
         Err(e) if rejects(py, &e) => {
-            let reason = e.value(py).str()?.to_string_lossy().into_owned();
+            let reason = crate::str_of(e.value(py))?;
             Ok(if reason.trim().is_empty() {
                 silent()
             } else {

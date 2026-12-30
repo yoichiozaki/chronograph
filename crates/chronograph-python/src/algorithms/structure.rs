@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use chronograph_core as core;
 use core::algorithms as alg;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyInt, PyMapping, PyString};
+use pyo3::types::{PyDict, PyInt, PyString};
 
 use super::{
     Out, ToPy, edge_mapping, ids, node_mapping, number_of, one_or_many, opt_id, pair_refs, pairs,
@@ -66,7 +66,7 @@ macro_rules! optional_node {
 
 /// A matching given as (u, v) pairs or as a mapping {u: v} (both orientations collapse).
 fn matching_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
-    if obj.cast::<PyMapping>().is_ok() {
+    if arg::is_mapping(obj)? {
         let mut seen = std::collections::BTreeSet::new();
         for (a, b) in node_mapping(obj, "matching", |_, v| check_id(&v, "v"))? {
             seen.insert(if a <= b { (a, b) } else { (b, a) });

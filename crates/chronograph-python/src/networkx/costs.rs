@@ -354,8 +354,7 @@ impl Attribute {
                 }
             }
         }
-        let name = name.repr().map_or("?".into(), |name| name.to_string());
-        Attribute::new(py, name, other.map_or(Ok(values), Err))
+        Attribute::new(py, crate::repr_of(name)?, other.map_or(Ok(values), Err))
     }
 
     /// The attribute `name` of the edges of a version.

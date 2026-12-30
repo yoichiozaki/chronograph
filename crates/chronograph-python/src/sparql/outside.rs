@@ -14,7 +14,7 @@ use pyo3::exceptions::{PyException, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::{PySnapshot, cancel, exc};
+use crate::{PySnapshot, cancel, exc, str_of};
 
 /// The last exception of the functions of one call, and the error that stands for it in the core.
 #[derive(Clone, Default)]
@@ -37,6 +37,20 @@ impl Kept {
             _ => other(e),
         }
     }
+}
+
+/// The class and the text of an exception, or what the handler of a signal has raised meanwhile.
+fn told(py: Python<'_>, e: &PyErr) -> PyResult<String> {
+    let value = e.value(py);
+    let class = value.get_type().qualname()?;
+    let text = match str_of(value) {
+        // The class of the exception fails to say it. (A signal is handled once.)
+        Err(e) if e.is_instance_of::<PyException>(py) && str_of(value).is_err() => {
+            "<exception str() failed>".into()
+        }
+        text => text?,
+    };
+    Ok(format!("{}: {text}", class.to_string_lossy()))
 }
 
 pub(super) struct Outside {
@@ -75,10 +89,14 @@ impl Outside {
                 Ok(()) => (e, ignorable),
                 Err(stopped) => (stopped, false),
             };
-            let error = if ignorable {
-                core::Error::InvalidArgument(format!("the function raised {e}"))
-            } else {
-                core::Error::Cancelled { timed_out: false }
+            let stopped = core::Error::Cancelled { timed_out: false };
+            let (e, error) = match ignorable.then(|| told(py, &e)).transpose() {
+                Ok(Some(what)) => {
+                    let what = format!("the function raised {what}");
+                    (e, core::Error::InvalidArgument(what))
+                }
+                Ok(None) => (e, stopped),
+                Err(e) => (e, stopped),
             };
             self.kept.keep(error.clone(), e);
             Ok(Err(error))

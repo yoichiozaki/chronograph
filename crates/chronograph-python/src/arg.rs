@@ -13,7 +13,7 @@ use chronograph_core::algorithms as alg;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyTuple, PyType};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple, PyType};
 
 use crate::cancel::items;
 use crate::lp::int_to_big;
@@ -90,6 +90,22 @@ fn special<'py>(obj: &Bound<'py, PyAny>, method: &str) -> PyResult<Option<Bound<
         }
     }
     Ok(None)
+}
+
+/// Whether `obj` is a ``collections.abc.Mapping``. Python code finds that out, and a `cast` would swallow what the
+/// handler of a signal raises there.
+pub(crate) fn is_mapping(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    static MAPPING: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    Ok(obj.is_instance_of::<PyDict>()
+        || obj.is_instance(MAPPING.import(obj.py(), "collections.abc", "Mapping")?)?)
+}
+
+/// Whether `obj` is a ``collections.abc.Sequence`` (see [`is_mapping`]).
+pub(crate) fn is_sequence(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    static SEQUENCE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    Ok(obj.is_instance_of::<PyList>()
+        || obj.is_instance_of::<PyTuple>()
+        || obj.is_instance(SEQUENCE.import(obj.py(), "collections.abc", "Sequence")?)?)
 }
 
 /// Whether Python takes `obj` for an int (see [`index`]).

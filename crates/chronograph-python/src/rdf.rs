@@ -692,7 +692,7 @@ impl TermReader<'_> {
         if !term.is_instance(&self.classes.2)? {
             let why = format!(
                 "{} is neither an IRI nor a blank node nor a literal",
-                term.repr()?
+                crate::repr_of(term)?
             );
             return Err(Unread::NotRdf(why));
         }
@@ -744,7 +744,8 @@ fn _rdf_from_terms(
             Ok(quad) => quad,
             Err(Unread::Raised(e)) => return Err(e),
             Err(Unread::NotRdf(why)) => {
-                return Err(invalid(format!("{} is not RDF: {why}", quad.repr()?)));
+                let quad = crate::repr_of(&quad)?;
+                return Err(invalid(format!("{quad} is not RDF: {why}")));
             }
         });
     }

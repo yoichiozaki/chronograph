@@ -4,7 +4,7 @@ use chronograph_core as core;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyMapping, PyString};
+use pyo3::types::PyString;
 
 use crate::attrs::{map_value, to_value};
 use crate::cancel::{Compute, Failure, Objects, program};
@@ -156,7 +156,7 @@ fn ask(
         let objects = Objects::default();
         if multigraph
             && matches!(conflict, core::Conflict::Attribute { v: Some(_), .. })
-            && value.cast::<PyMapping>().is_ok()
+            && crate::arg::is_mapping(&value)?
         {
             map_value(&value, 0, &objects, true)
         } else {

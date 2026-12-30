@@ -20,7 +20,7 @@ use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::{MutexExt, PyOnceLock};
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::attrs::entries_of;
 use crate::cancel::{Compute, Objects, sequence};
@@ -342,7 +342,7 @@ fn shown(py: Python<'_>, value: Option<&Py<PyAny>>) -> PyResult<String> {
     };
     let (numerator, denominator) = (bits("numerator")?, bits("denominator")?);
     Ok(if numerator.max(denominator) <= LONGEST {
-        value.str()?.to_string()
+        crate::str_of(value)?
     } else if denominator == 1 {
         format!("<an integer of {numerator} bits>")
     } else {
@@ -983,7 +983,7 @@ fn read_coefficients(
     i: usize,
 ) -> PyResult<(Vec<(Key, Rational)>, Option<usize>)> {
     let mut read: Vec<(Key, Rational)> = Vec::new();
-    if coefs.cast::<PyMapping>().is_ok() {
+    if arg::is_mapping(coefs)? {
         let objects = Objects::default();
         let mut entries = entries_of(coefs, "sparse coefficients must be a mapping")?;
         while let Some(entry) = objects.read(coefs.py(), &mut entries)? {
@@ -1067,7 +1067,7 @@ fn with_names<'py>(
     what: &str,
     mut each: impl FnMut(Option<String>, Bound<'py, PyAny>) -> PyResult<()>,
 ) -> PyResult<()> {
-    if obj.cast::<PyMapping>().is_err() {
+    if !arg::is_mapping(obj)? {
         return iterate(obj, what)?.try_for_each(|item| each(None, item?));
     }
     let objects = Objects::default();
@@ -1094,7 +1094,7 @@ fn read_bounds(bounds: Option<&Bound<'_, PyAny>>, names: &[Option<String>]) -> P
     if is_pair_of_numbers(bounds)? {
         return Ok(vec![bound_pair(bounds, "bounds")?; n]);
     }
-    if bounds.cast::<PyMapping>().is_err() {
+    if !arg::is_mapping(bounds)? {
         let pairs: Vec<_> = iterate(bounds, "bounds")?
             .enumerate()
             .map(|(j, p)| bound_pair(&p?, format_args!("bounds[{j}]")))

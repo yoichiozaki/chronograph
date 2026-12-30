@@ -360,10 +360,19 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Weight {
 }
 
 fn type_name(obj: &Bound<'_, PyAny>) -> String {
-    obj.get_type()
-        .name()
-        .map(|n| n.to_string())
-        .unwrap_or_else(|_| "?".into())
+    let name = obj.get_type().name();
+    name.map_or_else(|_| "?".into(), |name| name.to_string_lossy().into_owned())
+}
+
+/// ``str(obj)``. Python lets the handlers of signals run there, even for a string, and `to_string` or a format would
+/// swallow what they raise.
+fn str_of(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    Ok(obj.str()?.to_string_lossy().into_owned())
+}
+
+/// ``repr(obj)`` (see [`str_of`]).
+fn repr_of(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    Ok(obj.repr()?.to_string_lossy().into_owned())
 }
 
 /// What `__reduce__` raises for an object that nothing can make again from its pickle. Every such class

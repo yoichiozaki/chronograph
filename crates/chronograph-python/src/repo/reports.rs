@@ -43,7 +43,7 @@ impl PyCommitInfo {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let message = PyString::new(py, &self.message).repr()?;
+        let message = crate::repr_of(&PyString::new(py, &self.message))?;
         let id = |id: &Option<String>| match id {
             Some(id) => format!("'{id}'"),
             None => "None".to_owned(),
