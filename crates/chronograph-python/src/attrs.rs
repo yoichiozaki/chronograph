@@ -96,7 +96,7 @@ pub(crate) fn map_value(
     while let Some(entry) = objects.read(obj.py(), &mut entries)? {
         let (k, v) = entry?;
         let key = check_key(&k)?;
-        let value = if parallel_edge && key == "weight" && v.is_instance_of::<PyInt>() {
+        let value = if parallel_edge && key == "weight" && crate::arg::is_index(&v)? {
             let weight = check_weight(&v)?;
             i64::try_from(weight).map_or_else(
                 |_| core::Value::Str(weight.to_string().into()),
