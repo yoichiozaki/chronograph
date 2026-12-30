@@ -46,17 +46,18 @@
 //! trail counts before the node at its end is tested, as in the query's own matcher, and so it is
 //! a changed one at its own step only if one of its edges changed.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use super::super::eval::{Cx, Scope};
 use super::super::exec::{self, ProjectOp, Row, UnwindOp};
+use super::super::links::{Links, Paths};
 use super::super::matcher::{Condition, bind, type_fits};
 use super::super::seek::{Found, typed_neighbors};
 use super::super::syntax::{Dir, RelPat};
-use super::super::value::{Slots, Trail, V, err, has_label};
+use super::super::value::{Slots, V, err, has_label};
 use super::super::view::GraphView;
-use super::keys::{END, MatchKey, OutKey, Values};
+use super::keys::{MatchKey, OutKey, Values};
 use super::shape::{Instr, NodeStep, Place, RelStep, Stage};
 use super::state::Untouched;
 use super::view::HandleView;
@@ -366,19 +367,23 @@ pub(crate) struct Search<'s, 'a, 'p, 'q> {
     input: Option<(Arc<OutKey>, Values)>,
     /// The key so far.
     choices: Vec<u32>,
+    /// The relationships of the variable-length ones so far.
+    trails: Links,
     /// The edges bound so far, by the instruction of their clause.
     used: HashSet<(usize, (u32, u32))>,
     /// What the instructions so far chose, while they are kept (see [`Search::keeps`]).
     path: Vec<Option<Choice>>,
+    /// The paths that have a name, by slot.
+    paths: BTreeMap<usize, Paths>,
     /// What instructions must choose.
     forced: Vec<Option<Choice>>,
     /// The nodes that relationships must lead to, by instruction.
     ends: Vec<Option<u32>>,
     /// Instructions before this one may choose only what did not change.
     clean: usize,
-    /// By the instruction of each `OPTIONAL MATCH`: where its choices start, and whether it has
-    /// matched.
-    starts: Vec<usize>,
+    /// By the instruction of each `OPTIONAL MATCH`: where its choices start, the trails before it,
+    /// and whether it has matched.
+    starts: Vec<(usize, Links)>,
     matched: Vec<bool>,
     /// The `OPTIONAL MATCH` whose prefixes are noted when it matches.
     watched: Option<usize>,
@@ -416,12 +421,14 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             work,
             input: None,
             choices: Vec::new(),
+            trails: Links::default(),
             used: HashSet::new(),
             path: vec![None; n],
+            paths: BTreeMap::new(),
             forced: vec![None; n],
             ends: vec![None; n],
             clean: 0,
-            starts: vec![0; n],
+            starts: vec![(0, Links::default()); n],
             matched: vec![false; n],
             watched: None,
             probed: None,
@@ -480,6 +487,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         };
         self.input = input;
         self.choices.clear();
+        self.trails = Links::default();
         self.used.clear();
         let mut row = exec::into_row(columns, self.stage.width);
         self.advance(0, 0, &mut row, emit)
@@ -1137,11 +1145,12 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         }
     }
 
-    /// The match with the first `len` choices.
+    /// The match with the first `len` choices and the trails so far.
     fn key(&self, len: usize) -> MatchKey {
         MatchKey {
             input: self.input.as_ref().map(|(at, _)| at.clone()),
             choices: self.choices[..len].into(),
+            trails: self.trails.clone(),
         }
     }
 
@@ -1160,7 +1169,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             _ => None,
         };
         let start = self.choices.len();
-        self.starts[k] = start;
+        self.starts[k] = (start, self.trails.clone());
         if forced != Some(false) {
             self.matched[k] = false;
             self.choices.push(1);
@@ -1195,7 +1204,11 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             return Err(Stop::Matched);
         }
         if self.watched == Some(k) && !self.matched[k] {
-            let key = self.key(self.starts[k]);
+            let (start, trails) = self.starts[k].clone();
+            let key = MatchKey {
+                trails,
+                ..self.key(start)
+            };
             if self.noted_keys.insert(key.clone()) {
                 self.noted.push(Prefix {
                     key,
@@ -1382,7 +1395,6 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         };
         let fixed = first.as_ref().map_or(0, |hops| hops.len());
         let clean = t < self.clean && first.is_none();
-        let len = self.choices.len();
         let mut hops: Vec<Hop> = Vec::new();
         let mut open: Vec<std::vec::IntoIter<Hop>> = Vec::new();
         let mut end = Some(cur);
@@ -1407,7 +1419,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                     };
                     open.push(next.into_iter());
                 } else {
-                    self.step_back(step, rel, &mut hops, len);
+                    self.step_back(step, &mut hops);
                 }
             }
             let Some(next) = open.last_mut() else {
@@ -1415,7 +1427,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             };
             let Some((v, edge)) = next.next() else {
                 open.pop();
-                self.step_back(step, rel, &mut hops, len);
+                self.step_back(step, &mut hops);
                 continue;
             };
             self.tick()?;
@@ -1428,28 +1440,17 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 continue;
             }
             self.used.insert((step.clause, edge));
-            self.choices.push(v);
-            if rel.bit {
-                let from = hops.last().map_or(cur, |(v, _)| *v);
-                self.choices.push(u32::from(edge.0 != from));
-            }
+            self.trails.push(v, edge);
             hops.push((v, edge));
             end = Some(v);
         }
     }
 
-    /// Takes back the last of `hops`, if there is one, whose choices start at `len`.
-    fn step_back(
-        &mut self,
-        step: &NodeStep<'_, '_>,
-        rel: &RelStep<'_>,
-        hops: &mut Vec<Hop>,
-        len: usize,
-    ) {
+    /// Takes back the last of `hops`, if there is one.
+    fn step_back(&mut self, step: &NodeStep<'_, '_>, hops: &mut Vec<Hop>) {
         if let Some((_, edge)) = hops.pop() {
             self.used.remove(&(step.clause, edge));
-            let each = 1 + usize::from(rel.bit);
-            self.choices.truncate(len + hops.len() * each);
+            self.trails.pop();
         }
     }
 
@@ -1474,7 +1475,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             }
         }
         let len = self.choices.len();
-        self.choices.push(END);
+        self.choices.push(hops.len() as u32);
         if self.keeps() {
             self.note(t, Choice::Trail(hops.into(), false));
         }
@@ -1507,7 +1508,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             }
         }
         if let Some(path) = &step.path {
-            row[path.slot] = Some(self.path_from(path.first, t));
+            row[path.slot] = Some(self.path_from(path.slot, path.first, t));
         }
         let outcome = if self.holds(step.after, step.slots, row)? {
             if self.rows.is_some() && self.ends_match(t, step) {
@@ -1523,8 +1524,8 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         outcome
     }
 
-    /// The path along the choices of the steps from `first` to `last`.
-    fn path_from(&self, first: usize, last: usize) -> V {
+    /// The path in `slot` along the choices of the steps from `first` to `last`.
+    fn path_from(&mut self, slot: usize, first: usize, last: usize) -> V {
         let Some(Choice::Node(start)) = self.path[first] else {
             unreachable!("a pattern starts with a node")
         };
@@ -1536,7 +1537,13 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 _ => unreachable!("every other step has a relationship"),
             }
         }
-        V::Path(Trail::new(start, edges).into())
+        V::Path(
+            self.paths
+                .entry(slot)
+                .or_default()
+                .path(start, edges)
+                .into(),
+        )
     }
 
     /// Whether step `t` is the last one of a `MATCH` (an `OPTIONAL MATCH` has an instruction for its

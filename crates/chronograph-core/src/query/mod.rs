@@ -201,6 +201,7 @@ mod analysis;
 mod eval;
 mod exec;
 mod explain;
+mod links;
 mod lists;
 mod matcher;
 mod seek;

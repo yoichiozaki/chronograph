@@ -88,6 +88,7 @@ pub use history::{query_history, query_history_with};
 use super::analysis::has_aggregate;
 use super::eval::Cx;
 use super::exec::{self, Layout, Program, ProjectOp, Row};
+use super::links::Links;
 use super::lists::Lists;
 use super::syntax::{self, Statement};
 use super::value::V;
@@ -452,6 +453,7 @@ fn joined(part: usize, (at, values): &state::Entry) -> (MatchKey, Row) {
     let key = MatchKey {
         input: Some(at.clone()),
         choices: vec![part as u32].into(),
+        trails: Links::default(),
     };
     (key, values.iter().cloned().map(Some).collect())
 }
@@ -1251,11 +1253,10 @@ fn touches(v: &V, changed: &Changed, view: &HandleView<'_>) -> bool {
         V::Node(n) => changed.node(*n),
         V::Edge(a, b) => changed.node(*a) || changed.node(*b) || changed.edge(view.key(*a, *b)),
         V::Path(path) => {
-            path.nodes.iter().any(|&n| changed.node(n))
-                || path
-                    .edges
-                    .iter()
-                    .any(|&(a, b)| changed.edge(view.key(a, b)))
+            changed.node(path.start)
+                || path.links.back().any(|link| {
+                    changed.node(link.node) || changed.edge(view.key(link.edge.0, link.edge.1))
+                })
         }
         V::List(items) => items.iter().any(|x| touches(x, changed, view)),
         V::Map(map) => map.values().any(|x| touches(x, changed, view)),
@@ -1301,12 +1302,52 @@ pub fn standing_query(
 mod tests {
     use super::*;
     use crate::Graph;
+    use crate::query::links;
 
     #[test]
     fn standing_queries_are_send_and_sync() {
         fn check<T: Send + Sync>() {}
         check::<StandingQuery>();
         check::<QueryChanges>();
+    }
+
+    /// The matches of a chain hold a link for every relationship, not all of their trails.
+    #[test]
+    fn matches_share_the_beginnings_of_their_trails() {
+        for n in [300, 600] {
+            let mut g = Graph::directed();
+            for i in 0..=n {
+                g.add_node(&format!("n{i:03}")).unwrap();
+            }
+            for i in 0..n {
+                g.add_edge(&format!("n{i:03}"), &format!("n{:03}", i + 1), 1)
+                    .unwrap();
+            }
+            g.set_node_attr("n000", "k", 0).unwrap();
+            let first = g.commit("");
+            g.remove_edge(&format!("n{:03}", n - 1), &format!("n{n:03}"))
+                .unwrap();
+            let second = g.commit("");
+            for (text, trails) in [
+                ("MATCH (a {k: 0})-[*]->(b) RETURN b", 1),
+                ("MATCH p = (a {k: 0})-[*]->(b) RETURN p", 2),
+            ] {
+                let before = links::probes::links();
+                let built = StandingQuery::build(&first, text, &BTreeMap::new()).unwrap();
+                assert_eq!(built.row_count(), n);
+                let held = links::probes::links() - before;
+                assert_eq!(held, (trails * n) as isize, "{text}");
+                let moved = built
+                    .with_policy(UpdatePolicy::Dynamic)
+                    .at(&second)
+                    .unwrap();
+                assert_eq!(moved.mode(), UpdateMode::Incremental);
+                assert_eq!(moved.row_count(), n - 1);
+                assert_eq!(links::probes::links() - before, held, "{text}");
+                drop((built, moved));
+                assert_eq!(links::probes::links(), before, "{text}");
+            }
+        }
     }
 
     #[test]
