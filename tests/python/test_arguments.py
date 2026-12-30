@@ -1192,6 +1192,10 @@ class Arguments(unittest.TestCase):
                 )
             },
             ("Datalog.relation", "pattern"): (lambda x: lists.relation("r", x), [[1], [2]]),
+            ("datalog_history", "pattern"): (
+                lambda x: cg.datalog_history(lists.snapshot, LISTS, "r", x).spans,
+                [[1], [2]],
+            ),
             ("algorithms.LinearProgram", "constraints"): (
                 lambda x: algorithms.LinearProgram([1, 1], [(x, "<=", 2)]).constraint(0),
                 {0: 1, 1: 2},
@@ -1619,7 +1623,7 @@ INTEGERS, FLOATS = ("SupportsIndex", "int"), ("FloatInput", "float")
 """The annotations of numbers: of all that can stand for one, and of plain ones."""
 BOUNDS = {"_Layer": "SupportsIndex", "_Index": "SupportsIndex"}
 """The type variables that stand for a number, and what it has to be."""
-VALUES = {"AttrInput", "DatalogInput", "ExactNumber", "Param", "NativeValue"}
+VALUES = {"AttrInput", "ExactNumber", "Param", "NativeValue"}
 """The unions that stand for a value of the user's: every int is one."""
 SIMPLE: dict[str, Any] = {
     "_D": "a",

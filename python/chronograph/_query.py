@@ -239,5 +239,5 @@ def datalog_explain(
 
 
 def _rule(found: tuple[Any, ...]) -> RulePlan:
-    relation, clause, text, recursive, steps, *counts, line = found
-    return RulePlan(relation, clause, text, recursive, _steps(steps), *counts, line)
+    relation, clause, text, recursive, steps, matches, facts, work, rounds, line = found
+    return RulePlan(relation, clause, text, recursive, _steps(steps), matches, facts, work, rounds, line)

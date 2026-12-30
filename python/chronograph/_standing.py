@@ -16,7 +16,7 @@ from chronograph._query import QueryResult
 from chronograph._types import AttrInput, AttrValue, HistoryStats, StandingStats
 
 if TYPE_CHECKING:
-    from chronograph._native import DatalogInput, _History
+    from chronograph._native import _History
     from chronograph.shacl import ValidationResult
 else:
     # shacl imports QueryHistory from this module.
@@ -261,7 +261,7 @@ def datalog_history(
     snapshot: Snapshot,
     program: str,
     relation: str,
-    pattern: Sequence[DatalogInput | None] | None = None,
+    pattern: Sequence[AttrInput | None] | None = None,
     *,
     since: str | None = None,
     policy: Literal["conservative", "dynamic"] = "dynamic",

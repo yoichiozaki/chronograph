@@ -7355,6 +7355,11 @@ fn plans_of_a_run_count_what_the_query_reads() {
 #[test]
 fn plans_say_what_standing_queries_do() {
     let s = people();
+    // Something that each of the queries reads: as long as nothing of it changes, any answer stays.
+    let mut g = s.branch();
+    let text = format!("PREFIX : <{EX}> INSERT DATA {{ :c :knows :a }}");
+    sparql::update(&mut g, &text, &UpdateOptions::default()).unwrap();
+    let changed = g.commit("next");
     for text in [
         "SELECT * { ?x :knows ?y }",
         "SELECT * { ?x :knows+ ?y }",
@@ -7366,7 +7371,7 @@ fn plans_say_what_standing_queries_do() {
         let options = QueryOptions::default();
         let first = sparql::StandingQuery::build(&s, &full, &options).unwrap();
         assert_eq!(found.maintained, first.is_maintained(), "{text}");
-        let next = first.at(&s.branch().commit("next")).unwrap();
+        let next = first.at(&changed).unwrap();
         let reason = next.stats().reason.as_deref().map(|reason| {
             let moved = "the previous version had no incremental plan: ";
             reason.strip_prefix(moved).unwrap()

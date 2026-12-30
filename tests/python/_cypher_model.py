@@ -12,10 +12,10 @@ Values are those of Python; a node is a :class:`Node` and an edge an :class:`Edg
   ``limit`` and ``where``;
 - an expression is a tuple with its operator first: ``lit value``, ``var name``, ``prop e key``, ``cmp e [(op, e)]``,
   ``bin op a b``, ``not e``, ``neg e``, ``isnull e negated``, ``label e [label]``, ``list [e]``, ``index e e``,
-  ``slice e low high``, ``case [(e, e)] e``, ``fn name [e]``, ``agg name e distinct`` (``None`` for ``*``;
-  a percentile has its second argument last),
-  ``comprehension name e where map``, ``quantifier which name e where``, ``exists [clause]``, ``count [clause]``, ``pattern pattern`` and
-  ``gather pattern where e`` (a pattern comprehension).
+  ``slice e low high``, ``case [(e, e)] e``, ``fn name [e]``, ``agg name e distinct`` (``None`` for ``*``; a
+  percentile has its second argument last), ``comprehension name e where map``, ``quantifier which name e where``,
+  ``exists [clause]``, ``count [clause]``, ``pattern pattern`` and ``gather pattern where e`` (a pattern
+  comprehension).
 
 The dictionary of the first node of a pattern can also have the name of its ``path`` and be ``shortest``:
 ``shortestPath`` or ``allShortestPaths``.

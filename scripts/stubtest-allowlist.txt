@@ -10,6 +10,4 @@ chronograph._native.AttrEvent
 chronograph._native.Time
 chronograph._native.TimeInput
 chronograph._native.ExactNumber
-chronograph._native.DatalogValue
-chronograph._native.DatalogInput
 chronograph._native.StandingChanges
