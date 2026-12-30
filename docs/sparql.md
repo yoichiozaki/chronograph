@@ -570,8 +570,12 @@ predicate if it starts at a node. Annotation triples come last, by their edge an
 sort keys. Groups and `DISTINCT` take the position of their first member. These are precisely
 the choices of the ordinary cursor, so stable sorting and taking a page give the same sequence.
 Even a change outside the matched triples can change a planner estimate: a predicate count or
-the degree of a bound node. An input whose pattern now runs in a different order is opened
-again. The index keeps RDF node IDs, including strings computed by expressions, without
+the degree of a bound node. If the query is one pattern with filters, `BIND`, expressions and `ORDER BY`, the
+index keeps its order of the triple patterns until a step expects more than twice the matches of the best one,
+and `result` sorts the rows into the order of `sparql.query`. In every other query (a page, `DISTINCT`, groups,
+several patterns joined, `GRAPH`, or with `max_solutions`) the order decides more than the order
+of the result, so an input whose pattern now runs in a different order is opened again: where two
+predicates have about as many triples, one more of either can cost nearly a full evaluation. The index keeps RDF node IDs, including strings computed by expressions, without
 adding them to the graph.
 
 A lost prefix takes all its extensions with it. New prefixes read the new data. Only the
@@ -606,7 +610,7 @@ cases where a warm `query` is cheaper.
 | `changed_triples` | Net triples changed in the selected arrangements, including expanded annotation triples; a duplicate in a `FROM` merge only counts on first appearance or final loss |
 | `scanned_triples`, `compared_rows` | Triple candidates read by patterns, including `EXISTS`, and pairs compared for compatibility in other joins and `MINUS` |
 | `delta_rows`, `affected_groups`, `group_rows` | Occurrences emitted by the operators, groups visited (including `DISTINCT`), members read for aggregate evaluation |
-| `replanned` | Pattern inputs reopened in a different order |
+| `replanned` | Pattern inputs reopened in a different order; an order that is kept does not count |
 | `added_rows`, `removed_rows` | Occurrences in the feed; a build counts all result rows as added |
 | `work` | Parallel records of a build, scan entries added or lost (one per combination of bound positions), candidates, pair comparisons, operator visits and emitted occurrences. An ordinary cursor fallback counts the triples and pairs it reads. Tree comparisons, sizes of terms and the cost of individual scalar functions are not units. |
 | `copied_blocks` | B+ tree nodes copied or allocated by maintenance; the full evaluation itself adds none |

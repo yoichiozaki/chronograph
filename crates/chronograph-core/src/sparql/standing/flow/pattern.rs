@@ -12,6 +12,35 @@ use crate::sparql::standing::reads::name;
 pub(super) type Route = Arc<[(usize, bool)]>;
 
 fn route(ev: &mut Eval<'_>, atoms: &[Atom], input: &Values, correlated: bool) -> Route {
+    let order = walk(ev, atoms, input, correlated, |ev, _, left, bound, row| {
+        Some(ev.next_atom(atoms, left, bound, row))
+    });
+    order.expect("every step has a next atom")
+}
+
+/// Whether no step of `kept` expects more than twice the matches of the best atom at its place.
+fn good_enough(
+    ev: &mut Eval<'_>,
+    atoms: &[Atom],
+    input: &Values,
+    correlated: bool,
+    kept: &Route,
+) -> bool {
+    walk(ev, atoms, input, correlated, |ev, i, left, bound, row| {
+        let at = left.iter().position(|&atom| atom == kept[i].0)?;
+        ev.nearly_next(atoms, left, at, bound, row).then_some(at)
+    })
+    .is_some()
+}
+
+/// Takes the atoms in the order in which `next` picks one of those that are left, unless it gives up.
+fn walk(
+    ev: &mut Eval<'_>,
+    atoms: &[Atom],
+    input: &Values,
+    correlated: bool,
+    mut next: impl FnMut(&mut Eval<'_>, usize, &[usize], &[Bound], &Row) -> Option<usize>,
+) -> Option<Route> {
     let row = if correlated {
         load(ev, input)
     } else {
@@ -30,7 +59,7 @@ fn route(ev: &mut Eval<'_>, atoms: &[Atom], input: &Values, correlated: bool) ->
     let mut left: Vec<_> = (0..atoms.len()).collect();
     let mut order = Vec::with_capacity(left.len());
     while !left.is_empty() {
-        let at = ev.next_atom(atoms, &left, &bound, &row);
+        let at = next(ev, order.len(), &left, &bound, &row)?;
         let index = left.remove(at);
         let free = |t| matches!(t, PTerm::Var(s) if bound[s] == Bound::No);
         let by_predicate = matches!(&atoms[index], Atom::Triple(t) if free(t.s) && free(t.o));
@@ -43,7 +72,43 @@ fn route(ev: &mut Eval<'_>, atoms: &[Atom], input: &Values, correlated: bool) ->
             }
         }
     }
-    order.into()
+    Some(order.into())
+}
+
+/// Places a match as if its pattern had been matched in the order of `wanted` instead of `kept`:
+/// both orders choose the same triples, and a cursor's place is the sequence of its choices.
+pub(super) fn place<'a>(
+    mut k: &'a Key,
+    kept: &Route,
+    wanted: &Route,
+) -> (Vec<&'a [Sort]>, Vec<Option<Choice>>) {
+    let mut sorted = Vec::new();
+    while let Position::Ordered(by, inner) = &**k {
+        sorted.push(&by[..]);
+        k = inner;
+    }
+    let mut chosen = vec![None; kept.len()];
+    for &(atom, by_predicate) in kept.iter().rev() {
+        let Position::Match(before, choice) = &**k else {
+            unreachable!("a match has a choice for each atom");
+        };
+        chosen[atom] = choice.as_ref().map(|choice| (choice, by_predicate));
+        k = before;
+    }
+    let choices = wanted.iter().map(|&(atom, by_predicate)| {
+        chosen[atom].map(|(choice, was)| match choice {
+            Choice::Edge(t) if was != by_predicate => {
+                let [a, b, c] = &**t;
+                Choice::Edge(Arc::new(if was {
+                    [b.clone(), c.clone(), a.clone()]
+                } else {
+                    [c.clone(), a.clone(), b.clone()]
+                }))
+            }
+            choice => choice.clone(),
+        })
+    });
+    (sorted, choices.collect())
 }
 
 pub(super) fn parent(k: &Key) -> &Key {
@@ -136,7 +201,9 @@ impl Level<'_> {
 impl Machine<'_, '_, '_> {
     /// The cursor's plan depends on predicate counts and on the degrees of constants and
     /// values supplied from outside the pattern. A different choice changes the order even
-    /// if no match is lost. Reopen just the inputs whose route actually changed.
+    /// if no match is lost. Reopen just the inputs whose route actually changed. If the order
+    /// matters to nothing but the final reading, a route that is still good enough stays, and
+    /// the reading puts the matches into the order of the new one.
     fn plan(
         &mut self,
         input: &mut Stream,
@@ -162,13 +229,21 @@ impl Machine<'_, '_, '_> {
         for (key, v) in &input.delta.gained {
             cancel::poll();
             let r = route(self.ev, atoms, v, correlated);
+            l.wanted = None;
             l.watches.remember(key, self.ev.store, self.w)?;
             l.plans.put(key.clone(), r, self.w);
         }
         for key in dirty {
             let v = input.after.get(&key).expect("a surviving input");
             l.watches.forget(&key, self.w);
-            let r = route(self.ev, atoms, v, correlated);
+            let best = route(self.ev, atoms, v, correlated);
+            let r = match l.plans.get(&key) {
+                Some(kept) if self.reorders && good_enough(self.ev, atoms, v, correlated, kept) => {
+                    kept.clone()
+                }
+                _ => best.clone(),
+            };
+            l.wanted = (r != best).then(|| (r.clone(), best));
             l.watches.remember(&key, self.ev.store, self.w)?;
             if Some(&r) != l.plans.get(&key) {
                 self.w.stats.replanned += 1;
