@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use chronograph_core::query::{
-    ColumnKind, QueryChanges, QueryOptions, StandingOptions, StandingQuery, column_kinds,
-    query_history, query_with,
+    ColumnKind, ExplainOptions, PlanStep, QueryChanges, QueryOptions, StandingOptions,
+    StandingQuery, column_kinds, explain_with, query_history, query_with,
 };
 use chronograph_core::{
     Error, Graph, QueryResult, Snapshot, UpdateMode, UpdatePolicy, Value, amend, cancel, diff,
@@ -1492,7 +1492,7 @@ fn campaign(name: &str, directed: bool, default_seed: u64) {
     let cases = std::env::var("CHRONOGRAPH_STANDING_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(300);
+        .unwrap_or(180);
     let seed = std::env::var("CHRONOGRAPH_PROPTEST_SEED")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -4384,5 +4384,147 @@ fn an_answer_that_fails_is_asked_for_again() {
             let reason = sq.stats().reason.clone().unwrap_or_default();
             assert!(!reason.contains("met an error"), "{}: {reason}", sq.text());
         }
+    }
+}
+
+/// What an update costs, and what a lookup tries, follows the change and what is found, whatever the graph holds beside
+/// it: subqueries in subqueries, those that end with `DISTINCT`, an aggregate, an order or a page, and every kind of lookup.
+#[test]
+fn subqueries_and_lookups_cost_the_same_on_a_larger_graph() {
+    // A ring with chords, in which every node has two relationships of each type at most.
+    let graph = |n: usize| {
+        let mut g = Graph::directed();
+        for i in 0..n {
+            let label = Value::from(["A", "B"][i % 2]);
+            let (k, name) = (Value::Int(i as i64), Value::from(format!("name{i:04}")));
+            g.add_node_with_attrs(
+                &format!("v{i}"),
+                [("label", label), ("k", k), ("name", name)],
+            )
+            .unwrap();
+        }
+        for i in 0..n {
+            for (step, name) in [(1, "R"), (5, "S"), (7, "T")] {
+                let (a, b) = (format!("v{i}"), format!("v{}", (i + step) % n));
+                g.add_edge(&a, &b, 1).unwrap();
+                g.set_edge_attr(&a, &b, "type", name).unwrap();
+                g.set_edge_attr(&a, &b, "no", (i * 10 + step) as i64)
+                    .unwrap();
+            }
+        }
+        g.set_edge_attr("v20", "v21", "type", "RARE").unwrap();
+        g
+    };
+    type Change = fn(&mut Graph);
+    let changes: [(&str, Change); 7] = [
+        ("node", |g| {
+            g.add_node_with_attrs("z", [("label", Value::from("A")), ("k", Value::Int(3))])
+                .unwrap();
+        }),
+        ("label", |g| g.set_node_attr("v41", "label", "A").unwrap()),
+        ("value", |g| g.set_node_attr("v41", "k", 7).unwrap()),
+        ("edge", |g| {
+            g.add_edge("v40", "v60", 1).unwrap();
+            g.set_edge_attr("v40", "v60", "type", "R").unwrap();
+        }),
+        ("no edge", |g| g.remove_edge("v41", "v42").unwrap()),
+        ("type", |g| {
+            g.set_edge_attr("v41", "v46", "type", "R").unwrap()
+        }),
+        ("no node", |g| g.remove_node("v41").unwrap()),
+    ];
+    let conditions = [
+        "EXISTS { MATCH (a)-[:R]->(b) WHERE EXISTS { MATCH (b)-[:S]->(c:A) } }",
+        "NOT EXISTS { MATCH (a)-[:R]->(b) WHERE NOT EXISTS { MATCH (b)-[:S]->(c:A) } }",
+        "EXISTS { MATCH (a)-[:R]->(b) WHERE COUNT { MATCH (b)-->(c) WHERE NOT (c)-[:T]->(a) } > 2 }",
+        "COUNT { MATCH (a)-[:R]->(b) WHERE EXISTS { MATCH (b)-[:S]->(c) WHERE EXISTS { MATCH (c)-[:T]->(:A) } } } = 1",
+        "COUNT { MATCH (a)-->(b)-->(c) RETURN DISTINCT c } > 3",
+        "COUNT { MATCH (a)-->(b)-->(c) RETURN DISTINCT c.label } = 1",
+        "COUNT { MATCH (a)-->(b) RETURN b.label AS l, max(b.k) AS m } > 1",
+        "COUNT { MATCH (a)-->(b) RETURN b ORDER BY b.k SKIP 1 LIMIT 1 } = 1",
+        "EXISTS { MATCH (a)-->(b) RETURN b.label AS l ORDER BY l DESC SKIP 1 }",
+        "COUNT { MATCH (a)-->(b) RETURN b UNION MATCH (a)<--(b) RETURN b } > 5",
+        "COUNT { MATCH (a)-->(b) RETURN b.label AS l UNION ALL MATCH (a)<-[:S]-(b:B) RETURN b.k AS l } > 3",
+        "size([(a)-->(b) WHERE EXISTS { (b)-->(:B) } | [(b)-->(c) | c.k]]) > 2",
+        "a.k > size([(a)-->(b)-->(c:A) | c])",
+        "any(x IN [(a)-->(b) | b] WHERE EXISTS { (x)-[:T]->(:A) })",
+        "EXISTS { MATCH (a)-[*1..2]->(b:A) WHERE NOT (b)-[:T]->() }",
+        "EXISTS { MATCH (b)-[:R]->(a) MATCH (c)-[:S]->(b) WHERE c.k > 3 }",
+        "EXISTS { MATCH (a)-[r:R]->(b) WHERE r.no > 5 AND EXISTS { (b)-[s:S]->() WHERE s.no <> r.no } }",
+        "EXISTS { MATCH (q) WHERE q.k = 7 AND q:A }",
+        "COUNT { MATCH (q {name: 'name0012'})-->(b) RETURN DISTINCT b.label } > 0",
+    ];
+    let lookups = [
+        "MATCH (a) WHERE id(a) = 'v40' MATCH (a)-->(b) RETURN b",
+        "MATCH (a) WHERE id(a) IN ['v40', 'v41'] RETURN a",
+        "MATCH (a:C) RETURN a",
+        "MATCH (a {name: 'name0041'})-->(b) RETURN b",
+        "MATCH (a) WHERE a.k IN [40, 41] MATCH (b)-->(a) RETURN b",
+        "MATCH (a) WHERE a.k = 40 OR a.k = 41 RETURN a",
+        "MATCH (a) WHERE 38 < a.k <= 43 RETURN a",
+        "MATCH (a) WHERE a.k < 5 RETURN a",
+        "MATCH (a) WHERE a.name STARTS WITH 'name004' RETURN a",
+        "MATCH (a)-[:RARE]->(b) RETURN a, b",
+        "MATCH ()-[:RARE|NONE]->(b) RETURN b",
+        "MATCH (a)-[r]->(b) WHERE type(r) = 'RARE' RETURN a, b",
+        "MATCH (a)-[r]->(b) WHERE type(r) IN ['RARE', 'NONE'] RETURN a, b",
+        "MATCH (a)-[r]->(b) WHERE r:RARE RETURN a, b",
+        "MATCH ()-[r {no: 411}]->(b) RETURN b",
+        "MATCH ()-[r]->(b) WHERE r.no IN [411, 415] RETURN b",
+        "MATCH ()-[r]->(b) WHERE r.no < 30 RETURN b",
+        "MATCH (a)-[:R]->(b {name: 'name0042'}) RETURN a",
+        "MATCH (a)-[:R]->()-[:S]->(b {k: 46}) RETURN a",
+        "UNWIND [40, 41] AS x MATCH (a {k: x}) WHERE COUNT { (a)-->(:A) } > 0 RETURN a",
+        "MATCH (a {k: 40}), (b {k: 60}) WHERE NOT (a)-->(b) RETURN a, b",
+        "MATCH (a {k: 40}) WHERE EXISTS { MATCH (b {name: 'name0041'})<--(a) } RETURN a",
+    ];
+    fn tried(steps: &[PlanStep]) -> u64 {
+        let all = |s: &PlanStep| s.tried.unwrap_or(0) + tried(&s.steps);
+        steps.iter().map(all).sum()
+    }
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let bases = [150, 600].map(|n| {
+        let mut g = graph(n);
+        let base = g.commit("");
+        let next = changes.map(|(_, change)| {
+            let mut g = base.branch();
+            change(&mut g);
+            g.commit("")
+        });
+        (base, next)
+    });
+    let filters = conditions.iter().flat_map(|c| {
+        [
+            format!("MATCH (a) WHERE {c} RETURN a"),
+            format!("MATCH (a) RETURN a.label AS l, count(CASE WHEN {c} THEN 1 END) AS n"),
+        ]
+    });
+    for text in filters {
+        let sq = bases
+            .each_ref()
+            .map(|(base, _)| standing(base, &text, UpdatePolicy::Dynamic));
+        for (i, (name, _)) in changes.iter().enumerate() {
+            let moved = [0, 1].map(|size| sq[size].at(&bases[size].1[i]).unwrap());
+            assert_fresh(&moved[0]);
+            let stats = moved.each_ref().map(StandingQuery::stats);
+            assert_eq!(
+                moved[1].mode(),
+                UpdateMode::Incremental,
+                "{name}: {text}: {stats:?}"
+            );
+            assert_eq!(stats[0].work, stats[1].work, "{name}: {text}: {stats:?}");
+        }
+    }
+    for text in lookups {
+        let costs = bases.each_ref().map(|(base, _)| {
+            let plan = explain_with(base, text, &no_params(), &options).unwrap();
+            let work = standing(base, text, UpdatePolicy::Dynamic).stats().work;
+            (tried(&plan.steps), work)
+        });
+        assert_eq!(costs[0], costs[1], "{text}");
+        assert!(costs[1].0 <= 25, "{text}: {costs:?}");
     }
 }

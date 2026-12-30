@@ -4530,3 +4530,409 @@ fn errors_come_at_the_same_row_with_and_without_a_path() {
         assert!(seen.contains(&false), "{named} raises no error");
     }
 }
+
+/// The numbers `m` from which on `op n` says the same of every one: the first is where the comparison itself is
+/// settled, the second where the order of `m` and `n` is. `None` if `n` is no number. (`truth` is asked for 0, 1, ...)
+fn settled_from(op: &str, n: &str, truth: &dyn Fn(&str, usize) -> Value) -> Option<(usize, usize)> {
+    let from = |op: &str| {
+        let last = truth(op, MOST);
+        (0..MOST)
+            .rev()
+            .find(|&m| truth(op, m) != last)
+            .map_or(0, |m| m + 1)
+    };
+    if ["null", "$none", "'x'"].contains(&n) {
+        return None;
+    }
+    let order = if [">=", "<"].contains(&op) { op } else { ">" };
+    let last = match truth("<", MOST) == Value::Bool(true) {
+        // (No query of the test comes there.)
+        true => usize::MAX,
+        // (NaN: nothing is settled by a match, but the first one may end it.)
+        false => from(order).max(usize::from(n == "$nan")),
+    };
+    Some((from(op), last))
+}
+
+/// More matches than any query of the test has.
+const MOST: usize = 40;
+
+/// What a match of the model does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Match {
+    /// Its condition does not hold.
+    Out,
+    /// Its condition cannot be evaluated.
+    Fails,
+    /// Its value cannot be evaluated.
+    FailsLater,
+    Gives(i64),
+}
+
+struct Branch {
+    matches: Vec<Match>,
+    distinct: bool,
+    order: Option<bool>,
+    skip: usize,
+    limit: Option<usize>,
+}
+
+/// How many rows the branches have, or `enough` of them, going through the matches in order; or why it fails.
+/// (Without `enough`, `DISTINCT` needs all rows before it takes a page, as `ORDER BY` always does.)
+fn count_in_order(
+    branches: &[Branch],
+    union: bool,
+    enough: Option<usize>,
+    max_rows: usize,
+) -> Result<usize, &'static str> {
+    let all_first = |b: &Branch| b.order.is_some() || b.distinct && enough.is_none();
+    let enough = enough.unwrap_or(usize::MAX);
+    let (mut all, mut different, mut arrived) = (0, BTreeSet::new(), 0);
+    for b in branches {
+        if enough == 0 || (enough <= if union { different.len() } else { all }) {
+            break;
+        }
+        let page = b.skip.saturating_add(b.limit.unwrap_or(usize::MAX));
+        let (mut passed, mut rows, mut found) = (0, Vec::new(), Vec::new());
+        let mut arrive = |value: i64, together: usize| {
+            arrived += together;
+            if branches.len() > 1 && arrived > max_rows {
+                return Err("limit");
+            }
+            all += 1;
+            different.insert(value);
+            Ok(enough <= if union { different.len() } else { all })
+        };
+        for m in &b.matches {
+            if !all_first(b) && rows.len() >= page || b.limit == Some(0) && !all_first(b) {
+                break;
+            }
+            if *m == Match::Out {
+                continue;
+            }
+            if *m == Match::Fails {
+                return Err("zero");
+            }
+            passed += 1;
+            if passed > max_rows {
+                return Err("limit");
+            }
+            // (What is skipped as it comes is not evaluated.)
+            if !b.distinct && !all_first(b) && rows.len() < b.skip {
+                rows.push(0);
+                continue;
+            }
+            if all_first(b) {
+                found.push(*m);
+                continue;
+            }
+            let Match::Gives(value) = *m else {
+                return Err("zero");
+            };
+            if b.distinct && rows.contains(&value) {
+                continue;
+            }
+            rows.push(value);
+            if !all_first(b) && rows.len() > b.skip && arrive(value, 1)? {
+                break;
+            }
+        }
+        if all_first(b) {
+            for m in found {
+                let Match::Gives(value) = m else {
+                    return Err("zero");
+                };
+                if !(b.distinct && rows.contains(&value)) {
+                    rows.push(value);
+                }
+            }
+            if let Some(down) = b.order {
+                rows.sort();
+                if down {
+                    rows.reverse();
+                }
+            }
+            // (These are there at once, so all of them count.)
+            let page = rows.into_iter().skip(b.skip);
+            let page: Vec<i64> = page.take(b.limit.unwrap_or(usize::MAX)).collect();
+            for (i, &value) in page.iter().enumerate() {
+                if arrive(value, if i == 0 { page.len() } else { 0 })? {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(if union { different.len() } else { all })
+}
+
+/// A `COUNT { ... }` that is compared with a number answers as if all were counted. It fails if a match fails that comes
+/// before the answer is certain, and only then; the same is true of `max_rows`. The model goes through the matches in order.
+#[test]
+fn counts_stop_where_their_comparison_is_settled() {
+    use chronograph_core::{QueryOptions, query_with};
+    let numbers = [
+        "0",
+        "1",
+        "2",
+        "3",
+        "5",
+        "-1",
+        "-0.0",
+        "0.5",
+        "1.0",
+        "1.5",
+        "2.0",
+        "2.5",
+        "-0.5",
+        "3.0000001",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "1e300",
+        "-1e300",
+        "9223372036854775808.0",
+        "$nan",
+        "$inf",
+        "-$inf",
+        "$two",
+        "$two + 1",
+        "1 + 1",
+        "7 / 2",
+        "size([1, 2])",
+        "null",
+        "'x'",
+        "$none",
+    ];
+    let params = BTreeMap::from([
+        ("nan".to_owned(), Value::Float(f64::NAN)),
+        ("inf".to_owned(), Value::Float(f64::INFINITY)),
+        ("two".to_owned(), Value::Int(2)),
+        ("none".to_owned(), Value::Null),
+    ]);
+    let ops = ["=", "<>", "<", "<=", ">", ">="];
+    let empty = Graph::directed().commit("empty");
+    let ask = |text: &str| {
+        query(&empty, &format!("RETURN {text}"), &params)
+            .unwrap()
+            .rows[0][0]
+            .clone()
+    };
+    let seeds = std::env::var("CHRONOGRAPH_COUNT_CASES").map_or(40, |n| n.parse().unwrap());
+    let (mut early, mut failed, mut limits, mut answers) = (0, 0, 0, 0u64);
+    for seed in 0..seeds {
+        let mut rng = Rng::new(seed);
+        // The nodes of a branch have its label, and an edge each, so that a pattern can count them, too.
+        let mut graph = Graph::directed();
+        let mut nodes: Vec<Vec<[i64; 4]>> = Vec::new();
+        for b in 0..3 {
+            let mut of_branch = Vec::new();
+            for i in 0..rng.below(8) {
+                let zero = |rng: &mut Rng| i64::from(rng.below(9) > 0);
+                let node = [
+                    rng.below(4) as i64,
+                    rng.below(3) as i64,
+                    zero(&mut rng),
+                    zero(&mut rng),
+                ];
+                // (Matches come in the order of the ids.)
+                let (id, end) = (format!("{b}{i}"), format!("end{b}{i}"));
+                graph.add_nodes([&id, &end]).unwrap();
+                graph.add_edge(&id, &end, 1).unwrap();
+                graph
+                    .set_node_attr(&id, "labels", Value::List([s(&format!("L{b}"))].into()))
+                    .unwrap();
+                for (key, value) in ["x", "k", "d", "e"].into_iter().zip(node) {
+                    graph.set_node_attr(&id, key, Value::Int(value)).unwrap();
+                }
+                of_branch.push(node);
+            }
+            nodes.push(of_branch);
+        }
+        let snap = graph.commit("nodes");
+        for _ in 0..40 {
+            let outside = rng.below(2) == 0;
+            let several = rng.below(3) == 0;
+            let plain = rng.below(3) == 0;
+            let union = several && !plain && rng.below(2) == 0;
+            let written: Vec<_> = (0..if several && !plain {
+                2 + rng.below(2)
+            } else {
+                1
+            })
+                .map(|_| {
+                    let simple = plain || rng.below(2) == 0;
+                    let limit = (!simple && rng.below(2) == 0).then(|| rng.below(4) as usize);
+                    (
+                        rng.below(3) as usize,
+                        !simple && rng.below(2) == 0,
+                        (!simple && rng.below(3) == 0).then(|| rng.below(2) == 0),
+                        if simple { 0 } else { rng.below(3) as usize },
+                        limit,
+                    )
+                })
+                .collect();
+            let differs = if outside { " AND q.k <> a" } else { "" };
+            let mut inside: Vec<String> = Vec::new();
+            for &(b, distinct, order, skip, limit) in &written {
+                let mut text = format!("MATCH (q:L{b})-->() WHERE 1 / q.d > 0{differs} ");
+                text += if distinct {
+                    "RETURN DISTINCT "
+                } else {
+                    "RETURN "
+                };
+                text += "[q.x, 1 / q.e][0] AS x";
+                if let Some(down) = order {
+                    text += if down {
+                        " ORDER BY x DESC"
+                    } else {
+                        " ORDER BY x"
+                    };
+                }
+                if skip > 0 {
+                    text += &format!(" SKIP {skip}");
+                }
+                if let Some(limit) = limit {
+                    text += &format!(" LIMIT {limit}");
+                }
+                inside.push(text);
+            }
+            let mut inside = inside.join(if union { " UNION " } else { " UNION ALL " });
+            let b = written[0].0;
+            let short = plain && rng.below(2) == 0;
+            if short {
+                inside = format!("(q:L{b})-->() WHERE 1 / q.d > 0{differs}");
+            }
+            let count = format!("COUNT {{ {inside} }}");
+            let list =
+                format!("size([(q:L{b})-->() WHERE 1 / q.d > 0{differs} | [q.x, 1 / q.e][0]])");
+
+            let (n, m) = (*rng.pick(&numbers), *rng.pick(&numbers));
+            let (op, other) = (*rng.pick(&ops), *rng.pick(&ops));
+            let turned = |op: &str| {
+                match op {
+                    "<" => ">",
+                    "<=" => ">=",
+                    ">" => "<",
+                    ">=" => "<=",
+                    same => same,
+                }
+                .to_owned()
+            };
+            // (In a chain every comparison has to be settled.)
+            let (text, sides) = match rng.below(5) {
+                0 => (format!("# {op} {n}"), vec![(op.to_owned(), n)]),
+                1 => (format!("{n} {op} #"), vec![(turned(op), n)]),
+                2 => (
+                    format!("{n} {op} # {other} {m}"),
+                    vec![(turned(op), n), (other.to_owned(), m)],
+                ),
+                3 => (
+                    format!("NOT (# {op} {n}) OR false"),
+                    vec![(op.to_owned(), n)],
+                ),
+                _ => (format!("# {op} {n} {other} {m}"), vec![(op.to_owned(), n)]),
+            };
+            let bounds: Option<Vec<_>> = sides
+                .iter()
+                .map(|(op, n)| settled_from(op, n, &|op, m| ask(&format!("{m} {op} {n}"))))
+                .collect();
+            let (least, most) = bounds.map_or((None, None), |bounds| {
+                let max = |of: fn(&(usize, usize)) -> usize| bounds.iter().map(of).max().unwrap();
+                (Some(max(|b| b.0)), Some(max(|b| b.1)))
+            });
+            let max_rows = (rng.below(3) == 0).then(|| 3 + rng.below(6));
+            let options = QueryOptions { max_rows };
+            let max = max_rows.map_or(usize::MAX, |n| n as usize);
+            // All rows that ask, for a number of matches that is enough.
+            let model = |enough: Option<usize>| -> Result<Vec<Vec<Value>>, &'static str> {
+                let row = |a: i64| {
+                    let branch = |&(b, distinct, order, skip, limit): &(
+                        usize,
+                        bool,
+                        Option<bool>,
+                        usize,
+                        Option<usize>,
+                    )| {
+                        let of = |&[x, k, d, e]: &[i64; 4]| match (d, outside && k == a, e) {
+                            (0, _, _) => Match::Fails,
+                            (_, true, _) => Match::Out,
+                            (_, _, 0) if !short => Match::FailsLater,
+                            _ => Match::Gives(x),
+                        };
+                        let matches = nodes[b].iter().map(of).collect();
+                        Branch {
+                            matches,
+                            distinct,
+                            order,
+                            skip,
+                            limit,
+                        }
+                    };
+                    let branches: Vec<Branch> = written.iter().map(branch).collect();
+                    let found = count_in_order(&branches, union, enough, max)?;
+                    Ok(vec![ask(&text.replace('#', &found.to_string()))])
+                };
+                (0..3).map(row).collect()
+            };
+            let answer = |s: &Snapshot, asked: &str| -> Result<Vec<Vec<Value>>, &'static str> {
+                let text = format!("UNWIND [0, 1, 2] AS a {asked}");
+                match query_with(s, &text, &params, &options) {
+                    Ok(r) => Ok(r.rows),
+                    Err(Error::LimitExceeded(_)) => Err("limit"),
+                    Err(e) if e.to_string().contains("zero") => Err("zero"),
+                    Err(e) => panic!("{text}: {e}"),
+                }
+            };
+            let compared = format!("RETURN {}", text.replace('#', &count));
+            let what = format!("seed {seed}, {max_rows:?}: {compared}");
+            let found = answer(&snap, &compared);
+            let some = least
+                .zip(most)
+                .map(|(a, b)| (a..=b.min(a + MOST)).map(Some));
+            let possible: Vec<_> = some
+                .into_iter()
+                .flatten()
+                .chain([most])
+                .map(model)
+                .collect();
+            assert!(
+                possible.contains(&found),
+                "{what}: {found:?}, not {possible:?}; {nodes:?}"
+            );
+            let all = model(None);
+            let counted = format!("WITH a, {count} AS c RETURN {}", text.replace('#', "c"));
+            assert_eq!(answer(&snap, &counted), all, "{what}");
+            if plain && !short {
+                let listed = format!("RETURN {}", text.replace('#', &list));
+                assert_eq!(answer(&snap, &listed), all, "{what}: {listed}");
+            }
+            if let (Ok(found), Ok(all)) = (&found, &all) {
+                assert_eq!(found, all, "{what}");
+            }
+            let limited = StandingOptions::new().with_max_rows(max_rows);
+            let standing = StandingQuery::build_with(
+                &snap,
+                &format!("UNWIND [0, 1, 2] AS a {compared}"),
+                &params,
+                limited,
+            );
+            match (standing, &found) {
+                (Ok(q), Ok(rows)) => assert_eq!(&q.result().rows, rows, "{what}"),
+                (Err(_), Err(_)) => {}
+                (q, _) => panic!(
+                    "{what}: {found:?}, standing {:?}",
+                    q.map(|q| q.result().rows.clone())
+                ),
+            }
+            early += u64::from(found.is_ok() && all.is_err());
+            match found {
+                Ok(_) => answers += 1,
+                Err("limit") => limits += 1,
+                Err(_) => failed += 1,
+            }
+        }
+    }
+    assert!(
+        early > 3 * seeds && failed > 3 * seeds && limits > seeds / 4 && answers > 10 * seeds,
+        "{early} early, {failed} failed, {limits} limits, {answers} answers"
+    );
+}
