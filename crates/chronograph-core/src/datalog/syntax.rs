@@ -16,6 +16,7 @@ pub(crate) struct ProgramAst {
 pub(crate) type Label = Option<(String, usize)>;
 
 /// A fact (`body` empty) or a rule, with the byte range of its text.
+#[derive(Clone)]
 pub(crate) struct ClauseAst {
     pub(crate) head: AtomAst,
     pub(crate) body: Vec<LitAst>,
@@ -27,12 +28,14 @@ pub(crate) struct ClauseAst {
     pub(crate) label: Label,
 }
 
+#[derive(Clone)]
 pub(crate) struct AtomAst {
     pub(crate) name: String,
     pub(crate) pos: usize,
     pub(crate) args: Vec<ArgAst>,
 }
 
+#[derive(Clone)]
 pub(crate) enum ArgAst {
     Var(String, usize),
     Wild(usize),
@@ -47,6 +50,7 @@ impl ArgAst {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum LitAst {
     Atom(AtomAst),
     Neg(AtomAst),
@@ -73,6 +77,7 @@ pub(crate) enum LitAst {
     },
 }
 
+#[derive(Clone)]
 pub(crate) enum ExprAst {
     Var(String, usize),
     Const(Term),
