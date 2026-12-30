@@ -5041,6 +5041,19 @@ fn damaged_and_cut_packs_are_read_as_far_as_they_go_and_mended() {
         let left = left.map(|(object, _)| object.id).collect();
         cases.push((format!("bits at {places:?}"), bytes, left));
     }
+    // Whatever the end says, the objects are there. (Not even where one of them ends is a place to stop.)
+    let all: BTreeSet<CommitId> = objects.iter().map(|object| object.id).collect();
+    let tail = whole.len() - 56;
+    for bit in 0..56 * 8 {
+        let mut bytes = whole.clone();
+        bytes[tail + bit / 8] ^= 1 << (bit % 8);
+        cases.push((format!("bit {bit} of the end"), bytes, all.clone()));
+    }
+    for at in &ends[..objects.len()] {
+        let mut bytes = whole.clone();
+        bytes[tail..tail + 8].copy_from_slice(&(*at as u64).to_le_bytes());
+        cases.push((format!("an index at {at}"), bytes, all.clone()));
+    }
     for (what, bytes, left) in cases {
         for pack in packs::packs(repo.path()) {
             std::fs::remove_file(pack).unwrap();
