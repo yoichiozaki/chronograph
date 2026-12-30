@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
 };
@@ -23,7 +23,8 @@ use crate::repo::Repository;
 #[cfg(doc)]
 use crate::RemoteRepository;
 
-/// Connections served at the same time; further ones get `503`, unless one of these is idle.
+/// Connections served at the same time; further ones get `503`, unless one of these is idle or has
+/// been silent since it came (see [`SILENCE_TIME`]).
 const MAX_CONNECTIONS: usize = 64;
 /// How long the server waits for a client that stalls while it sends a body or takes a reply (see
 /// [`Paced`]).
@@ -38,6 +39,8 @@ const IDLE_TIME: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(15)
 };
+/// How long a new connection keeps its place without a byte if the server is full.
+const SILENCE_TIME: Duration = Duration::from_secs(1);
 /// Time a client has to send the request line and headers.
 const HEAD_DEADLINE: Duration = Duration::from_secs(30);
 /// After a reply sent before the request was read completely, the server reads (and discards)
@@ -45,6 +48,8 @@ const HEAD_DEADLINE: Duration = Duration::from_secs(30);
 /// that the client receives the reply rather than a connection reset.
 const LINGER_TIME: Duration = Duration::from_secs(2);
 const LINGER_BYTES: usize = 1 << 20;
+/// The same for a client that found the server full: the accepting thread reads it, without any wait.
+const BUSY_BYTES: usize = 1 << 17;
 
 /// State shared by the accepting thread and the connection threads.
 pub(in crate::remote) struct Shared {
@@ -57,7 +62,7 @@ pub(in crate::remote) struct Shared {
     pub(super) check: Option<Check>,
     /// Shared by the checks that are loading their two snapshots, which have to belong together.
     pub(super) loading: RwLock<()>,
-    pub(super) kept: Mutex<Kept>,
+    pub(in crate::remote) kept: Mutex<Kept>,
     stop: AtomicBool,
     /// Set by [`RepositoryServer::drain`]: requests not yet executing are refused.
     draining: AtomicBool,
@@ -81,7 +86,9 @@ pub(in crate::remote) struct Open {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::remote) enum State {
-    /// A request arrives, or the first one is awaited.
+    /// The first byte of the first request is awaited, since then.
+    Silent(Instant),
+    /// A request arrives.
     Reading,
     /// A request is executed or answered.
     Executing,
@@ -100,13 +107,18 @@ impl Open {
 }
 
 impl Connections {
-    /// Cuts the connection that has been idle for longest, whose place is free then.
+    /// Cuts the connection that has been idle for longest, or else the one that has been silent for longest
+    /// since it came, unless that is new. Its place is free then.
     fn evict(&mut self) {
-        let idle = self.open.iter().filter_map(|(&id, open)| match open.state {
-            State::Idle(since) => Some((since, id)),
+        let waiting = self.open.iter().filter_map(|(&id, open)| match open.state {
+            State::Idle(since) => Some((false, since, id)),
+            // (Without a handle, nothing could cut it short.)
+            State::Silent(since) if since.elapsed() > SILENCE_TIME && open.stream.is_some() => {
+                Some((true, since, id))
+            }
             _ => None,
         });
-        if let Some(open) = idle.min().and_then(|(_, id)| self.open.remove(&id)) {
+        if let Some(open) = waiting.min().and_then(|(_, _, id)| self.open.remove(&id)) {
             open.cut();
         }
     }
@@ -131,7 +143,7 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Registers a new connection, in the place of an idle one if need be; `None` if the server is full.
+    /// Registers a new connection, in the place of one that waits if need be; `None` if the server is full.
     pub(in crate::remote) fn open(self: &Arc<Self>, stream: &TcpStream) -> Option<Connection> {
         let mut c = self.connections();
         if c.open.len() >= MAX_CONNECTIONS {
@@ -144,13 +156,20 @@ impl Shared {
         c.next += 1;
         let open = Open {
             stream: stream.try_clone().ok(),
-            state: State::Reading,
+            state: State::Silent(Instant::now()),
         };
         c.open.insert(id, open);
         Some(Connection {
             shared: Arc::clone(self),
             id,
         })
+    }
+
+    /// Marks the new connection `id` as reading its first request, unless it has been cut meanwhile.
+    fn hear(&self, id: u64) -> bool {
+        let mut c = self.connections();
+        let entry = c.open.get_mut(&id);
+        entry.map(|entry| entry.state = State::Reading).is_some()
     }
 
     /// Marks connection `id` as executing its request, unless the server is draining.
@@ -436,23 +455,20 @@ fn refuse_busy(stream: &TcpStream) {
         Duration::from_secs(1),
     );
     let _ = stream.shutdown(Shutdown::Write);
-    if stream.set_nonblocking(true).is_ok() {
-        let mut sink = [0u8; 8192];
-        let mut reader = stream;
-        for _ in 0..16 {
-            match reader.read(&mut sink) {
-                Ok(n) if n > 0 => {}
-                _ => break,
-            }
-        }
-    }
+    let mut connection = Paced::new(stream, Duration::ZERO);
+    discard(&mut connection, BUSY_BYTES, Duration::ZERO);
 }
 
 fn serve_connection(stream: &TcpStream, shared: &Shared, id: u64) {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(Paced::new(stream, HEAD_DEADLINE));
+    reader.get_mut().grant(HEAD_DEADLINE, false);
+    // (If nothing comes, `handle` finds that out again and answers.)
+    arrives(reader.get_mut());
+    if !shared.hear(id) {
+        return;
+    }
     let read_all = loop {
-        reader.get_mut().grant(HEAD_DEADLINE, false);
         let Handled {
             method,
             reply,
@@ -467,13 +483,13 @@ fn serve_connection(stream: &TcpStream, shared: &Shared, id: u64) {
         if !next_request(&mut reader) || !shared.resume(id) {
             break true;
         }
+        reader.get_mut().grant(HEAD_DEADLINE, false);
     };
     // To close the socket is not enough: on Windows a child process inherits what `accept` returns, whoever starts
     // one meanwhile, and the connection would stay open for as long as that runs.
     let _ = stream.shutdown(Shutdown::Write);
     if !read_all {
-        reader.get_mut().grant(LINGER_TIME, false);
-        linger(&mut reader);
+        discard(reader.get_mut(), LINGER_BYTES, LINGER_TIME);
     }
 }
 
@@ -484,6 +500,11 @@ fn next_request(reader: &mut BufReader<Paced<&TcpStream>>) -> bool {
     }
     let connection = reader.get_mut();
     connection.grant(IDLE_TIME, false);
+    arrives(connection)
+}
+
+/// Waits for the next byte, for as long as was granted. Whether it has come.
+fn arrives(connection: &mut Paced<&TcpStream>) -> bool {
     let peek = |stream: &mut &TcpStream| stream.peek(&mut [0]);
     // On Windows, nothing wakes a blocked read when the connection is cut, so it is asked again and again.
     let arrived = match cfg!(windows) {
@@ -493,15 +514,16 @@ fn next_request(reader: &mut BufReader<Paced<&TcpStream>>) -> bool {
     arrived.is_ok_and(|bytes| bytes > 0)
 }
 
-/// Discards what the client still sends (bounded by the reader's deadline and
-/// [`LINGER_BYTES`]) after an early reply, then lets the connection close.
-fn linger(reader: &mut impl Read) {
+/// Discards what the client still sends, at most this many bytes and for this long.
+fn discard(connection: &mut Paced<&TcpStream>, bytes: usize, time: Duration) {
+    let begin = Instant::now();
     let mut sink = [0u8; 8192];
-    let mut left = LINGER_BYTES;
+    let mut left = bytes;
     while left > 0 {
-        match reader.read(&mut sink) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => left = left.saturating_sub(n),
+        let wait = time.saturating_sub(begin.elapsed());
+        match connection.read_within(&mut sink, wait) {
+            Ok(Some(n)) if n > 0 => left = left.saturating_sub(n),
+            _ => break,
         }
     }
 }

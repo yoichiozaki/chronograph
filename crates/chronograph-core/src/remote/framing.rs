@@ -239,7 +239,7 @@ pub(super) fn skip_headers(reader: &mut impl BufRead) -> io::Result<()> {
     let mut total = 0;
     loop {
         let line = read_line(reader, MAX_LINE)?;
-        total += line.len();
+        total += line.len() + 2;
         if total > MAX_HEADERS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

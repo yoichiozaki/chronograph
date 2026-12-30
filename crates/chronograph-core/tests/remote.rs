@@ -468,8 +468,14 @@ fn a_full_server_answers_busy_and_clients_retry() {
     let tmp = TempDir::new();
     let (server, remote, v1) = serve(&tmp, None);
     let addr = server.local_addr();
-    // Idle connections hold the 64 slots while the server waits for their request lines.
-    let idle: Vec<TcpStream> = (0..64).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    // Connections hold the 64 slots while the server waits for the rest of their request lines.
+    let idle: Vec<TcpStream> = (0..64)
+        .map(|_| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(b"G").unwrap();
+            stream
+        })
+        .collect();
     // A busy server closes the connection without waiting for the request, which may reset it
     // before this client has read the answer: then try again, as the library's client does.
     let busy = (0..100).find_map(|_| {
@@ -1328,6 +1334,10 @@ fn responses_are_framed_strictly() {
     let chunked = |body: &str| ok("Transfer-Encoding: chunked\r\n", body);
     let plain = ok(&format!("Content-Length: {n}\r\n"), &refs);
     let hint = "HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n";
+    let headers = |second: usize| {
+        let (first, second) = ("x".repeat(8186), "x".repeat(second));
+        format!("X: {first}\r\nY: {second}\r\n\r\n")
+    };
     for text in [
         plain.clone(),
         ok(
@@ -1342,6 +1352,9 @@ fn responses_are_framed_strictly() {
             "{la:X};a=\"b\"\r\n{a}\r\n00{lb:x}\r\n{b}\r\n000\r\nX: y\r\n\r\n"
         )),
         format!("{}{plain}", hint.repeat(4)),
+        // 16,384 bytes of trailers or of an interim answer, each line with its CRLF.
+        chunked(&format!("{n:x}\r\n{refs}\r\n0\r\n{}", headers(8186))),
+        format!("HTTP/1.1 103 Early Hints\r\n{}{plain}", headers(8186)),
     ] {
         let found = answer(1, text.clone()).remote_refs();
         assert_eq!(found.unwrap(), [("main".to_string(), id)], "{text}");
@@ -1385,6 +1398,14 @@ fn responses_are_framed_strictly() {
         (
             chunked(&format!("1;{}\r\na\r\n", "x".repeat(8000)).repeat(4)),
             "malformed chunked body",
+        ),
+        (
+            chunked(&format!("{n:x}\r\n{refs}\r\n0\r\n{}", headers(8187))),
+            "headers too large",
+        ),
+        (
+            format!("HTTP/1.1 103 Early Hints\r\n{}{plain}", headers(8187)),
+            "headers too large",
         ),
         (chunked("ffffffffffffffff\r\n"), "body too large"),
         (ok(&huge, ""), "body too large"),
@@ -1823,6 +1844,27 @@ fn idle_clients_make_room_for_others() {
     server.stop();
 }
 
+/// Clients that have connected and say nothing do not keep others out for as long as a request may take.
+#[test]
+fn silent_clients_make_room_for_others() {
+    let tmp = TempDir::new();
+    let (server, remote, v1) = serve(&tmp, None);
+    let mut silent = vec![TcpStream::connect(server.local_addr()).unwrap()];
+    std::thread::sleep(Duration::from_millis(200));
+    silent.extend((1..64).map(|_| TcpStream::connect(server.local_addr()).unwrap()));
+    std::thread::sleep(Duration::from_millis(1500));
+    let begun = std::time::Instant::now();
+    assert_eq!(remote.remote_ref("main").unwrap(), Some(v1));
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    // It is the first one that has made room.
+    assert!(is_over(&mut silent[0]));
+    for stream in &mut silent[1..] {
+        let answer = ask(stream, "GET /refs/main HTTP/1.1\r\n\r\n");
+        assert!(answer.1.starts_with(&v1.to_string()));
+    }
+    server.stop();
+}
+
 #[test]
 fn idle_connections_end_with_the_server() {
     for drains in [false, true] {
@@ -1844,6 +1886,48 @@ fn idle_connections_end_with_the_server() {
 fn answer_and_stay(stream: &mut TcpStream, body: &str) {
     let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
     stream.write_all((head + body).as_bytes()).unwrap();
+}
+
+/// Threads that share a repository do not open connections again and again.
+#[test]
+fn a_few_connections_wait_for_the_next_requests() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (arrived, arrivals) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (i, stream) in listener.incoming().enumerate() {
+            let (mut stream, arrived) = (stream.unwrap(), arrived.clone());
+            std::thread::spawn(move || {
+                while !try_head_of(&mut stream).is_empty() {
+                    let (go, may_go) = std::sync::mpsc::channel();
+                    arrived.send((i, go)).unwrap();
+                    may_go.recv().unwrap();
+                    answer_and_stay(&mut stream, &"9a".repeat(32));
+                }
+            });
+        }
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    // The connections of so many requests, all of which have come before the first answer goes.
+    let at_once = |requests: usize| -> Vec<usize> {
+        std::thread::scope(|scope| {
+            let waiting: Vec<_> = (0..requests)
+                .map(|_| {
+                    let client = scope.spawn(|| remote.remote_ref("main").unwrap());
+                    (client, arrivals.recv().unwrap())
+                })
+                .collect();
+            let answered = waiting.into_iter().map(|(client, (connection, go))| {
+                go.send(()).unwrap();
+                client.join().unwrap();
+                connection
+            });
+            answered.collect()
+        })
+    };
+    assert_eq!(at_once(6), [0, 1, 2, 3, 4, 5]);
+    // Four are kept, and the newest one goes first.
+    assert_eq!(at_once(5), [5, 4, 3, 2, 6]);
 }
 
 /// A server may close an idle connection at any moment. The next request comes again on a new one, and
@@ -1993,6 +2077,10 @@ fn redirections_and_encodings_are_named() {
             "HTTP 301: the server refers to \"https://b.example/x\"",
         ),
         ("302 Found\r\nlocation: /login\r\n", "\"/login\""),
+        (
+            "303 See Other\r\nLocation: /login\r\n",
+            "the server refers to \"/login\"",
+        ),
         ("307 T\r\nLocation: a\u{1b}[2J\r\n", "\"a\\u{1b}[2J\""),
         (
             "308 P\r\nContent-Encoding: gzip\r\nLocation: /b\r\n",
@@ -2089,6 +2177,32 @@ impl Connector for Tunnel {
         }
         Ok(Box::new(TcpStream::connect_timeout(&self.to, timeout)?))
     }
+}
+
+/// An attempt to connect that fails has sent nothing, so what comes next is no answer to a request sent again.
+#[test]
+fn a_push_that_could_not_connect_at_first_is_not_sent_again() {
+    let tmp = TempDir::new();
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    let old = origin.publish("main", &base(), None).unwrap().commit_id();
+    let new = commit_on_main(&origin, "next", |g| {
+        g.add_node("next").unwrap();
+    });
+    let server = RepositoryServer::start(origin, "127.0.0.1:0", None).unwrap();
+    let tunnel = Tunnel {
+        to: server.local_addr(),
+        attempts: Arc::default(),
+        failures: 1,
+        error: io::ErrorKind::ConnectionReset,
+    };
+    let remote = RemoteRepository::with_connector("https://graphs.example.org", tunnel).unwrap();
+    match remote.remote_fast_forward("main", old) {
+        Err(Error::NotFastForward {
+            current, new: sent, ..
+        }) => assert_eq!((current, sent), (new.to_string(), old.to_string())),
+        other => panic!("{other:?}"),
+    }
+    server.stop();
 }
 
 /// Like [`serve`], with a check of what is pushed. The last one is a handle of the served repository.
