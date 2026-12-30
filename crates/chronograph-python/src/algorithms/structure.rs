@@ -749,7 +749,7 @@ fn is_simple_path(
     nodes: &Bound<'_, PyAny>,
 ) -> PyResult<bool> {
     let g = snapshot.inner.clone();
-    let v = ids(nodes, "nodes")?;
+    let v = super::path_ids(nodes, "nodes")?;
     py.compute(move || alg::is_simple_path(&g, &refs(&v)))
 }
 

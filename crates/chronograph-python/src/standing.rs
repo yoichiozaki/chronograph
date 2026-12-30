@@ -159,10 +159,10 @@ impl PyStandingQuery {
     fn timeline<'py>(
         &self,
         py: Python<'py>,
-        versions: Vec<PyRef<'_, PySnapshot>>,
+        versions: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<Changes<'py>>> {
         let me = self.inner.clone();
-        let snaps: Vec<core::Snapshot> = versions.iter().map(|s| s.inner.clone()).collect();
+        let snaps = snapshots(versions)?;
         let line = py
             .compute(move || me.timeline(&snaps))?
             .map_err(|e| query::error(self.inner.text(), e))?;
