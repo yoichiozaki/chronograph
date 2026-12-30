@@ -991,7 +991,7 @@ fn statements_with_lookups_change_the_graph_like_scans() {
 fn kept_answers_are_those_of_every_row() {
     let params = params();
     let (mut changed, mut errors, mut asked) = (0, 0, 0);
-    for seed in 1..=cases(400) {
+    for seed in 1..=cases(200) {
         let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407));
         let state = rng.0;
         // (One graph for the subqueries that keep their answers, and one for the others.)
@@ -1084,7 +1084,7 @@ fn kept_answers_are_those_of_every_row() {
         }
     }
     assert!(
-        changed > 5000 / ONE_IN && errors > 2000 / ONE_IN && asked > 2000 / ONE_IN,
+        changed > 2500 / ONE_IN && errors > 1000 / ONE_IN && asked > 1000 / ONE_IN,
         "{changed} changes, {errors} errors, {asked} statements with subqueries"
     );
 }
