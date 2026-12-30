@@ -33,15 +33,23 @@ vertices on every workload, ran on GitHub in one hour (run 52683125543: 360 proc
 **Fifth round,** about packs, `https://`, checks of a server and plans: the mistakes about servers are corrected (memory that grew with every
 push, garbage collection, lost commits, `https://` that was slower than `http://` and lost numbers and exceptions). Done as well: #967
 (`serve --shapes` and other commands), #968 (tokens with names, the end of a process), #970 (relationships by type), #965 (packs
-after a loss) and #969 (connections that stay open). In work: #966 (repairs in bulk).
+after a loss), #969 (connections that stay open) and #966 (repairs in bulk, collections that need little space).
 
 **Sixth round,** about the code of the fifth: thirteen mistakes in queries, all corrected. Five of them gave wrong or old answers: standing queries
 that use a name again behind a projection, that merge graphs with blank nodes in common, and on undirected graphs that come to a relationship by a
 lookup; and the parent of a version that a check has refused, whose rows came in a wrong order. Random tests cover these cases now. A run of the whole CI on the branch (52733576481, 2026-12-30, commit 0e4546a3) found four more:
 a construct that Rust 1.88 does not know, Ctrl+C that was swallowed while an exception was looked at, reading on Windows that waited ten seconds
 for a directory in the place of a file, and a test that macOS cannot do. What the reviewers found missing is done as #977
-(`EXISTS` and `COUNT` in standing Cypher queries) and #978 (smaller things of the query languages). 212,000 answers of standing queries with
+(`EXISTS` and `COUNT` in standing Cypher queries), #978 (smaller things of the query languages), #981 (relationships of one node by their type, and by
+other properties) and #982 (one chain for trails, paths and lists). 212,000 answers of standing queries with
 subqueries along random histories were compared with fresh ones before the merge, without a difference.
+
+**Seventh round** (2026-12-31), about the code of the sixth. Gemini looked at repositories on disk and at connections, Opus at the answers of queries; the content filter
+of gpt-6.3-astra stopped every attempt with that model. Seven mistakes in the first part (#985 and #986): one wrong bit at the end of a pack could cost the commits
+behind it, and a push whose connection broke at the wrong moment said that it had gone through. Six in the second, among them `max_rows`, which counted
+other trails after an earlier statement had left an index, and a standing query that never came back because of one expensive subquery behind its page. While one of
+them was corrected, a seventh came up: a standing query with lists in lists could keep an old answer. The random comparisons find each of these in the old state now
+(18 times in 1,113 histories, and 21 times in 45), and nothing in 200,000 answers of the new one. What was missing is in work as #989 and #990.
 
 ## Beside other tools (2026-12-29)
 
