@@ -18,7 +18,6 @@ import pathlib
 import pickle
 import random
 import shlex
-import signal
 import socket
 import socketserver
 import ssl
@@ -1727,13 +1726,16 @@ class Https(RepoTest):
                         end(self.remote(proxy, timeout=timeout), proxy)
                     self.assertLess(time.monotonic() - begin, 30)
 
-    @unittest.skipIf(sys.platform == "win32", "signals of other processes")
     def test_a_signal_ends_the_silence(self) -> None:
         code = """
-            import signal, sys, chronograph
+            import signal, sys, threading, chronograph
             class Stop(TimeoutError): pass
             def stop(*_): raise Stop("by the handler")
-            signal.signal(signal.SIGUSR1, stop)
+            signal.signal(signal.SIGINT, stop)
+            def told():
+                sys.stdin.readline()
+                signal.raise_signal(signal.SIGINT)
+            threading.Thread(target=told, daemon=True).start()
             remote = chronograph.RemoteRepository(sys.argv[1], context=__import__("ssl")._create_unverified_context())
             try:
                 remote.refs()
@@ -1745,11 +1747,10 @@ class Https(RepoTest):
                 proxy = self.proxy()
                 proxy.silent = silent
                 argv = [sys.executable, "-c", textwrap.dedent(code), proxy.url]
-                with subprocess.Popen(argv, stdout=subprocess.PIPE, text=True) as child:
+                with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
                     try:
                         self.assertTrue(proxy.reached.wait(60))
-                        child.send_signal(signal.SIGUSR1)
-                        self.assertEqual(child.communicate(timeout=20)[0], "by the handler\n")
+                        self.assertEqual(child.communicate("now\n", timeout=20)[0], "by the handler\n")
                         self.assertEqual(child.returncode, 0)
                     finally:
                         child.kill()
@@ -1853,7 +1854,7 @@ class CheckedPushes(RepoTest):
         tip = clone.get_ref("main")
         assert tip is not None
         clone.update_ref("team/x", tip, expected=None)
-        for answer, name in [(None, "main"), (True, "team/x")]:
+        for answer, name in [(None, "main"), (True, "team/x")]:  # noqa: B007 (the check reads it)
             clone.push(remote, name)
             self.assertEqual(origin.get_ref(name), tip)
         self.assertEqual(calls[-1], ("team/x", None, ["a"]))
