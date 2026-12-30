@@ -22,6 +22,8 @@ const SLICE: Duration = Duration::from_millis(100);
 /// Opens connections with an ``ssl.SSLContext``.
 pub(super) struct Tls {
     context: Py<PyAny>,
+    /// See [`Secure`].
+    close: Py<PyAny>,
     tcp: TcpConnector,
 }
 
@@ -41,6 +43,11 @@ impl Tls {
         };
         Ok(Tls {
             context: context.unbind(),
+            close: py
+                .import("socket")?
+                .getattr("SocketType")?
+                .getattr("close")?
+                .unbind(),
             tcp: TcpConnector::new(),
         })
     }
@@ -60,7 +67,7 @@ impl Connector for Tls {
             };
             Ok((stream, family))
         })?;
-        let secure = attached(|py| {
+        let (secure, close) = attached(|py| {
             let socket = adopt(py, stream, family)?;
             // Certificates have no dot behind the name, which only tells resolvers that it is complete.
             let name = host.strip_suffix('.').unwrap_or(host);
@@ -71,7 +78,7 @@ impl Connector for Tls {
             options.set_item("do_handshake_on_connect", false)?;
             let context = self.context.bind(py);
             match context.call_method("wrap_socket", (&socket,), Some(&options)) {
-                Ok(secure) => Ok(secure.unbind()),
+                Ok(secure) => Ok((secure.unbind(), self.close.clone_ref(py))),
                 Err(e) => {
                     socket.call_method0("close")?;
                     Err(e)
@@ -81,6 +88,7 @@ impl Connector for Tls {
         .map_err(gone)?;
         let mut secure = Secure {
             socket: Some(secure),
+            close,
             wait: timeout,
             slice: None,
         };
@@ -124,6 +132,9 @@ fn adopt<'py>(py: Python<'py>, stream: TcpStream, family: &str) -> PyResult<Boun
 struct Secure {
     /// Taken when it is closed.
     socket: Option<Py<PyAny>>,
+    /// The method ``close`` of the base class. It runs no code of Python, and so no signal handler, and is there also
+    /// when the modules are not any more.
+    close: Py<PyAny>,
     /// How long a call may wait.
     wait: Duration,
     /// The time limit of the socket.
@@ -197,15 +208,14 @@ impl Write for Secure {
 impl Drop for Secure {
     fn drop(&mut self) {
         if let Some(socket) = self.socket.take() {
-            // The answer has been read, or nobody wants it any more. (The last reference to a connection that is
-            // kept may go while an exception is on its way, which this call must not touch.)
-            let _ = attached(|py| {
+            // The answer has been read, or nobody wants it any more. The last reference to a connection that is kept can
+            // go anywhere, also at the end of the interpreter or while an exception is on its way.
+            ending::visit(|py| {
                 let raised = PyErr::take(py);
-                let closed = socket.bind(py).call_method0("close").map(drop);
+                let _ = self.close.call1(py, (socket,));
                 if let Some(raised) = raised {
                     raised.restore(py);
                 }
-                closed
             });
         }
     }

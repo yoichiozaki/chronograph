@@ -1525,29 +1525,41 @@ CERTIFICATES = pathlib.Path(__file__).parent / "data"
 
 
 class TlsProxy(socketserver.ThreadingTCPServer):
-    """Passes on what it decrypts to ``target``, the address of a server. ``requests`` has what came first on each
-    connection, after the handshake."""
+    """Passes on what it decrypts to ``target``, the address of a server; without ``tls`` just what comes.
+    ``requests`` has what each connection has sent, after the handshake."""
 
     allow_reuse_address = True
     daemon_threads = True
     block_on_close = False
 
-    def __init__(self, target: tuple[str, int], certificate: str = "localhost.pem") -> None:
+    def __init__(self, target: tuple[str, int], certificate: str = "localhost.pem", tls: bool = True) -> None:
         super().__init__(("127.0.0.1", 0), TlsConnection)
         self.target = target
+        self.tls = tls
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(CERTIFICATES / certificate, CERTIFICATES / "test-only.key")
-        self.requests: list[bytes] = []
+        self.requests: list[bytearray] = []
         self.connections = 0
-        #: Connections that say nothing: ``"handshake"`` from the beginning, ``"answer"`` after the handshake.
+        #: How many connections the clients have closed.
+        self.ended = 0
+        #: Connections that say nothing: ``"handshake"`` from the beginning, ``"answer"`` after the handshake,
+        #: ``"second"`` after the second request.
         self.silent = ""
         #: So many connections end without an answer from now on: ``"handshake"`` or ``"answer"``.
         self.breaks: list[str] = []
         #: How much of an answer passes until the connection breaks off without the end that TLS has.
         self.cut: int | None = None
+        #: Answers the first request of a connection, which then ends (see ``ask``).
+        self.answer: Callable[[socket.socket, bytes], object] | None = None
         self.reached = threading.Event()
         self.over = threading.Event()
-        self.url = f"https://localhost:{self.server_address[1]}"
+        self.url = f"http{'s' * tls}://localhost:{self.server_address[1]}"
+
+    def ask(self, request: bytes) -> bytes:
+        """The answer of the server to one request, which is the last one of its connection."""
+        with socket.create_connection(self.target, timeout=60) as server:
+            server.sendall(request.replace(b"\r\n", b"\r\nConnection: close\r\n", 1))
+            return b"".join(iter(lambda: server.recv(65536), b""))
 
     def __enter__(self) -> TlsProxy:
         self.thread = threading.Thread(target=self.serve_forever, args=(0.01,))
@@ -1579,20 +1591,36 @@ class TlsConnection(socketserver.BaseRequestHandler):
             proxy.reached.set()
             proxy.over.wait(60)
             return
-        with proxy.context.wrap_socket(self.request, server_side=True) as client:
+        if proxy.tls:
+            self.request = proxy.context.wrap_socket(self.request, server_side=True)
+        with self.request as client:
             first = client.recv(65536)
-            proxy.requests.append(first)
+            sent = bytearray(first)
+            proxy.requests.append(sent)
             if ends:
                 return
-            if proxy.silent:
+            if proxy.silent == "answer":
                 proxy.reached.set()
                 proxy.over.wait(60)
                 return
+            if proxy.answer:
+                self.complete(client, sent)
+                proxy.answer(client, bytes(sent))
+                return
             with socket.create_connection(proxy.target) as server:
                 server.sendall(first)
-                self.pump(client, server)
+                self.pump(client, server, sent)
 
-    def pump(self, client: ssl.SSLSocket, server: socket.socket) -> None:
+    def complete(self, client: socket.socket, sent: bytearray) -> None:
+        """Reads the rest of a request."""
+        while b"\r\n\r\n" not in sent:
+            sent += client.recv(65536)
+        head = bytes(sent).partition(b"\r\n\r\n")[0]
+        length = int(head.lower().split(b"content-length: ")[1].split(b"\r\n")[0])
+        while len(sent) < len(head) + 4 + length:
+            sent += client.recv(65536)
+
+    def pump(self, client: socket.socket, server: socket.socket, sent: bytearray) -> None:
         """One thread for both directions: an SSLSocket is not for two of them."""
         client.setblocking(False)
         passed = 0
@@ -1600,9 +1628,15 @@ class TlsConnection(socketserver.BaseRequestHandler):
             try:
                 data = client.recv(65536)
                 if not data:
+                    self.server.ended += 1
+                    return
+                sent += data
+                if self.server.silent == "second":
+                    self.server.reached.set()
+                    self.server.over.wait(60)
                     return
                 server.sendall(data)
-            except ssl.SSLWantReadError:
+            except (ssl.SSLWantReadError, BlockingIOError):
                 pass
             server.settimeout(0.002)
             try:
@@ -1612,15 +1646,18 @@ class TlsConnection(socketserver.BaseRequestHandler):
             finally:
                 server.settimeout(60)
             if self.server.cut is not None:
-                answer = answer[: self.server.cut - passed]
+                answer = answer[: max(0, self.server.cut - passed)]
             passed += len(answer)
             if not answer:
                 if self.server.cut is None:
                     client.settimeout(60)
-                    client.unwrap()
+                    if isinstance(client, ssl.SSLSocket):
+                        client.unwrap()
                 return
             client.settimeout(60)
             client.sendall(answer)
+            if passed == self.server.cut:
+                return
             client.setblocking(False)
 
 
@@ -1634,13 +1671,14 @@ class Https(RepoTest):
         self.addCleanup(server.stop)
         self.address = server.address
 
-    def proxy(self, certificate: str = "localhost.pem") -> TlsProxy:
-        proxy = TlsProxy(self.address, certificate)
+    def proxy(self, certificate: str = "localhost.pem", tls: bool = True) -> TlsProxy:
+        proxy = TlsProxy(self.address, certificate, tls)
         self.enterContext(proxy)
         return proxy
 
     def remote(self, proxy: TlsProxy, **options: Any) -> cg.RemoteRepository:
-        options.setdefault("context", ssl.create_default_context(cafile=self.authority))
+        if proxy.tls:
+            options.setdefault("context", ssl.create_default_context(cafile=self.authority))
         return cg.RemoteRepository(proxy.url, token="s3cret", **options)
 
     def big(self, repo: cg.Repository, name: str) -> str:
@@ -1675,6 +1713,113 @@ class Https(RepoTest):
         self.assertTrue(clone.verify().ok)
         with self.assertRaisesRegex(cg.RepositoryError, "token"):
             cg.RemoteRepository(proxy.url, context=ssl.create_default_context(cafile=self.authority)).refs()
+
+    def replicate(self, remote: cg.RemoteRepository, name: str) -> None:
+        """A clone, a push and a pull, each with something to send."""
+        clone = cg.Repository.clone_from(remote, self.root / name)
+        for repo, move in ((clone, clone.push), (self.origin, clone.pull)):
+            with repo.transaction("main", message="next") as g:
+                g.add_node(f"{name} {move.__name__}")
+            self.assertEqual(move(remote, "main"), repo.get_ref("main"))
+        self.assertEqual(clone.refs(), self.origin.refs())
+
+    def test_one_connection_carries_many_requests(self) -> None:
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                proxy = self.proxy(tls=tls)
+                remote = self.remote(proxy)
+                self.replicate(remote, f"clone {tls}")
+                [sent] = proxy.requests
+                self.assertGreaterEqual(sent.count(b" HTTP/1.1\r\n"), 8)
+                # A copy has a connection of its own, and so has what comes out of a pickle.
+                again = copy.copy(remote) if tls else pickle.loads(pickle.dumps(remote))
+                for each in (again, remote, again):
+                    self.assertEqual(each.refs(), self.origin.refs())
+                self.assertEqual(proxy.connections, 2)
+
+    def test_a_proxy_that_closes_after_every_answer(self) -> None:
+        for tls, says in itertools.product((False, True), (b"close", b"keep-alive")):
+            with self.subTest(tls=tls, says=says):
+                proxy = self.proxy(tls=tls)
+
+                def answer(client: socket.socket, request: bytes, proxy: TlsProxy = proxy, says: bytes = says) -> None:
+                    client.sendall(proxy.ask(request).replace(b"Connection: close", b"Connection: " + says, 1))
+
+                proxy.answer = answer
+                self.replicate(self.remote(proxy), f"clone {tls} {says!r}")
+                self.assertGreaterEqual(proxy.connections, 8)
+                self.assertEqual({sent.count(b" HTTP/1.1\r\n") for sent in proxy.requests}, {1})
+
+    def test_the_connection_goes_with_its_repository(self) -> None:
+        def connected(proxy: TlsProxy) -> cg.RemoteRepository:
+            remote = self.remote(proxy)
+            remote.refs()
+            return remote
+
+        def fail() -> None:
+            raise KeyError("while the connection is on the stack")
+
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                proxy = self.proxy(tls=tls)
+                remote = connected(proxy)
+                self.assertEqual(proxy.ended, 0)
+                del remote
+                with self.assertRaisesRegex(KeyError, "on the stack"):
+                    (connected(proxy), fail())
+                gc.collect()
+                deadline = time.monotonic() + 60
+                while proxy.ended < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual((proxy.connections, proxy.ended), (2, 2))
+
+    def test_an_idle_connection_does_not_disturb_the_end_of_a_process(self) -> None:
+        code = """
+            import ssl, sys, chronograph
+            remote = chronograph.RemoteRepository(sys.argv[1], token="s3cret", context=ssl._create_unverified_context())
+            print(len(remote.refs()))
+        """
+        proxy = self.proxy()
+        argv = [*PYTHON, "-X", "dev", "-c", textwrap.dedent(code), proxy.url]
+        ended = subprocess.run(argv, capture_output=True, encoding="utf-8", timeout=60, check=False)
+        self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, "1\n", ""))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "forks")
+    def test_a_fork_does_not_share_the_connection(self) -> None:
+        code = """
+            import os, ssl, sys, chronograph
+            context = ssl._create_unverified_context() if sys.argv[1].startswith("https") else None
+            remote = chronograph.RemoteRepository(sys.argv[1], token="s3cret", context=context)
+            remote.refs()
+            child = os.fork()
+            for _ in range(20):
+                assert len(remote.refs()) == 1
+            if child:
+                assert os.waitpid(child, 0)[1] == 0
+                remote.refs()
+        """
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                proxy = self.proxy(tls=tls)
+                argv = [*PYTHON, "-c", textwrap.dedent(code), proxy.url]
+                ended = subprocess.run(argv, capture_output=True, encoding="utf-8", timeout=60, check=False)
+                self.assertEqual(ended.returncode, 0, ended.stderr)
+                self.assertEqual([sent.count(b" HTTP/1.1\r\n") for sent in proxy.requests], [22, 20])
+
+    def test_a_connection_is_not_kept_after_a_stop(self) -> None:
+        for tls in (False, True):
+            with self.subTest(tls=tls):
+                proxy = self.proxy(tls=tls)
+                remote = self.remote(proxy, timeout=600)
+                remote.refs()
+                proxy.silent = "second"
+                with cg.cancellation() as token, ThreadPoolExecutor(1) as pool:
+                    pool.submit(lambda proxy=proxy, token=token: (proxy.reached.wait(60), token.cancel()))
+                    with self.assertRaises(cg.ComputationCancelledError):
+                        remote.refs()
+                proxy.silent = ""
+                self.assertEqual(remote.refs(), self.origin.refs())
+                self.assertEqual(proxy.connections, 2)
 
     def test_errors_have_the_number_of_the_system(self) -> None:
         with socket.create_server(("127.0.0.1", 0)) as listener:
@@ -1758,13 +1903,18 @@ class Https(RepoTest):
         proxy.breaks = ["handshake", "answer", "handshake"]
         self.assertEqual(remote.refs(), self.origin.refs())
         self.assertEqual(proxy.connections, 4)
-        # An answer without its end is no answer.
+        # An answer without its end is no answer. The connection that was kept has had its part already, so it ends
+        # before an answer, which is no attempt.
         proxy.cut = 150
         with self.assertRaises(cg.RepositoryError):
             remote.refs()
         self.assertEqual(proxy.connections, 9)
 
     def test_silence_ends(self) -> None:
+        def ask(remote: cg.RemoteRepository) -> None:
+            while True:
+                remote.refs()
+
         def cancelled(remote: cg.RemoteRepository, proxy: TlsProxy) -> None:
             def stop() -> None:
                 proxy.reached.wait(60)
@@ -1773,20 +1923,20 @@ class Https(RepoTest):
             with cg.cancellation() as token, ThreadPoolExecutor(1) as pool:
                 stopper = pool.submit(stop)
                 try:
-                    remote.refs()
+                    ask(remote)
                 finally:
                     stopper.result()
 
         def in_a_thread(remote: cg.RemoteRepository, _: TlsProxy) -> None:
             with ThreadPoolExecutor(1) as pool:
-                pool.submit(remote.refs).result()
+                pool.submit(ask, remote).result()
 
         ends: list[tuple[Callable[[cg.RemoteRepository, TlsProxy], object], float, type[Exception], str]] = [
-            (lambda remote, _: remote.refs(), 0.5, cg.RepositoryError, "timed out"),
+            (lambda remote, _: ask(remote), 0.5, cg.RepositoryError, "timed out"),
             (in_a_thread, 0.5, cg.RepositoryError, "timed out"),
             (cancelled, 600, cg.ComputationCancelledError, ""),
         ]
-        for silent in ("handshake", "answer"):
+        for silent in ("handshake", "answer", "second"):
             for end, timeout, error, reason in ends:
                 with self.subTest(silent=silent, error=error):
                     proxy = self.proxy()
@@ -1800,10 +1950,12 @@ class Https(RepoTest):
         code = """
             import ssl, sys, threading, chronograph
             context = ssl._create_unverified_context()
-            remote = chronograph.RemoteRepository(sys.argv[1], context=context, timeout=600)
-            threading.Thread(target=remote.refs, daemon=True).start()
+            remote = chronograph.RemoteRepository(sys.argv[1], token="s3cret", context=context, timeout=600)
+            def ask():
+                while True: remote.refs()
+            threading.Thread(target=ask, daemon=True).start()
         """
-        for silent, (end, status) in itertools.product(("handshake", "answer"), ENDS):
+        for silent, (end, status) in itertools.product(("handshake", "answer", "second"), ENDS):
             with self.subTest(silent=silent, end=end):
                 proxy = self.proxy()
                 proxy.silent = silent
@@ -1838,13 +1990,14 @@ class Https(RepoTest):
                 sys.stdin.readline()
                 signal.raise_signal(signal.SIGINT)
             threading.Thread(target=told, daemon=True).start()
-            remote = chronograph.RemoteRepository(sys.argv[1], context=__import__("ssl")._create_unverified_context())
+            context = __import__("ssl")._create_unverified_context()
+            remote = chronograph.RemoteRepository(sys.argv[1], token="s3cret", context=context)
             try:
-                remote.refs()
+                while True: remote.refs()
             except Stop as e:
                 print(e)
         """
-        for silent in ("handshake", "answer"):
+        for silent in ("handshake", "answer", "second"):
             with self.subTest(silent=silent):
                 proxy = self.proxy()
                 proxy.silent = silent
