@@ -198,7 +198,7 @@ skip that this table does not give for the interpreter.
 | | CPython 3.11, 3.12, 3.14, 3.15 | CPython 3.13 | CPython 3.14t, 3.15t |
 |---|---|---|---|
 | NetworkX, rdflib, owlrl, pyshacl | required | required | required |
-| NumPy (values that `from_networkx` converts), SciPy (HiGHS, for the exact solvers), PyArrow, Polars and pandas (tables for `from_arrow` and `to_arrow`) | skipped: `numpy is not installed`, `scipy is not installed`, `pyarrow is not installed`, `polars is not installed`, `pandas is not installed` | required | skipped: `numpy is not installed`, `scipy is not installed`, `pyarrow is not installed`, `polars is not installed`, `pandas is not installed` |
+| NumPy (values that `from_networkx` converts), SciPy (HiGHS, for the exact solvers), PyArrow, Polars, pandas and DuckDB (tables for `from_arrow` and `to_arrow`) | skipped: `numpy is not installed`, `scipy is not installed`, `pyarrow is not installed`, `polars is not installed`, `pandas is not installed`, `duckdb is not installed` | required | skipped: `numpy is not installed`, `scipy is not installed`, `pyarrow is not installed`, `polars is not installed`, `pandas is not installed`, `duckdb is not installed` |
 | pytest (for `scripts/networkx_suite.py`, on Linux) | not installed | required | not installed |
 | an import leaves the GIL disabled (`test_threads.py`) | skipped: `free-threaded CPython only` | skipped: `free-threaded CPython only` | runs |
 | a membership check of a repository releases the GIL (`test_repository.py`) | runs | runs | skipped: `no GIL to release` |
