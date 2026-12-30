@@ -3919,11 +3919,17 @@ fn a_change_leads_back_through_the_lists_that_it_is_in() {
          [x IN nodes(q) | [(x)-[:KNOWS]->(m) | m]]] AS friends"
             .to_owned(),
         // p19 leads another team, so its own answer changes as that of a variable, too: the list that it is in still
-        // has to be found.
+        // has to be found, whichever of the two comes first.
         format!(
             "MATCH (t:Team) OPTIONAL MATCH (t)<-[:LEADS]-(l) \
              RETURN t, COUNT {{ (l)-[:KNOWS]->()-[:KNOWS]->(:Company) }} AS n, \
              [x IN {team} | [y IN [(x)-[:KNOWS]->(m) | m] | EXISTS {{ (y)-[:KNOWS]->(:Company) }}]] AS e"
+        ),
+        format!(
+            "MATCH (t:Team) OPTIONAL MATCH (t)<-[:LEADS]-(l) \
+             RETURN t, \
+             [x IN {team} | [y IN [(x)-[:KNOWS]->(m) | m] | EXISTS {{ (y)-[:KNOWS]->(:Company) }}]] AS e, \
+             COUNT {{ (l)-[:KNOWS]->()-[:KNOWS]->(:Company) }} AS n"
         ),
     ] {
         let work = [100, 1000].map(|n| {
