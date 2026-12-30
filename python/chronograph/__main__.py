@@ -62,6 +62,12 @@ class _Parser(argparse.ArgumentParser):
 
     failure = 2
 
+    def print_help(self, file: Any = None) -> None:
+        if file is None or file is sys.stdout:
+            _print(self.format_help().encode())
+        else:
+            super().print_help(file)
+
     def error(self, message: str) -> NoReturn:
         self.print_usage(sys.stderr)
         self.exit(self.failure, f"{self.prog}: error: {message}\n")
@@ -436,6 +442,8 @@ def _pack(args: argparse.Namespace) -> int:
 
 
 def _verify(args: argparse.Namespace) -> int:
+    if args.commit is not None and args.unreachable:
+        raise Failed("--commit and --unreachable exclude each other")
     repo = cg.Repository(args.path)
     commit = None if args.commit is None else _resolve(repo, args.commit)
     return _verified(args, repo.verify(commit_id=commit, unreachable=args.unreachable, progress=_progress("looked at")))

@@ -1265,7 +1265,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   same container (PID and time namespace), and no process with that number and start time is left.
   Everything else stays locked until somebody deletes the file by hand: a lock from another machine,
   from before a restart or a power failure, from another container or from an earlier version, every
-  lock on macOS, and one on a system whose `/proc` hides the processes of others (`hidepid`). Make sure
+  lock on macOS, and one on a system whose `/proc` hides the processes of others (`hidepid`). On Linux
+  without hard links, a process killed just as it creates the lock can also leave an empty lock. Make sure
   that nobody is at work before you delete one.
 - **Locks that get lost.** Somebody may delete the lock file of a writer that is at work, and a file
   server closes the files of a client whose connection breaks, which deletes the lock on Windows. So a

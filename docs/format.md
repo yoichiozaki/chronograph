@@ -187,6 +187,8 @@ of every directory created and the directory of a deleted ref. Object files and 
 once written; a writer that finds an object already present keeps it.
 
 A **lock file** is created exclusively, and the lock is held as long as the file exists, whatever is in it.
+On Linux, where hard links work, the writer creates that name by linking a temporary file in which it
+has already written who holds the lock. A process killed before that leaves only a temporary file for `gc`.
 Its content only tells the next one whether the holder can still be alive: the process ID in decimal
 and a newline and, where the system tells enough (Linux), a second line with the start of the process in
 clock ticks since the boot, the host name, the boot ID, the PID namespace and the time namespace, separated

@@ -517,6 +517,12 @@ class RepositoryCommands(RepoTest):
         self.assertEqual((done["mended"], done["ok"], done["intact"], done["refs"]), ([cut], True, 6, {}))
         self.assertEqual(object_file(repo, cut).read_bytes(), object_file(whole, cut).read_bytes())
 
+    def test_verify_rejects_conflicting_options_before_looking_up_refs(self) -> None:
+        self.repo()
+        error = self.cli("verify", "repo", "--commit", "missing", "--unreachable", status=2)
+        self.assertIn("--commit", error)
+        self.assertIn("--unreachable", error)
+
     def closed_pipe(self, *args: str) -> subprocess.CompletedProcess[bytes]:
         reader, writer = os.pipe()
         os.close(reader)
@@ -533,6 +539,10 @@ class RepositoryCommands(RepoTest):
         repo = self.repo()
         repo.publish("main", cg.Graph().commit(), base=None)
         done = self.closed_pipe("refs", str(repo.path))
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+
+    def test_help_to_a_closed_pipe(self) -> None:
+        done = self.closed_pipe("verify", "--help")
         self.assertEqual((done.returncode, done.stderr), (0, b""))
 
     def test_closed_pipe_preserves_differences_and_conflicts(self) -> None:

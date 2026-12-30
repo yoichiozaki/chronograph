@@ -640,6 +640,37 @@ impl LockFile {
 
     /// Creates the lock file `path` if there is none, and writes into it who holds it.
     fn create(path: &Path) -> io::Result<LockFile> {
+        #[cfg(target_os = "linux")]
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let id = std::process::id();
+        let holder = match (start_of(id), place()) {
+            (Ok(Some(start)), Some(place)) => format!("{id}\n{start} {place}\n"),
+            _ => format!("{id}\n"),
+        };
+        #[cfg(target_os = "linux")]
+        {
+            // A kill between creation and writing would leave a lock nobody can take over.
+            // Use a temporary name that gc also collects at the root of the repository.
+            let mut turns = Turns::new();
+            loop {
+                let (tmp, mut file) = Unfinished::create(&path.with_file_name(super::MARKER))?;
+                #[cfg(test)]
+                if tests::STOP_BEFORE_LOCK_WRITE.replace(false) {
+                    super::tests::step("lock: writing");
+                }
+                file.write_all(holder.as_bytes())?;
+                match tmp.rename(&mut turns, |from| fs::hard_link(from, path)) {
+                    None => continue,
+                    Some(Ok(())) => return Ok(LockFile(path.to_path_buf(), file)),
+                    Some(Err(e)) => match e.kind() {
+                        io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied => break,
+                        _ => return Err(e),
+                    },
+                }
+            }
+        }
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(windows)]
@@ -657,11 +688,6 @@ impl LockFile {
                 .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
         }
         let mut file = options.open(path)?;
-        let id = std::process::id();
-        let holder = match (start_of(id), place()) {
-            (Ok(Some(start)), Some(place)) => format!("{id}\n{start} {place}\n"),
-            _ => format!("{id}\n"),
-        };
         let _ = file.write_all(holder.as_bytes());
         Ok(LockFile(path.to_path_buf(), file))
     }
@@ -1181,6 +1207,26 @@ mod tests {
         assert!((0..1000).all(|_| !something.is_over(Some(&tmp.0))));
         let mut unknown = long();
         assert!((0..1000).all(|_| !unknown.is_over(None)));
+    }
+
+    // Other interleavings begin after the lock is held.
+    #[cfg(target_os = "linux")]
+    thread_local! {
+        pub(super) static STOP_BEFORE_LOCK_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_is_not_visible_before_its_holder_is_written() {
+        let tmp = TempDir::new("lock-holder");
+        let path = tmp.0.join("gc.lock");
+        STOP_BEFORE_LOCK_WRITE.set(true);
+        assert!(super::super::gc::tests::crash(0, || {
+            LockFile::create(&path).unwrap();
+        }));
+        assert!(!path.exists());
+        let lock = LockFile::create(&path).unwrap();
+        lock.check().unwrap();
     }
 
     /// With this variable, the test below is the process that is killed with the lock that it names.
