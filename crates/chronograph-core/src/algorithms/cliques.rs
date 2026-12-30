@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use super::frozen::Frozen;
-use super::{Lists, NodeMap, check_dense, require_undirected, to_ids, to_map};
+use super::memory::{Lists, dense};
+use super::{NodeMap, require_undirected, to_ids, to_map};
 use crate::cancel::{self, Ticker};
 use crate::error::Result;
 use crate::graph::Snapshot;
@@ -239,24 +240,20 @@ pub(crate) fn visit_maximal_cliques(
     adj: &[Vec<usize>],
     visit: &mut dyn FnMut(&[usize]) -> Result<()>,
 ) -> Result<()> {
-    bron_kerbosch(adj, None, visit)
+    bron_kerbosch(adj, false, &mut |c| visit(c).map(|()| true)).map(drop)
 }
 
+/// Whether `visit` has seen every maximal clique: it returns whether to go on. They come in sorted order if
+/// `ordered`, which takes longer: a branch is entered although a pivot would show that it is not needed.
 fn bron_kerbosch(
     adj: &[Vec<usize>],
-    limit: Option<usize>,
-    visit: &mut dyn FnMut(&[usize]) -> Result<()>,
-) -> Result<()> {
-    let ordered = limit.is_some();
-    let mut remaining = limit;
-    let mut visit = |c: &[usize]| -> Result<bool> {
+    ordered: bool,
+    visit: &mut dyn FnMut(&[usize]) -> Result<bool>,
+) -> Result<bool> {
+    let mut visit = |c: &[usize]| {
         #[cfg(test)]
         VISITED.with(|n| n.set(n.get() + 1));
-        visit(c)?;
-        if let Some(n) = &mut remaining {
-            *n -= 1;
-        }
-        Ok(remaining == Some(0))
+        visit(c)
     };
     let ticker = Ticker::new();
     let order = if ordered {
@@ -280,39 +277,77 @@ fn bron_kerbosch(
             .copied()
             .filter(|&u| pos[u] < pos[v])
             .collect();
-        let mut r = vec![v];
         if p.is_empty() {
-            if x.is_empty() && visit(&r)? {
-                return Ok(());
+            if x.is_empty() && !visit(&[v])? {
+                return Ok(false);
             }
             continue;
         }
-        let mut stack = vec![frame(adj, p, x, ordered, &ticker)];
-        while let Some(f) = stack.last_mut() {
-            let Some(u) = f.candidates.next() else {
-                stack.pop();
-                r.pop();
-                continue;
-            };
-            // Moving u from P to X before descending does not affect either
-            // intersection: u is not its own neighbor.
-            let i = f.p.partition_point(|&w| w < u);
-            f.p.remove(i);
-            f.x.insert(f.x.partition_point(|&w| w < u), u);
-            let p = intersect(&f.p, &adj[u], &ticker);
-            r.push(u);
-            if p.is_empty() {
-                if !intersects(&f.x, &adj[u]) && visit(&r)? {
-                    return Ok(());
-                }
-                r.pop();
-            } else {
-                let x = intersect(&f.x, &adj[u], &ticker);
-                stack.push(frame(adj, p, x, ordered, &ticker));
-            }
+        if !extend(adj, vec![v], p, x, ordered, &ticker, &mut visit)? {
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Frames without a maximal clique after which a search in order looks ahead.
+const PATIENCE: usize = 256;
+
+/// [`bron_kerbosch`] for the maximal cliques that `r` and some of the nonempty `p` make, but none of `x`.
+fn extend(
+    adj: &[Vec<usize>],
+    mut r: Vec<usize>,
+    p: Vec<usize>,
+    x: Vec<usize>,
+    ordered: bool,
+    ticker: &Ticker,
+    visit: &mut dyn FnMut(&[usize]) -> Result<bool>,
+) -> Result<bool> {
+    let mut stack = vec![frame(adj, p, x, ordered, ticker)];
+    let mut in_vain = 0;
+    while let Some(f) = stack.last_mut() {
+        let Some(u) = f.candidates.next() else {
+            stack.pop();
+            r.pop();
+            continue;
+        };
+        // Moving u from P to X before descending does not affect either
+        // intersection: u is not its own neighbor.
+        let i = f.p.partition_point(|&w| w < u);
+        f.p.remove(i);
+        f.x.insert(f.x.partition_point(|&w| w < u), u);
+        let p = intersect(&f.p, &adj[u], ticker);
+        r.push(u);
+        if p.is_empty() {
+            if !intersects(&f.x, &adj[u]) {
+                in_vain = 0;
+                if !visit(&r)? {
+                    return Ok(false);
+                }
+            }
+            r.pop();
+        } else {
+            let x = intersect(&f.x, &adj[u], ticker);
+            in_vain += usize::from(ordered);
+            // Most branches can be empty. The search with a pivot sees that sooner.
+            if in_vain > PATIENCE
+                && extend(
+                    adj,
+                    Vec::new(),
+                    p.clone(),
+                    x.clone(),
+                    false,
+                    ticker,
+                    &mut |_| Ok(false),
+                )?
+            {
+                r.pop();
+                continue;
+            }
+            stack.push(frame(adj, p, x, ordered, ticker));
+        }
+    }
+    Ok(true)
 }
 
 /// Every maximal clique of an undirected graph, each sorted, sorted by members. Isolated nodes
@@ -322,7 +357,8 @@ pub fn find_cliques(snapshot: &Snapshot) -> Result<Vec<Vec<Arc<str>>>> {
     find_cliques_with_limit(snapshot, None)
 }
 
-/// The first `limit` maximal cliques in sorted order, or all of them for `None`.
+/// The first `limit` maximal cliques in sorted order, or all of them for `None`. A graph with no more than
+/// `limit` of them takes as long as without a limit. In one with more, a second search finds the first ones.
 pub fn find_cliques_with_limit(
     snapshot: &Snapshot,
     limit: Option<usize>,
@@ -332,19 +368,32 @@ pub fn find_cliques_with_limit(
     if limit == Some(0) {
         return Ok(Vec::new());
     }
+    let limit = limit.unwrap_or(usize::MAX);
+    let adj = simple_adj(&g);
     let mut out = Lists::new("maximal cliques");
-    bron_kerbosch(&simple_adj(&g), limit, &mut |c| {
+    let all = bron_kerbosch(&adj, false, &mut |c| {
+        if out.lists.len() == limit {
+            return Ok(false);
+        }
         #[cfg(test)]
         HELD.with(|n| n.set(n.get() + 1));
         let mut c = c.to_vec();
-        if limit.is_none() {
-            cancel::sort(&mut c);
-        }
-        out.push(c)
+        cancel::sort(&mut c);
+        out.push(c)?;
+        Ok(true)
     })?;
-    if limit.is_none() {
+    if all {
         cancel::sort(&mut out.lists);
+        return out.ids(&g);
     }
+    // More than `limit`, in an order in which the first ones can come last.
+    out = Lists::new("maximal cliques");
+    bron_kerbosch(&adj, true, &mut |c| {
+        #[cfg(test)]
+        HELD.with(|n| n.set(n.get() + 1));
+        out.push(c.to_vec())?;
+        Ok(out.lists.len() < limit)
+    })?;
     out.ids(&g)
 }
 
@@ -372,8 +421,7 @@ impl Bits {
     pub(crate) fn from_adj(adj: &[Vec<usize>]) -> Result<Self> {
         let n = adj.len();
         let words = n.div_ceil(64).max(1);
-        check_dense(n, words, size_of::<u64>())?;
-        let mut rows = vec![0u64; n * words];
+        let mut rows = dense(n, words, 0u64)?;
         let ticker = Ticker::new();
         for (v, list) in adj.iter().enumerate() {
             ticker.tick_by(1 + list.len());
@@ -500,9 +548,12 @@ pub fn clique_number(snapshot: &Snapshot) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::generators::{complete_multipartite_graph, cycle_graph};
+    use super::super::generators::{complete_multipartite_graph, cycle_graph, gnp_random_graph};
+    use super::super::rng::Rng;
     use super::super::{could_be_isomorphic, disjoint_union, k_clique_communities};
     use super::*;
+    use crate::cancel::run_until;
+    use crate::graph::Graph;
 
     /// What `f` returns, the maximal cliques that it found and those that it held.
     fn counted<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
@@ -517,8 +568,67 @@ mod tests {
         let s = complete_multipartite_graph(&[3; 30]).unwrap();
         assert_eq!(
             counted(|| find_cliques_with_limit(&s, Some(10)).unwrap().len()),
-            (10, 10, 10)
+            // One more in the search with a pivot shows that there are more. Then the first ones.
+            (10, 11 + 10, 10 + 10)
         );
+    }
+
+    /// A clique of `k` nodes, and for each of them one more node that all the others lead to: `k + 1`
+    /// maximal cliques, but `2^k` sets of the first `k` that no excluded node rules out.
+    fn all_but_one(k: usize) -> Snapshot {
+        let ids: Vec<String> = (0..2 * k).map(|i| format!("{i:03}")).collect();
+        let mut g = Graph::new(false);
+        g.add_nodes(ids.iter().map(|x| &**x)).unwrap();
+        for u in 0..k {
+            for v in (u + 1..k).chain((k..2 * k).filter(|v| v - k != u)) {
+                g.add_edge(&ids[u], &ids[v], 1).unwrap();
+            }
+        }
+        g.commit("all but one")
+    }
+
+    #[test]
+    fn a_limit_does_not_make_the_search_exponential() {
+        let s = all_but_one(40);
+        let all = find_cliques(&s).unwrap();
+        let steps = |limit| {
+            (1..)
+                .map(|i| 1usize << i)
+                .find(|&n| run_until(n, || find_cliques_with_limit(&s, limit)).is_some())
+                .unwrap()
+        };
+        let free = steps(None);
+        assert_eq!(all.len(), 41);
+        for limit in [41, 42, usize::MAX] {
+            assert_eq!(find_cliques_with_limit(&s, Some(limit)).unwrap(), all);
+            assert!(steps(Some(limit)) <= free, "{limit}");
+        }
+        // The first ones of more, where nearly every branch in the order of the IDs is empty.
+        for limit in [1, 20, 32, 40] {
+            let within = run_until(1 << 24, || {
+                find_cliques_with_limit(&s, Some(limit)).unwrap()
+            });
+            assert_eq!(within.as_deref(), Some(&all[..limit]), "{limit}");
+        }
+    }
+
+    #[test]
+    fn a_limit_cuts_the_sorted_list() {
+        let mut rng = Rng::new(953);
+        for round in 0..60 {
+            let n = 1 + rng.below(12) as usize;
+            let p = 0.1 + 0.8 * rng.unit();
+            let s = gnp_random_graph(n, p, round, false).unwrap();
+            let all = find_cliques(&s).unwrap();
+            for limit in 0..=all.len() + 1 {
+                let got = find_cliques_with_limit(&s, Some(limit)).unwrap();
+                assert_eq!(
+                    got,
+                    all[..limit.min(all.len())],
+                    "round {round}, limit {limit}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::lowlink::{Marks, blocks, strong_components};
-use super::{Edge, Lists, Path, check_dense, require_nodes, require_undirected, to_ids};
+use super::memory::{Lists, check_dense, dense_rows};
+use super::{Edge, Path, require_nodes, require_undirected, to_ids};
 use crate::cancel::{self, Large, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -129,30 +130,28 @@ fn cyclic_parts(
 /// after each search, so acyclic regions are never explored: Johnson's algorithm without a
 /// bound (or with a `length_bound` of at least `n`), Gupta and Suzumura's bounded search (as
 /// NetworkX) otherwise. At most `limit` cycles are collected. The number of cycles can grow
-/// exponentially.
+/// exponentially: `LimitExceeded` when there is no memory for the next one.
 pub fn simple_cycles(
     snapshot: &Snapshot,
     length_bound: Option<usize>,
     limit: Option<usize>,
-) -> Vec<Vec<Arc<str>>> {
+) -> Result<Vec<Vec<Arc<str>>>> {
     let g = snapshot.frozen();
     let n = g.n();
     let limit = limit.unwrap_or(usize::MAX);
-    let mut found = Large::new(Vec::new());
+    let mut found = Lists::new("simple cycles");
+    let mut kept = Ok(());
     if length_bound == Some(0) || limit == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // A bound of at least n nodes bounds nothing.
     let bound = length_bound.filter(|&b| b < n);
-    let keep = |cycle: Vec<usize>, found: &mut Vec<Vec<usize>>| -> bool {
-        if !g.directed && cycle.len() == 2 {
-            return found.len() < limit;
+    let mut keep = |cycle: Vec<usize>| -> bool {
+        let again = cycle.len() == 2 || cycle.len() > 2 && cycle[1] > cycle[cycle.len() - 1];
+        if g.directed || !again {
+            kept = found.push(cycle);
         }
-        if !g.directed && cycle.len() > 2 && cycle[1] > cycle[cycle.len() - 1] {
-            return found.len() < limit;
-        }
-        found.push(cycle);
-        found.len() < limit
+        kept.is_ok() && found.lists.len() < limit
     };
     let mut marks = Marks::new(n);
     let all: Vec<usize> = (0..n).collect();
@@ -172,7 +171,7 @@ pub fn simple_cycles(
     'search: loop {
         let s = pending.peek().map_or(n, |Reverse((s, _))| *s);
         while let Some(v) = loops.next_if(|&v| v <= s) {
-            if !keep(vec![v], &mut found) {
+            if !keep(vec![v]) {
                 break 'search;
             }
         }
@@ -191,14 +190,10 @@ pub fn simple_cycles(
             member[x] = true;
         }
         let more = match bound {
-            None => johnson(&g, s, &member, &mut blocked, &mut bset, &mut |c| {
-                keep(c, &mut found)
-            }),
+            None => johnson(&g, s, &member, &mut blocked, &mut bset, &mut keep),
             Some(b) => {
                 let scratch = (&mut lock[..], &mut bset[..], &mut on_path[..]);
-                bounded(&g, s, b, &region, &member, scratch, &mut |c| {
-                    keep(c, &mut found)
-                })
+                bounded(&g, s, b, &region, &member, scratch, &mut keep)
             }
         };
         if !more {
@@ -218,15 +213,16 @@ pub fn simple_cycles(
             member[x] = false;
         }
     }
-    let mut cycles: Vec<Vec<usize>> = found
-        .into_inner()
-        .into_iter()
-        .map(|c| canonical(c, g.directed))
-        .collect();
-    cycles.sort_unstable();
-    cycles.dedup();
-    cycles.into_iter().map(|c| to_ids(&g, c)).collect()
+    kept?;
+    for cycle in found.lists.iter_mut() {
+        g.tick();
+        *cycle = canonical(std::mem::take(cycle), g.directed);
+    }
+    cancel::sort(&mut found.lists);
+    found.lists.dedup();
+    found.ids(&g)
 }
+
 /// Johnson's search for the cycles through `s` within the `member` nodes, reporting each to
 /// `emit` (which returns whether to go on); returns `false` once `emit` asked to stop.
 fn johnson(
@@ -502,13 +498,10 @@ pub fn minimum_cycle_basis(snapshot: &Snapshot, weighted: bool) -> Result<Vec<Ve
     }
     let chords: Vec<usize> = (0..m).filter(|&e| !in_tree[e]).collect();
     check_dense(chords.len(), words, size_of::<u64>())?;
-    let witnesses = chords.iter().map(|&e| {
-        g.tick_by(1 + words / 32);
-        let mut v = vec![0u64; words];
+    let mut orth: Large<Vec<Vec<u64>>> = Large::new(dense_rows(chords.len(), words, 0)?);
+    for (v, &e) in orth.iter_mut().zip(&chords) {
         v[e / 64] |= 1 << (e % 64);
-        v
-    });
-    let mut orth: Large<Vec<Vec<u64>>> = Large::new(cancel::collect(witnesses));
+    }
     let bit = |v: &[u64], e: usize| v[e / 64] >> (e % 64) & 1 == 1;
     let wt = |e: usize| if weighted { u128::from(edges[e].2) } else { 1 };
     let mut basis: Vec<(u128, Vec<usize>)> = Vec::new();

@@ -4,9 +4,10 @@
 
 use super::components::weak_components;
 use super::fixed::{Exact, Scale, with_exact};
+use super::memory::{check_dense, square};
 use super::portable::{ln, times_pow2};
 use super::spectral::nonnegative_expm;
-use super::{NodeMap, Nodes, require_directed, require_undirected, square, to_ids, to_map};
+use super::{NodeMap, Nodes, require_directed, require_undirected, to_ids, to_map};
 use crate::cancel::{Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -171,24 +172,26 @@ pub fn communicability_betweenness_centrality(snapshot: &Snapshot) -> Result<Nod
         for (i, &v) in comp.iter().enumerate() {
             local[v] = i;
         }
-        // With this one, two exponentials and what the second is made of.
-        let mut a = square(k, 0.0f64, 5)?;
+        // The graph with and without a node, an exponential, and two matrices to compute one.
+        check_dense(k, k, 5 * size_of::<f64>())?;
+        let mut a = square(k, 0.0f64)?;
+        let mut cut = square(k, 0.0f64)?;
         for (i, &v) in comp.iter().enumerate() {
             for &u in g.out(v) {
                 a[i * k + local[u as usize]] = 1.0;
             }
         }
-        let (full, full_exp) = nonnegative_expm(&a, k);
+        let (full, full_exp) = nonnegative_expm(&a, k)?;
         if full.iter().any(|&x| x < reliable) {
             return Err(Error::Overflow("communicability range"));
         }
         for r in 0..k {
-            let mut cut = a.clone();
+            cut.copy_from_slice(&a);
             for x in 0..k {
                 cut[r * k + x] = 0.0;
                 cut[x * k + r] = 0.0;
             }
-            let (without, without_exp) = nonnegative_expm(&cut, k);
+            let (without, without_exp) = nonnegative_expm(&cut, k)?;
             let ratio = times_pow2(1.0, without_exp - full_exp);
             let mut total = 0.0;
             for p in 0..k {

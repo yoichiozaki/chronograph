@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::generators::{edges_fit, nodes, nodes_product, nodes_sum, room};
+use super::memory::reserve;
 use super::search::{INF, search};
 use super::{
     NotPartition, block_labels, known, new_snapshot, require_directed, require_undirected,
@@ -218,8 +219,9 @@ pub fn ego_graph(
 /// that are not adjacent (ordered pairs if directed); self-loops are dropped.
 pub fn complement(snapshot: &Snapshot) -> Result<Snapshot> {
     let g = snapshot.frozen();
-    edges_fit(complement_edges(&g))?;
-    let mut edges: Large<Edges> = Large::new(Vec::new());
+    let count = complement_edges(&g);
+    edges_fit(g.n(), count)?;
+    let mut edges: Large<Edges> = Large::new(room(count, "edge count")?);
     for (u, v) in missing_pairs(&g) {
         edges.push((g.id(u), g.id(v), 1));
     }
@@ -503,7 +505,7 @@ fn distinct(ids: &[Arc<str>], separator: &str) -> Result<()> {
 pub fn line_graph(snapshot: &Snapshot, separator: &str) -> Result<Snapshot> {
     let g = snapshot.frozen();
     nodes(g.edges)?;
-    edges_fit(line_graph_edges(&g))?;
+    edges_fit(g.edges, line_graph_edges(&g))?;
     let list = g.edge_list();
     let ids: Vec<Arc<str>> = list
         .iter()
@@ -543,12 +545,14 @@ pub fn line_graph(snapshot: &Snapshot, separator: &str) -> Result<Snapshot> {
     }
     cancel::sort(&mut pairs);
     pairs.dedup();
-    let edges = pairs
-        .into_iter()
-        .inspect(|_| g.tick())
-        .filter(|&(i, j)| i != j || g.directed)
-        .map(|(i, j)| (ids[i].clone(), ids[j].clone(), 1));
-    let edges = Large::new(cancel::collect(edges));
+    let mut edges: Large<Edges> = Large::new(room(pairs.len() as u128, "edge count")?);
+    edges.extend(
+        pairs
+            .into_iter()
+            .inspect(|_| g.tick())
+            .filter(|&(i, j)| i != j || g.directed)
+            .map(|(i, j)| (ids[i].clone(), ids[j].clone(), 1)),
+    );
     new_snapshot(g.directed, &ids, &edges, "line graph")
 }
 
@@ -601,9 +605,7 @@ pub fn power(snapshot: &Snapshot, k: u128) -> Result<Snapshot> {
         // Every pair once, from its smaller node.
         ball.retain(|&v| v > u);
         ball.sort_unstable();
-        edges
-            .try_reserve(ball.len())
-            .map_err(|_| Error::Overflow("edge count"))?;
+        reserve(&mut edges, ball.len(), "the list of the edges")?;
         edges.extend(ball.iter().map(|&v| (g.id(u), g.id(v), 1)));
     }
     new_snapshot(false, &g.ids, &edges, "power")
@@ -649,7 +651,7 @@ fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result
     let directed = ga.directed;
     let (na, nb) = (ga.n(), gb.n());
     let n = nodes_product(na, nb)?;
-    edges_fit(product_edges(&ga, &gb, kind))?;
+    edges_fit(n, product_edges(&ga, &gb, kind))?;
     let mut ids: Large<Vec<Arc<str>>> = Large::new(room(n as u128, "node count")?);
     // Node `(x, y)` is number `x * nb + y`.
     let id = |x: usize, y: usize| x * nb + y;
@@ -717,11 +719,12 @@ fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result
             }
         }
     }
-    let edges = edges
-        .iter()
-        .map(|&(u, v)| (ids[u].clone(), ids[v].clone(), 1));
-    let edges: Large<Edges> = Large::new(cancel::collect(edges.inspect(|_| ticker.tick())));
-    new_snapshot(directed, &ids, &edges, "product")
+    let mut list: Large<Edges> = Large::new(room(edges.len() as u128, "edge count")?);
+    list.extend(edges.iter().map(|&(u, v)| {
+        ticker.tick();
+        (ids[u].clone(), ids[v].clone(), 1)
+    }));
+    new_snapshot(directed, &ids, &list, "product")
 }
 
 /// Cartesian product: `(a1, b1) ~ (a2, b2)` when one coordinate is equal and the other

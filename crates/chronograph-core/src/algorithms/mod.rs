@@ -57,7 +57,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use crate::cancel::{self, Large};
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::symbols::Handle;
@@ -98,6 +98,7 @@ mod leiden;
 mod links;
 mod lowlink;
 mod matching;
+mod memory;
 mod misc;
 mod multicommodity;
 mod operators;
@@ -429,13 +430,15 @@ fn known<T>(g: &Frozen, values: &HashMap<String, T>) -> Result<()> {
 }
 
 /// A new root snapshot (a new lineage) with the given nodes and edges, for algorithms whose
-/// result is a graph. Edges must be distinct (in either orientation if undirected).
+/// result is a graph. Edges must be distinct (in either orientation if undirected). `LimitExceeded` if there
+/// is no memory for it.
 pub(crate) fn new_snapshot(
     directed: bool,
     nodes: &[Arc<str>],
     edges: &[(Arc<str>, Arc<str>, u64)],
     message: &str,
 ) -> Result<Snapshot> {
+    memory::check_graph(nodes.len(), edges.len() as u128, 0)?;
     let mut graph = Graph::new(directed).draft();
     graph.add_nodes(nodes)?;
     graph.add_edges(edges.iter().map(|(u, v, w)| (u, v, *w)))?;
@@ -502,124 +505,6 @@ fn check_probability(name: &str, x: f64) -> Result<()> {
             "{name} must be in [0, 1], got {x}"
         )))
     }
-}
-
-/// `LimitExceeded` unless there is memory for `bytes`, all that `what` takes at a time. An allocation that
-/// fails ends the process, so an algorithm whose tables grow with the square of its input asks before it
-/// starts.
-fn check_memory(bytes: u128, what: std::fmt::Arguments<'_>) -> Result<()> {
-    check_more_memory(0, bytes, what)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The bytes that [`check_more_memory`] takes for all the memory there is.
-    static MEMORY: std::cell::Cell<u128> = const { std::cell::Cell::new(u128::MAX) };
-}
-
-/// [`check_memory`] for `more` bytes of something that already holds `held`.
-fn check_more_memory(held: u128, more: u128, what: std::fmt::Arguments<'_>) -> Result<()> {
-    let bytes = held.saturating_add(more);
-    let fits = usize::try_from(more).is_ok_and(|more| {
-        #[cfg(test)]
-        if bytes > MEMORY.get() {
-            return false;
-        }
-        let mut room: Vec<u8> = Vec::new();
-        let fits = room.try_reserve_exact(more).is_ok();
-        std::hint::black_box(room);
-        fits
-    });
-    if fits {
-        Ok(())
-    } else {
-        Err(no_memory(bytes, what))
-    }
-}
-
-fn no_memory(bytes: u128, what: std::fmt::Arguments<'_>) -> Error {
-    Error::LimitExceeded(format!(
-        "{what} takes {:.1} GB, more than there is memory for",
-        bytes as f64 / 1e9
-    ))
-}
-
-/// A result of lists whose number can grow exponentially with the graph and is known only when all of
-/// them are found.
-struct Lists<T: Send + 'static> {
-    lists: Large<Vec<Vec<T>>>,
-    /// What the lists are, in errors.
-    what: &'static str,
-    /// The bytes that are held.
-    held: u128,
-    /// The bytes that there was memory for when it was last asked for, less those taken since.
-    room: u128,
-}
-
-impl<T: Send + 'static> Lists<T> {
-    /// The memory asked for at a time: asking takes longer than to add a short list.
-    const STEP: u128 = 1 << 20;
-
-    fn new(what: &'static str) -> Self {
-        Lists {
-            lists: Large::new(Vec::new()),
-            what,
-            held: 0,
-            room: 0,
-        }
-    }
-
-    /// `LimitExceeded` if there is no memory for `list` in addition to those before it.
-    fn push(&mut self, list: Vec<T>) -> Result<()> {
-        let bytes = (size_of_val(&*list) + size_of::<Vec<T>>()) as u128;
-        let (count, name) = (self.lists.len() + 1, self.what);
-        if bytes > self.room {
-            let more = bytes.max(Self::STEP);
-            check_more_memory(
-                self.held,
-                more,
-                format_args!("a list of at least {count} {name}"),
-            )?;
-            self.room = more;
-        }
-        self.lists.try_reserve(1).map_err(|_| {
-            no_memory(
-                self.held + bytes,
-                format_args!("a list of at least {count} {name}"),
-            )
-        })?;
-        self.room -= bytes;
-        self.held += bytes;
-        self.lists.push(list);
-        Ok(())
-    }
-}
-
-impl Lists<usize> {
-    /// The same lists in IDs.
-    fn ids(self, g: &Frozen) -> Result<Vec<Vec<Arc<str>>>> {
-        let mut out = Lists::new(self.what);
-        out.held = self.held;
-        for list in self.lists.iter() {
-            out.push(to_ids(g, list.iter().copied()))?;
-        }
-        Ok(out.lists.into_inner())
-    }
-}
-
-/// [`check_memory`] for a dense matrix with `bytes` in each cell.
-fn check_dense(rows: usize, columns: usize, bytes: usize) -> Result<()> {
-    check_memory(
-        rows as u128 * columns as u128 * bytes as u128,
-        format_args!("a dense matrix of {rows} x {columns}"),
-    )
-}
-
-/// A row-major `n x n` matrix full of `value`, if there is memory for `count` of them, as many as the
-/// algorithm has at a time.
-fn square<T: Clone>(n: usize, value: T, count: usize) -> Result<Vec<T>> {
-    check_dense(n, n, count * size_of::<T>())?;
-    Ok(vec![value; n * n])
 }
 
 fn duplicate_node(node: &str) -> Error {

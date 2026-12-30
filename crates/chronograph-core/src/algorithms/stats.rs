@@ -9,7 +9,7 @@ use super::clustering::{DegreeKind, parse_degree, strength_of};
 use super::frozen::Frozen;
 use super::operators::{complement_edges, missing_pairs};
 use super::portable::{exponent, pow2};
-use super::{NodeMap, check_memory, require_directed, require_nodes, to_ids, to_map};
+use super::{NodeMap, memory, require_directed, require_nodes, to_ids, to_map};
 use crate::bigint::{BigInt, ratio_to_f64};
 use crate::cancel::Large;
 use crate::error::{Error, Result};
@@ -306,11 +306,10 @@ pub fn nodes_with_selfloops(snapshot: &Snapshot) -> Vec<Arc<str>> {
 pub fn non_edges(snapshot: &Snapshot) -> Result<Vec<(Arc<str>, Arc<str>)>> {
     let g = snapshot.frozen();
     let count = complement_edges(&g);
-    check_memory(
-        count * size_of::<(Arc<str>, Arc<str>)>() as u128,
+    let mut out = Large::new(memory::room(
+        count,
         format_args!("a list of the {count} pairs without an edge"),
-    )?;
-    let mut out = Large::new(Vec::with_capacity(count as usize));
+    )?);
     for (u, v) in missing_pairs(&g) {
         out.push((g.id(u), g.id(v)));
     }

@@ -20,19 +20,19 @@ use std::sync::Arc;
 use super::components::weak_components;
 use super::frozen::Frozen;
 use super::laplacian::{Modes, modes};
+use super::memory::{check_dense, square};
 use super::portable::{dot, hypot, times_pow2};
-use super::{NodeMap, not_connected, require_nodes, require_undirected, square, to_ids, to_map};
+use super::{NodeMap, not_connected, require_nodes, require_undirected, to_ids, to_map};
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
 /// Eigenvalues (ascending) of a symmetric matrix given in row-major order.
-fn symmetric_eigenvalues(a: &[f64], n: usize) -> Vec<f64> {
+fn symmetric_eigenvalues(mut v: Vec<f64>, n: usize) -> Vec<f64> {
     let ticker = Ticker::new();
     if n == 0 {
         return Vec::new();
     }
-    let mut v = a.to_vec();
     let mut d = vec![0.0f64; n];
     let mut e = vec![0.0f64; n];
     let idx = |r: usize, c: usize| r * n + c;
@@ -181,11 +181,10 @@ fn weight(weighted: bool, w: u64) -> f64 {
     if weighted { w as f64 } else { 1.0 }
 }
 
-/// Dense adjacency (self-loops on the diagonal) of an undirected graph, if there is memory for `count`
-/// such matrices.
-fn adjacency(g: &Frozen, weighted: bool, count: usize) -> Result<Vec<f64>> {
+/// Dense adjacency (self-loops on the diagonal) of an undirected graph.
+fn adjacency(g: &Frozen, weighted: bool) -> Result<Vec<f64>> {
     let n = g.n();
-    let mut a = square(n, 0.0, count)?;
+    let mut a = square(n, 0.0)?;
     for (u, v, w) in g.edge_list() {
         let x = weight(weighted, w);
         a[u * n + v] = x;
@@ -195,9 +194,9 @@ fn adjacency(g: &Frozen, weighted: bool, count: usize) -> Result<Vec<f64>> {
 }
 
 /// The rows and columns of [`adjacency`] that belong to `nodes` (ascending).
-fn adjacency_among(g: &Frozen, nodes: &[usize], weighted: bool, count: usize) -> Result<Vec<f64>> {
+fn adjacency_among(g: &Frozen, nodes: &[usize], weighted: bool) -> Result<Vec<f64>> {
     let k = nodes.len();
-    let mut a = square(k, 0.0, count)?;
+    let mut a = square(k, 0.0)?;
     for (i, &u) in nodes.iter().enumerate() {
         for (&v, &w) in g.out(u).iter().zip(g.out_w(u)) {
             if let Ok(j) = nodes.binary_search(&(v as usize)) {
@@ -260,7 +259,8 @@ fn require_linked(g: &Frozen, weighted: bool) -> Result<()> {
 fn laplacian_modes(g: &Frozen, nodes: &[usize], weighted: bool, normalized: bool) -> Result<Modes> {
     let k = nodes.len();
     // The factorization turns it into a second one.
-    let a = adjacency_among(g, nodes, weighted, 2)?;
+    check_dense(k, k, 2 * size_of::<f64>())?;
+    let a = adjacency_among(g, nodes, weighted)?;
     let scale: Vec<f64> = (0..k)
         .map(|i| {
             let degree: f64 = a[i * k..][..k].iter().sum();
@@ -297,8 +297,7 @@ pub fn laplacian_spectrum(
 pub fn adjacency_spectrum(snapshot: &Snapshot, weighted: bool) -> Result<Vec<f64>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    // The eigenvalues are found in a copy.
-    Ok(symmetric_eigenvalues(&adjacency(&g, weighted, 2)?, g.n()))
+    Ok(symmetric_eigenvalues(adjacency(&g, weighted)?, g.n()))
 }
 
 /// Algebraic connectivity: the second smallest Laplacian eigenvalue, with a small relative error.
@@ -382,8 +381,9 @@ fn closed_walks(g: &Frozen) -> Result<Vec<f64>> {
     for nodes in weak_components(g) {
         // exp(A) is the square of the symmetric exp(A / 2), so its diagonal sums the squares of
         // the rows.
-        let a = adjacency_among(g, &nodes, false, 3)?;
-        let (half, e) = nonnegative_expm_root(&a, nodes.len(), 1);
+        check_dense(nodes.len(), nodes.len(), 3 * size_of::<f64>())?;
+        let a = adjacency_among(g, &nodes, false)?;
+        let (half, e) = nonnegative_expm_root(&a, nodes.len(), 1)?;
         for (row, &v) in half.chunks_exact(nodes.len()).zip(&nodes) {
             out[v] = times_pow2(dot(row, row), 2 * e);
         }
@@ -430,15 +430,15 @@ pub fn estrada_index(snapshot: &Snapshot) -> Result<f64> {
 /// truncating the series in each of the `N` factors drops a relative `2^-60` of the walks, and
 /// the squarings multiply the rounding errors by at most `N`. Entries smaller than about
 /// `2^-1000` times the largest one underflow. `O(m k nnz + s k^3)` time.
-pub(crate) fn nonnegative_expm(a: &[f64], k: usize) -> (Vec<f64>, i64) {
+pub(crate) fn nonnegative_expm(a: &[f64], k: usize) -> Result<(Vec<f64>, i64)> {
     nonnegative_expm_root(a, k, 0)
 }
 
 /// [`nonnegative_expm`] without its last `halvings` squarings (at most 5): `exp(A / 2^halvings)`.
-fn nonnegative_expm_root(a: &[f64], k: usize, halvings: u32) -> (Vec<f64>, i64) {
+fn nonnegative_expm_root(a: &[f64], k: usize, halvings: u32) -> Result<(Vec<f64>, i64)> {
     let ticker = Ticker::new();
     if k == 0 {
-        return (Vec::new(), 0);
+        return Ok((Vec::new(), 0));
     }
     let rows: Vec<Vec<(usize, f64)>> = (0..k)
         .map(|p| {
@@ -477,11 +477,11 @@ fn nonnegative_expm_root(a: &[f64], k: usize, halvings: u32) -> (Vec<f64>, i64) 
     }
     // Horner: H = I + (A / N) H / j for j = m, ..., 1, starting from H = I. Every H is a
     // polynomial in A and symmetric, so half of it is computed.
-    let mut h = vec![0.0; k * k];
+    let mut h = square(k, 0.0)?;
     for p in 0..k {
         h[p * k + p] = 1.0;
     }
-    let mut next = vec![0.0; k * k];
+    let mut next = square(k, 0.0)?;
     for j in (1..=m).rev() {
         for p in 0..k {
             let (above, row) = next.split_at_mut(p * k);
@@ -526,7 +526,7 @@ fn nonnegative_expm_root(a: &[f64], k: usize, halvings: u32) -> (Vec<f64>, i64) 
         e = 2 * e + shift;
         std::mem::swap(&mut h, &mut next);
     }
-    (h, e)
+    Ok((h, e))
 }
 
 /// Communicability `exp(A)[u][v]` between all pairs (Estrada and Hatano), `A` the unweighted
@@ -540,8 +540,9 @@ pub fn communicability(snapshot: &Snapshot) -> Result<NodeMap<NodeMap<f64>>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let n = g.n();
-    let (m, e) = nonnegative_expm(&adjacency(&g, false, 3)?, n);
-    let values: Vec<f64> = m.iter().map(|&x| times_pow2(x, e)).collect();
+    check_dense(n, n, 3 * size_of::<f64>())?;
+    let (mut values, e) = nonnegative_expm(&adjacency(&g, false)?, n)?;
+    values.iter_mut().for_each(|x| *x = times_pow2(*x, e));
     if values.iter().any(|x| x.is_infinite()) {
         return Err(Error::Overflow("communicability"));
     }
@@ -577,7 +578,7 @@ fn grounded_conductances(
     for (i, &v) in order.iter().enumerate() {
         pos[v] = i;
     }
-    let mut c = square(k, 0.0, 1)?;
+    let mut c = square(k, 0.0)?;
     let mut to_ground = vec![0.0; k];
     for (u, v, w) in g.edge_list() {
         if u == v {

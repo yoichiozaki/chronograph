@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::frozen::Frozen;
-use super::{NodeMap, check_dense, check_probability, require_undirected, to_map};
+use super::memory::{check_dense, dense_rows};
+use super::{NodeMap, check_probability, require_undirected, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -57,25 +58,23 @@ fn propagate(
     max_iter: usize,
     names: &[Arc<str>],
     g: &Frozen,
-) -> NodeMap<Arc<str>> {
+) -> Result<NodeMap<Arc<str>>> {
     let n = p.len();
-    let mut f = vec![vec![0.0f64; k]; n];
+    let mut f = dense_rows(n, k, 0.0f64)?;
+    let mut next = dense_rows(n, k, 0.0f64)?;
     for _ in 0..max_iter {
-        let next: Vec<Vec<f64>> = (0..n)
-            .map(|v| {
-                g.tick_by(1 + (1 + p[v].len()) * k / 32);
-                let mut row = base[v].clone();
-                for &(u, x) in &p[v] {
-                    for c in 0..k {
-                        row[c] += x * f[u][c];
-                    }
+        for (v, row) in next.iter_mut().enumerate() {
+            g.tick_by(1 + (1 + p[v].len()) * k / 32);
+            row.copy_from_slice(&base[v]);
+            for &(u, x) in &p[v] {
+                for c in 0..k {
+                    row[c] += x * f[u][c];
                 }
-                row
-            })
-            .collect();
-        f = next;
+            }
+        }
+        std::mem::swap(&mut f, &mut next);
     }
-    to_map(
+    Ok(to_map(
         g,
         (0..n).map(|v| {
             g.tick_by(k / 64);
@@ -87,7 +86,7 @@ fn propagate(
             }
             (v, names[best].clone())
         }),
-    )
+    ))
 }
 
 /// Harmonic function label propagation: labeled nodes keep their labels and every other node
@@ -121,18 +120,13 @@ pub fn harmonic_function(
             row.iter().map(|&(u, x)| (u, x / degree)).collect()
         })
         .collect();
-    let base: Vec<Vec<f64>> = class
-        .iter()
-        .map(|c| {
-            g.tick_by(1 + k / 64);
-            let mut row = vec![0.0; k];
-            if let Some(c) = c {
-                row[*c] = 1.0;
-            }
-            row
-        })
-        .collect();
-    Ok(propagate(&p, &base, k, max_iter, &names, &g))
+    let mut base = dense_rows(g.n(), k, 0.0)?;
+    for (row, c) in base.iter_mut().zip(&class) {
+        if let Some(c) = c {
+            row[*c] = 1.0;
+        }
+    }
+    propagate(&p, &base, k, max_iter, &names, &g)
 }
 
 /// Local and global consistency (Zhou et al.): class scores spread through the symmetrically
@@ -171,16 +165,11 @@ pub fn local_and_global_consistency(
                 .collect()
         })
         .collect();
-    let base: Vec<Vec<f64>> = class
-        .iter()
-        .map(|c| {
-            g.tick_by(1 + k / 64);
-            let mut row = vec![0.0; k];
-            if let Some(c) = c {
-                row[*c] = 1.0 - alpha;
-            }
-            row
-        })
-        .collect();
-    Ok(propagate(&p, &base, k, max_iter, &names, &g))
+    let mut base = dense_rows(g.n(), k, 0.0)?;
+    for (row, c) in base.iter_mut().zip(&class) {
+        if let Some(c) = c {
+            row[*c] = 1.0 - alpha;
+        }
+    }
+    propagate(&p, &base, k, max_iter, &names, &g)
 }

@@ -6,8 +6,9 @@ use super::components::weak_components;
 use super::determinant::{Arcs, arborescences};
 use super::disjoint::Dsu;
 use super::frozen::{Frozen, NONE};
+use super::memory::{check_dense, square};
 use super::search::{INF, search};
-use super::{require_directed, require_nodes, require_undirected, square};
+use super::{require_directed, require_nodes, require_undirected};
 use crate::bigint::BigInt;
 use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
@@ -125,8 +126,9 @@ pub fn number_of_spanning_trees(
     let m = n - 1;
     let index = |v: usize| if v < r { v } else { v - 1 };
     // The estimate has a matrix of numbers twice as large at the same time.
+    check_dense(m, m, 3 * size_of::<u64>())?;
     let mut arcs = Arcs {
-        into: square(m, 0, 3)?,
+        into: square(m, 0)?,
         from_root: vec![0; m],
     };
     for (u, v, w) in g.edge_list() {
@@ -146,8 +148,8 @@ pub fn number_of_spanning_trees(
         }
     }
     // Integers just above (2^53 - 1) * 2^971 still round to f64::MAX.
-    match arborescences(&arcs) {
-        Ok(count) if count <= BigInt::from((1u64 << 53) - 1).shl(971) => Ok(count.to_f64()),
+    match arborescences(&arcs)? {
+        Some(count) if count <= BigInt::from((1u64 << 53) - 1).shl(971) => Ok(count.to_f64()),
         _ => Err(Error::Overflow("spanning tree count")),
     }
 }

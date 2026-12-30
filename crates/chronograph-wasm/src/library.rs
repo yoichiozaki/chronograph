@@ -709,7 +709,7 @@ pub(crate) fn run(
             s,
             a.opt_usize("length_bound")?,
             a.opt_usize("limit")?,
-        )),
+        )?),
         "cycle_basis" => json(alg::cycle_basis(s, a.opt_str("root")?)?),
         "minimum_cycle_basis" => json(alg::minimum_cycle_basis(s, weighted(true)?)?),
         "girth" => json(alg::girth(s)?),
