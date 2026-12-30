@@ -48,6 +48,7 @@ from chronograph._types import (
     StandingSparqlStats,
     StandingStats,
     StrongStats,
+    Times,
     TriangleStats,
     TspMethod,
 )
@@ -87,6 +88,7 @@ __all__ = [
     "StandingSparqlStats",
     "StandingStats",
     "StrongStats",
+    "Times",
     "TriangleStats",
     "TspMethod",
 ]

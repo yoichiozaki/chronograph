@@ -158,7 +158,18 @@ fn rebase_replays_commits_in_order() {
     let mut late = base.branch();
     late.add_node("z").unwrap();
     let late = late.commit_at("late", 100).unwrap();
-    assert!(matches!(rebase(&f3, &late), Err(Error::InvalidArgument(_))));
+    match rebase(&f3, &late) {
+        Err(Error::TimeOrder {
+            version,
+            timestamp,
+            parent,
+        }) => {
+            let early = f3.timeline().into_iter().find(|e| e.1 == Some(timestamp));
+            assert_eq!(version, early.map(|e| e.0.to_string()));
+            assert!(timestamp < 100 && parent == 100);
+        }
+        other => panic!("expected an error about times, got {other:?}"),
+    }
     let unrelated = Graph::undirected().commit("x");
     assert_eq!(
         rebase(&f3, &unrelated).unwrap_err(),

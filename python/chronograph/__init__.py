@@ -76,6 +76,7 @@ from chronograph._errors import (
     SinkMissingError,
     SnapshotFormatError,
     SourceMissingError,
+    TimeOrderError,
 )
 from chronograph._execute import ExecuteResult, UpdateCounters, execute
 from chronograph._interop import from_edges, from_networkx, load, save, to_networkx
@@ -96,6 +97,7 @@ from chronograph._native import (
     PageRankIndex,
     Paths,
     RemoteRepository,
+    RepairReport,
     Repository,
     RepositoryServer,
     Snapshot,
@@ -103,6 +105,7 @@ from chronograph._native import (
     StrongComponents,
     Transaction,
     Triangles,
+    VerifyReport,
     __version__,
     amend,
     articulation_points,
@@ -210,6 +213,7 @@ __all__ = [
     "RefConflictError",
     "RefNotFoundError",
     "RemoteRepository",
+    "RepairReport",
     "ReplayConflictError",
     "Repository",
     "RepositoryError",
@@ -223,9 +227,11 @@ __all__ = [
     "SpanningForest",
     "StandingQuery",
     "StrongComponents",
+    "TimeOrderError",
     "Transaction",
     "Triangles",
     "UpdateCounters",
+    "VerifyReport",
     "__version__",
     "algorithms",
     "amend",

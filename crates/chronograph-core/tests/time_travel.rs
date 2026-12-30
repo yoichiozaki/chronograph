@@ -193,7 +193,7 @@ fn timestamps_order_history_and_select_versions() {
     // An earlier timestamp is rejected and keeps the pending edit.
     assert!(matches!(
         g.commit_at("too early", 99),
-        Err(Error::InvalidArgument(_))
+        Err(Error::TimeOrder { .. })
     ));
     assert!(g.has_uncommitted_edits());
     let v3 = g.commit_at("t200", 200).unwrap();
@@ -247,7 +247,7 @@ fn timestamps_order_history_and_select_versions() {
     let theirs = theirs.commit_at("theirs", 30).unwrap();
     assert!(matches!(
         merge_at(&ours, &theirs, "too early", 19),
-        Err(Error::InvalidArgument(_))
+        Err(Error::TimeOrder { .. })
     ));
     let merged = merge_at(&ours, &theirs, "merged", 31).unwrap();
     assert_eq!((merged.timestamp(), merged.node_count()), (Some(31), 3));

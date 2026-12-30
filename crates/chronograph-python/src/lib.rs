@@ -79,6 +79,7 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, ConvergenceError);
     pyo3::import_exception!(chronograph._errors, NegativeCycleError);
     pyo3::import_exception!(chronograph._errors, ReplayConflictError);
+    pyo3::import_exception!(chronograph._errors, TimeOrderError);
     pyo3::import_exception!(chronograph._errors, RepositoryError);
     pyo3::import_exception!(chronograph._errors, RepositoryLockedError);
     pyo3::import_exception!(chronograph._errors, CommitNotFoundError);
@@ -160,6 +161,11 @@ fn to_py_err(e: core::Error) -> PyErr {
             let details: Vec<ConflictTuple> = conflicts.into_iter().map(conflict_tuple).collect();
             exc::ReplayConflictError::new_err((msg, details, version))
         }
+        E::TimeOrder {
+            version,
+            timestamp,
+            parent,
+        } => exc::TimeOrderError::new_err((msg, version, timestamp, parent)),
         E::Io {
             raw_os_error: Some(code),
             ..
@@ -723,6 +729,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<repo::PyTransaction>()?;
     m.add_class::<repo::PyCommitInfo>()?;
     m.add_class::<repo::PyGcReport>()?;
+    m.add_class::<repo::PyVerifyReport>()?;
+    m.add_class::<repo::PyRepairReport>()?;
     m.add_class::<repo::PyRemoteRepository>()?;
     m.add_class::<repo::PyRepositoryServer>()?;
     m.add_class::<cancel::PyCancellationToken>()?;

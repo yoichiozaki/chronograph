@@ -8,7 +8,7 @@ against the built-ins keeps working:
   addressed version.
 * :class:`InvalidValueError` (a :class:`ValueError`): invalid arguments, duplicates and
   invalid version relationships. :class:`NotConnectedError` is the subclass for measures that
-  need a connected graph.
+  need a connected graph, :class:`TimeOrderError` the one for a commit earlier than its parent.
 * :class:`LimitExceededError` (an :class:`OverflowError`): a numeric limit would be exceeded.
 * :class:`ConvergenceError` (a :class:`RuntimeError`): an iterative algorithm did not converge.
 * :class:`RepositoryError` (an :class:`OSError`): a repository operation failed in the file
@@ -79,6 +79,7 @@ __all__ = [
     "SinkMissingError",
     "SnapshotFormatError",
     "SourceMissingError",
+    "TimeOrderError",
 ]
 
 
@@ -601,6 +602,27 @@ class ReplayConflictError(MergeConflictError):
     def version_id(self) -> str:
         """The version ID of the commit that does not apply."""
         return str(self.args[2])
+
+
+class TimeOrderError(InvalidValueError):
+    """A commit would be earlier than its parent, and times do not go back along a history. If a commit
+    was to be replayed (``Repository.publish``, ``rebase``), :attr:`version_id` names it, and
+    ``times="move"`` gives it the time of its new parent instead. Nothing has changed."""
+
+    @property
+    def version_id(self) -> str | None:
+        """The version ID of the commit that was to be replayed; None for a new commit."""
+        return None if self.args[1] is None else str(self.args[1])
+
+    @property
+    def timestamp(self) -> int:
+        """The timestamp of the commit."""
+        return int(self.args[2])
+
+    @property
+    def parent_time(self) -> int:
+        """The time of the version that it was to follow."""
+        return int(self.args[3])
 
 
 class LimitExceededError(ChronographError, OverflowError):

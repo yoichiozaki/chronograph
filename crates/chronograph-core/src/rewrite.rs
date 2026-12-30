@@ -3,7 +3,8 @@
 //!
 //! Every function creates new commits and returns the new tip; the original versions stay as
 //! they are, so the uncorrected history remains available (and diffable) next to the corrected
-//! one. Replayed commits keep their messages, timestamps and merge records.
+//! one. Replayed commits keep their messages, timestamps (unless [`Times::Move`] says otherwise) and
+//! merge records.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::graph::{Graph, Merging, Snapshot};
 use crate::merge::{Nodes, RULES, explain, make_merge_and};
 use crate::merge_base::First;
-use crate::resolve::{MergeOptions, Theirs};
+use crate::resolve::{MergeOptions, Theirs, Times};
 use crate::travel::Rewound;
 use crate::version::{VersionId, VersionMeta, contained, line_beyond};
 
@@ -29,8 +30,9 @@ use crate::version::{VersionId, VersionMeta, contained, line_beyond};
 /// gives, too: what neither of its two versions has is a change of its own, like that of any other commit.
 ///
 /// Returns the new tip, or `onto` itself when there is nothing to replay. [`Error::ReplayConflict`]
-/// names the first commit that does not apply; `InvalidArgument` if a replayed timestamp would be
-/// earlier than the time of the version it now follows; `UnrelatedLineage` across lineages.
+/// names the first commit that does not apply; [`Error::TimeOrder`] the first whose timestamp is
+/// earlier than the time of the version it would now follow ([`rebase_with`] can move it);
+/// `UnrelatedLineage` across lineages.
 ///
 /// ```
 /// use chronograph_core::{Graph, rebase};
@@ -60,6 +62,8 @@ pub fn rebase(snapshot: &Snapshot, onto: &Snapshot) -> Result<Snapshot> {
 /// A merge is made again with the same rule. Without [`Nodes::Implied`], that still holds for a merge
 /// that comes out only with it (see [`crate::merge_with`]): what each side has done with its nodes is
 /// not made a conflict afterwards.
+///
+/// With [`Times::Move`], a commit that would be earlier than its new parent gets the time of the parent.
 pub fn rebase_with<'r>(
     snapshot: &Snapshot,
     onto: &Snapshot,
@@ -93,6 +97,7 @@ pub(crate) fn replay(
     options: &mut MergeOptions<'_>,
     find: impl Fn(&Arc<VersionMeta>) -> Result<(Snapshot, Arc<VersionMeta>)>,
 ) -> Result<Snapshot> {
+    let times = options.times;
     let decisions = Decisions::new(snapshot, path, options.nodes)?;
     let rewound = RefCell::new(Rewound::default());
     let rebuild = |from: &Snapshot, version: &Arc<VersionMeta>| {
@@ -109,7 +114,7 @@ pub(crate) fn replay(
                 let changes = commit_diff(snapshot, meta);
                 let mut w = tip.branch().draft();
                 w.combine(&changes, Theirs::Version(&theirs), options)?;
-                return commit_like(&mut w, meta);
+                return commit_like(&mut w, meta, times);
             };
             // What it brings depends on what the new base has of the merged version.
             let [(_, first), (from, merged)] = [find(parent)?, find(merged)?];
@@ -118,7 +123,7 @@ pub(crate) fn replay(
             let own = |w: &mut Graph, brought: &GraphDiff, options: &mut MergeOptions<'_>| {
                 decisions.amend(at, w, [&tip, onto, &theirs], brought, options)
             };
-            let commit = |w: &mut Graph| commit_like(w, meta);
+            let commit = |w: &mut Graph| commit_like(w, meta, times);
             let first = First {
                 parent: &first,
                 commits: at,
@@ -136,6 +141,13 @@ pub(crate) fn replay(
             Error::MergeConflict(conflicts) => Error::ReplayConflict {
                 version: meta.id().to_string(),
                 conflicts,
+            },
+            Error::TimeOrder {
+                timestamp, parent, ..
+            } => Error::TimeOrder {
+                version: Some(meta.id().to_string()),
+                timestamp,
+                parent,
             },
             other => other,
         })?;
@@ -158,15 +170,12 @@ pub(crate) fn copy_commit(
         let explained = explain(&w.delta(), onto, merged, &RULES);
         Merging::new(merged, explained.and_then(|(_, own)| own))
     });
-    commit_like(&mut w, meta)
+    commit_like(&mut w, meta, Times::Keep)
 }
 
 /// Commits `w` with the message and the timestamp of `meta`.
-pub(crate) fn commit_like(w: &mut Graph, meta: &VersionMeta) -> Result<Snapshot> {
-    match meta.timestamp() {
-        Some(t) => w.commit_at(&meta.message, t),
-        None => Ok(w.commit(&meta.message)),
-    }
+fn commit_like(w: &mut Graph, meta: &VersionMeta, times: Times) -> Result<Snapshot> {
+    w.commit_again(&meta.message, w.time_for(meta.timestamp(), times), None)
 }
 
 /// Corrects version `version` of `snapshot`'s history (itself or an ancestor, the root

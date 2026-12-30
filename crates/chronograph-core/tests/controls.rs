@@ -731,7 +731,7 @@ fn timestamps_cannot_decrease() {
     g.commit_at("later", 10).unwrap();
     assert!(matches!(
         g.commit_at("earlier", 9),
-        Err(Error::InvalidArgument(_))
+        Err(Error::TimeOrder { .. })
     ));
 }
 

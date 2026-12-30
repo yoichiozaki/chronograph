@@ -4017,7 +4017,7 @@ order.
        an argument, which other users of the machine could read.
      - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
        it has seen, and sends a decision for each.
-134. **What people miss first, fourth part (0.5, #853, #903, #904, #906).**
+134. **What people miss first, fourth part (0.5, #853, #895, #903, #904, #906).**
      - **Rules of one's own join the fixpoint of a profile, and see its triples only.** A second program that reads the entailments could
        not feed them back: what `:uncle rdfs:range :Uncle` says about a derived `:uncle` would be missing. The relations with which the
        profiles compute stay closed, because their names and columns must be free to change. A rule that derives triples cannot
@@ -4040,6 +4040,15 @@ order.
        SHACL has no result for that. In a recursive shape, an explanation never leads back to what it explains.
      - **Imports of shapes come from the caller**, as contexts of JSON-LD do, and a missing one is told and no error, because a shapes
        graph often names a vocabulary that has no shapes. If the shapes are not well-formed, the error names what is missing.
+     - **`store` and the transfers stay fast and look for no holes; `verify` and `repair` do (#895).** To check on the way that everything below a
+       stored commit is there would make each `publish` read the whole history. Nothing but a disk makes such holes, since a commit
+       is written after those that it builds on and only `gc` deletes. So there is one function that reads everything, for a
+       timer of the owner, and one that mends. A repair never deletes the damaged file before the good one is in its
+       place, and it moves no ref.
+     - **Times move only if somebody asks for it (#895).** A time that a program gives is data. To change it in silence, because another
+       writer was faster, would make "when was this known" wrong without a trace. With `times="move"` it means "not before this
+       moment", which is what several writers with clocks of their own can promise. A flag for the repository would change what
+       a call means that does not show it.
      - **What is known about a value that must exist is said about the restriction, not about a new individual.** The rules of OWL 2 RL
        create none, and rules that do need not end. So `vtype(P, D, E)` says that whatever `P some D` requires is in `E`: its arguments are
        nodes of the graph, there are finitely many, and what follows for the class is sound. These facts are no triples, so the
