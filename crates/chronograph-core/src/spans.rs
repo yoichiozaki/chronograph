@@ -1,12 +1,13 @@
 //! The rows that a query has had along a history, and when: [`along`], of which
 //! [`crate::query_history`] and [`crate::sparql::query_history`] are made.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::attrs::Value;
-use crate::cancel::Ticker;
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::sssp::UpdateMode;
@@ -14,6 +15,49 @@ use crate::version::{VersionId, VersionMeta};
 
 /// Versions that are rebuilt at once, at least.
 const STRETCH: usize = 64;
+
+/// Puts the version at which an index could not go on around its error. `NotDescendant` names it itself.
+fn at_version(version: &Snapshot) -> impl Fn(Error) -> Error {
+    let version = version.version_id();
+    move |error| match error {
+        Error::NotDescendant { .. } => error,
+        _ => Error::AtVersion {
+            version,
+            source: Box::new(error),
+        },
+    }
+}
+
+/// The rows that came, and those that went.
+pub(crate) type Moved<R> = (Vec<R>, Vec<R>);
+
+/// The multiset difference from `old` to `new`: the rows that only `new` has and those that only `old`
+/// has, each in the order of `compare`, for which exactly the rows that are the same are equal.
+pub(crate) fn difference<R>(
+    mut old: Vec<R>,
+    mut new: Vec<R>,
+    compare: impl Fn(&R, &R) -> Ordering,
+) -> Moved<R> {
+    cancel::stable_sort_by(&mut old, &compare);
+    cancel::stable_sort_by(&mut new, &compare);
+    let (mut old, mut new) = (old.into_iter().peekable(), new.into_iter().peekable());
+    let (mut added, mut removed) = (Vec::new(), Vec::new());
+    let ticker = Ticker::new();
+    loop {
+        ticker.tick();
+        let order = match (old.peek(), new.peek()) {
+            (Some(x), Some(y)) => compare(x, y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => return (added, removed),
+        };
+        match order {
+            Ordering::Less => removed.extend(old.next()),
+            Ordering::Greater => added.extend(new.next()),
+            Ordering::Equal => drop((old.next(), new.next())),
+        }
+    }
+}
 
 /// Keep just the current index between targets, not a version of it per feed.
 pub(crate) fn timeline<I: Clone, C>(
@@ -25,14 +69,9 @@ pub(crate) fn timeline<I: Clone, C>(
     let mut current = index.clone();
     let mut feeds = Vec::with_capacity(versions.len());
     for version in versions {
-        let context = |error| match error {
-            Error::NotDescendant { .. } => error,
-            _ => Error::AtVersion {
-                version: version.version_id(),
-                source: Box::new(error),
-            },
-        };
-        let next = at(&current, version).map_err(context)?;
+        cancel::poll();
+        let context = at_version(version);
+        let next = at(&current, version).map_err(&context)?;
         feeds.push(changes(&current, &next).map_err(context)?);
         current = next;
     }
@@ -101,21 +140,18 @@ pub(crate) trait Follow: Sized {
     fn rows(&self) -> Vec<Self::Row>;
 
     /// The query on the next version.
-    fn next(&self, version: &Snapshot) -> Result<Moved<Self>>;
+    fn at(&self, version: &Snapshot) -> Result<Self>;
+
+    /// The rows that came with `next` and those that went, in the order of a change feed.
+    fn changes(&self, next: &Self) -> Result<Moved<Self::Row>>;
 
     /// How this version was obtained, why it was evaluated from scratch, and the work.
     fn effort(&self) -> (UpdateMode, Option<&String>, u64);
 }
 
-/// A query on another version, with the rows that came and those that went.
-pub(crate) struct Moved<Q: Follow> {
-    pub(crate) query: Q,
-    pub(crate) added: Vec<Q::Row>,
-    pub(crate) removed: Vec<Q::Row>,
-}
-
 /// The rows that the query that `build` makes has had in the versions from `since` (the beginning of the
-/// history if it is `None`) to `snapshot`, along the line of parents.
+/// history if it is `None`) to `snapshot`, along the line of parents. An error names the version that the
+/// query could not be moved to. On the first one it is as `build` gives it: about the text, for example.
 pub(crate) fn along<Q: Follow>(
     snapshot: &Snapshot,
     since: Option<VersionId>,
@@ -157,18 +193,21 @@ pub(crate) fn along<Q: Follow>(
             rebuilt.push(version.clone());
         }
         while let Some(version) = rebuilt.pop() {
-            let moved = match &query {
-                Some(query) => query.next(&version)?,
+            let (next, (added, removed)) = match &query {
+                Some(query) => {
+                    let context = at_version(&version);
+                    let next = query.at(&version).map_err(&context)?;
+                    let changes = query.changes(&next).map_err(context)?;
+                    (next, changes)
+                }
                 None => {
                     let first = build.take().expect("the first version")(&version)?;
-                    Moved {
-                        added: first.rows(),
-                        removed: Vec::new(),
-                        query: first,
-                    }
+                    let rows = first.rows();
+                    (first, (rows, Vec::new()))
                 }
             };
-            query = Some(spans.go_on(moved, &version));
+            spans.go_on(&next, added, removed, &version);
+            query = Some(next);
         }
     }
     Ok(QueryHistory {
@@ -187,10 +226,10 @@ struct Spans<Q: Follow> {
 }
 
 impl<Q: Follow> Spans<Q> {
-    /// The rows that come and go with the next version. Returns the query on it.
-    fn go_on(&mut self, moved: Moved<Q>, version: &Snapshot) -> Q {
+    /// The rows that come and go with the next version, on which `query` is.
+    fn go_on(&mut self, query: &Q, added: Vec<Q::Row>, removed: Vec<Q::Row>, version: &Snapshot) {
         let time = version.inner.meta.time();
-        let ((mode, reason, work), stats) = (moved.query.effort(), &mut self.stats);
+        let ((mode, reason, work), stats) = (query.effort(), &mut self.stats);
         stats.versions += 1;
         stats.work += work;
         match mode {
@@ -201,14 +240,14 @@ impl<Q: Follow> Spans<Q> {
             stats.reason = reason.cloned();
         }
         let ticker = Ticker::new();
-        for row in moved.removed {
+        for row in removed {
             ticker.tick();
             let open = self.open.get_mut(&Q::key(&row));
             let span = open.and_then(Vec::pop).expect("a row that goes was there");
             self.all[span].until = Some(version.version_id());
             self.all[span].until_time = time;
         }
-        for row in moved.added {
+        for row in added {
             ticker.tick();
             let open = self.open.entry(Q::key(&row)).or_default();
             open.push(self.all.len());
@@ -220,6 +259,5 @@ impl<Q: Follow> Spans<Q> {
                 until_time: None,
             });
         }
-        moved.query
     }
 }

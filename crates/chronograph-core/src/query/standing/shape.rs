@@ -38,9 +38,6 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
                     if patterns.iter().any(|p| p.shortest.is_some()) {
                         return Some("shortestPath or allShortestPaths");
                     }
-                    if patterns.iter().any(|p| p.path.is_some()) {
-                        return Some("a named path");
-                    }
                     steps += patterns.iter().map(|p| 1 + p.steps.len()).sum::<usize>();
                 }
                 ClauseKind::Unwind { .. } | ClauseKind::With(_) => steps += 1,
@@ -320,15 +317,32 @@ pub(crate) struct NodeStep<'p, 'q> {
     pub(crate) new: bool,
     /// Whether checking the properties of the node can raise an error.
     pub(crate) can_fail: bool,
+    /// Whether checking `after` is sure to raise no error.
+    pub(crate) sure: bool,
     /// How to find the start of a pattern that is not bound.
     pub(crate) access: Option<&'p Access<'q>>,
     pub(crate) rel: Option<RelStep<'q>>,
+    /// The path that ends here if its pattern has a name.
+    pub(crate) path: Option<PathEnd>,
+}
+
+/// The end of a pattern with a name.
+pub(crate) struct PathEnd {
+    /// The slot of the path.
+    pub(crate) slot: usize,
+    /// The instruction of its first node.
+    pub(crate) first: usize,
 }
 
 /// The relationship of a step.
 pub(crate) struct RelStep<'q> {
     pub(crate) pat: &'q RelPat,
     pub(crate) slot: Option<usize>,
+    /// Whether nothing before the step binds its variable.
+    pub(crate) new: bool,
+    /// Whether a variable holds its edges, its own or that of a path: so the query can read the
+    /// nodes between them as well.
+    pub(crate) held: bool,
     /// Where the node that it starts from comes from.
     pub(crate) src: Place,
     /// Whether keys record the direction of the edge (`Both` on a directed graph, where an outgoing
@@ -384,6 +398,8 @@ pub(crate) struct Stage<'p, 'q> {
     pub(crate) layout: &'p Layout,
     /// The columns of the rows it starts with that patterns start or end at.
     pub(crate) anchors: Vec<usize>,
+    /// Whether one of its patterns has a name.
+    pub(crate) paths: bool,
 }
 
 impl<'q> Stage<'_, 'q> {
@@ -446,10 +462,19 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                 code.push(Instr::Clause { op: m, slots, next });
                 // Where the node of the step before comes from.
                 let mut last = Place::Value;
-                for (step, after) in m.plan.steps.iter().zip(&m.plan.after) {
+                let mut first = code.len();
+                for (i, (step, after)) in m.plan.steps.iter().zip(&m.plan.after).enumerate() {
+                    // The path that has this step, if its pattern has a name.
+                    let path = m.plan.paths.iter().find(|p| {
+                        let rest = m.plan.steps.get(i + 1..=p.last);
+                        rest.is_some_and(|r| !r.iter().any(|s| matches!(s, Step::Start { .. })))
+                    });
                     let here = Place::Step(code.len());
                     let (pat, slot, access, rel) = match step {
-                        Step::Start { pat, slot, access } => (*pat, *slot, Some(access), None),
+                        Step::Start { pat, slot, access } => {
+                            first = code.len();
+                            (*pat, *slot, Some(access), None)
+                        }
                         Step::Expand {
                             rel,
                             node,
@@ -460,6 +485,8 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                             let rel = RelStep {
                                 pat: rel,
                                 slot: *rel_slot,
+                                new: rel_slot.is_none_or(|s| places[s].is_none()),
+                                held: rel_slot.is_some() || path.is_some(),
                                 src: last,
                                 bit: directed && rel.dir == Dir::Both,
                                 can_fail: can_fail(&rel.props),
@@ -484,8 +511,13 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                         place,
                         new: place == here,
                         can_fail: can_fail(&pat.props),
+                        sure: m.sure[i],
                         access,
                         rel,
+                        path: path.filter(|p| p.last == i).map(|p| PathEnd {
+                            slot: p.slot,
+                            first,
+                        }),
                     }));
                 }
                 if m.optional {
@@ -528,6 +560,7 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                 let code = std::mem::take(&mut code);
                 out.push(Stage {
                     anchors: anchors(&code),
+                    paths: has_path(&code),
                     code,
                     width,
                     columns,
@@ -562,6 +595,11 @@ pub(crate) fn union(program: &Program<'_>) -> Option<(ProjectOp, Layout)> {
         streamed: false,
     };
     Some((op, Layout::new(program.columns.clone())))
+}
+
+fn has_path(code: &[Instr<'_, '_>]) -> bool {
+    let mut code = code.iter();
+    code.any(|i| matches!(i, Instr::Node(step) if step.path.is_some()))
 }
 
 /// The columns at which the steps of `code` start or end.

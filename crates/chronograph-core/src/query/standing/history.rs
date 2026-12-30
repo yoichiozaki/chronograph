@@ -7,7 +7,7 @@ use crate::attrs::Value;
 use crate::codec::put_value;
 use crate::error::Result;
 use crate::graph::Snapshot;
-use crate::spans::{Follow, Moved, QueryHistory, along};
+use crate::spans::{Follow, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::VersionId;
 
@@ -22,9 +22,10 @@ use crate::version::VersionId;
 ///
 /// One [`StandingQuery`] with the dynamic policy moves along the history. So the cost follows what the
 /// commits have changed, and not the number of versions times the size of the graph, unless the query
-/// is one that has to be evaluated on every version ([`crate::HistoryStats::evaluated`] counts them).
+/// is one that has to be evaluated on every version that has changed in what it reads ([`crate::HistoryStats::evaluated`] counts them).
 ///
-/// An error of the query in one of the versions ends the call. For `since`: `UnrelatedLineage` for a
+/// An error of the query in one of the versions ends the call, and names that version unless it is the
+/// first one. For `since`: `UnrelatedLineage` for a
 /// version of another lineage, `NotDescendant` for one that is not in the history of `snapshot`.
 ///
 /// ```
@@ -91,19 +92,17 @@ impl Follow for StandingQuery {
 
     fn rows(&self) -> Vec<Vec<Value>> {
         let names = self.snapshot().names();
-        let (rows, _) = state::difference(&[], &normal_rows(&self.inner.data, &names));
+        let (rows, _) = state::difference(Vec::new(), normal_rows(&self.inner.data, &names));
         let values = |row: &super::Values| row.iter().map(|v| state::output(v, &names)).collect();
         rows.iter().map(values).collect()
     }
 
-    fn next(&self, version: &Snapshot) -> Result<Moved<Self>> {
-        let next = self.at(version)?;
-        let changes = self.changes(&next)?;
-        Ok(Moved {
-            query: next,
-            added: changes.added,
-            removed: changes.removed,
-        })
+    fn at(&self, version: &Snapshot) -> Result<Self> {
+        self.at(version)
+    }
+
+    fn changes(&self, next: &Self) -> Result<(Vec<Self::Row>, Vec<Self::Row>)> {
+        self.changes(next).map(|c| (c.added, c.removed))
     }
 
     fn effort(&self) -> (UpdateMode, Option<&String>, u64) {

@@ -408,7 +408,7 @@ class StandingQuery(_Standing):
 
     @property
     def maintained(self) -> bool:
-        """Whether this version has an incremental plan. If false, the next move rebuilds."""
+        """Whether this version has an incremental plan. If false, a change of what the query reads rebuilds."""
         return self._native.maintained
 
     @property

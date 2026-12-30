@@ -423,7 +423,7 @@ def history(
     object: str | None = None,
     since: str | None = None,
     graph: GraphSelection = None,
-    policy: Literal["conservative", "dynamic"] = "conservative",
+    policy: Literal["conservative", "dynamic"] = "dynamic",
     max_facts: SupportsIndex = 10_000_000,
     max_work: SupportsIndex = 1_000_000_000,
     rules: str | None = None,

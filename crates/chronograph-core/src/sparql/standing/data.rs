@@ -91,7 +91,7 @@ fn adjust<K: Ord + Clone>(
 
 /// A label inside a triple term or as a graph name can displace the generated label of a
 /// reifier. This exceptional case needs the ordinary store's global allocation of labels.
-fn check_label(id: &str) -> Try<()> {
+pub(super) fn check_label(id: &str) -> Try<()> {
     if id.len() >= 35
         && id
             .split("_:r")

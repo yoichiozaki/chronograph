@@ -3,6 +3,7 @@
 //! computed term today, a graph node tomorrow, and a different computed term on a sibling.
 
 mod data;
+mod depends;
 mod flow;
 mod history;
 mod reads;
@@ -17,9 +18,11 @@ use super::store::{Store, term_of};
 use super::{Bindings, QueryOptions, QueryResult, Solutions, ast, parser};
 use crate::cancel;
 use crate::rdf::{Term, mapping::require_rdf_graph};
+use crate::spans::{difference, timeline};
 use crate::version::VersionMeta;
 use crate::{Error, Result, Snapshot, UpdateMode, UpdatePolicy, VersionId};
 use data::{Data, Edits};
+use depends::{Depends, Sizes};
 use flow::{Delta, State, Values};
 use reads::Reads;
 
@@ -246,9 +249,18 @@ struct Live {
     state: Arc<State>,
 }
 
+/// The answer of the ordinary evaluator.
+#[derive(Clone)]
+struct Fresh {
+    result: Arc<QueryResult>,
+    why: Arc<str>,
+    depends: Arc<Depends>,
+    sizes: Sizes,
+}
+
 enum Answer {
     Live(Box<Live>),
-    Fresh { result: QueryResult, why: String },
+    Fresh(Fresh),
 }
 
 impl Answer {
@@ -256,15 +268,11 @@ impl Answer {
         match self {
             Self::Live(live) if q.select.is_none() => usize::from(live.state.len() != 0),
             Self::Live(live) => live.state.len(),
-            Self::Fresh {
-                result: QueryResult::Solutions(s),
-                ..
-            } => s.len(),
-            Self::Fresh {
-                result: QueryResult::Boolean(b),
-                ..
-            } => usize::from(*b),
-            Self::Fresh { .. } => unreachable!("SELECT or ASK"),
+            Self::Fresh(fresh) => match &*fresh.result {
+                QueryResult::Solutions(s) => s.len(),
+                QueryResult::Boolean(b) => usize::from(*b),
+                _ => unreachable!("SELECT or ASK"),
+            },
         }
     }
 
@@ -275,15 +283,14 @@ impl Answer {
         }
         match self {
             Self::Live(live) => Box::new(live.state.values().map(|v| q.project(v))),
-            Self::Fresh {
-                result: QueryResult::Solutions(s),
-                ..
-            } => Box::new(s.rows().iter().map(|row| {
-                row.iter()
-                    .map(|t| t.as_ref().map(Term::to_node_id).map(Id::from))
-                    .collect()
-            })),
-            _ => unreachable!("SELECT"),
+            Self::Fresh(fresh) => {
+                let solutions = fresh.result.solutions().expect("SELECT");
+                Box::new(solutions.rows().iter().map(|row| {
+                    row.iter()
+                        .map(|t| t.as_ref().map(Term::to_node_id).map(Id::from))
+                        .collect()
+                }))
+            }
         }
     }
 }
@@ -294,27 +301,10 @@ struct Feed {
     removed: Vec<Values>,
 }
 
-fn difference(old: impl Iterator<Item = Values>, new: impl Iterator<Item = Values>) -> Feed {
-    let mut counts = BTreeMap::<Values, i64>::new();
-    for row in old {
-        cancel::poll();
-        *counts.entry(row).or_default() -= 1;
-    }
-    for row in new {
-        cancel::poll();
-        *counts.entry(row).or_default() += 1;
-    }
-    let mut feed = Feed::default();
-    for (row, n) in counts {
-        cancel::poll();
-        let side = if n < 0 {
-            &mut feed.removed
-        } else {
-            &mut feed.added
-        };
-        side.extend(std::iter::repeat_n(row, n.unsigned_abs() as usize));
-    }
-    feed
+fn feed(old: impl Iterator<Item = Values>, new: impl Iterator<Item = Values>) -> Feed {
+    let (old, new) = (cancel::collect(old), cancel::collect(new));
+    let (added, removed) = difference(old, new, Ord::cmp);
+    Feed { added, removed }
 }
 
 struct Version {
@@ -417,7 +407,7 @@ fn full(
     let attempt = try_full(
         store,
         plan,
-        dataset,
+        dataset.clone(),
         query,
         &mut Work::new(stats, limit, query),
     );
@@ -429,8 +419,10 @@ fn full(
                 Stop::Budget => format!("materialization exceeded {bound} units"),
                 Stop::Reason(why) => why,
             };
+            let mut depends = Depends::of(&plan.op, store, dataset);
             // Start with a clean store. An early stop may hide an error of the full scan.
             let mut store = Store::of_snapshot(snapshot);
+            store.degrees = Some(Default::default());
             let result = super::run_query(
                 &mut store,
                 &query.ast,
@@ -440,7 +432,17 @@ fn full(
             stats.scanned_triples += store.matched;
             stats.compared_rows += store.compared;
             stats.work += store.matched + store.compared;
-            Ok(Answer::Fresh { result, why })
+            let asked = store.degrees.take().expect("set above").into_inner();
+            depends.degrees = asked
+                .iter()
+                .map(|&(t, out)| (store.id_arc(t), out))
+                .collect();
+            Ok(Answer::Fresh(Fresh {
+                result: result.into(),
+                why: why.into(),
+                sizes: depends.sizes(&store.src),
+                depends: depends.into(),
+            }))
         }
     }
 }
@@ -493,10 +495,20 @@ impl Version {
         stats: &mut StandingStats,
     ) -> Try<(Answer, Delta)> {
         let previous = match &self.answer {
-            Answer::Fresh { why, .. } => {
-                return Err(Stop::Reason(format!(
-                    "the previous version had no incremental plan: {why}"
-                )));
+            Answer::Fresh(fresh) => {
+                let copies = &mut stats.copied_blocks;
+                let (depends, old) = (&fresh.depends, &self.snapshot);
+                let Some(sizes) = depends.unchanged(&fresh.sizes, old, path, copies) else {
+                    return Err(Stop::Reason(format!(
+                        "the previous version had no incremental plan: {}",
+                        fresh.why
+                    )));
+                };
+                let kept = Fresh {
+                    sizes,
+                    ..fresh.clone()
+                };
+                return Ok((Answer::Fresh(kept), Delta::default()));
             }
             Answer::Live(live) => live,
         };
@@ -584,7 +596,9 @@ impl StandingQuery {
 
     /// Moves to a descendant. Conservative maintains insertions; dynamic also maintains
     /// removals. A change exceeding the last full evaluation's work (at least 4,096 units)
-    /// rebuilds. Errors are those of a fresh evaluation and leave this index untouched.
+    /// rebuilds. A version without a plan for updates keeps its answer (mode `Incremental`, no
+    /// work) if the commits change nothing that the query reads, and is evaluated again otherwise.
+    /// Errors are those of a fresh evaluation and leave this index untouched.
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let old = &self.version;
         let Some(path) = old.snapshot.path_to(target)? else {
@@ -598,9 +612,9 @@ impl StandingQuery {
             Ok((answer, delta)) => {
                 let feed = if q.select.is_some() {
                     let rows = |insert| delta.values(insert).map(|v| q.project(v));
-                    difference(rows(false), rows(true))
+                    feed(rows(false), rows(true))
                 } else {
-                    difference(old.answer.values(q), answer.values(q))
+                    feed(old.answer.values(q), answer.values(q))
                 };
                 (answer, feed, old.budget)
             }
@@ -616,7 +630,7 @@ impl StandingQuery {
                 let mut store = Store::of_snapshot(target);
                 let (plan, dataset) = super::translate(&mut store, &q.ast, &q.bindings, false)?;
                 let answer = full(q, target, &mut stats, &mut store, &plan, dataset)?;
-                let feed = difference(old.answer.values(q), answer.values(q));
+                let feed = feed(old.answer.values(q), answer.values(q));
                 (answer, feed, (stats.work - start).max(4096))
             }
         };
@@ -641,7 +655,7 @@ impl StandingQuery {
     pub fn result(&self) -> QueryResult {
         let v = &self.version;
         match &v.answer {
-            Answer::Fresh { result, .. } => result.clone(),
+            Answer::Fresh(fresh) => (*fresh.result).clone(),
             Answer::Live(_) if v.query.select.is_none() => {
                 QueryResult::Boolean(self.row_count() != 0)
             }
@@ -670,18 +684,18 @@ impl StandingQuery {
                 "the SPARQL texts, parameters or options differ".into(),
             ));
         }
-        let feed;
+        let compared;
         let (added, removed) = if Weak::ptr_eq(&b.parent, &Arc::downgrade(a)) {
             (&b.feed.added, &b.feed.removed)
         } else if Weak::ptr_eq(&a.parent, &Arc::downgrade(b)) {
             (&a.feed.removed, &a.feed.added)
         } else {
-            feed = if a.snapshot.same_version(&b.snapshot) {
+            compared = if a.snapshot.same_version(&b.snapshot) {
                 Feed::default()
             } else {
-                difference(a.answer.values(&a.query), b.answer.values(&b.query))
+                feed(a.answer.values(&a.query), b.answer.values(&b.query))
             };
-            (&feed.added, &feed.removed)
+            (&compared.added, &compared.removed)
         };
         Ok(QueryChanges {
             version_id: b.snapshot.version_id(),
@@ -691,16 +705,9 @@ impl StandingQuery {
     }
 
     /// One change feed per version, each the same as or a descendant of the preceding one.
+    /// An error names the version at which it occurred ([`Error::AtVersion`]).
     pub fn timeline(&self, versions: &[Snapshot]) -> Result<Vec<QueryChanges>> {
-        let mut current = self.clone();
-        let mut out = Vec::with_capacity(versions.len());
-        for snapshot in versions {
-            cancel::poll();
-            let next = current.at(snapshot)?;
-            out.push(current.changes(&next)?);
-            current = next;
-        }
-        Ok(out)
+        timeline(self, versions, Self::at, Self::changes)
     }
 
     /// The original SPARQL text.
@@ -718,7 +725,8 @@ impl StandingQuery {
         &self.version.query.options
     }
 
-    /// Whether the current version has a plan for incremental updates.
+    /// Whether the current version has a plan for incremental updates. Without one, [`Self::at`]
+    /// evaluates the query again as soon as something changes that it reads.
     pub fn is_maintained(&self) -> bool {
         matches!(self.version.answer, Answer::Live(_))
     }

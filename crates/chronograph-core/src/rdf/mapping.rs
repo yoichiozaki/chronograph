@@ -769,6 +769,12 @@ pub(crate) fn attribute_triples(attrs: &Attrs) -> impl Iterator<Item = (String, 
     })
 }
 
+/// Whether attributes can be an annotation.
+pub(crate) fn is_annotation(attrs: &Attrs) -> bool {
+    let mut attrs = attrs.iter();
+    attrs.all(|(key, value)| key_to_iri(key).is_ok() && value_to_literal(value).is_ok())
+}
+
 /// The label of a reifier, and the predicates and objects of its triples, `rdf:reifies` first.
 pub(crate) type Reifier = (Arc<str>, Vec<(Iri, Term)>);
 

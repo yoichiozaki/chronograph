@@ -548,13 +548,20 @@ and `LIMIT`. `NOW()` uses the same fixed option as in `query`.
 - An update stops and rebuilds when its work passes that of the last full evaluation, at least
   4,096 units. A rebuild has a reason in `stats["reason"]`. A policy or budget rebuild can
   maintain the next version again.
-- `maintained` is false when the ordinary cursor must evaluate each version: for `RAND`, `UUID`,
+- `maintained` is false when the ordinary cursor must evaluate the versions: for `RAND`, `UUID`,
   `STRUUID` and `BNODE` (their sequences depend on the calls before them), paths with `*`, `+`,
   `?` or negated property sets, or a complete intermediate relation above `max_solutions`
   (the cursor can stop early). A merge of several `FROM` graphs with shared blank nodes or overlapping `FROM NAMED` graphs can
   need new labels. The cursor handles this too, and possible collisions with generated reifier
   labels. The same applies if a complete scan encounters a non-RDF record or expression error
   that the cursor never reaches.
+- Such a query keeps its result, with `mode == "incremental"` and `work` 0, while the commits change
+  nothing that it reads: no triple with a predicate of its patterns and paths, in whatever part of the
+  query and graph, and no named graph that `GRAPH` can ask for comes or goes. A variable predicate, a
+  negated property set, a path that can have length zero (`*`, `?`), `RAND`, `UUID`, `STRUUID` and `BNODE`
+  read everything. The planner also counts the neighbors of some nodes, usually the constants of the
+  query. The order of the solutions can depend on that, so a new or lost edge there counts too. In a merge of
+  several `FROM` graphs, so do edges of blank nodes.
 - A plan with more than 128 operators and pattern steps, 256 solution slots, 24 nested operators
   or 48 combined operator and expression levels uses the ordinary cursor. So does a materialization that takes over
   `max(1,000,000, 64 × edge_count)` work units. These limits protect the standing state, not the

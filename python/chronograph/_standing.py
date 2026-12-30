@@ -6,7 +6,7 @@ See :func:`standing_query`, :func:`query_history` and ``docs/standing-queries.md
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, NoReturn, Self, SupportsIndex
 
@@ -16,7 +16,7 @@ from chronograph._query import QueryResult
 from chronograph._types import AttrInput, AttrValue, HistoryStats, StandingStats
 
 if TYPE_CHECKING:
-    from chronograph._native import _History
+    from chronograph._native import DatalogInput, _History
     from chronograph.shacl import ValidationResult
 else:
     # shacl imports QueryHistory from this module.
@@ -112,10 +112,11 @@ class StandingQuery(_Standing):
     @property
     def maintained(self) -> bool:
         """Whether :meth:`at` maintains the result incrementally: ``False`` for a query that
-        standing queries evaluate from scratch on every version (one with a pattern predicate, ``EXISTS``,
-        a named or shortest path or a pattern comprehension, or with more than 128 steps in a part: the
-        start of each pattern, each hop, each ``UNWIND`` and each ``WITH``), while a step has more than
-        ``max_rows`` complete rows, and while a full evaluation raises an error that
+        standing queries evaluate from scratch on every version that has changed in what it reads (one with
+        a pattern predicate, ``EXISTS``, a shortest path or a pattern comprehension, or with more than
+        128 steps in a part: the start of each pattern, each hop, each ``UNWIND`` and each ``WITH``),
+        while a step has more than ``max_rows`` complete rows, while going through every match takes
+        more than ``max(1,000,000, 64 * edges)`` units of work, and while a full evaluation raises an error that
         :func:`~chronograph.query` skips (in a row after its ``SKIP`` and ``LIMIT`` page)."""
         return self._native.maintained
 
@@ -171,7 +172,7 @@ class StandingQuery(_Standing):
     def timeline(self, versions: Iterable[Snapshot]) -> list[QueryChanges]:
         """The changes along ``versions``, each the same as or a descendant of the one before
         (the first of this version): one :class:`QueryChanges` per version, from the version
-        before (this one for the first). Errors like :meth:`at`."""
+        before (this one for the first). Errors like :meth:`at`, with the version."""
         line = self._native.timeline(versions)
         return [self._changes(version, added, removed) for version, added, removed in line]
 
@@ -208,9 +209,9 @@ def standing_query(
     the matches that involve changed elements. Its :attr:`~StandingQuery.result` always equals
     :func:`~chronograph.query` on the version, and :meth:`~StandingQuery.changes` and
     :meth:`~StandingQuery.timeline` list the rows that appeared and disappeared. Every clause that
-    reads is maintained; a query with a pattern predicate, an ``EXISTS`` subquery, a named or shortest
-    path or a pattern comprehension is evaluated from scratch on every version
-    (:attr:`~StandingQuery.maintained` is ``False``), and so are the versions on which a step has more
+    reads is maintained; a query with a pattern predicate, an ``EXISTS`` subquery, a shortest
+    path or a pattern comprehension is evaluated from scratch on every version that has changed in what
+    it reads (:attr:`~StandingQuery.maintained` is ``False``), and so are the versions on which a step has more
     than ``max_rows`` complete rows. Errors like
     :func:`~chronograph.query`, with the same ``max_rows`` on every version.
 
@@ -260,16 +261,18 @@ def datalog_history(
     snapshot: Snapshot,
     program: str,
     relation: str,
+    pattern: Sequence[DatalogInput | None] | None = None,
     *,
     since: str | None = None,
-    policy: Literal["conservative", "dynamic"] = "conservative",
+    policy: Literal["conservative", "dynamic"] = "dynamic",
     max_facts: SupportsIndex = 10_000_000,
     max_work: SupportsIndex = 1_000_000_000,
 ) -> QueryHistory:
     """The facts of a derived ``relation`` along the history of ``snapshot``, starting at version
     ``since`` or the root. Rows are facts as in :meth:`Datalog.relation`, with columns numbered
-    from ``"0"``. The policy and limits are those of :func:`datalog` at each version."""
-    return _history(_datalog_history(snapshot, program, relation, policy, max_facts, max_work, since))
+    from ``"0"``; a ``pattern`` (a value or ``None`` for any in each column) keeps those that agree with
+    it. The policy and limits are those of :func:`datalog` at each version."""
+    return _history(_datalog_history(snapshot, program, relation, pattern, policy, max_facts, max_work, since))
 
 
 def query_history(
@@ -290,12 +293,12 @@ def query_history(
     matter, and with ``SKIP`` and ``LIMIT`` the rows are those of the page.
 
     One standing query moves along the history, so the cost follows what the commits have changed. A query
-    that standing queries evaluate from scratch (with a pattern predicate, ``EXISTS``, a named or
-    shortest path or a pattern comprehension) is run on every version, and with ``max_rows`` any query
-    on those where a step has more complete rows; ``stats["evaluated"]`` counts these.
+    that standing queries evaluate from scratch (with a pattern predicate, ``EXISTS``, a shortest
+    path or a pattern comprehension) is run on every version that has changed in what it reads, and with
+    ``max_rows`` any query on those where a step has more complete rows; ``stats["evaluated"]`` counts these.
 
     ``max_rows`` applies separately to each version. Errors like :func:`~chronograph.query`,
-    also if it fails on one version only;
+    also if it fails on one version only, which the message names unless it is the first;
     :class:`~chronograph.LineageError` for a ``since`` that is not in the history of ``snapshot``.
 
     Example::

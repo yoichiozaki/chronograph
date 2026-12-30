@@ -928,8 +928,8 @@ are not exposed. The flow itself may differ, too, and only `MaxFlow.flow()` show
   the other aggregates recomputed for the groups whose matches changed. Conservative maintains
   insertions and rebuilds, with the first such change as the reason, on any removal or change of
   a weight or attribute the query reads; dynamic maintains every change. Queries with pattern
-  predicates, `EXISTS`, named or shortest paths or pattern comprehensions are evaluated from scratch on every version (`maintained` is `False`,
-  every `at` a rebuild with the reason), and so are the versions on which a step has more complete
+  predicates, `EXISTS`, shortest paths or pattern comprehensions are evaluated from scratch on every version that has changed in what they read (`maintained` is `False`,
+  such an `at` a rebuild with the reason; otherwise the result is kept), and so are the versions on which a step has more complete
   rows than the [row limit](standing-queries.md#row-limits) (`max_rows`). An update raises an error exactly when `query` does on
   the target.
   An update whose work exceeds its [work budget](#work-budgets) rebuilds with a reason.
@@ -940,7 +940,8 @@ are not exposed. The flow itself may differ, too, and only `MaxFlow.flow()` show
   and invalidates the reads of correlated `EXISTS` expressions. Conservative maintains insertions;
   dynamic also maintains removals. The same lineage and descendant rules apply. A move that
   exceeds its [budget](#work-budgets) rebuilds. A query without an incremental plan (for example
-  a path with `+` or a call to `RAND`) rebuilds with a reason on every move.
+  a path with `+` or a call to `RAND`) is evaluated again, a rebuild with a reason, when something
+  [that it reads](sparql.md#maintenance-and-rebuilds) has changed, and keeps its result otherwise.
 - **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None, max_solutions=None)`,
   directed multigraphs holding RDF; `GraphKindError` otherwise; see [SHACL](shacl.md)) holds the
   SHACL validation of the data graph (the default graph, a named graph or a union of
@@ -1070,12 +1071,14 @@ which only `new` has, and `removed`, which only `old` has:
 
 For these five indexes `timeline(versions)` returns one `changes` feed per target, moving one
 index with `at`. Each target must be the same version or a descendant of the preceding one,
-starting with the index's version. A repeated version gives an empty difference. For Datalog,
-ontologies and shapes an error identifies the failing target.
+starting with the index's version. A repeated version gives an empty difference. An error
+identifies the failing target.
 
 `datalog_history`, `ontology.history` and `shacl.history` use the [same spans as a query](standing-queries.md#what-a-query-has-returned-query_history):
 from `since` (the root by default) through the snapshot along the parent line. A merge brings
 in the changes of the other branch at the merge, not at the dates of the other branch's commits.
+An error on a later version than the first one names it (`AtVersion` in Rust). Nobody keeps the index that
+moves along, so the default policy of all of them is `"dynamic"`: the answer is the same.
 
 - Nodes that only one of the two versions has are not listed by `diff`; `diff` of the snapshots names
   them. The forest's edges are listed with the nodes that came or went.
@@ -1874,7 +1877,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Missing parallel edge | `ParallelEdgeNotFound { u, v, key }` | `ParallelEdgeNotFoundError` (`EdgeNotFoundError`; `.edge`, `.key`) |
 | Removing an attribute that is not set | `AttributeNotFound` | `AttributeNotFoundError` (`KeyError`; `.node` or `.edge`, `.key`) |
 | Unrelated lineages, `at` to an ancestor or sibling, a version that the snapshot's history does not contain (`ancestor`, `amend`, `revert`) | `UnrelatedLineage`, `NotDescendant`, `NotInHistory { version, snapshot }` | `LineageError` (`ValueError`) |
-| A Datalog, ontology or SHACL timeline fails at a target not already named by `NotDescendant` | `AtVersion { version, source }` | the exception of `source`, with the version ID |
+| A `timeline` fails at a target not already named by `NotDescendant`, or a history at a later version than its first | `AtVersion { version, source }` | the exception of `source`, with the version ID |
 | `at` to a version without the root | `SourceMissing` | `SourceMissingError` (`ValueError`; `.node`) |
 | `MaxFlow.at` to a version without the sink | `SinkMissing` | `SinkMissingError` (`ValueError`; `.node`) |
 | `diff` of indexes with different roots, directions or sinks; `changes` between versions of different queries, programs, validations or reasoners | `SourceMismatch`, `DirectionMismatch`, `IndexMismatch(message)` | `IndexMismatchError` (`ValueError`) |

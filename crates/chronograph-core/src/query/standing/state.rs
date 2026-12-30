@@ -356,37 +356,8 @@ pub(crate) fn rows(a: &[V], b: &[V]) -> Ordering {
 
 /// The multiset difference from `old` to `new`: the rows of `new` that `old` lacks and the rows
 /// of `old` that `new` lacks, each list in the order of [`rows`].
-pub(crate) fn difference(old: &[Values], new: &[Values]) -> (Vec<Values>, Vec<Values>) {
-    let ticker = Ticker::new();
-    let mut a: Vec<&Values> = old.iter().collect();
-    let mut b: Vec<&Values> = new.iter().collect();
-    cancel::stable_sort_by(&mut a, |x, y| rows(x, y));
-    cancel::stable_sort_by(&mut b, |x, y| rows(x, y));
-    let (mut added, mut removed) = (Vec::new(), Vec::new());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
-        ticker.tick();
-        let o = match (a.get(i), b.get(j)) {
-            (Some(x), Some(y)) => rows(x, y),
-            (Some(_), None) => Ordering::Less,
-            _ => Ordering::Greater,
-        };
-        match o {
-            Ordering::Less => {
-                removed.push(a[i].clone());
-                i += 1;
-            }
-            Ordering::Greater => {
-                added.push(b[j].clone());
-                j += 1;
-            }
-            Ordering::Equal => {
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    (added, removed)
+pub(crate) fn difference(old: Vec<Values>, new: Vec<Values>) -> (Vec<Values>, Vec<Values>) {
+    crate::spans::difference(old, new, |a, b| rows(a, b))
 }
 
 /// A value as a query returns it: nodes as IDs, edges as `[u, v]` lists.

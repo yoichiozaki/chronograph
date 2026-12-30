@@ -8,9 +8,9 @@ use std::sync::Arc;
 use chronograph_core::datalog::{
     Datalog, DatalogChanges, DatalogOptions, StepKind, Term, datalog_explain,
 };
-use chronograph_core::{Error, Snapshot, UpdateMode, UpdatePolicy, Value, datalog_history_with};
+use chronograph_core::{Error, Snapshot, UpdateMode, Value, datalog_history_with};
 
-use crate::api::steps_json;
+use crate::api::{policy, policy_or, steps_json};
 use crate::args::Args;
 use crate::convert::{ApiError, int, read_int, read_value, typed_value_json, uint};
 use crate::json::{Json, obj};
@@ -103,17 +103,7 @@ fn limits(a: &Args<'_>) -> Result<DatalogOptions, ApiError> {
 }
 
 fn options(a: &Args<'_>) -> Result<DatalogOptions, ApiError> {
-    let policy = match a.str_or("policy", "conservative")? {
-        "conservative" => UpdatePolicy::Conservative,
-        "dynamic" => UpdatePolicy::Dynamic,
-        other => {
-            return Err(ApiError::request(format!(
-                "{} must be \"conservative\" or \"dynamic\", not {other:?}",
-                a.field("policy")
-            )));
-        }
-    };
-    Ok(limits(a)?.with_policy(policy))
+    Ok(limits(a)?.with_policy(policy(a)?))
 }
 
 /// The `datalog` kind of `index`: `program`, `policy` ("conservative"), `max_facts`,
@@ -197,7 +187,13 @@ pub(crate) fn read(d: &Datalog, a: &Args<'_>) -> Result<Json, ApiError> {
 
 pub(crate) fn history(s: &Snapshot, a: &Args<'_>) -> Result<Json, ApiError> {
     let text = a.str("program")?;
-    let found = datalog_history_with(s, text, a.str("relation")?, options(a)?, since(a)?)
+    let pattern = match a.opt("pattern") {
+        Some(_) => Some(read_pattern(a, "pattern")?),
+        None => None,
+    };
+    let options = limits(a)?.with_policy(policy_or(a, "dynamic")?);
+    let relation = a.str("relation")?;
+    let found = datalog_history_with(s, text, relation, pattern.as_deref(), options, since(a)?)
         .map_err(|e| program_error(text, e))?;
     Ok(history_json(&found, |row| tuple_json(row)))
 }
@@ -466,6 +462,18 @@ mod tests {
                 next.at("version").to_text()
             ),
         );
+        for (pattern, count) in [("[1]", 1), ("[null]", 2), ("[2]", 0)] {
+            let some = ok(
+                &mut s,
+                &format!(
+                    r#"{{"op":"datalog_history","snapshot":3,"program":"{program}","relation":"r","pattern":{pattern}}}"#
+                ),
+            );
+            let Json::Arr(spans) = some.at("spans") else {
+                panic!("spans")
+            };
+            assert_eq!(spans.len(), count, "{pattern}");
+        }
         let Json::Arr(spans) = history.at("spans") else {
             panic!("spans")
         };

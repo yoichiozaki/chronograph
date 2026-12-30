@@ -58,6 +58,8 @@ struct QueryGen {
     rels: Vec<String>,
     /// Relationships of variable length.
     trails: Vec<String>,
+    /// Paths: the names of whole patterns.
+    paths: Vec<String>,
     /// Numbers, strings and nulls.
     values: Vec<String>,
     /// Lists of nodes.
@@ -163,10 +165,15 @@ impl QueryGen {
             7..=8 => 2,
             _ => 3,
         };
+        let name = self.rng.chance(12).then(|| self.fresh("q"));
         let mut p = self.node();
         for _ in 0..hops {
             p += &self.rel();
             p += &self.node();
+        }
+        if let Some(name) = name {
+            p = format!("{name} = {p}");
+            self.paths.push(name);
         }
         p
     }
@@ -191,6 +198,16 @@ impl QueryGen {
                 1 => format!("all(x IN {p} WHERE weight(x) >= 2)"),
                 // What the relationships lead to, not only what is at the end.
                 _ => format!("any(x IN {p} WHERE endNode(x).k >= 1)"),
+            };
+        }
+        if let Some(p) = self.any(|g| &g.paths)
+            && self.rng.chance(25)
+        {
+            return match self.rng.below(4) {
+                0 => format!("length({p}) >= {}", self.rng.below(3)),
+                1 => format!("any(x IN nodes({p}) WHERE x.k >= 1)"),
+                2 => format!("all(x IN relationships({p}) WHERE weight(x) >= 2)"),
+                _ => format!("nodes({p})[1]:A"),
             };
         }
         if let Some(v) = self.any(|g| &g.values)
@@ -249,9 +266,15 @@ impl QueryGen {
         let n = self.node_var();
         let r = self.rel_var();
         if self.rng.chance(20) {
-            let item = match self.rng.below(3) {
+            let item = match self.rng.below(4) {
                 0 => self.any(|g| &g.values),
                 1 => self.any(|g| &g.lists),
+                2 => self.any(|g| &g.paths).map(|p| match self.rng.below(5) {
+                    0 | 1 => p,
+                    2 => format!("length({p})"),
+                    3 => format!("[x IN nodes({p}) | x.k]"),
+                    _ => format!("[x IN relationships({p}) | weight(x)]"),
+                }),
                 _ => self.any(|g| &g.trails).map(|p| match self.rng.below(3) {
                     0 => p,
                     1 => format!("size({p})"),
@@ -428,16 +451,20 @@ impl QueryGen {
             ..QueryGen::default()
         };
         let mut items: Vec<String> = Vec::new();
-        let old: Vec<String> = [&before.nodes, &before.rels, &before.trails, &before.values]
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
+        let old = [
+            &before.nodes,
+            &before.rels,
+            &before.trails,
+            &before.paths,
+            &before.values,
+        ];
+        let old: Vec<String> = old.into_iter().flatten().cloned().collect();
         let mut taken: Vec<String> = Vec::new();
         for (from, to) in [
             (&before.nodes, &mut self.nodes),
             (&before.rels, &mut self.rels),
             (&before.trails, &mut self.trails),
+            (&before.paths, &mut self.paths),
             (&before.values, &mut self.values),
             (&before.lists, &mut self.lists),
         ] {
@@ -542,6 +569,17 @@ impl QueryGen {
             let v = self.fresh("u");
             self.rels.push(v.clone());
             return format!("UNWIND {p} AS {v} ");
+        }
+        if let Some(p) = self.any(|g| &g.paths)
+            && self.rng.chance(40)
+        {
+            let v = self.fresh("u");
+            if self.rng.chance(50) {
+                self.nodes.push(v.clone());
+                return format!("UNWIND nodes({p}) AS {v} ");
+            }
+            self.rels.push(v.clone());
+            return format!("UNWIND relationships({p}) AS {v} ");
         }
         let node = self.node_var();
         let v = self.fresh("v");
@@ -1300,11 +1338,6 @@ fn queries_standing_queries_do_not_maintain_are_recomputed_with_a_reason() {
             "MATCH (x) RETURN x UNION MATCH (x)-->(y) WHERE (y)-->() RETURN y AS x",
             subquery,
         ),
-        ("MATCH p = (x)-->() RETURN p", "a named path"),
-        (
-            "MATCH (x) OPTIONAL MATCH p = (x)-[*2]->() RETURN x, length(p)",
-            "a named path",
-        ),
         (
             "MATCH shortestPath((x)-[*]->(y)) RETURN x, y",
             "shortestPath or allShortestPaths",
@@ -1394,6 +1427,14 @@ fn every_reading_clause_is_maintained() {
         "MATCH (x:A) RETURN x.k AS k UNION ALL MATCH (x:B) RETURN x.k AS k ORDER BY k LIMIT 1",
         "MATCH (x)-[r]->(y), (z)-[r]->(w) RETURN x, z",
         "MATCH (x)-[r]->(y) MATCH (z)-[r]->(w) RETURN x, z",
+        "MATCH p = (x)-->(y) RETURN p",
+        "MATCH p = (x:A) RETURN p, length(p)",
+        "MATCH p = (x)-[*1..2]->()-->(y) WHERE length(p) > 2 RETURN [n IN nodes(p) | n.k] AS ks",
+        "MATCH p = (x)-[:T*0..2]-(y), q = (y)<--() RETURN p, relationships(q) AS rs ORDER BY p DESC",
+        "MATCH (x) OPTIONAL MATCH p = (x)-[*2]->() RETURN x, length(p), nodes(p)",
+        "MATCH p = (x)-->(y) WHERE all(r IN relationships(p) WHERE weight(r) > 1) RETURN x, p",
+        "MATCH p = (x)-->() WITH p, x UNWIND nodes(p) AS n MATCH (n)-->(m) RETURN p, m",
+        "MATCH p = (x)-->() RETURN p, count(*) AS n UNION MATCH p = (x:A) RETURN p, 1 AS n",
     ] {
         let mut sq = standing(&base, text, UpdatePolicy::Dynamic);
         assert!(sq.is_maintained(), "{text}");
@@ -1454,6 +1495,256 @@ fn updates_of_every_clause_cost_what_they_change() {
             moved.stats()
         );
     }
+}
+
+/// People who live in one of two cities and each know the next one.
+fn people(n: usize) -> Graph {
+    let mut g = Graph::directed();
+    let labeled = |label: &str| [("label", Value::from(label))];
+    let typed = |g: &mut Graph, a: &str, b: &str, name: &str| {
+        g.add_edge(a, b, 1).unwrap();
+        g.set_edge_attr(a, b, "type", name).unwrap();
+    };
+    for (id, label) in [
+        ("Kyoto", "City"),
+        ("Nara", "City"),
+        ("Japan", "Country"),
+        ("Acme", "Company"),
+    ] {
+        g.add_node_with_attrs(id, labeled(label)).unwrap();
+    }
+    for i in 0..n {
+        g.add_node_with_attrs(&format!("p{i}"), labeled("Person"))
+            .unwrap();
+    }
+    for i in 0..n {
+        let city = if i < 10 { "Nara" } else { "Kyoto" };
+        typed(&mut g, &format!("p{i}"), city, "LIVES_IN");
+        typed(
+            &mut g,
+            &format!("p{i}"),
+            &format!("p{}", (i + 1) % n),
+            "KNOWS",
+        );
+    }
+    typed(&mut g, "Kyoto", "Japan", "IN");
+    typed(&mut g, "Nara", "Japan", "IN");
+    typed(&mut g, "Acme", "p3", "EMPLOYS");
+    g
+}
+
+/// The update of the standing query `text` from what `g` holds to what it holds after `edit`.
+fn updated(mut g: Graph, text: &str, edit: impl FnOnce(&mut Graph)) -> StandingQuery {
+    let base = g.commit("");
+    edit(&mut g);
+    let sq = standing(&base, text, UpdatePolicy::Dynamic);
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(
+        moved.mode(),
+        UpdateMode::Incremental,
+        "{text}: {:?}",
+        moved.stats()
+    );
+    assert_fresh(&moved);
+    moved
+}
+
+/// The type of a relationship and the labels of a node say whether a step can bind what changed.
+#[test]
+fn changes_that_no_step_can_bind_cost_nothing() {
+    let g = || people(300);
+    let of = |name: &'static str, a: &'static str, b: &'static str| {
+        move |g: &mut Graph| {
+            g.add_edge(a, b, 1).unwrap();
+            g.set_edge_attr(a, b, "type", name).unwrap();
+        }
+    };
+    let knows = "MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN q.x, count(*)";
+    let country = "MATCH (p:Person)-[:LIVES_IN]->(c:City)-[:IN]->(r:Country) RETURN p, r";
+    let employs = "MATCH (p:Person)-[:KNOWS]->(q:Person) MATCH (s:Company)-[:EMPLOYS]->(q) \
+                   RETURN p, s";
+    let unwound = "MATCH (p:Person)-[:KNOWS]->(q:Person) UNWIND [p, q] AS x \
+                   MATCH (x)-[:LIVES_IN]->(c) RETURN x, c";
+    let trails = "MATCH (p:Person)-[:LIVES_IN*1..2]->(c:Country) RETURN p, c";
+    let homes = "MATCH (p:Person)-[:LIVES_IN]->(c:Country) RETURN c.x, count(*)";
+    let visits = "MATCH (p:Person)-[:VISITED]->(c:City) RETURN c.x, count(*)";
+    for moved in [
+        updated(g(), knows, |g| g.set_node_attr("Kyoto", "x", 1).unwrap()),
+        updated(g(), knows, |g| {
+            g.set_node_attr("Kyoto", "label", "Town").unwrap()
+        }),
+        updated(g(), country, of("TWIN_OF", "Kyoto", "Nara")),
+        updated(g(), employs, |g| {
+            g.add_node_with_attrs("s", [("label", Value::from("Ship"))])
+                .unwrap()
+        }),
+        updated(g(), unwound, of("LIKES", "p5", "p9")),
+        updated(g(), trails, |g| {
+            g.set_node_attr("Kyoto", "label", "Town").unwrap()
+        }),
+        // The relationship fits, but not the node at its end; or the node fits, but not what leads to it.
+        updated(g(), homes, of("LIVES_IN", "p20", "Nara")),
+        updated(g(), homes, |g| g.set_node_attr("Kyoto", "x", 1).unwrap()),
+        updated(g(), visits, |g| g.set_node_attr("Kyoto", "x", 1).unwrap()),
+    ] {
+        let st = moved.stats();
+        assert_eq!(
+            (st.seeds, st.work, st.delta_rows),
+            (0, 0, 0),
+            "{}",
+            moved.text()
+        );
+        assert!(st.changed_nodes + st.changed_edges > 0);
+    }
+}
+
+/// What connects a seed to the patterns before it can come after it, in the rest of its pattern.
+#[test]
+fn a_seed_finds_the_patterns_before_it_through_the_rest_of_its_own() {
+    // A ring with chords, in which every node has two relationships of each type at most.
+    let graph = |n: usize| {
+        let mut g = Graph::directed();
+        for i in 0..n {
+            let label = Value::from(["A", "B"][i % 2]);
+            g.add_node_with_attrs(&format!("v{i}"), [("label", label)])
+                .unwrap();
+        }
+        for i in 0..n {
+            for (step, name) in [(1, "R"), (5, "S"), (7, "T")] {
+                let (a, b) = (format!("v{i}"), format!("v{}", (i + step) % n));
+                g.add_edge(&a, &b, 1).unwrap();
+                g.set_edge_attr(&a, &b, "type", name).unwrap();
+            }
+        }
+        g
+    };
+    fn node(g: &mut Graph) {
+        g.add_node_with_attrs("z", [("label", Value::from("A"))])
+            .unwrap();
+    }
+    fn label(g: &mut Graph) {
+        g.set_node_attr("v41", "label", "A").unwrap();
+    }
+    fn edge(g: &mut Graph) {
+        for name in ["R", "T"] {
+            let end = if name == "R" { "v60" } else { "v70" };
+            g.add_edge("v40", end, 1).unwrap();
+            g.set_edge_attr("v40", end, "type", name).unwrap();
+        }
+    }
+    for text in [
+        "MATCH (a:A) MATCH (c)-[:T]->(a) RETURN a, c",
+        "MATCH (a:A)-[:R]->(b) MATCH (c:A)-[:R]->(b) RETURN a, c",
+        "MATCH (a)-->(b), (c)-->(b) RETURN a, c",
+        "MATCH (a)-->(b) MATCH (c)-->(b) RETURN a, c",
+        "MATCH (a)-->(b) OPTIONAL MATCH (c)-->(b) RETURN a, c",
+        "MATCH (a)-->(b) WITH a, b MATCH (c)-->(b) RETURN a, c",
+        "MATCH (a)-->(b) WITH b, count(*) AS n MATCH (c)-->(b) RETURN n, c",
+        "MATCH (a:A)-->(b) MATCH (c:A)-->(b) RETURN a, c",
+        "MATCH (a)-[:R]->(b) MATCH (c)-[*1..2]->(b) RETURN a, c",
+        "MATCH (a)-[:R]->(b) MATCH (c:A)-[:T]->(d)-[:S]->(b) RETURN a, c",
+    ] {
+        for edit in [node, label, edge] {
+            let work = [150, 600].map(|n| updated(graph(n), text, edit).stats().work);
+            assert!(work[0] == work[1] && work[0] < 1500, "{text}: {work:?}");
+        }
+    }
+    // The rest of a pattern can lead to several patterns before it.
+    let text = "MATCH (a) MATCH (b:B) MATCH (c)-[:T]->(a)-[:S]->(b) RETURN a, b, c";
+    let work = [150, 600].map(|n| updated(graph(n), text, edge).stats().work);
+    assert!(work[0] == work[1] && work[0] < 100, "{text}: {work:?}");
+    // An `OPTIONAL MATCH` between two nodes that the seed leads to need not have matched.
+    let text = "MATCH (a)-[:R]->(b) OPTIONAL MATCH (a)-[:T {no: 1}]->(b) OPTIONAL MATCH (a)<-[r:S]-() \
+                RETURN a, b, r";
+    let moved = updated(graph(150), text, |g| {
+        g.remove_edge("v9", "v14").unwrap();
+    });
+    assert_eq!(moved.stats().removed_rows, 1);
+    // An error on the way to the common node is raised whether or not that leads anywhere.
+    let mut g = graph(150);
+    let base = g.commit("");
+    node(&mut g);
+    let next = g.commit("");
+    for text in [
+        "MATCH (a:B) MATCH (c:A {x: 1 / size(labels(a))})-[:T]->(a) RETURN c",
+        "MATCH (a:B) MATCH (c)-[:T]->(a) WHERE 1 / size(c.label) > 0 RETURN c",
+    ] {
+        let sq = standing(&base, text, UpdatePolicy::Dynamic);
+        assert_fresh(&sq.at(&next).unwrap());
+    }
+    let sq = standing(
+        &base,
+        "MATCH (a:B) MATCH (c)-[:T]->(a) WHERE 1 / c.x > 0 OR c.x IS NULL RETURN c",
+        UpdatePolicy::Dynamic,
+    );
+    g.set_node_attr("z", "x", 0).unwrap();
+    let bad = g.commit("");
+    assert_eq!(
+        sq.at(&bad).unwrap_err(),
+        query(&bad, sq.text(), sq.params()).unwrap_err()
+    );
+}
+
+/// Between two nodes that are known, the one with fewer relationships says whether there is one.
+#[test]
+fn a_hub_whose_other_end_is_known_is_not_gone_through() {
+    let graph = |n: usize| {
+        let mut g = Graph::directed();
+        let typed = |g: &mut Graph, a: &str, b: &str, name: &str| {
+            g.add_edge(a, b, 1).unwrap();
+            g.set_edge_attr(a, b, "type", name).unwrap();
+        };
+        g.add_node_with_attrs("h", [("label", Value::from("Hub"))])
+            .unwrap();
+        g.add_node_with_attrs("x", [("label", Value::from("X"))])
+            .unwrap();
+        for i in 0..n {
+            g.add_node(&format!("n{i}")).unwrap();
+        }
+        for i in 0..n {
+            typed(&mut g, "h", &format!("n{i}"), "H");
+            typed(&mut g, &format!("n{i}"), &format!("n{}", (i + 1) % n), "R");
+        }
+        typed(&mut g, "x", "h", "S");
+        typed(&mut g, "x", "n3", "T");
+        g
+    };
+    for (text, seed) in [
+        (
+            "MATCH (h:Hub)-[:H]->(n)-[:R]->(m)<-[:H]-(h) RETURN n, m",
+            true,
+        ),
+        (
+            "MATCH (x:X)-[:S]->(h) MATCH (x)-[:T]->(n) MATCH (h)-[:H]->(n) RETURN h, n",
+            false,
+        ),
+    ] {
+        let work = [100, 800].map(|n| {
+            let moved = updated(graph(n), text, |g| {
+                if seed {
+                    g.remove_edge("h", "n7").unwrap();
+                } else {
+                    g.add_edge("x", "n5", 1).unwrap();
+                    g.set_edge_attr("x", "n5", "type", "T").unwrap();
+                }
+            });
+            assert!(moved.stats().delta_rows > 0);
+            moved.stats().work
+        });
+        assert!(work[0] == work[1] && work[0] < 60, "{text}: {work:?}");
+    }
+    // An error at any relationship of the hub is still one.
+    let mut g = graph(150);
+    let base = g.commit("");
+    g.add_node_with_attrs("y", [("label", Value::from("Y"))])
+        .unwrap();
+    let next = g.commit("");
+    let text = "MATCH (y:Y), (h:Hub) MATCH (h)-[:H {x: 1 / 0}]->(y) RETURN h";
+    let sq = standing(&base, text, UpdatePolicy::Dynamic);
+    assert_eq!(
+        sq.at(&next).unwrap_err(),
+        query(&next, text, &no_params()).unwrap_err()
+    );
 }
 
 /// The counters of an update that gives a node its first neighbor, counted by hand. The new edge is
@@ -1941,7 +2232,8 @@ fn assert_moves_to_the_error(base: &Snapshot, text: &str, edit: impl FnOnce(&mut
     }
     let history = query_history(&target, text, &no_params(), None);
     let got = history.map(|h| h.spans.len()).map_err(|e| e.to_string());
-    assert_eq!(got, Err(fresh), "{text}");
+    let named = format!("version {}: {fresh}", target.version_id());
+    assert_eq!(got, Err(named), "{text}");
 }
 
 #[test]
@@ -2059,15 +2351,16 @@ fn full_evaluations_count_their_work() {
     g.add_node("a").unwrap();
     g.add_edge("a", "a", 1).unwrap();
     let first = g.commit("");
+    g.set_node_attr("a", "k", 1).unwrap();
     let second = g.commit("");
     for (text, work) in [
         // The node; then for the predicate the node, the edge and the node behind it.
-        ("MATCH (n) WHERE (n)-->() RETURN n", 1 + 3),
-        ("MATCH (n) WHERE (n)-[*]->() RETURN n", 1 + 3),
-        ("MATCH (n) WHERE EXISTS { MATCH (m) } RETURN n", 1 + 1),
+        ("MATCH (n) WHERE (n)-->() RETURN n, n.k", 1 + 3),
+        ("MATCH (n) WHERE (n)-[*]->() RETURN n, n.k", 1 + 3),
+        ("MATCH (n) WHERE EXISTS { MATCH (m) } RETURN n, n.k", 1 + 1),
     ] {
         let sq = standing(&first, text, UpdatePolicy::Dynamic);
-        assert_eq!(rows(&sq), strs(&[&["a"]]));
+        assert_eq!(rows(&sq), [[Value::from("a"), Value::Null]]);
         let next = sq.at(&second).unwrap();
         assert_eq!(next.mode(), UpdateMode::Rebuild);
         assert_eq!((sq.stats().work, next.stats().work), (work, work), "{text}");
@@ -2082,6 +2375,7 @@ fn full_evaluations_count_their_work() {
     let sq = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
     assert!(!sq.is_maintained());
     assert_eq!(sq.stats().work, 2 + 1);
+    g.add_node("c").unwrap();
     assert_eq!(sq.at(&g.commit("")).unwrap().stats().work, 2 + 1);
 }
 
@@ -2651,4 +2945,86 @@ fn a_test_of_a_type_and_the_new_aggregates_follow_the_attributes_they_read() {
     assert_eq!(rows(&spread), [expected]);
     assert_fresh(&filter);
     assert_fresh(&spread);
+}
+
+/// What a query that is evaluated from scratch reads decides whether it is evaluated again.
+#[test]
+fn a_recomputed_query_keeps_its_result_while_nothing_changes_that_it_reads() {
+    let mut g = people(20);
+    let base = g.commit("");
+    g.set_node_attr("p3", "age", 7).unwrap();
+    let aged = g.commit("");
+    g.remove_edge("p3", "p4").unwrap();
+    let cut = g.commit("");
+    for text in [
+        "MATCH p = shortestPath((a:Person)-[:KNOWS*]->(b:Person)) WHERE a <> b RETURN a, b, length(p)",
+        "MATCH (a:Person) WHERE NOT EXISTS { MATCH (a)-[:KNOWS]->(b) } RETURN a",
+    ] {
+        for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+            let sq = standing(&base, text, policy);
+            assert!(!sq.is_maintained());
+            let same = sq.at(&aged).unwrap();
+            let stats = same.stats();
+            assert_eq!(same.mode(), UpdateMode::Incremental, "{text}: {stats:?}");
+            assert_eq!((stats.work, &stats.reason), (0, &None), "{text}");
+            assert!(!same.is_maintained());
+            let feed = sq.changes(&same).unwrap();
+            assert!(feed.added.is_empty() && feed.removed.is_empty());
+            assert_fresh(&same);
+            let moved = same.at(&cut).unwrap();
+            assert_eq!(moved.mode(), UpdateMode::Rebuild, "{text}");
+            assert_fresh(&moved);
+        }
+        let params = BTreeMap::new();
+        let history = query::query_history(&aged, text, &params, None).unwrap();
+        assert_eq!((history.stats.versions, history.stats.evaluated), (2, 1));
+    }
+}
+
+/// A page can end a query that has far more matches than anybody can wait for.
+#[test]
+fn a_query_with_too_many_matches_is_asked_as_a_fresh_one() {
+    let mut g = Graph::directed();
+    let name = |i: usize| format!("n{:02}", i % 16);
+    for i in 0..16 {
+        g.add_node(&name(i)).unwrap();
+    }
+    for (i, step) in (0..16).flat_map(|i| (1..4).map(move |step| (i, step))) {
+        g.add_edge(&name(i), &name(i + step), 1).unwrap();
+    }
+    let base = g.commit("");
+    g.remove_edge("n03", "n04").unwrap();
+    let cut = g.commit("");
+    for text in [
+        "MATCH (a)-[*]->(b) RETURN a, b LIMIT 1",
+        "UNWIND range(1, 3000) AS x UNWIND range(1, 3000) AS y RETURN x, y LIMIT 1",
+    ] {
+        let sq = standing(&base, text, UpdatePolicy::Dynamic);
+        assert!(!sq.is_maintained(), "{text}");
+        assert_fresh(&sq);
+        let next = sq.at(&cut).unwrap();
+        let reason = next.stats().reason.clone().unwrap_or_default();
+        assert!(reason.contains("1000000 units of work"), "{reason}");
+        assert_fresh(&next);
+    }
+}
+
+/// A snapshot keeps the dense adjacency that the first evaluation made for itself.
+#[test]
+fn the_work_of_an_evaluation_does_not_depend_on_an_earlier_one() {
+    let mut g = Graph::directed();
+    for i in 0..100 {
+        g.add_node_with_attrs(&format!("n{i:03}"), [("k", Value::from(i as i64))])
+            .unwrap();
+    }
+    for i in 0..99 {
+        g.add_edge(&format!("n{i:03}"), &format!("n{:03}", i + 1), 1)
+            .unwrap();
+    }
+    let s = g.commit("");
+    let text = "MATCH (a {k: 0})-[*]->(b) WHERE (b)<--() RETURN count(*)";
+    let work = || standing(&s, text, UpdatePolicy::Dynamic).stats().work;
+    let first = work();
+    assert!(first > 0);
+    assert_eq!((work(), work()), (first, first));
 }

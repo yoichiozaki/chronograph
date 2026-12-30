@@ -1657,11 +1657,11 @@ MUTATIONS = [
     ),
     Mutation(
         "a standing query's change feed lists a row lost and found again unchanged as removed and added",
-        STANDING_STATE,
-        "            Ordering::Equal => {\n                i += 1;\n                j += 1;\n            }",
+        SPANS,
+        "            Ordering::Equal => drop((old.next(), new.next())),",
         "            Ordering::Equal => {\n"
-        "                removed.push(a[i].clone());\n                added.push(b[j].clone());\n"
-        "                i += 1;\n                j += 1;\n            }",
+        "                removed.extend(old.next());\n                added.extend(new.next());\n"
+        "            }",
         "standing_change_feeds_cancel_rows_lost_and_regained",
     ),
     Mutation(
@@ -2083,8 +2083,8 @@ MUTATIONS = [
     Mutation(
         "a standing SPARQL feed removes a duplicate only once",
         f"{LIVE_SPARQL}/mod.rs",
-        "*counts.entry(row).or_default() -= 1;",
-        "counts.insert(row, -1);",
+        "    let (added, removed) = difference(old, new, Ord::cmp);\n",
+        "    let (added, mut removed) = difference(old, new, Ord::cmp);\n    removed.dedup();\n",
         "standing_sparql_optional_tracks_passing_matches_only",
         target="standing_sparql",
     ),

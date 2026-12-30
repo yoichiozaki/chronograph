@@ -18,7 +18,7 @@ use super::syntax::{
     self, BinOp, Clause, ClauseKind, Expr, NodePat, Shortest, SingleQuery, Span, one_line,
 };
 use super::value::Slots;
-use super::view::{GraphView, StateView};
+use super::view::StateView;
 use super::{QueryOptions, check_params};
 use crate::attrs::Value;
 use crate::error::Result;
@@ -83,19 +83,17 @@ pub fn explain_with(
     let mut program = exec::plan(&stmt, params)?;
     program.options = limits;
     let kinds = program.kinds();
-    let dense = options.run && program.traverses_all();
-    let mut view = StateView::apart(snapshot, &kinds, dense);
-    let mut rows = None;
-    if options.run {
+    let make = |dense| StateView::apart(snapshot, &kinds, dense);
+    let (view, rows) = if options.run {
         program.trace = Some(Box::default());
-        let mut read = exec::read(&program, &view, params);
-        if read.is_err() && view.exhausted() {
-            program.trace = Some(Box::default());
-            view = StateView::apart(snapshot, &kinds, true);
-            read = exec::read(&program, &view, params);
-        }
-        rows = Some(read?.len() as u64);
-    }
+        let dense = program.traverses_all();
+        let (view, rows) = exec::on_a_view(&mut program, dense, make, |view, program| {
+            exec::read(program, view, params)
+        });
+        (view, Some(rows?.len() as u64))
+    } else {
+        (make(false), None)
+    };
     let cx = Cx {
         view: &view,
         params,

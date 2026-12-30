@@ -1683,14 +1683,12 @@ impl Follow for Validator {
         self.results().to_vec()
     }
 
-    fn next(&self, version: &Snapshot) -> Result<Moved<Self>> {
-        let query = self.at(version)?;
-        let changes = self.changes(&query)?;
-        Ok(Moved {
-            query,
-            added: changes.added,
-            removed: changes.removed,
-        })
+    fn at(&self, version: &Snapshot) -> Result<Self> {
+        self.at(version)
+    }
+
+    fn changes(&self, next: &Self) -> Result<Moved<Self::Row>> {
+        self.changes(next).map(|c| (c.added, c.removed))
     }
 
     fn effort(&self) -> (UpdateMode, Option<&String>, u64) {

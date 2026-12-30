@@ -441,12 +441,13 @@ fn _datalog_explain<'py>(
 /// The versions in which each fact of ``relation`` held.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (snapshot, program, relation, policy, max_facts, max_work, since))]
+#[pyo3(signature = (snapshot, program, relation, pattern, policy, max_facts, max_work, since))]
 fn _datalog_history<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     program: &str,
     relation: String,
+    pattern: Option<&Bound<'py, PyAny>>,
     policy: &str,
     #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
     #[pyo3(from_py_with = arg::max_work)] max_work: u64,
@@ -456,10 +457,14 @@ fn _datalog_history<'py>(
         .with_policy(parse_policy(policy)?)
         .with_max_facts(max_facts)
         .with_max_work(max_work);
+    let pattern = pattern.map(to_pattern).transpose()?;
     let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
     let (snap, text) = (snapshot.inner.clone(), program.to_owned());
     let found = py
-        .compute(move || core::datalog_history_with(&snap, &text, &relation, options, since))?
+        .compute(move || {
+            let pattern = pattern.as_deref();
+            core::datalog_history_with(&snap, &text, &relation, pattern, options, since)
+        })?
         .map_err(|e| program_err(program, e))?;
     history(py, found, |rows| facts_to_py(py, rows))
 }

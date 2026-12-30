@@ -179,7 +179,7 @@ MATCH (a:Person), (b:Person) WHERE a.age = 20 AND b.age = 21 AND (a)-[:KNOWS]->(
     (a)  <- a, bound before  [36 rows from 36]
     -[:KNOWS]->(b)  <- neighbors of a  [6 rows from 72]
 RETURN a, b  [6 rows]
-standing query: not maintained, the query uses a pattern predicate or an EXISTS subquery, which standing queries evaluate from scratch on every version
+standing query: not maintained, the query uses a pattern predicate or an EXISTS subquery, which standing queries evaluate from scratch
 ```
 
 Both people are looked up, but every `a` is tried with every `b`: 6 × 6 pairs here, and a million when a thousand

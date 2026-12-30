@@ -18,7 +18,7 @@ use crate::once::Once;
 use crate::rdf::check::check_graphs;
 use crate::rdf::mapping::edge_key;
 use crate::rdf::{Graphs, RdfView};
-use crate::spans::{Follow, Moved, QueryHistory, along};
+use crate::spans::{Follow, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::VersionId;
 
@@ -1024,17 +1024,17 @@ impl Follow for Triples<'_> {
         self.matching(self.reasoner.triples())
     }
 
-    fn next(&self, version: &Snapshot) -> Result<Moved<Self>> {
-        let reasoner = self.reasoner.at(version)?;
-        let changes = self.reasoner.changes(&reasoner)?;
-        Ok(Moved {
-            query: Self {
-                reasoner,
-                pattern: self.pattern,
-            },
-            added: self.matching(changes.added.triples),
-            removed: self.matching(changes.removed.triples),
+    fn at(&self, version: &Snapshot) -> Result<Self> {
+        Ok(Self {
+            reasoner: self.reasoner.at(version)?,
+            pattern: self.pattern,
         })
+    }
+
+    fn changes(&self, next: &Self) -> Result<(Vec<TripleIds>, Vec<TripleIds>)> {
+        let changes = self.reasoner.changes(&next.reasoner)?;
+        let (added, removed) = (changes.added.triples, changes.removed.triples);
+        Ok((self.matching(added), self.matching(removed)))
     }
 
     fn effort(&self) -> (UpdateMode, Option<&String>, u64) {
