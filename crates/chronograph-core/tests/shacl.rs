@@ -1874,6 +1874,113 @@ fn shapes_nest_as_deep_as_the_limit_whatever_their_order() {
 }
 
 #[test]
+fn the_first_of_several_mistakes_is_reported() {
+    // One shape with a mistake in every parameter. Each is corrected when it is reported.
+    let mut mistakes = vec![
+        (
+            "sh:class \"C\"",
+            "<http://www.w3.org/ns/shacl#class> is not an IRI",
+        ),
+        ("sh:datatype \"D\"", "shacl#datatype> is not an IRI"),
+        ("sh:nodeKind ex:K", "K is not a node kind"),
+        ("sh:minCount \"x\"", "shacl#minCount> is not a non-negative"),
+        ("sh:maxCount \"x\"", "shacl#maxCount> is not a non-negative"),
+        (
+            "sh:minLength \"x\"",
+            "shacl#minLength> is not a non-negative",
+        ),
+        (
+            "sh:maxLength \"x\"",
+            "shacl#maxLength> is not a non-negative",
+        ),
+        (
+            "sh:minExclusive ex:o",
+            "shacl#minExclusive> is not a literal",
+        ),
+        (
+            "sh:minInclusive ex:o",
+            "shacl#minInclusive> is not a literal",
+        ),
+        (
+            "sh:maxExclusive ex:o",
+            "shacl#maxExclusive> is not a literal",
+        ),
+        (
+            "sh:maxInclusive ex:o",
+            "shacl#maxInclusive> is not a literal",
+        ),
+        ("sh:flags \"g\"", "invalid flag"),
+        ("sh:pattern \"(a\"", "invalid regular expression"),
+        ("sh:languageIn ( 1 )", "shacl#languageIn> is not a string"),
+        (
+            "sh:uniqueLang \"yes\"",
+            "shacl#uniqueLang> is not a boolean",
+        ),
+        ("sh:equals \"p\"", "shacl#equals> is not an IRI"),
+        ("sh:disjoint \"p\"", "shacl#disjoint> is not an IRI"),
+        ("sh:lessThan \"p\"", "shacl#lessThan> is not an IRI"),
+        (
+            "sh:lessThanOrEquals \"p\"",
+            "shacl#lessThanOrEquals> is not an IRI",
+        ),
+        ("sh:not \"s\"", "shacl#not> is not a shape"),
+        ("sh:and ( \"s\" )", "shacl#and> is not a shape"),
+        ("sh:or ( \"s\" )", "shacl#or> is not a shape"),
+        ("sh:xone ( \"s\" )", "shacl#xone> is not a shape"),
+        ("sh:node \"s\"", "shacl#node> is not a shape"),
+        ("sh:property \"s\"", "shacl#property> is not a shape"),
+        (
+            "sh:qualifiedMinCount \"x\"",
+            "shacl#qualifiedMinCount> is not a non-negative",
+        ),
+        (
+            "sh:qualifiedMaxCount \"x\"",
+            "shacl#qualifiedMaxCount> is not a non-negative",
+        ),
+        (
+            "sh:qualifiedValueShapesDisjoint \"yes\"",
+            "ShapesDisjoint> is not a boolean",
+        ),
+        (
+            "sh:qualifiedValueShape \"s\"",
+            "shacl#qualifiedValueShape> is not a shape",
+        ),
+        (
+            "sh:ignoredProperties ( \"p\" )",
+            "shacl#ignoredProperties> is not an IRI",
+        ),
+        ("sh:closed \"yes\"", "shacl#closed> is not a boolean"),
+        ("sh:in ex:notAList", "well-formed RDF list"),
+    ];
+    while !mistakes.is_empty() {
+        // The order of the document does not matter.
+        let all: String = (mistakes.iter().rev())
+            .map(|(ttl, _)| format!("ex:A {ttl} .\n"))
+            .collect();
+        let ttl = format!("{PREFIXES}ex:A sh:targetNode ex:x ; sh:path ex:p .\n{all}");
+        let e = Shapes::parse(&ttl, Format::Turtle, None).unwrap_err();
+        let (_, expected) = mistakes.remove(0);
+        assert!(e.to_string().contains(expected), "{expected}: {e}");
+    }
+    // A sibling that is no shape is a mistake of the shape that is disjoint with it, also if that one
+    // is deactivated.
+    for deactivated in ["", "ex:P sh:deactivated true ."] {
+        let ttl = format!(
+            "{PREFIXES}{deactivated}
+             ex:A sh:property ex:P , ex:Q , ex:R .
+             ex:P sh:path ex:p ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShape ex:S ;
+               sh:qualifiedValueShapesDisjoint true .
+             ex:Q sh:path ex:q ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShape \"q\" .
+             ex:R sh:path ex:r ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShape \"a\" ."
+        );
+        let e = Shapes::parse(&ttl, Format::Turtle, None).unwrap_err();
+        let expected = "shape http://example.org/P: \"a\" in \
+                        <http://www.w3.org/ns/shacl#qualifiedValueShape> is not a shape";
+        assert!(e.to_string().contains(expected), "{e}");
+    }
+}
+
+#[test]
 fn ill_formed_shapes_graphs_are_rejected() {
     for (ttl, needle) in [
         (
