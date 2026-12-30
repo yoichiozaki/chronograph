@@ -234,6 +234,8 @@ def returned(value: Any) -> Any:
 
 
 def has_aggregate(e: Any) -> bool:
+    if isinstance(e, tuple) and e[:1] in (("exists",), ("count",)):
+        return False  # Those of a subquery are its own.
     return isinstance(e, (tuple, list)) and (e[:1] == ("agg",) or any(map(has_aggregate, e)))
 
 
@@ -535,10 +537,8 @@ class Model:
         out: list[tuple[list[Any], list[Row]]]
         if grouped:
             keys = [e for e, _ in items if not has_aggregate(e)]
-            # Replace the keys by constants. Even on empty input no other row variable may remain.
-            for e, _ in items:
-                if has_aggregate(e) and reads(substitute(e, [(key, None) for key in keys])):
-                    raise QueryError("not a grouping key")
+            if not grouped_well(items):
+                raise QueryError("not a grouping key")
             groups: list[tuple[list[Any], list[Row]]] = [] if keys else [([], [])]
             for row in rows:
                 key = [self.evaluate(e, row) for e in keys]
@@ -582,6 +582,12 @@ def visited(start: str, trail: list[Key]) -> list[str]:
     return nodes
 
 
+def grouped_well(items: list[tuple[Tree, str]]) -> bool:
+    """Whether no row variable is left beside the aggregates when the keys are constants, even on empty input."""
+    keys = [(e, None) for e, _ in items if not has_aggregate(e)]
+    return not any(has_aggregate(e) and reads(substitute(e, keys)) for e, _ in items)
+
+
 def substitute(e: Any, known: list[tuple[Tree, Any]]) -> Any:
     """Replace known expressions by their values only where their variables still mean the same thing."""
     if isinstance(e, list):
@@ -601,21 +607,24 @@ def substitute(e: Any, known: list[tuple[Tree, Any]]) -> Any:
     return tuple(substitute(x, known) for x in e)
 
 
-def reads(e: Any) -> set[str]:
-    """Free names except inside aggregates, including all names in patterns."""
+def reads(e: Any, *, within: bool = False) -> set[str]:
+    """Free names except inside aggregates, including all names in patterns.
+
+    ``within`` a subquery, also those inside its aggregates."""
     if isinstance(e, dict):
-        return reads([*e.values()]) | {e[key] for key in ("name", "path") if e.get(key)}
+        return reads([*e.values()], within=within) | {e[key] for key in ("name", "path") if e.get(key)}
     if not isinstance(e, (tuple, list)):
         return set()
-    if e[:1] == ("agg",):
+    if e[:1] == ("agg",) and not within:
         return set()
     if e[:1] == ("var",):
         return {e[1]}
     if e[:1] == ("comprehension",):
-        return reads(e[2]) | (reads(e[3:]) - {e[1]})
+        return reads(e[2], within=within) | (reads(e[3:], within=within) - {e[1]})
     if e[:1] == ("quantifier",):
-        return reads(e[3]) | (reads(e[4]) - {e[2]})
-    return set().union(*map(reads, e))
+        return reads(e[3], within=within) | (reads(e[4], within=within) - {e[2]})
+    within = within or e[:1] in (("exists",), ("count",))
+    return set().union(*(reads(x, within=within) for x in e))
 
 
 def columns(projection: dict[str, Any]) -> list[tuple[Tree, str]]:
@@ -849,7 +858,7 @@ class Generator:
             case "count":
                 pattern = self.pattern(within := dict(scope), steps=(1, 1, 2))
                 condition = self.boolean(within, depth - 1, where=True) if self.chance(0.4) else None
-                return ("count", [("match", False, [pattern], condition)])
+                return ("count", [("match", False, [pattern], condition), *self.returned(within)])
             case "calculate":
                 return ("bin", rng.choice("+-*"), self.integer(scope, depth - 1), self.integer(scope, depth - 1))
             case "coalesce":
@@ -1041,7 +1050,7 @@ class Generator:
                 within = dict(scope)
                 patterns = [self.pattern(within, steps=(1, 1, 2))]
                 predicate = self.boolean(within, depth - 1, where=True) if self.chance(0.5) else None
-                return ("exists", [("match", False, patterns, predicate)])
+                return ("exists", [("match", False, patterns, predicate), *self.returned(within)])
         others = [(rng.choice(operators), self.number(scope, depth - 1)) for _ in range(1 if self.chance(0.8) else 2)]
         return ("cmp", self.number(scope, depth - 1), others)
 
@@ -1298,6 +1307,17 @@ class Generator:
                     order.append((self.over_item(item, alias, predicate=self.chance(0.35)), self.chance(0.4)))
         self.projected = set()
         return projection, after
+
+    def returned(self, scope: Scope) -> list[Tree]:
+        """At times a ``RETURN`` at the end of a subquery, with ``DISTINCT``, aggregates and a page."""
+        if not self.chance(0.4):
+            return []
+        projected = self.projected
+        self.projected = set()
+        projection, _ = self.projection(dict(scope), last=True, width=None)
+        self.projected = projected
+        # The engine refuses the others before it knows whether anything asks the subquery.
+        return [("return", projection)] if grouped_well(columns(projection)) else []
 
     def query(self, width: int | None = None) -> list[Tree]:
         """A query; with a ``width``, one with so many columns ``column0``, ... for a union."""
