@@ -885,6 +885,44 @@ mod tests {
         assert!(built > 100 && advanced > 100, "{built}, {advanced}");
     }
 
+    /// The IDs of a refused attempt leave the lineage, and later IDs get their handles. So no index that has
+    /// seen them may go on, also if somebody asks the attempt for its parent.
+    #[test]
+    fn the_parent_of_a_refused_version_has_none_of_its_indexes() {
+        fn people(g: &mut Graph, names: impl Iterator<Item = String>) {
+            for name in names {
+                let attrs = [("label", "Person".into()), ("x", Value::Int(1))];
+                g.add_node_with_attrs(&name, attrs).unwrap();
+                g.add_edge_with_attrs(&name, "hub", 1, [("type", "KNOWS".into())])
+                    .unwrap();
+            }
+        }
+        let kinds = [Kind::Label, Kind::Attr("x".into()), Kind::Type];
+        for kept in [false, true] {
+            let mut g = Graph::directed();
+            g.add_node("hub").unwrap();
+            people(&mut g, (0..200).map(|i| format!("m{:03}", 2 * i)));
+            let base = g.commit("base");
+            let mut w = base.tentatively().branch();
+            people(&mut w, (0..200).map(|i| format!("m{:03}", 2 * i + 1)));
+            let attempt = w.commit("attempt");
+            verify_version(&attempt, &kinds);
+            if kept {
+                attempt.keep_names();
+            }
+            let parent = attempt.rewind(attempt.meta().parent.as_ref().unwrap());
+            assert_eq!(parent.lookups().has_all(&kinds), kept);
+            drop((attempt, w));
+            let mut next = parent.branch();
+            for c in ["a", "z"] {
+                people(&mut next, (0..200).map(|i| format!("{c}{i:03}")));
+            }
+            verify_workspace(&mut next, &kinds);
+            next.remove_node("m010").unwrap();
+            verify_version(&next.commit("next"), &kinds);
+        }
+    }
+
     #[test]
     fn a_lineage_builds_an_index_once() {
         let mut g = Graph::directed();
