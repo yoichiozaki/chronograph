@@ -3670,11 +3670,13 @@ fn rules_of_ones_own_read_literals_like_the_letter() {
          t(X, rdf:type, e:C1) :- mine(X).",
         "mine(V) :- triple(_, _, V), not t(V, rdf:type, xsd:decimal).",
         "mine(V, D) :- t(V, P, D), triple(_, _, V), P = rdf:type.",
-        "mine(P) :- t(_, P, V), starts_with(V, \"\\\"\").",
-        "mine(X, N) :- triple(X, _, _), N = count : { triple(X, _, V), t(V, _, W) }.",
+        "mine(P) :- t(_, P, V), starts_with(V, \"\\\"\"), P != owl:differentFrom.",
+        "mine(X, N) :- triple(X, _, _),
+             N = count : { triple(X, _, V), t(V, P, W), P != owl:differentFrom }.",
         "mine(V, W) :- triple(X, _, V), triple(X, _, W), t(V, owl:differentFrom, W).",
         "mine(V, W) :- triple(_, _, V), triple(_, _, W), not t(V, owl:differentFrom, W).",
-        "mine(V, P, W) :- t(V, P, W), P != rdf:type, starts_with(V, \"\\\"\").",
+        "asked(owl:differentFrom). asked(owl:sameAs).
+         mine(V, P, W) :- asked(P), t(V, P, W), starts_with(V, \"\\\"\").",
         "mine(V, U) :- t(V, owl:differentFrom, W), t(W, owl:differentFrom, U),
              t(V, rdf:type, xsd:integer), V != U.",
         "value(V) :- triple(_, _, V).
@@ -3775,8 +3777,11 @@ fn a_rule_that_compares_two_literals_asks_for_no_other_pairs() {
     let through_a_name = "val(X, V) :- triple(X, e:p, V).
         mine(X) :- val(X, V), val(X, W), t(V, P, W), P = owl:differentFrom.";
     assert_eq!(pairs(through_a_name), 400);
-    // Rules that say that they do not mean them, or cannot see them, have none.
+    // Rules for any predicate do not ask for them, nor do those that say that they do not mean them.
     for rules in [
+        "mine(X, Y) :- t(X, _, Y).",
+        "mine(X, Y) :- t(X, P, Y), t(Y, P, X), P != rdf:type.",
+        "mine(X, N) :- triple(X, _, _), N = count : { triple(X, _, V), t(V, _, W) }.",
         "mine(X, Y) :- t(X, P, Y), P != owl:differentFrom.",
         "mine(X, Y) :- t(X, P, Y), not starts_with(X, \"\\\"\").",
         "mine(X, Y) :- t(X, P, Y), t(P, rdf:type, e:Link).",

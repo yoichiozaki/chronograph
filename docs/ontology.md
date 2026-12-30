@@ -479,9 +479,10 @@ assert step.rule == "rule 3"                                   # the third claus
 - With OWL 2 RL, `t(V, rdf:type, D)` holds the datatypes of the literals of the graph, and
   `t(V, owl:differentFrom, W)` those with different values. The closure has them where a rule can read
   them, and the other atoms of the body restrict that: a rule that compares the values of one subject
-  asks for their pairs only. A rule for any predicate, such as `t(X, P, Y)`, asks for every pair of
-  different literals, quadratic in their number. If you do not mean them, say so:
-  `P != owl:differentFrom` or `not starts_with(X, "\"")`.
+  asks for their pairs only. A rule for any predicate, such as `t(X, P, Y)`, asks for the types, but not for
+  the pairs, of which there is one for every two different literals. It reads those that an axiom or
+  another rule asks for. If it means them, it has to name `owl:differentFrom`, for example in a comparison
+  `P = owl:differentFrom`, or another atom of its body has to say what `P` is.
 - `@rule "name"` before a clause names it for `explain`. Without it the name is the number of the
   clause in the text, facts included: `"rule 3"`. A name of a rule of a profile is refused.
 - The comparisons, functions and aggregates are those of [Datalog programs](datalog.md). Negation and
@@ -647,7 +648,7 @@ The rules use the value spaces of [`chronograph.rdf`](rdf.md) (see "Literals" ab
 | `dt-type1` | covered | the datatypes of OWL 2 RL, xsd:date, rdf:langString and rdf:dirLangString are datatypes |
 | `dt-type2` | covered | a literal is a value of every datatype whose value space contains its data value (derived where a rule can read it) |
 | `dt-eq` | covered | literals with the same data value are the same |
-| `dt-diff` | covered | literals with different data values are different (between two literals, derived where an axiom uses owl:differentFrom or a rule of one's own reads it; eq-diff1, prp-irp and prp-pdw compare the values) |
+| `dt-diff` | covered | literals with different data values are different (between two literals, derived where an axiom uses owl:differentFrom or a rule of one's own names it; eq-diff1, prp-irp and prp-pdw compare the values) |
 | `dt-not-type` | covered | a literal typed with a datatype whose value space does not contain its data value, or whose lexical form its own datatype does not have: (lt, dt) |
 
 ### OWL 2 RL, table 9: schema vocabulary

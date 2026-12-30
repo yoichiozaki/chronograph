@@ -3,7 +3,8 @@
 //! Which datatypes a literal belongs to and which literals are different is derived only where a rule
 //! can read it. For the rules of the profile their own guards say where (`dt-type2`, `dt-diff`), for
 //! rules of one's own the clauses made here. Each has the atoms beside the one that reads: so a rule
-//! that binds both literals asks for these pairs only, not for all.
+//! that binds both literals asks for these pairs only, not for all. A rule for any predicate reads what
+//! others ask for, but asks for no pair itself: there is one for every two different literals.
 
 use std::collections::BTreeSet;
 
@@ -72,7 +73,7 @@ impl Context<'_> {
         }
         let pos = atom.pos;
         for (predicate, types) in [(RDF_TYPE, true), (self.different, false)] {
-            if !may_be(&atom.args[1], predicate) {
+            if !may_be(&atom.args[1], predicate) || (!types && !self.names_pairs(atom, lits)) {
                 continue;
             }
             // The predicate is known now.
@@ -160,6 +161,31 @@ impl Context<'_> {
         }
     }
 
+    /// Whether the body names `owl:differentFrom`, or has another atom that says which predicates `atom`
+    /// is about.
+    fn names_pairs(&self, atom: &AtomAst, lits: &[&LitAst]) -> bool {
+        let predicate = match &atom.args[1] {
+            ArgAst::Const(..) => return true,
+            ArgAst::Wild(_) => return false,
+            ArgAst::Var(v, _) => v,
+        };
+        lits.iter().any(|lit| match lit {
+            // (By eq-ref every term has a triple with itself: `t` for any predicate says nothing.)
+            LitAst::Atom(a) => {
+                !std::ptr::eq(a, atom)
+                    && (a.name != "t" || self.may_restrict(a, false))
+                    && a.args
+                        .iter()
+                        .any(|x| matches!(x, ArgAst::Var(v, _) if v == predicate))
+            }
+            LitAst::Test { args, .. } => args.iter().any(|e| mentions(e, self.different)),
+            LitAst::Cmp { lhs, rhs, .. } => {
+                mentions(lhs, self.different) || mentions(rhs, self.different)
+            }
+            LitAst::Neg(_) | LitAst::Agg { .. } => false,
+        })
+    }
+
     /// Whether `atom` may stand in the body of a clause made here. It must not read what such clauses
     /// derive, or two of them could wait for each other; only the types, which wait for no pair, may
     /// restrict the pairs. And it must not make a negation part of a cycle.
@@ -197,6 +223,18 @@ fn may_be_literal(arg: &ArgAst) -> bool {
     match arg {
         ArgAst::Const(c, _) => c.as_str().is_some_and(|c| c.starts_with('"')),
         _ => true,
+    }
+}
+
+fn mentions(e: &ExprAst, id: &str) -> bool {
+    match e {
+        ExprAst::Var(..) => false,
+        ExprAst::Const(c) => c.as_str() == Some(id),
+        ExprAst::Neg(a) => mentions(a, id),
+        ExprAst::Chain(first, rest) => {
+            mentions(first, id) || rest.iter().any(|(_, e)| mentions(e, id))
+        }
+        ExprAst::Call(_, args) => args.iter().any(|e| mentions(e, id)),
     }
 }
 
