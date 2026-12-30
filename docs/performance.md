@@ -3332,6 +3332,21 @@ attribute access. The evaluator now handles literals, variables, properties and 
 and calls out of line for everything else, and variable slots are found with FNV-1a instead of
 SipHash; those changes produced the table above.
 
+At the end of 0.5 the wheels of both versions were compared on GitHub (`compare.yml`, 2026-12-30, run 52816948261, seven rounds
+in turn; 2,000 people with 8,000 relationships; called from Python). By then a pattern began with a
+[lookup](#lookups-by-property-and-label):
+
+| Query | 0.4 (µs) | 0.5 (µs) |
+|---|---:|---:|
+| `MATCH (a:Person) WHERE a.age > 60 AND a.city = 'C3' RETURN a.name` | 516 | 21 |
+| `MATCH (a:Person {name: 'P1999'})-[:REPORTS_TO*]->(b) RETURN count(b) AS n` | 233 | 19 |
+| `MATCH (a:Person {name: 'P7'})-[:KNOWS]->(b)-[:KNOWS]->(c) RETURN c.name ORDER BY c.name` | 231 | 20 |
+| `MATCH (a:Person)-[:KNOWS]->(b)-[:KNOWS]->(a) RETURN count(*) AS n` | 6,250 | 2,340 |
+| `MATCH (a:Person) RETURN a.city AS city, count(*) AS n, avg(a.age) AS age ORDER BY city` | 1,150 | 909 |
+
+The last changes to the planner cost the first three about 3 µs each (18 to 21%; run 52812180364, against 5f3fbc11), and halved the time of the
+fourth.
+
 Statements run by `execute` on a branch of the same graph, measured with the same harness (median
 of three processes of 11 runs; each run starts from a fresh `branch()`):
 
