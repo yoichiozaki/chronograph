@@ -13,7 +13,7 @@ use super::object::{
     Object, decode_object, encode_object, known_id, known_links, links_in, remake, sha256,
     verify_object,
 };
-use super::pack::{Pack, PackWriter, copies_in};
+use super::pack::{Pack, PackWriter, copies_in, same_packs};
 use super::{COLLECTED_ATTEMPTS, CommitId, Links, Repository, publish::again, transfer::walk_page};
 use crate::cancel::{self, Aside, poll};
 use crate::codec::invalid;
@@ -129,7 +129,7 @@ impl Repository {
             }
             // An object can have moved into another pack meanwhile.
             let now = self.current_packs()?;
-            if Arc::ptr_eq(&now, &packs) || !there.contains(&false) {
+            if same_packs(Some(&packs), &now) || !there.contains(&false) {
                 return Ok(there);
             }
             packs = now;
@@ -1064,19 +1064,23 @@ mod tests {
     fn commits_that_are_missing_cost_no_lists_of_the_packs() {
         use super::super::PackOptions;
         use super::super::tests::LISTS;
-        let tmp = TempDir::new("lists");
-        let repo = Repository::init(&tmp.0).unwrap();
-        let (root, child) = two_commits();
-        repo.publish("main", &child, None).unwrap();
-        repo.pack(&PackOptions::new().with_min_age(Duration::ZERO))
-            .unwrap();
-        let mut ids: Vec<CommitId> = (0..100).map(commit).collect();
-        ids.push(root.commit_id());
-        let before = LISTS.get();
-        let there = repo.contains_all(&ids).unwrap();
-        let lists = LISTS.get() - before;
-        assert_eq!(there.iter().position(|there| *there), Some(100));
-        assert!(lists <= 3, "{lists} lists");
+        for packed in [false, true] {
+            let tmp = TempDir::new("lists");
+            let repo = Repository::init(&tmp.0).unwrap();
+            let (root, child) = two_commits();
+            repo.publish("main", &child, None).unwrap();
+            if packed {
+                repo.pack(&PackOptions::new().with_min_age(Duration::ZERO))
+                    .unwrap();
+            }
+            let mut ids: Vec<CommitId> = (0..100).map(commit).collect();
+            ids.push(root.commit_id());
+            let before = LISTS.get();
+            let there = repo.contains_all(&ids).unwrap();
+            let lists = LISTS.get() - before;
+            assert_eq!(there.iter().position(|there| *there), Some(100));
+            assert!(lists <= 3, "{lists} lists, packed: {packed}");
+        }
     }
 
     /// Merges of merges of merges: the order is found without recursion.
