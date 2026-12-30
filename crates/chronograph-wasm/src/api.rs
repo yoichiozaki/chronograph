@@ -1414,6 +1414,7 @@ impl Session {
                 }
             }),
             "datalog" => Out::Value(datalog::evaluate(&self.snapshot(a, "snapshot")?, a)?),
+            "datalog_explain" => Out::Value(datalog::plan(&self.snapshot(a, "snapshot")?, a)?),
             "datalog_history" => Out::Value(datalog::history(&self.snapshot(a, "snapshot")?, a)?),
             op if op.starts_with("standing_") => {
                 let standing = |key: &str| match self.index(a, key)? {

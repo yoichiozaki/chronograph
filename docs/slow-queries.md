@@ -4,7 +4,8 @@
 `sparql.explain(snapshot, text, ...)` how [`sparql.query`](sparql.md) answers a SPARQL query: in which order the
 parts of the query are searched, how each finds its candidates, and how many there are. The plan comes from
 the code that runs the query, so it is what a query does on that snapshot. This page reads the plans of three
-slow queries and makes them fast.
+slow queries and makes them fast. For the rules of [Datalog](datalog.md) there is
+[`cg.datalog_explain`](#the-rules-of-a-datalog-program).
 
 ```python
 import chronograph as cg
@@ -248,6 +249,64 @@ standing query: maintained
 `=` compares values and a shared variable compares terms: `1` and `1.0` are equal, but not the same term. For IRIs,
 as here, there is no difference.
 
+## The rules of a Datalog program
+
+`cg.datalog_explain(snapshot, program)` shows for each rule in which order its atoms are looked up. Whom does `p1`
+know, over any number of others?
+
+```python
+slow = """reach(X, Y) :- edge(X, Y).
+reach(X, Z) :- reach(X, Y), edge(Y, Z).
+found(Y) :- reach("p1", Y)."""
+plan = cg.datalog_explain(people, slow, run=True)
+print(plan)
+assert plan.rules[1].matches == 180000
+```
+
+```text
+reach(X, Y) :- edge(X, Y).  [600 matches, reach: 96000, work 600, 300 rounds]
+  edge(X, Y)  <- every fact, 600 candidates  [600 rows from 600]
+reach(X, Z) :- reach(X, Y), edge(Y, Z).  [180000 matches, reach: 96000, work 180000, 300 rounds]
+  reach(X, Y)  <- the new facts of each round  [96000 rows from 96000]
+    edge(Y, Z)  <- facts with Y, 2 candidates  [180000 rows from 180000]
+found(Y) :- reach("p1", Y).  [320 matches, found: 320, work 320]
+  reach("p1", Y)  <- facts with "p1", 320 candidates  [320 rows from 320]
+3 rules: facts 96320, work 278440, rounds 300
+```
+
+A rule stands with how often its body held (`matches`), how many facts its relation has in the end, and what it
+read (`work`). Its steps are read like those of a query; the estimate is the number of facts for each match of the
+steps before it. A recursive rule starts from the new facts of each round, so its first step is of the
+kind `"new"`, and the other literals stand below it. The other kinds are `"atom"`, `"negation"`,
+`"aggregate"` (with its own body below it), `"test"`, `"comparison"` and `"assignment"`; `access` is `"all"`
+for every fact of the relation, `"columns"` for those with the values that are bound, `"fact"` for a
+single one, `"new"` and `"group"`.
+
+Here no order is wrong. The program asks for too much: it finds what everybody reaches, and then keeps the facts
+of one. Begin with that one:
+
+```python
+fast = """found(Y) :- edge("p1", Y).
+found(Z) :- found(Y), edge(Y, Z)."""
+plan = cg.datalog_explain(people, fast, run=True)
+print(plan)
+assert plan.work is not None and plan.work < 3000
+assert cg.datalog(people, fast).relation("found") == cg.datalog(people, slow).relation("found")
+```
+
+```text
+found(Y) :- edge("p1", Y).  [2 matches, found: 320, work 2, 300 rounds]
+  edge("p1", Y)  <- facts with "p1", 2 candidates  [2 rows from 2]
+found(Z) :- found(Y), edge(Y, Z).  [600 matches, found: 320, work 600, 300 rounds]
+  found(Y)  <- the new facts of each round  [320 rows from 320]
+    edge(Y, Z)  <- facts with Y, 2 candidates  [600 rows from 600]
+2 rules: facts 320, work 2122, rounds 300
+```
+
+The order follows the sizes of the relations, those that other rules derive included. Without `run=True` no rule is
+evaluated, so these are not known and the plan may show another order than an evaluation uses. An index
+that follows the versions keeps the plans of its last full evaluation.
+
 ## What a plan does not say
 
 - It is the plan for this snapshot. Another version, or other parameters, can have another one.
@@ -262,4 +321,5 @@ as here, there is no difference.
 
 In Rust: `query::explain(&snapshot, text, &params)`, `query::explain_with` with
 `ExplainOptions { run: true, max_rows: None }`, and `sparql::explain(&snapshot, text, &options, run)`. They return a
-`QueryPlan`, whose `Display` is the text. In WebAssembly: [`query_explain` and `sparql_explain`](wasm.md#operations).
+`QueryPlan`, whose `Display` is the text; `datalog_explain(&snapshot, program, options, run)` returns a
+`DatalogPlan`. In WebAssembly: [`query_explain`, `sparql_explain` and `datalog_explain`](wasm.md#operations).

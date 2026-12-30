@@ -170,6 +170,22 @@ const LITERAL_FUNCS: [(&str, Func, usize, bool); 2] = [
 /// The same for tests: whether a data value is one of a datatype.
 const LITERAL_TESTS: [(&str, TestFn); 1] = [("in_datatype", TestFn::InDatatype)];
 
+impl Func {
+    pub(super) fn name(self) -> &'static str {
+        let mut all = FUNCS.iter().chain(&LITERAL_FUNCS);
+        all.find(|f| f.1 == self)
+            .expect("every function has a name")
+            .0
+    }
+}
+
+impl TestFn {
+    pub(super) fn name(self) -> &'static str {
+        let mut all = TESTS.iter().chain(&LITERAL_TESTS);
+        all.find(|t| t.1 == self).map_or("is_term", |t| t.0)
+    }
+}
+
 fn agg_fn(name: &str) -> Option<AggFn> {
     Some(match name {
         "count" => AggFn::Count,

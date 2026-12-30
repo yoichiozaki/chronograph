@@ -412,6 +412,17 @@ assert shared is not None
 assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [2]), ((1,), [])]
 ```
 
+This explains one fact. Which atom of a rule is looked up first, and what that costs, is what
+`datalog_explain` shows:
+
+```python
+plan = cg.datalog_explain(v1, program, run=True)
+assert plan.work == cg.datalog(v1, program).stats["work"]
+print(plan)
+```
+
+[Slow queries](slow-queries.md#the-rules-of-a-datalog-program) reads such a plan.
+
 ## Costs and limits
 
 - A fresh evaluation costs the derivations its join plans enumerate, as in any semi-naive
@@ -461,6 +472,7 @@ The [WebAssembly protocol](wasm.md) has these operations:
 | `datalog_history` | `snapshot`, `program`, `relation`, `since`, `policy`, `max_facts`, `max_work` | `{columns, spans, stats}` for the facts |
 | `explain` | `index`, `relation`, `fact` | the steps above, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}`: a one-shot evaluation |
+| `datalog_explain` | `snapshot`, `program`, `run` (false), `max_facts`, `max_work` | `{rules, facts, work, rounds, text}`: [the plan](slow-queries.md#the-rules-of-a-datalog-program) of an evaluation |
 
 Facts are arrays of values in the protocol's encoding: `$int` tags for integers outside
 JavaScript's safe range (`BigInt` in the wrapper) and `$float` tags for integral floats (`Float64`),
@@ -481,4 +493,5 @@ let moved = d.at(&later)?;                                    // stats(), mode()
 let change = d.changes(&moved)?;                              // DatalogChanges { version_id, added, removed }
 let feeds = d.timeline(std::slice::from_ref(&later))?;
 let past = chronograph_core::datalog_history_with(&later, program, "reach", options, None)?;
+let plan = chronograph_core::datalog_explain(&snapshot, program, options, true)?;   // DatalogPlan, with Display
 ```

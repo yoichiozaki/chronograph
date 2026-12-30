@@ -97,7 +97,8 @@ impl Sizes {
             values: Vec<(usize, Vec<Id>)>,
         }
         // The atoms with constants in the same columns, by the constants.
-        let mut groups: Vec<(Vec<usize>, HashMap<Vec<Id>, Count<'_>>)> = Vec::new();
+        type Group<'a> = HashMap<Vec<Id>, Count<'a>>;
+        let mut groups: Vec<(Vec<usize>, Group<'_>)> = Vec::new();
         for (pattern, of) in &mut self.fitting[rel] {
             let cols: Vec<usize> = (0..pattern.len())
                 .filter(|c| pattern[*c].is_some())

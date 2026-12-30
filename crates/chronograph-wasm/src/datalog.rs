@@ -1,13 +1,16 @@
 //! The Datalog operations of the protocol: `Datalog` indexes (built with `index`, moved with
-//! `index_at`, read with `index_read`, compared with `datalog_changes`), `explain`, and the
-//! one-shot `datalog` evaluation.
+//! `index_at`, read with `index_read`, compared with `datalog_changes`), `explain`, the one-shot
+//! `datalog` evaluation and `datalog_explain`, its plan.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chronograph_core::datalog::{Datalog, DatalogChanges, DatalogOptions, StepKind, Term};
+use chronograph_core::datalog::{
+    Datalog, DatalogChanges, DatalogOptions, StepKind, Term, datalog_explain,
+};
 use chronograph_core::{Error, Snapshot, UpdateMode, UpdatePolicy, Value, datalog_history_with};
 
+use crate::api::steps_json;
 use crate::args::Args;
 use crate::convert::{ApiError, int, read_int, read_value, typed_value_json, uint};
 use crate::json::{Json, obj};
@@ -273,6 +276,34 @@ pub(crate) fn evaluate(s: &Snapshot, a: &Args<'_>) -> Result<Json, ApiError> {
         relations.push((name.to_string(), facts_json(&d.relation(&name)?)));
     }
     Ok(obj([("relations", Json::Obj(relations))]))
+}
+
+/// `{rules, facts, work, rounds, text}`: how the program is evaluated.
+pub(crate) fn plan(s: &Snapshot, a: &Args<'_>) -> Result<Json, ApiError> {
+    let text = a.str("program")?;
+    let plan = datalog_explain(s, text, limits(a)?, a.bool_or("run", false)?)
+        .map_err(|e| program_error(text, e))?;
+    let count = |n: Option<u64>| n.map_or(Json::Null, |n| uint(n.into()));
+    let rules = plan.rules.iter().map(|rule| {
+        obj([
+            ("relation", Json::Str(rule.relation.clone())),
+            ("clause", uint(rule.clause as u128)),
+            ("text", Json::Str(rule.text.clone())),
+            ("recursive", Json::Bool(rule.recursive)),
+            ("steps", steps_json(&rule.steps)),
+            ("matches", count(rule.matches)),
+            ("facts", count(rule.facts)),
+            ("work", count(rule.work)),
+            ("rounds", count(rule.rounds)),
+        ])
+    });
+    Ok(obj([
+        ("rules", Json::Arr(rules.collect())),
+        ("facts", count(plan.facts)),
+        ("work", count(plan.work)),
+        ("rounds", count(plan.rounds)),
+        ("text", Json::Str(plan.to_string())),
+    ]))
 }
 
 #[cfg(test)]
@@ -568,5 +599,31 @@ mod tests {
         );
         assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
         assert_eq!(s.live_handles(), (1, 2));
+    }
+
+    #[test]
+    fn datalog_explain_gives_the_plan_of_a_program() {
+        let mut s = Session::new();
+        let edits = r#"[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},{"op":"add_edge","u":"a","v":"b","weight":1}]"#;
+        ok(&mut s, &format!(r#"{{"op":"create","edits":{edits}}}"#));
+        let request = |program: &str, rest: &str| {
+            format!(r#"{{"op":"datalog_explain","snapshot":1,"program":"{program}"{rest}}}"#)
+        };
+        let plan = ok(&mut s, &request(TC, ""));
+        assert_eq!(plan.at("work"), &Json::Null);
+        let plan = ok(&mut s, &request(TC, r#","run":true"#));
+        assert_eq!(plan.at("facts").to_text(), "1");
+        let Json::Arr(rules) = plan.at("rules") else {
+            panic!("{}", plan.to_text())
+        };
+        let steps = r#"[{"kind":"atom","part":"edge(X, Y)","binds":["X","Y"],"access":"all","lookup":"every fact","estimate":1,"rows":1,"tried":1,"steps":[]}]"#;
+        assert_eq!(
+            rules[0].to_text(),
+            format!(
+                r#"{{"relation":"tc","clause":0,"text":"tc(X, Y) :- edge(X, Y).","recursive":false,"steps":{steps},"matches":1,"facts":1,"work":1,"rounds":1}}"#
+            )
+        );
+        let e = err(&mut s, &request("p(X) :- q(X).", ""));
+        assert_eq!(e.at("name").to_text(), "\"QuerySyntaxError\"");
     }
 }

@@ -140,7 +140,16 @@ from chronograph._native import (
     topological_sort,
     triangles,
 )
-from chronograph._query import PlanStep, QueryPlan, QueryResult, explain, query
+from chronograph._query import (
+    DatalogPlan,
+    PlanStep,
+    QueryPlan,
+    QueryResult,
+    RulePlan,
+    datalog_explain,
+    explain,
+    query,
+)
 from chronograph._standing import (
     QueryChanges,
     QueryHistory,
@@ -171,6 +180,7 @@ __all__ = [
     "CsrArrays",
     "Datalog",
     "DatalogChanges",
+    "DatalogPlan",
     "Diff",
     "Dominators",
     "DuplicateAttributeError",
@@ -222,6 +232,7 @@ __all__ = [
     "RepositoryLockedError",
     "RepositoryServer",
     "RowSpan",
+    "RulePlan",
     "SinkMissingError",
     "Snapshot",
     "SnapshotFormatError",
@@ -245,6 +256,7 @@ __all__ = [
     "connectivity",
     "core_numbers",
     "datalog",
+    "datalog_explain",
     "datalog_history",
     "dfs",
     "diff",

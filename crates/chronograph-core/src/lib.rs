@@ -128,8 +128,8 @@ pub use codec::FORMAT_VERSION as SNAPSHOT_FORMAT_VERSION;
 pub use connectivity::{Components, ConnectivityOptions, ConnectivityStats, connectivity};
 pub use cores::{CoreNumbers, CoreStats, core_numbers};
 pub use datalog::{
-    Datalog, DatalogChanges, DatalogOptions, DatalogStats, datalog, datalog_history,
-    datalog_history_with,
+    Datalog, DatalogChanges, DatalogOptions, DatalogPlan, DatalogStats, RulePlan, datalog,
+    datalog_explain, datalog_history, datalog_history_with,
 };
 pub use diff::{
     EdgeAttrDiff, GraphDiff, NodeAttrDiff, ValueChange, common_ancestor, diff, diff_by_content,

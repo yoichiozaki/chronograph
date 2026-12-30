@@ -298,6 +298,8 @@ pub(crate) struct Aggregate {
     pub(crate) func: AggFn,
     pub(crate) lits: Vec<Lit>,
     pub(crate) nvars: usize,
+    /// The names of its variables, as in [`Rule::names`].
+    pub(crate) names: Vec<Option<Arc<str>>>,
     /// Group variables, in the order of the relation's key columns.
     pub(crate) key: Vec<Var>,
     pub(crate) expr: Option<Expr>,
@@ -1040,6 +1042,7 @@ impl Compiler {
             func,
             lits,
             nvars,
+            names: inner.names,
             key,
             expr,
             full,

@@ -968,6 +968,9 @@ assert ("Tokyo", "Kobe") in found.added["reach"] and found.removed == {"reach": 
 |---|---|
 | `datalog(snapshot, program, *, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | Evaluate a program (`QuerySyntaxError` with `.position` for a malformed, unsafe or unstratifiable one; `LimitExceededError` above a limit). |
 | `Datalog.relation(name, pattern=None)`, `.count(name, pattern=None)`, `.contains(name, fact)`, `.relations()`, `.fact_count` | Sorted facts as tuples, with a pattern such as `("a", None)` only those that agree with it; their number; one fact; `{name: arity}` of the derived relations; all derived facts. |
+| `datalog_explain(snapshot, program, *, run=False, max_facts=10_000_000, max_work=1_000_000_000)` | How `datalog` evaluates a program: a `DatalogPlan`, to `print`. No rule is evaluated without `run=True`, which counts what every step reads and gives ([slow queries](slow-queries.md#the-rules-of-a-datalog-program)). |
+| `DatalogPlan.rules`, `.facts`, `.work`, `.rounds` | The `RulePlan`s in the order in which they are evaluated; with `run=True` the numbers of the whole evaluation (frozen dataclass). |
+| `RulePlan.relation`, `.clause`, `.text`, `.recursive`, `.steps`, `.matches`, `.facts`, `.work`, `.rounds` | A rule and the `PlanStep`s of its body; with `run=True` how often the body held, the facts of the relation, what the rule read, and the rounds of a relation in a recursion (frozen dataclass). |
 | `Datalog.explain(name, fact)` | A derivation as a list of step dicts (`relation`, `fact`, `kind`, `clause`, `text`, `bindings`, `premises`), or `None`. |
 | `Datalog.changes(other)` | The facts that appear and disappear from this version to `other`'s (`IndexMismatchError` for another program): `DatalogChanges` with `version_id`, and `added` and `removed` as `{name: facts}`, an entry for every derived relation. |
 | `Datalog.timeline(versions)` | One `DatalogChanges` per snapshot. |

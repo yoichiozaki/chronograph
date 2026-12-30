@@ -264,6 +264,7 @@ class Pickling(unittest.TestCase):
         native_module: Any = importlib.import_module("chronograph._native")
         history = cg.query_history(s, "RETURN $x AS x", {"x": NAN})
         plan = cg.explain(s, "MATCH (n) RETURN n", run=True)
+        derivation = cg.datalog_explain(s, "r(X) :- node(X).", run=True)
         lists = native_module._Lists.of_version(s)
         shortest = native_module._Shortest.of(lists, None, 0)
         undirected = native_module._Lists.of_version(sample(directed=False))
@@ -278,7 +279,7 @@ class Pickling(unittest.TestCase):
             *(repository.transaction("main"), cg.RemoteRepository("http://127.0.0.1:1/", token="secret", timeout=5)),
             *(cg.CancellationToken(), cg.cancellation(timeout=1.5)),
             *(cg.pagerank(s), cg.label_propagation(s), cg.query(s, "RETURN $x AS x", {"x": NAN})),
-            *(plan, plan.steps[0]),
+            *(plan, plan.steps[0], derivation, derivation.rules[0]),
             *(executed, executed.counters),
             *(conflict.exception.conflicts[0], *([cg.to_arrow(s)] if pa is not None else [])),
             *(conflict.exception.conflicts[0].settle({"y": [NAN]}), history, *history.spans, cg.to_csr(s)),

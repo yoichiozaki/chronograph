@@ -95,6 +95,7 @@ pub(crate) mod compile;
 mod demand;
 mod edb;
 mod eval;
+mod explain;
 mod forecast;
 mod plan;
 mod syntax;
@@ -117,12 +118,13 @@ use crate::version::VersionId;
 pub(crate) use syntax::Label;
 
 use compile::{Program, RelId, RelInfo};
-use eval::{Counters, Env, Limits, RawKind, Rel, Stop, Store};
+use eval::{Counters, Env, Limits, RawKind, Rel, Stop, Store, Watch};
 use forecast::{Evaluation, Forecast};
 use term::Dict;
 
 pub(crate) use changes::Comparison;
 pub use changes::DatalogChanges;
+pub use explain::{DatalogPlan, RulePlan, datalog_explain};
 pub use term::Term;
 
 /// Options of a [`Datalog`] index, inherited by every version derived with [`Datalog::at`].
@@ -356,7 +358,7 @@ fn fresh(
         max_work: options.max_work,
         forecast: None,
     };
-    let (planned, store) = match eval::evaluate(&prog, limits, &mut c, snapshot) {
+    let (planned, store) = match eval::evaluate(&prog, limits, &mut c, snapshot, Watch::Nothing) {
         Ok((Cow::Owned(planned), store)) => (Some(Arc::new(planned)), store),
         Ok((Cow::Borrowed(_), store)) => (None, store),
         Err(Stop::Fail(e)) => return Err(e),

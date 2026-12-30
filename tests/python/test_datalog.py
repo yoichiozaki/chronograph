@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import math
+import pickle
 import random
 import re
 import threading
@@ -578,6 +579,36 @@ class DatalogTest(unittest.TestCase):
             old.changes(cg.datalog(cg.Graph(directed=True).commit(), program))
         with self.assertRaises(TypeError):
             old.changes(base)  # type: ignore[arg-type]
+
+    def test_explain_shows_the_plan_of_every_rule(self) -> None:
+        g = cg.Graph()
+        for i in range(31):
+            g.add_node(f"n{i}")
+        for i in range(30):
+            g.add_edge(f"n{i}", f"n{i + 1}", 1)
+        s = g.commit("")
+        program = TC + '\nfew(X) :- tc(X, Y), Y = "n3", not edge(Y, X).'
+        plan = cg.datalog_explain(s, program)
+        self.assertEqual((plan.facts, plan.work, plan.rounds), (None, None, None))
+        self.assertEqual([rule.matches for rule in plan.rules], [None] * 3)
+        plan = cg.datalog_explain(s, program, run=True)
+        d = cg.datalog(s, program)
+        stats = d.stats
+        self.assertEqual((plan.facts, plan.work, plan.rounds), (d.fact_count, stats["work"], stats["iterations"]))
+        base, step, few = plan.rules
+        self.assertEqual((base.relation, base.recursive, base.matches), ("tc", False, 30))
+        self.assertEqual((step.recursive, step.matches, step.facts), (True, 435, 465))
+        self.assertEqual([(s.kind, s.access) for s in step.steps], [("new", "new")])
+        self.assertEqual([s.part for s in step.steps[0].steps], ["edge(Y, Z)"])
+        self.assertEqual((few.clause, few.facts), (2, 3))
+        self.assertIn("negation", [s.kind for s in few.steps])
+        self.assertIn(few.text, str(plan))
+        self.assertEqual(plan, pickle.loads(pickle.dumps(plan)))
+        with self.assertRaises(cg.LimitExceededError):
+            cg.datalog_explain(s, program, run=True, max_facts=100)
+        with self.assertRaises(cg.QuerySyntaxError) as e:
+            cg.datalog_explain(s, "p(X) :- q(X).")
+        self.assertIsNotNone(e.exception.position)
 
     def test_errors(self) -> None:
         g = cg.Graph(directed=True)
