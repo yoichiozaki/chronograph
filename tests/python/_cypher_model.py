@@ -14,7 +14,7 @@ Values are those of Python; a node is a :class:`Node` and an edge an :class:`Edg
   ``bin op a b``, ``not e``, ``neg e``, ``isnull e negated``, ``label e [label]``, ``list [e]``, ``index e e``,
   ``slice e low high``, ``case [(e, e)] e``, ``fn name [e]``, ``agg name e distinct`` (``None`` for ``*``;
   a percentile has its second argument last),
-  ``comprehension name e where map``, ``quantifier which name e where``, ``exists [clause]``, ``pattern pattern`` and
+  ``comprehension name e where map``, ``quantifier which name e where``, ``exists [clause]``, ``count [clause]``, ``pattern pattern`` and
   ``gather pattern where e`` (a pattern comprehension).
 
 The dictionary of the first node of a pattern can also have the name of its ``path`` and be ``shortest``:
@@ -60,12 +60,20 @@ class Path:
 
 
 class PropertyGraph:
-    """Nodes and edges with their attributes; an undirected edge has the smaller ID first."""
+    """Nodes and edges with their attributes; an undirected edge has the smaller ID first.
 
-    def __init__(self, directed: bool) -> None:
+    In a multigraph an edge stands for its parallel edges: they are its attributes, and its weight is the smallest."""
+
+    def __init__(self, directed: bool, multigraph: bool = False) -> None:
         self.directed = directed
+        self.multigraph = multigraph
         self.nodes: dict[str, dict[str, Any]] = {}
         self.edges: dict[Key, tuple[int, dict[str, Any]]] = {}
+
+    def add_parallel(self, u: str, v: str, key: str, weight: int, attributes: dict[str, Any]) -> None:
+        least, records = self.edges.get(self.key(u, v), (weight, {}))
+        records = {**records, key: {"attrs": attributes, "weight": weight}}
+        self.edges[self.key(u, v)] = (min(least, weight), records)
 
     def key(self, u: str, v: str) -> Key:
         return (u, v) if self.directed or u <= v else (v, u)
@@ -275,6 +283,8 @@ class Model:
                 return negation(checked(value(operand)))
             case ("neg", operand):
                 x = value(operand)
+                if isinstance(x, dict):
+                    raise QueryError("a map has no negative")
                 return None if x is None else -x
             case ("isnull", operand, negated):
                 return (value(operand) is None) != negated
@@ -331,6 +341,8 @@ class Model:
                 return possible.pop() if len(possible) == 1 else None
             case ("exists", clauses):
                 return bool(self.rows(clauses, [dict(row)]))
+            case ("count", clauses):
+                return len(self.rows(clauses, [dict(row)]))
             case ("pattern", pattern):
                 return any(True for _ in self.matches([pattern], dict(row), frozenset()))
             case ("gather", pattern, where, result):
@@ -356,6 +368,8 @@ class Model:
         if None in arguments:
             return None
         if name in FUNCTIONS:
+            if any(isinstance(x, dict) for x in arguments):
+                raise QueryError("no function of numbers and strings takes a map")
             return FUNCTIONS[name](*arguments)
         x = arguments[0]
         if isinstance(x, Path):
@@ -577,7 +591,7 @@ def substitute(e: Any, known: list[tuple[Tree, Any]]) -> Any:
     for item, value in known:
         if repr(item) == repr(e):  # 2 and 2.0 are equal, but not the same literal.
             return ("lit", value)
-    if e[0] in ("lit", "var", "exists", "pattern", "gather"):
+    if e[0] in ("lit", "var", "exists", "count", "pattern", "gather"):
         return e
     if e[0] in ("comprehension", "quantifier"):
         index = 2 if e[0] == "comprehension" else 3
@@ -631,6 +645,8 @@ def binary(operator: str, a: Any, b: Any) -> Any:
         return b in a if operator == "CONTAINS" else a.startswith(b) if operator == "STARTS WITH" else a.endswith(b)
     if a is None or b is None:
         return None
+    if isinstance(a, dict) or isinstance(b, dict):
+        raise QueryError("no arithmetic with maps")
     if operator in "/%":
         if b == 0:
             raise QueryError("division by zero")
@@ -751,16 +767,21 @@ class Generator:
 
     # Graphs
 
-    def graph(self) -> PropertyGraph:
+    def graph(self, *, multigraph: bool = False) -> PropertyGraph:
         rng = self.rng
-        graph = PropertyGraph(self.chance(0.7))
+        graph = PropertyGraph(self.chance(0.7), multigraph)
         # An error of the first version hides those that come with a change, so failing queries start with little.
         for node in rng.sample(IDS, rng.randint(0, 3 if self.failing else 6)):
             graph.nodes[node] = self.node_attributes()
         if graph.nodes:
             for _ in range(rng.randint(0, 2 if self.failing else 9)):
                 u, v = rng.choices(list(graph.nodes), k=2)
-                graph.edges[graph.key(u, v)] = (rng.randint(0, 4), self.edge_attributes())
+                if multigraph:
+                    # A property of the edge is the parallel edge with this key, a map.
+                    key = rng.choice(["0", "1", "k", "x"])
+                    graph.add_parallel(u, v, key, rng.randint(0, 4), self.edge_attributes())
+                else:
+                    graph.edges[graph.key(u, v)] = (rng.randint(0, 4), self.edge_attributes())
         return graph
 
     def node_attributes(self) -> dict[str, Any]:
@@ -805,6 +826,7 @@ class Generator:
                 constant=20, name=20 * bool(name), property=25 * bool(node), edge=7 * bool(edge), degree=4 * bool(node),
                 calculate=6, coalesce=4, size=4, choose=3, element=4, negate=3, divide=3 * self.failing, sign=2, text=2,
                 path=15 * bool(path), gather=4 * (depth > 1 and self.subqueries),
+                count=4 * (depth > 1 and self.subqueries),
             )  # fmt: skip
         match what:
             case "name":
@@ -824,6 +846,10 @@ class Generator:
                 return ("fn", "length", [path])
             case "gather":
                 return ("fn", "size", [self.gather(scope, depth - 1)])
+            case "count":
+                pattern = self.pattern(within := dict(scope), steps=(1, 1, 2))
+                condition = self.boolean(within, depth - 1, where=True) if self.chance(0.4) else None
+                return ("count", [("match", False, [pattern], condition)])
             case "calculate":
                 return ("bin", rng.choice("+-*"), self.integer(scope, depth - 1), self.integer(scope, depth - 1))
             case "coalesce":
@@ -1360,6 +1386,8 @@ def write_expression(e: Tree) -> str:
             return f"{which}({name} IN {text(operand)} WHERE {text(where)})"
         case ("exists", clauses):
             return f"EXISTS {{ {write_query(clauses)} }}"
+        case ("count", clauses):
+            return f"COUNT {{ {write_query(clauses)} }}"
         case ("pattern", pattern):
             return write_pattern(pattern)
         case ("gather", pattern, where, result):
