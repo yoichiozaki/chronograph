@@ -112,6 +112,18 @@ class Documentation(unittest.TestCase):
             checked += 1
         self.assertGreater(checked, 80)
 
+    def test_linear_program_extension_signatures(self) -> None:
+        import inspect
+
+        from chronograph import algorithms as alg
+
+        text = (ROOT / "docs" / "linear-programming.md").read_text(encoding="utf-8")
+        table = text.split("| Member |", 1)[1].split("\n\n", 1)[0]
+        lp = alg.LinearProgram([])
+        for method in (lp.add_variable, lp.add_constraint):
+            with self.subTest(method=method.__name__):
+                self.assertIn(f"`{method.__name__}{inspect.signature(method)}`", table)
+
     def test_the_error_tables_have_every_error(self) -> None:
         import chronograph as cg
 
