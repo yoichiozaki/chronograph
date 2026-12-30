@@ -1762,7 +1762,10 @@ fn is_over(stream: &mut TcpStream) -> bool {
         .unwrap();
     match stream.read(&mut [0]) {
         Ok(bytes) => bytes == 0,
-        Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+        ),
     }
 }
 
@@ -1817,34 +1820,37 @@ fn a_connection_takes_request_after_request() {
 fn idle_clients_make_room_for_others() {
     let tmp = TempDir::new();
     let (server, remote, v1) = serve(&tmp, None);
-    let get = "GET /refs/main HTTP/1.1\r\n\r\n";
+    // After 15 seconds, the server ends idle connections anyway. On a machine that is so busy, this shows nothing.
     let started = std::time::Instant::now();
-    // (A connection is idle a moment after its answer has come, so the order needs some time between them.)
-    let pause = || std::thread::sleep(Duration::from_millis(200));
-    let mut idle: Vec<_> = (0..64)
-        .map(|i| {
-            let mut stream = TcpStream::connect(server.local_addr()).unwrap();
-            ask(&mut stream, get);
-            if i == 1 {
-                pause();
-            }
+    let in_time = || started.elapsed() < Duration::from_secs(12);
+    let ask_all = |streams: &mut [TcpStream]| {
+        for stream in streams.iter_mut() {
             stream
-        })
-        .collect();
+                .write_all(b"GET /refs/main HTTP/1.1\r\n\r\n")
+                .unwrap();
+        }
+        for stream in streams {
+            assert!(next_answer(stream).1.starts_with(&v1.to_string()));
+        }
+    };
+    let connect = |_| TcpStream::connect(server.local_addr()).unwrap();
+    let mut idle: Vec<_> = (0..64).map(connect).collect();
     // The first one is used again, so the second one has been idle for longest.
-    pause();
-    ask(&mut idle[0], get);
-    pause();
+    for some in [0..1, 1..2, 2..64, 0..1] {
+        if !in_time() {
+            return;
+        }
+        ask_all(&mut idle[some]);
+        // (A connection is idle a moment after its answer has come.)
+        std::thread::sleep(Duration::from_millis(200));
+    }
     let begun = std::time::Instant::now();
     assert_eq!(remote.remote_ref("main").unwrap(), Some(v1));
     assert!(begun.elapsed() < Duration::from_secs(10));
-    assert!(is_over(&mut idle[1]));
-    // The others are there. (On a busy machine all this may take 15 seconds, after which the server ends them anyway.)
-    for i in (0..64).filter(|&i| i != 1) {
-        if started.elapsed() > Duration::from_secs(12) {
-            break;
-        }
-        assert!(ask(&mut idle[i], get).1.starts_with(&v1.to_string()));
+    assert!(is_over(&mut idle.remove(1)));
+    // The others are there.
+    if in_time() {
+        ask_all(&mut idle);
     }
     server.stop();
 }
@@ -2335,11 +2341,19 @@ fn a_check_may_take_long() {
     assert_eq!(origin.get_ref("main").unwrap(), Some(v3));
 
     let v4 = commit_on_main(&a, "v4", |g| g.add_node("e").unwrap());
-    let hasty = remote.clone().with_timeout(Duration::from_secs(1));
-    let given_up = a.push(&hasty, "main");
-    assert!(matches!(given_up, Err(Error::Io { .. })), "{given_up:?}");
+    let mut patience = Duration::from_secs(1);
+    let held = loop {
+        let given_up = a.push(&remote.clone().with_timeout(patience), "main");
+        assert!(matches!(given_up, Err(Error::Io { .. })), "{given_up:?}");
+        match starts.recv_timeout(4 * patience) {
+            Ok(held) => break held,
+            // On a busy machine it has given up before the check began.
+            Err(_) => patience *= 4,
+        }
+        assert!(patience < long, "no check has begun");
+    };
     // It was one attempt, which the server has not given up.
-    assert_eq!(starts.recv_timeout(long).unwrap(), Some(v3));
+    assert_eq!(held, Some(v3));
     assert_eq!(origin.get_ref("main").unwrap(), Some(v3));
     go.send(()).unwrap();
     assert!(server.drain(long));

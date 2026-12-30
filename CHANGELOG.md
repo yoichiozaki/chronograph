@@ -474,6 +474,11 @@ defaults, but for the two of the first point; the stubs of both versions were co
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles. CI has the results of a push
   after about 12 minutes instead of 92, with the same tests ([decision 113](docs/decisions.md)).
+- **Release candidates** ([checklist](docs/release-checklist.md#release-candidate); [decision 138](docs/decisions.md); #999):
+  a workflow that somebody starts by hand builds everything that a release would upload: the packed crate, one sdist, and from it
+  the wheels for Linux (glibc 2.28 and musl 1.2), macOS 11 and Windows, each on x86-64 and ARM. It installs every
+  wheel on other systems than the one that built it, old ones where there are any, runs the acceptance tests there, and puts all files
+  with their checksums into one artifact. It publishes nothing.
 - WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
   back as floats (`Float64`), so that `1.0` and `1` can be told apart and sent back unchanged.
 - WebAssembly: `query` and `execute` say in `kinds` which columns hold nodes or relationships, which are

@@ -4193,3 +4193,14 @@ order.
        the list of `-[r*]->` are the same links (#982). Whoever reads a whole list writes it out for that and does not keep it: that would be the square again.
      - **Histories have the dynamic policy.** The conservative one is there for an index that somebody keeps, whose updates never cost more than a
        rebuild. Nobody keeps the index of a history, and the answer is the same.
+138. **What a release would upload is built and tried without a release (0.5, #999).**
+     - **CI cannot build it on the way.** Its wheels are linked against the system of the runner, so they carry a tag that PyPI refuses, and they
+       run on nothing older. Building all of them for every push would take hours of machines that a change of the library does not need.
+       So this is a workflow of its own that somebody starts.
+     - **Every wheel comes from the one sdist**, not from the checkout. A file that is missing in it breaks the build here and not the first
+       installation from source.
+     - **A tag is a promise about systems that are not there while a wheel is built.** So each wheel is installed by pip on another one, as old as
+       a runner or an image can be, and passes the acceptance tests there. A tool that reads the symbols says the same for Linux, but not whether the
+       wheel works.
+     - **The workflow may read and nothing else.** It has no secret, sets no tag and uploads to no registry. Whether and when there is a release is a
+       decision of the owner, and a workflow that could publish would have to be trusted with it.
