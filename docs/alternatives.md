@@ -988,4 +988,5 @@ Measured on 2026-12-29 at commit `ad055696`: Linux x86_64, AMD EPYC 9V74 80-Core
 ```bash
 uv pip install -r requirements-alternatives.txt        # beside the wheel, in an environment of its own
 python scripts/bench_alternatives.py --runs 5
+gh workflow run bench.yml -f profile=alternatives      # or on a machine of GitHub, in a repository of your own
 ```
