@@ -99,6 +99,16 @@ impl<C: Connection> Paced<C> {
         }
     }
 
+    /// Calls `f`, which may block until the connection is ready for it.
+    pub(super) fn blocking(
+        &mut self,
+        f: impl FnOnce(&mut C) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let left = self.left()?;
+        self.connection.set_wait(left)?;
+        in_time(f(&mut self.connection))
+    }
+
     fn moved(&mut self, bytes: usize) {
         if self.earns {
             let earned = Duration::from_secs(bytes as u64) / MIN_RATE;
@@ -133,12 +143,11 @@ fn is_early(e: &io::Error) -> bool {
 
 impl<C: Connection> Read for Paced<C> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self.left()?;
         let bytes = if cancel::watched() {
+            self.left()?;
             self.when_ready(|connection| connection.read(buf))?
         } else {
-            self.connection.set_wait(left)?;
-            in_time(self.connection.read(buf))?
+            self.blocking(|connection| connection.read(buf))?
         };
         self.moved(bytes);
         Ok(bytes)
@@ -154,20 +163,18 @@ impl<C: Connection> Write for Paced<C> {
         let bytes = if cancel::watched() {
             self.when_ready(|connection| connection.write(buf))?
         } else {
-            self.connection.set_wait(left)?;
-            in_time(self.connection.write(buf))?
+            self.blocking(|connection| connection.write(buf))?
         };
         self.moved(bytes);
         Ok(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let left = self.left()?;
         if cancel::watched() {
+            self.left()?;
             self.when_ready(|connection| connection.flush().map(|()| 0))?;
         } else {
-            self.connection.set_wait(left)?;
-            in_time(self.connection.flush().map(|()| 0))?;
+            self.blocking(|connection| connection.flush().map(|()| 0))?;
         }
         Ok(())
     }

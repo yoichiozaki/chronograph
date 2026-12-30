@@ -477,15 +477,19 @@ fn serve_connection(stream: &TcpStream, shared: &Shared, id: u64) {
     }
 }
 
-/// Waits for the next request on an idle connection. It is asked again and again, because on Windows
-/// nothing wakes a blocked read when the connection is cut.
+/// Waits for the next request on an idle connection.
 fn next_request(reader: &mut BufReader<Paced<&TcpStream>>) -> bool {
     if !reader.buffer().is_empty() {
         return true;
     }
     let connection = reader.get_mut();
     connection.grant(IDLE_TIME, false);
-    let arrived = connection.when_ready(|stream| stream.peek(&mut [0]));
+    let peek = |stream: &mut &TcpStream| stream.peek(&mut [0]);
+    // On Windows, nothing wakes a blocked read when the connection is cut, so it is asked again and again.
+    let arrived = match cfg!(windows) {
+        true => connection.when_ready(peek),
+        false => connection.blocking(peek),
+    };
     arrived.is_ok_and(|bytes| bytes > 0)
 }
 

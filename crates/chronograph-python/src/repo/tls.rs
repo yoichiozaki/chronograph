@@ -12,7 +12,7 @@ use pyo3::types::{PyBytes, PyDict};
 
 use crate::cancel;
 use crate::ending;
-use crate::type_name;
+use crate::{str_of, type_name};
 
 /// The most bytes that one call of Python moves.
 const PIECE: usize = 64 << 10;
@@ -231,34 +231,44 @@ fn attached<T>(f: impl FnOnce(Python<'_>) -> PyResult<T>) -> io::Result<T> {
 /// The error of the library for an exception of ``socket`` and ``ssl``. Any other one, such as that of a signal
 /// handler or one that another thread has sent, ends the whole call.
 fn failure(py: Python<'_>, e: PyErr) -> io::Error {
-    let text = e.value(py).to_string();
-    let ssl = py.import("ssl").ok();
-    let is = |name: &str| {
-        let class = ssl.as_ref().and_then(|ssl| ssl.getattr(name).ok());
-        class.is_some_and(|class| e.is_instance(py, &class))
+    let e = match known(py, &e) {
+        Ok(Some(error)) => return error,
+        Ok(None) => e,
+        // The handler of a signal can run while the exception is looked at, too.
+        Err(other) => other,
     };
-    if is("SSLError") {
-        let kind = if is("SSLWantReadError") || is("SSLWantWriteError") {
-            io::ErrorKind::WouldBlock
-        } else if is("SSLEOFError") || is("SSLZeroReturnError") {
-            io::ErrorKind::UnexpectedEof
-        } else {
-            io::ErrorKind::Other
-        };
-        return io::Error::new(kind, text);
-    }
-    if let Some(number) = number(py, &e) {
-        return io::Error::from_raw_os_error(number);
-    }
-    // The main thread never lets a socket wait. So a `TimeoutError` there comes from the handler of a signal.
-    if e.is_instance_of::<PyTimeoutError>(py) && !cancel::handles_signals(py).unwrap_or(false) {
-        return io::Error::new(io::ErrorKind::TimedOut, text);
-    }
+    let value = e.value(py).clone().into_any();
     if cancel::raise_in_the_end(py, e) {
         io::ErrorKind::WouldBlock.into()
     } else {
-        io::Error::other(text)
+        // (No signal is handled on this thread.)
+        io::Error::other(str_of(&value).unwrap_or_default())
     }
+}
+
+/// The error for an exception of ``socket`` and ``ssl``, `None` for any other one.
+fn known(py: Python<'_>, e: &PyErr) -> PyResult<Option<io::Error>> {
+    let ssl = py.import("ssl")?;
+    let is = |name: &str| PyResult::Ok(e.is_instance(py, &ssl.getattr(name)?));
+    let error = |kind| Ok(Some(io::Error::new(kind, str_of(e.value(py))?)));
+    if is("SSLWantReadError")? || is("SSLWantWriteError")? {
+        return Ok(Some(io::ErrorKind::WouldBlock.into()));
+    }
+    if is("SSLError")? {
+        return error(if is("SSLEOFError")? || is("SSLZeroReturnError")? {
+            io::ErrorKind::UnexpectedEof
+        } else {
+            io::ErrorKind::Other
+        });
+    }
+    if let Some(number) = number(py, e) {
+        return Ok(Some(io::Error::from_raw_os_error(number)));
+    }
+    // The main thread never lets a socket wait. So a `TimeoutError` there comes from the handler of a signal.
+    if e.is_instance_of::<PyTimeoutError>(py) && !cancel::handles_signals(py)? {
+        return error(io::ErrorKind::TimedOut);
+    }
+    Ok(None)
 }
 
 /// The number that the operating system has given an ``OSError``.
