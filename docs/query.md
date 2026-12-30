@@ -650,9 +650,9 @@ A query that is asked again on every version can be registered once:
 `cg.standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)` returns a
 `StandingQuery` whose `at(target)` evaluates only the matches that involve changed elements and
 whose `result` always equals `query` on the version; `changes(other)` and `timeline(versions)`
-list the rows that appeared and disappeared. Every clause that reads is maintained; queries with a
-pattern predicate, an `EXISTS` or `COUNT` subquery, `shortestPath`, `allShortestPaths` or a pattern
-comprehension are evaluated from scratch on every version that has changed in what they read. See
+list the rows that appeared and disappeared. Every clause that reads is maintained, and so
+are subqueries that consist of `MATCH` and `WHERE`; queries with `shortestPath`, `allShortestPaths` or other
+subqueries are evaluated from scratch on every version that has changed in what they read. See
 [standing queries](standing-queries.md).
 
 `cg.query_history(snapshot, text, params=None, *, since=None, max_rows=None)` looks back instead: every row that the query

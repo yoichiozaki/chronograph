@@ -1300,10 +1300,9 @@ fn lists_are_gone_through_once() {
         assert_eq!(standing.result().rows, expected, "standing query: {text}");
         let moved = standing.at(&next).unwrap().at(&last).unwrap();
         assert_eq!(moved.result().rows, then, "the last version: {text}");
-        // (With a subquery it is a new query for every version, and so are lists that come with rows.)
-        let evaluated = if text.contains("EXISTS") { 3 } else { 1 };
+        // (Lists that come with rows are gone through anew for every version.)
         if times == 1 {
-            assert_eq!(WALKED.get(), evaluated * items, "standing query: {text}");
+            assert_eq!(WALKED.get(), items, "standing query: {text}");
         }
     }
 }

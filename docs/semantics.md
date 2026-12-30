@@ -927,8 +927,10 @@ are not exposed. The flow itself may differ, too, and only `MaxFlow.flow()` show
   gained on the target, each once; `count` and integer `sum` are maintained through counts and
   the other aggregates recomputed for the groups whose matches changed. Conservative maintains
   insertions and rebuilds, with the first such change as the reason, on any removal or change of
-  a weight or attribute the query reads; dynamic maintains every change. Queries with pattern
-  predicates, `EXISTS`, `COUNT { ... }`, shortest paths or pattern comprehensions are evaluated from scratch on every version that has
+  a weight or attribute the query reads; dynamic maintains every change. Pattern
+  predicates, `EXISTS`, `COUNT { ... }` and pattern comprehensions are followed through the variables that they
+  take from outside. Queries with shortest paths, or with a subquery that has more than `MATCH` and `WHERE`
+  inside, are evaluated from scratch on every version that has
   changed in what they read (`maintained` is `False`,
   such an `at` a rebuild with the reason; otherwise the result is kept), and so are the versions on which a step has more complete
   rows than the [row limit](standing-queries.md#row-limits) (`max_rows`). An update raises an error exactly when `query` does on

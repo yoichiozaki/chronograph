@@ -12,14 +12,16 @@
 //! * **Maintained**: every clause that reads. `MATCH` and `OPTIONAL MATCH` with patterns of fixed
 //!   and variable length (relationship isomorphism included), named or not, `WHERE`, `UNWIND`, `WITH` and
 //!   `RETURN` with `DISTINCT`, aggregates, `ORDER BY`, `SKIP` and `LIMIT`, `UNION` and `UNION ALL`.
+//!   Pattern predicates, pattern comprehensions, `EXISTS` and `COUNT` with `MATCH` and `WHERE` inside
+//!   (`subqueries`).
 //!   Node, edge, weight, attribute and label changes are followed; `degree` and its variants
 //!   make a node's edges part of what a match reads. `count` and integer `sum` are maintained
 //!   through counts; `min`, `max`, `avg`, `collect`, `stDev` and `stDevP`, the percentiles,
 //!   `DISTINCT` aggregates and `sum` of floats are recomputed for the groups whose matches
 //!   changed. `SKIP` and `LIMIT` are applied when the rows are read.
-//! * **Recomputed**: queries with pattern predicates,
-//!   `EXISTS` subqueries, `shortestPath`, `allShortestPaths` and pattern
-//!   comprehensions, and a part of a query with more than 128 steps in its patterns: the start
+//! * **Recomputed**: queries with `shortestPath` or `allShortestPaths`, those with a subquery that
+//!   has another one, `OPTIONAL MATCH`, `WITH`, `UNWIND`, an aggregate, `DISTINCT`, `ORDER BY` or a page
+//!   inside, and a part of a query with more than 128 steps in its patterns: the start
 //!   of a pattern and each hop (a relationship with the node after it) count one, and so does an
 //!   `UNWIND` or a `WITH`.
 //!   Such a query is evaluated from scratch on every version that has changed in something that it reads:

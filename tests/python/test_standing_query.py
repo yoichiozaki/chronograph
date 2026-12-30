@@ -256,17 +256,41 @@ class StandingQueryTest(unittest.TestCase):
         within = over.at(back)
         self.assertEqual((within.maintained, within.result.rows), (True, (("a",),)))
 
+    def test_subqueries_are_maintained(self) -> None:
+        g = cg.Graph(directed=True)
+        g.add_nodes(["a", "b", "c"])
+        g.add_edge("a", "b", 1)
+        base = g.commit("")
+        g.add_edge("b", "c", 1)
+        g.remove_edge("a", "b")
+        target = g.commit("")
+        for text in (
+            "MATCH (n) WHERE NOT (n)-->() RETURN n",
+            "MATCH (n) WHERE EXISTS { MATCH (n)<--(m) } RETURN n",
+            "MATCH (n) RETURN n, COUNT { MATCH (n)-->(m) } AS out",
+            "MATCH (n) RETURN n, [(n)-->(m) | m] AS out",
+        ):
+            sq = pickle.loads(pickle.dumps(cg.standing_query(base, text, policy="dynamic")))
+            moved = sq.at(target)
+            self.assertEqual((sq.maintained, moved.maintained, moved.mode), (True, True, "incremental"), text)
+            self.assertEqual(moved.result, cg.query(target, text))
+            changes = sq.changes(moved)
+            self.assertEqual(len(changes.added.rows), len(changes.removed.rows), text)
+            self.assertEqual(copy.copy(moved).result, moved.result)
+            self.assertEqual(cg.query_history(target, text).stats["incremental"], 1)
+
     def test_recomputed_queries(self) -> None:
         g = cg.Graph(directed=True)
         g.add_nodes(["a", "b"])
         base = g.commit("")
-        sq = cg.standing_query(base, "MATCH (a) WHERE (a)-->() RETURN a", policy="dynamic")
+        text = "MATCH (a) WHERE EXISTS { MATCH (a)-->(b) WHERE NOT (b)-->() } RETURN a"
+        sq = cg.standing_query(base, text, policy="dynamic")
         self.assertFalse(sq.maintained)
         w = base.branch()
         w.add_edge("a", "b", 1)
         moved = sq.at(w.commit(""))
         self.assertEqual((moved.mode, moved.result.rows), ("rebuild", (("a",),)))
-        self.assertIn("a pattern predicate or an EXISTS subquery", moved.stats["reason"] or "")
+        self.assertIn("a subquery within a subquery", moved.stats["reason"] or "")
         # The matcher of standing queries recurses once per step, so long patterns are recomputed.
         long = cg.standing_query(base, "MATCH (a)" + "-->()" * 5_000 + " RETURN count(*) AS n", policy="dynamic")
         self.assertFalse(long.maintained)
