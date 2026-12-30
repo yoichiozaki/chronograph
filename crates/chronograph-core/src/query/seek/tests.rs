@@ -1080,6 +1080,172 @@ fn relationships_are_found_by_their_type() {
     }
 }
 
+/// A graph with many relationships of one type at a node, two of another one there in each direction, and many
+/// of that elsewhere.
+fn hub_of_types(directed: bool) -> Snapshot {
+    let mut g = Graph::new(directed);
+    let mut add = |u: String, v: String, ty: &str, id: i64| {
+        for n in [&u, &v] {
+            if !g.has_node(n) {
+                g.add_node(n).unwrap();
+            }
+        }
+        let attrs = [("type", ty.into()), ("id", Value::Int(id))];
+        g.add_edge_with_attrs(&u, &v, 1, attrs).unwrap();
+    };
+    for i in 0..3000 {
+        let ty = if i % 1500 == 7 { "OWNS" } else { "KNOWS" };
+        add("hub".into(), format!("to{i}"), ty, i);
+        add(format!("from{i}"), "hub".into(), ty, 3000 + i);
+    }
+    for i in 0..1000 {
+        add(format!("a{i}"), format!("b{i}"), "OWNS", 6000 + i);
+    }
+    g.commit("hub")
+}
+
+/// What each step of the first clause of `text` says about its lookup, and what it tried.
+fn steps(s: &Snapshot, text: &str) -> Vec<(String, u64)> {
+    let options = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let plan = explain_with(s, text, &params(), &options).unwrap();
+    let steps = plan.steps[0].steps.iter();
+    steps
+        .map(|step| (step.lookup.clone(), step.tried.unwrap()))
+        .collect()
+}
+
+/// However common the type is elsewhere, and in each direction.
+#[test]
+fn the_relationships_of_a_node_are_found_by_their_type() {
+    for directed in [true, false] {
+        let s = hub_of_types(directed);
+        // (A statement that stands at a node does not make the index for that.)
+        query(&s, "MATCH ()-[:OWNS]->() RETURN count(*)", &params()).unwrap();
+        for (pattern, count) in [
+            ("-[r:OWNS]->", 2),
+            ("<-[r:OWNS]-", 2),
+            ("-[r:OWNS]-", 4),
+            ("-[r:OWNS|NONE|OWNS]->", 2),
+            ("-[r:NONE]-", 0),
+        ] {
+            let count = if directed || count == 0 { count } else { 4 };
+            let text = format!("MATCH (a){pattern}(b) WHERE id(a) = 'hub' RETURN b");
+            assert_eq!(query(&s, &text, &params()).unwrap().rows.len(), count);
+            assert_eq!(steps(&s, &text)[1].1, count as u64, "{directed}: {text}");
+        }
+        // More than a lookup is worth.
+        let text = "MATCH (a)-[:KNOWS]->(b) WHERE id(a) = 'hub' RETURN b";
+        let (lookup, tried) = steps(&s, text).remove(1);
+        assert_eq!(
+            (lookup.as_str(), tried),
+            ("neighbors of a", if directed { 3000 } else { 6000 })
+        );
+    }
+}
+
+/// A type that a condition names is as good as one in the pattern, but only if no condition before it can raise an
+/// error.
+#[test]
+fn types_in_conditions_are_looked_up() {
+    let mut g = Graph::directed();
+    for i in 0..1000 {
+        g.add_node(&format!("n{i:03}")).unwrap();
+    }
+    for i in 0..1000 {
+        let (u, v) = (format!("n{i:03}"), format!("n{:03}", (i + 1) % 1000));
+        let ty = if i == 500 { "S" } else { "KNOWS" };
+        g.add_edge_with_attrs(&u, &v, 1, [("type", ty.into())])
+            .unwrap();
+    }
+    let s = g.commit("ring");
+    // (rows, nodes tried)
+    for (text, expected) in [
+        ("MATCH (a)-[r]->(b) WHERE type(r) = 'S' RETURN a, b", (1, 2)),
+        ("MATCH (a)-[r]->(b) WHERE 'S' = type(r) RETURN a, b", (1, 2)),
+        ("MATCH (a)-[r]->(b) WHERE r:S RETURN a, b", (1, 2)),
+        (
+            "MATCH (a)-[r]->(b) WHERE type(r) IN $types RETURN a, b",
+            (1, 2),
+        ),
+        (
+            "MATCH (a)-[r]->(b) WHERE type(r) IN ['S', 'T'] RETURN a, b",
+            (1, 2),
+        ),
+        (
+            "MATCH (a)-[r]->(b) WHERE type(r) = 'S' OR r:T RETURN a, b",
+            (1, 2),
+        ),
+        (
+            "MATCH (a)-[r:KNOWS|S]->(b) WHERE type(r) = 'S' RETURN a, b",
+            (1, 2),
+        ),
+        (
+            "MATCH (a)-[r]->(b) WHERE type(r) = null RETURN a, b",
+            (0, 0),
+        ),
+        ("MATCH (a)-[r]->(b) WHERE type(r) = 'T' RETURN a, b", (0, 0)),
+        (
+            "MATCH (a)-[r]->(b) WHERE a.x IS NULL AND type(r) = 'S' RETURN a, b",
+            (1, 2),
+        ),
+    ] {
+        assert_eq!(tried(&s, text), expected, "{text}");
+        let matched = steps(&s, text);
+        assert!(matched[1].1 <= 1, "{text}: {matched:?}");
+    }
+    for text in [
+        "MATCH (a)-[r]->(b) WHERE id(b) + r.none IS NULL AND type(r) = 'S' RETURN a, b",
+        "MATCH (a)-[r]->(b) WHERE 1 / 0 = 1 AND type(r) = 'S' RETURN a, b",
+        "MATCH (a)-[r*1..2]->(b) WHERE type(r) = 'S' RETURN a, b",
+    ] {
+        let found = answer(&s, text, &params());
+        assert_eq!(found, WAYS[0].run(|| answer(&s, text, &params())), "{text}");
+    }
+    let error = "MATCH (a)-[r]->(b) WHERE 1 / 0 = 1 AND type(r) = 'NONE' RETURN a, b";
+    assert!(query(&s, error, &params()).is_err());
+}
+
+#[test]
+fn relationships_are_found_by_any_attribute() {
+    let s = hub_of_types(true);
+    // (rows, nodes tried)
+    for (text, expected) in [
+        ("MATCH (a)-[r {id: 7}]->(b) RETURN a, b", (1, 2)),
+        ("MATCH ()-[r]->() WHERE r.id = 6007 RETURN r", (1, 2)),
+        ("MATCH (a)-[r]->(b) WHERE 6100 = r.id RETURN r", (1, 2)),
+        ("MATCH (a)-[r {id: 6100}]-(b) RETURN r", (2, 4)),
+        (
+            "MATCH ()-[r]->() WHERE r.id IN [6100, 6200, 9999] RETURN r",
+            (2, 4),
+        ),
+        ("MATCH ()-[r]->() WHERE r.id > 6997 RETURN r", (2, 4)),
+        (
+            "MATCH ()-[r]->() WHERE 6101 < r.id <= 6103 RETURN r",
+            (2, 4),
+        ),
+        (
+            "MATCH ()-[r]->() WHERE r.type STARTS WITH 'X' RETURN r",
+            (0, 0),
+        ),
+        ("MATCH ()-[r]->() WHERE r.id = null RETURN r", (0, 0)),
+    ] {
+        assert_eq!(tried(&s, text), expected, "{text}");
+    }
+    // The weight is no attribute.
+    let mut g = s.branch();
+    let text = "MATCH (a {none: 1}) MERGE (a)-[:T {weight: 2}]->(b)";
+    execute(&mut g, text, &params()).unwrap();
+    let text = "MATCH ()-[r]->() WHERE r.weight = 1 RETURN count(*)";
+    let (found, all) = (
+        answer(&s, text, &params()),
+        WAYS[0].run(|| answer(&s, text, &params())),
+    );
+    assert_eq!(found, all);
+}
+
 /// Who wants a few rows does not wait for an index of all relationships, unless they do not come soon. Then
 /// the statement starts over with it, and tries no more than about twice what it would have with the index
 /// from the start on.

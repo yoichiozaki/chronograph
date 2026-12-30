@@ -329,7 +329,7 @@ impl Walk<'_, '_> {
             n += 1;
             let mut next = Vec::new();
             for v in level {
-                for (u, edge) in view.arcs(v, dir) {
+                for (u, edge) in view.typed_arcs(v, rel, dir) {
                     self.count(1)?;
                     if type_fits(rel, view.edge_attrs(edge.0, edge.1)) {
                         edges.push(edge);

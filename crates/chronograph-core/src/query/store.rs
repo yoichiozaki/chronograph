@@ -738,14 +738,6 @@ impl GraphView for Store {
         self.length(v, self.base.directed())
     }
 
-    fn degree(&self, v: u32) -> usize {
-        if self.base.directed() {
-            self.out_degree(v) + self.in_degree(v)
-        } else {
-            self.out_degree(v)
-        }
-    }
-
     fn node_order(&self, a: u32, b: u32) -> Ordering {
         if a < self.base_n && b < self.base_n {
             self.base.node_order(a, b)

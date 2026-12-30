@@ -687,4 +687,47 @@ mod tests {
             assert_eq!(probes::take().0, built);
         }
     }
+
+    #[test]
+    fn a_step_says_that_the_index_gave_its_relationships() {
+        let mut g = Graph::directed();
+        g.add_nodes(["hub", "small"].map(String::from)).unwrap();
+        for i in 0..300 {
+            g.add_node(&format!("n{i}")).unwrap();
+            let ty = if i == 7 { "OWNS" } else { "KNOWS" };
+            g.add_edge_with_attrs("hub", &format!("n{i}"), 1, [("type", ty.into())])
+                .unwrap();
+        }
+        g.add_edge_with_attrs("small", "n1", 1, [("type", "OWNS".into())])
+            .unwrap();
+        let s = g.commit("hub");
+        let lookup = |text: &str, run| {
+            let options = ExplainOptions {
+                run,
+                max_rows: None,
+            };
+            let plan = explain_with(&s, text, &BTreeMap::new(), &options).unwrap();
+            let step = &plan.steps[0].steps[1];
+            (step.lookup.clone(), step.tried)
+        };
+        let of = |ids: &str, rel: &str, more: &str| {
+            format!("MATCH (a)-[{rel}]->(b) WHERE id(a) IN {ids}{more} RETURN b")
+        };
+        let typed = of("['hub']", ":OWNS", "");
+        let named = "neighbors of a, found by type OWNS".to_owned();
+        assert_eq!(lookup(&typed, true), (named, Some(1)));
+        // Without a run nobody knows.
+        assert_eq!(lookup(&typed, false), ("neighbors of a".to_owned(), None));
+        let both = lookup(&of("['hub', 'small']", ":OWNS", ""), true);
+        let some = "neighbors of a, found by type OWNS at 1 of 2 nodes".to_owned();
+        assert_eq!(both, (some, Some(2)));
+        let condition = lookup(&of("['hub']", "r", " AND type(r) IN ['OWNS']"), true);
+        assert!(
+            condition.0.starts_with("neighbors of a, found by type IN "),
+            "{condition:?}"
+        );
+        assert_eq!(condition.1, Some(1));
+        let many = lookup(&of("['hub']", ":KNOWS", ""), true);
+        assert_eq!(many, ("neighbors of a".to_owned(), Some(300)));
+    }
 }

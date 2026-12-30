@@ -53,7 +53,7 @@ use super::super::eval::{Cx, Scope};
 use super::super::exec::{self, ProjectOp, Row, UnwindOp};
 use super::super::links::{Links, Paths};
 use super::super::matcher::{Condition, bind, type_fits};
-use super::super::seek::{Found, Seek, typed_neighbors};
+use super::super::seek::{Found, Seek};
 use super::super::syntax::{Dir, RelPat};
 use super::super::value::{Slots, V, err, has_label};
 use super::super::view::GraphView;
@@ -622,7 +622,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 if !view.has_node(w) || !labels_fit(w) {
                     continue;
                 }
-                for (cur, edge) in view.arcs(w, from) {
+                for (cur, edge) in view.typed_arcs(w, rel.pat, from) {
                     if changed.edge(view.key(edge.0, edge.1)) || !self.edge_type_fits(rel.pat, edge)
                     {
                         continue;
@@ -688,7 +688,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                     visit(self, v, &hops)?;
                 }
                 if max.is_none_or(|max| (hops.len() as u64) < max) {
-                    open.push(view.arcs(v, dir).into_iter());
+                    open.push(view.typed_arcs(v, rel.pat, dir).into_iter());
                 } else {
                     hops.pop();
                 }
@@ -869,7 +869,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
     fn next_nodes(&mut self, rel: &RelPat, at: &[u32], seen: &mut HashSet<u32>) -> Res<Vec<u32>> {
         let mut out = Vec::new();
         for &v in at {
-            for (n, edge) in self.cx.view.arcs(v, rel.dir) {
+            for (n, edge) in self.cx.view.typed_arcs(v, rel, rel.dir) {
                 self.tick()?;
                 if self.edge_type_fits(rel, edge) && seen.insert(n) {
                     out.push(n);
@@ -970,7 +970,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                 r
             });
         }
-        for (n, edge) in view.arcs(start, dir) {
+        for (n, edge) in view.typed_arcs(start, rel.pat, dir) {
             self.tick()?;
             if !self.edge_usable(t, edge, fixed) || self.changed.node(n) || !self.labels_fit(to, n)
             {
@@ -1377,8 +1377,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             (None, Some(end)) => self.between(cur, end, rel.pat.dir),
             (None, None) => match step.slot.and_then(|slot| row[slot].as_ref()) {
                 Some(V::Node(end)) if step.returns() => self.between(cur, *end, rel.pat.dir),
-                _ => typed_neighbors(view, cur, rel.pat, rel.pat.dir)
-                    .unwrap_or_else(|| view.arcs(cur, rel.pat.dir)),
+                _ => view.typed_arcs(cur, rel.pat, rel.pat.dir),
             },
         };
         // (What is forced was found among what did not change.)
@@ -1457,8 +1456,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
                     let next = match &first {
                         Some(first) if n < fixed && starts_from(first[n], v) => vec![first[n]],
                         Some(_) if n < fixed => Vec::new(),
-                        _ => typed_neighbors(view, v, rel.pat, rel.pat.dir)
-                            .unwrap_or_else(|| view.arcs(v, rel.pat.dir)),
+                        _ => view.typed_arcs(v, rel.pat, rel.pat.dir),
                     };
                     open.push(next.into_iter());
                 } else {

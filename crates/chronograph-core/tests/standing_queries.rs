@@ -3093,6 +3093,58 @@ fn the_relationships_of_an_undirected_graph_have_one_orientation() {
     }
 }
 
+/// An update goes on from a node with many relationships by those of the types that its pattern names.
+#[test]
+fn an_update_at_a_hub_takes_only_relationships_of_its_types() {
+    let graph = |n: usize| {
+        let mut g = Graph::directed();
+        g.add_node("hub").unwrap();
+        for i in 0..n {
+            let id = format!("n{i}");
+            let ty = if i < 2 { "OWNS" } else { "KNOWS" };
+            g.add_node(&id).unwrap();
+            g.add_edge_with_attrs("hub", &id, 1, [("type", ty.into())])
+                .unwrap();
+        }
+        g.add_node("new").unwrap();
+        g
+    };
+    let make = |g: &mut Graph| {
+        g.add_edge_with_attrs("hub", "new", 1, [("type", "MADE".into())])
+            .unwrap();
+    };
+    let label = |g: &mut Graph| g.set_node_attr("hub", "label", "Big").unwrap();
+    let work = |text: &str, edit: &dyn Fn(&mut Graph)| {
+        [500, 2000].map(|n| {
+            let mut g = graph(n);
+            let base = g.commit("");
+            edit(&mut g);
+            let next = g.commit("");
+            for s in [&base, &next] {
+                // This makes the index of types.
+                query(s, "MATCH ()-[:OWNS]->() RETURN count(*)", &no_params()).unwrap();
+            }
+            let moved = standing(&base, text, UpdatePolicy::Dynamic)
+                .at(&next)
+                .unwrap();
+            assert_eq!(moved.mode(), UpdateMode::Incremental, "{text}");
+            assert_fresh(&moved);
+            moved.stats().work
+        })
+    };
+    for text in [
+        "MATCH (b)<-[:OWNS]-(h)-[:MADE]->(c) RETURN b, c",
+        "MATCH (b)<-[:OWNS*1..2]-(h)-[:MADE]->(c) RETURN b, c",
+        "MATCH (b) WHERE EXISTS { (b)<-[:OWNS]-(h)-[:MADE]->(c) } RETURN b",
+    ] {
+        let [small, large] = work(text, &make);
+        assert!(small == large && small < 100, "{text}: {small}, {large}");
+    }
+    let text = "MATCH (b)<-[:OWNS]-(h:Big) RETURN b";
+    let [small, large] = work(text, &label);
+    assert!(small == large && small < 100, "{text}: {small}, {large}");
+}
+
 #[test]
 fn both_directions_and_self_loops_keep_the_order_of_a_fresh_query() {
     for directed in [true, false] {
