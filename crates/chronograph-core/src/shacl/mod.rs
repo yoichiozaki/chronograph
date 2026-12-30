@@ -1650,6 +1650,23 @@ pub fn history(
     })
 }
 
+/// [`history`] of the validation of what a reasoner entails, through the version of `reasoner`: each
+/// version is validated with what follows there from its graphs, with its profile and rules. The
+/// reasoner keeps its policy and its limits, and `policy` is that of the validator, as in
+/// [`Validator::from_reasoner_with_limit`].
+pub fn history_of_reasoner(
+    reasoner: &Reasoner,
+    shapes: &Shapes,
+    policy: UpdatePolicy,
+    max_solutions: Option<u64>,
+    since: Option<VersionId>,
+) -> Result<QueryHistory<ValidationResult>> {
+    along(reasoner.snapshot(), since, |first| {
+        let first = reasoner.build_like(first)?;
+        Validator::from_reasoner_with_limit(&first, shapes, policy, max_solutions)
+    })
+}
+
 impl Follow for Validator {
     type Row = ValidationResult;
     type Key = ValidationResult;

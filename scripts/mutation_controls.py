@@ -1956,11 +1956,11 @@ MUTATIONS = [
     Mutation(
         "a filter in a group inside an OPTIONAL sees the solutions before it",
         SPARQL_ALGEBRA,
-        "                let (a, filters, scope) = self.parts(p)?;\n",
-        "                let (a, filters, scope) = match self.parts(p)? {\n"
-        "                    (Op::Filter(fs, a), own, scope) if own.is_empty() => (*a, fs, scope),\n"
-        "                    parts => parts,\n"
-        "                };\n",
+        "        let (a, filters, scope) = self.parts(p)?;\n",
+        "        let (a, filters, scope) = match self.parts(p)? {\n"
+        "            (Op::Filter(fs, a), own, scope) if own.is_empty() => (*a, fs, scope),\n"
+        "            parts => parts,\n"
+        "        };\n",
         "a_filter_in_a_group_of_its_own_does_not_see_the_solutions_before_an_optional",
         target="sparql",
     ),

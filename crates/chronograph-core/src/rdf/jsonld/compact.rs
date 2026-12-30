@@ -70,6 +70,19 @@ fn same_nodes(left: &[Json], right: &[Json]) -> bool {
                 })
         })
 }
+
+pub(super) fn write_expanded(nodes: Vec<Json>) -> Result<String> {
+    let doc = array(nodes);
+    if !doc.fits(json::MAX_DEPTH) {
+        return Err(Error::LimitExceeded(
+            "JSON-LD expansion nesting limit exceeded".into(),
+        ));
+    }
+    let mut out = String::new();
+    write(&doc, &mut out);
+    Ok(out)
+}
+
 fn write(value: &Json, out: &mut String) {
     cancel::poll();
     match &value.value {
@@ -533,7 +546,18 @@ impl Processor<'_> {
                     write(&fallback, &mut out);
                     let mut reader = self.options.processor(&out, None, None)?;
                     reader.dropped = None;
-                    reader.expand_with(&json::parse(&out)?, &Context::default())?;
+                    if let Err(error) = reader.expand_with(&json::parse(&out)?, &Context::default())
+                    {
+                        return Err(match error {
+                            Error::RdfSyntax { .. } => Error::InvalidArgument(
+                                "cannot write this dataset under the supplied context: \
+                                 @protected terms prevent resetting it when a prefix shadows an IRI \
+                                 or a term changes its meaning"
+                                    .into(),
+                            ),
+                            other => other,
+                        });
+                    }
                 }
                 Err(error) => return Err(error),
             }

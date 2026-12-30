@@ -53,6 +53,7 @@ from chronograph._native import (
     _rdf_from_terms,
     _rdf_graphs,
     _rdf_iri,
+    _rdf_jsonld,
     _rdf_literal,
     _rdf_load_into,
     _rdf_parse,
@@ -93,6 +94,8 @@ __all__ = [
     "graphs",
     "iri",
     "is_well_formed",
+    "jsonld_compact",
+    "jsonld_expand",
     "literal",
     "load_into",
     "parse",
@@ -209,6 +212,12 @@ def _graph_names(graph: GraphSelection) -> list[str | None]:
     return [graph] if graph is None or isinstance(graph, str) else list(graph)
 
 
+def _output_graph(graph: GraphSelection | types.EllipsisType) -> str | list[str | None] | None:
+    if graph is ...:
+        return None
+    return graph if isinstance(graph, str) else _graph_names(graph)
+
+
 def _selection(graphs: list[str | None]) -> str | tuple[str | None, ...] | None:
     return graphs[0] if len(graphs) == 1 else tuple(graphs)
 
@@ -303,6 +312,43 @@ def _jsonld_read(
     remote = _jsonld_contexts(contexts)
     initial = None if expand_context is None else _context_text(expand_context, initial=True)
     return remote, initial, rdf_direction
+
+
+def jsonld_expand(
+    document: Source,
+    *,
+    base: str | None = None,
+    contexts: Mapping[str, JsonLdContext] | None = None,
+    expand_context: JsonLdContext | list[object] | None = None,
+) -> str:
+    """Expand JSON-LD text, bytes or a path to a JSON array as text, without converting to RDF.
+    Contexts and ``base`` work as in :func:`parse`. Nothing is fetched."""
+    data, _ = _read(document, "jsonld")
+    return _rdf_jsonld(data, base, _jsonld_read(contexts, expand_context, None))
+
+
+def jsonld_compact(
+    document: Source,
+    context: JsonLdContext | list[object],
+    *,
+    base: str | None = None,
+    contexts: Mapping[str, JsonLdContext] | None = None,
+    expand_context: JsonLdContext | list[object] | None = None,
+    compact_arrays: bool = True,
+    compact_to_relative: bool = True,
+) -> str:
+    """Expand as in :func:`jsonld_expand`, then compact with ``context`` and return JSON text.
+    Use ``compact_arrays=False`` to keep singleton arrays or ``compact_to_relative=False``
+    to keep identifiers absolute instead of making them relative to ``base``."""
+    data, _ = _read(document, "jsonld")
+    return _rdf_jsonld(
+        data,
+        base,
+        _jsonld_read(contexts, expand_context, None),
+        _context_text(context, initial=True),
+        _interop._switch("compact_arrays", compact_arrays),
+        _interop._switch("compact_to_relative", compact_to_relative),
+    )
 
 
 def parse(
@@ -429,6 +475,7 @@ def serialize(
     format: Format | str = "turtle",
     *,
     prefixes: Mapping[str, str] | None = None,
+    graph: GraphSelection | types.EllipsisType = ...,
     context: JsonLdContext | list[object] | None = None,
     contexts: Mapping[str, JsonLdContext] | None = None,
     compact_arrays: bool = True,
@@ -439,7 +486,9 @@ def serialize(
     """The RDF a snapshot holds, as text: canonical N-Triples or N-Quads (sorted lines,
     byte-for-byte deterministic), readable Turtle, TriG or RDF/XML, or JSON-LD. ``prefixes``
     (prefix → namespace) extend :data:`PREFIXES` in Turtle, TriG and RDF/XML, where only the
-    prefixes used are declared.
+    prefixes used are declared. Omit ``graph`` for the whole dataset, or select the default
+    graph (``None``), a named graph, several graphs or ``"union"`` for all. A selection
+    writes each triple once in the default graph, including the selected reifiers.
 
     JSON-LD is expanded unless ``context`` supplies a dictionary, list, JSON text or a URL
     in ``contexts``. The compact document includes that context as ``@context``. Pass
@@ -463,7 +512,7 @@ def serialize(
     if native or ordinary or rdf_direction is not None or context is not None or contexts is not None or not compact:
         text = None if context is None else _context_text(context, initial=True)
         ld = (native, ordinary, rdf_direction, text, _jsonld_contexts(contexts), compact)
-    return _rdf_serialize(snapshot, format, [*_entries("prefixes", prefixes)], ld)
+    return _rdf_serialize(snapshot, format, [*_entries("prefixes", prefixes)], ld, _output_graph(graph))
 
 
 def _default_graph(dataset: Any) -> Any:
@@ -555,6 +604,7 @@ def canonicalize(
     format: Format | str | None = None,
     *,
     base: str | None = None,
+    graph: GraphSelection | types.EllipsisType = ...,
     hash: Literal["sha256", "sha384"] = "sha256",
     work_limit: SupportsIndex | None = None,
     contexts: Mapping[str, JsonLdContext] | None = None,
@@ -566,15 +616,16 @@ def canonicalize(
     equal text. ``hash`` is the RDFC-1.0 hash algorithm; ``work_limit`` bounds the work
     (default ``1_000_000 + 1_000`` per blank node) and :class:`~chronograph.LimitExceededError`
     says when it is exceeded. ``format``, ``base``, ``dropped`` and the JSON-LD options are for documents,
-    as for :func:`parse`."""
+    as for :func:`parse`. ``graph`` selects graphs as in :func:`serialize` before canonicalization."""
+    names = _output_graph(graph)
     ld = _jsonld_read(contexts, expand_context, rdf_direction)
     if isinstance(source, Snapshot):
         _no_document(format, base)
         if ld is not None:
             raise InvalidValueError("JSON-LD options are for documents, and a snapshot is given")
-        return _rdf_canonicalize(source, None, None, hash, work_limit, dropped=dropped)
+        return _rdf_canonicalize(source, None, None, hash, work_limit, graph=names, dropped=dropped)
     data, fmt = _read(source, format)
-    return _rdf_canonicalize(data, fmt, base, hash, work_limit, ld, dropped=dropped)
+    return _rdf_canonicalize(data, fmt, base, hash, work_limit, ld, graph=names, dropped=dropped)
 
 
 def quads(snapshot: Snapshot) -> list[Quad]:

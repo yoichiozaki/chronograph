@@ -1622,7 +1622,10 @@ success, and the hole stays until somebody reads that commit.
   [JSON-LD 1.1](rdf.md#json-ld-11) as directed multigraphs (every triple a parallel edge keyed by its
   predicate), converts graphs of rdflib in both directions and canonicalizes with RDFC-1.0; see
   [RDF](rdf.md) for the mapping.
-  JSON-LD expansion and compaction use only the contexts supplied by the caller. JSON-LD and RDF/XML readers
+  Serialization and canonicalization keep graph names unless `graph` selects graphs to merge
+  into one default graph. Each triple occurs once, including the selected graphs' reifier triples.
+  JSON-LD expansion and compaction can work directly on documents without converting to RDF,
+  and use only the contexts supplied by the caller. JSON-LD and RDF/XML readers
   ignore omitted statements by default, or report the total and first 100 omissions or reject the
   first as a syntax error before importing anything. The writer uses full IRIs by default.
   With a context it shortens names and values without discarding unmatched data. It

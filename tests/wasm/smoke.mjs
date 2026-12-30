@@ -659,6 +659,18 @@ check("JSON-LD uses only supplied contexts and expands named graphs", () => {
   const expected = [`${base}x`, "urn:count", '"5"^^<http://www.w3.org/2001/XMLSchema#integer>', `${base}g`];
   assert.deepEqual(cg.call("rdf_parse_dataset", request).quads, [expected]);
   const { snapshot } = cg.call("rdf_parse", request);
+  const expanded = cg.jsonldExpand(data, { base, contexts }).data;
+  assert.deepEqual(JSON.parse(expanded), [{ "@id": base + "g", "@graph": [{ "@id": base + "x", "urn:count": [{ "@value": 5 }] }] }]);
+  const indexed = '{"@id":"_:original","@index":"slot","urn:count":5}';
+  const ctx = { count: "urn:count" };
+  assert.deepEqual(JSON.parse(cg.jsonldCompact(indexed, ctx).data),
+    { "@context": ctx, "@id": "_:original", "@index": "slot", count: 5 });
+  assert.throws(() => cg.jsonldExpand(data, { base }), (e) => e.name === "RdfSyntaxError");
+  const line = `<${base}x> <urn:count> ${expected[2]} .\n`;
+  assert.equal(cg.rdfSerialize(snapshot, "nt", { graph: null }).data, "");
+  assert.equal(cg.rdfSerialize(snapshot, "nt", { graph: base + "g" }).data, line);
+  assert.equal(cg.call("rdf_canonicalize", { snapshot, graph: "union" }).data, line);
+  assert.equal(cg.call("rdf_canonicalize", { ...request, graph: [null, base + "g"] }).data, line);
   const written = cg.call("rdf_serialize", { snapshot, format: "application/ld+json", use_native_types: true });
   assert.deepEqual(JSON.parse(written.data), [{ "@id": base + "g", "@graph": [{ "@id": base + "x", "urn:count": [{ "@value": 5 }] }] }]);
   const options = { snapshot, format, use_native_types: true, context: base + "ctx" };
@@ -923,6 +935,9 @@ check("SHACL indexes validate what a reasoner entails and follow it", () => {
   const { results } = cg.call("index_read", { index: moved.index });
   assert.deepEqual(results.map((r) => r.focus_node), ["http://ex/bob"]);
   assert.deepEqual(cg.call("shacl_validate", { reasoner: ahead.index, shapes_data: shapes }).results, results);
+  const { spans } = cg.call("shacl_history", { reasoner: ahead.index, shapes_data: shapes });
+  assert.deepEqual(spans.map((s) => [s.row.focus_node, s.since, s.until]),
+    [["http://ex/ann", v1.version, v2.version], ["http://ex/bob", v2.version, null]]);
   const closure = cg.call("ontology_materialize", { index: ahead.index });
   assert.deepEqual(cg.call("shacl_validate", { data: closure.snapshot, shapes_data: shapes }).results, results);
   cg.release([v1.snapshot, v2.snapshot, closure.snapshot], [reasoner.index, index.index, ahead.index, moved.index]);

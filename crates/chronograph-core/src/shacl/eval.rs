@@ -343,6 +343,13 @@ impl<'c, 'd> Eval<'c, 'd> {
         }
     }
 
+    /// Whether `value` is a value node of `focus` for shape `s`.
+    pub(crate) fn has_value(&mut self, s: ShapeId, focus: &Arc<str>, value: &str) -> bool {
+        let c = self.c;
+        let values = self.value_nodes(&c.shapes[s as usize], focus);
+        values.iter().any(|v| **v == *value)
+    }
+
     /// Validates `focus` against shape `s`, appending results to `out`. Returns whether there was a
     /// result. With `first` nobody needs the others, so it stops at the first one, unless a query can
     /// still signal a failure: that is an error whatever the results are.
@@ -460,7 +467,7 @@ impl<'c, 'd> Eval<'c, 'd> {
         (!ok).then_some(component)
     }
 
-    /// Why `focus`, or its value node `value`, fails `component` of shape `s`: the results of the shapes
+    /// Why `focus`, or its value node `value` ([`Eval::has_value`]), fails `component` of shape `s`: the results of the shapes
     /// inside for the nodes that should conform to them, sorted and each once. Nothing if nodes conform
     /// that should not, or if the component does not fail (see [`super::Validator::explain`]).
     pub(crate) fn reasons(

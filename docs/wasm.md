@@ -64,6 +64,8 @@ in a plain object or a `Map`. Results are the same as for `call`.
 |---|---|
 | `rdfParse(data, format, options)` | Root snapshot of the RDF document |
 | `rdfSerialize(snapshot, format, options)` | `{data}` in the requested format (default: Turtle) |
+| `jsonldExpand(data, options)` | `{data}`: expanded JSON-LD text |
+| `jsonldCompact(data, context, options)` | `{data}`: compact JSON-LD text |
 | `sparqlQuery(snapshot, query, params, options)` | Query results or a graph, according to the query and options |
 | `sparqlUpdate(parent, update, params, options)` | Child snapshot with `operations`, `deleted` and `inserted` |
 | `sparqlQueryHistory(snapshot, query, params, since, options)` | Solution spans from `since` (default: the beginning) |
@@ -282,7 +284,7 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `sparql_query_history` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `since` | the same for the solutions of a SPARQL `SELECT` or `ASK`, with node IDs in the rows ([details](sparql.md#what-a-query-has-returned-query_history)) |
 | `datalog_history` | `snapshot`, `program`, `relation`, `since`, `policy`, `max_facts`, `max_work` | as for `query_history`, with a fact of the relation as `row` and columns `"0"`, `"1"`, … |
 | `ontology_history` | `snapshot`, `subject`, `predicate`, `object` (omit any to match all node IDs there), `since`, `profile`, `graph`, `policy`, `max_facts`, `max_work`, `rules` | as for `query_history`, with an entailed triple `[subject, predicate, object]` as `row`, including asserted triples |
-| `shacl_history` | `snapshot`, `graph`, `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `shapes_imports`, `since`, `policy`, `max_solutions` | as for `query_history`, with one column `"result"` and a validation result object as `row`; validates the asserted data against fixed shapes |
+| `shacl_history` | `snapshot` and `graph`, or `reasoner` (an index); `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `shapes_imports`, `since`, `policy`, `max_solutions` | as for `query_history`, with one column `"result"` and a validation result object as `row`; validates the asserted data, or what the reasoner entails in each version, against fixed shapes |
 | `execute` | `parent`, `query`, `params` ({}), `max_rows`, `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
 | `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis`, `max_pivots`, `integers` ([]), `max_nodes`, `rhs_ranges`, `cost_ranges` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats, tree}`, with `by_name` if it has names and the ranges asked for ([above](#protocol)) |
@@ -296,8 +298,10 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `rdf_parse_dataset` | `data`, `format`, `base` | `{quads: [[subject, predicate, object, graph], ...]}`: sorted distinct quads as node IDs without a snapshot; `null` for the default graph |
 | `rdf_commit` | `parent`, `data`, `format`, `base`, `message` (""), `timestamp`, `work_limit` | child of `parent` holding the document; its diff from `parent` is the triple-level change |
 | `rdf_append` | as for `rdf_commit` | child of `parent` with the document [added](rdf.md#the-mapping): the RDF merge, in which the document's blank nodes are new ones |
-| `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}) | `{data}`: the document |
-| `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
+| `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}), `graph` | `{data}`: the document |
+| `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `graph`, `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
+| `jsonld_expand` | `data`, `base`, `contexts`, `expand_context` | `{data}`: expanded JSON-LD text without RDF conversion |
+| `jsonld_compact` | as for `jsonld_expand`, plus `context` (required), `compact_arrays` and `compact_to_relative` (both true) | `{data}`: compact JSON-LD text without RDF conversion |
 | `sparql_explain` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `run` (false) | the same as for `query_explain`, for a SPARQL query |
 | `sparql_query` | `snapshot`, `query` ([SPARQL](sparql.md) 1.1 with the triple terms of 1.2), `params` ({variable: node ID}), `base`, `now`, `seed` (0), `max_solutions`, `format` ("json", "csv", "tsv" or "xml"); `graph` ("triples" or "snapshot") and `message` ("") for `CONSTRUCT` and `DESCRIBE` | `SELECT` and `ASK`: the SPARQL 1.1 Query Results JSON Format (`{head, results}`, `{head, boolean}`), or `{text}` with the document in another [results format](sparql.md#results-formats) (`InvalidValueError` for CSV or TSV of an `ASK`, and for any of them of a graph); `CONSTRUCT` and `DESCRIBE`: `{triples: [[s, p, o]]}` (node IDs), or with `graph: "snapshot"` the root snapshot of a new lineage holding them |
 | `sparql_read_results` | `data` (a document as text), `format` ("json", "xml" or "tsv") | the `SELECT` or `ASK` result that [another program](sparql.md#reading-results) has written, as `sparql_query` gives one; `RdfSyntaxError` for malformed data |
@@ -342,6 +346,10 @@ document accept `dropped` for statements that [JSON-LD or RDF/XML](rdf.md) leave
   100 entries, each `{reason, value, line, column, offset}`). As for syntax errors, line
   and column start at one, offset at zero. Column and offset count UTF-16 code units in
   `data`. If nothing was dropped, the count is zero and the list is empty.
+
+Omit `graph` in `rdf_serialize` and `rdf_canonicalize` to keep the dataset. Pass `null` for
+the default graph, a graph name, an array of these or `"union"` for all. A selection merges
+the graphs, including their reifiers, into one default graph with each triple once.
 
 For [JSON-LD 1.1](rdf.md#json-ld-11) (`jsonld`, `json-ld`, `application/ld+json`),
 the same operations accept `contexts` (absolute URL → document with `@context`, as text or an object)

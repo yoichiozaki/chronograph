@@ -1426,13 +1426,15 @@ impl Session {
                 let resolve = |h: u64| self.snapshots.get(&h).cloned();
                 Out::Value(crate::standing::run(op, a, &standing, &resolve)?)
             }
-            "shacl_history" => Out::Value(crate::shacl::history(a, &|a, k| self.snapshot(a, k))?),
-            "shacl_validate" => {
+            "shacl_history" | "shacl_validate" => {
                 let read = crate::shacl::Handles {
                     snapshot: &|a, k| self.snapshot(a, k),
                     reasoner: &|k| self.reasoner(a, k),
                 };
-                Out::Value(crate::shacl::validate(a, &read)?)
+                Out::Value(match op {
+                    "shacl_history" => crate::shacl::history(a, &read)?,
+                    _ => crate::shacl::validate(a, &read)?,
+                })
             }
             "shacl_report" | "shacl_check" | "shacl_explain" => {
                 let Index::Shacl(v) = self.index(a, "index")? else {
@@ -1478,11 +1480,12 @@ impl Session {
                 let u = crate::sparql::update(&parent, a, &query_error)?;
                 Out::Executed(u.child, u.unchanged.then_some(parent), u.counts)
             }
-            op if op.starts_with("rdf_") => match crate::rdf::run(op, a, &|k| self.snapshot(a, k))?
-            {
-                crate::rdf::Output::Fields(fields) => Out::Value(Json::Obj(fields)),
-                crate::rdf::Output::Snapshot(s, extra) => Out::Executed(s, None, extra),
-            },
+            op if op.starts_with("rdf_") || op.starts_with("jsonld_") => {
+                match crate::rdf::run(op, a, &|k| self.snapshot(a, k))? {
+                    crate::rdf::Output::Fields(fields) => Out::Value(Json::Obj(fields)),
+                    crate::rdf::Output::Snapshot(s, extra) => Out::Executed(s, None, extra),
+                }
+            }
             other => return Err(ApiError::request(format!("unknown op {other:?}"))),
         })
     }

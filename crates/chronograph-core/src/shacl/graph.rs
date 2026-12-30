@@ -29,8 +29,10 @@ enum Source {
 ///
 /// Nothing is fetched: the objects of `owl:imports` triples are looked up in the graphs that
 /// [`ShapesGraph::with_imports`] gives. What is found is joined, with what it imports in turn, each IRI
-/// once. A graph that says itself what it imports (as the subject of these triples) has that IRI, and is
-/// not joined again if one of its imports names it. An import can have imports of its own from
+/// once. This graph has been read already, so it is not joined again if one of its imports names it. Its
+/// IRIs are those of the named graphs that it is made of, the base of the document whose default graph it
+/// is ([`ShapesGraph::from_document`]), and the IRI of which it says what that imports, if there is just
+/// one that it does not import itself. An import can have imports of its own from
 /// [`ShapesGraph::with_imports`]; they count for what it leads to and the graph that imports it does not
 /// give.
 ///
@@ -42,6 +44,8 @@ pub struct ShapesGraph {
     source: Source,
     /// The IRI by which queries know the shapes graph.
     name: Arc<str>,
+    /// The IRIs of the graphs that it is made of, as far as they are known without its triples.
+    iris: Arc<[Arc<str>]>,
     imports: Arc<BTreeMap<String, ShapesGraph>>,
 }
 
@@ -70,9 +74,11 @@ impl ShapesGraph {
             (Some(Some(iri)), None) if !iri.starts_with("_:") => Arc::from(iri),
             _ => Arc::from("urn:chronograph:shapes"),
         };
+        let named = graphs.iter().flatten().filter(|g| !g.starts_with("_:"));
         ShapesGraph {
             source,
             name,
+            iris: named.map(Arc::from).collect(),
             imports: Arc::default(),
         }
     }
@@ -87,6 +93,12 @@ impl ShapesGraph {
 
     /// The shapes graph that `graphs` selects in a dataset.
     pub fn from_dataset(dataset: &Dataset, graphs: &Graphs) -> ShapesGraph {
+        ShapesGraph::from_document(dataset, graphs, None)
+    }
+
+    /// [`ShapesGraph::from_dataset`] for a document that was read with the base IRI `base`, which is the
+    /// IRI of its default graph: an import that names it means this graph.
+    pub fn from_document(dataset: &Dataset, graphs: &Graphs, base: Option<&str>) -> ShapesGraph {
         let quads = dataset.quads().iter();
         let quads =
             quads.filter(|q| graphs.contains(q.graph().map(rdf::Term::to_node_id).as_deref()));
@@ -97,13 +109,19 @@ impl ShapesGraph {
                 Arc::from(q.object().to_node_id()),
             ]
         });
-        ShapesGraph::new(Source::Document(triples.collect()), graphs)
+        let mut graph = ShapesGraph::new(Source::Document(triples.collect()), graphs);
+        if let Some(base) = base.filter(|_| graphs.contains(None)) {
+            let iri = base.split_once('#').map_or(base, |(iri, _)| iri);
+            graph.iris = graph.iris.iter().cloned().chain([iri.into()]).collect();
+        }
+        graph
     }
 
     /// The default graph of a document (blank nodes keep the document's labels).
     pub fn parse(text: &str, format: Format, base: Option<&str>) -> Result<ShapesGraph> {
         let dataset = rdf::parse_dataset(text, format, base)?;
-        Ok(ShapesGraph::from_dataset(&dataset, &Graphs::default()))
+        let graphs = Graphs::default();
+        Ok(ShapesGraph::from_document(&dataset, &graphs, base))
     }
 
     /// The same shapes graph with these ones to import, by IRI, instead of those that it had. Those
@@ -155,7 +173,8 @@ impl ShapesGraph {
     #[expect(clippy::type_complexity)]
     fn collect(&self) -> Result<(Vec<(&ShapesGraph, Vec<Ids>)>, BTreeSet<Arc<str>>)> {
         let mut found = Vec::new();
-        let mut known: BTreeSet<Arc<str>> = BTreeSet::new();
+        // The IRIs of what is in `found` or in the queue.
+        let mut known: BTreeSet<Arc<str>> = self.iris.iter().cloned().collect();
         let mut wanted: BTreeSet<Arc<str>> = BTreeSet::new();
         // Each with the graphs whose imports count for it, the outermost first.
         let mut queue = VecDeque::from([(self, vec![self])]);
@@ -165,15 +184,21 @@ impl ShapesGraph {
             let mut next: BTreeSet<Arc<str>> = BTreeSet::new();
             for [s, p, o] in &triples {
                 cancel::poll();
-                if &**p == OWL_IMPORTS && s != o {
+                if &**p == OWL_IMPORTS {
                     own.insert(s);
-                    if check_absolute(o).is_ok() {
+                    if s != o && check_absolute(o).is_ok() {
                         next.insert(o.clone());
                     }
                 }
             }
-            // (A document can repeat what one of its imports says about itself.)
-            known.extend(own.into_iter().filter(|s| !next.contains(*s)).cloned());
+            if found.is_empty() {
+                // (A document can repeat what others import. With several subjects nobody knows which
+                // one it is, and to take a graph for read that was not would lose its shapes.)
+                own.retain(|s| !next.contains(*s));
+                if own.len() == 1 {
+                    known.extend(own.into_iter().cloned());
+                }
+            }
             for iri in next {
                 let given = scopes.iter().find_map(|g| g.imports.get(&*iri));
                 if let Some(import) = given

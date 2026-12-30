@@ -92,11 +92,15 @@ fn _shacl_shapes_graph(
     let inner = py
         .compute(move || {
             let options = ParseOptions {
-                base,
+                base: base.clone(),
                 ..ParseOptions::default()
             };
             let dataset = document.dataset(&options, ld)?;
-            Ok(ShapesGraph::from_dataset(&dataset, &graphs))
+            Ok(ShapesGraph::from_document(
+                &dataset,
+                &graphs,
+                base.as_deref(),
+            ))
         })?
         .py()?;
     Ok(PyShapesGraph { inner })
@@ -415,6 +419,28 @@ fn _shacl_history<'py>(
     history(py, found, |rows| list(py, rows.iter().map(result_tuple)))
 }
 
+/// [`_shacl_history`] of what a reasoner entails, through its version.
+#[pyfunction]
+#[pyo3(signature = (reasoner, shapes, policy, since, max_solutions=None))]
+fn _shacl_history_of_reasoner<'py>(
+    py: Python<'py>,
+    reasoner: PyRef<'_, PyReasoner>,
+    shapes: PyRef<'_, PyShapes>,
+    policy: &str,
+    since: Option<&str>,
+    #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
+) -> PyResult<History<'py>> {
+    let policy = parse_policy(policy)?;
+    let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
+    let (r, shapes) = (reasoner.inner.clone(), shapes.inner.clone());
+    let found = py
+        .compute(move || {
+            core::shacl::history_of_reasoner(&r, &shapes, policy, max_solutions, since)
+        })
+        .py()?;
+    history(py, found, |rows| list(py, rows.iter().map(result_tuple)))
+}
+
 /// Validates what a reasoner entails, optionally limiting each SPARQL query step.
 #[pyfunction]
 #[pyo3(signature = (reasoner, shapes, policy, max_solutions=None))]
@@ -441,6 +467,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_shacl_shapes_graph, m)?)?;
     m.add_function(wrap_pyfunction!(_shacl_shapes, m)?)?;
     m.add_function(wrap_pyfunction!(_shacl_history, m)?)?;
+    m.add_function(wrap_pyfunction!(_shacl_history_of_reasoner, m)?)?;
     m.add_function(wrap_pyfunction!(_shacl_validator, m)?)?;
     m.add_function(wrap_pyfunction!(_shacl_validator_of_reasoner, m)?)?;
     Ok(())
