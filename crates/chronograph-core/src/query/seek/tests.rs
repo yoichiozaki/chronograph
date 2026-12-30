@@ -324,7 +324,12 @@ impl Writer {
         let key = self.rng.pick(&KEYS);
         let (x, y) = (self.operand(), self.operand());
         let label = self.rng.pick(&LABELS);
-        match self.rng.below(30) {
+        match self.rng.below(35) {
+            30 => format!("({a}.{key} = {x} OR {a}.{key} = {y})"),
+            31 => format!("({a}.{key} IN $list OR ({x} = {a}.{key} OR {a}.{key} IN [{y}]))"),
+            32 => format!("(id({a}) = 'n1' OR id({a}) IN ['n5', {x}])"),
+            33 => format!("({a}:{label} OR {a}:M:L)"),
+            34 => format!("({a}.{key} = {x} OR {a}.{key} IN {y})"),
             24 => format!("NOT {a}.{key} IN $list"),
             25 => format!("({a}.{key} IN $many) IS NULL"),
             26 => format!("NOT {a}.{key} IN [{y}, [1, 2], [1, null], {{k: 1}}, 'ab']"),
@@ -817,9 +822,56 @@ fn lookups_try_only_what_they_find() {
             "MATCH (a {x: 7}) WHERE EXISTS { MATCH (b:Rare) } RETURN a",
             (1, 2),
         ),
+        // The sides of an `OR` are one list.
+        ("MATCH (a) WHERE a.x = 7 OR 8 = a.x RETURN a", (2, 2)),
+        (
+            "MATCH (a) WHERE a.x = 7 OR (a.x IN [8, 9] OR a.x = 8) OR a.x = 7 RETURN a",
+            (3, 3),
+        ),
+        (
+            "MATCH (a) WHERE id(a) = 'n7' OR id(a) IN ['n8', 'n9'] RETURN a",
+            (3, 3),
+        ),
+        ("MATCH (a) WHERE a:Rare OR a:None:Common RETURN a", (10, 10)),
+        (
+            "MATCH (a) WHERE a.x = 7 OR a.name = 'name007' RETURN a",
+            (1, 1000),
+        ),
+        ("MATCH (a) WHERE a.x = 7 OR a.x > 998 RETURN a", (2, 1000)),
         // Not a lookup, and one that would leave most nodes.
         ("MATCH (a) WHERE a.x + 0 = 7 RETURN a", (1, 1000)),
         ("MATCH (a) WHERE a.x >= 100 RETURN a", (900, 1000)),
+    ] {
+        assert_eq!(tried(&s, text), expected, "{text}");
+    }
+}
+
+/// The nodes of a range or a prefix have to be sorted, those of one label or value do not.
+#[test]
+fn a_lookup_counts_by_what_it_takes() {
+    let mut g = Graph::directed();
+    for i in 0..100 {
+        let some = i % 10 < 3;
+        let attrs = [
+            ("label", if some { "B" } else { "A" }.into()),
+            ("k", some.into()),
+            ("x", Value::Int(i)),
+            (
+                "s",
+                Value::from(format!("{}{i}", if i < 26 { "p" } else { "q" })),
+            ),
+        ];
+        g.add_node_with_attrs(&format!("n{i:02}"), attrs).unwrap();
+    }
+    let s = g.commit("graph");
+    for (text, expected) in [
+        ("MATCH (n:B) WHERE n.x >= 74 RETURN n", (6, 30)),
+        ("MATCH (n:B) WHERE n.s STARTS WITH 'p' RETURN n", (9, 30)),
+        ("MATCH (n {k: true}) WHERE n.x >= 74 RETURN n", (6, 30)),
+        ("MATCH (n:B) WHERE n.x IN range(0, 25) RETURN n", (9, 30)),
+        ("MATCH (n:B) WHERE n.x >= 93 RETURN n", (0, 7)),
+        ("MATCH (n) WHERE n.x >= 75 RETURN n", (25, 25)),
+        ("MATCH (n) WHERE n.x >= 74 RETURN n", (26, 100)),
     ] {
         assert_eq!(tried(&s, text), expected, "{text}");
     }

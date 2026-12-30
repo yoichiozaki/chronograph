@@ -416,16 +416,19 @@ pattern or a condition of the `WHERE` (one of those joined by `AND`) asks for on
 | its ID | `id(n) = 'Tokyo'`, `id(n) IN $ids` |
 | a label | `(n:City)`, `n:City` |
 | the value of a property | `(n {name: 'Tokyo'})`, `n.name = $name`, `n.pop IN [2, 3]` |
-| a range or a prefix | `n.pop > 10`, `10 <= n.pop < 20`, `n.name STARTS WITH 'T'` |
+| a range or a prefix, if at most a quarter of the nodes are in it | `n.pop > 10`, `10 <= n.pop < 20`, `n.name STARTS WITH 'T'` |
 
-The other side of a comparison may be any expression on what is bound by then, like
-`row.name` after `UNWIND $rows AS row`. Of several checks, the one that leaves the fewest nodes
-counts. A pattern that asks nothing of its first node, or little, but leads to a node that is
-bound or can be looked up is searched from there: `MATCH (a)-[:ROAD]->(b {name: 'Osaka'})` takes
-the nodes with a road to Osaka. Lookups change what a statement costs and nothing else: each node
-found passes all checks in their order, and the rows, their order and the errors are those of
-trying every node. To that end, a condition that may raise an error, such as `n.pop + 1 > 3`,
-keeps the conditions after it from being used, so write selective ones first.
+The other side of a comparison may be any expression on what is bound by then, like `row.name` after
+`UNWIND $rows AS row`. An `OR` whose sides all are `=` or `IN` for the same property or for the ID,
+or all are labels, is looked up like one list: `n.pop = 2 OR n.pop = 3`. Of several checks, the one
+that takes the least counts: the nodes with one label or one value come in the order of their IDs,
+while those of a range, a prefix or a list have to be sorted, which takes about as long as trying
+four times as many nodes. A pattern that asks nothing of its first node, or little, but leads to a
+node that is bound or can be looked up is searched from there: `MATCH (a)-[:ROAD]->(b {name:
+'Osaka'})` takes the nodes with a road to Osaka. Lookups change what a statement costs and nothing
+else: each node found passes all checks in their order, and the rows, their order and the errors are
+those of trying every node. To that end, a condition that may raise an error, such as `n.pop + 1 >
+3`, keeps the conditions after it from being used, so write selective ones first.
 [`cg.explain`](slow-queries.md) shows which lookup a query uses, and how many nodes it leaves.
 
 The indexes behind this need no care: there is nothing to create, name or drop. The first

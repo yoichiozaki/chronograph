@@ -36,6 +36,7 @@ use crate::cancel::{self, Ticker};
 use crate::lookup::{Index, Kind, Nodes};
 
 /// What a check compares.
+#[derive(Clone, PartialEq)]
 enum Subject {
     Id,
     Entry(Kind),
@@ -44,12 +45,14 @@ enum Subject {
 enum Operand<'q> {
     Value(Value),
     Expr(&'q Expr),
+    /// The sides of an `OR`: equalities and lists for the same subject.
+    Any(Vec<Lookup<'q>>),
 }
 
 /// A check of a node by which it can be found: `subject op operand`.
 pub(crate) struct Lookup<'q> {
     subject: Subject,
-    /// `=`, `IN`, `<`, `<=`, `>`, `>=` or `STARTS WITH`.
+    /// `=`, `IN`, `<`, `<=`, `>`, `>=`, `STARTS WITH` or `OR`.
     op: BinOp,
     operand: Operand<'q>,
 }
@@ -285,9 +288,9 @@ impl Planner<'_> {
             if found.is_empty() && !self.sure_condition(c) {
                 break;
             }
-            if found
+            if !found
                 .iter()
-                .any(|l| matches!(l.operand, Operand::Expr(e) if !self.readable(e, bound)))
+                .all(|l| l.operands(&|e| self.readable(e, bound)))
             {
                 break;
             }
@@ -434,6 +437,7 @@ fn lookups_of<'q>(c: &Condition<'q>, var: &str) -> Vec<Lookup<'q>> {
             [(op @ (BinOp::In(_) | BinOp::StartsWith), operand)] => {
                 lookup(x, *op, operand).into_iter().collect()
             }
+            [(BinOp::Or, _), ..] => any_of(x, rest, var).into_iter().collect(),
             _ => Vec::new(),
         },
         Condition::True(_) => Vec::new(),
@@ -451,6 +455,36 @@ fn lookups_of<'q>(c: &Condition<'q>, var: &str) -> Vec<Lookup<'q>> {
     }
 }
 
+/// The lookup for `first OR rest...` if each side finds its nodes by the same subject, with `=` or
+/// `IN`.
+fn any_of<'q>(first: &'q Expr, rest: &'q [(BinOp, Expr)], var: &str) -> Option<Lookup<'q>> {
+    let mut sides: Vec<Lookup<'q>> = Vec::new();
+    for x in std::iter::once(first).chain(rest.iter().map(|(_, x)| x)) {
+        let c = match x {
+            Expr::Compare(a, rest) => match &rest[..] {
+                [(op, b)] => Condition::Related(a, *op, b),
+                _ => return None,
+            },
+            _ => Condition::True(x),
+        };
+        // (Of several labels, which a node must all have, the first one finds it.)
+        let side = lookups_of(&c, var).into_iter().next()?;
+        if sides.first().is_some_and(|s| s.subject != side.subject) {
+            return None;
+        }
+        match side.operand {
+            Operand::Any(more) => sides.extend(more),
+            _ if matches!(side.op, BinOp::Eq | BinOp::In(_)) => sides.push(side),
+            _ => return None,
+        }
+    }
+    Some(Lookup {
+        subject: sides.first()?.subject.clone(),
+        op: BinOp::Or,
+        operand: Operand::Any(sides),
+    })
+}
+
 /// Entries of one index that a lookup gives.
 struct Runs<'a> {
     index: &'a Index,
@@ -462,6 +496,11 @@ struct Runs<'a> {
 impl Runs<'_> {
     fn len(&self) -> usize {
         self.runs.iter().map(Range::len).sum()
+    }
+
+    /// Whether the nodes come in ID order.
+    fn in_order(&self) -> bool {
+        self.runs.is_empty() || self.runs.len() == 1 && (self.single || self.len() <= 1)
     }
 }
 
@@ -478,6 +517,36 @@ impl Narrowed<'_> {
             Narrowed::Nodes(nodes) => nodes.len(),
         }
     }
+
+    /// What it takes to go through the nodes in ID order until `wanted` rows are found, in nodes
+    /// that are tried in order.
+    fn cost(&self, wanted: Option<usize>) -> usize {
+        match self {
+            Narrowed::Runs(r) if !r.in_order() => cost(SORTED, r.len(), wanted),
+            _ => self.len(),
+        }
+    }
+}
+
+/// A node that is found on its own and then put in order takes as long as four that are tried in
+/// order (measured with `IN` and lists of a quarter of 40,000 and of 200,000 nodes).
+const SORTED: usize = 4;
+/// The same for a node that is found through a relationship.
+const REACHED: usize = 2;
+
+/// What `k` nodes take that have to be there before the first one is tried, if each takes `each`, in
+/// nodes that are tried in order. Of `n` of those about one in `n / k` gives a row, so going through
+/// them finds `wanted` rows after `wanted * n / k`: less than `k` if `n` is less than
+/// `k * k / wanted`.
+fn cost(each: usize, k: usize, wanted: Option<usize>) -> usize {
+    #[cfg(test)]
+    let each = if probes::EAGER.get() { 1 } else { each };
+    let page = match wanted {
+        Some(0) if k > 0 => usize::MAX,
+        Some(w) if k > 0 => k.saturating_mul(k).div_ceil(w),
+        _ => 0,
+    };
+    k.saturating_mul(each).max(page)
 }
 
 /// The run of the values `v` for which `v op operand` can hold, if they are one.
@@ -557,43 +626,55 @@ impl<'a> Listed<'a> {
     }
 }
 
-/// Whether to look for `k` nodes, or for the nodes of `k` items, one by one and to sort what is found
-/// instead of going through `nodes` nodes. That takes four times as long for each (measured with `IN` and
-/// lists of a quarter of 40,000 and of 200,000 nodes).
-fn pays(k: usize, nodes: usize) -> bool {
-    #[cfg(test)]
-    if probes::EAGER.get() {
-        return true;
+/// The items by which `lookup`, an equality, a list or an `OR` of them, finds its nodes; `None` as in
+/// [`Listed::of`].
+fn listed<'a, G: GraphView>(
+    lookup: &Lookup<'_>,
+    cx: &Cx<'a, G>,
+    scope: &Scope<'_>,
+) -> Option<Vec<Listed<'a>>> {
+    let one = |v: V| vec![Listed::Items(vec![v].into())];
+    match (lookup.op, &lookup.operand) {
+        (_, Operand::Any(sides)) => {
+            let mut all = Vec::new();
+            for side in sides {
+                all.extend(listed(side, cx, scope)?);
+            }
+            Some(all)
+        }
+        (BinOp::In(n), Operand::Expr(e)) => Some(vec![Listed::of(cx, n, e, scope)?]),
+        (_, Operand::Expr(e)) => cx.eval(e, scope, None).ok().map(one),
+        (_, Operand::Value(v)) => Some(one(V::from_value(v))),
     }
-    k.saturating_mul(4) <= nodes
 }
 
-/// The least number of nodes that one of `lookups` leaves, with these and the lookup (as in [`Way`]);
-/// `None` if none can be made.
+/// What one of `lookups` leaves, the one for which that has the least `price`, with the lookup (as in
+/// [`Way`]); `None` if none can be made.
 /// The row must be the one with which the search starts.
 fn narrow<'a, G: GraphView>(
     lookups: &[Lookup<'_>],
     cx: &Cx<'a, G>,
     row: &Row,
     slots: &Slots,
+    price: &dyn Fn(&Narrowed<'a>) -> usize,
     trace: bool,
 ) -> Option<(Narrowed<'a>, By)> {
     let ticker = Ticker::new();
     let view = cx.view;
     let mut best: Option<(Narrowed<'a>, By)> = None;
     let take = |best: &mut Option<(Narrowed<'a>, By)>, found: Narrowed<'a>, by: By| {
-        if best.as_ref().is_none_or(|(b, _)| found.len() < b.len()) {
+        if best.as_ref().is_none_or(|(b, _)| price(&found) < price(b)) {
             *best = Some((found, by));
         }
     };
     // The runs of single lookups, which another one of the same index may cut shorter.
     let mut cuts: Vec<(Runs<'a>, By)> = Vec::new();
-    let mut lists: Vec<(&Subject, Listed<'a>, usize)> = Vec::new();
+    let mut lists: Vec<(&Subject, Vec<Listed<'a>>, usize)> = Vec::new();
     let scope = Scope::new(row, slots);
     // Nodes that would come to a check whose operand cannot be used raise the error.
     for (i, l) in lookups.iter().enumerate() {
         let operand = match (l.op, &l.operand) {
-            (BinOp::In(n), Operand::Expr(e)) => match Listed::of(cx, n, e, &scope) {
+            (BinOp::In(_), _) | (_, Operand::Any(_)) => match listed(l, cx, &scope) {
                 Some(items) => {
                     lists.push((&l.subject, items, i));
                     continue;
@@ -657,20 +738,22 @@ fn narrow<'a, G: GraphView>(
         take(&mut best, Narrowed::Runs(c), by);
     }
     // The nodes of a list are found one by one, which has to pay off compared with what is left.
-    for (subject, list, by) in lists {
-        let left = best.as_ref().map_or(view.node_count(), |(b, _)| b.len());
-        if !pays(list.len(), left) {
+    let nodes = view.node_count();
+    for (subject, items, by) in lists {
+        let left = best.as_ref().map_or(nodes, |(b, _)| price(b).min(nodes));
+        if cost(SORTED, items.iter().map(Listed::len).sum(), None) > left {
             continue;
         }
         let found = match subject {
             Subject::Id => {
-                let mut nodes: Vec<u32> = list.find(|x| {
+                let find = |x: &V| {
                     ticker.tick();
                     match x {
                         V::Str(id) => view.find(id),
                         _ => None,
                     }
-                });
+                };
+                let mut nodes: Vec<u32> = items.iter().flat_map(|l| l.find(find)).collect();
                 cancel::sort_by(&mut nodes, |&a, &b| view.node_order(a, b));
                 nodes.dedup();
                 Narrowed::Nodes(nodes)
@@ -679,10 +762,11 @@ fn narrow<'a, G: GraphView>(
                 let Some(index) = view.index(kind) else {
                     continue;
                 };
-                let mut runs: Vec<Range<usize>> = list.find(|x| {
+                let find = |x: &V| {
                     ticker.tick();
                     run_of(index, BinOp::Eq, x).filter(|run| !run.is_empty())
-                });
+                };
+                let mut runs: Vec<Range<usize>> = items.iter().flat_map(|l| l.find(find)).collect();
                 // Equal values have the same run.
                 runs.sort_unstable_by_key(|run| run.start);
                 runs.dedup();
@@ -698,42 +782,26 @@ fn narrow<'a, G: GraphView>(
     best
 }
 
-/// The nodes of `found` in ID order, unless collecting them costs more than trying all `nodes`
-/// nodes until `wanted` rows are found.
-fn collected<'a, G: GraphView>(
-    found: Narrowed<'a>,
-    view: &G,
-    nodes: usize,
-    wanted: Option<usize>,
-) -> Option<Found<'a>> {
+/// The nodes of `found` in ID order.
+fn collected<'a, G: GraphView>(found: Narrowed<'a>, view: &G) -> Found<'a> {
     let ticker = Ticker::new();
     let runs = match found {
-        Narrowed::Nodes(nodes) => return Some(Found::Nodes(nodes)),
+        Narrowed::Nodes(nodes) => return Found::Nodes(nodes),
         Narrowed::Runs(runs) => runs,
     };
-    match (&runs.runs[..], runs.single) {
-        ([], _) => return Some(Found::Nodes(Vec::new())),
-        ([run], true) => return Some(Found::Run(runs.index.nodes(run.clone()))),
-        _ => {}
+    if runs.in_order() {
+        return match &runs.runs[..] {
+            [run] => Found::Run(runs.index.nodes(run.clone())),
+            _ => Found::Nodes(Vec::new()),
+        };
     }
-    let k = runs.len();
-    if !pays(k, nodes) || !worthwhile(k, nodes, wanted) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(k);
+    let mut out = Vec::with_capacity(runs.len());
     for run in &runs.runs {
         ticker.tick();
         out.extend(runs.index.nodes(run.clone()).map(|e| view.indexed(e)));
     }
     cancel::sort_by(&mut out, |&a, &b| view.node_order(a, b));
-    Some(Found::Nodes(out))
-}
-
-/// Whether to collect `k` of `nodes` nodes at once if `wanted` rows are enough: about one in
-/// `nodes / k` nodes gives a row, so going through them finds the rows after
-/// `wanted * nodes / k`.
-fn worthwhile(k: usize, nodes: usize, wanted: Option<usize>) -> bool {
-    wanted.is_none_or(|w| k.saturating_mul(k) <= w.saturating_mul(nodes))
+    Found::Nodes(out)
 }
 
 impl<'q> Access<'q> {
@@ -778,8 +846,9 @@ impl<'q> Access<'q> {
             return None;
         }
         let nodes = cx.view.node_count();
-        let own = narrow(&self.own, cx, row, slots, why.is_some());
-        let count = own.as_ref().map_or(nodes, |(own, _)| own.len());
+        let price = |found: &Narrowed<'a>| found.cost(wanted);
+        let own = narrow(&self.own, cx, row, slots, &price, why.is_some());
+        let count = own.as_ref().map_or(nodes, |(own, _)| price(own).min(nodes));
         let back = (count > 1).then(|| {
             self.back(
                 cx,
@@ -798,13 +867,14 @@ impl<'q> Access<'q> {
             }
             None => {
                 let (own, by) = own?;
-                let Some(found) = collected(own, cx.view, nodes, wanted) else {
+                let left = own.len();
+                if price(&own) > nodes {
                     if let Some(why) = why {
-                        why.passed = Some((Way::Own(by), count));
+                        why.passed = Some((Way::Own(by), left));
                     }
                     return None;
-                };
-                (found, Way::Own(by), count)
+                }
+                (collected(own, cx.view), Way::Own(by), left)
             }
         };
         if let Some(why) = why {
@@ -833,10 +903,7 @@ impl<'q> Access<'q> {
         why: Option<&mut Choice>,
     ) -> Option<(Vec<u32>, Way)> {
         let view = cx.view;
-        let limit = match wanted {
-            None => count / 2,
-            Some(w) => (count / 2).min(w.saturating_mul(count).isqrt()),
-        };
+        let too_many = |k: usize| cost(REACHED, k, wanted) > count;
         let mut best: Option<(&Via<'q>, Narrowed<'_>, Way)> = None;
         for (i, via) in self.vias.iter().enumerate() {
             if every_trail && via.rels.iter().any(|rel| rel.hops.is_some()) {
@@ -849,10 +916,12 @@ impl<'q> Access<'q> {
                     Some(_) => (Narrowed::Nodes(Vec::new()), By::default()),
                     None => continue,
                 },
-                Target::Found(lookups) => match narrow(lookups, cx, row, slots, why.is_some()) {
-                    Some(found) => found,
-                    None => continue,
-                },
+                Target::Found(lookups) => {
+                    match narrow(lookups, cx, row, slots, &Narrowed::len, why.is_some()) {
+                        Some(found) => found,
+                        None => continue,
+                    }
+                }
             };
             if best.as_ref().is_none_or(|(_, b, _)| found.len() < b.len()) {
                 best = Some((via, found, Way::Back(i, by)));
@@ -862,7 +931,7 @@ impl<'q> Access<'q> {
         if let Some(why) = why {
             why.passed = Some((way.clone(), found.len()));
         }
-        if found.len() > limit {
+        if too_many(found.len()) {
             return None;
         }
         let mut reached: Vec<u32> = match found {
@@ -872,9 +941,9 @@ impl<'q> Access<'q> {
                 entries.map(|e| view.indexed(e)).collect()
             }
         };
-        let mut left = limit;
+        let mut looked = 0;
         for rel in via.rels.iter().rev() {
-            reached = sources(view, rel, reached, &mut left)?;
+            reached = sources(view, rel, reached, &mut looked, &too_many)?;
         }
         cancel::sort_by(&mut reached, |&a, &b| view.node_order(a, b));
         Some((reached, way))
@@ -960,11 +1029,17 @@ impl Subject {
 }
 
 impl Lookup<'_> {
-    fn is_fixed(&self) -> bool {
+    /// Whether `ok` holds for each expression with which the node is compared.
+    fn operands(&self, ok: &dyn Fn(&Expr) -> bool) -> bool {
         match &self.operand {
             Operand::Value(_) => true,
-            Operand::Expr(e) => is_fixed(e),
+            Operand::Expr(e) => ok(e),
+            Operand::Any(sides) => sides.iter().all(|l| l.operands(ok)),
         }
+    }
+
+    fn is_fixed(&self) -> bool {
+        self.operands(&is_fixed)
     }
 
     fn describe(&self, text: &Words<'_>) -> String {
@@ -973,6 +1048,14 @@ impl Lookup<'_> {
             Operand::Value(Value::Str(label)) => return format!("label {label}"),
             Operand::Value(v) => v.to_string(),
             Operand::Expr(e) => text.value(e),
+            Operand::Any(sides) if sides.len() > 5 => {
+                let first = sides[0].describe(text);
+                return format!("{first} OR ... {} conditions", sides.len());
+            }
+            Operand::Any(sides) => {
+                let sides: Vec<String> = sides.iter().map(|l| l.describe(text)).collect();
+                return sides.join(" OR ");
+            }
         };
         let subject = match &self.subject {
             Subject::Entry(Kind::Attr(key)) => format!("attribute {key}"),
@@ -1014,12 +1097,13 @@ fn chosen(lookups: &[Lookup<'_>], by: &By, text: &Words<'_>) -> String {
 }
 
 /// The nodes from which a relationship of the pattern `rel` leads to one of `ends`, each once.
-/// `None` once more than `left` relationships were looked at.
+/// `None` once `too_many` relationships were looked at.
 fn sources<G: GraphView>(
     view: &G,
     rel: &RelPat,
     ends: Vec<u32>,
-    left: &mut usize,
+    looked: &mut usize,
+    too_many: &dyn Fn(usize) -> bool,
 ) -> Option<Vec<u32>> {
     let ticker = Ticker::new();
     let dir = match rel.dir {
@@ -1047,7 +1131,10 @@ fn sources<G: GraphView>(
                 Dir::In => view.in_degree(v),
                 Dir::Both => view.degree(v),
             };
-            *left = left.checked_sub(degree)?;
+            *looked = looked.saturating_add(degree);
+            if too_many(*looked) {
+                return None;
+            }
             for (u, (tail, head)) in view.neighbors(v, dir) {
                 if type_fits(rel, view.edge_attrs(tail, head)) && seen.insert(u) {
                     next.push(u);
