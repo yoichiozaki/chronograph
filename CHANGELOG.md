@@ -1305,6 +1305,13 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Linear and integer programs, checked again**: `verify` refuses a ray that leaves the integers, for example after `set_integer`, and
   names a reduced cost of a maximum with its own sign. A program from Python is built without a text for each coefficient, which
   had made large ones slower (#936).
+- **Cypher, fourth check**: percentiles take the exact rank and interpolate exactly, and `stDev` and `stDevP` round once, at the root. A
+  condition of a `MATCH` that can raise an error waits for those before it, so `r:Paid AND 1 / a.price > 0` divides only where a
+  relationship is paid. `+0x1` is no operand of `AND`, as `-0x1` was none. `explain` names a lookup only if its operand is known by then,
+  and also the 65th (#938).
+- **Louvain and Leiden always come to an end**: with some small graphs, two moves that were equally good undid each other for ever, also with
+  the default arguments. Louvain now compares gains as NetworkX 3.7 does, and where rounding is left, a level goes on only while its
+  quality grows.
 - **Two builds side by side**: `scripts/bench_versions.py` runs a hundred operations with two builds in turn and says which became slower or
   faster, and a workflow does it on GitHub for any two commits ([how](docs/performance.md#reproduce)).
 - **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as

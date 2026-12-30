@@ -183,6 +183,20 @@ class Plans(unittest.TestCase):
             self.assertEqual((start.access, start.lookup), ("id", "id = k"))
             self.assertEqual(start.tried, 1 if run else None)
 
+    def test_only_a_condition_that_can_fail_waits_for_those_before_it(self) -> None:
+        g = cg.Graph()
+        g.add_node("b", {"x": 1})
+        for i in range(20):
+            g.add_node(f"a{i}", {"name": i, "zero": 0})
+            g.add_edge(f"a{i}", "b", 1)
+        s = g.commit()
+        text = "MATCH (a)-[r]->(b) WHERE b.x = $x AND "
+        start = cg.explain(s, text + "a.name = 3 RETURN a", {"x": 1}, run=True).steps[0].steps[0]
+        self.assertEqual((start.lookup, start.tried, start.rows), ("attribute name = 3", 1, 1))
+        self.assertEqual(cg.query(s, text + "1 / a.zero = 1 RETURN a", {"x": 2}).rows, ())
+        with self.assertRaisesRegex(cg.InvalidValueError, "division by zero"):
+            cg.query(s, text + "1 / a.zero = 1 RETURN a", {"x": 1})
+
     def test_lookup_names_beyond_64_checks(self) -> None:
         g = cg.Graph()
         for n in "ab":
@@ -237,6 +251,8 @@ class Plans(unittest.TestCase):
 
 
 class Semantics(unittest.TestCase):
+    """Regression tests of expression and result semantics."""
+
     def test_relationship_guard_precedes_division(self) -> None:
         g = cg.Graph()
         g.add_node("a", {"price": 0})
@@ -265,8 +281,6 @@ class Semantics(unittest.TestCase):
                 for number in ("0x1", "0o7", "1", "1.5"):
                     with self.assertRaisesRegex(cg.InvalidValueError, "needs a boolean"):
                         cg.query(s, f"RETURN {left} {sign}{number}")
-
-    """Regression tests of expression and result semantics."""
 
     def setUp(self) -> None:
         self.empty = cg.Graph().commit()

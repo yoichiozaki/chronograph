@@ -51,8 +51,8 @@ rows of the clauses before it, starting from one empty row.
 
 - Each `MATCH` finds every way to bind its patterns; variables shared between patterns or
   clauses join them, and `WHERE` keeps only the bindings for which the condition is `true`
-  (its conjuncts are checked from left to right, each as soon as its variables and those of
-  all earlier conjuncts are bound).
+  (its conjuncts are checked as soon as their variables are bound; one that can raise an error waits
+  for those before it, so they can guard it).
 - `OPTIONAL MATCH` matches like `MATCH`, but keeps a row for which its patterns (with its
   `WHERE`) have no match, once, with the clause's new variables `null`. A pattern that starts
   from a `null` node matches nothing.

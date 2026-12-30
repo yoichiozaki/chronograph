@@ -322,7 +322,8 @@ impl Planner<'_> {
         bound
     }
 
-    fn sure_condition(&self, c: &Condition<'_>) -> bool {
+    /// Whether checking `c` cannot raise an error.
+    pub(crate) fn sure_condition(&self, c: &Condition<'_>) -> bool {
         match c {
             Condition::True(e) => self.sure(e) == Some(Sure::Truth),
             Condition::Related(a, _, b) => self.sure(a).is_some() && self.sure(b).is_some(),
