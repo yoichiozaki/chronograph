@@ -782,7 +782,8 @@ impl<'a> TermRef<'a> {
     pub fn parse(id: &'a str) -> Result<TermRef<'a>> {
         if id.starts_with('"') {
             Term::from_node_id(id)?;
-            return Ok(TermRef::Literal(literal_ref(id)));
+            let parts = LiteralRef::split(id).expect("a literal was read");
+            return Ok(TermRef::Literal(parts));
         }
         if id.starts_with("<<(") {
             Term::from_node_id(id)?;
@@ -799,54 +800,43 @@ impl<'a> TermRef<'a> {
     }
 }
 
-/// Splits the canonical form of a literal (known to be valid).
-fn literal_ref(id: &str) -> LiteralRef<'_> {
-    let b = id.as_bytes();
-    let mut i = 1;
-    let mut escaped = false;
-    while b[i] != b'"' {
-        if b[i] == b'\\' {
-            escaped = true;
-            i += 1;
+impl<'a> LiteralRef<'a> {
+    /// Splits the canonical form of a literal, borrowing from it unless it has escapes. `None` for other
+    /// terms. Whether the rest is valid is not checked ([`TermRef::parse`] does that).
+    #[inline]
+    pub(crate) fn split(id: &'a str) -> Option<LiteralRef<'a>> {
+        let text = id.strip_prefix('"')?;
+        let mut end = text.find('"')?;
+        let escaped = text[..end].contains('\\');
+        if escaped {
+            // The quote can be an escaped one.
+            end = 0;
+            while *text.as_bytes().get(end)? != b'"' {
+                end += if text.as_bytes()[end] == b'\\' { 2 } else { 1 };
+            }
         }
-        i += 1;
-    }
-    let body = &id[1..i];
-    let lexical = if escaped {
-        Cow::Owned(unescape_canonical(body))
-    } else {
-        Cow::Borrowed(body)
-    };
-    let rest = &id[i + 1..];
-    if let Some(dt) = rest.strip_prefix("^^<") {
-        return LiteralRef {
+        let (body, rest) = (&text[..end], &text[end + 1..]);
+        let (datatype, language, direction) = if let Some(dt) = rest.strip_prefix("^^<") {
+            (dt.strip_suffix('>')?, None, None)
+        } else if let Some(tag) = rest.strip_prefix('@') {
+            match tag.split_once("--") {
+                Some((tag, dir)) => (RDF_DIR_LANG_STRING, Some(tag), BaseDirection::parse(dir)),
+                None => (RDF_LANG_STRING, Some(tag), None),
+            }
+        } else {
+            (xsd::STRING, None, None)
+        };
+        let lexical = if escaped {
+            Cow::Owned(unescape_canonical(body))
+        } else {
+            Cow::Borrowed(body)
+        };
+        Some(LiteralRef {
             lexical,
-            datatype: &dt[..dt.len() - 1],
-            language: None,
-            direction: None,
-        };
-    }
-    if let Some(tag) = rest.strip_prefix('@') {
-        return match tag.find("--") {
-            Some(k) => LiteralRef {
-                lexical,
-                datatype: RDF_DIR_LANG_STRING,
-                language: Some(&tag[..k]),
-                direction: BaseDirection::parse(&tag[k + 2..]),
-            },
-            None => LiteralRef {
-                lexical,
-                datatype: RDF_LANG_STRING,
-                language: Some(tag),
-                direction: None,
-            },
-        };
-    }
-    LiteralRef {
-        lexical,
-        datatype: xsd::STRING,
-        language: None,
-        direction: None,
+            datatype,
+            language,
+            direction,
+        })
     }
 }
 
@@ -983,6 +973,59 @@ mod tests {
                 assert_eq!(l.datatype, "http://x/dt");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn literal_node_ids_split_into_parts() {
+        let l = LiteralRef::split("\"a b\"@en-gb").unwrap();
+        assert_eq!(
+            (l.lexical.as_ref(), l.datatype, l.language),
+            ("a b", RDF_LANG_STRING, Some("en-gb"))
+        );
+        let l = LiteralRef::split("\"x\"@ar--rtl").unwrap();
+        assert_eq!((l.datatype, l.language), (RDF_DIR_LANG_STRING, Some("ar")));
+        let l = LiteralRef::split("\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>").unwrap();
+        assert_eq!((l.lexical.as_ref(), l.datatype), ("1", xsd::INTEGER));
+        let l = LiteralRef::split("\"a\\nb\\\"\"").unwrap();
+        assert_eq!((l.lexical.as_ref(), l.datatype), ("a\nb\"", xsd::STRING));
+        assert!(LiteralRef::split("http://ex/a").is_none());
+        assert!(LiteralRef::split("<<( _:b <http://p> \"1\" )>>").is_none());
+        // The parts make the same literal as the parser reads.
+        for text in [
+            "",
+            "a",
+            "é\u{10000}",
+            "a\"b",
+            "\\",
+            "\\\"",
+            "x\u{0}\u{FFFE}\n",
+            "--@^^<",
+        ] {
+            for id in [
+                Literal::string(text),
+                Literal::lang(text, "en-GB").unwrap(),
+                Literal::dir_lang(text, "ar", BaseDirection::Rtl).unwrap(),
+                Literal::typed(text, "http://x/dt").unwrap(),
+            ]
+            .map(|l| Term::from(l).to_node_id())
+            {
+                let parts = LiteralRef::split(&id).unwrap();
+                let literal = Term::from(Literal::from_ref(&parts).unwrap());
+                assert_eq!(literal, Term::from_node_id(&id).unwrap(), "{id}");
+            }
+        }
+        // What is no term has parts or none, but does not panic.
+        for bad in [
+            "\"",
+            "\"a",
+            "\"a\\",
+            "\"a\\\"",
+            "\"\\é",
+            "\"a\"^^<",
+            "\"a\"^^<http://x",
+        ] {
+            assert!(LiteralRef::split(bad).is_none(), "{bad}");
         }
     }
 

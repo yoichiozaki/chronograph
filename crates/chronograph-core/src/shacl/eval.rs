@@ -14,61 +14,8 @@ use super::shapes::{
 use super::vocab::*;
 use crate::error::Error;
 use crate::rdf::blank::Shared;
-use crate::rdf::{RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef, xsd};
+use crate::rdf::{LiteralRef, RDF_TYPE, xsd};
 use crate::sparql::prebound::Runner;
-
-/// The parts of a literal node ID.
-pub(crate) struct Lit<'a> {
-    pub(crate) lexical: Cow<'a, str>,
-    pub(crate) datatype: &'a str,
-    pub(crate) language: Option<&'a str>,
-}
-
-/// Splits the canonical form of a literal node ID (`None` for other terms).
-pub(crate) fn literal(id: &str) -> Option<Lit<'_>> {
-    if !id.starts_with('"') {
-        return None;
-    }
-    if id.contains('\\') {
-        return match TermRef::parse(id).ok()? {
-            TermRef::Literal(l) => Some(Lit {
-                lexical: l.lexical,
-                datatype: l.datatype,
-                language: l.language,
-            }),
-            _ => None,
-        };
-    }
-    let end = id[1..].find('"')? + 1;
-    let lexical = Cow::Borrowed(&id[1..end]);
-    let rest = &id[end + 1..];
-    if let Some(dt) = rest.strip_prefix("^^<") {
-        return Some(Lit {
-            lexical,
-            datatype: dt.strip_suffix('>')?,
-            language: None,
-        });
-    }
-    if let Some(tag) = rest.strip_prefix('@') {
-        return Some(match tag.split_once("--") {
-            Some((lang, _)) => Lit {
-                lexical,
-                datatype: RDF_DIR_LANG_STRING,
-                language: Some(lang),
-            },
-            None => Lit {
-                lexical,
-                datatype: RDF_LANG_STRING,
-                language: Some(tag),
-            },
-        });
-    }
-    Some(Lit {
-        lexical,
-        datatype: xsd::STRING,
-        language: None,
-    })
-}
 
 /// The node kind bit of a node ID (0 for triple terms, which SHACL 1.0 does not know).
 pub(crate) fn kind(id: &str) -> u8 {
@@ -87,13 +34,13 @@ pub(crate) fn kind(id: &str) -> u8 {
 fn string_of(id: &str) -> Option<Cow<'_, str>> {
     match kind(id) {
         KIND_IRI => Some(Cow::Borrowed(id)),
-        KIND_LITERAL => literal(id).map(|l| l.lexical),
+        KIND_LITERAL => LiteralRef::split(id).map(|l| l.lexical),
         _ => None,
     }
 }
 
 fn value_of(id: &str) -> Option<xsd::Value> {
-    let l = literal(id)?;
+    let l = LiteralRef::split(id)?;
     xsd::parse(&l.lexical, l.datatype)?.ok()
 }
 
@@ -600,7 +547,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             }
             Constraint::Datatype(d) => {
                 for v in values {
-                    let ok = literal(v).is_some_and(|l| {
+                    let ok = LiteralRef::split(v).is_some_and(|l| {
                         l.datatype == &**d && (l.language.is_some() || well_formed(&l.lexical, d))
                     });
                     if !ok {
@@ -670,7 +617,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             }
             Constraint::LanguageIn(ranges) => {
                 for v in values {
-                    let ok = literal(v)
+                    let ok = LiteralRef::split(v)
                         .and_then(|l| l.language)
                         .is_some_and(|tag| ranges.iter().any(|r| lang_matches(tag, r)));
                     if !ok {
@@ -681,7 +628,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             Constraint::UniqueLang => {
                 let mut tags: BTreeMap<&str, usize> = BTreeMap::new();
                 for v in values {
-                    if let Some(tag) = literal(v).and_then(|l| l.language)
+                    if let Some(tag) = LiteralRef::split(v).and_then(|l| l.language)
                         && !tag.is_empty()
                     {
                         *tags.entry(tag).or_default() += 1;
@@ -799,19 +746,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn literal_node_ids_split_into_parts() {
-        let l = literal("\"a b\"@en-gb").unwrap();
-        assert_eq!(
-            (l.lexical.as_ref(), l.datatype, l.language),
-            ("a b", RDF_LANG_STRING, Some("en-gb"))
-        );
-        let l = literal("\"x\"@ar--rtl").unwrap();
-        assert_eq!((l.datatype, l.language), (RDF_DIR_LANG_STRING, Some("ar")));
-        let l = literal("\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>").unwrap();
-        assert_eq!((l.lexical.as_ref(), l.datatype), ("1", xsd::INTEGER));
-        let l = literal("\"a\\nb\\\"\"").unwrap();
-        assert_eq!((l.lexical.as_ref(), l.datatype), ("a\nb\"", xsd::STRING));
-        assert!(literal("http://ex/a").is_none());
+    fn language_tags_match_ranges() {
         assert!(lang_matches("en-us", "en") && lang_matches("en", "*"));
         assert!(!lang_matches("eng", "en") && !lang_matches("", "*"));
     }

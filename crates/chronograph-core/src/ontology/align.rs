@@ -10,7 +10,9 @@ use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::rdf::vocab::{RDFS, RDFS_DOMAIN, RDFS_RANGE, RDFS_SUBPROPERTY_OF};
-use crate::rdf::{Graphs, RDF, RDF_FIRST, RDF_NIL, RDF_REST, RdfQuad, RdfView, TermRef, iri, xsd};
+use crate::rdf::{
+    Graphs, LiteralRef, RDF, RDF_FIRST, RDF_NIL, RDF_REST, RdfQuad, RdfView, iri, xsd,
+};
 
 use super::{
     OWL, OWL_EQUIVALENT_CLASS, OWL_EQUIVALENT_PROPERTY, RDF_TYPE, RDFS_LABEL, RDFS_SUBCLASS_OF,
@@ -485,10 +487,7 @@ fn local_name(iri: &str) -> &str {
 
 /// The lexical form of a literal node ID.
 fn lexical(id: &str) -> Option<String> {
-    match TermRef::parse(id) {
-        Ok(TermRef::Literal(l)) => Some(l.lexical.into_owned()),
-        _ => None,
-    }
+    LiteralRef::split(id).map(|l| l.lexical.into_owned())
 }
 
 /// The `rdf:first` and `rdf:rest` values of a list cell.

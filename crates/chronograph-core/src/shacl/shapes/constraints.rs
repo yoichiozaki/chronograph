@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use super::{
     Bound, Compiler, Constraint, KIND_BLANK, KIND_IRI, KIND_LITERAL, ShapeId, invalid, iri,
-    is_resource, literal_parts,
+    is_resource,
 };
 use crate::error::{Error, Result};
-use crate::rdf::xsd;
+use crate::rdf::{LiteralRef, xsd};
 use crate::regex::Regex;
 use crate::shacl::path::{Step, read_list};
 use crate::shacl::vocab::*;
@@ -21,9 +21,9 @@ fn count(node: &str, param: &str, value: &str) -> Result<u64> {
             format!("the value {value} of <{param}> is not a non-negative integer (xsd:integer)"),
         )
     };
-    let (lexical, datatype) = literal_parts(value).ok_or_else(bad)?;
-    match xsd::parse(&lexical, &datatype) {
-        Some(Ok(xsd::Value::Integer(d))) if !d.is_negative() && datatype == xsd::INTEGER => {
+    let l = LiteralRef::split(value).ok_or_else(bad)?;
+    match xsd::parse(&l.lexical, l.datatype) {
+        Some(Ok(xsd::Value::Integer(d))) if !d.is_negative() && l.datatype == xsd::INTEGER => {
             Ok(d.canonical().parse::<u64>().unwrap_or(u64::MAX))
         }
         _ => Err(bad()),
@@ -40,16 +40,16 @@ fn boolean(node: &str, param: &str, value: &str) -> Result<bool> {
             format!("the value {value} of <{param}> is not a boolean"),
         )
     };
-    let (lexical, datatype) = literal_parts(value).ok_or_else(bad)?;
-    match xsd::parse(&lexical, &datatype) {
-        Some(Ok(xsd::Value::Boolean(_))) => Ok(lexical == "true"),
+    let l = LiteralRef::split(value).ok_or_else(bad)?;
+    match xsd::parse(&l.lexical, l.datatype) {
+        Some(Ok(xsd::Value::Boolean(_))) => Ok(l.lexical == "true"),
         _ => Err(bad()),
     }
 }
 
 fn string(node: &str, param: &str, value: &str) -> Result<String> {
-    match literal_parts(value) {
-        Some((lexical, datatype)) if datatype == xsd::STRING => Ok(lexical),
+    match LiteralRef::split(value) {
+        Some(l) if l.datatype == xsd::STRING => Ok(l.lexical.into_owned()),
         _ => Err(invalid(
             node,
             format!("the value {value} of <{param}> is not a string"),
@@ -71,13 +71,13 @@ fn node_kind(node: &str, value: &str) -> Result<u8> {
 }
 
 fn bound(node: &str, param: &str, literal: Arc<str>) -> Result<Bound> {
-    let Some((lexical, datatype)) = literal_parts(&literal) else {
+    let Some(l) = LiteralRef::split(&literal) else {
         return Err(invalid(
             node,
             format!("the value {literal} of <{param}> is not a literal"),
         ));
     };
-    let value = xsd::parse(&lexical, &datatype).and_then(|r| r.ok());
+    let value = xsd::parse(&l.lexical, l.datatype).and_then(|r| r.ok());
     Ok(Bound { literal, value })
 }
 
