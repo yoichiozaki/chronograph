@@ -1343,6 +1343,22 @@ Versioned knowledge graphs, live queries and exact optimization
   `--timestamp`; `export` takes a commit, `compact` has `--keep-last`, `log` has `--after`, and `clone`, `push`, `fetch`, `pull` and `repair`
   have `--timeout`. `Repository.log(after=)` goes on behind a commit. A failed `clone` leaves no empty repository, and three messages say what
   has happened. A merge of JSON-LD says once whose text it has kept of what has no meaning in RDF (#954).
+- **Cypher takes the short way more often**: a relationship between two nodes that are both bound is looked up, so importing
+  relationships of one node with `MERGE (a)-[:R]->(b)` no longer takes quadratic time (15 seconds for 8,000 in a browser). A shortest path is put
+  together only for an end that fits. `n.x = 1 OR n.x = 2` is one lookup, a range that does not pay no longer hides a label that
+  does, thousands of clauses with names are planned in linear time, and the first page of a new version does not sort its nodes. New are
+  `COUNT { pattern }`, `"$name"` as the key of a parameter, and `explain` for statements that change a graph (#960).
+- **Standing queries follow what matters only**: a change that no pattern can bind costs nothing, a second pattern that leads to a node of the
+  first is entered from the change, and named paths are maintained. Queries that are evaluated from scratch, in Cypher and in
+  SPARQL, keep their result while nothing changes that they read. A standing query whose matches never end is evaluated like a query
+  after a million units of work. Errors of a `timeline` or a history name the version, and `stats["work"]` no longer depends
+  on what else was asked. The histories of Datalog, reasoners and shapes have `policy="dynamic"` by default, and `datalog_history` takes a
+  pattern; in Rust that is a new argument of `datalog_history_with` (#959).
+- **Plans that know sizes**: the index of predicates, with which SPARQL begins, follows the versions of a lineage, so the first query on a new
+  version of 60,000 triples takes 0.02 instead of 8 milliseconds. A standing query keeps its order of joins until it is twice as bad as the
+  best one. Datalog looks up the smallest relation first, and `datalog_explain` shows how each rule is evaluated
+  ([guide](docs/slow-queries.md#the-rules-of-a-datalog-program), #961).
+- **JSON-LD** is read faster, with fewer copies of contexts, keywords and strings.
 - **`https://` for repositories**: `RemoteRepository` and the commands take `https://` URLs, so a server behind a proxy with TLS can be
   reached without a tunnel. In Python the connection is one of the `ssl` module, which checks the certificate and the name before
   anything is sent (`context=`, and `--ca-file FILE` for an authority of your own). In Rust, `RemoteRepository::with_connector` takes the

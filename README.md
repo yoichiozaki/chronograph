@@ -264,7 +264,7 @@ deletion that detaches most of the graph costs 12% more than a rebuild under the
 (and deletions gain nothing under the default policy), updates that visit many nodes became slower
 with the 0.4.0 storage layout (core numbers by 6–53%), a fresh Dijkstra over the persistent structure is about 1.5× slower than over plain
 arrays (cheap branching roughly offsets that per scenario), and ingesting a directed graph costs
-8–12× more than building adjacency arrays (16–17× at 1M vertices) — recovered after 5–11 what-if
+8–12× more than building adjacency arrays (14–34× at 1M vertices) — recovered after 5–11 what-if
 scenarios. Through Python, one branch-edit-query cycle took 0.15 ms incrementally and 10.3 ms with a
 fresh index, against 443 ms for NetworkX copy + Dijkstra on the same plans. The 0.3 analytics
 indexes on the same graph size with 30-edit branches: triangles 177–957× and core numbers

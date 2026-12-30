@@ -4097,3 +4097,19 @@ order.
      - **Only a judgment refuses.** A `ValueError` or an error of the library about the graph is one, and its text goes to the client. Everything else that
        a check raises is a mistake of the server's owner: the ref stays, the text stays on the server, and the client learns
        only that the check failed.
+137. **Queries look only where an answer can be, fifth part (0.5, #959, #960, #961).**
+     - **A lookup is chosen by what it takes, not by what it leaves.** The nodes of a label come in the order of their IDs, those of a range have
+       to be sorted. One function says what each lookup costs, and what does not pay is no candidate.
+     - **A lookup never hides an error.** `MATCH (h)-[:R {x: 1 / 0}]->(n)` fails if `h` has any relationship of this type. So the edge between two
+       bound nodes is looked up only if no property of the pattern can fail, and the end of a shortest path is asked first only if
+       that changes no error.
+     - **The index of SPARQL belongs to the versions, like those of Cypher.** Decision 70 refused indexes that every edit pays for. This one is made by
+       the first query that needs it, and moved on by the first query on a later version; edits do not know of it.
+     - **A standing query keeps its joins until they are twice as bad**, because a new order opens the whole input again, and two relations of
+       about the same size would change places for ever. Where the order of the rows shows it (pages, `DISTINCT`, groups), it still
+       turns with the ordinary plan, since the rows have to be those of a fresh query.
+     - **Datalog plans twice:** first by the bound columns, which says whether a rule can be evaluated at all, and then by the sizes of what is there. Updates
+       keep the plans of the last full evaluation, so their work stays the same whoever asks. `max_work` and `stats["work"]` are exact for a
+       version of the library, and can change with the next one.
+     - **Histories have the dynamic policy.** The conservative one is there for an index that somebody keeps, whose updates never cost more than a
+       rebuild. Nobody keeps the index of a history, and the answer is the same.
