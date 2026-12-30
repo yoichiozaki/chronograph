@@ -552,6 +552,17 @@ fn answer(s: &Snapshot, text: &str, params: &Params) -> String {
     }
 }
 
+/// What a standing query gives, or its error.
+fn standing_answer(s: &Snapshot, text: &str, params: &Params) -> String {
+    match StandingQuery::build(s, text, params) {
+        Ok(q) => {
+            let r = q.result();
+            format!("{:?} {:?}", r.columns, r.rows)
+        }
+        Err(e) => format!("{e:?}"),
+    }
+}
+
 fn cases(default: u64) -> u64 {
     let cases = std::env::var("CHRONOGRAPH_LOOKUP_CASES").ok();
     let default = default / ONE_IN as u64;
@@ -588,6 +599,9 @@ fn queries_with_lookups_answer_like_scans() {
             for (way, answer) in WAYS[1..].iter().zip(answers) {
                 assert_eq!(answer, expected, "seed {seed}, {way:?}: {text}");
             }
+            // A standing query has the same lookups, and reads the graph in another way.
+            let standing = WAYS[2].run(|| standing_answer(&versions[2], &text, &params));
+            assert_eq!(standing, expected, "seed {seed}, a standing query: {text}");
             if expected.starts_with('[') {
                 rows += usize::from(!expected.ends_with(" []"));
             } else {

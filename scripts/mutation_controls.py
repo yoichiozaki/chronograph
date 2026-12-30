@@ -172,6 +172,8 @@ RDF_RDFXML = "crates/chronograph-core/src/rdf/rdfxml.rs"
 STANDING = "crates/chronograph-core/src/query/standing/search.rs"
 STANDING_API = "crates/chronograph-core/src/query/standing/mod.rs"
 STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
+STANDING_SHAPE = "crates/chronograph-core/src/query/standing/shape.rs"
+STANDING_VIEW = "crates/chronograph-core/src/query/standing/view.rs"
 SHACL_API = "crates/chronograph-core/src/shacl/mod.rs"
 SHACL_SHAPES = "crates/chronograph-core/src/shacl/shapes.rs"
 SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
@@ -834,8 +836,8 @@ MUTATIONS = [
     Mutation(
         "every read of an answer gets the whole waiting time (a server that trickles holds its client)",
         REMOTE_PACED,
-        "        let left = self.left()?;\n        let bytes = if cancel::watched() {\n",
-        "        let left = self.wait;\n        let bytes = if cancel::watched() {\n",
+        "        let left = self.left()?;\n        self.connection.set_wait(left)?;\n",
+        "        let left = self.wait;\n        self.connection.set_wait(left)?;\n",
         "servers_that_stall_are_given_up",
         target="remote",
     ),
@@ -1575,8 +1577,8 @@ MUTATIONS = [
     Mutation(
         "a standing query's edge seeds may start at a changed node (a new node and its edge count twice)",
         STANDING,
-        "            if self.changed.node(cur) {\n                return Ok(());",
-        "            if false && self.changed.node(cur) {\n                return Ok(());",
+        "            if self.changed.node(cur) || !self",
+        "            if false && self.changed.node(cur) || !self",
         "standing_a_new_node_and_its_edges_count_once",
     ),
     Mutation(
@@ -1585,6 +1587,30 @@ MUTATIONS = [
         "        _ => vec![edge, back],",
         "        _ => vec![edge],",
         "standing_undirected_edges_seed_both_orientations",
+    ),
+    Mutation(
+        "a standing query takes the end of an undirected edge that came first for its start",
+        STANDING_VIEW,
+        "self.edge_weight(tail, head).map(|_| self.edge(tail, head))",
+        "self.edge_weight(tail, head).map(|_| self.key(tail, head))",
+        "the_relationships_of_an_undirected_graph_have_one_orientation",
+        target="standing_queries",
+    ),
+    Mutation(
+        "a new edge makes a standing query look at all edges of a hub that lacks the label",
+        STANDING,
+        " || !self.labels_fit(rel.src, cur) {",
+        " || false && !self.labels_fit(rel.src, cur) {",
+        "a_new_relationship_at_a_hub_without_the_label_costs_little",
+        target="standing_queries",
+    ),
+    Mutation(
+        "a subquery behind a projection takes a name for what it was before",
+        STANDING_SHAPE,
+        "                        outer: &outer,\n                        rows: &scope,",
+        "                        outer: &visible,\n                        rows: &scope,",
+        "attributes_are_read_of_the_kind_of_element_that_a_name_stands_for",
+        target="standing_queries",
     ),
     Mutation(
         "clauses that a changed element is not connected to may bind other changed ones before it",
@@ -2055,6 +2081,14 @@ MUTATIONS = [
         "for (k, _) in l.probes.with(&hit.pattern) {",
         "for (k, _) in l.probes.with(&hit.pattern).filter(|_| i == 0) {",
         "a_batch_can_change_both_sides_of_a_join",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a kept answer over a merge of graphs overlooks a graph with the label of a blank node",
+        f"{LIVE_SPARQL}/depends.rs",
+        "                    if relabels(g)\n",
+        "                    if check_label(g).is_err()\n",
+        "a_graph_with_the_label_of_a_merged_blank_node_changes_that_label",
         target="standing_sparql",
     ),
     Mutation(

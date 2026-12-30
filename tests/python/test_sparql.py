@@ -725,6 +725,19 @@ class Queries(unittest.TestCase):
         self.assertEqual(ignored.rows, (("urn:b", None), ("urn:c", None)))
         with self.assertRaises(KeyboardInterrupt):
             sparql.query(near, silent, service=failing(KeyboardInterrupt()))
+
+        # Python handles signals in str(), too, so that can raise anything.
+        class Unreadable(Exception):
+            def __init__(self, error: BaseException) -> None:
+                self.error = error
+
+            def __str__(self) -> str:
+                raise self.error
+
+        with self.assertRaises(KeyboardInterrupt):
+            sparql.query(near, silent, service=failing(Unreadable(KeyboardInterrupt())))
+        ignored = _solutions(sparql.query(near, silent, service=failing(Unreadable(OwnError()))))
+        self.assertEqual(ignored.rows, (("urn:b", None), ("urn:c", None)))
         with self.assertRaisesRegex(TypeError, "service must return Solutions, not int"):
             sparql.query(near, silent, service=lambda *_: 1)  # type: ignore[arg-type]
         with self.assertRaisesRegex(TypeError, "service must be callable, not str"):

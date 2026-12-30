@@ -2946,14 +2946,19 @@ fn a_parameter_is_named_with_its_sign_or_without() {
     let standing = build(&signed);
     assert_eq!(standing.params(), &bare);
     assert!(standing.changes(&build(&bare)).unwrap().added.is_empty());
-    let message = "parameter $a is bound twice";
-    for e in [
-        query(&snap, text, &twice).unwrap_err(),
-        execute(&mut snap.branch(), text, &twice).unwrap_err(),
-        explain(&snap, text, &twice).unwrap_err(),
-        StandingQuery::build(&snap, text, &twice).unwrap_err(),
+    // With two signs, the names of a standing query would mean something else when they are given again.
+    for (wrong, message) in [
+        (twice, "parameter $a is bound twice"),
+        (of(&["$$a", "a", "b"]), "$$a is not the name of a parameter"),
     ] {
-        assert!(e.to_string().contains(message), "{e}");
+        for e in [
+            query(&snap, text, &wrong).unwrap_err(),
+            execute(&mut snap.branch(), text, &wrong).unwrap_err(),
+            explain(&snap, text, &wrong).unwrap_err(),
+            StandingQuery::build(&snap, text, &wrong).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains(message), "{e}");
+        }
     }
 }
 

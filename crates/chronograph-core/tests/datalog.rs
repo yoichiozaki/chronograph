@@ -3685,3 +3685,24 @@ fn a_plan_says_how_every_rule_is_evaluated() {
     let e = datalog_explain(&s, "p(X) :- q(X).", options, false).unwrap_err();
     assert!(matches!(e, Error::QuerySyntax { position: 8, .. }), "{e}");
 }
+
+/// A plan writes every rule in one line: its strings as they are, and without its comments.
+#[test]
+fn the_text_of_a_plan_keeps_strings_and_leaves_comments_out() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let program = "reach(X, Y) :- /* from\n here */ edge(X, Y).\n\
+                   reach(X, Z) :-\n    reach(X, Y), // the first part\n    edge(Y, Z).\n\
+                   note(X) :- attr(X, \"a   b // c\", 1).";
+    let plan = datalog_explain(&g.commit(""), program, DatalogOptions::new(), false).unwrap();
+    let text = plan.to_string();
+    let mut rules: Vec<&str> = text.lines().filter(|line| line.contains(":-")).collect();
+    rules.sort_unstable();
+    let expected = [
+        "note(X) :- attr(X, \"a   b // c\", 1).",
+        "reach(X, Y) :- edge(X, Y).",
+        "reach(X, Z) :- reach(X, Y), edge(Y, Z).",
+    ];
+    assert_eq!(rules, expected);
+}

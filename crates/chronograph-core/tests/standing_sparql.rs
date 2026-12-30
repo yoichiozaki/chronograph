@@ -676,6 +676,27 @@ fn a_merge_relabels_only_when_blank_nodes_are_shared() {
     assert_eq!(split.result(), fresh(&next, text));
 }
 
+/// The blank nodes that graphs share get labels in a merge that nothing else has, also not a graph.
+#[test]
+fn a_graph_with_the_label_of_a_merged_blank_node_changes_that_label() {
+    let base = graph("<urn:g> { _:b <urn:p> 1 } <urn:h> { _:b <urn:p> 2 }");
+    let text = "SELECT * FROM <urn:g> FROM <urn:h> WHERE { ?s <urn:p> ?v }";
+    let before = live(&base, text);
+    let label = occurrences(&before.result())[0][0].clone().unwrap();
+    let mut g = base.branch();
+    g.add_nodes(["urn:a", "urn:c"]).unwrap();
+    let key = format!("urn:other {label}");
+    let none: [(&str, Value); 0] = [];
+    g.add_parallel_edge("urn:a", "urn:c", Some(&key), 1, none)
+        .unwrap();
+    let named = before.at(&g.commit("named")).unwrap();
+    assert_eq!(named.result(), fresh(named.snapshot(), text));
+    assert_ne!(named.result(), before.result());
+    g.remove_parallel_edge("urn:a", "urn:c", &key).unwrap();
+    let gone = named.at(&g.commit("gone")).unwrap();
+    assert_eq!(gone.result(), before.result());
+}
+
 #[test]
 fn changes_of_a_member_reach_only_its_group() {
     let mut doc = String::new();

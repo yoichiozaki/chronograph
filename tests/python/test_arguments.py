@@ -1007,15 +1007,21 @@ class Arguments(unittest.TestCase):
                 return type("Raising", (base,), dict.fromkeys(methods, fail))()
 
             container = ("__getitem__", "__iter__", "__len__")
+
+            def nameless(base: type) -> Any:
+                """Fails when an abstract class looks at it, as it does if a signal arrives just then."""
+                methods = dict.fromkeys((*container, "items", "keys"), fail)
+                return type("Nameless", (base,), {**methods, "__class__": property(fail)})()
+
             # Python itself replaces a TypeError of two methods: pathlib since 3.12, dict since 3.14.
             replaced = kind is TypeError
             arguments: dict[str, list[Any]] = {
                 "SupportsIndex": [raising("__index__")],
                 "FloatInput": [raising("__float__"), raising("__index__")],
                 "ExactNumber": [type("Raising", (), {"numerator": property(fail)})()],
-                "Mapping": [raising(*container, "items", "keys", base=Mapping)],
+                "Mapping": [raising(*container, "items", "keys", base=Mapping), nameless(Mapping)],
                 "Iterable": [raising("__iter__")],
-                "Sequence": [raising(*container, base=Sequence)],
+                "Sequence": [raising(*container, base=Sequence), nameless(Sequence)],
                 "Callable": [raising("__call__")],
                 "Hashable": [] if replaced else [raising("__hash__")],
                 "PathLike": [] if replaced else [raising("__fspath__")],

@@ -125,7 +125,7 @@ impl QueryGen {
         let var = if !self.rng.chance(if hops.is_empty() { 60 } else { 40 }) {
             String::new()
         } else if hops.is_empty() {
-            if self.rng.chance(4)
+            if self.rng.chance(8)
                 && let Some(r) = self.rel_var()
             {
                 // The same relationship again.
@@ -249,6 +249,26 @@ impl QueryGen {
             }
             (15, Some(n), ..) => format!("id({n}) IN $ids"),
             _ => "true".to_string(),
+        }
+    }
+
+    /// A subquery on its own, whose variable can have the name of one from before a projection, as what that
+    /// was or as something else.
+    fn subquery(&mut self, old: &[String]) -> String {
+        let name = if !old.is_empty() && self.rng.chance(80) {
+            old[self.rng.below(old.len() as u64) as usize].clone()
+        } else {
+            self.fresh("s")
+        };
+        let inside = match self.rng.below(4) {
+            0 => format!("({name}) WHERE {name}.k = 1"),
+            1 => format!("({name}) WHERE {name}:A"),
+            2 => format!("()-[{name}]->() WHERE {name}:T"),
+            _ => format!("()-[{name}]-() WHERE {name}.type = 'T'"),
+        };
+        match self.rng.below(2) {
+            0 => format!("EXISTS {{ MATCH {inside} }}"),
+            _ => format!("COUNT {{ MATCH {inside} }} > 1"),
         }
     }
 
@@ -545,7 +565,9 @@ impl QueryGen {
             lists,
             ..after
         };
-        let filter = if self.rng.chance(35) {
+        let filter = if (aggregating || distinct) && self.rng.chance(12) {
+            format!(" WHERE {}", self.subquery(&old))
+        } else if self.rng.chance(35) {
             format!(" WHERE {}", self.condition())
         } else {
             String::new()
@@ -984,7 +1006,8 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
     } else {
         Graph::undirected()
     };
-    for i in 0..5 {
+    // (Not in the order of their IDs.)
+    for i in [3, 0, 4, 1, 2] {
         g.add_node(&node(i)).unwrap();
     }
     for i in 0..5u8 {
@@ -1595,6 +1618,44 @@ fn changes_that_no_step_can_bind_cost_nothing() {
             moved.text()
         );
         assert!(st.changed_nodes + st.changed_edges > 0);
+    }
+}
+
+/// A new relationship is not worth a look at all the others of its node if the node lacks the label that the
+/// pattern asks for there.
+#[test]
+fn a_new_relationship_at_a_hub_without_the_label_costs_little() {
+    let sells = |g: &mut Graph, a: &str, b: &str| {
+        g.add_edge(a, b, 1).unwrap();
+        g.set_edge_attr(a, b, "type", "SELLS").unwrap();
+    };
+    let town = |n: usize| {
+        let mut g = people(n);
+        g.add_node_with_attrs("Uji", [("label", Value::from("Village"))])
+            .unwrap();
+        g.add_nodes(["tea", "gifts"]).unwrap();
+        g.add_edge("p1", "Uji", 1).unwrap();
+        g.set_edge_attr("p1", "Uji", "type", "LIVES_IN").unwrap();
+        g
+    };
+    for (text, forwards) in [
+        (
+            "MATCH (p:Person)-[:LIVES_IN]->(v:Village)-[:SELLS]->(x) RETURN p, x",
+            true,
+        ),
+        (
+            "MATCH (v:Village)<-[:LIVES_IN]-(p:Person) MATCH (x)-[:SELLS]->(v) RETURN p, x",
+            false,
+        ),
+    ] {
+        let sell = |place, x| {
+            let (a, b) = if forwards { (place, x) } else { (x, place) };
+            move |g: &mut Graph| sells(g, a, b)
+        };
+        let work = [100, 1000].map(|n| updated(town(n), text, sell("Kyoto", "gifts")).stats().work);
+        assert!(work[0] == work[1] && work[0] < 10, "{text}: {work:?}");
+        let found = updated(town(100), text, sell("Uji", "tea"));
+        assert_eq!(rows(&found), strs(&[&["p1", "tea"]]));
     }
 }
 
@@ -2684,6 +2745,37 @@ fn regression_a_match_moving_between_groups_keeps_both_rows_right() {
     assert_eq!(next.stats().affected_groups, 4);
 }
 
+/// A relationship of an undirected graph is one value, however a lookup gets to it. Here, the IDs are not in the
+/// order in which the nodes came.
+#[test]
+fn the_relationships_of_an_undirected_graph_have_one_orientation() {
+    let mut g = Graph::undirected();
+    g.add_node("z").unwrap();
+    for i in 0..70 {
+        let n = format!("n{i:02}");
+        g.add_node(&n).unwrap();
+        g.add_edge("z", &n, 1).unwrap();
+        g.set_edge_attr("z", &n, "type", "KNOWS").unwrap();
+    }
+    g.set_edge_attr("z", "n07", "type", "RARE").unwrap();
+    let hub = g.commit("hub");
+    g.set_edge_attr("z", "n09", "type", "RARE").unwrap();
+    g.remove_edge("z", "n08").unwrap();
+    let next = g.commit("next");
+    for text in [
+        "MATCH (a)-[r:RARE]-(b) RETURN a, r, b",
+        "MATCH (a)-[r:RARE]-(b) RETURN id(startNode(r)), id(endNode(r))",
+        "MATCH (a)-[:RARE]-(b)-[:RARE]-(c) RETURN a, b, c",
+        "MATCH (a)-[r:RARE]-(b) MATCH (b)-[r]-(c) RETURN a, b, c",
+        "MATCH (a)-[r]-(b) MATCH (c)-[r]-(d) RETURN a, b, c, d",
+        "MATCH (a)-[r:RARE]-(b) WITH r MATCH (c)-[r]-(d) RETURN c, d",
+    ] {
+        let sq = standing(&hub, text, UpdatePolicy::Dynamic);
+        assert_fresh(&sq);
+        assert_fresh(&sq.at(&next).unwrap());
+    }
+}
+
 #[test]
 fn both_directions_and_self_loops_keep_the_order_of_a_fresh_query() {
     for directed in [true, false] {
@@ -2894,6 +2986,34 @@ fn attributes_are_read_of_the_kind_of_element_that_a_name_stands_for() {
             "MATCH (n)-[r]->() RETURN type(r) AS n, count(*) ORDER BY sum(n.x)",
             true,
             false,
+        ),
+        // Behind a projection that groups or is DISTINCT, a subquery can use a name again.
+        (
+            "MATCH (n) WITH count(*) AS c WHERE EXISTS { MATCH ()-[n]->() WHERE n.x = 3 } RETURN c",
+            false,
+            true,
+        ),
+        (
+            "WITH 1 AS n WITH DISTINCT 2 AS c WHERE EXISTS { MATCH (n) WHERE n.x = 3 } RETURN c",
+            true,
+            false,
+        ),
+        (
+            "MATCH ()-[n*1..1]->() RETURN DISTINCT 2 AS c \
+             ORDER BY c + COUNT { MATCH ()-[n]->() WHERE n.x = 3 }",
+            false,
+            true,
+        ),
+        (
+            "MATCH (n) WITH n, 1 AS m WHERE EXISTS { MATCH (n)-[r]->() WHERE n.x = 3 } RETURN m",
+            true,
+            false,
+        ),
+        (
+            "MATCH ()-[r]->() WITH DISTINCT r AS n WHERE EXISTS { MATCH ()-[r]->() WHERE r.x = 3 } \
+             RETURN n",
+            false,
+            true,
         ),
         // Nothing says what these are.
         ("UNWIND [$p, null] AS v RETURN [v][1].x", true, true),
