@@ -400,6 +400,12 @@ fn logical(e: &Expr) -> Option<&'static str> {
 /// The type of `e`, if that is a number, a string, a list or a map as it stands there.
 fn literal_kind(e: &Expr) -> Option<&'static str> {
     match e {
+        Expr::Pos(x) | Expr::Neg(x) => match &**x {
+            Expr::Lit(Value::Int(_) | Value::Float(_)) | Expr::Pos(_) | Expr::Neg(_) => {
+                literal_kind(x)
+            }
+            _ => None,
+        },
         Expr::Lit(Value::Bool(_)) => None,
         Expr::Lit(value) => Some(V::from_value(value).type_name()),
         Expr::List(_) => Some("list"),

@@ -987,9 +987,9 @@ impl<'q> Planner<'q, '_> {
             self.check_where(filter, seg, visible)?;
             let mut conditions = Vec::new();
             conjuncts(filter, &mut conditions);
+            // A later check must wait for every earlier guard, even if it reads fewer slots.
+            let mut ready: Option<usize> = None;
             for condition in conditions {
-                // Each is checked right after the step that binds the last of its variables.
-                let mut ready: Option<usize> = None;
                 let mut read = |v: &str| {
                     if let Some(new) = layout.slots[v].checked_sub(bound) {
                         ready = ready.max(Some(binding_step[new]));

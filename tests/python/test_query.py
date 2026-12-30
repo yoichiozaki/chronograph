@@ -207,6 +207,35 @@ class Plans(unittest.TestCase):
 
 
 class Semantics(unittest.TestCase):
+    def test_relationship_guard_precedes_division(self) -> None:
+        g = cg.Graph()
+        g.add_node("a", {"price": 0})
+        g.add_node("b")
+        g.add_edge("a", "b", 1, {"type": "Free"})
+        free = g.commit()
+        g.set_edge_attr("a", "b", "type", "Paid")
+        paid = g.commit()
+        guard = "r:Paid AND 1/a.price > 0"
+        for condition in (guard, f"({guard}) OR false"):
+            text = f"MATCH (a)-[r]->() WHERE {condition} RETURN a"
+            self.assertEqual(cg.query(free, text).rows, ())
+            standing = cg.standing_query(free, text)
+            self.assertEqual(standing.result.rows, ())
+            self.assertFalse(cg.query_history(free, text).spans)
+            for run in (cg.query, cg.standing_query, cg.query_history):
+                with self.assertRaisesRegex(cg.InvalidValueError, "division by zero"):
+                    run(paid, text)
+            with self.assertRaisesRegex(cg.InvalidValueError, "division by zero"):
+                standing.at(paid)
+
+    def test_signed_literals_checked_before_short_circuit(self) -> None:
+        s = cg.Graph().commit()
+        for left in ("false AND", "true OR"):
+            for sign in ("+", "-"):
+                for number in ("0x1", "0o7", "1", "1.5"):
+                    with self.assertRaisesRegex(cg.InvalidValueError, "needs a boolean"):
+                        cg.query(s, f"RETURN {left} {sign}{number}")
+
     """Regression tests of expression and result semantics."""
 
     def setUp(self) -> None:
