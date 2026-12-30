@@ -217,7 +217,7 @@ impl<'a> ByHandle<'a> {
 /// A statement starts by handles unless the dense adjacency is there, or is sure to pay off. When
 /// it has read as many adjacency lists as make up for building it, the view is exhausted: the
 /// statement starts over on the dense adjacency, and costs at most about twice as much as it would
-/// have in the better way. The results are the same, as nodes are in ID order in both.
+/// have in the better layout. The results are the same, as nodes are in ID order in both.
 ///
 /// The same goes for the index of types, if few rows are wanted: a search that finds them soon has no
 /// use for it, and one that has tried as many nodes and relationships in vain as it takes to make the
@@ -226,12 +226,12 @@ pub(crate) struct StateView {
     pub(crate) state: GraphState,
     lineage: Arc<Lineage>,
     names: NamesView,
-    way: Way,
+    layout: Layout,
     /// How many nodes and relationships have been tried for want of an index of types.
     untyped: Cell<u64>,
 }
 
-enum Way {
+enum Layout {
     /// Node `i` is the `i`-th ID.
     Dense(Frozen),
     /// A node is its handle.
@@ -262,16 +262,16 @@ impl StateView {
         let state = s.with_lookups(kinds);
         let lineage = s.inner.lineage.clone();
         let limit = Self::limit(&state).saturating_sub(s.lists_read());
-        let way = match s.frozen_if_built() {
-            Some(g) => Way::Dense(g),
-            None if dense || limit == 0 => Way::Dense(s.frozen()),
-            None => Way::handles(&state, &lineage, limit),
+        let layout = match s.frozen_if_built() {
+            Some(g) => Layout::Dense(g),
+            None if dense || limit == 0 => Layout::Dense(s.frozen()),
+            None => Layout::handles(&state, &lineage, limit),
         };
         StateView {
             names: lineage.symbols.view(),
             state,
             lineage,
-            way,
+            layout,
             untyped: Cell::new(0),
         }
     }
@@ -282,15 +282,15 @@ impl StateView {
         let state = s.with_own_lookups(kinds);
         let lineage = s.inner.lineage.clone();
         let names = lineage.symbols.view();
-        let way = match s.frozen_if_built() {
-            Some(g) => Way::Dense(g),
+        let layout = match s.frozen_if_built() {
+            Some(g) => Layout::Dense(g),
             None if dense => {
                 let order = state.sorted_by(state.ranks(&lineage.symbols, false), &names);
                 let rows = Rows::build_ordered(&state, &lineage, order);
-                Way::Dense(Frozen::from(Arc::new(rows)))
+                Layout::Dense(Frozen::from(Arc::new(rows)))
             }
-            None => match Way::handles(&state, &lineage, Self::limit(&state)) {
-                Way::Handles(handles) => Way::Handles(Handles {
+            None => match Layout::handles(&state, &lineage, Self::limit(&state)) {
+                Layout::Handles(handles) => Layout::Handles(Handles {
                     keep: false,
                     ..handles
                 }),
@@ -301,7 +301,7 @@ impl StateView {
             state,
             lineage,
             names,
-            way,
+            layout,
             untyped: Cell::new(0),
         }
     }
@@ -310,16 +310,16 @@ impl StateView {
     pub(crate) fn of_workspace(g: &mut Graph, kinds: &[Kind], dense: bool) -> StateView {
         let state = g.with_lookups(kinds);
         let lineage = g.lineage.clone();
-        let way = if dense {
-            Way::Dense(Frozen::from(Arc::new(Rows::build_state(&state, &lineage))))
+        let layout = if dense {
+            Layout::Dense(Frozen::from(Arc::new(Rows::build_state(&state, &lineage))))
         } else {
-            Way::handles(&state, &lineage, Self::limit(&state))
+            Layout::handles(&state, &lineage, Self::limit(&state))
         };
         StateView {
             names: lineage.symbols.view(),
             state,
             lineage,
-            way,
+            layout,
             untyped: Cell::new(0),
         }
     }
@@ -349,9 +349,9 @@ impl StateView {
 
     /// The adjacency lists read by handles.
     pub(crate) fn lists_read(&self) -> u64 {
-        match &self.way {
-            Way::Dense(_) => 0,
-            Way::Handles(h) => h.read.get(),
+        match &self.layout {
+            Layout::Dense(_) => 0,
+            Layout::Handles(h) => h.read.get(),
         }
     }
 
@@ -365,16 +365,16 @@ impl StateView {
 
     /// One past the largest number of a node.
     pub(crate) fn end(&self) -> usize {
-        match &self.way {
-            Way::Dense(g) => g.n(),
-            Way::Handles(_) => self.state.bound,
+        match &self.layout {
+            Layout::Dense(g) => g.n(),
+            Layout::Handles(_) => self.state.bound,
         }
     }
 
     pub(crate) fn contains(&self, v: u32) -> bool {
-        match &self.way {
-            Way::Dense(g) => (v as usize) < g.n(),
-            Way::Handles(_) => self.state.contains(v),
+        match &self.layout {
+            Layout::Dense(g) => (v as usize) < g.n(),
+            Layout::Handles(_) => self.state.contains(v),
         }
     }
 
@@ -390,9 +390,9 @@ impl StateView {
     /// The handle of node `v`.
     #[inline]
     pub(crate) fn handle(&self, v: u32) -> u32 {
-        match &self.way {
-            Way::Dense(g) => g.handles[v as usize],
-            Way::Handles(_) => v,
+        match &self.layout {
+            Layout::Dense(g) => g.handles[v as usize],
+            Layout::Handles(_) => v,
         }
     }
 
@@ -404,10 +404,10 @@ impl StateView {
     /// The nodes at the other ends of the outgoing or incoming edges of `v` (undirected: of all of
     /// them), in ID order.
     pub(crate) fn list(&self, v: u32, incoming: bool) -> Vec<u32> {
-        match &self.way {
-            Way::Dense(g) if incoming => g.inc(v as usize).to_vec(),
-            Way::Dense(g) => g.out(v as usize).to_vec(),
-            Way::Handles(h) => {
+        match &self.layout {
+            Layout::Dense(g) if incoming => g.inc(v as usize).to_vec(),
+            Layout::Dense(g) => g.out(v as usize).to_vec(),
+            Layout::Handles(h) => {
                 h.count(1);
                 #[cfg(test)]
                 super::seek::probes::count_read(self.length(v, incoming));
@@ -420,9 +420,9 @@ impl StateView {
     /// The weight of the edge `(tail, head)` (either orientation if undirected), if it exists.
     #[inline]
     pub(crate) fn edge_weight(&self, tail: u32, head: u32) -> Option<u64> {
-        match &self.way {
-            Way::Dense(g) => g.weight(tail as usize, head as usize),
-            Way::Handles(_) => self.by_handle().weight(tail, head),
+        match &self.layout {
+            Layout::Dense(g) => g.weight(tail as usize, head as usize),
+            Layout::Handles(_) => self.by_handle().weight(tail, head),
         }
     }
 
@@ -437,17 +437,17 @@ impl StateView {
     }
 
     fn length(&self, v: u32, incoming: bool) -> usize {
-        match &self.way {
-            Way::Dense(g) if incoming => g.inc(v as usize).len(),
-            Way::Dense(g) => g.out(v as usize).len(),
-            Way::Handles(_) => self.by_handle().arcs(v, incoming).len(),
+        match &self.layout {
+            Layout::Dense(g) if incoming => g.inc(v as usize).len(),
+            Layout::Dense(g) => g.out(v as usize).len(),
+            Layout::Handles(_) => self.by_handle().arcs(v, incoming).len(),
         }
     }
 }
 
-impl Way {
-    fn handles(state: &GraphState, lineage: &Lineage, limit: u64) -> Way {
-        Way::Handles(Handles {
+impl Layout {
+    fn handles(state: &GraphState, lineage: &Lineage, limit: u64) -> Layout {
+        Layout::Handles(Handles {
             ranks: state.ranks(&lineage.symbols, false),
             order: OnceCell::new(),
             read: Cell::new(0),
@@ -540,10 +540,10 @@ impl GraphView for StateView {
         Self: 'b;
 
     fn nodes(&self) -> Nodes<'_> {
-        match &self.way {
-            Way::Dense(g) => Nodes::Numbers(0..g.n() as u32),
+        match &self.layout {
+            Layout::Dense(g) => Nodes::Numbers(0..g.n() as u32),
             // (Whoever leaves nothing behind sorts for itself.)
-            Way::Handles(h) if h.keep && self.state.is_dense() => {
+            Layout::Handles(h) if h.keep && self.state.is_dense() => {
                 let (order, late) = self.lineage.symbols.ordered(self.state.bound);
                 Nodes::Ordered(Ordered {
                     state: &self.state,
@@ -553,7 +553,7 @@ impl GraphView for StateView {
                     ticker: Ticker::new(),
                 })
             }
-            Way::Handles(h) => {
+            Layout::Handles(h) => {
                 let order = h.order.get_or_init(|| {
                     // Sorting costs less than the dense adjacency, but not nothing.
                     h.count((self.state.node_count() / 4 / ELEMENTS_PER_LIST) as u64);
@@ -571,9 +571,9 @@ impl GraphView for StateView {
     }
 
     fn find(&self, id: &str) -> Option<u32> {
-        match &self.way {
-            Way::Dense(g) => g.find(id).map(|v| v as u32),
-            Way::Handles(_) => self.state.find(&self.lineage.symbols, id),
+        match &self.layout {
+            Layout::Dense(g) => g.find(id).map(|v| v as u32),
+            Layout::Handles(_) => self.state.find(&self.lineage.symbols, id),
         }
     }
 
@@ -591,9 +591,9 @@ impl GraphView for StateView {
 
     #[inline]
     fn indexed(&self, entry: u32) -> u32 {
-        match &self.way {
-            Way::Dense(g) => g.number(entry),
-            Way::Handles(_) => entry,
+        match &self.layout {
+            Layout::Dense(g) => g.number(entry),
+            Layout::Handles(_) => entry,
         }
     }
 
@@ -612,8 +612,8 @@ impl GraphView for StateView {
     }
 
     fn walk(&self, v: u32, dir: Dir) -> Walk<'_> {
-        let walk: Walk<'_> = match &self.way {
-            Way::Dense(g) => {
+        let walk: Walk<'_> = match &self.layout {
+            Layout::Dense(g) => {
                 let (outs, ins) = (g.out(v as usize).iter(), g.inc(v as usize).iter());
                 match dir {
                     _ if !g.directed => Box::new(outs.map(move |&n| (n, (v.min(n), v.max(n))))),
@@ -625,7 +625,7 @@ impl GraphView for StateView {
                     }
                 }
             }
-            Way::Handles(h) => {
+            Layout::Handles(h) => {
                 h.count(1);
                 let outs = self.state.out(v).iter().map(|a| a.node);
                 match dir {
@@ -651,7 +651,7 @@ impl GraphView for StateView {
     }
 
     fn edge_between(&self, tail: u32, head: u32) -> Option<(u32, u32)> {
-        if let Way::Handles(h) = &self.way {
+        if let Layout::Handles(h) = &self.layout {
             h.count(1);
         }
         self.edge_weight(tail, head)?;
@@ -679,9 +679,9 @@ impl GraphView for StateView {
 
     #[inline]
     fn id(&self, v: u32) -> &Arc<str> {
-        match &self.way {
-            Way::Dense(g) => &g.ids[v as usize],
-            Way::Handles(_) => self.names.arc_ref(v),
+        match &self.layout {
+            Layout::Dense(g) => &g.ids[v as usize],
+            Layout::Handles(_) => self.names.arc_ref(v),
         }
     }
 
@@ -697,9 +697,9 @@ impl GraphView for StateView {
 
     #[inline]
     fn node_order(&self, a: u32, b: u32) -> Ordering {
-        match &self.way {
-            Way::Dense(_) => a.cmp(&b),
-            Way::Handles(h) => match &h.ranks {
+        match &self.layout {
+            Layout::Dense(_) => a.cmp(&b),
+            Layout::Handles(h) => match &h.ranks {
                 Some(ranks) => ranks[a as usize].cmp(&ranks[b as usize]),
                 None => self.names.get(a).cmp(self.names.get(b)),
             },
@@ -712,8 +712,8 @@ impl GraphView for StateView {
         if untyped > 0 && untyped > Self::untyped_limit(&self.state) {
             return Some(Lack::Types);
         }
-        match &self.way {
-            Way::Handles(h) if h.read.get() > h.limit => Some(Lack::Adjacency),
+        match &self.layout {
+            Layout::Handles(h) if h.read.get() > h.limit => Some(Lack::Adjacency),
             _ => None,
         }
     }
@@ -723,7 +723,7 @@ impl GraphView for StateView {
         if super::seek::probes::DENSE.get() == Some(false) {
             return;
         }
-        if let Way::Handles(h) = &self.way {
+        if let Layout::Handles(h) = &self.layout {
             h.read.set(h.read.get().max(h.limit.saturating_add(1)));
         }
     }
