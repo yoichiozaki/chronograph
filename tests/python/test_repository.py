@@ -1871,7 +1871,7 @@ class CheckedPushes(RepoTest):
         origin, clone, server = self.served(check)
         tip = clone.get_ref("main")
         assert tip is not None
-        with self.assertRaisesRegex(cg.RepositoryError, "timed out|time"):
+        with self.assertRaisesRegex(cg.RepositoryError, "time"):
             clone.push(cg.RemoteRepository(server.url, timeout=1), "main")
         self.assertNotEqual(origin.get_ref("main"), tip)
         # Others can push to other refs meanwhile, and the check goes on without its client.
