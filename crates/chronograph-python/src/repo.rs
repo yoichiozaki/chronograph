@@ -65,14 +65,14 @@ fn lock_timeout(value: f64) -> PyResult<Duration> {
 fn with_remote<T: Send>(
     py: Python<'_>,
     remote: &Bound<'_, PyAny>,
-    op: impl FnOnce(&(dyn Remote + Sync)) -> core::Result<T> + Send,
+    op: impl FnOnce(&(dyn Remote + Sync)) -> T + Send,
 ) -> PyResult<T> {
     if let Ok(local) = remote.cast::<PyRepository>() {
         let repo = &local.get().inner;
-        py.compute(move || op(repo)).py()
+        py.compute(move || op(repo))
     } else if let Ok(http) = remote.cast::<PyRemoteRepository>() {
         let repo = &http.get().inner;
-        py.compute(move || op(repo)).py()
+        py.compute(move || op(repo))
     } else {
         Err(PyTypeError::new_err(format!(
             "remote must be a Repository or a RemoteRepository, not {}",
@@ -431,21 +431,27 @@ impl PyRepository {
     /// nothing that a stored commit builds on (see ``repair`` for what a disk has lost).
     fn push(&self, py: Python<'_>, remote: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
         let repo = &self.inner;
-        Ok(with_remote(py, remote, move |r| repo.push(r, name))?.to_string())
+        Ok(with_remote(py, remote, move |r| repo.push(r, name))?
+            .py()?
+            .to_string())
     }
 
     /// Copies the commits of ``remote``'s ref ``name`` that this repository lacks, without
     /// moving any local ref; returns the remote commit ID (``load`` it to merge or rebase).
     fn fetch(&self, py: Python<'_>, remote: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
         let repo = &self.inner;
-        Ok(with_remote(py, remote, move |r| repo.fetch(r, name))?.to_string())
+        Ok(with_remote(py, remote, move |r| repo.fetch(r, name))?
+            .py()?
+            .to_string())
     }
 
     /// ``fetch``, then fast-forwards the local ref to the remote commit (NotFastForwardError if
     /// the histories diverged). Returns the commit ID.
     fn pull(&self, py: Python<'_>, remote: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
         let repo = &self.inner;
-        Ok(with_remote(py, remote, move |r| repo.pull(r, name))?.to_string())
+        Ok(with_remote(py, remote, move |r| repo.pull(r, name))?
+            .py()?
+            .to_string())
     }
 
     /// Creates (or opens) a repository at ``path`` and copies every ref with its history into
@@ -478,7 +484,8 @@ impl PyRepository {
         let duration = self::lock_timeout(lock_timeout)?;
         let inner = with_remote(py, remote, move |r| {
             core::Repository::clone_from_with_lock_timeout(r, path, Some(duration))
-        })?;
+        })?
+        .py()?;
         Ok(PyRepository {
             inner,
             lock_timeout,
@@ -594,9 +601,13 @@ impl PyRepository {
     /// one is damaged (SnapshotFormatError) or missing (CommitNotFoundError), nothing is deleted.
     /// An interrupted collection leaves a complete repository, and the next one finishes the
     /// work. Only one runs at a time (RepositoryLockedError after ``lock_timeout``).
+    /// ``verify(unreachable=True)`` names every damaged commit, also those that no ref reaches.
+    ///
+    /// ``progress`` is called with the number of commits read so far, before each of them: those that stay.
+    /// Its exception ends the call.
     #[pyo3(
-        signature = (*, keep_commits = Items::LEFT_OUT, min_age_seconds = 3600.0, dry_run = false),
-        text_signature = "(self, *, keep_commits=(), min_age_seconds=3600.0, dry_run=False)"
+        signature = (*, keep_commits = Items::LEFT_OUT, min_age_seconds = 3600.0, dry_run = false, progress = None),
+        text_signature = "(self, *, keep_commits=(), min_age_seconds=3600.0, dry_run=False, progress=None)"
     )]
     fn gc(
         &self,
@@ -604,7 +615,9 @@ impl PyRepository {
         keep_commits: Items<'_>,
         #[pyo3(from_py_with = arg::min_age_seconds)] min_age_seconds: f64,
         dry_run: bool,
+        progress: Option<Bound<'_, PyAny>>,
     ) -> PyResult<PyGcReport> {
+        let tell = telling(progress.as_ref())?;
         let mut keep = Vec::new();
         if let Some(ids) = keep_commits.given() {
             // One ID would be taken apart, and an empty text or a missing ref would keep nothing.
@@ -617,7 +630,7 @@ impl PyRepository {
             .with_min_age(seconds("min_age_seconds", min_age_seconds, false)?)
             .with_dry_run(dry_run);
         let repo = &self.inner;
-        let inner = py.compute(move || repo.gc(&options)).py()?;
+        let inner = py.compute(move || repo.gc_with(&options, tell))??;
         Ok(PyGcReport { inner })
     }
 
@@ -632,21 +645,26 @@ impl PyRepository {
     ///
     /// Other threads and processes can read and write meanwhile. If this fails or is interrupted,
     /// everything is still there. It waits for a ``gc`` or a ``repair``, and they for it
-    /// (RepositoryLockedError after ``lock_timeout``). From the first pack on, versions before 0.5 refuse
-    /// the repository.
+    /// (RepositoryLockedError after ``lock_timeout``). A file that cannot be deleted stays until the next
+    /// run (``PackReport.left``). From the first pack on, versions before 0.5 refuse the repository.
+    ///
+    /// ``progress`` is called with the number of commits written into a new pack so far, after each of them;
+    /// its exception ends the call.
     #[pyo3(
-        signature = (*, min_age_seconds = 3600.0),
-        text_signature = "(self, *, min_age_seconds=3600.0)"
+        signature = (*, min_age_seconds = 3600.0, progress = None),
+        text_signature = "(self, *, min_age_seconds=3600.0, progress=None)"
     )]
     fn pack(
         &self,
         py: Python<'_>,
         #[pyo3(from_py_with = arg::min_age_seconds)] min_age_seconds: f64,
+        progress: Option<Bound<'_, PyAny>>,
     ) -> PyResult<PyPackReport> {
+        let tell = telling(progress.as_ref())?;
         let min_age = seconds("min_age_seconds", min_age_seconds, false)?;
         let options = core::PackOptions::new().with_min_age(min_age);
         let repo = &self.inner;
-        let inner = py.compute(move || repo.pack(&options)).py()?;
+        let inner = py.compute(move || repo.pack_with(&options, tell))??;
         Ok(PyPackReport { inner })
     }
 
@@ -657,26 +675,33 @@ impl PyRepository {
     ///
     /// Nothing tells what a damaged commit builds on, so what only that leads to is not looked at: it is
     /// checked as soon as ``repair`` has mended the commit. A ``commit_id`` that is not stored is
-    /// reported as missing. Other threads and processes can read and write meanwhile. SnapshotFormatError
-    /// for a damaged ref, RepositoryError if a file cannot be read for a reason that says nothing about its
-    /// content.
+    /// reported as missing. A ref that is damaged itself is in ``VerifyReport.damaged_refs``. Other threads and
+    /// processes can read and write meanwhile. RepositoryError if a file cannot be read for a reason that says
+    /// nothing about its content.
+    ///
+    /// With ``unreachable``, every commit that is stored is read, also those that no ref reaches: ``gc`` keeps
+    /// the young ones among them and fails if one is damaged. Not together with ``commit_id``.
     ///
     /// ``progress`` is called with the number of commits looked at so far, after each of them; its exception
     /// ends the call.
-    #[pyo3(signature = (*, commit_id = None, progress = None))]
+    #[pyo3(signature = (*, commit_id = None, unreachable = false, progress = None))]
     fn verify(
         &self,
         py: Python<'_>,
         commit_id: Option<&str>,
-        progress: Option<Py<PyAny>>,
+        unreachable: bool,
+        progress: Option<Bound<'_, PyAny>>,
     ) -> PyResult<PyVerifyReport> {
         let (repo, id) = (&self.inner, parse_opt(commit_id)?);
-        let progress = function("progress", progress.as_ref().map(|f| f.bind(py)))?;
-        let tell = |looked: usize| match &progress {
-            None => Ok(()),
-            Some(f) => program(|py| f.bind(py).call1((looked,)).map(drop)),
-        };
-        let inner = py.compute(|| repo.verify_with(id, tell))??;
+        let tell = telling(progress.as_ref())?;
+        if unreachable && id.is_some() {
+            let both = "commit_id and unreachable exclude each other";
+            return Err(core::Error::InvalidArgument(both.into())).py();
+        }
+        let inner = py.compute(move || match unreachable {
+            true => repo.verify_all_with(tell),
+            false => repo.verify_with(id, tell),
+        })??;
         Ok(PyVerifyReport { inner })
     }
 
@@ -690,15 +715,25 @@ impl PyRepository {
     /// Other threads and processes can read and write meanwhile, but a repair and a ``gc`` wait for each
     /// other (RepositoryLockedError after ``lock_timeout``). A repair that is stopped has mended a part, and
     /// the next one does the rest.
-    fn repair(&self, py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<PyRepairReport> {
+    ///
+    /// ``progress`` is called with the number of commits looked at so far, after each of them, those that
+    /// were put back included; its exception ends the call.
+    #[pyo3(signature = (source, *, progress = None))]
+    fn repair(
+        &self,
+        py: Python<'_>,
+        source: &Bound<'_, PyAny>,
+        progress: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<PyRepairReport> {
         let repo = &self.inner;
+        let tell = telling(progress.as_ref())?;
         let inner = if let Ok(snapshot) = source.cast::<PySnapshot>() {
             let snapshot = snapshot.get().inner.clone();
-            py.compute(move || repo.repair_from(&snapshot)).py()?
+            py.compute(move || repo.repair_from_with(&snapshot, tell))??
         } else if source.is_instance_of::<PyRepository>()
             || source.is_instance_of::<PyRemoteRepository>()
         {
-            with_remote(py, source, move |r| repo.repair(r))?
+            with_remote(py, source, move |r| repo.repair_with(r, tell))??
         } else {
             return Err(PyTypeError::new_err(format!(
                 "source must be a Repository, a RemoteRepository or a Snapshot, not {}",
@@ -786,6 +821,17 @@ fn function(name: &str, value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Py<
         ))),
         value => Ok(value.map(|value| value.clone().unbind())),
     }
+}
+
+/// The argument ``progress``: a function that takes a number of commits, whose exception ends the call.
+fn telling(
+    progress: Option<&Bound<'_, PyAny>>,
+) -> PyResult<impl FnMut(usize) -> Result<(), Failure> + Send + use<>> {
+    let progress = function("progress", progress)?;
+    Ok(move |commits: usize| match &progress {
+        None => Ok(()),
+        Some(f) => program(|py| f.bind(py).call1((commits,)).map(drop)),
+    })
 }
 
 /// The argument ``tokens`` of ``serve``. No error shows a token.

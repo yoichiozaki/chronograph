@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chronograph_core::{
     CommitId, Error, GcOptions, GcReport, Graph, MergeOptions, Nodes, PackOptions, PackReport,
@@ -4446,6 +4446,16 @@ fn pack(repo: &Repository) -> PackReport {
         .unwrap()
 }
 
+/// Runs `write` so that single commits stay in files of their own, also where `everything_holds_with_packs`
+/// packs after every write: that leaves a repository alone whose `gc.lock` somebody holds.
+fn loose<T>(repo: &Repository, write: impl FnOnce() -> T) -> T {
+    let lock = repo.path().join("gc.lock");
+    std::fs::write(&lock, "").unwrap();
+    let written = write();
+    std::fs::remove_file(lock).unwrap();
+    written
+}
+
 /// `n` commits in a row.
 fn line(n: usize) -> Vec<Snapshot> {
     let mut line = vec![Graph::directed().commit("root")];
@@ -4512,7 +4522,7 @@ fn packs_are_what_the_format_says() {
         let links = made.iter().find(|m| m.id() == packed.id).unwrap().links();
         assert!(links.into_iter().all(|v| earlier.contains(&made[v].id())));
         earlier.insert(packed.id);
-        let time = SystemTime::UNIX_EPOCH + Duration::from_nanos(packed.time);
+        let time = UNIX_EPOCH + Duration::from_nanos(packed.time);
         assert!(times.contains(&time), "{time:?}");
     }
     assert_eq!(earlier, ids);
@@ -4594,12 +4604,17 @@ fn a_collection_that_cannot_write_a_pack_frees_what_it_can() {
     let tmp = TempDir::new("gc-full");
     let repo = Repository::init(tmp.path("repo")).unwrap();
     let line = line(3);
-    repo.publish("main", &line[2], None).unwrap();
-    repo.store(&grow(&line[0], "in the pack")).unwrap();
+    // (Garbage beside what stays in one pack, and files that can be deleted without a new one.)
+    loose(&repo, || {
+        repo.publish("main", &line[2], None).unwrap();
+        repo.store(&grow(&line[0], "in the pack")).unwrap();
+    });
     pack(&repo);
-    for n in 0..12 {
-        repo.store(&grow(&line[0], &format!("trial {n}"))).unwrap();
-    }
+    loose(&repo, || {
+        for n in 0..12 {
+            repo.store(&grow(&line[0], &format!("trial {n}"))).unwrap();
+        }
+    });
     let dir = repo.path().join("packs");
     closed(&dir, true);
     if std::fs::write(dir.join("probe"), "").is_ok() {
@@ -4608,6 +4623,7 @@ fn a_collection_that_cannot_write_a_pack_frees_what_it_can() {
     let failed = repo.gc(&GcOptions::new().with_min_age(Duration::ZERO));
     let left = files(&repo.path().join("objects"));
     closed(&dir, false);
+    assert_eq!(packs::packs(repo.path()).len(), 1);
     assert!(matches!(failed, Err(Error::Io { .. })), "{failed:?}");
     assert!(left.is_empty(), "{:?}", left.keys());
     let report = repo.gc(&GcOptions::new().with_min_age(Duration::ZERO));
@@ -4624,7 +4640,8 @@ fn a_check_names_damaged_refs_and_damage_that_no_ref_reaches() {
     let line = line(2);
     repo.publish("main", &line[1], None).unwrap();
     let lost = repo.store(&grow(&line[0], "lost")).unwrap();
-    std::fs::write(packs::object_file(repo.path(), lost), "damaged").unwrap();
+    packs::set_bytes(repo.path(), lost, b"damaged");
+    let repo = fresh(&repo);
     assert!(repo.verify(None).unwrap().is_ok());
     let report = repo.verify_all().unwrap();
     assert_eq!((report.intact, report.damaged[0].0), (2, lost));
@@ -4653,26 +4670,30 @@ fn a_check_names_damaged_refs_and_damage_that_no_ref_reaches() {
 fn a_time_in_the_future_ends_with_the_next_pack() {
     let tmp = TempDir::new("pack-future");
     let repo = Repository::init(tmp.path("repo")).unwrap();
-    let id = repo.publish("main", &line(1)[0], None).unwrap().commit_id();
-    let future = SystemTime::now() + Duration::from_secs(365 * 24 * 3600);
-    let file = std::fs::File::options()
-        .write(true)
-        .open(packs::object_file(repo.path(), id))
-        .unwrap();
-    file.set_modified(future).unwrap();
-    drop(file);
+    let line = line(2);
+    let id = line[0].commit_id();
+    // (A file, so that `pack` has something to write.)
+    loose(&repo, || repo.publish("main", &line[0], None)).unwrap();
+    let year = Duration::from_secs(365 * 24 * 3600);
+    let future = SystemTime::now() + year;
+    packs::set_time(repo.path(), id, future);
+    let times = || -> Vec<u64> {
+        let objects = packs::read(&only_pack(&repo).1);
+        objects.iter().map(|object| object.time).collect()
+    };
+    let is_past = |time: &u64| UNIX_EPOCH + Duration::from_nanos(*time) <= SystemTime::now();
     pack(&repo);
+    assert!(times().iter().all(is_past));
+    // The same for a time that is in a pack already.
+    packs::set_time(repo.path(), id, future);
+    loose(&repo, || repo.store(&line[1])).unwrap();
+    pack(&repo);
+    assert!(times().len() == 2 && times().iter().all(is_past));
     // The marker of format 1 would let versions in that know no packs.
     std::fs::remove_file(repo.path().join("CHRONOGRAPH-REPOSITORY")).unwrap();
     Repository::init(repo.path()).unwrap();
     let marker = std::fs::read_to_string(repo.path().join("CHRONOGRAPH-REPOSITORY")).unwrap();
     assert!(marker.contains("format 2"), "{marker}");
-    let limit = future
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        - 3600;
-    assert!(packs::read(&only_pack(&repo).1)[0].time < limit);
 }
 
 /// Packs only save time where many commits are stored at once, so that works without the right to write them.
@@ -4689,6 +4710,8 @@ fn many_commits_are_stored_without_the_right_to_write_packs() {
     if std::fs::write(dir.join("probe"), "").is_ok() {
         return closed(&dir, false); // This user may do everything.
     }
+    // (The number of files is the point here, so nothing may pack them.)
+    std::fs::write(repo.path().join("gc.lock"), "").unwrap();
     let published = repo.publish("main", &line[69], None);
     let pulled = repo.pull(&source, "main");
     let served = RepositoryServer::start(fresh(&repo), "127.0.0.1:0", None).unwrap();
@@ -4700,6 +4723,7 @@ fn many_commits_are_stored_without_the_right_to_write_packs() {
     source.publish("other", &other, None).unwrap();
     let pushed = source.push(&remote, "other");
     served.stop();
+    std::fs::remove_file(repo.path().join("gc.lock")).unwrap();
     closed(&dir, false);
     published.unwrap();
     pulled.unwrap();
@@ -4707,6 +4731,32 @@ fn many_commits_are_stored_without_the_right_to_write_packs() {
     assert_eq!(packs::packs(repo.path()), [] as [PathBuf; 0]);
     assert_eq!(files(&repo.path().join("objects")).len(), 170);
     assert!(fresh(&repo).verify(None).unwrap().is_ok());
+}
+
+/// The end of a pack lists what is in it. Without it the pack is damaged: a report, and not an error, and a
+/// repair puts everything back.
+#[test]
+fn a_pack_that_ends_early_is_damage_for_a_check() {
+    let tmp = TempDir::new("pack-early-end");
+    let repo = Repository::init(tmp.path("repo")).unwrap();
+    let line = line(8);
+    repo.publish("main", &line[7], None).unwrap();
+    pack(&repo);
+    let (path, bytes) = only_pack(&repo);
+    // A handle that has read the index finds the end of the file where an object should be.
+    let old = fresh(&repo);
+    assert_eq!(old.log(line[7].commit_id()).unwrap().len(), 8);
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(bytes.len() as u64 / 3).unwrap();
+    drop(file);
+    for repo in [old, fresh(&repo)] {
+        let report = repo.verify(None).unwrap();
+        assert!(!report.is_ok(), "{report:?}");
+        assert_eq!(report.refs.len(), 1, "{report:?}");
+    }
+    let report = fresh(&repo).repair_from(&line[7]).unwrap();
+    assert!(report.left.is_ok(), "{report:?}");
+    assert_eq!(fresh(&repo).log(line[7].commit_id()).unwrap().len(), 8);
 }
 
 /// A repair lists what is lost and stores it as a transfer does: many commits in one pack.
@@ -4829,7 +4879,7 @@ fn many_commits_at_once_are_one_pack() {
             }
             // The one that is as young as the batch keeps the others.
             for id in &ids[..n - 1] {
-                packs::set_time(twice.path(), *id, SystemTime::UNIX_EPOCH);
+                packs::set_time(twice.path(), *id, UNIX_EPOCH);
             }
             assert_eq!(twice.gc(&GcOptions::new()).unwrap().removed, []);
         }
@@ -4861,7 +4911,7 @@ fn a_clone_writes_no_file_for_each_ref() {
     let kept = Repository::init(tmp.path("kept")).unwrap();
     let tip = line[199].commit_id();
     kept.store(&line[199]).unwrap();
-    packs::set_time(kept.path(), tip, SystemTime::UNIX_EPOCH);
+    packs::set_time(kept.path(), tip, UNIX_EPOCH);
     kept.fetch(&origin, "r000").unwrap();
     assert_eq!(kept.gc(&GcOptions::new()).unwrap().removed, []);
     assert_eq!(stored(&kept).len(), 200);
