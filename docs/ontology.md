@@ -341,6 +341,8 @@ uses `owl:differentFrom` like any other property, in a property chain or a restr
 subproperty or an inverse, or gives it another name with `owl:sameAs`. There is a pair for every two
 literals of the graph with different values, so the facts of such an ontology grow with the square of
 their number, up to `max_facts`.
+A [rule of your own](#rules-of-your-own) that reads such types or pairs gets them too, but only
+those that the rest of its body leaves.
 When a contradiction makes two different literals the same, everything follows about both;
 the reasoner lists the pairs and not each datatype that one of them has only through the other.
 The RDFS profile compares literals by their node IDs.
@@ -472,7 +474,14 @@ assert step.rule == "rule 3"                                   # the third claus
 - A rule derives triples (`t`) and relations of its own. The other relations of the profiles (the
   table under Explanations) and of the snapshot (`node`, `edge`, ...) can be neither derived nor
   read. What is no RDF term, such as a number, is no part of a triple: such a fact `t(S, P, O)` does
-  not hold, and a constant of this kind is an error.
+  not hold, and a constant of this kind in `t` or `triple` is an error, also in a body: the literal
+  `17` is the node ID above, not the number. A literal can be a constant at every place of a `t` in a body.
+- With OWL 2 RL, `t(V, rdf:type, D)` holds the datatypes of the literals of the graph, and
+  `t(V, owl:differentFrom, W)` those with different values. The closure has them where a rule can read
+  them, and the other atoms of the body restrict that: a rule that compares the values of one subject
+  asks for their pairs only. A rule for any predicate, such as `t(X, P, Y)`, asks for every pair of
+  different literals, quadratic in their number. If you do not mean them, say so:
+  `P != owl:differentFrom` or `not starts_with(X, "\"")`.
 - `@rule "name"` before a clause names it for `explain`. Without it the name is the number of the
   clause in the text, facts included: `"rule 3"`. A name of a rule of a profile is refused.
 - The comparisons, functions and aggregates are those of [Datalog programs](datalog.md). Negation and
@@ -638,7 +647,7 @@ The rules use the value spaces of [`chronograph.rdf`](rdf.md) (see "Literals" ab
 | `dt-type1` | covered | the datatypes of OWL 2 RL, xsd:date, rdf:langString and rdf:dirLangString are datatypes |
 | `dt-type2` | covered | a literal is a value of every datatype whose value space contains its data value (derived where a rule can read it) |
 | `dt-eq` | covered | literals with the same data value are the same |
-| `dt-diff` | covered | literals with different data values are different (between two literals, derived where an axiom uses owl:differentFrom; eq-diff1, prp-irp and prp-pdw compare the values) |
+| `dt-diff` | covered | literals with different data values are different (between two literals, derived where an axiom uses owl:differentFrom or a rule of one's own reads it; eq-diff1, prp-irp and prp-pdw compare the values) |
 | `dt-not-type` | covered | a literal typed with a datatype whose value space does not contain its data value, or whose lexical form its own datatype does not have: (lt, dt) |
 
 ### OWL 2 RL, table 9: schema vocabulary

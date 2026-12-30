@@ -359,7 +359,7 @@ impl Reasoner {
     /// `QuerySyntax`, with a position in `rules`, for a malformed or unsafe text, for a relation or
     /// a name that belongs to the rule sets, and for negation or an aggregate within a recursive
     /// cycle: over `t` in a rule that derives `t`. A fact `t(S, P, O)` whose values are not RDF terms
-    /// does not hold.
+    /// does not hold, and a constant of `t` or `triple` that is none is an error too.
     ///
     /// ```
     /// use chronograph_core::datalog::DatalogOptions;

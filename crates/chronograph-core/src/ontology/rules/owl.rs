@@ -545,7 +545,8 @@ pub(super) const OWL_RULES: &[Rule] = &[
             "t(X, owl:differentFrom, Y) :- paired(owl:differentFrom), literal(X, V), literal(Y, W), V != W.",
         ],
         "literals with different data values are different (between two literals, derived where an \
-         axiom uses owl:differentFrom; eq-diff1, prp-irp and prp-pdw compare the values)",
+         axiom uses owl:differentFrom or a rule of one's own reads it; \
+         eq-diff1, prp-irp and prp-pdw compare the values)",
     ),
     rule(
         "dt-not-type",
