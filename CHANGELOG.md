@@ -8,6 +8,33 @@ in [docs/stability.md](docs/stability.md).
 Versioned knowledge graphs, live queries and exact optimization
 ([roadmap #258](https://github.com/yoichiozaki/chronograph/issues/258)).
 
+### Breaking
+
+What a program for 0.4 may have to change. Every name of its Python API is still there, with the same arguments and
+defaults; the stubs of both versions were compared.
+
+- **Programs that share a repository are updated together.** 0.4 cannot read a merge that 0.5 has stored, whose commit ID covers both
+  histories and is another one than before, and it cannot open a repository with a [pack](docs/semantics.md#packs-for-long-histories).
+  `publish` raises `LineageError` for a snapshot that shares no commit with the ref, also if the ref is where `base` says;
+  `update_ref` replaces a history on purpose.
+- **Merging a branch again** starts from what was merged before. What one side has undone since then does not come back, and
+  a change that only one side has made since is no conflict any more.
+- **Arguments that got through by mistake** are errors. In Python: a mapping, a set or a text where an order counts, an edge written as
+  `"ab"`, two keys that mean the same, `message`, `weight` or `attributes` of another type, and an object that is no snapshot, graph
+  or document. In queries: text that is nested more than 128 levels deep, and a number, a text, a list or a map that is
+  written as an operand of `AND`, `OR`, `XOR` or `NOT`, before anything runs.
+- **Other exceptions for the same mistake:** `LimitExceededError` and not `InvalidValueError` for `balanced_tree`, `binomial_tree` and
+  `hypercube_graph` that a version cannot hold, and for results that the memory cannot hold, which ended the process;
+  `LineageError` with another text for a `revert` of what is not in the history. `TimeOrderError`, `NotFoundError` and other new ones
+  are subclasses of what was raised before.
+- **Other results:** `powerlaw_cluster_graph` and `random_regular_graph` give other graphs for a seed, since they were wrong.
+  `minimum_node_cut`, `louvain_communities` and `hopcroft_karp_matching` can choose another one of several equally good answers.
+  The value of an average or of a coefficient can differ in its last digits, where it was rounded on the way.
+- **Rust:** `algorithms::non_edges` and `algorithms::simple_cycles` return a `Result`. `maximum_branching`, `maximum_spanning_arborescence` and
+  `minimum_spanning_arborescence` take a `root`. `Error::Io` has the field `raw_os_error`, `CommitInfo` is `#[non_exhaustive]`, a commit
+  that is earlier than its parent is `Error::TimeOrder` and no longer `Error::InvalidArgument`, and a `revert` of what is not in
+  the history `Error::NotInHistory` and no longer `Error::NotDescendant`.
+
 ### Added
 
 - **RDF 1.2 interchange** ([RDF](docs/rdf.md); [decisions 64, 80](docs/decisions.md)): parsers for
