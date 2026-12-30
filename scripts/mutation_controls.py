@@ -657,6 +657,22 @@ MUTATIONS = [
         target="standing_queries",
     ),
     Mutation(
+        "a subquery cannot fail even if a limit counts its rows, and is asked before a condition that nothing meets",
+        QUERY_SEEK_SURE,
+        "        !self.limited\n            && query.parts.iter().all(|part| {\n",
+        "        query.parts.iter().all(|part| {\n",
+        "query::seek::tests::a_condition_that_can_fail_waits_for_those_before_it",
+        target="lib",
+    ),
+    Mutation(
+        "a comprehension cannot fail although its list can",
+        QUERY_SEEK_SURE,
+        "(ok && self.sure_list(list, own)).then_some(Sure::Any)",
+        "ok.then_some(Sure::Any)",
+        "query::seek::tests::a_condition_that_can_fail_waits_for_those_before_it",
+        target="lib",
+    ),
+    Mutation(
         "a subquery does not know what the variables are that it takes from outside, and tries every node",
         QUERY_PLAN,
         "            let kind = visible.kind(outer, locals);\n",
