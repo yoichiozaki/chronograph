@@ -956,9 +956,7 @@ MUTATIONS = [
     Mutation(
         "a garbage collection does not look at the refs again (a ref loses its commit)",
         GC,
-        "        for (_, id) in repo.refs()? {\n"
-        "            self.report.reachable += self.kept.add(id)?;\n"
-        "        }\n",
+        "        for (_, id) in repo.refs()? {\n            self.report.reachable += self.kept.add(id)?;\n        }\n",
         "",
         "repo::gc::tests::a_ref_can_be_pointed_at_an_unreachable_commit_during_a_collection",
         target="lib",
