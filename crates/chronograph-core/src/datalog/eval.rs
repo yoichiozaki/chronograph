@@ -21,7 +21,7 @@ use super::compile::{
 };
 use super::edb::{self, Cell, TermFact};
 use super::forecast::{self, Allowance, Deletions, Forecast, Losses};
-use super::plan::{Sizes, plan_stratum};
+use super::plan::{self, Sizes, plan_stratum};
 use super::syntax::{AggFn, BinOp, CmpOp, Func, TestFn};
 use super::term::{Dict, Full, Id, Term, UNDEFINED};
 use super::tree::Tree;
@@ -1006,6 +1006,9 @@ pub(crate) fn evaluate<'p>(
         });
     }
     store.dict.settle_all(&uses);
+    if let Cow::Owned(prog) = &mut prog {
+        prog.sizes = sizes;
+    }
     Ok((prog, store))
 }
 
@@ -1332,6 +1335,35 @@ fn fresh_aggregate(env: &mut Env<'_>, store: &mut Store, a: usize, done: u64) ->
     charge(env.c, env.limits, n as u64)?;
     store.rels[agg.rel] = Rel::from_sorted(info, &flat, vec![1; n]);
     Ok(())
+}
+
+/// If a relation has outgrown the plans of the rules that an update by `changes` may run: the program with
+/// new plans, and `old` with the indexes that they read.
+pub(crate) fn replan(
+    env: &mut Env<'_>,
+    old: &Store,
+    changes: [&[TermFact]; 2],
+) -> R<Option<(Program, Store)>> {
+    let mut changed = vec![false; env.prog.rels.len()];
+    for (b, _) in changes.into_iter().flatten() {
+        let r = env.prog.rel_of(*b);
+        changed[r.expect("only the relations the program reads change")] = true;
+    }
+    let Some(of) = plan::outgrown(env.prog, changed, |r| old.rels[r].len() as u64) else {
+        return Ok(None);
+    };
+    let read = old.rels.iter().zip(&of).filter(|(_, of)| **of);
+    let read = read.map(|(rel, _)| rel.len() as u64).sum();
+    charge(env.c, env.limits, read)?;
+    let mut prog = env.prog.clone();
+    plan::replan(&mut prog, &of, |r| &old.rels[r].facts);
+    let mut store = old.clone();
+    for (info, rel) in prog.rels.iter().zip(&mut store.rels) {
+        let missing = info.indexes.len() - 1 - rel.alt.len();
+        charge(env.c, env.limits, (rel.len() * missing) as u64)?;
+        rel.add_indexes(info);
+    }
+    Ok(Some((prog, store)))
 }
 
 /// Net changes per relation, `(tuple, +1 inserted / -1 deleted)`.

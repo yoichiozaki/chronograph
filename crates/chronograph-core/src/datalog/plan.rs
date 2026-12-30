@@ -3,14 +3,16 @@
 //! A program is planned twice. The compiler plans it without a snapshot, by the bound columns alone, which
 //! shows that every body can be evaluated. A full evaluation then plans the rules of each stratum
 //! again when everything they read from earlier strata is there, by the sizes that it finds. Updates keep
-//! the plans of the last full evaluation. The order changes the work, never the facts.
+//! these plans until a relation has outgrown them ([`outgrown`]): then the rules that read it are planned
+//! again. The order changes the work, never the facts.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::cancel::{self, Ticker};
 
 use super::compile::{
-    Arg, Bind, Col, DeltaPlan, Expr, Lit, Program, RelId, RelInfo, RelKind, Step, StratumKind, Var,
+    Aggregate, Arg, Bind, Col, DeltaPlan, Expr, Lit, Program, RelId, RelInfo, RelKind, Rule, Step,
+    Stratum, StratumKind, Var,
 };
 use super::syntax::CmpOp;
 use super::term::Id;
@@ -19,8 +21,11 @@ use super::tree::Tree;
 /// The constants of an atom, `None` for its variables.
 type Pattern = Vec<Option<Id>>;
 
+/// By which factor a relation has to grow or shrink until an update plans the rules that read it anew.
+const OUTGROWN: u64 = 8;
+
 /// The facts that fit the constants of an atom.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Fitting {
     facts: u64,
     /// The numbers of different values in the columns of join variables; 0 for the other columns, which
@@ -29,6 +34,7 @@ struct Fitting {
 }
 
 /// The sizes of the relations that are complete.
+#[derive(Clone)]
 pub(crate) struct Sizes {
     facts: Vec<Option<u64>>,
     /// Per relation, for the atoms that read it.
@@ -99,6 +105,13 @@ impl Sizes {
         }
     }
 
+    /// Finds the largest relation that the stratum reads, for those that are not complete.
+    fn assume(&mut self, stratum: &Stratum) {
+        let read = stratum.reads.iter().filter_map(|r| self.facts[*r]).max();
+        let any = || self.facts.iter().copied().flatten().max();
+        self.largest = read.or_else(any).unwrap_or(1).max(1);
+    }
+
     /// Takes the sizes of a complete relation, in one pass over its facts.
     pub(crate) fn measure(&mut self, rel: RelId, facts: &Tree<u64>) {
         self.facts[rel] = Some(facts.len() as u64);
@@ -117,6 +130,7 @@ impl Sizes {
             let cols: Vec<usize> = (0..pattern.len())
                 .filter(|c| pattern[*c].is_some())
                 .collect();
+            of.facts = 0;
             let key: Vec<Id> = pattern.iter().flatten().copied().collect();
             let values = (0..pattern.len()).filter(|c| of.distinct[*c] > 0);
             let values = values.map(|c| (c, Vec::new())).collect();
@@ -192,6 +206,24 @@ fn pattern(args: &[Arg]) -> Pattern {
         .collect()
 }
 
+impl Rule {
+    fn plan(&mut self, planner: &mut Planner<'_>) {
+        self.full = planner.full_plan(&self.lits, self.nvars);
+        let head = self.head_args.iter().copied();
+        self.bound = planner.bound_plan(&self.lits, self.nvars, None, head);
+        planner.plan_deltas(&self.lits, self.nvars, &mut self.deltas);
+    }
+}
+
+impl Aggregate {
+    fn plan(&mut self, planner: &mut Planner<'_>) {
+        self.full = planner.full_plan(&self.lits, self.nvars);
+        let key = self.key.iter().map(|v| Arg::Var(*v));
+        self.group = planner.bound_plan(&self.lits, self.nvars, None, key);
+        planner.plan_deltas(&self.lits, self.nvars, &mut self.deltas);
+    }
+}
+
 /// Plans the rules or the aggregate of a stratum by the sizes of what it reads.
 pub(crate) fn plan_stratum(prog: &mut Program, stratum: usize, sizes: &mut Sizes) {
     let Program {
@@ -202,41 +234,99 @@ pub(crate) fn plan_stratum(prog: &mut Program, stratum: usize, sizes: &mut Sizes
         ..
     } = prog;
     let stratum = &strata[stratum];
-    let read = stratum.reads.iter().filter_map(|r| sizes.facts[*r]).max();
-    let any = || sizes.facts.iter().copied().flatten().max();
-    sizes.largest = read.or_else(any).unwrap_or(1).max(1);
+    sizes.assume(stratum);
     let mut planner = Planner {
         rels,
         sizes: Some(sizes),
     };
     let ticker = Ticker::new();
     if let StratumKind::Aggregate(a) = stratum.kind {
-        let agg = &mut aggs[a];
-        agg.full = planner.full_plan(&agg.lits, agg.nvars);
-        agg.group = planner.bound_plan(
-            &agg.lits,
-            agg.nvars,
-            None,
-            agg.key.iter().map(|v| Arg::Var(*v)),
-        );
-        for (i, delta) in agg.deltas.iter_mut().enumerate() {
-            if delta.is_some() {
-                *delta = Some(planner.delta_plan(&agg.lits, i, agg.nvars));
-            }
-        }
+        aggs[a].plan(&mut planner);
     }
     for &r in &stratum.rules {
         ticker.tick();
-        let rule = &mut rules[r];
-        rule.full = planner.full_plan(&rule.lits, rule.nvars);
-        rule.bound =
-            planner.bound_plan(&rule.lits, rule.nvars, None, rule.head_args.iter().copied());
-        for (i, delta) in rule.deltas.iter_mut().enumerate() {
-            if delta.is_some() {
-                *delta = Some(planner.delta_plan(&rule.lits, i, rule.nvars));
+        rules[r].plan(&mut planner);
+    }
+}
+
+/// Whether the order of these literals depends on the size of one of the relations `of`.
+fn depends(lits: &[Lit], of: &[bool]) -> bool {
+    let atoms = lits.iter().filter_map(|l| match l {
+        Lit::Pos { rel, .. } => Some(*rel),
+        _ => None,
+    });
+    atoms.clone().nth(1).is_some() && atoms.clone().any(|rel| of[rel])
+}
+
+/// The relations whose sizes no longer are what the plans were made for, among those that the rules
+/// read that a change of the relations `changed` reaches. `None` if there are none, and for a program
+/// with fixed plans.
+pub(crate) fn outgrown(
+    prog: &Program,
+    mut changed: Vec<bool>,
+    len: impl Fn(RelId) -> u64,
+) -> Option<Vec<bool>> {
+    let sizes = prog.sizes.as_ref()?;
+    let far = |rel: RelId| {
+        let (then, now) = (sizes.facts[rel].unwrap_or(0).max(1), len(rel).max(1));
+        now >= then.saturating_mul(OUTGROWN) || then >= now.saturating_mul(OUTGROWN)
+    };
+    let far: Vec<bool> = (0..prog.rels.len()).map(far).collect();
+    if !far.contains(&true) {
+        return None;
+    }
+    let mut out = vec![false; far.len()];
+    for stratum in &prog.strata {
+        if !stratum.reads.iter().any(|r| changed[*r]) {
+            continue;
+        }
+        stratum.rels.iter().for_each(|r| changed[*r] = true);
+        let rules = stratum.rules.iter().map(|r| &prog.rules[*r].lits);
+        let agg = match stratum.kind {
+            StratumKind::Aggregate(a) => Some(&prog.aggs[a].lits),
+            _ => None,
+        };
+        for lits in rules.chain(agg).filter(|lits| depends(lits, &far)) {
+            for rel in lits.iter().filter_map(Lit::reads) {
+                // (Rules are planned without the size of what their own stratum makes.)
+                out[rel] |= far[rel] && !stratum.rels.contains(&rel);
             }
         }
     }
+    out.contains(&true).then_some(out)
+}
+
+/// Plans the rules anew whose order depends on the relations `of`, which are measured again.
+pub(crate) fn replan<'t>(prog: &mut Program, of: &[bool], facts: impl Fn(RelId) -> &'t Tree<u64>) {
+    let mut sizes = prog.sizes.take().expect("outgrown plans have sizes");
+    for rel in (0..of.len()).filter(|r| of[*r]) {
+        sizes.measure(rel, facts(rel));
+    }
+    for stratum in &prog.strata {
+        // As in a full evaluation, which does not know yet what the stratum makes.
+        let own: Vec<_> = (stratum.rels.iter())
+            .map(|r| sizes.facts[*r].take())
+            .collect();
+        sizes.assume(stratum);
+        let mut planner = Planner {
+            rels: &mut prog.rels,
+            sizes: Some(&sizes),
+        };
+        if let StratumKind::Aggregate(a) = stratum.kind
+            && depends(&prog.aggs[a].lits, of)
+        {
+            prog.aggs[a].plan(&mut planner);
+        }
+        for &r in &stratum.rules {
+            if depends(&prog.rules[r].lits, of) {
+                prog.rules[r].plan(&mut planner);
+            }
+        }
+        for (r, facts) in stratum.rels.iter().zip(own) {
+            sizes.facts[*r] = facts;
+        }
+    }
+    prog.sizes = Some(sizes);
 }
 
 /// Plans bodies, and registers the indexes that the plans read.
@@ -260,6 +350,14 @@ struct Rank {
 }
 
 impl Planner<'_> {
+    fn plan_deltas(&mut self, lits: &[Lit], nvars: usize, deltas: &mut [Option<DeltaPlan>]) {
+        for (i, delta) in deltas.iter_mut().enumerate() {
+            if delta.is_some() {
+                *delta = Some(self.delta_plan(lits, i, nvars));
+            }
+        }
+    }
+
     fn full_plan(&mut self, lits: &[Lit], nvars: usize) -> Vec<Step> {
         self.plan(lits, &mut vec![false; nvars], None)
             .expect("the compiler has planned this body")

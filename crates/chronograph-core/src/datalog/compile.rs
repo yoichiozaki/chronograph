@@ -9,7 +9,7 @@ use crate::rdf::check::{is_term, is_triple};
 
 use super::demand;
 use super::edb::Used;
-use super::plan::Planner;
+use super::plan::{Planner, Sizes};
 use super::syntax::{
     self, AggFn, ArgAst, AtomAst, BinOp, CmpOp, ExprAst, Func, Label, LitAst, TestFn, syntax_error,
 };
@@ -358,6 +358,8 @@ pub(crate) struct Program {
     /// A rule set of this crate: it keeps the plans of the compiler, whose indexes the crate reads
     /// ([`super::Facts::scan`]) and which its rules are written for.
     pub(crate) fixed: bool,
+    /// What its plans were made for; `None` before a full evaluation, and if they are fixed.
+    pub(crate) sizes: Option<Sizes>,
 }
 
 impl Program {
@@ -367,6 +369,7 @@ impl Program {
         for rel in &mut prog.rels {
             rel.indexes.truncate(1);
         }
+        prog.sizes = None;
         prog
     }
 
@@ -642,6 +645,7 @@ fn compile_ast(text: &str, ast: &syntax::ProgramAst) -> Result<Program> {
         monotone: c.monotone,
         graphs: None,
         fixed: false,
+        sizes: None,
     })
 }
 

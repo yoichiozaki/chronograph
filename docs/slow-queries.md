@@ -336,7 +336,7 @@ found(Z) :- found(Y), edge(Y, Z).  [600 matches, found: 320, work 600, 300 round
 
 The order follows the sizes of the relations, those that other rules derive included. Without `run=True` no rule is
 evaluated, so these are not known and the plan may show another order than an evaluation uses. An index
-that follows the versions keeps the plans of its last full evaluation.
+that follows the versions keeps its plans until a relation has 8 times the facts that they were made for, or an eighth of them.
 
 ## Statements that change a graph
 

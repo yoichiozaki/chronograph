@@ -210,9 +210,11 @@ whose columns are all bound comes first, then the one with the fewest facts to e
 those that share a variable with what is bound; the others multiply what is there and wait. The order
 in which you write the atoms decides only between equals. A relation of the stratum itself is not known yet;
 it counts as large as the largest relation that the stratum reads. Values that are spread
-unevenly can still mislead a plan. An update keeps the plans of the last full evaluation, and a rebuild plans
-again; the rule sets of the [reasoner](ontology.md) have fixed plans. The order changes the
-work, never the facts, their order or the explanations.
+unevenly can still mislead a plan. A rebuild plans again. An update keeps the plans until a relation that a rule reads
+has 8 times the facts that it had when the rule was planned, or an eighth of them: the next update that needs the rule
+counts the facts of this relation, plans the rules that read it anew and builds the column orders that are missing, all
+of it part of its `work`. So an index that began on an empty graph does not keep the order that it guessed there. The rule sets of the
+[reasoner](ontology.md) have fixed plans. The order changes the work, never the facts, their order or the explanations.
 
 Recursive strata are evaluated semi-naively: every round joins only the facts derived by the
 previous round with the others, and a fact's **rank** is the round that first derived it.

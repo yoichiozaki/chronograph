@@ -3706,3 +3706,59 @@ fn the_text_of_a_plan_keeps_strings_and_leaves_comments_out() {
     ];
     assert_eq!(rules, expected);
 }
+
+/// An index that begins on an empty graph guesses its plans. It has to look at the sizes again when the data
+/// come, and when the large relation becomes the small one.
+#[test]
+fn plans_follow_the_sizes_of_the_relations() {
+    let program = "a(Y, Z) :- edge(Y, Z, _), attr(Z, \"a\", 1).\n\
+                   b(Y, Z) :- edge(Y, Z, _), attr(Z, \"b\", 1).\n\
+                   both(X, Z) :- edge(X, Y, 1), a(Y, Z), b(Y, Z).\n\
+                   most(X, N) :- node(X), N = count : { edge(X, Y, 1), a(Y, Z), b(Y, Z) }.\n\
+                   far(X, W) :- both(X, Z), edge(Z, W, _).\n\
+                   far(X, W) :- far(X, Y), edge(Y, W, _).";
+    let mut g = Graph::directed();
+    let mut moved = dynamic(&g.commit("empty"), program);
+    g.add_nodes(["hub", "new"]).unwrap();
+    let mut follow = |g: &mut Graph| {
+        let s = g.commit("data");
+        moved = moved.at(&s).unwrap();
+        assert_eq!(moved.stats().mode, UpdateMode::Incremental);
+        let fresh = dynamic(&s, program);
+        for relation in ["a", "b", "both", "most", "far"] {
+            let rows = |d: &Datalog| d.relation(relation).unwrap();
+            assert_eq!(rows(&moved), rows(&fresh), "{relation}");
+        }
+        // What one more arc costs.
+        let mut g = s.branch();
+        g.add_edge("new", "hub", 1).unwrap();
+        let next = g.commit("one more");
+        [&moved, &fresh].map(|d| d.at(&next).unwrap().stats().work)
+    };
+    for i in 0..400 {
+        let id = format!("n{i}");
+        g.add_node(&id).unwrap();
+        g.set_node_attr(&id, "a", 1).unwrap();
+        if i % 100 == 0 {
+            g.set_node_attr(&id, "b", 1).unwrap();
+        }
+        g.add_edge("hub", &id, 2).unwrap();
+        if i % 20 == 0 {
+            follow(&mut g);
+        }
+    }
+    let [after, fresh] = follow(&mut g);
+    assert!(after < 100 && fresh < 100, "{after} {fresh}");
+    for i in 0..400 {
+        let id = format!("n{i}");
+        g.set_node_attr(&id, "b", 1).unwrap();
+        if i % 100 != 0 {
+            g.remove_node_attr(&id, "a").unwrap();
+        }
+        if i % 20 == 0 {
+            follow(&mut g);
+        }
+    }
+    let [after, fresh] = follow(&mut g);
+    assert!(after < 100 && fresh < 100, "{after} {fresh}");
+}
