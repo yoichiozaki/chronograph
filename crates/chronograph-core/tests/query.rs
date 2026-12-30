@@ -3520,7 +3520,7 @@ standing queries evaluate from scratch on every version"
         }
     }
     // It fails where the query fails.
-    for text in ["MATCH (a", "CREATE (a)", "RETURN x", "RETURN $x"] {
+    for text in ["MATCH (a", "RETURN x", "RETURN $x"] {
         let expected = query(&snap, text, &none).unwrap_err().to_string();
         assert_eq!(
             explain(&snap, text, &none).unwrap_err().to_string(),
@@ -3533,6 +3533,80 @@ standing queries evaluate from scratch on every version"
     };
     let e = explain_with(&snap, "MATCH (a) RETURN a", &none, &few).unwrap_err();
     assert!(matches!(e, Error::LimitExceeded(_)));
+}
+
+#[test]
+fn the_plan_of_a_statement_that_changes_the_graph() {
+    let snap = cities();
+    let params = BTreeMap::from([("pop".to_owned(), Value::Int(5))]);
+    let text = "MATCH (a:Port) MERGE (b:Port {pop: $pop}) ON CREATE SET b.n = COUNT { (b)-->() } \
+                MERGE (a)-[r:R]->(b) CREATE p = (a)-[:S]->(c:New) \
+                FOREACH (x IN [(a)-->(d) | d] | SET x.k = 1 MERGE (:Port {pop: x.k})) \
+                REMOVE a.k WITH c DETACH DELETE c";
+    let plan = explain(&snap, text, &params).unwrap();
+    assert_eq!(
+        plan.to_string(),
+        "\
+MATCH (a:Port)
+  (a:Port)  <- label Port, 10 candidates
+MERGE (b:Port {pop: $pop}) ON CREATE SET b.n = COUNT { (b)-->() }
+  (b:Port {pop: $pop})  <- attribute pop = 5, 1 candidate
+  COUNT { (b)-->() }
+    (b)  <- b, bound before
+    -->()  <- neighbors of b
+MERGE (a)-[r:R]->(b)
+  (a)  <- a, bound before
+  -[r:R]->(b)  <- between a and b
+CREATE p = (a)-[:S]->(c:New)
+FOREACH (x IN [(a)-->(d) | d] | SET x.k = 1 MERGE (:Port {pop: x.k}))
+  [(a)-->(d) | d]
+    (a)  <- a, bound before
+    -->(d)  <- neighbors of a
+  SET x.k = 1
+  MERGE (:Port {pop: x.k})
+    (:Port {pop: x.k})  <- label Port or attribute pop = x.k or all nodes, chosen for each row
+REMOVE a.k
+WITH c
+DETACH DELETE c
+standing query: not maintained, the statement changes the graph, and standing queries only read"
+    );
+    let of = plan.steps.iter().map(|s| (s.kind, s.binds.join(" ")));
+    let expected = [
+        ("match", "a"),
+        ("merge", "b"),
+        ("merge", "r"),
+        ("create", "c p"),
+        ("foreach", ""),
+        ("remove", ""),
+        ("with", "c"),
+        ("delete", ""),
+    ];
+    assert_eq!(of.collect::<Vec<_>>(), expected.map(|(k, b)| (k, b.into())));
+    // The changes are only shown, and what `execute` refuses is refused.
+    let run = ExplainOptions {
+        run: true,
+        max_rows: None,
+    };
+    let error = explain_with(&snap, text, &params, &run).unwrap_err();
+    assert!(
+        matches!(&error, Error::InvalidArgument(m) if m.contains("changes nothing")),
+        "{error}"
+    );
+    let mut multi = Graph::new_multi(true);
+    multi.add_nodes(["a"]).unwrap();
+    let multi = multi.commit("");
+    for (snap, text) in [
+        (&snap, "MATCH (a"),
+        (&snap, "CREATE (a)-->(b)"),
+        (&snap, "MATCH (a) MERGE (a)"),
+        (&snap, "CREATE (a {k: $x})"),
+        (&multi, "MERGE (a)-[:R]->(b)"),
+        (&multi, "FOREACH (x IN [] | MERGE (a)-[:R]->(b))"),
+    ] {
+        let expected = chronograph_core::execute(&mut snap.branch(), text, &params).unwrap_err();
+        let error = explain(snap, text, &params).unwrap_err();
+        assert_eq!(error.to_string(), expected.to_string(), "{text}");
+    }
 }
 
 #[test]

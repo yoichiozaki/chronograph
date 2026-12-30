@@ -1205,6 +1205,14 @@ fn explain_gives_the_plan_of_a_query() {
     assert!(counted.contains(r#""rows":1,"tried":1"#), "{counted}");
     let e = err(&mut s, &request(r#","run":true,"max_rows":0"#));
     assert_eq!(name(&e), "LimitExceededError");
+    let merge = |run: bool| {
+        format!(
+            r#"{{"op":"query_explain","snapshot":{h},"query":"MERGE (n {{k: 1}})","run":{run}}}"#
+        )
+    };
+    let plan = ok(&mut s, &merge(false)).to_text();
+    assert!(plan.contains(r#""kind":"merge""#), "{plan}");
+    assert_eq!(name(&err(&mut s, &merge(true))), "InvalidValueError");
 
     let data = "<http://ex/a> <http://ex/p> <http://ex/b> .";
     let h = handle(&ok(

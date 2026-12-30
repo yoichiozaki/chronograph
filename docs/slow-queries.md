@@ -59,7 +59,8 @@ assert plan.maintained and plan.reason is None
 
 The kinds of steps in Cypher are the clauses `"match"`, `"optional match"`, `"unwind"`, `"with"`, `"return"` and
 `"union"`, and inside them `"start"` and `"expand"` (a node of a pattern, and a relationship with the node behind it),
-`"exists"`, `"count"` and `"collect"` (a pattern comprehension). In SPARQL they are `"triple"`, `"path"` and `"term"` (the parts of
+`"exists"`, `"count"` and `"collect"` (a pattern comprehension). The clauses that [change a graph](#statements-that-change-a-graph) are
+`"create"`, `"merge"`, `"set"`, `"remove"`, `"delete"` and `"foreach"`. In SPARQL they are `"triple"`, `"path"` and `"term"` (the parts of
 a triple term), `"filter"`, `"join"`, `"optional"`, `"minus"`, `"union"` and its `"branch"`, `"graph"`, `"service"`,
 `"bind"`, `"values"`, `"exists"`, `"group"`, `"order"`, `"distinct"`, `"limit"`, and the form of the query: `"select"`,
 `"ask"`, `"construct"` or `"describe"`.
@@ -248,6 +249,28 @@ standing query: maintained
 
 `=` compares values and a shared variable compares terms: `1` and `1.0` are equal, but not the same term. For IRIs,
 as here, there is no difference.
+
+## Statements that change a graph
+
+Whether `MERGE` looks its node up or tries every node decides how long a load takes. `cg.explain` takes the statements of
+[`cg.execute`](query.md#changing-a-workspace) too:
+
+```python
+plan = cg.explain(people, "MERGE (p:Person {name: $name}) SET p.seen = true", {"name": "Person 7"})
+print(plan)
+assert plan.steps[0].steps[0].estimate == 1
+```
+
+```text
+MERGE (p:Person {name: $name})
+  (p:Person {name: $name})  <- attribute name = "Person 7", 1 candidate
+SET p.seen = true
+standing query: not maintained, the statement changes the graph, and standing queries only read
+```
+
+The parts that read have the steps of a query, the pattern of a `MERGE` too, and the other clauses are named. The lookups
+are those on the snapshot: what the clauses before would have changed is not in the numbers of candidates. `explain`
+changes nothing, so `run=True` is an `InvalidValueError` for such a statement.
 
 ## What a plan does not say
 

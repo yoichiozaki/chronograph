@@ -65,7 +65,7 @@ pub(crate) enum WriteOp<'q> {
 }
 
 impl WriteOp<'_> {
-    fn layout(&self) -> usize {
+    pub(crate) fn layout(&self) -> usize {
         match self {
             WriteOp::Create { layout, .. }
             | WriteOp::Merge { layout, .. }
@@ -74,6 +74,24 @@ impl WriteOp<'_> {
             | WriteOp::Delete { layout, .. }
             | WriteOp::Foreach { layout, .. } => *layout,
         }
+    }
+
+    /// The slots of the variables that the clause binds, in order.
+    pub(crate) fn binds(&self) -> Vec<usize> {
+        let patterns = match self {
+            WriteOp::Create { patterns, .. } => &patterns[..],
+            WriteOp::Merge { pattern, .. } => std::slice::from_ref(pattern),
+            _ => &[],
+        };
+        let mut binds = Vec::new();
+        for p in patterns {
+            let nodes = p.nodes.iter().filter(|node| node.create);
+            binds.extend(nodes.filter_map(|node| node.slot));
+            binds.extend(p.rels.iter().filter_map(|rel| rel.slot));
+            binds.extend(p.path);
+        }
+        binds.sort_unstable();
+        binds
     }
 
     /// Adds the indexes that the lookups of the clause can use.

@@ -146,7 +146,8 @@ fn steps<'py>(py: Python<'py>, from: &[core::PlanStep]) -> PyResult<Bound<'py, P
     PyTuple::new(py, from.iter().map(step).collect::<PyResult<Vec<_>>>()?)
 }
 
-/// The plan of a query (see ``chronograph.explain``). ``run`` counts what its steps do.
+/// The plan of a query or statement (see ``chronograph.explain``). ``run`` counts what the steps of a
+/// query do.
 #[pyfunction]
 #[pyo3(signature = (snapshot, text, params = None, run = false, max_rows = None))]
 fn _explain<'py>(

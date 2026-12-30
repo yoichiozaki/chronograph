@@ -897,7 +897,7 @@ assert len(cg.query(base, "MATCH (n) RETURN n LIMIT 1", max_rows=1)) == 1
 | Member | Description |
 |---|---|
 | `query(snapshot, text, params=None, *, max_rows=None)` | Run a query; `params` maps parameter names (`name` or `$name`) to values. |
-| `explain(snapshot, text, params=None, *, run=False, max_rows=None)` | How `query` answers `text`, without running it: a `QueryPlan`, to `print`. With `run=True` it runs, and the steps have counts ([slow queries](slow-queries.md)). |
+| `explain(snapshot, text, params=None, *, run=False, max_rows=None)` | How `query` answers `text`, without running it: a `QueryPlan`, to `print`. With `run=True` it runs, and the steps have counts. A statement for `execute` has a plan too, but does not run ([slow queries](slow-queries.md)). |
 | `QueryPlan.steps`, `.maintained`, `.reason` | The `PlanStep`s in their order; whether a standing query of the text is maintained, and why not (frozen dataclass). |
 | `PlanStep.kind`, `.part`, `.binds`, `.access`, `.lookup`, `.estimate`, `.rows`, `.tried`, `.steps` | What a step is, the part of the query and the variables that it binds; how it finds its candidates and how many the choice was based on; with `run=True` the rows that it gave and the candidates that it looked at; the steps inside it (frozen dataclass). |
 | `QueryResult.columns`, `.rows`, `iter(r)`, `len(r)`, `.column(name)`, `.value()` | Column names; tuples of values; `{column: value}` dicts; row count; one column (`NotFoundError` for another name); the single value (`InvalidValueError` unless there is one row and one column). |

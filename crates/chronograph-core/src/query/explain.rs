@@ -10,18 +10,19 @@ use std::ptr;
 
 use super::analysis::{is_fixed, parts};
 use super::eval::{Cx, Scope};
-use super::exec::{self, MatchOp, Op, Plan, Program};
+use super::exec::{self, Layout, Op, Plan, Program};
 use super::matcher::{ClausePlan, Step};
 use super::seek::{Access, Choice, Way};
 use super::standing;
 use super::syntax::{
     self, BinOp, Clause, ClauseKind, Expr, NodePat, Shortest, SingleQuery, Span, one_line,
 };
+use super::update::{self, WriteOp};
 use super::value::Slots;
 use super::view::{GraphView, StateView};
 use super::{QueryOptions, named_params};
 use crate::attrs::Value;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::plan::{PlanStep, QueryPlan, short};
 
@@ -35,9 +36,11 @@ pub struct ExplainOptions {
 }
 
 /// How [`query`](super::query) answers `text` on `snapshot`, without running it: the steps, and for
-/// the start of every pattern how its nodes are found and how many there are.
+/// the start of every pattern how its nodes are found and how many there are. Of a statement for
+/// [`execute`](super::execute) it shows the same, and names the clauses that change the graph: the
+/// lookups are those on `snapshot`, before any change.
 ///
-/// It fails like `query` for a text or parameters that `query` refuses before it runs. An index that
+/// It fails like `query` or `execute` for a text or parameters that they refuse before they run. An index that
 /// the choice needs and `snapshot` does not have is built and dropped again, which takes a pass over
 /// the graph: later queries find everything as it was.
 ///
@@ -68,7 +71,8 @@ pub fn explain(
     explain_with(snapshot, text, params, &ExplainOptions::default())
 }
 
-/// [`explain`], which can also run the query and count what every step did. A run fails like the query.
+/// [`explain`], which can also run the query and count what every step did. A run fails like the query,
+/// and with `InvalidArgument` for a statement that changes the graph, as nothing is changed here.
 pub fn explain_with(
     snapshot: &Snapshot,
     text: &str,
@@ -76,12 +80,24 @@ pub fn explain_with(
     options: &ExplainOptions,
 ) -> Result<QueryPlan> {
     let params = &*named_params(params)?;
-    let stmt = syntax::parse(text, true)?;
+    let stmt = syntax::parse(text, false)?;
+    let mut clauses = stmt.parts.iter().flat_map(|part| &part.clauses);
+    let writes = clauses.any(|clause| clause.kind.writes());
+    if writes && options.run {
+        return Err(Error::InvalidArgument(
+            "explain changes nothing, so it cannot run a statement that changes the graph: leave out \
+             `run` to see its plan"
+                .to_owned(),
+        ));
+    }
     let limits = QueryOptions {
         max_rows: options.max_rows,
     };
     let mut program = exec::plan(&stmt, params)?;
     program.options = limits;
+    if snapshot.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
+        return Err(Error::RequiresSimpleGraph);
+    }
     let kinds = program.kinds();
     let dense = options.run && program.traverses_all();
     let mut view = StateView::apart(snapshot, &kinds, dense);
@@ -119,7 +135,11 @@ pub fn explain_with(
             ..PlanStep::default()
         });
     }
-    let reason = standing::why_recomputed(&stmt);
+    let reason = if writes {
+        Some("the statement changes the graph, and standing queries only read".to_owned())
+    } else {
+        standing::why_recomputed(&stmt)
+    };
     Ok(QueryPlan {
         steps,
         maintained: reason.is_none(),
@@ -298,8 +318,12 @@ struct Walk<'a, 'q> {
 
 impl Walk<'_, '_> {
     fn query(&self, query: &SingleQuery, plan: &Plan<'_>) -> Vec<PlanStep> {
+        self.clauses(&query.clauses, plan)
+    }
+
+    fn clauses(&self, clauses: &[Clause], plan: &Plan<'_>) -> Vec<PlanStep> {
         // (Every clause is one operator.)
-        let ops = query.clauses.iter().zip(&plan.ops).enumerate();
+        let ops = clauses.iter().zip(&plan.ops).enumerate();
         ops.map(|(i, (clause, op))| self.clause(clause, plan, op, i))
             .collect()
     }
@@ -318,7 +342,7 @@ impl Walk<'_, '_> {
                     "match"
                 };
                 step.binds = plan.layouts[m.layout].names[m.binds.clone()].to_vec();
-                step.steps = self.patterns(plan, m);
+                step.steps = self.patterns(&plan.layouts[m.layout], &m.plan, m.binds.start);
             }
             Op::Unwind(u) => {
                 step.kind = "unwind";
@@ -329,16 +353,40 @@ impl Walk<'_, '_> {
                 step.kind = if with { "with" } else { "return" };
                 step.binds = p.items.iter().map(|(_, name)| name.clone()).collect();
             }
-            Op::Write(_) => unreachable!("a query changes nothing"),
+            Op::Write(op) => {
+                let layout = &plan.layouts[op.layout()];
+                step.kind = match op {
+                    WriteOp::Create { .. } => "create",
+                    WriteOp::Merge { .. } => "merge",
+                    WriteOp::Set { .. } => "set",
+                    WriteOp::Remove { .. } => "remove",
+                    WriteOp::Delete { .. } => "delete",
+                    WriteOp::Foreach { .. } => "foreach",
+                };
+                let binds = op.binds();
+                step.binds = binds.iter().map(|&s| layout.names[s].clone()).collect();
+                if let WriteOp::Merge { matcher, .. } = op {
+                    let bound = binds.first().map_or(layout.width(), |&s| s);
+                    step.steps = self.patterns(layout, matcher, bound);
+                }
+            }
         }
         self.subqueries(clause, &mut step.steps);
+        if let (ClauseKind::Foreach { body, .. }, Op::Write(WriteOp::Foreach { body: of, .. })) =
+            (&clause.kind, op)
+        {
+            step.steps.extend(self.clauses(body, of));
+        }
         step
     }
 
-    /// The subqueries in the expressions of `clause`.
+    /// The subqueries in the expressions of `clause`, without those of the clauses in it.
     fn subqueries(&self, clause: &Clause, out: &mut Vec<PlanStep>) {
         let mut exprs = Vec::new();
-        exec::clause_exprs(std::slice::from_ref(clause), &mut exprs);
+        match &clause.kind {
+            ClauseKind::Foreach { list, .. } => exprs.push(list),
+            _ => exec::clause_exprs(std::slice::from_ref(clause), &mut exprs),
+        }
         exprs.reverse();
         let mut seen = HashSet::new();
         while let Some(e) = exprs.pop() {
@@ -385,14 +433,14 @@ impl Walk<'_, '_> {
         }
     }
 
-    /// The steps of the patterns of a `MATCH`, in the order in which they are searched.
-    fn patterns(&self, plan: &Plan<'_>, m: &MatchOp<'_>) -> Vec<PlanStep> {
-        let layout = &plan.layouts[m.layout];
-        let mut bound: HashSet<usize> = (0..m.binds.start).collect();
+    /// The steps of the patterns of a `MATCH` or `MERGE`, in the order in which they are searched.
+    /// The first `bound` variables of `layout` are bound before.
+    fn patterns(&self, layout: &Layout, plan: &ClausePlan<'_>, bound: usize) -> Vec<PlanStep> {
+        let mut bound: HashSet<usize> = (0..bound).collect();
         let mut out = Vec::new();
         let mut from = String::new();
-        for (i, step) in m.plan.steps.iter().enumerate() {
-            let record = self.program.trace.as_ref().map(|t| t.of(&m.plan, i));
+        for (i, step) in plan.steps.iter().enumerate() {
+            let record = self.program.trace.as_ref().map(|t| t.of(plan, i));
             let mut made = PlanStep {
                 rows: record.as_ref().map(|r| r.rows),
                 tried: record.as_ref().map(|r| r.tried),
@@ -406,7 +454,7 @@ impl Walk<'_, '_> {
                         Some(s) if bound.contains(s) => {
                             ("bound", format!("{}, bound before", layout.names[*s]), None)
                         }
-                        _ => self.start(access, &m.plan, &layout.slots, layout.width(), record),
+                        _ => self.start(access, plan, &layout.slots, layout.width(), record),
                     };
                     made.access = Some(chosen.0);
                     (made.lookup, made.estimate) = (chosen.1, chosen.2);
@@ -459,7 +507,7 @@ impl Walk<'_, '_> {
                     [*rel_slot, *node_slot]
                 }
             };
-            let path = m.plan.paths.iter().find(|p| p.last == i);
+            let path = plan.paths.iter().find(|p| p.last == i);
             for slot in slots.into_iter().chain([path.map(|p| p.slot)]).flatten() {
                 if bound.insert(slot) {
                     made.binds.push(layout.names[slot].clone());
