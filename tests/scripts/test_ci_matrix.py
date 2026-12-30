@@ -7,15 +7,21 @@ workflows keeps this test dependency-free."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import sys
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import mutation_controls
+import release_candidate as candidate
+import release_checks
 import verify
+from _helpers import temporary_directory
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -152,6 +158,108 @@ class Parts(unittest.TestCase):
         )
         assert listed, "the `macos` job lost its list of interpreters"
         self.assertLessEqual(set(macos(self.macos["macos"]).pythons), set(listed.group(1).split()))
+
+
+class ReleaseCandidate(unittest.TestCase):
+    def test_manual_read_only_build_and_install_on_every_release_platform(self) -> None:
+        workflow = "release-candidate.yml"
+        text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+        self.assertIn("\non:\n  workflow_dispatch:\n\npermissions:\n  contents: read\n\n", text)
+        self.assertNotRegex(text, r"secrets|: write|publish|twine upload|gh release")
+        for action in re.findall(r"uses: (\S+)", text):
+            self.assertRegex(action, r"@[a-f0-9]{40}$")
+        stages = jobs(workflow)
+        self.assertEqual(set(stages), {"source", "wheels", "install", "collect"})
+        expected = {
+            "manylinux_2_28_x86_64": ("ubuntu-24.04", "ubuntu-24.04"),
+            "manylinux_2_28_aarch64": ("ubuntu-24.04-arm", "ubuntu-24.04-arm"),
+            "musllinux_1_2_x86_64": ("ubuntu-24.04", "ubuntu-24.04"),
+            "musllinux_1_2_aarch64": ("ubuntu-24.04-arm", "ubuntu-24.04-arm"),
+            "macosx_11_0_arm64": ("macos-26", "macos-15"),
+            "macosx_11_0_x86_64": ("macos-26-intel", "macos-15-intel"),
+            "win_amd64": ("windows-2025", "windows-2022"),
+            "win_arm64": ("windows-11-arm", "windows-11-arm"),
+        }
+        legs = matrix(stages["wheels"])
+        self.assertCountEqual((leg.fields["platform"] for leg in legs), candidate.PLATFORMS)
+        self.assertEqual({leg.fields["platform"]: (leg.os, leg.fields["test"]) for leg in legs}, expected)
+        self.assertEqual(set(candidate.PYTHONS), FAMILIES)
+        for family, version in candidate.PYTHONS.items():
+            self.assertEqual(verify.wheel_family(version), family)
+        self.assertIn("strategy: &platforms", stages["wheels"])
+        self.assertIn("strategy: *platforms", stages["install"])
+        for stage, runner, command in (("wheels", "os", "build"), ("install", "test", "check")):
+            self.assertIn("runs-on: ${{ matrix." + runner + " }}", stages[stage])
+            self.assertTrue(
+                any(
+                    c.endswith(f"release_candidate.py {command} " + "${{ matrix.platform }}")
+                    for c in commands(stages[stage])
+                )
+            )
+        self.assertIn("needs: install", stages["collect"])
+        self.assertIn("name: release-candidate", stages["collect"])
+
+    def test_every_container_is_pinned(self) -> None:
+        images = [candidate.builder(name) for name in candidate.IMAGES]
+        for image in (*images, candidate.UV, candidate.SLIM, candidate.ALMA, candidate.DEBIAN, candidate.ALPINE):
+            self.assertRegex(image, r"@sha256:[a-f0-9]{64}$")
+
+    def test_a_clean_runner_downloads_regular_315_before_selecting_it_alongside_315t(self) -> None:
+        with (
+            mock.patch.object(candidate, "run") as run,
+            mock.patch.object(verify, "check_interpreter", return_value=(True, "")),
+        ):
+            candidate.smoke("win_amd64")
+        commands = [call.args for call in run.call_args_list]
+        self.assertEqual(commands[0], ("uv", "python", "install", candidate.GIL_315))
+        requests = [cmd[4] for cmd in commands if cmd[:2] == ("uv", "venv")]
+        self.assertCountEqual(requests, [*candidate.PYTHONS.values(), candidate.GIL_315 + "+gil"])
+
+    def test_bundle_checks_the_build_hashes_and_lists_only_the_distributions_and_provenance(self) -> None:
+        root = temporary_directory(self)
+        parts = root / "build" / "candidate"
+        source = parts / "source"
+        self.enterContext(mock.patch.multiple(candidate, ROOT=root, PARTS=parts, SOURCE=source))
+        self.enterContext(mock.patch.object(candidate, "output", return_value="commit"))
+        self.enterContext(mock.patch.object(release_checks, "check_wheel"))
+        run = self.enterContext(mock.patch.object(candidate, "run"))
+        release = verify.release_name()
+        names = [f"{release}.tar.gz", f"chronograph-core-{verify.project_version()}.crate"]
+        for target in ("source", *candidate.PLATFORMS):
+            directory = parts / target
+            directory.mkdir(parents=True)
+            files = (
+                names
+                if target == "source"
+                else [f"{release}-{tags}-{target}.whl" for tags in ("cp311-abi3", "cp314-cp314t", "cp315-abi3.abi3t")]
+            )
+            for name in files:
+                (directory / name).write_bytes(name.encode())
+            record = {
+                "commit": "commit",
+                "sdist": hashlib.sha256(names[0].encode()).hexdigest(),
+                "files": {name: hashlib.sha256(name.encode()).hexdigest() for name in files},
+            }
+            (directory / "build.json").write_text(json.dumps(record), encoding="utf-8")
+            if target != "source":
+                names.extend(files)
+        wheel = parts / candidate.PLATFORMS[-1] / names[-1]
+        wheel.write_bytes(b"another build")
+        with self.assertRaisesRegex(ValueError, "files differ"):
+            candidate.collect()
+        run.assert_not_called()
+        wheel.write_bytes(wheel.name.encode())
+        candidate.collect()
+        audit, twine = run.call_args_list
+        self.assertCountEqual([p.name for p in audit.args if isinstance(p, Path)], [n for n in names if "abi3" in n])
+        self.assertCountEqual(
+            [p.name for p in twine.args if isinstance(p, Path)], [n for n in names if not n.endswith(".crate")]
+        )
+        bundle = root / "build" / "release-candidate"
+        names.append("provenance.json")
+        sums = (bundle / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+        self.assertCountEqual(sums, [f"{hashlib.sha256((bundle / n).read_bytes()).hexdigest()}  {n}" for n in names])
+        self.assertCountEqual([p.name for p in bundle.iterdir()], [*names, "SHA256SUMS"])
 
 
 class Limits(unittest.TestCase):

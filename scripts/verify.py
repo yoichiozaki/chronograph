@@ -1393,7 +1393,7 @@ def check_entry_points(text: str) -> list[str]:
     return [] if found == expected else [f"entry_points.txt: {found} instead of {expected}"]
 
 
-def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
+def check_wheel(wheel: Path, family: str = "abi3", *, repaired: Collection[str] = ()) -> tuple[bool, str]:
     """Whether a wheel is what the project declares: the file name of its family, the same tags in WHEEL, the metadata,
     a description that stands alone, and exactly the files of the Python packages, one extension module for these tags,
     the license files and the records of the build, with their digests and sizes in RECORD."""
@@ -1434,7 +1434,7 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
         problems.append(f"missing the extension module chronograph/{module}")
     source |= {f"{info}/licenses/{name}": x for name, x in repository_files(*LICENSE_FILES).items()}
     made = (*modules[:1], *(f"{info}/{name}" for name in ("METADATA", "WHEEL", "RECORD", SBOM, "entry_points.txt")))
-    problems += check_files(found, source, made)
+    problems += check_files(found, source, (*made, *repaired))
     if f"{info}/entry_points.txt" in files:
         problems += check_entry_points(files[f"{info}/entry_points.txt"].decode(errors="replace"))
     if f"{info}/RECORD" in files:

@@ -69,6 +69,17 @@ marked internal.
 | Rust (`chronograph-core`) | MSRV 1.88; development toolchain 1.100.1 | the job `gpu_msrv` of CI and every native job |
 | Operating systems | Linux (glibc, x86_64 and aarch64), Windows (x86_64), macOS (arm64) | CI |
 
+The [release candidate](release-checklist.md#release-candidate) builds all three wheel families
+above for each target below. These are the planned release files, not a claim that the full CI
+suite runs on every target.
+
+| System | Architectures | Minimum for the wheel |
+|---|---|---|
+| Linux, glibc | x86_64, aarch64 | glibc 2.28 (`manylinux_2_28`) |
+| Linux, musl | x86_64, aarch64 | musl 1.2 (`musllinux_1_2`) |
+| macOS | arm64, x86_64 | macOS 11.0 |
+| Windows | x86_64, arm64 | native 64-bit CPython of the same architecture |
+
 Subinterpreters (including `concurrent.interpreters`), PyPy, CPython ≤ 3.10 and 32-bit platforms
 are not supported. A version or platform counts as
 supported only after CI ran the full installed test suite on it; [STATUS.md](../STATUS.md)

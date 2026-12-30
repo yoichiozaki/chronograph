@@ -34,6 +34,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import dev_python
+import release_checks
 import verify
 from _helpers import temporary_directory
 
@@ -562,12 +563,11 @@ class ArtifactMetadata(unittest.TestCase):
         below = tuple(f"{place}/" for place in places)
         return {name: x for name, x in self.repository.items() if name in places or name.startswith(below)}
 
-    def wheel(
+    def write_wheel(
         self,
         metadata: list[str] | None = None,
         tags: tuple[str, ...] = ("cp311-abi3-win_amd64",),
         name: str = "cp311-abi3-win_amd64",
-        family: str = "abi3",
         module: str = "_native.pyd",
         info: str | None = None,
         description: str | None = None,
@@ -575,9 +575,9 @@ class ArtifactMetadata(unittest.TestCase):
         twice: tuple[str, ...] = (),
         compression: int = zipfile.ZIP_DEFLATED,
         around: tuple[bytes, bytes] = (b"", b""),
-    ) -> str | None:
-        """The problems that check_wheel finds, None for a wheel that passes. The description says everything that the
-        headers must say: only headers count. RECORD has the files as `changed` leaves them, unless it is there."""
+    ) -> Path:
+        """The description says everything that the headers must say: only headers count.
+        RECORD has the files as `changed` leaves them, unless it is there."""
         info = info or self.info
         headers = "\n".join(self.metadata if metadata is None else metadata)
         body = "\n".join(self.metadata) if description is None else description
@@ -601,16 +601,81 @@ class ArtifactMetadata(unittest.TestCase):
             warnings.filterwarnings("ignore", "Duplicate name")
             for file_name in (*written, *twice):
                 z.writestr(file_name, written[file_name])
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / f"{self.release}-{name}.whl"
-            path.write_bytes(around[0] + file.getvalue() + around[1])
-            return self.problems(verify.check_wheel(path, family))
+        path = temporary_directory(self) / f"{self.release}-{name}.whl"
+        path.write_bytes(around[0] + file.getvalue() + around[1])
+        return path
+
+    def wheel(self, metadata: list[str] | None = None, *, family: str = "abi3", **options: Any) -> str | None:
+        return self.problems(verify.check_wheel(self.write_wheel(metadata, **options), family))
 
     def problems(self, result: tuple[bool, str]) -> str | None:
         ok, details = result
         first = details.splitlines()[0]
         self.assertEqual(ok, not first.startswith("PROBLEMS: "))
         return None if ok else first
+
+    def test_release_wheel_needs_the_exact_target_even_when_its_tags_agree(self) -> None:
+        target = "manylinux_2_28_x86_64"
+        for platform in (target, "linux_x86_64", "manylinux_2_28_aarch64", f"{target}.linux_x86_64"):
+            with self.subTest(platform):
+                tags = tuple(f"cp311-abi3-{part}" for part in platform.split("."))
+                wheel = self.write_wheel(tags=tags, name=f"cp311-abi3-{platform}", module="_native.abi3.so")
+                if platform == target:
+                    release_checks.check_wheel(wheel, "abi3", target, [])
+                else:
+                    with self.assertRaisesRegex(ValueError, target):
+                        release_checks.check_wheel(wheel, "abi3", target, [])
+
+    def test_release_wheel_rejects_stale_files_even_with_a_matching_record(self) -> None:
+        for name in ("chronograph/_arrow.py", f"{self.info}/licenses/LICENSE-MIT"):
+            wheel = self.write_wheel(changed={name: b"old\n"})
+            with self.subTest(name), self.assertRaisesRegex(ValueError, re.escape(name)):
+                release_checks.check_wheel(wheel, "abi3", "win_amd64", [])
+
+    def test_release_wheel_size_limit_applies_to_the_upload(self) -> None:
+        wheel = self.write_wheel()
+        size = wheel.stat().st_size
+        with mock.patch.object(release_checks, "PYPI_FILE_LIMIT", size):
+            release_checks.check_wheel(wheel, "abi3", "win_amd64", [])
+        with mock.patch.object(release_checks, "PYPI_FILE_LIMIT", size - 1), self.assertRaisesRegex(ValueError, "PyPI"):
+            release_checks.check_wheel(wheel, "abi3", "win_amd64", [])
+
+    def test_release_wheel_reports_a_truncated_archive(self) -> None:
+        wheel = self.write_wheel()
+        wheel.write_bytes(wheel.read_bytes()[:-22])
+        with self.assertRaisesRegex(ValueError, re.escape(wheel.name)):
+            release_checks.check_wheel(wheel, "abi3", "win_amd64", [])
+
+    def test_release_wheel_rejects_build_paths_in_the_extension(self) -> None:
+        for leak in (
+            b"/opt/custom-builder/crates/src/lib.rs",
+            b"/home/runner/work/repo/src/lib.rs",
+            b"/Users/builder/.cargo/registry/src/lib.rs",
+            rb"D:\a\repo\target\release\module.pdb",
+            r"C:\Users\builder\src\lib.rs".encode("utf-16-le"),
+        ):
+            wheel = self.write_wheel(changed={"chronograph/_native.pyd": b"\xff\0" + leak + b"\0"})
+            with self.subTest(leak), self.assertRaisesRegex(ValueError, "build path"):
+                release_checks.check_wheel(wheel, "abi3", "win_amd64", [Path("/opt/custom-builder")])
+
+    def test_only_the_declared_musllinux_repair_may_accompany_the_extension(self) -> None:
+        target = "musllinux_1_2_x86_64"
+        tag = f"cp311-abi3-{target}"
+        library = "chronograph_vg.libs/libgcc_s-1234abcd.so.1"
+        sbom = f"{self.info}/sboms/auditwheel.cdx.json"
+        files: dict[str, bytes | None] = {
+            "chronograph/_native.abi3.so": b"libgcc_s-1234abcd.so.1",
+            library: b"\x7fELF",
+            sbom: b'{"bomFormat":"CycloneDX","components":[{"name":"chronograph-vg"},{"name":"libgcc"}]}',
+        }
+        for changes in ({}, {library: b"\x7fELF/tmp/build"}, {sbom: None}, {library + ".extra": b"other"}):
+            wheel = self.write_wheel(tags=(tag,), name=tag, module="_native.abi3.so", changed=files | changes)
+            self.assertFalse(verify.check_wheel(wheel)[0])
+            if changes:
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    release_checks.check_wheel(wheel, "abi3", target, [])
+            else:
+                release_checks.check_wheel(wheel, "abi3", target, [])
 
     def test_every_other_header_is_a_problem_that_names_it(self) -> None:
         self.assertIsNone(self.wheel())
