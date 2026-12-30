@@ -45,7 +45,9 @@ Chronograph is unreleased. Before any public package release:
 `.github/workflows/release-candidate.yml` has read access to the contents and needs no secret.
 It neither tags nor publishes anything. It packs `chronograph-core` and one sdist, then builds
 every wheel from that sdist. Linux uses the official PyPA policy images and checks the policy
-with `auditwheel show`. Each build uses the Rust version in `rust-toolchain.toml`.
+with `auditwheel show`. On musllinux, review the bundled GCC runtime and its separate
+`auditwheel.cdx.json` bill of materials in the license review in item 5. Each build uses
+the Rust version in `rust-toolchain.toml`.
 
 On fresh runners, pip installs each wheel into an empty environment. Linux tries AlmaLinux 8
 and Debian 11, or Alpine for musllinux. macOS and Windows x86_64 use older runner images;

@@ -658,6 +658,25 @@ class ArtifactMetadata(unittest.TestCase):
             with self.subTest(leak), self.assertRaisesRegex(ValueError, "build path"):
                 release_checks.check_wheel(wheel, "abi3", "win_amd64", [Path("/opt/custom-builder")])
 
+    def test_only_the_declared_musllinux_repair_may_accompany_the_extension(self) -> None:
+        target = "musllinux_1_2_x86_64"
+        tag = f"cp311-abi3-{target}"
+        library = "chronograph_vg.libs/libgcc_s-1234abcd.so.1"
+        sbom = f"{self.info}/sboms/auditwheel.cdx.json"
+        files: dict[str, bytes | None] = {
+            "chronograph/_native.abi3.so": b"libgcc_s-1234abcd.so.1",
+            library: b"\x7fELF",
+            sbom: b'{"bomFormat":"CycloneDX","components":[{"name":"chronograph-vg"},{"name":"libgcc"}]}',
+        }
+        for changes in ({}, {library: b"\x7fELF/tmp/build"}, {sbom: None}, {library + ".extra": b"other"}):
+            wheel = self.write_wheel(tags=(tag,), name=tag, module="_native.abi3.so", changed=files | changes)
+            self.assertFalse(verify.check_wheel(wheel)[0])
+            if changes:
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    release_checks.check_wheel(wheel, "abi3", target, [])
+            else:
+                release_checks.check_wheel(wheel, "abi3", target, [])
+
     def test_every_other_header_is_a_problem_that_names_it(self) -> None:
         self.assertIsNone(self.wheel())
         for old, new in (

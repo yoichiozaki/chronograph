@@ -184,7 +184,7 @@ def check_source() -> None:
         SLIM,
         "sh",
         "-ec",
-        "apt-get update -qq && apt-get install -y --no-install-recommends gcc=4:12.2.0-3 libc6-dev; "
+        "apt-get update -qq; apt-get install -y --no-install-recommends gcc=4:12.2.0-3 libc6-dev=2.36-9+deb12u15; "
         'export PATH="/rust/bin:$PATH"; '
         f"python -m pip install --no-cache-dir {PIP}; python -m pip install --no-cache-dir /dist/*.tar.gz; "
         "python -I /acceptance/test_public.py; python -I /examples/quickstart.py",
@@ -223,7 +223,7 @@ def check(platform: str) -> None:
         finally:
             run("docker", "rm", container)
         for image in [ALPINE] if platform.startswith("musllinux") else [ALMA, DEBIAN]:
-            setup = "apk add --no-cache libgcc libstdc++; " if image == ALPINE else ""
+            setup = "apk add --no-cache libgcc=14.2.0-r4 libstdc++=14.2.0-r4; " if image == ALPINE else ""
             run(
                 "docker",
                 "run",
