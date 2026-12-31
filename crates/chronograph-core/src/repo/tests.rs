@@ -21,6 +21,10 @@ thread_local! {
     static ON_STEP: RefCell<Option<Hook>> = const { RefCell::new(None) };
     /// How often the packs were listed.
     pub(super) static LISTS: Cell<usize> = const { Cell::new(0) };
+    /// From how many commits on a pack is written, in the place of [`PACKED_AT_ONCE`].
+    ///
+    /// [`PACKED_AT_ONCE`]: super::objects::PACKED_AT_ONCE
+    pub(super) static PACKED_FROM: Cell<Option<usize>> = const { Cell::new(None) };
     /// Whether a panic stands for the end of the process, which leaves everything as it is.
     pub(super) static KILLED: Cell<bool> = const { Cell::new(false) };
     pub(super) static LOOKS: Cell<bool> = const { Cell::new(false) };
