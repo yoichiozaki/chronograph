@@ -87,4 +87,4 @@ build/devvenv/bin/python -m unittest discover -s tests/python -t tests/python
   `node scripts/icons.mjs` (needs a Chromium-family browser), which makes the pictures for home
   screens, for cards of shared links and for browsers without SVG icons.
 - Keep pull requests focused; CI must be green on all matrix entries.
-- What is left to do before the first release is on the [release checklist](docs/release-checklist.md).
+- How a release is made is on the [release checklist](docs/release-checklist.md).

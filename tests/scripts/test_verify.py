@@ -976,7 +976,7 @@ class OneVersion(unittest.TestCase):
             "CHANGELOG.md": "# Changelog\n\n## 0.5.0 — unreleased\n\n## 0.4.0\n\nChronograph 0.4 is the first.\n",
             "README.md": "> **Status: 0.5, unreleased.** Install dist/chronograph_vg-0.5.0-*.whl\n",
             "SECURITY.md": "Chronograph is unreleased.\n",
-            "docs/faq.md": "Note that 0.5 is an\nunreleased alpha. Chronograph 0.1\u20130.3 wrote version 1.\n",
+            "docs/faq.md": "Note that 0.5 is\nalpha software. Chronograph 0.1\u20130.3 wrote version 1.\n",
             "python/README.md": "A page.\n",
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -994,7 +994,7 @@ class OneVersion(unittest.TestCase):
             ("SECURITY_md", "Chronograph 0.4 is unreleased.\n", "SECURITY.md: 'Chronograph 0.4 is', but this is 0.5.0"),
             ("README_md", "Status: 0.6, unreleased.\n", "README.md: 'Status: 0.6'"),
             ("README_md", "pip install dist/chronograph_vg-0.4.1-x.whl\n", "README.md: 'chronograph_vg-0.4.1'"),
-            ("docs_faq_md", "Note that 0.4 is an\nunreleased alpha.\n", "docs/faq.md: '0.4 is an\\nunreleased'"),
+            ("docs_faq_md", "Note that 0.4 is\nalpha software.\n", "docs/faq.md: '0.4 is\\nalpha software'"),
             ("python_README_md", "At 0.4 these are public.\n", "python/README.md: 'At 0.4 these are'"),
             ("CHANGELOG_md", "# Changelog\n\n## 0.4.0\n", "CHANGELOG.md, first section says 0.4.0"),
             ("crates_bench_Cargo_toml", '[package]\nversion = "0.4.0"\n', "crates/bench/Cargo.toml says 0.4.0"),

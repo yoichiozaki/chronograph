@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import mutation_controls
 import release_candidate as candidate
 import release_checks
+import release_ready
 import verify
 from _helpers import temporary_directory
 
@@ -260,6 +261,80 @@ class ReleaseCandidate(unittest.TestCase):
         sums = (bundle / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
         self.assertCountEqual(sums, [f"{hashlib.sha256((bundle / n).read_bytes()).hexdigest()}  {n}" for n in names])
         self.assertCountEqual([p.name for p in bundle.iterdir()], [*names, "SHA256SUMS"])
+
+
+class Publish(unittest.TestCase):
+    def test_nothing_is_uploaded_without_a_checked_candidate_and_an_approval(self) -> None:
+        text = (WORKFLOWS / "publish.yml").read_text(encoding="utf-8")
+        self.assertRegex(text, r"\non:\n  workflow_dispatch:\n    inputs:\n(    .*\n)+\npermissions: \{\}\n")
+        for action in re.findall(r"uses: (\S+)", text):
+            self.assertRegex(action, r"@[a-f0-9]{40}$")
+        stages = jobs("publish.yml")
+        self.assertEqual(set(stages), {"check", "pypi", "crates", "release"})
+        self.assertIn("    if: github.ref == 'refs/heads/main'\n", stages["check"])
+        self.assertNotRegex(stages["check"], r": write|secrets")
+        for name, environment in (("pypi", "pypi"), ("crates", "crates-io")):
+            self.assertIn("    needs: check\n", stages[name])
+            self.assertIn(f"    environment:\n      name: {environment}\n", stages[name])
+        self.assertIn("for name in pypi crates-io; do", commands(stages["check"]))
+        self.assertIn("needs.pypi.result == 'success' || needs.crates.result == 'success'", stages["release"])
+        for workflow in set(WORKFLOWS.glob("*.yml")) - {WORKFLOWS / "publish.yml"}:
+            uploads = r"secrets\.|contents: write|pypi-publish|(cargo|uv) publish|twine upload|gh release create"
+            self.assertNotRegex(workflow.read_text(encoding="utf-8"), uploads, workflow.name)
+
+    def test_only_the_files_that_were_checked_can_be_published(self) -> None:
+        bundle = temporary_directory(self)
+        names = [*release_ready.python_files(), release_ready.crate_file()]
+        self.assertEqual(len(set(names)), 2 + 3 * len(candidate.PLATFORMS))
+        for name in names:
+            (bundle / name).write_bytes(name.encode())
+        (bundle / "provenance.json").write_text('{"commit": "this"}', encoding="utf-8")
+        sums = "".join(f"{candidate.digest(p)}  {p.name}\n" for p in bundle.iterdir())
+        (bundle / "SHA256SUMS").write_text(sums, encoding="utf-8")
+        self.assertEqual(release_ready.wrong_files(bundle, "this"), [])
+        self.assertEqual(release_ready.wrong_files(bundle, "that"), ["built from this, but this is that"])
+        changed, gone = names[3], names[5]
+        (bundle / changed).write_bytes(b"another build")
+        (bundle / gone).unlink()
+        (bundle / "other.whl").write_bytes(b"")
+        self.assertCountEqual(
+            release_ready.wrong_files(bundle, "this"),
+            [
+                f"{gone}: missing",
+                f"{changed}: not the file that was checked",
+                "other.whl: does not belong to this version",
+                "other.whl: not the file that was checked",
+            ],
+        )
+
+    def test_a_release_calls_itself_one(self) -> None:
+        root, version = temporary_directory(self), verify.project_version()
+
+        def write(name: str, text: str) -> None:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text, encoding="utf-8")
+
+        def changelog(state: str) -> str:
+            introduction = "New:\n[a](docs/a.md#b), [c](https://c.example/).\n\n- One\n  item.\n- Another."
+            return f"# Changelog\n\n## {version} — {state}\n\n{introduction}\n\n### Added\n\n## 0.1.0 — unreleased\n"
+
+        for page in release_ready.PAGES:
+            write(page, "`pip install` it.\n")
+        manifest = "crates/chronograph-core/Cargo.toml"
+        write(manifest, '[package]\npublish = ["crates-io"]\n')
+        write("CHANGELOG.md", changelog("2027-01-02"))
+        self.assertEqual(release_ready.wrong_texts(root), [])
+        files = f"https://github.com/yoichiozaki/chronograph/blob/v{version}/"
+        self.assertEqual(
+            release_ready.notes(root),
+            f"New: [a]({files}docs/a.md#b), [c](https://c.example/).\n\n- One\n  item.\n- Another.\n\n"
+            f"[All changes]({files}CHANGELOG.md)\n",
+        )
+        write("CHANGELOG.md", changelog("unreleased"))
+        write("SECURITY.md", "\nNothing is published yet.\n")
+        write(manifest, "[package]\npublish.workspace = true\n")
+        wrong = [line.split(": ")[0] for line in release_ready.wrong_texts(root)]
+        self.assertEqual(wrong, ["CHANGELOG.md", "SECURITY.md:2", manifest])
 
 
 class Limits(unittest.TestCase):

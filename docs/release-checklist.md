@@ -1,12 +1,12 @@
 # Release checklist
 
-Chronograph is unreleased. Before any public package release:
+A release is a pull request that says so, a [candidate](#release-candidate) of its last commit, and the
+[upload](#publishing) of what that has checked. Before the upload:
 
-1. **Owner decisions** (made on 2026-12-21 under the owner's delegation): the license is MIT OR
+1. **Decided** (on 2026-12-21 under the owner's delegation): the license is MIT OR
    Apache-2.0 ([decision 36](decisions.md)) and the registry names are `chronograph-vg` on PyPI and
-   `chronograph-core` on crates.io ([decision 37](decisions.md)). Right before the first upload,
-   check that both names are still free (registries reserve nothing before an upload) and set
-   `publish = true` for `chronograph-core` only. Nothing else is missing in the crate: its directory
+   `chronograph-core` on crates.io ([decision 37](decisions.md)). No other crate can be published
+   (`publish` in its manifest). The directory of the crate
    has its readme, copies of both license files (the quick profile compares them) and the test data,
    and the dist profile runs its tests from the packed archive. The page on PyPI is
    `python/README.md`; read it and the summary in `pyproject.toml` again before the upload, because a
@@ -29,13 +29,13 @@ Chronograph is unreleased. Before any public package release:
    quick profile).
 6. Line coverage of `chronograph-core` ≥ 90% (cargo-llvm-cov over the Rust tests and the Python
    suite on an instrumented extension, full profile) and uncovered branches reviewed.
-7. Version bumped consistently in `Cargo.toml` (workspace) and `pyproject.toml`; `CHANGELOG.md`
-   dated. The quick profile compares every manifest, the changelog and the places where the
-   documentation names the current version. README.md, `SECURITY.md`, `docs/stability.md` and
-   `docs/faq.md` also say that nothing is released yet.
-8. Start **Release candidate** by hand on the release commit. Download `release-candidate`,
-   check the commit in `provenance.json`, run `sha256sum -c SHA256SUMS` there and review the
-   [wheel matrix](stability.md#supported-platforms). Keep the checksums with the release.
+7. Version bumped consistently in `Cargo.toml` (workspace) and `pyproject.toml`; its section in
+   `CHANGELOG.md` has a date, and an introduction that is also the text of the release on GitHub.
+   The quick profile compares every manifest, the changelog and the places where the
+   documentation names the current version. `scripts/release_ready.py` names the pages that do not say yet
+   that there is a release.
+8. **Release candidate** has passed for the last commit of the pull request. Review the
+   [wheel matrix](stability.md#supported-platforms) in its `provenance.json`.
    Do not upload the ordinary CI wheels: PyPI rejects `linux_x86_64` and `linux_aarch64`.
 9. `mypy.stubtest` and `mypy --strict` green in the dist profile; every documentation example runs
    (`tests/python/test_docs.py`); the property campaign and the mutation controls green in the full profile.
@@ -79,8 +79,34 @@ For another native runner copy `build/candidate/source` from the same commit and
 `platform` from the workflow for `build` and `check`. With all platform directories back
 under `build/candidate`, `python scripts/release_candidate.py collect` makes the bundle.
 
-**Owner only:** decide whether and when to release. Recheck both registry names (item 1),
-configure PyPI trusted publishing for a separate publishing workflow, and review the tag and
-release notes. After enabling publication of the core crate only, rerun the checks on the final
-commit. `cargo publish --locked -p chronograph-core`, uploading the checked Python distributions
-and creating a GitHub release are separate decisions, not steps of this workflow.
+## Publishing
+
+**A version cannot be taken back.** A registry never takes the same version twice; it can only hide one (*yank*). So whether
+and when there is a release is for the owner to decide, and
+`.github/workflows/publish.yml` asks for an approval before each upload ([decision 139](decisions.md)).
+
+```sh
+gh workflow run release-candidate.yml --ref BRANCH     # the branch of the pull request; its ID is RUN below
+gh pr merge --merge                                    # a merge commit, so that the commit of the candidate is in main
+gh workflow run publish.yml -f candidate=RUN           # checks everything and uploads nothing
+gh workflow run publish.yml -f candidate=RUN -f to="PyPI and crates.io"
+```
+
+The first job can only read. It goes on if the run is a candidate that has passed, its commit is in `main`, every file has the
+checksum with which it was checked, the pages speak of a release, and both environments ask the owner. Then *Review
+deployments* on the page of the run approves the uploads. After them the workflow makes the release on GitHub, with the
+tag, the checksums and the provenance. If only one upload has gone through, start it again: it asks both registries what they have.
+
+**What the owner has to set up once:**
+
+1. **PyPI** ([trusted publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/), no token): log in, open
+   <https://pypi.org/manage/account/publishing/> and add a pending publisher for GitHub with the project name `chronograph-vg`, the
+   owner `yoichiozaki`, the repository `chronograph`, the workflow `publish.yml` and the environment `pypi`. That
+   reserves nothing: the name belongs to whoever uploads first.
+2. **crates.io**, whose first version needs a token: log in with GitHub, confirm the email address in the settings, and
+   make a token at <https://crates.io/settings/tokens/new> with the scope `publish-new`, the crate `chronograph-core` and an expiry of a few
+   days. `gh secret set CARGO_REGISTRY_TOKEN --env crates-io` asks for it.
+3. After the first version, add `publish.yml` with the environment `crates-io` under *Trusted Publishing* in the settings of the
+   crate, delete the token there and the secret here. The workflow needs neither then.
+
+Both environments exist, with the owner as the reviewer and `main` as the only branch.

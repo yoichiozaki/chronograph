@@ -1,0 +1,162 @@
+name: Publish
+
+# Uploads the files that a run of "Release candidate" has built and checked, and nothing else (docs/release-checklist.md).
+# Somebody starts it by hand on `main`. Every upload waits for the approval of the owner in its environment.
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: ID of the run of "Release candidate"
+        required: true
+      to:
+        description: Where to
+        type: choice
+        options: [nowhere, PyPI and crates.io, PyPI, crates.io]
+
+permissions: {}
+
+concurrency:
+  group: publish
+
+jobs:
+  check:
+    name: what would be published
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      commit: ${{ steps.run.outputs.commit }}
+      version: ${{ steps.files.outputs.version }}
+      pypi: ${{ steps.files.outputs.pypi }}
+      crates: ${{ steps.files.outputs.crates }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ inputs.candidate }}
+    steps:
+      - name: the run is a candidate that has passed
+        id: run
+        run: |
+          [[ "$RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" --jq '
+            if .path == ".github/workflows/release-candidate.yml" and .conclusion == "success"
+              and .head_repository.full_name == env.GITHUB_REPOSITORY
+            then "commit=" + .head_sha else error("not a candidate that has passed: " + .html_url) end' >> "$GITHUB_OUTPUT"
+      - name: both environments ask the owner
+        run: |
+          for name in pypi crates-io; do
+            gh api "repos/$GITHUB_REPOSITORY/environments/$name" --jq '
+              if any(.protection_rules[]; .type == "required_reviewers") then .name else error("no approval: " + .name) end'
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.run.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: its commit is in main
+        run: git merge-base --is-ancestor HEAD origin/main
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-candidate
+          path: build/release-candidate
+          run-id: ${{ inputs.candidate }}
+          github-token: ${{ github.token }}
+      - name: the files are those of the candidate, and the texts those of a release
+        id: files
+        run: |
+          set -o pipefail
+          uv run --no-project --python 3.13.18 python scripts/release_ready.py build/release-candidate | tee -a "$GITHUB_OUTPUT"
+          ls -l build/upload/*
+          cat build/upload/rest/notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python
+          path: build/upload/python
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rest
+          path: build/upload/rest
+          if-no-files-found: error
+          retention-days: 7
+
+  pypi:
+    needs: check
+    if: contains(inputs.to, 'PyPI') && needs.check.outputs.pypi == 'open'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: pypi
+      url: https://pypi.org/project/chronograph-vg/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  crates:
+    needs: check
+    if: contains(inputs.to, 'crates.io') && needs.check.outputs.crates == 'open'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/chronograph-core
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rest
+          path: build/rest
+      # Cargo uploads only what it packs itself. This is the same file, byte for byte.
+      - run: |
+          cargo package --locked --no-verify -p chronograph-core --target-dir build/cargo
+          cmp build/cargo/package/chronograph-core-*.crate build/rest/chronograph-core-*.crate
+      # crates.io trusts a workflow only with a crate that exists. The first version needs a token of the owner.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+        if: env.HAS_TOKEN == 'false'
+      - run: cargo publish --locked --no-verify -p chronograph-core --target-dir build/cargo
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+
+  release:
+    needs: [check, pypi, crates]
+    if: >-
+      !cancelled() && needs.pypi.result != 'failure' && needs.crates.result != 'failure'
+      && (needs.pypi.result == 'success' || needs.crates.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.check.outputs.version }}
+      COMMIT: ${{ needs.check.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rest
+      - run: |
+          gh release view "$TAG" || gh release create "$TAG" --target "$COMMIT" --title "Chronograph ${TAG#v}" \
+            --notes-file notes.md SHA256SUMS provenance.json

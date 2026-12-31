@@ -421,7 +421,7 @@ def page_html(current: str, title: str, body: str, toc: str, footer: str) -> str
 {on_page}
 <main class="doc" id="main">{body}</main>
 </div>
-<footer class="foot">Chronograph {project_version()} (unreleased) · MIT OR Apache-2.0. {footer}</footer>
+<footer class="foot">Chronograph {project_version()} · MIT OR Apache-2.0. {footer}</footer>
 </body></html>"""
 
 
