@@ -5236,17 +5236,20 @@ fn processes_store_pack_and_collect_at_once() {
         };
         let repo = open();
         let done = || place.join("done").exists();
+        // Who waits for the lock looks for it every 20 ms: without a pause, one of the two would keep the other out.
+        let again_and_again = |run: &dyn Fn()| {
+            while !done() {
+                run();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
         match role.as_str() {
-            "pack" => {
-                while !done() {
-                    pack(&repo);
-                }
-            }
-            "collect" => {
-                while !done() {
-                    collect(&repo).unwrap();
-                }
-            }
+            "pack" => again_and_again(&|| {
+                pack(&repo);
+            }),
+            "collect" => again_and_again(&|| {
+                collect(&repo).unwrap();
+            }),
             "read" => {
                 while !done() {
                     for repo in [&repo, &open()] {
