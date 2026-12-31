@@ -17,7 +17,11 @@ Chronograph is unreleased. Before any public package release:
 3. CI is green on every matrix entry for the release commit; record the run ID in `STATUS.md`.
 4. Benchmarks rerun with `python scripts/verify.py --profile bench` on documented hardware; tables in
    `docs/performance.md` regenerated with `scripts/bench_report.py --update-docs`; adverse cases kept;
-   the algorithm library compared with NetworkX again (`scripts/bench_library.py`).
+   the algorithm library compared with NetworkX again (`scripts/bench_library.py`). To run both on
+   a hosted machine, use `gh workflow run bench.yml --ref <branch> -f profile=preflight`. Download
+   `bench-preflight`, check the run commit, and use `--section` with `--update-docs` to keep older
+   tables: the generator and the hardware may differ. Recheck the library results with
+   `python scripts/bench_library.py --report <library-run>`.
 5. `cargo audit` shows no unreviewed advisories for the three lockfiles (root,
    `crates/chronograph-bench`, `crates/chronograph-gpu`; the wheel has no Python runtime
    dependencies); dependency licenses of all three workspaces reviewed (`build/evidence/*/licenses*`);

@@ -12,11 +12,11 @@ on:
         type: choice
         options: [smoke, standard, target, alternatives, stream, preflight]
       reps:
-        description: "measured repetitions"
+        description: "measured repetitions (not used by stream or preflight)"
         required: true
         default: "5"
       scenarios:
-        description: "branches per cohort, if fewer than the profile has (target has 1,000, for hundreds of hours: 10 are enough)"
+        description: "smoke, standard or target: branches per cohort (target has 1,000, for hundreds of hours: 10 are enough)"
         required: false
         default: ""
 

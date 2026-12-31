@@ -14,7 +14,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import bench_alternatives
 import bench_stream
-from _helpers import run_script
+import verify
+from _helpers import run_script, temporary_directory
 from bench_alternatives import CHRONOGRAPH
 
 
@@ -128,6 +129,27 @@ class Stream(unittest.TestCase):
         self.assertEqual(bench_stream.percentile(times, 99), 5)
         times.update({7: 98, 200: 2})
         self.assertEqual(bench_stream.percentile(times, 99), 200)
+
+    def test_the_table_needs_the_original_measurements(self) -> None:
+        out = temporary_directory(self)
+        args = ("--update-docs", str(out))
+        files = [out / name for name in ("manifest.json", "windows.jsonl", "summary.md")]
+        for path in files:
+            path.write_bytes(b"{}\n")
+        verify.write_sums(out, files)
+        with mock.patch.object(bench_stream.bench_report, "update_doc_section") as update:
+            for path in files:
+                with self.subTest(path.name):
+                    path.write_bytes(b"{}\n\n")
+                    with self.assertRaises(SystemExit):
+                        run_script(bench_stream.main, *args)
+                    path.unlink()
+                    with self.assertRaises(SystemExit):
+                        run_script(bench_stream.main, *args)
+                    path.write_bytes(b"{}\n")
+            update.assert_not_called()
+            self.assertEqual(run_script(bench_stream.main, *args), (0, ""))
+            update.assert_called_once_with("stream", "{}\n")
 
 
 if __name__ == "__main__":
