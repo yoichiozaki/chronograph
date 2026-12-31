@@ -1,6 +1,8 @@
 # Chronograph delivery ledger
-Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
-and benchmark data under ignored `build/bench/`.
+Evidence-backed status. Superseded results are marked *stale*. Benchmark data live under the ignored `build/bench/` of the machine
+that measured, raw logs of local runs under `build/evidence/`. The logs from before 2026-12-31 were deleted on that day, to free the disk.
+A path to one of them still names the run that a result comes from, but the result can only be repeated and not looked up any more. The
+runs of the CI can be looked up: GitHub keeps their logs and evidence for 90 days.
 
 ## Checks of the whole library (complete, 2026-12-31)
 
@@ -60,7 +62,8 @@ no further mistake (#1003), and neither did 230,000 versions of longer histories
 and 320,000 comparisons of `COUNT` with a model (#1001). 84 mistakes were planted in the part that decides which conditions cannot fail: 78 are noticed now, and the
 other six change nothing (#1005). The public API was read as a whole, and got one name for one thing (#995). A workflow makes everything that a release would
 consist of, for eight platforms, and installs it in clean systems, without publishing anything (#999). Its first run (52820285198) made 24 wheels, the sdist and the
-crate, and all of them passed their checks, on Linux with glibc 2.28 and musl 1.2, macOS 15 and Windows Server 2022, on x86-64 and ARM.
+crate, and all of them passed their checks, on Linux with glibc 2.28 and musl 1.2, macOS 15 and Windows Server 2022, on x86-64 and ARM. The run on `main` at
+41a0a914 (52863921573) passed all of it again; what `main` got after that concerns tests, workflows and documents only.
 
 **Evidence:** #1007 passed CI (52853623281), macOS (52853623319) and Pages (52853623321) at 936c8a15, whose files are those of `main` at 41a0a914. The live pages were tried
 afterwards: the playground with a query of the new kind, the Ontology Studio, the Resilience Lab, Constellation and the comparison side by side. Some tests had measured time so

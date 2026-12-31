@@ -3182,8 +3182,7 @@ In the last case nearly everything is new, and `parse` reads the same document i
 RDFC-1.0 work depends on the structure, not the size: blank nodes that differ in their own
 triples, like the 20,000 addresses here, need no Hash N-Degree Quads at all. For indistinguishable
 blank nodes, `Dataset::canonicalize` with an unlimited work limit reported these
-`Canonical::work()` counts (release build, same machine and conditions, raw output in
-`build/rdfc-work-after.txt`):
+`Canonical::work()` counts (release build, same machine and conditions):
 
 | Input | Work units | Time |
 |---|---:|---:|
@@ -3205,7 +3204,7 @@ annotation). Building the snapshot took 3.43 s (it was not [one pass](#rdf-inter
 `SELECT (COUNT(*) AS ?n) { ?e ex:value ?v }`, took 0.182 s, of which building the snapshot's index
 of edge keys is most: the same query took 0.012 s afterwards. Then every query ran five times on
 the warm snapshot, and every update five times on a fresh branch of it. Intel Core i7-12700K,
-Windows 11, release build, 2026-12-23, raw output in `build/sparql-bench-200k-final.json`; the
+Windows 11, release build, 2026-12-23; the
 machine was otherwise idle at the start and end of the run (CPU load 5 % and 2 %), but other
 sessions share it, so the numbers are indicative.
 
@@ -3230,7 +3229,7 @@ sessions share it, so the numbers are indicative.
 | `INSERT { ?e ex:note [ ex:text "checked" ] } WHERE { ?e a ex:Class7 }` | 0 / 4,000 | 0.22 s |
 | `INSERT DATA { [] ex:text "second" }`, not the first such update of the workspace | 0 / 1 | 0.08 ms |
 
-The last two rows were measured on 2026-12-26 (`build/sparql-bench-final2.json`), after updates with
+The last two rows were measured on 2026-12-26, after updates with
 blank nodes had been rewritten, while other builds kept the processor 30 to 100 % busy. Four runs gave
 0.18 to 0.25 s and 0.06 to 0.09 ms; most other rows took 1.1 to 2 times as long as in the tables.
 
@@ -3252,8 +3251,7 @@ before it looked at `LIMIT` or `ASK`. Now an operator computes the solutions tha
 ([decision 95](decisions.md)). Seven queries that need a part of their solutions joined the benchmark, and
 the programs with the engine before and after the change ran in turns on the same data: before, after,
 after, before, and the same again, with three repetitions each time, so every number is the median of 12.
-Same machine, 2026-12-27, raw output in `build/sparql-early-1-before.json` to
-`build/sparql-early-8-before.json`. Other builds kept the processor 34 to 100 % busy, so both programs ran
+Same machine, 2026-12-27. Other builds kept the processor 34 to 100 % busy, so both programs ran
 on the performance cores with a raised priority, and the numbers are indicative.
 
 | Query | Before | After |
@@ -3418,8 +3416,7 @@ units:
   check, with plain DRed overdeletion, deleting one arc of the 400-node closure of the quick run
   (60,406 facts) overdeleted 16,010 facts on average before exhausting its budget, and the
   update rebuilt, 0.7 times as fast as a fresh evaluation; with the check it deleted 21 facts and
-  ran 147 times faster (`build/datalog-bench-quick-plain-dred.txt` and
-  `build/datalog-bench-quick.txt`, from `cargo run --release -p chronograph-core --example
+  ran 147 times faster (`cargo run --release -p chronograph-core --example
   datalog_updates -- --quick`).
 - The adverse cases are batches that change a large part of the result. Inserting 100 arcs into
   the tree multiplies the same-generation relation by ten. The update goes on, since a fresh
@@ -3438,8 +3435,8 @@ units:
 ## Ontology reasoning, alignment and repair (0.5)
 
 The `ontology_bench` example measures the [ontology toolkit](ontology.md) on generated
-ontologies (`cargo run --release --locked -p chronograph-core --example ontology_bench`; raw
-output in `build/ontology-bench.txt`, and `build/ontology-bench-quick.txt` for `-- --quick`).
+ontologies (`cargo run --release --locked -p chronograph-core --example ontology_bench`, with
+`-- --quick` for a short run).
 Windows 11, Intel Core i7-12700K, release build, 2026-12-23; other builds were running on the
 machine, so the times are indicative.
 
@@ -3551,7 +3548,7 @@ pair). The exact repair removed 10 correspondences (confidence 8.375) and the gr
 correspondences the exact repair removed were wrong: 6 of the 60 added ones, and 4 that the
 matchers found with confidence 1 between classes whose perturbed labels had become equal. The
 greedy repair kept those 4 (confidence 1 comes first) and removed 21 right correspondences
-that contradict them, on 3 pairs (`build/ontology-bench-repairs.txt`, from `-- --repairs`, which
+that contradict them, on 3 pairs (`-- --repairs`
 prints every pair's removals). The exact repair raised the mean precision from 0.924 to 0.932
 (F1 0.864 to 0.867): wrong correspondences that make no class unsatisfiable stay. Median times:
 35.0 ms greedy, 43.3 ms exact. The example checks that no class the ontologies leave
@@ -3627,8 +3624,8 @@ batch. The base index followed every version (dynamic policy); the update that n
 evaluation gave the times to beat. The engines took turns (before, after, after, before) with two
 repetitions each time. A time is the best of an engine's four, a ratio has both of its times from the same
 engine, and all three ways gave the same facts. Intel Core i7-12700K, Windows 11, release builds without
-LTO, 2026-12-27; five programs ran at the same time, beside other work on the machine. The harness and its
-raw output are under the ignored `build/grid/`.
+LTO, 2026-12-27; five programs ran at the same time, beside other work on the machine. The harness was made
+for this experiment and has not been kept.
 
 **Graphs that the rule was not made for.** The rule and its weights are the best of more than two hundred
 variants that were simulated on the first ten programs, with other graphs and batches. A choice looks
@@ -3799,7 +3796,7 @@ focus nodes that they reach, before it can validate those.
 kind as [queries](shacl.md#constraints-that-are-sparql-queries): five `SELECT` queries (one groups and
 counts, three have a `FILTER NOT EXISTS`) and a constraint component whose `ASK` query matches the
 emails. They find the same 1,107 results on the base version. Both halves were run three times, on the
-same machine on 2026-12-27 while others built on it (`build/shacl-bench-queries1.txt` to `3.txt`). The
+same machine on 2026-12-27 while others built on it. The
 table has the medians of the three runs under the dynamic policy, the ratio of those for the queries,
 and their work, which was the same in every run:
 
@@ -3831,7 +3828,7 @@ and their work, which was the same in every run:
 
 The query engine was rebuilt for [statements that change a workspace](query.md#changing-a-workspace)
 and the full read pipeline (issue #261). Read queries were measured before and after: a small
-harness (kept with its raw output under the ignored `build/perf261/`, not part of the repository)
+harness (made for this comparison and not kept)
 compiled twice, once against `chronograph-core` at `61e7b3e` (the commit the work started from)
 and once against the new engine, with the workspace's release settings (`codegen-units = 1`,
 thin LTO, Rust 1.100.1 `x86_64-pc-windows-gnu`). The graph: 20,000 nodes `v00000`…, 100,000
@@ -3983,8 +3980,7 @@ Python API, measured by `scripts/bench_linear_programs.py` (release wheel, CPyth
 1.18.1, Windows 11, Intel Core i7-12700K, 2026-12-27). *Before* is commit 59c0f32, whose simplex
 priced by Dantzig's rule and updated its factors with an eta file, on the same data; *after* is the
 engine of [decision 96](decisions.md) (#269). Other builds were running on the machine, so the times
-are indicative; the pivots and rounds are the same in every run. The raw output is under
-`build/perf269/`, which is not committed.
+are indicative; the pivots and rounds are the same in every run.
 
 **Linear programs.** The fastest of 84 solves (three before), and of SciPy's HiGHS
 (`linprog(method="highs")`, sparse matrices) on the same data. The transportation problems have
@@ -4138,8 +4134,7 @@ time divided by the update time; *seeds* and *delta* (matches lost plus matches 
 the update's stats, *changed* is the number of rows in the change feed (added plus removed), and
 *work* is the update's work units. Every update stayed incremental. Windows 11, Intel Core
 i7-12700K, Rust 1.100.1 (`x86_64-pc-windows-gnu`), release build, 2026-12-22; other builds were
-running on the machine, so the times are indicative. The raw output is under the ignored
-`build/bench-standing/`.
+running on the machine, so the times are indicative.
 
 | Query | Rows | Fresh query | Standing build | Build work |
 |---|---:|---:|---:|---:|
@@ -4237,7 +4232,8 @@ as sets, and the standing query as a table, its columns and its rows in their or
 comparisons per run found a difference. The browser column is the page's own timing table
 (`window.studio.timings`) from three runs of `tests/site/ontology_studio_browser.mjs` in headless Chrome
 159 on the built site. Windows 11, performance cores of an Intel Core i7-12700K, Node.js 26.15.1, Rust
-1.100.1, 2026-12-27, commit f04804bf. The raw output is under the ignored `build/bench-ontology-studio/`.
+1.100.1, 2026-12-27, commit f04804bf. The script writes its raw output to
+`build/bench-ontology-studio/`, which Git ignores.
 
 | Step | Node.js median | Range | Chrome median (3 runs) |
 |---|---:|---:|---:|
@@ -4301,8 +4297,8 @@ comparisons per run found a difference. The browser column is the page's own tim
 WebAssembly module (`--profile wasm`), 5 times with a fresh instance. Each repetition runs the
 network for 20 s of its time to warm up, then for 60 s flat out. The `advance` rows feed 20,000
 events to the engine alone, 1,000 per request. Windows 11, Intel Core i7-12700K on its performance cores
-(`start /high /affinity FFFF`), Node.js 26.15.1, Rust 1.100.1, 2026-12-25. The raw output is under
-the ignored `build/bench-constellation/`.
+(`start /high /affinity FFFF`), Node.js 26.15.1, Rust 1.100.1, 2026-12-25. The script writes its raw
+output to `build/bench-constellation/`, which Git ignores.
 
 Outside the timed blocks the script compares 80 of the tables that it timed, before they are released,
 with Dijkstra's algorithm in JavaScript on the links that the orbits give for the moment: the first
@@ -4359,8 +4355,7 @@ outside the timed block; every revert's content was checked against it. 11 proce
 build, interleaved and pinned to one logical processor (`start /affinity`); the table gives the
 median of the runs' medians of 7 repetitions, in µs (ranges for the most variable case).
 Windows 11, Intel Core i7-12700K, Rust 1.100.1 (`x86_64-pc-windows-gnu`), 2026-12-23; other
-builds were running on the machine, so the times are indicative. The raw output is under the
-ignored `build/bench-revert/`.
+builds were running on the machine, so the times are indicative.
 
 | Commit reverted | Versions visited | `revert`, base | `revert`, this change | By hand |
 |---|---:|---:|---:|---:|
@@ -4442,7 +4437,8 @@ and acyclic, with four edges per node), a path, a tree, a grid, a complete bipar
 graph and a tournament, from 100,000 nodes down to 1,000 until a function is done in time. (Functions
 whose memory grows with the square of the nodes start at 1,000.) A second run lets the functions work
 for 3 seconds on random graphs of 200,000 nodes. Windows 11, Intel Core i7-12700K, CPython 3.13,
-2026-12-27; other builds ran at the same time. The raw output is under the ignored `build/bench/`.
+2026-12-27; other builds ran at the same time. The script writes its raw output to a directory of its own
+under `build/bench/`, which Git ignores.
 
 | Milliseconds after the time was up | Timeouts of 50 and 200 ms | Timeout of 3 s |
 |---|---:|---:|
