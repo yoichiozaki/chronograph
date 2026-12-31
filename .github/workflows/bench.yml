@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: "target: a job for each workload and kind; alternatives: the other tools of docs/alternatives.md"
+        description: "target: split by workload and kind; stream: three hours of changes; preflight: release benchmarks"
         required: true
         default: smoke
         type: choice
-        options: [smoke, standard, target, alternatives]
+        options: [smoke, standard, target, alternatives, stream, preflight]
       reps:
         description: "measured repetitions"
         required: true
@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   bench:
-    if: inputs.profile != 'alternatives'
+    if: contains(fromJSON('["smoke", "standard", "target"]'), inputs.profile)
     name: ${{ inputs.profile }}, ${{ matrix.kinds }}, ${{ matrix.workloads }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
@@ -48,13 +48,16 @@ jobs:
           case "$SCENARIOS" in
             *[!0-9]*) echo "::error::scenarios must be a positive integer or empty, not '$SCENARIOS'"; exit 1 ;;
           esac
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - &python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+      - &rust
+        name: Install pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run benchmark
@@ -75,17 +78,13 @@ jobs:
           path: build/bench
 
   report:
-    if: ${{ !cancelled() && inputs.profile != 'alternatives' }}
+    if: ${{ !cancelled() && needs.bench.result != 'skipped' }}
     needs: bench
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
+      - *checkout
+      - *python
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bench-*
@@ -100,18 +99,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - *checkout
+      - *python
+      - &uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.14.0"
           enable-cache: false
-      - name: Install pinned Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install && rustup show active-toolchain
+      - *rust
       - name: Install the wheel and the other tools
         run: |
           uv build --wheel --python 3.13 --out-dir "$RUNNER_TEMP/wheel"
@@ -128,3 +123,41 @@ jobs:
         with:
           name: bench-alternatives
           path: build/bench
+
+  study:
+    if: inputs.profile == 'stream' || inputs.profile == 'preflight'
+    name: ${{ inputs.profile }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - *checkout
+      - *python
+      - *uv
+      - *rust
+      - name: Install the wheel and the reference library
+        run: |
+          uv build --wheel --python 3.13 --out-dir "$RUNNER_TEMP/wheel"
+          uv venv --python 3.13 "$RUNNER_TEMP/venv"
+          uv pip install --no-cache --python "$RUNNER_TEMP/venv" "$RUNNER_TEMP/wheel"/*.whl -c requirements-test.txt networkx scipy
+      - name: Check a short replay, then measure three hours
+        if: inputs.profile == 'stream'
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" scripts/bench_stream.py --size small --windows 2
+          "$RUNNER_TEMP/venv/bin/python" scripts/bench_stream.py --seconds 10800
+          cat build/bench/stream-*/summary.md > "$GITHUB_STEP_SUMMARY"
+      - name: Release checklist, smoke and standard profiles
+        if: inputs.profile == 'preflight'
+        run: python scripts/verify.py --profile bench
+      - name: Release checklist, algorithm library against NetworkX
+        if: inputs.profile == 'preflight'
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" scripts/bench_library.py --profile standard
+          cat build/bench/library-*/summary.md > "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: bench-${{ inputs.profile }}
+          path: |
+            build/bench
+            build/evidence
+          if-no-files-found: error

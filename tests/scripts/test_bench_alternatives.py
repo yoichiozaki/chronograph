@@ -1,4 +1,4 @@
-"""Self-tests of scripts/bench_alternatives.py (no other tool needed, no timing): a run fails if two ways give
+"""Self-tests of the alternatives and stream benchmarks (no other tool needed, no timing): a run fails if two ways give
 different answers, if Chronograph gets a merge wrong, and if there is nothing of Chronograph to measure."""
 
 from __future__ import annotations
@@ -6,12 +6,14 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import bench_alternatives
+import bench_stream
 from _helpers import run_script
 from bench_alternatives import CHRONOGRAPH
 
@@ -87,6 +89,45 @@ class Answers(unittest.TestCase):
             self.assertEqual(self.run_with(results, "--jobs", "rdf")[0], 1)
         with self.assertRaises(SystemExit):
             self.run_with(results, "--jobs", "rdf", "--runs", "0")
+
+
+class Stream(unittest.TestCase):
+    def test_replay_continues_from_the_previous_window_without_no_ops(self) -> None:
+        size = bench_alternatives.SIZES["small"]
+        arcs = dict(bench_alternatives.network(size))
+        changes, replay = bench_stream.windows(size), bench_stream.windows(size)
+        for _ in range(3):
+            edits = next(changes)
+            self.assertEqual(edits, next(replay))
+            counts: Counter[str] = Counter()
+            for kind, u, v, weight in edits:
+                if kind == "add":
+                    self.assertNotIn((u, v), arcs)
+                elif kind == "remove":
+                    del arcs[u, v]
+                else:
+                    self.assertNotEqual(arcs[u, v], weight)
+                    kind = "increase" if arcs[u, v] < weight else "decrease"
+                if kind != "remove":
+                    arcs[u, v] = weight
+                counts[kind] += 1
+            self.assertEqual(counts, dict.fromkeys(("add", "remove", "increase", "decrease"), size.events // 4))
+
+    def test_both_probes_and_reachability_must_agree(self) -> None:
+        expected = {"n0": 0, "n1": 3}
+        sample = bench_stream.Sample()
+        replies = {policy: bench_stream.Reply(sample, [None, 3], expected) for policy in bench_stream.POLICIES}
+        bench_stream.check(1, replies, expected)
+        for other, distances in (([0, 3], expected), ([3], expected), ([None, 3], {"n0": 0})):
+            with self.subTest(other=other, distances=distances), self.assertRaises(ValueError):
+                replies["dynamic"] = bench_stream.Reply(sample, other, distances)
+                bench_stream.check(1, replies, expected)
+
+    def test_p99_counts_individual_changes_across_windows(self) -> None:
+        times = Counter({5: 99, 500: 1})
+        self.assertEqual(bench_stream.percentile(times, 99), 5)
+        times.update({7: 98, 200: 2})
+        self.assertEqual(bench_stream.percentile(times, 99), 200)
 
 
 if __name__ == "__main__":
