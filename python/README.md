@@ -33,9 +33,12 @@ The distribution is `chronograph-vg` and the module `chronograph`. The project n
 PyPI is an unrelated stopwatch library with a module of the same name: do not install both in one
 environment.
 
-The wheels need no other package. They cover CPython 3.11–3.15 and its free-threaded builds 3.14t and
-3.15t on Linux (glibc, x86_64 and aarch64), Windows (x86_64) and macOS (arm64); those for 3.15 need pip
-26.1 or newer, or a current uv. The source distribution builds with Rust 1.88 or newer.
+The wheels need no other Python package. They target CPython 3.11–3.15 and its free-threaded builds
+3.14t and 3.15t on Linux (glibc 2.28+ or musl 1.2+), macOS 11+ and Windows, each on x86-64 and ARM64.
+Each wheel gets a clean installation and acceptance tests. The
+[support table](https://yoichiozaki.github.io/chronograph/docs/stability.html#supported-platforms)
+lists where the full suite runs. For 3.15 use pip 26.1 or newer, or a current uv. The source
+distribution builds with Rust 1.88 or newer.
 
 ## Two what-if branches
 
@@ -130,4 +133,6 @@ Licensed under [MIT](https://github.com/yoichiozaki/chronograph/blob/main/LICENS
 wheels also contain Rust code of the standard library, PyO3 and a few small crates (MIT OR Apache-2.0) and
 tables made from the Unicode Character Database (Unicode License v3); their notices are in
 [THIRD-PARTY-NOTICES.txt](https://github.com/yoichiozaki/chronograph/blob/main/THIRD-PARTY-NOTICES.txt),
-which every wheel and source distribution carries.
+which every wheel and source distribution carries. The musl wheels also bundle the GCC runtime
+`libgcc_s`; its package and version are in `sboms/auditwheel.cdx.json` in the wheel's `.dist-info`
+directory.
