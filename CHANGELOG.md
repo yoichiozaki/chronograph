@@ -480,7 +480,7 @@ defaults, but for the two of the first point; the stubs of both versions were co
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 359 new mutation controls (411 in all), each caught by a named test, and
+- **Verification in 0.5**: 361 new mutation controls (413 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -1490,6 +1490,9 @@ defaults, but for the two of the first point; the stubs of both versions were co
 - **Damage in one place costs nothing that is intact in another**: a wrong bit in the last bytes of a pack does not hide its commits, a repository that is open
   finds the intact copy of a commit in a pack that somebody has written since, and a directory in the place of a file is named by the error at once, and is no error
   if a pack has the commit (#985).
+- **A history that is needed again while a collection deletes it** comes back at once, as one pack. The collection and the writers stored it commit
+  by commit, each with a sync and several lists of all packs. For 71 commits that took a minute on a busy Windows machine, and whoever waited
+  for the lock of the collection or of the ref gave up with a `RepositoryLockedError` (#1015).
 - **Locks of killed processes, on Linux**: a process that was killed in the moment in which it took a lock left one without a holder, which
   nobody could take over. The holder is in the file now before the lock is there. The help of a command into a pipe that closes ends with
   status 0, and `verify --commit REF --unreachable` is an error of usage also if there is no such ref (#994).

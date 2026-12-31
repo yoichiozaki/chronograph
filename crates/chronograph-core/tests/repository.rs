@@ -2421,6 +2421,10 @@ impl Drop for Finish<'_> {
     }
 }
 
+/// How long whoever collects or packs again and again leaves the lock to others. Who waits for it looks every 20 ms:
+/// without a pause, one of two would keep the other out.
+const PAUSE: Duration = Duration::from_millis(30);
+
 /// Writers, readers and collections without a minimum age, all at once: no update is lost, and no
 /// ref ever points at a history that is not there.
 #[test]
@@ -2445,6 +2449,7 @@ fn everybody_can_work_during_garbage_collections() {
                     let mut removed = 0;
                     while !done.load(Ordering::Relaxed) {
                         removed += collect(&repo).unwrap().removed.len();
+                        std::thread::sleep(PAUSE);
                     }
                     removed
                 })
@@ -5236,11 +5241,10 @@ fn processes_store_pack_and_collect_at_once() {
         };
         let repo = open();
         let done = || place.join("done").exists();
-        // Who waits for the lock looks for it every 20 ms: without a pause, one of the two would keep the other out.
         let again_and_again = |run: &dyn Fn()| {
             while !done() {
                 run();
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(PAUSE);
             }
         };
         match role.as_str() {

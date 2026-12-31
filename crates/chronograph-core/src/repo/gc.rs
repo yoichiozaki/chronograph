@@ -287,12 +287,24 @@ impl Kept<'_> {
             links_in(c, &repo.read_checked(c)?).map(Some)
         };
         let new = oldest_first(&[id], links, cyclic)?;
-        for &c in new.iter().filter(|c| self.trash.contains(c)) {
-            if let (true, Some(lock)) = (Copies::new(repo, c).only_damaged()?, self.lock) {
-                repo.replace_object(c, &repo.read_checked(c)?, lock)?;
-            } else {
-                repo.store_again(c)?;
+        let trashed = new.iter().copied().filter(|c| self.trash.contains(c));
+        let mut again: Vec<CommitId> = trashed.collect();
+        if let Some(lock) = self.lock
+            && !again.is_empty()
+        {
+            let packs = repo.current_packs()?;
+            let damaged = |c: &CommitId| {
+                let copies = Copies::new(repo, *c).with_packs(Some(&packs));
+                copies.only_damaged()
+            };
+            let mut intact = Vec::with_capacity(again.len());
+            for c in again.drain(..) {
+                match damaged(&c)? {
+                    true => repo.replace_object(c, &repo.read_checked(c)?, lock)?,
+                    false => intact.push(c),
+                }
             }
+            repo.store_again(&intact)?;
         }
         Ok(new.len())
     }
@@ -1007,7 +1019,7 @@ pub(super) mod tests {
     use super::super::PackOptions;
     use super::super::object::encode_object;
     use super::super::objects::PACKED_AT_ONCE;
-    use super::super::tests::{Event, KILLED, TempDir, interleaved, traced};
+    use super::super::tests::{Event, KILLED, LISTS, PACKED_FROM, TempDir, interleaved, traced};
     use super::*;
     use crate::cancel::{self, CancelToken, run_until};
     use crate::error::Error;
@@ -1144,6 +1156,8 @@ pub(super) mod tests {
         runs: usize,
         /// Whether the commits are in a pack.
         pub(in crate::repo) packed: bool,
+        /// Whether everything that is stored, or stored again, goes into packs.
+        only_packs: bool,
     }
 
     impl Scene {
@@ -1178,6 +1192,7 @@ pub(super) mod tests {
                 other,
                 runs: 0,
                 packed: false,
+                only_packs: false,
             }
         }
 
@@ -1230,6 +1245,10 @@ pub(super) mod tests {
         repo.gc(&GcOptions::new().with_min_age(min_age)).unwrap()
     }
 
+    fn collect_all(repo: &Repository) -> Result<GcReport> {
+        repo.gc(&GcOptions::new().with_min_age(Duration::ZERO))
+    }
+
     /// Checks that everything stored has its whole history, that nothing temporary is left, and
     /// that a last collection leaves the histories of the refs and nothing else.
     pub(in crate::repo) fn check(repo: &Repository, context: &str) {
@@ -1255,8 +1274,8 @@ pub(super) mod tests {
     }
 
     /// Runs a collection against `writer` in every order in which the turn passes at most twice,
-    /// each time on a repository prepared by `prepare`, without and with a pack; `outcome` then judges the
-    /// result.
+    /// each time on a repository prepared by `prepare`, without a pack, with one, and with nothing but packs;
+    /// `outcome` then judges the result.
     fn in_every_order(
         scene: &mut Scene,
         min_age: Duration,
@@ -1264,12 +1283,12 @@ pub(super) mod tests {
         writer: fn(&Repository, &Scene) -> Result<()>,
         outcome: fn(&Repository, &Scene, Result<()>, &str),
     ) {
-        for packed in [false, true] {
-            scene.packed = packed;
+        for (packed, only_packs) in [(false, false), (true, false), (true, true)] {
+            (scene.packed, scene.only_packs) = (packed, only_packs);
             let gc = |repo: &Repository| repo.gc(&GcOptions::new().with_min_age(min_age)).map(drop);
             in_every_order_with(scene, &gc, prepare, writer, outcome);
         }
-        scene.packed = false;
+        (scene.packed, scene.only_packs) = (false, false);
     }
 
     /// One order in so many is tried. Files take about ten times as long on Windows, and most of what the orders
@@ -1303,14 +1322,25 @@ pub(super) mod tests {
                     let repo = scene.repository();
                     prepare(&repo, scene);
                     let scene = &*scene;
+                    let from = scene.only_packs.then_some(1);
                     let (report, written, done) = take_turns(
                         first,
                         &[i, j],
-                        || operation(&open(&repo)),
-                        || writer(&open(&repo), scene),
+                        || {
+                            PACKED_FROM.set(from);
+                            operation(&open(&repo))
+                        },
+                        || {
+                            PACKED_FROM.set(from);
+                            writer(&open(&repo), scene)
+                        },
                     );
                     planned = done;
-                    let packed = if scene.packed { "packed, " } else { "" };
+                    let packed = match (scene.packed, scene.only_packs) {
+                        (_, true) => "only packs, ",
+                        (true, _) => "packed, ",
+                        _ => "",
+                    };
                     let context =
                         format!("{packed}{first} first, {i} steps, then {j}: {written:?}");
                     report.unwrap_or_else(|e| panic!("{context}: {e}"));
@@ -1461,6 +1491,26 @@ pub(super) mod tests {
                     }
                     Err(e) => panic!("{context}: {e}"),
                 },
+            );
+        }
+    }
+
+    /// An interrupted collection has left a commit in the trash, and what it links to outside.
+    #[test]
+    fn a_commit_is_never_taken_from_the_trash_without_its_history() {
+        let mut scene = Scene::new("gc-alone");
+        let gc = |repo: &Repository| collect_all(repo).map(drop);
+        for only_packs in [false, true] {
+            scene.only_packs = only_packs;
+            in_every_order_with(
+                &mut scene,
+                &gc,
+                |repo, scene| {
+                    let id = scene.old.commit_id();
+                    fs::rename(repo.object_path(id), repo.trash_path(id)).unwrap();
+                },
+                |repo, scene| repo.secure(scene.old.commit_id()).map(drop),
+                |_, _, written, context| written.unwrap_or_else(|e| panic!("{context}: {e}")),
             );
         }
     }
@@ -1950,6 +2000,56 @@ pub(super) mod tests {
         assert!(late * ORDERS_IN > 15, "{late}");
         let stops = steps(1).take_while(|&stop| run(0, Some(stop)).1).count();
         assert!(stops * ORDERS_IN > 15, "{stops}");
+    }
+
+    /// A long history that is needed again comes back from the trash as one pack, and without a list of the packs for
+    /// every commit, whoever stores it again. Others wait for that: for the lock of the collection, or for the writer.
+    #[test]
+    fn a_long_history_comes_back_from_the_trash_at_once() {
+        let tmp = TempDir::new("gc-comes-back");
+        let mut line = vec![Graph::directed().commit("root")];
+        for n in 1..2 * PACKED_AT_ONCE {
+            line.push(line[n - 1].branch().commit(&n.to_string()));
+        }
+        let id = line[line.len() - 1].commit_id();
+        // The collection finds a new ref when it looks again, or a writer finds the history in the trash.
+        for at in ["refs: listed", "gc: discarded"] {
+            for packed in [false, true] {
+                let context = format!("{at}, packed: {packed}");
+                let repo = Repository::init(tmp.0.join(context.replace(':', ""))).unwrap();
+                for version in &line[if packed { line.len() - 1 } else { 0 }..] {
+                    repo.store(version).unwrap();
+                }
+                let (writer, mut came) = (open(&repo), false);
+                let hook = move |step: &str| {
+                    if step == at && !came {
+                        came = true;
+                        writer.update_ref("again", Some(id), None).unwrap();
+                    }
+                };
+                let handle = open(&repo);
+                let before = LISTS.get();
+                let gc = || interleaved(hook, || collect(&handle, Duration::ZERO));
+                let (report, events) = traced(gc);
+                let lists = LISTS.get() - before;
+                assert!(report.removed.is_empty(), "{context}");
+                let mut stored = Vec::new();
+                for event in &events {
+                    if let Event::Renamed(path) = event
+                        && !path.starts_with(repo.path().join("refs"))
+                        && path.parent() != Some(repo.path())
+                        && path.extension().is_none_or(|end| end != "trash")
+                    {
+                        stored.push(path.parent().unwrap());
+                    }
+                }
+                assert_eq!(stored, [repo.packs_dir()], "{context}");
+                assert!(lists < PACKED_AT_ONCE / 2, "{context}: {lists} lists");
+                holds(&repo, "again", id, &context);
+                assert_eq!(open(&repo).log(id).unwrap().len(), line.len(), "{context}");
+                check(&repo, &context);
+            }
+        }
     }
 
     /// A disk can be full. So nothing is written before everything is deleted that needs no space for that, and

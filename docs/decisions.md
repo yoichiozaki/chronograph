@@ -4099,6 +4099,13 @@ order.
        all packs were written first, and a full disk stayed full.
      - **A collection deletes nothing that it has not listed when it began.** It takes the packs from one list. A second look between two
        steps found a pack that somebody had written meanwhile, knew nothing of its commits, and would have deleted it.
+     - **What is needed again comes back at once** (#1015). A collection finds in its second look that a history is needed after all, or a
+       writer finds it in the trash. Both stored it commit by commit, each with a sync and up to eight lists of the packs. On a busy machine that
+       took a minute for 71 commits, and whoever waited for the lock gave up. Now they store it like any other commits: many as one pack, after
+       one list of the packs. Where the bytes of a commit are compared with its ID, every copy will do that the handle knows. Where only its
+       header is read, a copy in the trash counts only with a new list, because a damaged one there must not hide an intact one that somebody
+       has written since. Rejected: a lock that is fair to all who wait for it. Each long wait was for one holder. A program that collects in
+       a loop without a pause can keep others out, but that is no reason to leave files for everybody who waits.
      - **Who may not write into `packs` writes files.** The directory belongs to whoever writes the first pack, perhaps an administrator. A
        `publish` of 64 commits must not fail for that, and only takes longer.
      - **`repair` mends what refs reach, and no refs.** What no ref reaches may be garbage, and `verify(unreachable=True)` names it.

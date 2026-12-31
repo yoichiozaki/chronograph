@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::Hash;
 use std::io;
@@ -9,7 +9,7 @@ use std::sync::{Arc, MutexGuard};
 use std::time::SystemTime;
 
 use super::copies::{Copies, Stored, Turns};
-use super::files::{Unwritten, io_error, sync_dir, try_create_dirs, try_write_atomic};
+use super::files::{Unwritten, io_error, parent_dir, sync_dir, try_create_dirs, try_write_atomic};
 use super::object::{
     Object, decode_object, encode_object, known_id, known_links, links_in, remake, sha256,
     verify_object,
@@ -146,24 +146,32 @@ impl Repository {
     /// The commits of `id`'s history that are only in the trash, oldest first; none if `id` is not
     /// in the trash. The histories of commits outside of it are safe (see [`gc`]) and not looked
     /// at. `None` if a commit is nowhere. Looks in `packs` if the caller knows them, otherwise in those
-    /// that there are.
+    /// that there are, with one list of them for all that is in the trash.
     fn trashed(
         &self,
         id: CommitId,
         packs: Option<&Arc<PackList>>,
     ) -> Result<Option<Vec<CommitId>>> {
-        let mut unknown = None;
+        let (mut unknown, mut listed) = (None, packs.cloned());
         let links = |c: CommitId| {
             let nowhere = || Error::CommitNotFound(c.to_string());
-            let found = Copies::new(self, c)
-                .with_packs(packs)
-                .search(|copy, trash| {
+            let look = |packs| {
+                let copies = Copies::new(self, c).with_packs(packs);
+                copies.search(|copy, trash| {
                     if !trash {
                         return copy.exists().then_some(None);
                     }
                     let header = copy.read_header().ok()?;
                     links_in(c, &header).ok().map(Some)
-                });
+                })
+            };
+            let mut found = listed.as_ref().map_or(Ok(None), |list| look(Some(list)));
+            if packs.is_none() && matches!(found, Ok(None)) {
+                found = look(None);
+                if matches!(found, Ok(Some(Some(_)))) {
+                    listed = self.packs_at_hand().ok(); // (It has been read for that.)
+                }
+            }
             let found = found.map_err(|e| {
                 unknown = Some(e);
                 nowhere()
@@ -183,12 +191,7 @@ impl Repository {
             let Some(trashed) = self.trashed(id, None)? else {
                 break;
             };
-            let again = trashed.into_iter().try_for_each(|c| {
-                #[cfg(test)]
-                super::tests::step("secure");
-                self.store_again(c)
-            });
-            match again {
+            match self.store_again(&trashed) {
                 Err(Error::CommitNotFound(_)) => {} // Deleted since: look again.
                 other => return other.map(|()| true),
             }
@@ -196,11 +199,53 @@ impl Repository {
         Ok(false)
     }
 
-    /// Stores object `id` from the trash, durably. The copy there stays: only a collection empties
-    /// the trash.
-    pub(super) fn store_again(&self, id: CommitId) -> Result<()> {
-        let bytes = self.read_checked(id)?;
-        self.write_object(id, links_in(id, &bytes)?, &bytes)
+    /// Stores `ids`, which are in the trash, outside of it again, each after those among them that it links to, and
+    /// returns once they are durable. The copies in the trash stay: only a collection empties it.
+    pub(super) fn store_again(&self, ids: &[CommitId]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Another writer may have been here first, and may not have synced it yet.
+        let (packs, mut dirs) = (self.current_packs()?, BTreeSet::new());
+        let mut missing = Vec::new();
+        for &id in ids {
+            let path = self.object_path(id);
+            match path.is_file() {
+                true => drop(dirs.insert(parent_dir(&path).to_path_buf())),
+                false if packs.has(id) => drop(dirs.insert(self.packs_dir())),
+                false => missing.push(id),
+            }
+        }
+        dirs.iter().try_for_each(|dir| sync_dir(dir))?;
+        #[cfg(test)]
+        super::tests::step("again");
+        let read = |id| {
+            #[cfg(test)]
+            if id != missing[0] {
+                super::tests::step("again");
+            }
+            self.read_checked(id).map(Cow::Owned)
+        };
+        let links = |&id: &CommitId| Ok((id, links_in(id, &self.read_checked(id)?)?));
+        let ready = || self.require_links(missing.iter().map(links));
+        let alone = |&id: &CommitId, bytes: &[u8]| self.write_new(id, links_in(id, bytes)?, bytes);
+        self.store_together(&missing, |&id| id, |&id| read(id), ready, alone)
+            .map(drop)
+    }
+
+    /// Makes sure that a garbage collection will not delete what `objects`, each after those among them that it links
+    /// to, link to apart from each other.
+    fn require_links(
+        &self,
+        objects: impl Iterator<Item = Result<(CommitId, Links)>>,
+    ) -> Result<()> {
+        let (mut before, mut outside) = (HashSet::new(), HashSet::new());
+        for object in objects {
+            let (id, links) = object?;
+            outside.extend(links.iter().filter(|link| !before.contains(link)));
+            before.insert(id);
+        }
+        outside.into_iter().try_for_each(|link| self.require(link))
     }
 
     /// [`Repository::secure`], with `CommitNotFound` instead of `false`.
@@ -341,10 +386,11 @@ impl Repository {
     fn find_object<T>(
         &self,
         id: CommitId,
+        copies: Copies<'_>,
         read: impl Fn(Stored<'_>) -> Result<Option<T>>,
     ) -> Result<T> {
         let mut failed = None;
-        let found = Copies::new(self, id).search(|copy, _trash| {
+        let found = copies.search(|copy, _trash| {
             #[cfg(test)]
             if !_trash && matches!(copy, Stored::File(_)) {
                 super::tests::step("find");
@@ -359,7 +405,7 @@ impl Repository {
 
     /// The bytes of object `id`, checked against the ID.
     pub(super) fn read_checked(&self, id: CommitId) -> Result<Vec<u8>> {
-        self.find_object(id, |copy| {
+        self.find_object(id, Copies::new(self, id).any(), |copy| {
             let bytes = unless_gone(copy.path(), copy.read())?;
             if bytes.as_ref().is_some_and(|bytes| sha256(bytes) != id.0) {
                 return Err(invalid(format!(
@@ -387,7 +433,7 @@ impl Repository {
     /// The links of stored commit `id`, read from the object's header alone (objects are
     /// checked when they are stored, and again whenever they are read in full).
     pub(super) fn links_of(&self, id: CommitId) -> Result<Links> {
-        let links = self.find_object(id, |copy| {
+        let links = self.find_object(id, Copies::new(self, id), |copy| {
             let header = unless_gone(copy.path(), copy.read_header())?;
             header.map(|header| links_in(id, &header)).transpose()
         })?;
@@ -424,6 +470,12 @@ impl Repository {
         if self.is_packed(id)? {
             return sync_dir(&self.packs_dir());
         }
+        self.write_new(id, links, bytes)
+    }
+
+    /// [`Repository::write_object`] for one that was not there a moment ago.
+    fn write_new(&self, id: CommitId, links: Links, bytes: &[u8]) -> Result<()> {
+        let path = self.object_path(id);
         let written = self.make_fan_out(&path)?;
         let written = written.and_then(|()| self.try_write_new(&path, links, bytes, true, None));
         written.map_err(|e| e.error)
@@ -448,19 +500,13 @@ impl Repository {
         of: impl Fn(&T) -> (CommitId, Links),
         bytes: impl Fn(&T) -> Cow<'_, [u8]>,
     ) -> Result<()> {
-        let ready = || {
-            let (mut before, mut outside) = (HashSet::new(), HashSet::new());
-            for (id, links) in objects.iter().map(&of) {
-                outside.extend(links.iter().filter(|link| !before.contains(link)));
-                before.insert(id);
-            }
-            outside.into_iter().try_for_each(|link| self.require(link))
-        };
+        let ready = || self.require_links(objects.iter().map(|object| Ok(of(object))));
         let alone = |object: &T, bytes: &[u8]| {
             let (id, links) = of(object);
             self.write_object(id, links, bytes)
         };
-        if self.store_together(objects, |object| of(object).0, bytes, ready, alone)? {
+        let id = |object: &T| of(object).0;
+        if self.store_together(objects, id, |object| Ok(bytes(object)), ready, alone)? {
             self.join_packs();
         }
         Ok(())
@@ -473,14 +519,18 @@ impl Repository {
         &self,
         objects: &[T],
         id: impl Fn(&T) -> CommitId,
-        bytes: impl Fn(&T) -> Cow<'_, [u8]>,
+        bytes: impl Fn(&T) -> Result<Cow<'_, [u8]>>,
         ready: impl Fn() -> Result<()>,
         alone: impl Fn(&T, &[u8]) -> Result<()>,
     ) -> Result<bool> {
-        if objects.len() >= PACKED_AT_ONCE {
+        #[cfg(not(test))]
+        let from = PACKED_AT_ONCE;
+        #[cfg(test)]
+        let from = super::tests::PACKED_FROM.get().unwrap_or(PACKED_AT_ONCE);
+        if objects.len() >= from {
             let write = |pack: &mut PackWriter<'_>| {
                 let mut objects = objects.iter();
-                objects.try_for_each(|object| pack.put(id(object), None, &bytes(object)))
+                objects.try_for_each(|object| pack.put(id(object), None, &bytes(object)?))
             };
             match self.write_pack(ready, write) {
                 Err(e) if e.is_denied() => {}
@@ -489,7 +539,7 @@ impl Repository {
         }
         for object in objects {
             cancel::check();
-            alone(object, &bytes(object))?;
+            alone(object, &bytes(object)?)?;
         }
         Ok(false)
     }

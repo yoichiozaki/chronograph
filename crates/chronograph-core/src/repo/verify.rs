@@ -539,7 +539,7 @@ impl Mending<'_> {
         self.packed |= self.repo.store_together(
             &new,
             |object| object.0,
-            |object| Cow::Borrowed(&object.1),
+            |object| Ok(Cow::Borrowed(&object.1)),
             || Ok(()),
             replace,
         )?;

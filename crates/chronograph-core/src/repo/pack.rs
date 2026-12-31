@@ -742,13 +742,17 @@ impl Repository {
             {
                 return Err(e);
             }
-            let known = self.known_packs().unwrap_or_default();
             let is_known = |(pack, (name, trash)): (&Pack, &(String, bool))| {
                 pack.name == *name && pack.trash == *trash
             };
-            if known.len() == names.len() && known.iter().zip(&names).all(is_known) {
-                return Ok(known);
-            }
+            let known = match self.known_packs() {
+                Some(known)
+                    if known.len() == names.len() && known.iter().zip(&names).all(is_known) =>
+                {
+                    return Ok(known);
+                }
+                known => known.unwrap_or_default(),
+            };
             let mut packs = Vec::with_capacity(names.len());
             for (name, trash) in names.iter().cloned() {
                 let path = self.packs_dir().join(file_name(&name, trash));
@@ -778,14 +782,21 @@ impl Repository {
         }
     }
 
+    /// The packs that this handle knows, unless one that holds object `id` is not there any more. Others may have
+    /// written one with it since.
+    pub(super) fn packs_known_for(&self, id: CommitId) -> Option<Arc<PackList>> {
+        let is_there = |(pack, _): (&Pack, Entry)| pack.path.exists();
+        self.known_packs()
+            .filter(|known| known.copies(id).all(is_there))
+    }
+
     /// Packs among which the copies of object `id` are: those that this handle knows if one of them holds it
     /// outside of the trash and is still there, otherwise all that there are.
     pub(super) fn packs_with(&self, id: CommitId) -> Result<Arc<PackList>> {
-        let known = self.known_packs().unwrap_or_default();
-        if known.has(id) && known.copies(id).all(|(pack, _)| pack.path.exists()) {
-            return Ok(known);
+        match self.packs_known_for(id) {
+            Some(known) if known.has(id) => Ok(known),
+            _ => self.current_packs(),
         }
-        self.current_packs()
     }
 
     /// Whether a pack outside of the trash holds object `id`.

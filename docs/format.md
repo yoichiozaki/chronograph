@@ -231,12 +231,13 @@ A **garbage collection** (`Repository.gc`) deletes objects while others read and
 no lock from them. Holding `gc.lock`, it renames the objects that no ref reaches from `cdef…` to
 `cdef….trash`, syncs their directories, and waits until the temporary files that exist by then are
 gone; those that do not change for the lock timeout it deletes. Then it reads the refs and the
-objects again, stores what they need after all under its own name again, and deletes the `.trash`
-files. Everybody else follows these rules:
+objects again, stores what they need after all again, under its own name or in a new pack, and deletes the
+`.trash` files. Everybody else follows these rules:
 
 - An object is stored while a file exists under either name, or a pack that holds it. A reader looks
   for `cdef…`, then in the packs, then for `cdef….trash` and in the packs that are `.trash`, and then
-  once more for `cdef…` and in the packs.
+  once more for `cdef…` and in the packs. An older list of the packs will do for a first look, but not to say that
+  the object is nowhere, and not to rely on a copy in the trash without comparing its bytes with the ID.
 - A writer first creates its temporary file, then makes sure that the commits its object, pack or ref
   links to exist outside of the trash (one that is only in a `.trash` file it stores again, after
   those that it links to itself), and then renames the temporary file. If that is gone, the writer
