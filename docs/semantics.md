@@ -1442,7 +1442,7 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   for the repair. That holds for young commits that no ref reaches, too: `verify(unreachable=True)` names
   every damaged one. An interrupted collection leaves a complete repository, and the next one finishes
   its work. Only one runs at a time: another one waits for `lock_timeout` seconds and then raises
-  `RepositoryLockedError`. If a crash left `gc.lock` behind, the same holds as for the
+  `RepositoryLockedError`. (It looks every 20 ms, so a program that collects or packs in a loop should pause for longer than that.) If a crash left `gc.lock` behind, the same holds as for the
   [lock file of a ref](#repositories).
 - `compact_ref(name, *, keep_last=0)` **shortens the history** of a ref, so that a collection can
   delete the older commits. The version before the last `keep_last` commits becomes the root of a

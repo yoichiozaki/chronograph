@@ -62,6 +62,10 @@ other six change nothing (#1005). The public API was read as a whole, and got on
 consist of, for eight platforms, and installs it in clean systems, without publishing anything (#999). Its first run (52820285198) made 24 wheels, the sdist and the
 crate, and all of them passed their checks, on Linux with glibc 2.28 and musl 1.2, macOS 15 and Windows Server 2022, on x86-64 and ARM.
 
+**Evidence:** #1007 passed CI (52853623281), macOS (52853623319) and Pages (52853623321) at 936c8a15, whose files are those of `main` at 41a0a914. The live pages were tried
+afterwards: the playground with a query of the new kind, the Ontology Studio, the Resilience Lab, Constellation and the comparison side by side. Some tests had measured time so
+closely that a busy runner could fail them; they wait longer or try again now.
+
 **What is left:** no issue is open. #7 has run on GitHub. #3 asked for a build with MSVC on the owner's machine; it is closed without that, because this machine
 has crashed under large builds and CI builds and tests with MSVC for every change. Whether and when there is a release is for the owner to decide. Next commands:
 `gh workflow run release-candidate.yml`, and then the steps of the [checklist](docs/release-checklist.md) that only he can take.

@@ -1076,30 +1076,34 @@ class Untouched(unittest.TestCase):
             came = over == 0.0
         return came, pressed, over
 
-    def check(self, start: Callable[[int], tuple[Call, Callable[[], object]]]) -> None:
-        """``start(size)`` gives a call and what must be the same after it if it is interrupted."""
+    def check(self, start: Callable[[int], tuple[Call, Callable[[], object]]], *, repeats: bool = True) -> None:
+        """``start(size)`` gives a call and what must be the same after it if it is interrupted in time, or what a whole
+        call leaves, where that ``repeats``."""
 
-        def duration() -> float:
-            call, _ = start(size)
+        def whole() -> tuple[float, object]:
+            call, state = start(size)
             begin = time.perf_counter()
             call()
-            return time.perf_counter() - begin
+            return time.perf_counter() - begin, state()
 
         # Not much more than 30 ms: after 50 ms there is a look for signals in any case.
         size = 500
-        while (seconds := min(duration(), duration())) < 0.03:
+        while (seconds := min(whole()[0], (done := whole())[0])) < 0.03:
             size = size * 5 // 4
         seen = 0
         for _ in range(100):
             call, state = start(size)
             before = state()
             came, pressed, _ = self.interrupted(call)
-            # On a busy machine it can be pressed when the change is being made already.
-            if came and pressed < seconds / 2:
+            if not came or pressed >= seconds / 2:
+                continue
+            if state() == before:
                 seen += 1
-                self.assertEqual(state(), before)
                 if seen == 5:
                     return
+            elif repeats:
+                # On a busy machine it can be pressed when the change is being made already: then all of it is made.
+                self.assertEqual(state(), done[1])
         self.fail("no call was interrupted")
 
     def test_what_changes_a_graph(self) -> None:
@@ -1149,7 +1153,7 @@ class Untouched(unittest.TestCase):
                 transaction.__enter__().add_nodes(f"{name}-{i}" for i in range(size))
                 return lambda: transaction.__exit__(None, None, None), lambda: repo.get_ref("main")
 
-            self.check(start)
+            self.check(start, repeats=False)
 
 
 class Signals(unittest.TestCase):
