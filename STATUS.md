@@ -14,7 +14,8 @@ The owner agreed to publish 0.5 if hours of updates show no problem. They showed
 | Benchmarks of the release | PASS | run 52903904827 at c001ccc1: `smoke` and `standard` with 360 processes each, 11 of 11 tests, and 22 algorithms compared with NetworkX. Adverse cases are [in the tables](docs/performance.md) |
 | Names | free | asked on 2026-12-31: PyPI has no `chronograph-vg`, crates.io no `chronograph-core` |
 | Pages, changelog, manifest of the crate | done | `scripts/release_ready.py` finds nothing that still says that there is no release |
-| Workflow for the upload | done | `publish.yml` ([decision 139](docs/decisions.md)); its environments ask the owner |
+| A wait of two minutes for the lock of a collection (#1015) | corrected in #1016 | It had failed a test on a busy Windows runner. Four copies of the test program at once on four such runners: a `RepositoryLockedError` in 38 of 44 runs before (run 52936163188), in none of 48 after (52955415810, 52965263916). A collection holds its lock for 7.6 s at most, and it was 64.7 s |
+| Workflow for the upload | done | `publish.yml` ([decision 139](docs/decisions.md)); its environments ask the owner. A trial without its uploads passed with the candidate of run 52863921573: run 52936235439. Since then it goes on with an interrupted upload, file by file, which has tests of its own |
 | Accounts on PyPI and crates.io | BLOCKED | only the owner can [set them up](docs/release-checklist.md#publishing) |
 
 Nothing has been uploaded, and there is no tag. The runs of CI and of the candidate for the commit of the release are in its pull request. Next commands: those of
