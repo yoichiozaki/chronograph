@@ -277,6 +277,7 @@ class Publish(unittest.TestCase):
             self.assertIn("    needs: check\n", stages[name])
             self.assertIn(f"    environment:\n      name: {environment}\n", stages[name])
         self.assertIn("for name in pypi crates-io; do", commands(stages["check"]))
+        self.assertIn("          skip-existing: true\n", stages["pypi"])
         self.assertIn("needs.pypi.result == 'success' || needs.crates.result == 'success'", stages["release"])
         for workflow in set(WORKFLOWS.glob("*.yml")) - {WORKFLOWS / "publish.yml"}:
             uploads = r"secrets\.|contents: write|pypi-publish|(cargo|uv) publish|twine upload|gh release create"
@@ -306,6 +307,18 @@ class Publish(unittest.TestCase):
                 "other.whl: not the file that was checked",
             ],
         )
+
+    def test_an_interrupted_upload_goes_on(self) -> None:
+        files = {"a.whl": "1", "b.whl": "2"}
+        for there, expected in (
+            ({}, "open"),
+            ({"a.whl": "1"}, "open"),
+            (files, "done"),
+            ({**files, "c.whl": "3"}, "done"),
+        ):
+            self.assertEqual(release_ready.state(files, there), expected)
+        with self.assertRaisesRegex(SystemExit, r"\Ab\.whl: the registry has another file"):
+            release_ready.state(files, {"a.whl": "1", "b.whl": "3"})
 
     def test_a_release_calls_itself_one(self) -> None:
         root, version = temporary_directory(self), verify.project_version()

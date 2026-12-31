@@ -13,6 +13,7 @@ import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 import release_candidate as candidate
 import verify
@@ -98,15 +99,25 @@ def notes(root: Path) -> str:
     return f"{text}\n\n[All changes]({files}CHANGELOG.md)\n"
 
 
-def is_published(url: str) -> bool:
+def ask(url: str) -> dict[str, Any]:
+    """What a registry tells about a version, or nothing if it does not have it."""
     request = urllib.request.Request(url, headers={"User-Agent": f"release check ({SOURCE})"})
     try:
-        with urllib.request.urlopen(request, timeout=60):
-            return True
+        with urllib.request.urlopen(request, timeout=60) as answer:
+            return json.load(answer)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return False
+            return {}
         raise
+
+
+def state(files: dict[str, str], there: dict[str, str]) -> str:
+    """Whether a registry has all ``files`` ("done") or lacks some, perhaps because an upload was interrupted ("open").
+    Both name their SHA-256 sums."""
+    other = sorted(name for name in files.keys() & there.keys() if files[name] != there[name])
+    if other:
+        raise SystemExit("\n".join(f"{name}: the registry has another file with this name" for name in other))
+    return "done" if files.keys() <= there.keys() else "open"
 
 
 def main() -> None:
@@ -122,12 +133,15 @@ def main() -> None:
         for name in names:
             shutil.copyfile(bundle / name, upload / part / name)
     (upload / "rest" / "notes.md").write_text(notes(verify.ROOT), encoding="utf-8", newline="\n")
-    # Outputs of the step: the version, and which registries lack it.
+    # Outputs of the step: the version, and which registries lack something of it.
     version = verify.project_version()
     print(f"version={version}")
-    pypi, crates = "https://pypi.org/pypi/chronograph-vg", "https://crates.io/api/v1/crates/chronograph-core"
-    print(f"pypi={'done' if is_published(f'{pypi}/{version}/json') else 'open'}")
-    print(f"crates={'done' if is_published(f'{crates}/{version}') else 'open'}")
+    python = ask(f"https://pypi.org/pypi/chronograph-vg/{version}/json").get("urls", [])
+    there = {file["filename"]: file["digests"]["sha256"] for file in python}
+    print(f"pypi={state({name: candidate.digest(bundle / name) for name in python_files()}, there)}")
+    crate = ask(f"https://crates.io/api/v1/crates/chronograph-core/{version}").get("version")
+    there = {crate_file(): crate["checksum"]} if crate else {}
+    print(f"crates={state({crate_file(): candidate.digest(bundle / crate_file())}, there)}")
 
 
 if __name__ == "__main__":

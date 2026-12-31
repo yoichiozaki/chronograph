@@ -87,7 +87,7 @@ and when there is a release is for the owner to decide, and
 
 ```sh
 gh workflow run release-candidate.yml --ref BRANCH     # the branch of the pull request; its ID is RUN below
-gh pr merge --merge                                    # a merge commit, so that the commit of the candidate is in main
+gh pr merge --merge                                    # a merge commit, so that the commit of the candidate is in main (keep the branch)
 gh workflow run publish.yml -f candidate=RUN           # checks everything and uploads nothing
 gh workflow run publish.yml -f candidate=RUN -f to="PyPI and crates.io"
 ```
@@ -95,7 +95,14 @@ gh workflow run publish.yml -f candidate=RUN -f to="PyPI and crates.io"
 The first job can only read. It goes on if the run is a candidate that has passed, its commit is in `main`, every file has the
 checksum with which it was checked, the pages speak of a release, and both environments ask the owner. Then *Review
 deployments* on the page of the run approves the uploads. After them the workflow makes the release on GitHub, with the
-tag, the checksums and the provenance. If only one upload has gone through, start it again: it asks both registries what they have.
+tag, the checksums and the provenance. If an upload was interrupted, start it again: it asks both registries which files they have.
+GitHub lets a workflow set a tag on a commit that has changed workflows only while a branch points at it, so delete the branch of the pull
+request after the release and not before. If that job is refused all the same, its files are in the artifact `rest` of the run:
+
+```sh
+gh run download PUBLISH_RUN -n rest -D rest
+gh release create v0.5.0 --target COMMIT --title "Chronograph 0.5.0" --notes-file rest/notes.md rest/SHA256SUMS rest/provenance.json
+```
 
 **What the owner has to set up once:**
 

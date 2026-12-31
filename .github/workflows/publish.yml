@@ -102,7 +102,10 @@ jobs:
         with:
           name: python
           path: dist
+      # After an interruption only what is missing is sent. The first job has compared the checksums of the others.
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
 
   crates:
     needs: check
