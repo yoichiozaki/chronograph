@@ -1473,8 +1473,8 @@ function returns are the same with packs and without them; reading, copying and 
 take much less time.
 
 - `store`, `publish`, `fetch`, `pull`, `clone_to`, `clone_from` and a server that receives a `push` write a
-  pack themselves if they store 64 commits or more at once, with one sync for all, and so does
-  [`repair`](#check-and-repair).
+  pack themselves if they store 64 commits or more at once, with one sync for all. So do
+  [`repair`](#check-and-repair), and everybody who needs a history again that a collection is about to delete.
 - **Rights.** The directory `packs` belongs to whoever writes the first pack. Run `pack`, `gc` and `repair` under
   the account of the service that writes the repository, not as an administrator or under another account of a
   scheduled task. Who may not write into `packs` stores many commits as files, one by one, which takes longer.

@@ -57,6 +57,7 @@ pub(super) struct Copies<'a> {
     repo: &'a Repository,
     id: CommitId,
     packs: Option<&'a Arc<PackList>>,
+    any: bool,
 }
 
 impl<'a> Copies<'a> {
@@ -65,12 +66,19 @@ impl<'a> Copies<'a> {
             repo,
             id,
             packs: None,
+            any: false,
         }
     }
 
     /// Looks in no other packs than these, if the caller knows them.
     pub(super) fn with_packs(self, packs: Option<&'a Arc<PackList>>) -> Self {
         Copies { packs, ..self }
+    }
+
+    /// For whoever compares what it reads with the ID: then any intact copy will do, also one in the trash that the
+    /// handle knows. So a long history in the trash is read without a list of the packs for each of its objects.
+    pub(super) fn any(self) -> Self {
+        Copies { any: true, ..self }
     }
 
     /// Shows the copies to `look`, which also learns whether each is in the trash, until it answers: the
@@ -82,15 +90,21 @@ impl<'a> Copies<'a> {
     ) -> Result<Option<T>> {
         let object = self.repo.object_path(self.id);
         let mut before: Option<Arc<PackList>> = None;
-        for _ in 0..COLLECTED_ATTEMPTS {
+        for turn in 0..COLLECTED_ATTEMPTS {
             if let Some(found) = look(Stored::File(&object), false) {
                 return Ok(Some(found));
             }
-            let packs = match self.packs {
-                Some(packs) => packs.clone(),
-                None if before.is_none() => self.repo.packs_with(self.id)?,
-                // No copy that the handle knew would do, but others can have written a pack since.
-                None => self.repo.current_packs()?,
+            // The first look is at the packs that the handle knows. Others can have written one since, so it is never
+            // the last look, and what is in the trash can be a damaged copy of something that is outside by now.
+            let known = match self.packs {
+                None if turn == 0 => self.repo.packs_known_for(self.id),
+                _ => None,
+            };
+            let is_new = known.is_none();
+            let packs = match (self.packs, known) {
+                (Some(packs), _) => packs.clone(),
+                (None, Some(known)) => known,
+                (None, None) => self.repo.current_packs()?,
             };
             for (pack, at) in packs.copies_outside(self.id) {
                 if let Some(found) = look(Stored::Packed(pack, at), false) {
@@ -100,15 +114,17 @@ impl<'a> Copies<'a> {
             if before.is_some_and(|before| packs.is_as(&before)) {
                 break;
             }
-            if let Some(found) = look(Stored::File(&self.repo.trash_path(self.id)), true) {
-                return Ok(Some(found));
-            }
-            for (pack, at) in packs.copies(self.id).filter(|copy| copy.0.trash) {
-                if let Some(found) = look(Stored::Packed(pack, at), true) {
+            if is_new || self.any {
+                if let Some(found) = look(Stored::File(&self.repo.trash_path(self.id)), true) {
                     return Ok(Some(found));
                 }
+                for (pack, at) in packs.copies(self.id).filter(|copy| copy.0.trash) {
+                    if let Some(found) = look(Stored::Packed(pack, at), true) {
+                        return Ok(Some(found));
+                    }
+                }
             }
-            before = Some(packs);
+            before = is_new.then_some(packs);
         }
         Ok(None)
     }
