@@ -6,7 +6,7 @@ name: Retry
 # a run alone in which any job started and failed: that needs a person.
 on:
   workflow_run:
-    workflows: [CI, macOS]
+    workflows: [CI, macOS, Release candidate]
     types: [completed]
 
 permissions:
