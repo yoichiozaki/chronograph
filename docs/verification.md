@@ -335,7 +335,7 @@ CHRONOGRAPH_PROPTEST_CASES=1000 CHRONOGRAPH_PROPTEST_SEED=20261221 \
 ```
 
 The 0.3 run of the full campaign (`scripts/verify.py --profile full`, seed 20261220, release
-build, Windows; `build/evidence/full-20261220T230305Z/`) checked 2,000 histories with 40,182
+build, Windows) checked 2,000 histories with 40,182
 commits: 35,720 dynamic incremental repairs (217 dynamic rebuilds), 19,891
 incremental strong-component updates, 20,276 triangle and 20,276 core-number updates, 32,197
 max-flow updates, 30,688 merges and 7,456 merge conflicts, without a discrepancy. (The 0.2 run with
