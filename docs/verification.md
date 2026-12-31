@@ -839,5 +839,11 @@ times, unless any job of the run really started and failed or the branch has a n
 workflow: a red run that stays red has a failure to look at ([decision 75](decisions.md)).
 
 The long benchmark study is not part of pull-request checks (`.github/workflows/bench.yml` runs only
-on manual dispatch). Observed runs are recorded in [`STATUS.md`](../STATUS.md); a platform is only
+on manual dispatch). Its `stream` profile runs two small windows, then three hours of
+[mixed shortest-path updates](performance.md#mixed-updates-on-one-history). Each run has a
+`manifest.json`, the edits, probes, times in nanoseconds, rebuild counts and memory in bytes in
+`windows.jsonl`, a `summary.md` and `SHA256SUMS`. The `preflight` profile runs the smoke and
+standard benchmarks and the standard comparison with NetworkX for the
+[release checklist](release-checklist.md). Neither profile publishes anything.
+Observed runs are recorded in [`STATUS.md`](../STATUS.md); a platform is only
 reported as verified after a run was observed.

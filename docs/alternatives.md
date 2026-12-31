@@ -146,6 +146,10 @@ cost more than a new computation, the index [computes anew and says so](semantic
 | rustworkx: Dijkstra up to the node | 4,126 | 4,281 | the last one |
 <!-- ALTERNATIVES stream:END -->
 
+For a service that needs only recent history, the [longer run](performance.md#mixed-updates-on-one-history)
+compares the default and dynamic policies on the same changes, including p99, rebuilds and memory
+with periodic cuts of history.
+
 Which results can follow changes, removals included, without being computed anew:
 
 | | Chronograph | NetworKit 11.3 |
