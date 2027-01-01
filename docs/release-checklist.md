@@ -117,3 +117,14 @@ gh release create v0.5.0 --target COMMIT --title "Chronograph 0.5.0" --notes-fil
    crate, delete the token there and the secret here. The workflow needs neither then.
 
 Both environments exist, with the owner as the reviewer and `main` as the only branch.
+
+**While it runs:** every stage waits for a free runner. GitHub limits the jobs of an account, not those of a repository, so another
+repository can keep the upload waiting for hours.
+
+**After it:**
+
+1. Install the version from both registries into empty environments (`pip install chronograph-vg==VERSION`, `cargo add chronograph-core@VERSION`),
+   run `acceptance/test_public.py` with it, and look at its pages there and on docs.rs.
+2. Write the runs and the results into `STATUS.md`, and delete the branch of the pull request.
+3. The next change of the library raises the version in `Cargo.toml` and `pyproject.toml` and begins a section for it in the changelog,
+   without a date yet. Otherwise a build of `main` would call itself the version that is published.
