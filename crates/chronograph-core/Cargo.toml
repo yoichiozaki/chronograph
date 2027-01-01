@@ -12,7 +12,8 @@ documentation = "https://docs.rs/chronograph-core"
 # elsewhere and runs its tests there. So what the tests read lies here, third-party files with their
 # licenses, and LICENSE-MIT and LICENSE-APACHE are copies of those of the repository.
 readme = "README.md"
-publish.workspace = true
+# The other crates are parts of the Python package, tools and examples.
+publish = ["crates-io"]
 keywords = ["graph", "persistent", "versioning", "rdf", "incremental"]
 categories = ["data-structures", "algorithms", "database-implementations"]
 

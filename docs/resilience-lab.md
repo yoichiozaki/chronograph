@@ -482,7 +482,7 @@ These timings are from one machine; they are illustrations, not benchmarks
 
 ## Run it
 
-Install the library from a locally built wheel ([README](../README.md#install-locally-five-minutes)),
+Clone the repository and install the library ([README](../README.md#install)),
 then, from the repository root:
 
 ```bash

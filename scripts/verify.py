@@ -1042,7 +1042,7 @@ def check_markdown_tables() -> tuple[bool, str]:
 # How the documentation names the version that it describes. A release changes these statements.
 CURRENT_VERSION = re.compile(
     r"Status: (\d+\.\d+)|Chronograph (\d+\.\d+) is\b|contract of Chronograph (\d+\.\d+)"
-    r"|(\d+\.\d+) is an?\s+\**unreleased|At (\d+\.\d+) these are|chronograph_vg-(\d+\.\d+\.\d+)"
+    r"|(\d+\.\d+) is\s+alpha software|At (\d+\.\d+) these are|chronograph_vg-(\d+\.\d+\.\d+)"
 )
 # Pages that tell the history, where other versions are current at their time.
 HISTORIES = {"CHANGELOG.md", LEDGER, "docs/decisions.md", "docs/research.md", "docs/performance.md"}

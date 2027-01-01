@@ -4211,3 +4211,17 @@ order.
        wheel works.
      - **The workflow may read and nothing else.** It has no secret, sets no tag and uploads to no registry. Whether and when there is a release is a
        decision of the owner, and a workflow that could publish would have to be trusted with it.
+139. **A release uploads what was checked, after an approval of the owner (0.5).**
+     - **Two workflows.** The candidate builds and tries, and may only read. The other one uploads and builds nothing: it takes the files of a candidate
+       that has passed, compares their checksums, and wants the commit to be in `main` and the pages to speak of a release. So nothing can be
+       published that was not tried, also if somebody starts it by mistake.
+     - **Each registry is an environment of GitHub that asks the owner**, for `main` only. If that protection is gone, the workflow stops, because GitHub
+       creates a missing environment on its own, without any protection.
+     - **There is no token for PyPI.** It trusts this workflow of this repository, and gets a signed statement with each file about where it comes
+       from. crates.io does so only for a crate that exists. Its first version needs a token, which is a secret of the environment and can be
+       deleted afterwards.
+     - **Cargo uploads only what it packs itself.** So the crate is packed again, and has to be the one that was tried, byte for byte.
+     - **The candidate is one of the last commit of the pull request**, which a merge commit leaves in the history of `main`. So everything has been
+       tried before the merge, and a page that says `pip install` is not hours ahead of PyPI, as long as a candidate takes.
+     - Rejected: an upload from the owner's machine (it would need a token there, and Git may change line ends on Windows), and a release
+       for every tag that is pushed (a tag is made in a second, and an upload cannot be taken back).

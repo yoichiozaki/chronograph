@@ -19,8 +19,9 @@ a version of the network, some 50,000 per second, and the fastest routes are exa
 Go back to any of the last half million versions, or let a solar storm take out satellites on a
 branch ([how it works](docs/constellation.md)).
 
-> **Status: 0.5, unreleased.** Not published to PyPI or crates.io yet (install from a locally built
-> wheel); the registry names will be `chronograph-vg` (PyPI) and `chronograph-core` (crates.io).
+> **Status: 0.5.0, alpha.** [`chronograph-vg`](https://pypi.org/project/chronograph-vg/) on PyPI and
+> [`chronograph-core`](https://crates.io/crates/chronograph-core) on crates.io; a minor version can still
+> change the API ([stability](docs/stability.md)).
 > Licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE), at your option.
 > Verified platforms and evidence: [`STATUS.md`](STATUS.md). Documentation, demos and the
 > in-browser [Playground](https://yoichiozaki.github.io/chronograph/playground/):
@@ -140,7 +141,22 @@ Read next: [Compared with other tools](docs/alternatives.md) · [Python API](doc
 [stability and support](docs/stability.md) · [FAQ](docs/faq.md) ·
 [decision log](docs/decisions.md) · [changelog](CHANGELOG.md).
 
-## Install locally (five minutes)
+## Install
+
+```bash
+pip install chronograph-vg          # the module is called chronograph
+cargo add chronograph-core          # the engine, for programs in Rust
+```
+
+The wheels need no compiler and no other package. They are for CPython 3.11–3.15 and its free-threaded builds
+3.14t and 3.15t on Linux, macOS 11+ and Windows, each on x86-64 and ARM64
+([platforms](docs/stability.md#supported-platforms)).
+
+The distribution is named `chronograph-vg` because the PyPI name `chronograph` belongs to an unrelated
+stopwatch library. Do not install that one in the same environment: both provide the top-level module
+`chronograph`.
+
+### Build it from the source (five minutes)
 
 Requirements: Rust (the repository pins 1.100.1 in `rust-toolchain.toml`; `rustup` installs it),
 CPython 3.11–3.15 and [uv](https://docs.astral.sh/uv/) (or `pip` + `maturin==1.16.0`).
@@ -164,10 +180,6 @@ uv pip install --no-cache --python .venv (Get-ChildItem dist\*.whl).FullName
 
 `--no-cache` installs the wheel just built: otherwise uv reuses its cached copy of an earlier
 wheel with the same file name, and the version does not change between commits.
-
-The distribution is named `chronograph-vg` (the PyPI name `chronograph` belongs to an unrelated
-stopwatch library); the import name is `chronograph`. Do not install that unrelated package in the
-same environment: both provide the top-level module `chronograph`.
 
 `uv build --wheel --python 3.11` produces the `cp311-abi3` wheel for GIL-enabled CPython 3.11–3.14;
 building with free-threaded 3.14 gives a `cp314-cp314t` wheel and with CPython 3.15 (either build)

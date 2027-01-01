@@ -2,9 +2,8 @@
 
 ## Supported versions
 
-Chronograph is unreleased: nothing is published to PyPI or crates.io yet, and only the
-`main` branch receives fixes. Once releases exist, the latest minor release receives security
-fixes ([docs/stability.md](docs/stability.md) names the current version and the policy).
+The latest minor release and the `main` branch receive security fixes
+([docs/stability.md](docs/stability.md) names the current version and the policy).
 
 ## Reporting a vulnerability
 

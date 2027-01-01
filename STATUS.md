@@ -4,6 +4,23 @@ that measured, raw logs of local runs under `build/evidence/`. The logs from bef
 A path to one of them still names the run that a result comes from, but the result can only be repeated and not looked up any more. The
 runs of the CI can be looked up: GitHub keeps their logs and evidence for 90 days.
 
+## Release 0.5.0 (prepared, 2026-12-31)
+
+The owner agreed to publish 0.5 if hours of updates show no problem. They showed none.
+
+| What | State | Evidence |
+|---|---|---|
+| Three hours of mixed updates (#1010) | PASS | run 52903904772 at c001ccc1: 10,801 s, 6,152,000 changes for each policy, every probe equal, and all distances equal to NetworkX 3,076 times. p99 3,666 µs by default and 24 µs with `dynamic`, 3,076,000 and 54 rebuilds, at most 67.1 and 67.3 MiB after each cut of the history |
+| Benchmarks of the release | PASS | run 52903904827 at c001ccc1: `smoke` and `standard` with 360 processes each, 11 of 11 tests, and 22 algorithms compared with NetworkX. Adverse cases are [in the tables](docs/performance.md) |
+| Names | free | asked on 2026-12-31: PyPI has no `chronograph-vg`, crates.io no `chronograph-core` |
+| Pages, changelog, manifest of the crate | done | `scripts/release_ready.py` finds nothing that still says that there is no release |
+| A wait of two minutes for the lock of a collection (#1015) | corrected in #1016 | It had failed a test on a busy Windows runner. Four copies of the test program at once on four such runners: a `RepositoryLockedError` in 38 of 44 runs before (run 52936163188), in none of 48 after (52955415810, 52965263916). A collection holds its lock for 7.6 s at most, and it was 64.7 s |
+| Workflow for the upload | done | `publish.yml` ([decision 139](docs/decisions.md)); its environments ask the owner. A trial without its uploads passed with the candidate of run 52863921573: run 52936235439. Since then it goes on with an interrupted upload, file by file, which has tests of its own |
+| Accounts on PyPI and crates.io | BLOCKED | only the owner can [set them up](docs/release-checklist.md#publishing) |
+
+Nothing has been uploaded, and there is no tag. The runs of CI and of the candidate for the commit of the release are in its pull request. Next commands: those of
+the [checklist](docs/release-checklist.md#publishing), after the owner's word.
+
 ## Checks of the whole library (complete, 2026-12-31)
 
 The owner asked for a hunt for mistakes by three models (gpt-6.3-astra, Claude Opus 5.6, Gemini 4 Carbon), for what is missing and
@@ -70,8 +87,7 @@ afterwards: the playground with a query of the new kind, the Ontology Studio, th
 closely that a busy runner could fail them; they wait longer or try again now.
 
 **What is left:** no issue is open. #7 has run on GitHub. #3 asked for a build with MSVC on the owner's machine; it is closed without that, because this machine
-has crashed under large builds and CI builds and tests with MSVC for every change. Whether and when there is a release is for the owner to decide. Next commands:
-`gh workflow run release-candidate.yml`, and then the steps of the [checklist](docs/release-checklist.md) that only he can take.
+has crashed under large builds and CI builds and tests with MSVC for every change. What follows is the release, above.
 
 ## Beside other tools (2026-12-29)
 

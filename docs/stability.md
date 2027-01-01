@@ -2,15 +2,14 @@
 
 ## Release status and licensing
 
-Chronograph 0.5 is **unreleased**: nothing is published to PyPI or crates.io yet, and builds come
-from this repository. It is licensed under **MIT OR Apache-2.0** at your option
+Chronograph 0.5 is alpha software, and the first version on the package indexes:
+[`chronograph-vg`](https://pypi.org/project/chronograph-vg/) on PyPI (import name `chronograph`) and
+[`chronograph-core`](https://crates.io/crates/chronograph-core) on crates.io. The `chronograph` packages
+there are unrelated projects ([decisions 36 and 37](decisions.md)). It is licensed under **MIT OR Apache-2.0** at your option
 ([LICENSE-MIT](../LICENSE-MIT), [LICENSE-APACHE](../LICENSE-APACHE)), commercial use included; the
 wheels also carry the notices of the Rust code and of the Unicode data compiled into them
-([THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt)). When published, the registry names will
-be `chronograph-vg` on PyPI (import name `chronograph`) and `chronograph-core` on crates.io; the
-registries' `chronograph` packages are unrelated projects ([decisions 36 and 37](decisions.md)).
-What is left to do before a release is on the [release checklist](release-checklist.md).
-Everything below describes the engineering policy that applies once releases are published.
+([THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt)). How a release is made is on the
+[release checklist](release-checklist.md). The policy below holds from 0.5.0 on.
 
 ## Versioning
 
@@ -70,7 +69,7 @@ marked internal.
 | Operating systems | Linux (glibc, x86_64 and aarch64), Windows (x86_64), macOS (arm64) | CI |
 
 The [release candidate](release-checklist.md#release-candidate) builds all three wheel families
-above for each target below. These are the planned release files, not a claim that the full CI
+above for each target below. These are the files of a release, not a claim that the full CI
 suite runs on every target.
 
 | System | Architectures | Minimum for the wheel |
@@ -96,5 +95,5 @@ changelog. CPython versions are supported at least until their upstream end of l
 
 ## Security fixes
 
-Security fixes are made on `main` and, once releases exist, in the latest minor release. Report
+Security fixes are made on `main` and in the latest minor release. Report
 vulnerabilities privately as described in [SECURITY.md](../SECURITY.md).

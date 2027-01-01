@@ -3,10 +3,22 @@
 All notable changes. The project follows [Semantic Versioning](https://semver.org/) as described
 in [docs/stability.md](docs/stability.md).
 
-## 0.5.0 — unreleased
+## 0.5.0 — 2026-12-31
 
-Versioned knowledge graphs, live queries and exact optimization
-([roadmap #258](https://github.com/yoichiozaki/chronograph/issues/258)).
+**The first version on [PyPI](https://pypi.org/project/chronograph-vg/) and [crates.io](https://crates.io/crates/chronograph-core):**
+`pip install chronograph-vg`, `cargo add chronograph-core`. The wheels are for CPython 3.11 to 3.15 and its free-threaded
+builds 3.14t and 3.15t, on Linux (glibc 2.28 or musl 1.2), macOS 11 and Windows, each on x86-64 and ARM64.
+
+Chronograph keeps versions of a graph, and what you have computed from them. A branch is made at once, versions can be compared and
+merged, and shortest paths, flows, rules, ontology reasoning, SHACL reports and standing queries in Cypher and SPARQL
+follow from one version to the next instead of starting again. With it come more than 300 algorithms, exact linear and integer programs,
+repositories that machines share, a backend for NetworkX and a build for browsers. The [guide](docs/python-api.md) and the
+[demos](https://yoichiozaki.github.io/chronograph/demo/constellation/) show it at work, and [a comparison](docs/alternatives.md) says when
+another tool is the better choice.
+
+It is alpha software: a minor version can still change the API ([stability](docs/stability.md)). The versions below were
+never published, so what follows compares 0.5 with earlier states of the repository. It is about versioned knowledge graphs, live
+queries and exact optimization ([roadmap](https://github.com/yoichiozaki/chronograph/issues/258)).
 
 ### Breaking
 
@@ -478,7 +490,11 @@ defaults, but for the two of the first point; the stubs of both versions were co
   a workflow that somebody starts by hand builds everything that a release would upload: the packed crate, one sdist, and from it
   the wheels for Linux (glibc 2.28 and musl 1.2), macOS 11 and Windows, each on x86-64 and ARM. It installs every
   wheel on other systems than the one that built it, old ones where there are any, runs the acceptance tests there, and puts all files
-  with their checksums into one artifact. It publishes nothing.
+  with their checksums into one artifact. It publishes nothing. [Another workflow](docs/release-checklist.md#publishing) uploads what
+  a candidate has checked, after the owner's approval ([decision 139](docs/decisions.md)).
+- **Three hours of updates** ([measurements](docs/performance.md#mixed-updates-on-one-history); #1010): `scripts/bench_stream.py` sends the
+  same six million changes to shortest paths under both policies and compares the answers with each other and with NetworkX. The slowest
+  one percent of the updates takes 24 µs with `dynamic` and 3.7 ms with the default, and the memory does not grow.
 - WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
   back as floats (`Float64`), so that `1.0` and `1` can be told apart and sent back unchanged.
 - WebAssembly: `query` and `execute` say in `kinds` which columns hold nodes or relationships, which are
