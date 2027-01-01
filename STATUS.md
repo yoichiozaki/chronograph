@@ -4,22 +4,27 @@ that measured, raw logs of local runs under `build/evidence/`. The logs from bef
 A path to one of them still names the run that a result comes from, but the result can only be repeated and not looked up any more. The
 runs of the CI can be looked up: GitHub keeps their logs and evidence for 90 days.
 
-## Release 0.5.0 (prepared, 2026-12-31)
+## Release 0.5.0 (published, 2027-01-01)
 
-The owner agreed to publish 0.5 if hours of updates show no problem. They showed none.
+The first version on [PyPI](https://pypi.org/project/chronograph-vg/0.5.0/) and [crates.io](https://crates.io/crates/chronograph-core/0.5.0), with a
+[release](https://github.com/yoichiozaki/chronograph/releases/tag/v0.5.0) on GitHub. The owner agreed to publish 0.5 if hours of updates show no problem.
+They showed none, and he approved both uploads.
 
 | What | State | Evidence |
 |---|---|---|
 | Three hours of mixed updates (#1010) | PASS | run 52903904772 at c001ccc1: 10,801 s, 6,152,000 changes for each policy, every probe equal, and all distances equal to NetworkX 3,076 times. p99 3,666 µs by default and 24 µs with `dynamic`, 3,076,000 and 54 rebuilds, at most 67.1 and 67.3 MiB after each cut of the history |
 | Benchmarks of the release | PASS | run 52903904827 at c001ccc1: `smoke` and `standard` with 360 processes each, 11 of 11 tests, and 22 algorithms compared with NetworkX. Adverse cases are [in the tables](docs/performance.md) |
-| Names | free | asked on 2026-12-31: PyPI has no `chronograph-vg`, crates.io no `chronograph-core` |
 | Pages, changelog, manifest of the crate | done | `scripts/release_ready.py` finds nothing that still says that there is no release |
 | A wait of two minutes for the lock of a collection (#1015) | corrected in #1016 | It had failed a test on a busy Windows runner. Four copies of the test program at once on four such runners: a `RepositoryLockedError` in 38 of 44 runs before (run 52936163188), in none of 48 after (52955415810, 52965263916). A collection holds its lock for 7.6 s at most, and it was 64.7 s |
 | Workflow for the upload | done | `publish.yml` ([decision 139](docs/decisions.md)); its environments ask the owner. A trial without its uploads passed with the candidate of run 52863921573: run 52936235439. Since then it goes on with an interrupted upload, file by file, which has tests of its own |
-| Accounts on PyPI and crates.io | BLOCKED | only the owner can [set them up](docs/release-checklist.md#publishing) |
+| Commit of the release, dfd99c1b (#1014) | PASS | all 20 required checks (runs 52974369099, 52974369104, 52974369089) and the candidate for all eight platforms (run 52974373892) |
+| Upload | PASS | run 53062737942, after one without an upload (53061342083): 25 files on PyPI with attestations of `publish.yml`, the crate, and the tag `v0.5.0` with checksums and provenance |
+| What the registries have | PASS | names and SHA-256 of all 25 files and of the crate are those of the candidate; docs.rs has built the documentation |
+| Installation from PyPI | PASS | `pip --isolated install chronograph-vg==0.5.0` into an empty environment (CPython 3.13.17, Windows x86-64): `acceptance/test_public.py` 8 of 8, and `examples/quickstart.py` |
+| crates.io without a token | open | only the owner can add the [trusted publisher](docs/release-checklist.md#publishing) and delete the token. The next version needs it |
 
-Nothing has been uploaded, and there is no tag. The runs of CI and of the candidate for the commit of the release are in its pull request. Next commands: those of
-the [checklist](docs/release-checklist.md#publishing), after the owner's word.
+The run of CI for the merge into `main` (53061328147) was cancelled so that the upload got a runner. The same files had passed in the runs above.
+Next command: none for 0.5.0. The next change of the library [raises the version](docs/release-checklist.md#publishing).
 
 ## Checks of the whole library (complete, 2026-12-31)
 

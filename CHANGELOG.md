@@ -3,7 +3,7 @@
 All notable changes. The project follows [Semantic Versioning](https://semver.org/) as described
 in [docs/stability.md](docs/stability.md).
 
-## 0.5.0 — 2026-12-31
+## 0.5.0 — 2027-01-01
 
 **The first version on [PyPI](https://pypi.org/project/chronograph-vg/) and [crates.io](https://crates.io/crates/chronograph-core):**
 `pip install chronograph-vg`, `cargo add chronograph-core`. The wheels are for CPython 3.11 to 3.15 and its free-threaded
